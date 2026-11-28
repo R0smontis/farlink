@@ -1,81 +1,30 @@
 # Farlink
 
-**Farlink** is a fork of [CrossDesk](https://github.com/kunkundi/crossdesk) aimed at a
-commercial-grade low-latency remote desktop experience: high frame-rate capture/encode (up to 144 fps negotiation),
-an 80/100 Mbps network/encoder bitrate ceiling with an evidence-tuned 8 Mbps session
-start (D2), zero-config LAN auto-discovery, 4 MiB UDP socket buffers, a dynamic high-FPS
-degradation ladder that sacrifices frame rate before resolution, hardware HEVC 4:4:4
-10-bit true-color on Apple Silicon, bidirectional PNG/TIFF image clipboard sync with an
-8 MiB cap and echo prevention, a discreet desktop-wallpaper privacy screen alongside the
-branded and black covers, an opt-in macOS headless virtual display
-(`FARLINK_MAC_VIRTUAL_DISPLAY=1`), hardware encoder cold-start priming, a bounded audio
-jitter buffer, 48 kHz stereo Opus
-audio (D11), an adaptive video playout (jitter) buffer (D4) with an opt-in
-windowed p95 jitter estimator (`MINIRTC_PLAYOUT_ESTIMATOR=window`, legacy EWMA
-stays default), static-screenshare power
-saving (D5), loss-aware congestion recovery (D3), host screen-lock awareness, a live
-QoE stream-stats overlay with redacted diagnostic export (D8), macOS input ergonomics,
-game/relative-mouse input mode, machine-readable session observability, zero-cloud
-Wake-on-LAN for saved devices (controller `--wol <mac> [--wol-broadcast <ip>]`,
-MAC learned only from authenticated direct-LAN sessions), consent-gated encrypted
-loopback TCP port forwarding (`--port-forward <local>:<remote>` repeatable on the
-controller, host consent via verified trusted-device proof or the process-lifetime
-`--port-forward-allow <port>[,...]` operator grant; reverse rules
-`--port-forward-reverse` bind only for trusted or one-shot-approved incoming
-sessions; view-only sessions never forward), in-session stream bitrate-cap presets
-(Auto/8M/20M/50M/80M applied live through the subscription bitrate path),
-Ctrl+Alt+←/→ display cycling and Ctrl+Alt+F fullscreen hotkeys, and session-scoped
-macOS host speaker mute with exact RAII state restoration. Wave 5 adds the core
-media upgrades: a sub-millisecond event-driven transport/pacer in minirtc
-(loopback reliable data-channel one-way 9.3 ms → ~20 µs, RTT 18.3 ms → ~50 µs;
-8 ms @60fps direct burst, RTX fast lane, FEC parity floor, thread-safe MPMC
-`RingBuffer`), crisp static-frame refresh with Sunshine-derived VideoToolbox
-low-latency rate control (+4.4 dB early-static H.264 PSNR, +1.3 dB HEVC) and a
-RealTime zero-copy hardware decode path, an async `QOS_CLASS_USER_INTERACTIVE`
-Metal presentation queue with Retina-native drawables and envelope-clamped
-Contrast-Adaptive Sharpening (−32% stroke blur width, zero halo) plus
-ScreenCaptureKit `queueDepth = 3`, and a 32-byte zero-allocation binary input
-wire protocol (~58× faster than JSON at ~37 ns/op) with loss-immune relative
-mouse motion, pixel-precise macOS trackpad scrolling, and unreliable sequenced
-cursor updates. Wave 6 completes the color and latency pipeline end to end:
-full-range BT.709 ScreenCaptureKit capture replacing the limited-range BT.601
-path (256/256 distinct luma levels round-trip with 0 LSB error instead of the
-crushed 220-code studio swing), a `CAMetalDisplayLink` phase-locked presentation
-driver with pre-acquired drawables and zero-power idle auto-pause, zero-hop
-inline VideoToolbox decode admission with single-copy RTP reassembly in minirtc
-(1080p60 loopback delivered_fps 59.86 → 60.00, latency p99 18 ms → 13 ms),
-wide-block NEON GF(256) RS-FEC (`k <= 48, r <= 16`, negotiated via
-`a=x-minirtc-fec-wide:48-16` with legacy `rs-v1` bit-exact fallback) recovering
-keyframe-sized bursts the legacy 16/4 shape never can, an FEC-aware NACK
-hold-off for isolated gaps, and per-stage latency attribution (network/jitter/
-decode/render) in the stream-stats HUD and redacted diagnostic export. Licensed
-GPL-3.0-only like
-upstream; the bundled `deps/submodules/minirtc` media library is
-[a Farlink fork](https://github.com/R0smontis/minirtc) of upstream
-[kunkundi/minirtc](https://github.com/kunkundi/minirtc), licensed LGPL-3.0.
+**Farlink** is a GPL-3.0-only fork of [CrossDesk](https://github.com/kunkundi/crossdesk) for low-latency, high-frame-rate remote desktop work. It keeps CrossDesk's device-ID protocol and self-hosting model, and extends the media path with 90/120/144 fps negotiation, hardware HEVC and opt-in 4:4:4 on Apple Silicon, a bounded audio jitter buffer with stereo Opus, adaptive video playout, wide-block RS-FEC with RTX/NACK recovery, serverless LAN direct connect with discovery, game/relative-mouse input, and a live QoE overlay with redacted diagnostics.
+
+The fork operates no signalling server, update service, or web client. Configure your own server in **Settings → Server**, or connect over LAN with `--lan-connect` or LAN discovery. Desktop packages are published on the [fork's GitHub Releases](https://github.com/R0smontis/farlink/releases); building from source is the reference path while the fork is pre-release. Current desktop packages target macOS 14+ on Apple Silicon and Windows 10+ x64.
+
+## Start here
+
+| Topic | Document |
+| --- | --- |
+| Architecture map for new contributors (Chinese) | [docs/architecture.md](docs/architecture.md) |
+| Build, run, permissions, known limitations | [docs/FARLINK.md](docs/FARLINK.md) |
+| License-required modification notice | [docs/FORK_CHANGES.md](docs/FORK_CHANGES.md) |
+| User and operations documentation | [docs/README.md](docs/README.md) |
+| Self-hosted signalling | [docs/SELF_HOSTING_EN.md](docs/SELF_HOSTING_EN.md) |
+
+## Build
 
 ```bash
 git clone --recursive https://github.com/R0smontis/farlink.git
 cd farlink
-xmake f -y -m release && xmake b -y farlink      # requires xmake; see docs/FARLINK.md
+xmake f -y -m release && xmake b -y farlink      # requires xmake 3.1.1+
 ```
 
 If you cloned without `--recursive`: `git submodule update --init --recursive`.
-See [docs/FARLINK.md](docs/FARLINK.md) for the full build/run guide, platform support,
-and known limitations; [docs/FORK_CHANGES.md](docs/FORK_CHANGES.md) for the license-required
-notice of modifications.
 
----
-
-## Download and install (this fork)
-
-Farlink packages are published on the [fork's GitHub Releases](https://github.com/R0smontis/farlink/releases)
-page. Building from source (above) is the reference path — this fork is pre-release.
-There is no update service, no default signalling server and no web client operated
-by the fork: after installing, either configure your own self-hosted signalling
-server in **Settings → Server**, or use serverless LAN direct connect
-(`--lan-connect`, or the LAN discovery entries in the main window).
-Self-hosting guides: [docs/SELF_HOSTING_EN.md](docs/SELF_HOSTING_EN.md).
+Licensed GPL-3.0-only like upstream. The bundled `deps/submodules/minirtc` media library is [a Farlink fork](https://github.com/R0smontis/minirtc) of [kunkundi/minirtc](https://github.com/kunkundi/minirtc), licensed LGPL-3.0.
 
 ---
 

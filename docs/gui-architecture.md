@@ -1,6 +1,6 @@
 # GUI 目录结构与职责说明
 
-本文说明 `apps/desktop/src/gui` 的目录结构、核心类型、依赖方向和代码归属。界面操作见 [桌面使用指南](USER_GUIDE.md)，连接协议见 [连接架构](connection-architecture.md)。
+本文说明 `apps/desktop/src/gui` 的目录结构、核心类型、依赖方向和代码归属。界面操作见 [桌面使用指南](USER_GUIDE.md)，连接协议见 [连接架构](connection-architecture.md)，端到端分层与媒体管线见 [总体架构](architecture.md)。
 
 ID 连接与 IP 直连的网络拓扑、认证和传输流程见 [连接模式架构](connection-architecture.md)。
 

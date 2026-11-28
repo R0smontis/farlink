@@ -31,6 +31,7 @@
 
 | 主题 | 文档 |
 | --- | --- |
+| 代码结构、控制面、媒体管线与线程边界 | [总体架构](architecture.md) |
 | 桌面构建、打包与签名 | [中文](BUILD.md) · [English](BUILD_EN.md) · [Linux 构建镜像](../docker/linux-build/README.md) |
 | GUI 分层、状态与代码归属 | [GUI 架构](gui-architecture.md) |
 | ID / IP 寻址、认证与会话生命周期 | [连接架构](connection-architecture.md) |
