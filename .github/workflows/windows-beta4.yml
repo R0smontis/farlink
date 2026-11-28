@@ -1,0 +1,122 @@
+name: Package Windows beta.4
+'on':
+  push:
+    branches: [ci/windows-beta4-packaging]
+permissions:
+  contents: read
+concurrency: farlink-windows-beta4-release
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - name: Use LF checkouts
+        run: git config --global core.autocrlf false
+      - name: Check out release sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 51ce48dcb3bdaf4123be7333680d0b901255e3b7
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare build tools
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'farlink-tools'
+          New-Item -ItemType Directory $tools | Out-Null
+          function Get-Installer($url, $name, $digest) {
+            $path = Join-Path $tools $name
+            curl.exe --fail --silent --show-error --location --retry 2 --output $path $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path).Hash -ne $digest) { throw "Download verification failed for $name" }
+            return $path
+          }
+          $xmake = Get-Installer 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe' 'xmake-installer.exe' 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639'
+          $bin = Join-Path $tools 'xmake'
+          $p = Start-Process $xmake -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin\xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+          $inno = Get-Installer 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' 'inno-installer.exe' '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          $iscc = Join-Path $tools 'inno'
+          $p = Start-Process $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=$iscc" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$iscc\ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "FARLINK_ISCC=$iscc\ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+          if (Test-Path "$env:ProgramFiles\LLVM\bin\clang-cl.exe") { "$env:ProgramFiles\LLVM\bin" | Out-File -Append $env:GITHUB_PATH }
+      - name: Compile Farlink x64
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '51ce48dcb3bdaf4123be7333680d0b901255e3b7' -or (git -C deps/submodules/minirtc rev-parse HEAD) -ne 'e4a7cfe68c66000841310e03898923a23353a3f6') { throw 'Source revision mismatch' }
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'xmake configuration failed' }
+          xmake b -y farlink
+          if ($LASTEXITCODE -ne 0) { throw 'xmake build failed' }
+      - name: Package portable ZIP and Inno installer
+        shell: pwsh
+        run: |
+          $source = 'build/windows/x64/release'
+          $payload = Join-Path $env:RUNNER_TEMP 'portable-files'
+          $out = Join-Path $env:RUNNER_TEMP 'windows-release'
+          New-Item -ItemType Directory $payload,$out | Out-Null
+          foreach ($name in 'farlink.exe','farlink_service.exe','farlink_session_helper.exe','farlink_privacy_window.dll','farlink_privacy_cursor_helper.exe','slint_cpp.dll','wgc_plugin.dll') {
+            Copy-Item -LiteralPath (Join-Path $source $name) -Destination $payload
+          }
+          Copy-Item apps/desktop/resources/windows/usbmmidd_v2 $payload -Recurse
+          $zip = Join-Path $out 'farlink-windows-x64-1.7.7-beta.4-portable.zip'
+          Compress-Archive -Path "$payload/*" -DestinationPath $zip
+          ./apps/desktop/scripts/windows/build_setup.ps1 -Version 1.7.7-beta.4 -PortableZip $zip -PortableZipSha256 (Get-FileHash $zip).Hash -Iscc $env:FARLINK_ISCC -OutputDir $out
+          if (!(Test-Path "$out/farlink-windows-x64-1.7.7-beta.4-setup.exe")) { throw 'Missing installer' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64-release
+          path: ${{ runner.temp }}/windows-release/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: R0smontis/farlink
+      TAG: v1.7.7-beta.4
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-x64-release
+          path: windows
+      - name: Append Windows assets to the published release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/releases/tags/$TAG --jq '.id')" = 461820555
+          test "$(gh api repos/$GH_REPO/commits/$TAG --jq '.sha')" = 51ce48dcb3bdaf4123be7333680d0b901255e3b7
+          gh release download "$TAG" --dir release
+          (cd release && sha256sum --check SHA256SUMS)
+          for file in farlink-windows-x64-1.7.7-beta.4-{portable.zip,setup.exe}; do
+            test -s "windows/$file"
+            if [[ -f "release/$file" ]]; then
+              cmp "windows/$file" "release/$file"
+            else
+              gh release upload "$TAG" "windows/$file"
+              cp "windows/$file" "release/$file"
+            fi
+          done
+          cd release
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('RELEASE_NOTES.zh-CN.md')
+          text = path.read_text()
+          lines = []
+          for line in text.splitlines():
+              if line.startswith('| Windows 10 '):
+                  line = '| Windows 10 及以上，x64 | 下载 `farlink-windows-x64-1.7.7-beta.4-setup.exe` 使用安装向导，或解压 `farlink-windows-x64-1.7.7-beta.4-portable.zip` 后运行 `farlink.exe`。安装器使用当前用户权限。 |'
+              line = line.replace('Windows beta.4 二进制由独立的 GitHub 托管构建产出，完成后再追加到本发行版；实机安装验证延期。', 'Windows x64 安装器与便携包由 GitHub 托管构建机从本版源码生成。实机安装、覆盖升级和卸载验证延期。')
+              lines.append(line)
+          path.write_text('\n'.join(lines) + '\n')
+          PY
+          sha256sum farlink-macos-* farlink-windows-* RELEASE_NOTES.zh-CN.md VERIFICATION.txt > SHA256SUMS
+          gh release upload "$TAG" --clobber RELEASE_NOTES.zh-CN.md SHA256SUMS
+          gh release edit "$TAG" --notes-file RELEASE_NOTES.zh-CN.md
+          gh release download "$TAG" --dir ../readback
+          cd ../readback
+          sha256sum --check SHA256SUMS
+          cmp SHA256SUMS ../release/SHA256SUMS
