@@ -240,6 +240,8 @@ class VideoLatencyStats
     uint64_t intervals = 0;
     double interval_total_ms = 0;
     double interval_max_ms = 0;
+    uint64_t mapped_capture_samples = 0;
+    double mapped_capture_to_present_total_ms = 0;
     // Freeze events: intervals strictly greater than the threshold. Exactly
     // 200 ms is not a freeze. gap_total_ms/gap_max_ms cover freeze intervals
     // only, so mean freeze duration is gap_total_ms / gap_count.
@@ -763,6 +765,10 @@ class VideoLatencyStats
       // redraws and out-of-order delivery must not count twice.
       if (frame.id > last_presented_id_) {
         last_presented_id_ = frame.id;
+        if (frame.capture_valid && ms >= 0 && ms <= 5000) {
+          ++inter_present_.mapped_capture_samples;
+          inter_present_.mapped_capture_to_present_total_ms += ms;
+        }
         // Inter-presentation gap: the actual elapsed monotonic time since the
         // previous counted fresh presentation of this stream. Out-of-order
         // callback delivery can move `now` backwards across frames; like the

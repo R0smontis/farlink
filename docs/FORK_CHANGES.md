@@ -18,6 +18,11 @@ The bundled media library `deps/submodules/minirtc` is itself a modified version
 
 - HUD RTT uses a median of three valid reports and expires after three seconds without a new sample. Raw RTT and frame-gap diagnostics are unchanged.
 - The bundled MiniRTC applies bitrate changes with the next encoded frame rather than competing with frame admission. Receive bitrate counts each video RTP arrival once.
+- macOS presents through the render queue by default. Set `FARLINK_METAL_PACING=displaylink` to use vsync-driven drawable acquisition; that path now stays active through brief gaps and pauses after 75 ms of inactivity.
+- macOS keeps a second decoded frame in the existing Metal slots during short bursts. It presents fresh frames in arrival order, favors the newer frame once the older one has waited over 12 ms, and never overwrites a frame in use by the GPU.
+- `FARLINK_FRAME_DIAGNOSTICS=1` includes five-second decode arrival, drawable wait and presentation timing windows in the controller's release log.
+- Session metrics include the mean time from a clock-mapped capture to actual presentation and the number of calibrated samples. Missing clock calibration leaves this value unavailable.
+- The Windows portable executable embeds the current-user manifest and UTF-8 active code page. The release test inspects the activation contexts of the built application and session helper.
 
 ## Operational decoupling from upstream (2026-11-28)
 
@@ -225,8 +230,8 @@ The fork extends upstream CrossDesk across these independent areas:
     the wrong matrix; `FARLINK_MAC_CAPTURE_LIMITED_601=1` restores it for A/B),
     and a dedicated `QOS_CLASS_USER_INTERACTIVE` runloop thread runs
     CAMetalDisplayLink (preferredFrameLatency 1, 60–120 Hz range, auto-pausing
-    after two idle ticks so a static desktop costs zero wakeups;
-    `FARLINK_METAL_PACING=immediate` keeps the W5C render-queue mode for A/B).
+    after 75 ms without a committed frame or redraw to ride out short decode gaps;
+    `FARLINK_METAL_PACING=displaylink` selects it instead of the default W5C render queue).
     Measured `macos_color_and_displaylink_test`: 256/256 distinct monotonic
     output levels with max roundtrip error 0 LSB (420v+BT.601 control: 220
     levels), sRGB primaries max channel error 1 LSB, 20/20 rapid attach/detach

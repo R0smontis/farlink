@@ -4741,7 +4741,12 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     char clock_text[16] = "--:--:--";
     const std::time_t now_wall = std::time(nullptr);
     std::tm local_tm{};
-    if (localtime_r(&now_wall, &local_tm) != nullptr) {
+#ifdef _WIN32
+    const bool have_local_time = localtime_s(&local_tm, &now_wall) == 0;
+#else
+    const bool have_local_time = localtime_r(&now_wall, &local_tm) != nullptr;
+#endif
+    if (have_local_time) {
       std::strftime(clock_text, sizeof(clock_text), "%H:%M:%S", &local_tm);
     }
     const char* transport = "UDP RELAY";

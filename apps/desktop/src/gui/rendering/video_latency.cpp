@@ -115,6 +115,20 @@ std::string SerializeInterPresentGap(
                 gap.MeanFreezeMs(), gap.gap_max_ms, freezes_per_min, window_ms,
                 VideoLatencyStats::kFrameGapThresholdMs);
   out += buf;
+  uint64_t over_50_ms = gap.intervals;
+  for (size_t i = 0; i < gap.kBucketEdgesMs.size() && gap.kBucketEdgesMs[i] <= 50; ++i) {
+    over_50_ms -= gap.buckets[i];
+  }
+  out += " over_50_ms=" + std::to_string(over_50_ms);
+  out += " mapped_capture_samples=" + std::to_string(gap.mapped_capture_samples);
+  out += " mapped_capture_to_present_mean_ms=";
+  if (gap.mapped_capture_samples) {
+    std::snprintf(buf, sizeof(buf), "%.2f",
+                  gap.mapped_capture_to_present_total_ms / gap.mapped_capture_samples);
+    out += buf;
+  } else {
+    out += "none";
+  }
   return out;
 }
 

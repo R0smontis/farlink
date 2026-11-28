@@ -11,7 +11,7 @@
 //           compiled into this binary from metal_video_renderer.mm runs on
 //           its dedicated QOS_CLASS_USER_INTERACTIVE runloop thread, fires
 //           with a pre-acquired non-nil drawable and valid
-//           targetPresentationTimestamp, auto-pauses after two idle ticks,
+//           targetPresentationTimestamp, auto-pauses after a sustained idle,
 //           wakes on unpause(), and cleanly invalidates + joins across 20
 //           rapid attach/detach stress cycles with no leaked threads.
 //
@@ -45,6 +45,7 @@
 #include <mach/mach.h>
 
 #import "platform/macos/gui/metal_cas_shader_source.h"
+#include "platform/macos/gui/metal_video_renderer.h"
 
 // ---------------------------------------------------------------------------
 // Stubs for the five project symbols metal_video_renderer.mm references.
@@ -65,8 +66,7 @@ std::shared_ptr<spdlog::logger> get_logger() {
   return logger;
 }
 
-// The test never attaches a window: the stream-window chrome helpers are
-// unreachable, but the linker still needs them.
+// None of the tests attaches the production renderer to a Slint window.
 bool IsStreamWindowFullscreen(void*) { return false; }
 bool IsStreamWindowFullscreenTransitioning(void*) { return false; }
 float StreamWindowVideoTransitionInset(void*, float, float,
@@ -409,6 +409,7 @@ int RunColorTests(Gpu& gpu) {
 API_AVAILABLE(macos(14.0))
 @interface CrossDeskMetalDisplayLinkDriver : NSObject <CAMetalDisplayLinkDelegate>
 @property(nonatomic, copy) BOOL (^renderTick)(id<CAMetalDrawable> drawable);
+@property(nonatomic, copy) void (^pauseCounter)(void);
 - (BOOL)startWithLayer:(CAMetalLayer*)layer;
 - (void)stop;
 - (void)unpause;
@@ -437,6 +438,8 @@ struct TickStats {
   std::atomic<int> bad_timestamps{0};
   std::atomic<double> first_target{-1.0};
   std::atomic<double> last_target{0.0};
+  std::atomic<bool> active{true};
+  std::atomic<int> pauses{0};
 };
 
 // Pumping the main runloop instead of sleeping keeps WindowServer
@@ -499,6 +502,7 @@ int RunDisplayLinkTests() {
       auto stats = std::make_shared<TickStats>();
       CrossDeskMetalDisplayLinkDriver* driver =
           [[CrossDeskMetalDisplayLinkDriver alloc] init];
+      driver.pauseCounter = ^{ stats->pauses.fetch_add(1, std::memory_order_relaxed); };
       driver.renderTick = ^BOOL(id<CAMetalDrawable> drawable) {
         if (drawable == nil) {
           stats->nil_drawables.fetch_add(1, std::memory_order_relaxed);
@@ -509,7 +513,7 @@ int RunDisplayLinkTests() {
         // would recycle it silently, while the pool contract here only
         // needs it returned so the cadence keeps flowing.
         [drawable present];
-        return YES;
+        return stats->active.load(std::memory_order_relaxed) ? YES : NO;
       };
       if (![driver startWithLayer:layer]) {
         Check(false, "display link driver starts on a window-backed layer");
@@ -525,16 +529,12 @@ int RunDisplayLinkTests() {
         Check(stats->nil_drawables.load(std::memory_order_relaxed) == 0,
               "every update arrives with a pre-acquired drawable");
 
-        // Idle: renderTick starts returning NO, two consecutive ticks pause.
-        driver.renderTick = ^BOOL(id<CAMetalDrawable> drawable) {
-          stats->ticks.fetch_add(1, std::memory_order_relaxed);
-          if (drawable == nil) {
-            stats->nil_drawables.fetch_add(1, std::memory_order_relaxed);
-          } else {
-            [drawable present];
-          }
-          return NO;
-        };
+        // A short decode gap must not pause a moving stream. Sustained
+        // inactivity still pauses even when the display refresh rate varies.
+        stats->active.store(false, std::memory_order_relaxed);
+        PumpRunloop(0.035);
+        Check(stats->pauses.load(std::memory_order_relaxed) == 0,
+              "short gap does not pause the display link");
         PumpRunloop(0.15);
         const int before_idle = stats->ticks.load(std::memory_order_relaxed);
         PumpRunloop(0.15);
@@ -542,15 +542,12 @@ int RunDisplayLinkTests() {
         std::printf("  info idle-window extra ticks: %d (expect 0 after "
                     "auto-pause settles)\n",
                     after_idle - before_idle);
-        Check(after_idle - before_idle <= 1,
-              "display link auto-pauses after two idle ticks (0Hz zero-power)");
+        Check(after_idle - before_idle <= 1 &&
+                  stats->pauses.load(std::memory_order_relaxed) == 1,
+              "sustained idle parks the display link");
 
         // Wake on demand: unpause must restart the cadence.
-        driver.renderTick = ^BOOL(id<CAMetalDrawable> drawable) {
-          stats->ticks.fetch_add(1, std::memory_order_relaxed);
-          if (drawable != nil) [drawable present];
-          return YES;
-        };
+        stats->active.store(true, std::memory_order_relaxed);
         [driver unpause];
         PumpRunloop(0.15);
         const int after_wake = stats->ticks.load(std::memory_order_relaxed);
@@ -630,6 +627,29 @@ int RunDisplayLinkTests() {
   return 0;
 }
 
+void TestRendererBurstAdmission() {
+  using Renderer = crossdesk::MacMetalVideoRenderer;
+  using crossdesk::VideoLatencyStats;
+  auto stats = std::make_shared<VideoLatencyStats>();
+  Renderer renderer;
+  renderer.SetSelectedStream("motion");
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 96;
+  std::array<uint8_t, kWidth * kHeight * 3 / 2> pixels;
+  pixels.fill(128);
+  // With no surface attached, no render callback can drain the queue.
+  for (uint8_t luma : {64, 128, 192}) {
+    const auto expected_replacements = luma == 192 ? 1u : 0u;
+    std::fill_n(pixels.begin(), kWidth * kHeight, luma);
+    Check(renderer.SubmitNv12("motion", pixels.data(), pixels.size(),
+                             kWidth, kHeight, stats->Frame(0, 0)) ==
+              Renderer::SubmitResult::submitted,
+          "Metal accepts the incoming frame without overwriting GPU input");
+    Check(stats->GetRenderStages().replaced.load() == expected_replacements,
+          "preserve two pending frames and replace only on overflow");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -641,6 +661,7 @@ int main() {
                 gpu.device.name.UTF8String);
     RunColorTests(gpu);
     RunDisplayLinkTests();
+    TestRendererBurstAdmission();
     if (g_failures == 0) {
       std::printf("RESULT: all checks passed\n");
     } else {

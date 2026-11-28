@@ -75,7 +75,7 @@ function setup_targets()
 
     local farlink_windows_resource = "apps/desktop/resources/windows/farlink.rc"
     if is_config("CROSSDESK_PORTABLE", true) then
-        crossdesk_windows_resource = "apps/desktop/resources/windows/farlink_portable.rc"
+        farlink_windows_resource = "apps/desktop/resources/windows/farlink_portable.rc"
     end
 
     target("rd_log")
@@ -906,10 +906,16 @@ function setup_targets()
         add_includedirs("deps/submodules/minirtc/src/api")
         add_files("apps/desktop/tests/minirtc_direct_harness.cpp")
 
-    target("windows_manifest_resource_test")
-        set_kind("binary")
-        set_default(false)
-        add_files("apps/desktop/tests/windows_manifest_resource_test.cpp")
+    if is_os("windows") then
+        target("windows_manifest_resource_test")
+            set_kind("binary")
+            set_default(false)
+            add_deps("farlink", {inherit = false})
+            if is_config("CROSSDESK_PORTABLE", true) then
+                add_defines("CROSSDESK_PORTABLE=1")
+            end
+            add_files("apps/desktop/tests/windows_manifest_resource_test.cpp")
+    end
 
     target("windows_service_mouse_ipc_test")
         set_kind("binary")

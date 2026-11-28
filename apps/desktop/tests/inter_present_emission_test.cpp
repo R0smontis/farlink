@@ -89,19 +89,26 @@ int main() {
   context->connect_time = At(1.0);
   stats->SetSessionObservability(context);
 
-  // Cadence: 100 presentations 16ms apart (1600ms span) then one 400ms freeze
-  // and a final frame, all on the fake clock. 99 normal intervals of 16ms,
-  // then a 400ms interval (the single freeze), so 100 intervals total.
+  // 100 intervals: 97 regular frames, exactly 50 ms, a 75 ms jank and a
+  // 400 ms freeze. Only the last two intervals exceed 50 ms.
   uint64_t id = 1;
   double t = 1000.0;
   Present(stats, id++, t);
-  for (int i = 0; i < 99; ++i) {
+  for (int i = 0; i < 97; ++i) {
     t += 16.0;
     Present(stats, id++, t);
   }
+  t += 50.0;
+  Present(stats, id++, t);
+  t += 75.0;
+  auto mapped = Frame(stats, id++);
+  mapped.capture_valid = true;
+  mapped.capture_time = At(t - 37.5);
+  stats->Record(mapped, At(t - 4), true);
+  stats->Record(mapped, At(t), false);
+  stats->Record(mapped, At(t + 1), false);
   t += 400.0;  // the freeze interval
   Present(stats, id++, t);
-  // t is now 1000 + 99*16 + 400 = 1000 + 1584 + 400 = 2984; window = 1984ms.
 
   // Teardown at the last presentation time emits the single summary pair.
   crossdesk::LogVideoSessionSummary(*stats, At(t), "H265", 60);
@@ -124,21 +131,22 @@ int main() {
          "intervals == 100, got " + Field(line, "intervals"));
   Expect(Field(line, "freeze_count") == "1",
          "freeze_count == 1, got " + Field(line, "freeze_count"));
+  Expect(Field(line, "over_50_ms") == "2", "only two presentation intervals exceeded 50 ms");
+  Expect(Field(line, "mapped_capture_samples") == "1" &&
+             Field(line, "mapped_capture_to_present_mean_ms") == "37.50",
+         "only calibrated, distinct actual presentations contribute latency");
   Expect(Field(line, "freeze_max_ms") == "400.00",
          "freeze_max_ms == 400.00, got " + Field(line, "freeze_max_ms"));
   Expect(Field(line, "max_ms") == "400.00",
          "max_ms == 400.00, got " + Field(line, "max_ms"));
   Expect(Field(line, "threshold_ms") == "200",
          "threshold_ms == 200, got " + Field(line, "threshold_ms"));
-  // window = last - first = 2984 - 1000 = 1984ms.
-  Expect(Field(line, "window_ms") == "1984",
-         "window_ms == 1984, got " + Field(line, "window_ms"));
-  // freezes/min = 1 * 60000 / 1984 = 30.242.
-  Expect(Field(line, "freezes_per_min") == "30.242",
-         "freezes_per_min == 30.242, got " + Field(line, "freezes_per_min"));
-  // mean of 99*16 + 1*400 over 100 intervals = (1584 + 400)/100 = 19.84.
-  Expect(Field(line, "mean_ms") == "19.84",
-         "mean_ms == 19.84, got " + Field(line, "mean_ms"));
+  Expect(Field(line, "window_ms") == "2077",
+         "window_ms == 2077, got " + Field(line, "window_ms"));
+  Expect(Field(line, "freezes_per_min") == "28.888",
+         "freezes_per_min == 28.888, got " + Field(line, "freezes_per_min"));
+  Expect(Field(line, "mean_ms") == "20.77",
+         "mean_ms == 20.77, got " + Field(line, "mean_ms"));
 
   // A second teardown call must be a no-op (consume-once guard): the metrics
   // line appears exactly once even if the summary is requested again.

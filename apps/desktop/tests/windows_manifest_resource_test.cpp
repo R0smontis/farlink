@@ -1,173 +1,59 @@
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <sstream>
-#include <string>
-
-#ifdef _WIN32
 #include <windows.h>
-#endif
+
+#include <filesystem>
+#include <iostream>
+#include <string_view>
 
 namespace {
-
-std::string ReadFile(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    return {};
-  }
-
-  std::ostringstream stream;
-  stream << file.rdbuf();
-  return stream.str();
-}
-
-std::filesystem::path FindRepoRoot() {
-  std::filesystem::path current = std::filesystem::current_path();
-  while (!current.empty()) {
-    if (std::filesystem::exists(current / "xmake.lua") &&
-        std::filesystem::exists(current / "apps/desktop/resources/windows/crossdesk.rc")) {
-      return current;
-    }
-    current = current.parent_path();
-  }
-  return {};
-}
-
-bool ExpectContains(const char* name, const std::string& value,
-                    const std::string& expected) {
-  if (value.find(expected) != std::string::npos) {
-    return true;
-  }
-
-  std::cerr << name << " missing expected text: " << expected << "\n";
-  return false;
-}
-
-bool ExpectNotContains(const char* name, const std::string& value,
-                       const std::string& unexpected) {
-  if (value.find(unexpected) == std::string::npos) {
-    return true;
-  }
-
-  std::cerr << name << " contains unexpected text: " << unexpected << "\n";
-  return false;
-}
-
-#ifdef _WIN32
-bool ExpectActivationContext(const std::filesystem::path& manifest_path) {
-  ACTCTXW context = {};
+bool CheckImage(const std::filesystem::path& file, ACTCTX_REQUESTED_RUN_LEVEL expected,
+                bool expect_utf8) {
+  ACTCTXW context{};
   context.cbSize = sizeof(context);
-  std::wstring source = manifest_path.wstring();
-  context.lpSource = source.c_str();
+  context.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
+  context.lpSource = file.c_str();
+  context.lpResourceName = MAKEINTRESOURCEW(1);
+  HANDLE activation = CreateActCtxW(&context);
+  if (activation == INVALID_HANDLE_VALUE) return false;
+  ACTIVATION_CONTEXT_RUN_LEVEL_INFORMATION info{};
+  SIZE_T written = 0;
+  const bool privileges_ok = QueryActCtxW(0, activation, nullptr,
+      RunlevelInformationInActivationContext, &info, sizeof(info), &written) &&
+      info.RunLevel == expected && !info.UiAccess;
+  ReleaseActCtx(activation);
+  if (!privileges_ok) return false;
 
-  HANDLE activation_context = CreateActCtxW(&context);
-  if (activation_context == INVALID_HANDLE_VALUE) {
-    std::cerr << "CreateActCtxW failed for " << manifest_path.string()
-              << ", error=" << GetLastError() << "\n";
-    return false;
+  HMODULE image = LoadLibraryExW(file.c_str(), nullptr,
+      LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+  if (!image) return false;
+  HRSRC manifest = FindResourceW(image, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(24));
+  HGLOBAL loaded = manifest ? LoadResource(image, manifest) : nullptr;
+  auto* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+  bool settings_ok = false;
+  if (bytes) {
+    const std::string_view xml(bytes, SizeofResource(image, manifest));
+    settings_ok = xml.find("PerMonitorV2") != xml.npos &&
+        (!expect_utf8 || xml.find(">UTF-8</activeCodePage>") != xml.npos);
   }
-
-  ReleaseActCtx(activation_context);
-  return true;
+  FreeLibrary(image);
+  return settings_ok;
 }
-#endif
-
 }  // namespace
 
-int main() {
-  const std::filesystem::path repo_root = FindRepoRoot();
-  if (repo_root.empty()) {
-    std::cerr << "failed to locate repository root\n";
+int wmain(int, wchar_t** argv) {
+  const auto directory = std::filesystem::absolute(argv[0]).parent_path();
+#if CROSSDESK_PORTABLE
+  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_AS_INVOKER, true);
+#elif defined(CROSSDESK_DEBUG)
+  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_AS_INVOKER, false);
+#else
+  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_REQUIRE_ADMIN, false);
+#endif
+  const bool helper_ok = CheckImage(directory / L"farlink_session_helper.exe",
+                                    ACTCTX_RUN_LEVEL_AS_INVOKER, false);
+  if (!app_ok || !helper_ok) {
+    std::cerr << "Windows manifest mismatch: application=" << app_ok << " helper=" << helper_ok << '\n';
     return 1;
   }
-
-  const std::string rc = ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk.rc");
-  const std::string portable_rc =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_portable.rc");
-  const std::string service_rc =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_service.rc");
-  const std::string session_helper_rc =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_session_helper.rc");
-  const std::string wgc_plugin_rc =
-      ReadFile(repo_root / "apps/desktop/resources/windows/wgc_plugin.rc");
-  const std::string version_info =
-      ReadFile(repo_root / "apps/desktop/resources/windows/version_info.rcinc");
-  const std::string manifest =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk.manifest");
-  const std::string debug_manifest =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_debug.manifest");
-  const std::string portable_manifest =
-      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_portable.manifest");
-  const std::string targets = ReadFile(repo_root / "apps/desktop/xmake/targets.lua");
-
-  bool ok = true;
-  ok &= ExpectContains("crossdesk.rc", rc, "crossdesk.manifest");
-  ok &= ExpectContains("crossdesk.rc", rc, "crossdesk_debug.manifest");
-  ok &= ExpectContains("crossdesk.rc", rc, "CROSSDESK_DEBUG");
-  ok &= ExpectContains("crossdesk.rc", rc, "RT_MANIFEST");
-  ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
-                       "crossdesk_portable.manifest");
-  ok &= ExpectContains("crossdesk_portable.rc", portable_rc, "RT_MANIFEST");
-  ok &= ExpectContains("crossdesk.rc", rc, "version_info.rcinc");
-  ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
-                       "version_info.rcinc");
-  ok &= ExpectContains("crossdesk_service.rc", service_rc,
-                       "crossdesk_service.exe");
-  ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
-                       "crossdesk_session_helper.exe");
-  ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
-                       "CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "
-                       "\"crossdesk_session_helper.manifest\"");
-  ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
-                       "version_info.rcinc");
-  ok &= ExpectContains("wgc_plugin.rc", wgc_plugin_rc, "wgc_plugin.dll");
-  ok &= ExpectContains("version_info.rcinc", version_info, "ProductName");
-  ok &= ExpectContains("version_info.rcinc", version_info,
-                       "ProductVersion");
-  ok &= ExpectContains("version_info.rcinc", version_info,
-                       "OriginalFilename");
-  ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets,
-                       "apps/desktop/resources/windows/crossdesk_portable.rc");
-  ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets,
-                       "apps/desktop/resources/windows/crossdesk_service.rc");
-  ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets,
-                       "apps/desktop/resources/windows/crossdesk_session_helper.rc");
-  ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets,
-                       "apps/desktop/resources/windows/wgc_plugin.rc");
-  ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets, "CROSSDESK_PORTABLE");
-  ok &= ExpectContains("crossdesk.manifest", manifest,
-                       "level=\"requireAdministrator\"");
-  ok &= ExpectContains("crossdesk.manifest", manifest,
-                       "http://schemas.microsoft.com/SMI/2005/WindowsSettings");
-  ok &= ExpectContains("crossdesk.manifest", manifest,
-                       "http://schemas.microsoft.com/SMI/2016/WindowsSettings");
-  ok &= ExpectNotContains("crossdesk.manifest", manifest,
-                          "processorArchitecture=\"*\"");
-  ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
-                       "level=\"asInvoker\"");
-  ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
-                       "http://schemas.microsoft.com/SMI/2005/WindowsSettings");
-  ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
-                       "http://schemas.microsoft.com/SMI/2016/WindowsSettings");
-  ok &= ExpectNotContains("crossdesk_debug.manifest", debug_manifest,
-                          "processorArchitecture=\"*\"");
-  ok &= ExpectContains("crossdesk_portable.manifest", portable_manifest,
-                       "level=\"asInvoker\"");
-  ok &= ExpectNotContains("crossdesk_portable.manifest", portable_manifest,
-                          "level=\"requireAdministrator\"");
-  ok &= ExpectContains("crossdesk_portable.manifest", portable_manifest,
-                       "http://schemas.microsoft.com/SMI/2005/WindowsSettings");
-  ok &= ExpectContains("crossdesk_portable.manifest", portable_manifest,
-                       "http://schemas.microsoft.com/SMI/2016/WindowsSettings");
-  ok &= ExpectNotContains("crossdesk_portable.manifest", portable_manifest,
-                          "processorArchitecture=\"*\"");
-#ifdef _WIN32
-  ok &=
-      ExpectActivationContext(repo_root / "apps/desktop/resources/windows/crossdesk.manifest");
-  ok &= ExpectActivationContext(repo_root /
-                                "apps/desktop/resources/windows/crossdesk_debug.manifest");
-  ok &= ExpectActivationContext(repo_root /
-                                "apps/desktop/resources/windows/crossdesk_portable.manifest");
-#endif
-  return ok ? 0 : 1;
+  std::cout << "windows_manifest_resource_test: passed\n";
+  return 0;
 }

@@ -432,13 +432,9 @@
 // so presentation never pays the erratic nextDrawable wait jitter the plain
 // render-queue path can hit under WindowServer pressure.
 //
-// Zero-idle-wake pacing: the link is created paused and only woken (via
-// CFRunLoopPerformBlock + CFRunLoopWakeUp, safe from any thread because the
-// driver retains the runloop for its whole lifetime) when a frame submit or
-// a surface redraw request arrives. Inside the callback, two consecutive
-// ticks that render nothing pause the link again, so a static 0 Hz desktop
-// costs zero background GPU/CPU wakeups while active motion stays locked to
-// the ProMotion VBlank cadence.
+// Create the link paused and wake it on frame submission or redraw. Keep it
+// phase-locked across short gaps in decoded arrivals, but stop ticking when
+// the stream really becomes idle.
 //
 // Lifecycle: the driver owns a dedicated QOS_CLASS_USER_INTERACTIVE thread
 // spinning a CFRunLoop. The link is created, used, invalidated and released
@@ -454,15 +450,14 @@
 API_AVAILABLE(macos(14.0))
 @interface CrossDeskMetalDisplayLinkDriver : NSObject <CAMetalDisplayLinkDelegate>
 
-// Invoked on the display-link thread with the pre-acquired update drawable.
-// Return YES when the tick committed a presentation (frame or redraw), NO
-// when there was nothing to present; two consecutive NO ticks pause the
-// link. Set before -startWithLayer:.
+// Invoked on the display-link thread with its pre-acquired drawable. Return
+// YES for a committed frame or redraw; otherwise the idle timer keeps running.
+// Set before -startWithLayer:.
 @property(nonatomic, copy) BOOL (^renderTick)(id<CAMetalDrawable> drawable);
 
 // Optional counters invoked on the display-link thread: tickCounter fires on
 // every vsync callback before any rendering decision; pauseCounter fires only
-// when the link transitions into the paused state (the two-idle-tick path).
+// when the link pauses after an idle interval.
 // Both must be trivially cheap — incrementing an atomic or similar — and are
 // invoked with no driver lock held, so a non-trivial implementation must do
 // its own synchronization. Set before -startWithLayer:.
@@ -506,7 +501,7 @@ API_AVAILABLE(macos(14.0))
   std::atomic<bool> _started;
   dispatch_semaphore_t _ready;
   CAMetalDisplayLink* _link;   // display-link thread only
-  int _idle_ticks;             // display-link thread only
+  double _last_activity_s;     // display-link thread only
 }
 
 // The wake source's perform callback is intentionally empty: the source's
@@ -665,6 +660,7 @@ static void CrossDeskRunloopWakePerform(void* info) {
   CFRunLoopPerformBlock(runloop, kCFRunLoopDefaultMode, ^{
     CAMetalDisplayLink* link = self->_link;
     if (link != nil && link.paused) {
+      self->_last_activity_s = CACurrentMediaTime();
       link.paused = NO;
     }
   });
@@ -673,7 +669,7 @@ static void CrossDeskRunloopWakePerform(void* info) {
 
 - (void)metalDisplayLink:(CAMetalDisplayLink*)link
              needsUpdate:(CAMetalDisplayLinkUpdate*)update {
-  (void)link;
+  constexpr double kIdlePauseDelaySeconds = 0.075;
   // update.drawable arrives pre-acquired by QuartzCore: presenting it costs
   // zero nextDrawable wait. It is never presented when the tick renders
   // nothing — dropping it simply returns it to the pool, whereas committing
@@ -683,13 +679,12 @@ static void CrossDeskRunloopWakePerform(void* info) {
   if (self.renderTick != nil && update.drawable != nil) {
     rendered = self.renderTick(update.drawable);
   }
+  const double now = CACurrentMediaTime();
   if (rendered) {
-    _idle_ticks = 0;
-  } else if (++_idle_ticks >= 2) {
-    // Two consecutive ticks with no new frame and no redraw mean the remote
-    // desktop is static: pause here and let the next submission wake the
-    // link, so a 0 Hz desktop costs zero background wakeups.
-    _idle_ticks = 0;
+    _last_activity_s = now;
+  } else if (now - _last_activity_s >= kIdlePauseDelaySeconds) {
+    // Two empty 120 Hz ticks used to pause within a single 60 fps frame
+    // interval, making routine arrival jitter repeatedly restart the link.
     link.paused = YES;
     if (self.pauseCounter != nil) self.pauseCounter();
   }
@@ -888,19 +883,15 @@ enum class MetalPacing {
   immediate,
 };
 
-// Presentation pacing select. "displaylink" (default) drives steady-state
-// presentation from the vsync-locked CAMetalDisplayLink thread with pre-
-// acquired drawables and zero-idle-wake pausing; "immediate" keeps the
-// Wave-5C render-queue nextDrawable path that commits as soon as the decode
-// callback lands, which is the lower-variance-of-work but higher-jitter-of-
-// acquisition mode and remains useful for A/B latency measurement.
+// Use the render queue by default: Windows-to-Mac motion tests presented
+// more frames with lower render latency than vsync-driven acquisition.
+// Keep DisplayLink selectable for workloads that benefit from its cadence.
 MetalPacing ResolveMetalPacing() {
   static const MetalPacing pacing = [] {
     const char* env = std::getenv("FARLINK_METAL_PACING");
-    if (env && std::strcmp(env, "immediate") == 0) {
-      return MetalPacing::immediate;
-    }
-    return MetalPacing::displaylink;
+    return env && std::strcmp(env, "displaylink") == 0
+               ? MetalPacing::displaylink
+               : MetalPacing::immediate;
   }();
   return pacing;
 }
@@ -937,9 +928,17 @@ struct FrameSlot {
   std::string remote_id;
   uint64_t sequence = 0;
   VideoLatencyFrame timing;
+  VideoLatencyFrame::Clock::time_point queued_at{};
   SlotUse use = SlotUse::available;
   bool valid = false;
 
+  void MarkReplaced() const {
+    timing.MarkStage(VideoFrameStage::replaced);
+    if (timing.stats) {
+      timing.stats->MutableRenderStages().replaced.fetch_add(
+          1, std::memory_order_relaxed);
+    }
+  }
   // 4:2:0 chroma subsampling softens text even at 1:1; 4:4:4 lossless does
   // not. Drives the automatic sharpening gate.
   bool subsampled_chroma = true;
@@ -980,6 +979,27 @@ struct SharedFrameState {
   // render queue (steady-state presentation) update them.
   std::string rendered_stream;
   uint64_t rendered_content_generation = 0;
+
+  // Keep up to two decoded frames in the existing slots. If full, recycle
+  // the oldest pending frame, never one in use by the GPU.
+  FrameSlot* SelectSubmitSlot() {
+    FrameSlot* available = nullptr;
+    FrameSlot* oldest_pending = nullptr;
+    int pending = 0;
+    for (auto& slot : slots) {
+      if (slot.use == SlotUse::pending) {
+        ++pending;
+        if (!oldest_pending || slot.sequence < oldest_pending->sequence) {
+          oldest_pending = &slot;
+        }
+      } else if (slot.use == SlotUse::available &&
+                 (!available || (available->valid &&
+                  (!slot.valid || slot.sequence < available->sequence)))) {
+        available = &slot;
+      }
+    }
+    return available && pending < 2 ? available : oldest_pending;
+  }
 };
 
 bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
@@ -1142,9 +1162,8 @@ struct MacMetalVideoRenderer::Impl {
   // input delivery and UI animations for up to a full display interval.
   // Apple documents nextDrawable and MTLCommandBuffer encoding as thread-
   // safe off the main thread, so the blocking wait lives here while AppKit
-  // geometry reads stay on the main thread. render_queued coalesces
-  // requests: the newest decoded frame is selected after nextDrawable
-  // returns, never a queued copy.
+  // geometry reads stay on the main thread. render_queued coalesces requests;
+  // choose which pending frame to commit after nextDrawable returns.
   dispatch_queue_t render_queue = nullptr;
   // Guards async_state replacement at attach/detach. Readers on the decode
   // threads copy the shared_ptr under this mutex; the state object itself
@@ -1481,10 +1500,8 @@ struct MacMetalVideoRenderer::Impl {
     const std::string stream_id = remote_id;
     dispatch_async(render_queue, ^{
       @autoreleasepool {
-        // Clear before rendering, not after: a frame submitted mid-render
-        // then observes the cleared flag and dispatches its own trailing
-        // pass, so the newest frame is never stranded behind a render that
-        // started before it arrived. The serial queue orders the passes.
+        // Clear before rendering so a concurrent submission can schedule
+        // its own pass. Drain a second queued frame if no such pass exists.
         state->render_queued.store(false, std::memory_order_release);
         // Re-check inside the queue: detach may have landed while this block
         // waited behind an in-flight presentation.
@@ -1494,7 +1511,13 @@ struct MacMetalVideoRenderer::Impl {
           const double height =
               state->raster_height.load(std::memory_order_acquire);
           if (width > 0 && height > 0) {
-            RenderFrameCore(state, stream_id, width, height, true, nil, 0);
+            const auto outcome =
+                RenderFrameCore(state, stream_id, width, height, true, nil, 0);
+            if (outcome.result == RenderResult::rendered &&
+                !state->render_queued.load(std::memory_order_acquire) &&
+                !state->transitioning.load(std::memory_order_acquire)) {
+              RenderFrameCore(state, stream_id, width, height, false, nil, 0);
+            }
           }
         }
       }
@@ -1658,31 +1681,7 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
     return SubmitResult::not_selected;
   }
 
-  // Latest-frame-only queue: replace an unconsumed decoded frame to bound
-  // latency, while never recycling a frame still referenced by the GPU.
-  FrameSlot* target = nullptr;
-  for (auto& slot : frames.slots) {
-    if (slot.use == SlotUse::pending) {
-      target = &slot;
-      break;
-    }
-  }
-  if (!target) {
-    uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
-    for (auto& slot : frames.slots) {
-      if (slot.use != SlotUse::available) {
-        continue;
-      }
-      if (!slot.valid) {
-        target = &slot;
-        break;
-      }
-      if (slot.sequence < oldest_sequence) {
-        oldest_sequence = slot.sequence;
-        target = &slot;
-      }
-    }
-  }
+  FrameSlot* target = frames.SelectSubmitSlot();
   // Refresh the counter sink on every submission so non-frame events (link
   // ticks, occlusion transitions) keep landing in the live session stats.
   if (timing.stats) {
@@ -1699,12 +1698,7 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
     return SubmitResult::dropped;
   }
 
-  if (target->use == SlotUse::pending) {
-    target->timing.MarkStage(VideoFrameStage::replaced);
-    if (timing.stats) {
-      timing.stats->MutableRenderStages().replaced.fetch_add(1, std::memory_order_relaxed);
-    }
-  }
+  if (target->use == SlotUse::pending) target->MarkReplaced();
   target->ReleaseResources();
   target->y_cv_texture = y_cv_texture;
   target->uv_cv_texture = uv_cv_texture;
@@ -1725,19 +1719,17 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   target->remote_id.assign(remote_id);
   target->sequence = frames.next_sequence++;
   target->timing = timing;
+  target->queued_at = VideoLatencyFrame::Clock::now();
   target->use = SlotUse::pending;
   target->valid = true;
-  timing.MarkStage(VideoFrameStage::accepted);
+  timing.MarkStage(VideoFrameStage::accepted, target->queued_at);
   if (timing.stats) {
     timing.stats->MutableRenderStages().submitted.fetch_add(1, std::memory_order_relaxed);
   }
   if (!impl_->native_path_logged.exchange(true, std::memory_order_acq_rel)) {
     LOG_INFO("macOS VideoToolbox-to-Metal native YUV path enabled");
   }
-  // Present directly from the decode thread: the render queue blocks on
-  // nextDrawable instead of the Slint main thread, and selects this frame
-  // after the drawable arrives. dispatch_async never blocks, so calling it
-  // with the frame mutex held cannot deadlock.
+  // Dispatch never blocks; holding the frame mutex here cannot deadlock.
   impl_->RequestAsyncRender(std::string(remote_id));
   return SubmitResult::submitted;
 }
@@ -1770,15 +1762,7 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
     return SubmitResult::failed;
   }
 
-  FrameSlot* target = nullptr;
-  if (replace_pending) {
-    for (auto& slot : frames.slots) {
-      if (slot.use == SlotUse::pending) {
-        target = &slot;
-        break;
-      }
-    }
-  } else {
+  if (!replace_pending) {
     for (const auto& slot : frames.slots) {
       if (slot.valid && slot.remote_id == remote_id &&
           (slot.use == SlotUse::pending ||
@@ -1787,22 +1771,7 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
       }
     }
   }
-  if (target == nullptr) {
-    uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
-    for (auto& slot : frames.slots) {
-      if (slot.use != SlotUse::available) {
-        continue;
-      }
-      if (!slot.valid) {
-        target = &slot;
-        break;
-      }
-      if (slot.sequence < oldest_sequence) {
-        oldest_sequence = slot.sequence;
-        target = &slot;
-      }
-    }
-  }
+  FrameSlot* target = frames.SelectSubmitSlot();
   if (timing.stats) {
     const std::shared_ptr<Impl::AsyncRenderState> state = impl_->GetAsyncState();
     state->latency_stats = timing.stats;
@@ -1814,14 +1783,10 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
     }
     return SubmitResult::dropped;
   }
-  const VideoLatencyFrame replaced_timing =
-      target->use == SlotUse::pending ? target->timing : VideoLatencyFrame{};
+  if (target->use == SlotUse::pending) target->MarkReplaced();
   if (!AllocateSlot(impl_->device, *target, width, height)) {
+    target->use = SlotUse::available;
     return SubmitResult::failed;
-  }
-  replaced_timing.MarkStage(VideoFrameStage::replaced);
-  if (replaced_timing.stats) {
-    replaced_timing.stats->MutableRenderStages().replaced.fetch_add(1, std::memory_order_relaxed);
   }
 
   auto* y_destination = static_cast<uint8_t*>(target->y_buffer.contents);
@@ -1839,9 +1804,10 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
   target->remote_id.assign(remote_id);
   target->sequence = frames.next_sequence++;
   target->timing = timing;
+  target->queued_at = VideoLatencyFrame::Clock::now();
   target->use = SlotUse::pending;
   target->valid = true;
-  timing.MarkStage(VideoFrameStage::accepted);
+  timing.MarkStage(VideoFrameStage::accepted, target->queued_at);
   if (timing.stats) {
     timing.stats->MutableRenderStages().submitted.fetch_add(1, std::memory_order_relaxed);
   }
@@ -2063,10 +2029,8 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         }
         state->visible.store(visible, std::memory_order_release);
         state->transitioning.store(transitioning, std::memory_order_release);
-        // Wake the display link on un-occlusion: the link is often paused
-        // after two idle ticks (the remote desktop is static), so without
-        // this nudge the surface can sit unpainted until the next frame
-        // arrives even though the user is looking at the window again.
+        // An idle link needs a wake on un-occlusion to repaint even if
+        // the remote desktop has not changed since the window was hidden.
         if (!occluded && state->display_link_driver != nil) {
           [state->display_link_driver unpause];
         }
@@ -2270,9 +2234,13 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
     bool matching_frame_in_flight = false;
     uint64_t content_generation = 0;
     bool redraw_cached_frame = false;
-    // Called only while holding frames.mutex. Select again after nextDrawable:
-    // a decoder callback may replace the pending slot while that call waits.
-    const auto select_latest = [&] {
+    // Absorb tightly paired decode completions without letting the older
+    // frame wait a full 60 Hz interval when newer content is ready.
+    size_t stale_index = kFrameSlotCount;
+    const auto select_frame = [&] {
+      constexpr auto kMaxPendingAge = std::chrono::milliseconds(12);
+      size_t newest_pending = kFrameSlotCount;
+      stale_index = kFrameSlotCount;
       slot_index = kFrameSlotCount;
       sequence = 0;
       matching_frame_in_flight = false;
@@ -2280,12 +2248,23 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
         const auto& slot = frames.slots[index];
         matching_frame_in_flight |= slot.valid &&
             slot.use == SlotUse::in_flight && slot.remote_id == remote_id;
-        if (slot.valid && slot.use == SlotUse::pending &&
-            slot.remote_id == remote_id &&
-            (slot_index == kFrameSlotCount || slot.sequence > sequence)) {
+        if (!slot.valid || slot.use != SlotUse::pending ||
+            slot.remote_id != remote_id) continue;
+        if (slot_index == kFrameSlotCount || slot.sequence < sequence) {
           slot_index = index;
           sequence = slot.sequence;
         }
+        if (newest_pending == kFrameSlotCount ||
+            slot.sequence > frames.slots[newest_pending].sequence) {
+          newest_pending = index;
+        }
+      }
+      if (slot_index != newest_pending &&
+          VideoLatencyFrame::Clock::now() - frames.slots[slot_index].queued_at >
+              kMaxPendingAge) {
+        stale_index = slot_index;
+        slot_index = newest_pending;
+        sequence = frames.slots[slot_index].sequence;
       }
       if (slot_index == kFrameSlotCount && redraw_cached_frame) {
         for (size_t index = 0; index < frames.slots.size(); ++index) {
@@ -2309,7 +2288,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
       redraw_cached_frame = allow_cached_frame && (stream_changed ||
           state->native_surface_needs_redraw->load(std::memory_order_acquire) ||
           frames.rendered_content_generation != content_generation);
-      select_latest();
+      select_frame();
       if (slot_index == kFrameSlotCount && !redraw_cached_frame) {
         return {RenderResult::idle};
       }
@@ -2389,12 +2368,18 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
         state->native_surface_needs_redraw->store(true, std::memory_order_release);
         return {RenderResult::idle};
       }
-      select_latest();
+      select_frame();
       if (slot_index != kFrameSlotCount) {
         auto& slot = frames.slots[slot_index];
         if (slot.width != source_width || slot.height != source_height) {
           state->native_surface_needs_redraw->store(true, std::memory_order_release);
           return {RenderResult::idle};
+        }
+        if (stale_index != kFrameSlotCount) {
+          auto& stale = frames.slots[stale_index];
+          stale.MarkReplaced();
+          stale.valid = false;
+          stale.use = SlotUse::available;
         }
         slot.use = SlotUse::in_flight;
         y_texture = slot.y_texture;

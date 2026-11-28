@@ -7,8 +7,10 @@
 #ifndef _VIDEO_FRAME_DIAGNOSTICS_H_
 #define _VIDEO_FRAME_DIAGNOSTICS_H_
 
+#include <cstdlib>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "rd_log.h"
 #include "rendering/video_latency.h"
@@ -19,11 +21,18 @@ inline void LogVideoFrameDiagnostics(
     const std::string& remote_id,
     const std::optional<VideoLatencyStats::DiagnosticsSnapshot>& snapshot) {
   if (!snapshot) return;
+  static const auto level = [] {
+    const char* value = std::getenv("FARLINK_FRAME_DIAGNOSTICS");
+    return value && std::string_view(value) == "1" ? spdlog::level::info
+                                                    : spdlog::level::debug;
+  }();
+  const auto logger = get_logger();
+  if (!logger->should_log(level)) return;
   const auto& value = *snapshot;
   for (size_t i = 0; i < value.gaps.size(); ++i) {
     const auto& gap = value.gaps[i];
     if (gap.intervals == 0 && gap.ongoing_gap_ms == 0) continue;
-    LOG_DEBUG("Video frame gaps: remote={} endpoint={} threshold_ms={} "
+    logger->log(level, "Video frame gaps: remote={} endpoint={} threshold_ms={} "
               "intervals={} interval_avg_ms={} interval_max_ms={} "
               "frame_gap_count={} frame_gap_total_ms={} frame_gap_max_ms={} "
               "ongoing_gap_ms={} window_ms={} final={} display={}",
@@ -45,7 +54,7 @@ inline void LogVideoFrameDiagnostics(
   // Stages describe events in this window, so a frame may cross a boundary.
   // Native GPU completions and actual presentations remain separate counts.
   // Drawable waits cover committed frames only, excluding nil/idle outcomes.
-  LOG_DEBUG("Video frame pipeline: remote={} display={} window_ms={} final={} "
+  logger->log(level, "Video frame pipeline: remote={} display={} window_ms={} final={} "
             "received={} accepted={} replaced={} busy={} committed={} "
             "gpu_completed={} presented={} render_ticks={} "
             "timer_late_avg_ms={} timer_late_max_ms={} "
@@ -81,7 +90,7 @@ inline void LogVideoFrameDiagnostics(
   const auto& pre_submit = pipeline.receive_to_accept;
   const auto& replaced = pipeline.pending_at_replace;
   const auto& committed = pipeline.pending_at_commit;
-  LOG_DEBUG("Video frame cadence: remote={} display={} window_ms={} final={} "
+  logger->log(level, "Video frame cadence: remote={} display={} window_ms={} final={} "
             "scheduler_ticks={} skipped_deadlines={} scheduler_late_avg_ms={} "
             "scheduler_late_max_ms={} arrival_wakeups={} wake_queue_avg_ms={} "
             "wake_queue_max_ms={} bucket_upper_ms=2,8,16,33,inf "
