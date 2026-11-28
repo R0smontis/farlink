@@ -33,6 +33,7 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   stream->set_video_settings_enabled(true);
   // Exercise the Windows toolbar, including shortcuts and privacy controls.
   stream->set_secure_attention_supported(true);
+  stream->set_keyboard_shortcut_row_visible(true);
   stream->set_privacy_visible(true);
   stream->show();
   const int top = int(stream->get_video_area_top());
@@ -77,32 +78,33 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     if (close_synchronously) stream->set_file_transfer_visible(false);
   });
   screen.Settle();
-  // New sessions start with only the logo. Reveal the toolbar through its
-  // normal gesture before testing the buttons to the right of the logo.
-  screen.Click(19, top + 19);
-  constexpr int display_x = 43, shortcut_x = 75, file_x = 203, video_x = 235;
+  const auto open_menu = [&](float row_y) {
+    stream->invoke_toggle_control_center_at(1280);
+    screen.window().dispatch_pointer_move_event(slint::LogicalPosition({1100.f, top + row_y}));
+    screen.Settle();
+  };
+  const auto open_files = [&] {
+    open_menu(231);
+    screen.Click(810, top + 295, 4);
+  };
   for (int repeat = 0; repeat < 2; ++repeat) {
-    screen.Click(display_x + 14, top + 19);
-    if (!Check(screen.Light(display_x + 5, top + 128), "Display menu must fully open without pointer movement")) return false;
-    screen.Click(display_x + 53, top + 94, 4);
-    if (!Check(selected_display == 1 && screen.Black(display_x + 5, top + 128),
+    open_menu(26);
+    screen.Click(840, top + 79, 4);
+    if (!Check(selected_display == 1 && !stream->get_control_center_open(),
                "Display selection must survive live refresh and close the menu")) return false;
-    screen.Click(shortcut_x + 14, top + 19);
-    if (!Check(screen.Light(shortcut_x + 5, top + 102), "Shortcut menu must open without pointer movement")) return false;
-    screen.Click(shortcut_x + 31, top + 94, 4);
-    if (!Check(shortcut == "Win+L" && screen.Black(shortcut_x + 5, top + 102),
+    open_menu(203);
+    screen.Click(770, top + 329, 4);
+    if (!Check(shortcut == "Win+L" && !stream->get_control_center_open(),
                "Shortcut selection must close the menu immediately")) return false;
-    screen.Click(video_x + 14, top + 19);
-    if (!Check(stream->get_video_menu_open() && screen.Light(video_x + 4, top + 210),
-               "Video settings menu must fully open without pointer movement")) return false;
-    screen.Click(video_x + 41, top + 80, 4);
-    screen.Click(900, top + 300);
-    if (!Check(!stream->get_video_menu_open() && video_changes == repeat + 1,
+    open_menu(91);
+    screen.Click(770, top + 184 + 28 * stream->get_bitrate_tiers()->row_count(), 4);
+    screen.Click(340, top + 300);
+    if (!Check(!stream->get_control_center_open() && video_changes == repeat + 1,
                "Video selection and outside dismissal must respond immediately")) return false;
   }
   if (!Check(remote_presses == 0 && remote_releases == 0 && remote_scrolls == 0,
              "Menu gestures must not be forwarded to the peer")) return false;
-  screen.Click(file_x + 14, top + 19);
+  open_files();
   const int panel_y = top + int(stream->get_video_area_height()) - 210;
   if (!Check(file_visible && screen.Light(20, panel_y + 25),
              "File progress must appear without pointer movement")) return false;
@@ -128,7 +130,7 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   if (!Check(remote_presses == 0 && remote_releases == 0,
              "Closing file progress must not send an orphan pointer release")) return false;
   close_synchronously = true;
-  screen.Click(file_x + 14, top + 19);
+  open_files();
   screen.Click(430, panel_y + 16, 4);
   if (!Check(!file_visible && screen.Black(20, panel_y + 25) && remote_releases == 0,
              "Synchronous file panel dismissal must consume its closing release")) return false;
@@ -196,12 +198,7 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   screen.Click(width / 2 + 32, settings_y + 412);
   if (!Check(!main->get_settings_open(), "Settings Cancel must close the dialog immediately")) return false;
   screen.Click(width - 38, 20);
-  screen.Click(width - 78, 86, 4);
-  if (!Check(main->get_messages_open(), "Messages must open directly from the application menu")) return false;
-  screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(!main->get_messages_open(), "Escape must dismiss Messages")) return false;
-  screen.Click(width - 38, 20);
-  screen.Click(width - 78, 132, 4);
+  screen.Click(width - 78, 98, 4);
   if (!Check(main->get_about_open(), "About must open directly from the application menu")) return false;
   screen.Key(slint::platform::key_codes::Escape);
   return Check(!main->get_about_open(), "Escape must dismiss About");
@@ -331,60 +328,6 @@ bool VerifyGalleryPopups(RenderTestPlatform& platform) {
   return Check(!wall->get_gallery_adding(), "Add dialog Cancel must respond immediately");
 }
 
-bool VerifyUpdateRecovery(RenderTestPlatform& platform) {
-  auto main = CreateMainWindow();
-  auto& screen = *platform.adapter;
-  const float width = main->get_minimum_window_width();
-  const float height = main->get_minimum_window_height();
-  main->window().set_size(slint::LogicalSize({width, height}));
-  main->set_update_available(true);
-  main->set_update_install_available(true);
-  main->set_latest_version("v2.0.0");
-  int install_requests = 0, manual_downloads = 0;
-  main->on_open_download([&] { ++install_requests; main->set_update_confirm_open(true); });
-  main->on_open_manual_download([&] { ++manual_downloads; });
-  main->show();
-  screen.Settle();
-  const float button_y = height / 2 + std::min(488.f, height - 32) / 2 - 41;
-  const float action_x = width / 2 + 161;
-  const float manual_x = action_x - 118;
-  const auto action_pixels = [&] {
-    return screen.Region(int(action_x - 40), int(button_y - 12), 80, 24);
-  };
-  const auto install_label = action_pixels();
-  main->set_update_install_failed(true);
-  main->set_update_install_status(crossdesk::ui_localization::Text(
-      crossdesk::localization::update_install_failed[0] + "\nDownload failed"));
-  screen.Settle();
-  if (!Check(action_pixels() != install_label,
-             "A failed update must visibly replace Install update with Retry update")) return false;
-  screen.Click(manual_x, button_y);
-  if (!Check(manual_downloads == 1 && install_requests == 0 && !main->get_update_confirm_open(),
-             "Manual download must remain reachable after failure without starting automatic installation")) return false;
-  screen.Click(action_x, button_y);
-  if (!Check(install_requests == 1 && main->get_update_confirm_open(),
-             "Retry must open the installation confirmation")) return false;
-  screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(!main->get_update_confirm_open(), "Retry confirmation must remain cancellable")) return false;
-  main->set_update_install_busy(true);
-  screen.Settle();
-  screen.Click(action_x, button_y);
-  screen.Click(manual_x, button_y);
-  if (!Check(install_requests == 1 && manual_downloads == 1,
-             "Recovery buttons must reject repeated clicks while an update is running")) return false;
-  main->set_update_install_busy(false);
-  main->set_update_install_available(false);
-  main->set_update_install_status(crossdesk::ui_localization::Text(
-      crossdesk::localization::update_install_failed_manual[0]));
-  // The application's primary action falls back to manual download when the
-  // current installation or signed manifest no longer supports automatic updates.
-  main->on_open_download([&] { ++manual_downloads; });
-  screen.Settle();
-  screen.Click(action_x, button_y);
-  return Check(manual_downloads == 2 && !main->get_update_confirm_open(),
-               "An unavailable automatic retry must retain the primary manual download action");
-}
-
 bool VerifyServerPanel(RenderTestPlatform& platform) {
   auto panel = crossdesk::ui::ServerWindow::create();
   auto& screen = *platform.adapter;
@@ -432,6 +375,5 @@ int main() {
   if (!VerifyGalleryPopups(*backend)) return 3;
   if (!VerifyServerPanel(*backend)) return 4;
   if (!VerifyAutostartSettings(*backend)) return 5;
-  if (!VerifyUpdateRecovery(*backend)) return 6;
   std::cout << "Slint popup rendering and local input passed.\n";
 }

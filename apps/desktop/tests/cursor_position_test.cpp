@@ -5,6 +5,7 @@
 
 #include "cursor_position.h"
 #include "display_info.h"
+#include "features/input/pointer_motion.h"
 
 namespace {
 
@@ -26,5 +27,24 @@ int main() {
           normalized_cursor.position_valid &&
           normalized_cursor.x == 0.5f && normalized_cursor.y == 0.5f,
       "cursor position should use continuous display extents");
-  return ok ? 0 : 1;
+  const auto rect = crossdesk::VideoContentRect::Fit(800, 600, 1600, 900).value();
+  const auto hotspot = rect.Local({0.75f, 0.25f});
+  const auto normalized = rect.Normalize(hotspot.x, hotspot.y);
+  crossdesk::PointerMotion local;
+  local.Align({100, 200}, {800, 600}, hotspot);
+  const auto next = local.Update({105, 194}, {800, 600}, 100);
+  crossdesk::RelativePointerMotion relative;
+  const auto entry = relative.Update({200, 100}, rect, 200);
+  const auto drag = relative.Update({240, 145}, rect, 200);
+  const auto resize = relative.Update({240, 145},
+      crossdesk::VideoContentRect::Fit(1024, 768, 1600, 900).value(), 100);
+  relative.Reset();
+  const auto reentry = relative.Update({600, 300}, rect, 100);
+  return ok && Expect(normalized && normalized->x == 0.75f && normalized->y == 0.25f &&
+                      !rect.Normalize(400, 20), "hotspot round-trip through letterboxing") &&
+         Expect(next.x == hotspot.x + 5 && next.y == hotspot.y - 6,
+                "first absolute movement resumes at the host hotspot") &&
+         Expect(entry.x == 0 && entry.y == 0 && drag.x == 0.1f && drag.y == 0.2f &&
+                resize.x == 0 && resize.y == 0 && reentry.x == 0 && reentry.y == 0,
+                "relative motion must not jump after entry, resize or leave") ? 0 : 1;
 }

@@ -214,7 +214,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   // cursor, so the next relative burst must resync from it. Clicks and wheel
   // events do not move the cursor, and the anchor refresh below keeps them
   // consistent with the tracked position instead.
-  if (remote_action.m.flag == MouseFlag::move) {
+  if (remote_action.m.flag == MouseFlag::move || remote_action.m.position == MousePosition::absolute) {
     relative_mode_active_ = false;
     relative_anchor_valid_ = false;
   }
@@ -240,7 +240,8 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   CGPoint mouse_point = CGPointMake(mouse_pos_x, mouse_pos_y);
   double effective_pos_x = mouse_pos_x;
   double effective_pos_y = mouse_pos_y;
-  if (relative_mode_active_) {
+  if (remote_action.m.position == MousePosition::current ||
+      (remote_action.m.position == MousePosition::legacy && relative_mode_active_)) {
     // Inside a relative burst CGEventGetLocation still returns the
     // pre-burst position, so a click positioned there would yank the cursor
     // backwards. The tracked anchor is authoritative while it is valid and
@@ -248,7 +249,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     // fallback for clicks arriving after the stream went idle.
     bool anchored = false;
     const auto now = std::chrono::steady_clock::now();
-    if (relative_anchor_valid_ &&
+    if (relative_mode_active_ && relative_anchor_valid_ &&
         now - relative_anchor_time_ < kRelativeAnchorMaxAge) {
       effective_pos_x = relative_anchor_x_;
       effective_pos_y = relative_anchor_y_;
@@ -258,6 +259,8 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       CFRelease(cursor);
       effective_pos_x = current.x;
       effective_pos_y = current.y;
+    } else {
+      return -1;
     }
     mouse_point = CGPointMake(effective_pos_x, effective_pos_y);
     if (anchored) {

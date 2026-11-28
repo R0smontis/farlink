@@ -28,8 +28,6 @@ extension View {
 
 enum HomeDestination: Hashable {
     case settings
-    case announcements
-    case announcement(AnnouncementSelection)
 }
 
 struct ContentView: View {
@@ -46,17 +44,10 @@ struct ContentView: View {
                     ConnectionHomeView(session: session)
                         .navigationTitle("")
                         .navigationBarTitleDisplayMode(.inline)
-                        // Keep inbox and detail in the same value-based stack.
-                        // Mixing an isPresented inbox with a value-based detail
-                        // can reinsert the inbox above the detail on updates.
                         .navigationDestination(for: HomeDestination.self) { destination in
                             switch destination {
                             case .settings:
                                 ServerSettingsView(session: session)
-                            case .announcements:
-                                AnnouncementInboxView(session: session, inbox: session.announcements)
-                            case .announcement(let selection):
-                                AnnouncementDetailView(inbox: session.announcements, selection: selection)
                             }
                         }
                 }
@@ -66,7 +57,6 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: session.sessionVisible)
-        .environmentObject(session.appUpdates)
         .preferredColorScheme(session.sessionVisible ? .dark : .light)
         .sheet(isPresented: Binding(
             get: { session.privacyNoticeVisible },
@@ -184,7 +174,6 @@ private struct KeyboardDismissTapView: UIViewRepresentable {
 }
 
 private struct ConnectionHomeView: View {
-    @EnvironmentObject private var appUpdates: AppUpdateChecker
     @ObservedObject var session: RemoteSessionModel
     @FocusState private var remoteIDFocused: Bool
     @State private var passwordPromptVisible = false
@@ -359,13 +348,6 @@ private struct ConnectionHomeView: View {
                 .accessibilityHint(NSLocalizedString("打开隐私政策", comment: ""))
             }
         }
-        ToolbarItem(placement: announcementPlacement) {
-            NavigationLink(value: HomeDestination.announcements) {
-                AnnouncementBadge(inbox: session.announcements)
-            }
-            .foregroundStyle(.primary)
-            .disabled(session.isConnecting)
-        }
         ToolbarItem(placement: .navigationBarTrailing) {
             NavigationLink(value: HomeDestination.settings) {
                 Image(systemName: "gearshape")
@@ -374,27 +356,11 @@ private struct ConnectionHomeView: View {
                     .background(Color(.secondarySystemGroupedBackground),
                                 in: RoundedRectangle(cornerRadius: 10,
                                                      style: .continuous))
-                    .overlay(alignment: .topTrailing) {
-                        if appUpdates.updateAvailable {
-                            Text("!")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 16, height: 16)
-                                .background(.red, in: Circle())
-                                .offset(x: 5, y: -3)
-                                .accessibilityHidden(true)
-                        }
-                    }
             }
             .foregroundStyle(.primary)
             .disabled(session.isConnecting)
-            .accessibilityLabel(appUpdates.updateAvailable ? NSLocalizedString("设置，有新版本", comment: "") : NSLocalizedString("设置", comment: ""))
+            .accessibilityLabel(NSLocalizedString("设置", comment: ""))
         }
-    }
-
-    private var announcementPlacement: ToolbarItemPlacement {
-        if #available(iOS 27.0, *) { return .topBarPinnedTrailing }
-        return .navigationBarTrailing
     }
 
     private var signalStatusBadge: some View {
@@ -1008,7 +974,6 @@ private struct DevicePairingView: View {
 }
 
 private struct ServerSettingsView: View {
-    @EnvironmentObject private var appUpdates: AppUpdateChecker
     @ObservedObject var session: RemoteSessionModel
     @State private var serverConfigurationExpanded = false
     @State private var usesCustomServer: Bool
@@ -1111,18 +1076,11 @@ private struct ServerSettingsView: View {
             }
             Section {
                 NavigationLink {
-                    ThirdPartyLicensesView(session: session)
+                    ThirdPartyLicensesView()
                 } label: {
-                    HStack {
-                        Text(NSLocalizedString("关于", comment: ""))
-                        Spacer()
-                        if appUpdates.updateAvailable {
-                            Text(NSLocalizedString("新版本", comment: "")).foregroundStyle(.secondary)
-                            UpdateDot()
-                        }
-                    }
+                    Text(NSLocalizedString("关于", comment: ""))
                 }
-                .accessibilityLabel(appUpdates.updateAvailable ? NSLocalizedString("关于，有新版本", comment: "") : NSLocalizedString("关于", comment: ""))
+                .accessibilityLabel(NSLocalizedString("关于", comment: ""))
             }
         }
         .readableContentWidth()

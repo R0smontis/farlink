@@ -45,13 +45,13 @@ Wayland 画面捕获依赖启用了 Wayland 支持的构建、宿主系统 PipeW
 
 ## Windows 锁屏后无法操作
 
-在被控电脑检查 CrossDesk Service 是否安装、是否运行，并保持 CrossDesk 客户端运行。便携版可在“设置 → 锁屏控制服务”安装。服务状态检查命令见 [Windows 服务说明](../README_ZH.md#windows-service)。
+在被控电脑检查 CrossDesk Service 是否安装、是否运行，并保持 CrossDesk 客户端运行。安装版和便携版均可在“设置 → 锁屏控制服务”中按需安装该服务。服务状态检查命令见 [Windows 服务说明](../README_ZH.md#windows-service)。
 
 “断开连接后自动锁屏”可用不代表锁屏控制服务可用：锁屏由客户端调用系统功能，输入登录密码则需要服务。若 Android 手机能看到登录界面但输入法无法输入，可在远程键盘中切换到 **电脑键盘**，对比数字、字母与回车是否有效；反馈时注明两端版本、安装版或便携版，以及两种键盘的表现。
 
 若电脑键盘可用而手机系统输入法不可用，请用完整 Windows 安装包更新被控电脑，使客户端、服务和会话辅助程序来自同一版本。只更新手机端或替换 `CrossDesk.exe` 可能仍使用旧服务。
 
-若日志出现 `Secure desktop text injection failed: error=unknown_command`，通常表示服务与主程序版本不匹配。安装版请用完整安装包修复；自行部署构建的用户按 [Windows 服务更新步骤](USER_GUIDE.md#windows-service-development-update) 更新服务后重连。
+若日志出现 `Secure desktop text injection failed: error=unknown_command`，通常表示服务与主程序版本不匹配。安装版请先运行完整安装包更新文件，再在提示窗口或“设置 → 锁屏控制服务”中重新安装该服务；自行部署构建的用户按 [Windows 服务更新步骤](USER_GUIDE.md#windows-service-development-update) 更新服务后重连。
 
 ## 移动端连接后没有进入隐私屏
 
@@ -65,7 +65,7 @@ CrossDesk 会自动选择可用的采集方式，并尝试使用随 Windows 安�
 
 无人值守模式会优先恢复已记录的显示分辨率，没有记录时使用 1920×1080。驱动不可用时，仍可能进入系统提供的兼容画面，分辨率和帧率会降低。接入真实显示器后重新连接，也可以检查是否恢复正常画面。
 
-安装包附带的驱动位于 `usbmmidd_v2`，许可文件随包提供。卸载安装版会移除由 CrossDesk 安装的驱动，原先为其他软件安装的驱动保持不动。便携版需要手动移除时，可在设备管理器中卸载“USB Mobile Monitor Virtual Display”。
+安装包只附带驱动文件（位于 `usbmmidd_v2`，许可文件随包提供），安装阶段不会安装虚拟显示器驱动。需要时由应用按现有流程处理；卸载 Farlink 不会移除已安装的驱动。如不再需要，可在设备管理器中卸载“USB Mobile Monitor Virtual Display”。
 
 ## 修改密码后连接失败
 
@@ -107,11 +107,11 @@ CrossDesk 会自动选择可用的采集方式，并尝试使用随 Windows 安�
 | Black screen / no input on macOS | Grant Screen Recording and Accessibility, then reopen the app. Release updates with compatible signing identities normally retain permissions. For migration or stale grants, see [macOS permission repair](#repair-macos-permissions). |
 | No capture on Linux Wayland | Check the Wayland build option, host PipeWire 0.3, and desktop portal permission. Compare with an X11 session. See [Linux build instructions](BUILD_EN.md#linux). |
 | Linux host has no monitor or graphical session | Start CrossDesk normally to automatically discover and select your existing desktop, preserving its Dock and apps; no display number is needed. A bare Xvfb shows only CrossDesk on a black background; use an existing session or install Xfce and specify `--headless-session startxfce4`. See [Linux headless operation](HEADLESS_EN.md). |
-| Cannot control a Windows lock screen | Install/start CrossDesk Service and keep the host client running. See [service commands](../README.md#windows-service). |
+| Cannot control a Windows lock screen | Install/start the lock-screen service from the app prompt or **Settings → Lock Screen Service**, and keep the host client running. See [service commands](../README.md#windows-service). |
 | Android can connect but cannot type a Windows login password | Locking on disconnect does not verify service availability. Check CrossDesk Service, then compare the phone IME with **Computer keyboard** in the remote keyboard panel. Include both client versions, installer/portable edition, and both keyboard results in the report. |
 | Privacy screen does not activate for a mobile connection | Use **Privacy screen** in the native mobile floating menu. Update both clients if the entry is missing. Automatic activation also requires the host setting and a supported user desktop; older or Web controllers connected at the same time may prevent it. Locking on disconnect is separate. |
 | Windows host has no monitor attached | CrossDesk automatically selects a capture method and tries the bundled virtual display. Check that CrossDesk Service is installed and running. Unattended mode prefers a saved resolution, otherwise 1920×1080. If the driver is unavailable, resolution and frame rate may be limited. Reconnect after attaching a physical monitor to check recovery. |
-| Removing the bundled virtual display driver | The installer removes a driver installed by CrossDesk. For a portable build, uninstall “USB Mobile Monitor Virtual Display” in Device Manager when it is no longer needed. |
+| Removing the bundled virtual display driver | The installer ships the driver files but does not install the driver. Uninstalling Farlink does not remove a driver installed later; uninstall “USB Mobile Monitor Virtual Display” in Device Manager when it is no longer needed. |
 | Saved password no longer works | Use six case-sensitive ASCII letters or digits. ID password changes require a server connection; wait for confirmation. Direct IP has a separate password that applies immediately after a successful change. Enter the new password on the controller. |
 | Correct password but device is not trusted | Copy the controller’s pairing information, add it to the host’s trusted list, and compare fingerprints. Mobile: Settings → This device’s pairing info. Older clients and the current terminal CLI do not support this restriction. |
 | Cannot find received files | Desktop: Settings → File Save Path. iOS: share from `Documents/Received`. Android / HarmonyOS: use the save/export action. Export Android files before disconnecting, as its temporary received files are cleared when the session ends. |

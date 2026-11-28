@@ -86,7 +86,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
     }
     return impl_->Start(show_cursor);
   }
-  int SetCursorCapture(bool enabled) {
+  int SetCursorCapture(bool enabled) override {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
     const int ret = impl_->Stop();

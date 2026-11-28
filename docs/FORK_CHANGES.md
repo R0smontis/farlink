@@ -2,7 +2,7 @@
 
 **Farlink** is a modified version of **CrossDesk** (<https://github.com/kunkundi/crossdesk>),
 forked at upstream base commit `0551055` (`[fix] migrate legacy autostart settings on upgrade, refs #242`).
-Fork modification date range: **2026-11-25 – 2026-11-28**.
+Fork modification date range: **2026-11-25 – 2026-11-29**.
 
 This file is the prominent notice of modification required by the GNU General Public
 License v3 §5(a) (and, for the bundled `deps/submodules/minirtc`, the GNU Lesser General
@@ -13,6 +13,17 @@ repository (fork commits are prefixed `[feat]` / `[fix]` / `[chore]` / `[test]`)
 
 The bundled media library `deps/submodules/minirtc` is itself a modified version of
 <https://github.com/kunkundi/minirtc>; see `deps/submodules/minirtc/docs/FORK_CHANGES.md`.
+
+## Desktop distribution and recent connections
+
+- Release notes live on GitHub. The clients no longer download an announcement catalog or open a release bulletin after installation.
+- IP mode now shows saved device cards below Recent Connections. The discovered hostnames and addresses beside the heading have been removed.
+- Windows setup installs under `%LOCALAPPDATA%\Programs\Farlink` with a stable Inno Setup AppId, a Start menu shortcut, an optional desktop shortcut and a current-user uninstall entry. Upgrades and uninstall preserve `data`, `logs` and older versioned folders. Service registration and driver installation are separate steps.
+
+## Desktop session controls
+
+- Controllers and compatible hosts negotiate Smart, Controller or Host Mouse while the stream runs. Relative clicks preserve the host cursor position.
+- The control center offers a live receive-side stall compensation switch, per-device Windows/macOS keyboard settings, a lockable network overlay, and a local zoom and pan mode with remote input disabled.
 
 ## Stream scheduling and statistics
 
@@ -31,15 +42,16 @@ A dedicated wave on 2026-11-28 removed all upstream operational wiring:
 - **Upstream self-update channel removed** — the `updater/` and `version_checker/`
   source trees, the `crossdesk_updater` xmake target, the `CROSSDESK_ENABLE_UPDATER`
   and `CROSSDESK_UPDATE_PUBLIC_KEY` options, the slint update UI (check/install/retry
-  dialogs, about-panel banner, menu badges), and the NSIS unattended-upgrade path were
-  deleted. No configuration reaches `version.crossdesk.cn` or `downloads.crossdesk.cn`.
+  dialogs, about-panel banner, menu badges), and the legacy NSIS installer and
+  unattended-upgrade path were deleted. No configuration reaches
+  `version.crossdesk.cn` or `downloads.crossdesk.cn`.
   Mobile update checks (Android/iOS/HarmonyOS) no longer perform network requests.
 - **Default signalling server emptied** — fresh profiles no longer register with
   upstream's `api.crossdesk.cn:9099`. The fork operates no infrastructure; users
   configure a self-hosted server in Settings or use serverless LAN direct connect.
 - **Product naming unified to Farlink** — binaries, xmake targets (`farlink`,
   `farlink_service`, …), the Windows service (`FarlinkService`) with its pipes,
-  kernel objects and registry keys, packaging (NSIS/deb/pkg), XDG ids, log file
+  kernel objects and registry keys, packaging (Windows installer, deb/pkg), XDG ids, log file
   names, OS-visible strings and the automation protocol token are renamed.
   Internal identifiers (`namespace crossdesk`, datachannel wire tokens) are
   unchanged; upstream copyright attribution is retained throughout.
@@ -82,11 +94,7 @@ The fork extends upstream CrossDesk across these independent areas:
   inter-presentation gap), a non-interactive `--lan-connect` direct-connect entry that keeps
   the password out of the command line, and hardware encoder priming in the bundled minirtc
   (see its own `docs/FORK_CHANGES.md`).
-- **Zero-config LAN auto-discovery (D7b)** — the host and controller discover each other
-  on the local network without manual address entry, using a cross-platform UDP broadcast
-  / multicast beacon-and-listen exchange (`network/lan/lan_discovery`). Discovered peers
-  surface in the main window for one-click connect. Implemented in the portable LAN layer
-  with Windows (`Ws2_32`/`Iphlpapi`) and POSIX backends.
+- **LAN discovery (D7b)** uses UDP broadcasts and multicast beacons in the portable LAN layer (`network/lan/lan_discovery`) with Windows (`Ws2_32`/`Iphlpapi`) and POSIX backends.
 - **4 MiB UDP socket buffers (D7a)** — the bundled minirtc's libnice is patched to request
   4 MiB UDP send/receive buffers (best-effort, clamped by the OS ceiling), reducing
   kernel-level packet drops on high-bitrate high-frame-rate sessions.

@@ -336,6 +336,11 @@ bool PlatformKeyboardCapturer::HandleKeyboardInput(
   const bool release_local = !is_down && local_keys_down_[key_code];
   if (!is_down) local_keys_down_[key_code] = false;
   ForwardKey(key_code, is_down, keyboard.scanCode, extended);
+  if (shortcut_mode_ == ShortcutMode::kPreferLocal) {
+    // The peer still receives the copy above, but Windows also processes the
+    // key so local system chords keep working on the controller.
+    return false;
+  }
   return !release_local;
 }
 

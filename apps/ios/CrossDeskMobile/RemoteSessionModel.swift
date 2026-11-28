@@ -381,23 +381,14 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     @Published private(set) var recentConnectionPresence: [String: Bool] = [:]
     @Published private(set) var deviceOfflineAlertVisible = false
     @Published private(set) var connectionFailureMessage: String?
-    @Published private(set) var remoteUpdateMessage: String?
     @Published private(set) var remotePlatform: RemoteHostPlatform = .unknown
 
     let bridge = CrossDeskRTCBridge()
     let pictureInPicture = RemotePictureInPicture()
-    let announcements = AnnouncementInbox()
-    let appUpdates = AppUpdateChecker()
-    private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
     private var activeRemoteID = ""
     private var resolutionPreferenceKey = ""
-    private var remoteAppVersion = ""
     private var remoteHostInfoReceived = false
-    private var remoteVersionCheckAttempted = false
-    private var remoteVersionCheckGeneration = UUID()
-    private var remoteVersionCheckTask: URLSessionDataTask?
-    private static let remoteUpdateNotice = NSLocalizedString("被控端版本过低，请升级到最新版本。", comment: "")
     private var pendingRememberPassword = false
     private var connectionRecorded = false
     private var shouldCaptureThumbnail = false
@@ -454,9 +445,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         pictureInPicture.failed = { [weak self] in
             self?.controlStatus = NSLocalizedString("画中画未能开启，请保持应用在前台后重试。", comment: "")
         }
-        announcements.send = { [weak bridge] data, requestID in
-            bridge?.sendAnnouncementRequest(data, requestID: requestID)
-        }
         if !savesConnectionThumbnails { clearConnectionThumbnails() }
         if hasNetworkConsent { configureBridge() }
     }
@@ -464,7 +452,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     deinit {
         privacyTimer?.invalidate()
         presenceTimer?.invalidate()
-        remoteVersionCheckTask?.cancel()
     }
 
     var privacyNoticeVisible: Bool { privacyNotice.isVisible }
@@ -472,19 +459,14 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func applicationDidBecomeActive() {
         privacyClock = ProcessInfo.processInfo.systemUptime
         privacyScreen.tick(at: privacyClock)
-        appIsActive = true
         AppOrientation.resume()
         pictureInPicture.didBecomeActive()
-        appUpdates.setEnabled(hasNetworkConsent)
         privacyNotice.didBecomeActive(hasNetworkConsent: hasNetworkConsent)
         refreshRecentConnectionPresenceAfterForeground()
-        refreshAnnouncements()
         resumeVideoAfterForeground()
     }
 
     func applicationDidEnterBackground() {
-        appIsActive = false
-        appUpdates.setEnabled(false)
         privacyNotice.didEnterBackground()
         suspendVideoForBackground()
         suspendPresenceMonitoring()
@@ -501,7 +483,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func acceptNetworkConsent() {
         privacyPreferences.setNetworkConsent(true)
         hasNetworkConsent = true
-        appUpdates.setEnabled(appIsActive)
         privacyNotice.dismiss()
         configureBridge()
     }
@@ -514,7 +495,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func revokeNetworkConsent() {
         privacyPreferences.setNetworkConsent(false)
         hasNetworkConsent = false
-        appUpdates.setEnabled(false)
         signalConnected = false
         stopPresenceMonitoring()
         invalidatePresence()
@@ -522,7 +502,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         // disconnect() only closes the remote session. Consent withdrawal must
         // also destroy the persistent signaling peer and its reconnect loop.
         bridge.stopNetworking()
-        announcements.reset()
         bridgeConfiguration = nil
         localIdentity = ""
         signalStatus = NSLocalizedString("等待隐私授权", comment: ""); signalHasError = false
@@ -575,7 +554,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             bridgeConfiguration = configuration
             signalConnected = false
             localIdentity = ""
-            announcements.reset()
             signalStatus = NSLocalizedString("正在连接信令服务", comment: ""); signalHasError = false
             stopPresenceMonitoring()
             invalidatePresence()
@@ -752,7 +730,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         connectionStatus = NSLocalizedString("未连接", comment: "")
         audioPlayer.endSession()
         AppOrientation.endSession()
-        appUpdates.checkIfNeeded()
     }
 
     func retry() {
@@ -762,35 +739,12 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         connect()
     }
 
-    func dismissRemoteUpdate() {
-        remoteUpdateMessage = nil
-    }
-
     private func resetRemoteHostInfo() {
         remoteServiceAvailable = false
-        remoteVersionCheckTask?.cancel()
-        remoteVersionCheckTask = nil
-        remoteVersionCheckGeneration = UUID()
-        remoteVersionCheckAttempted = false
-        remoteAppVersion = ""
         remotePlatform = .unknown
         supportsTextInput = false
         keyboardInputStatus = ""
         remoteHostInfoReceived = false
-        remoteUpdateMessage = nil
-    }
-
-    private func checkRemoteVersionIfNeeded() {
-        guard hasNetworkConsent, isConnected, remoteHostInfoReceived,
-              !remoteVersionCheckAttempted else { return }
-        remoteVersionCheckAttempted = true
-        if remoteAppVersion.isEmpty {
-            remoteUpdateMessage = Self.remoteUpdateNotice
-            return
-        }
-        // This fork has no update service: the upstream release manifest is never
-        // contacted. A peer running a newer build is not something the fork can
-        // act on, so no remote-update notice is produced either.
     }
 
     func savedPassword(for remoteID: String) -> String {
@@ -1271,7 +1225,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
                    didChange state: CrossDeskSignalState) {
         guard hasNetworkConsent else { return }
         signalConnected = state.rawValue == 1
-        announcements.setConnected(signalConnected)
         invalidatePresence()
         switch state.rawValue {
         case 0: signalStatus = NSLocalizedString("正在连接信令服务", comment: ""); signalHasError = false
@@ -1316,7 +1269,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             sessionVisible = true
             pictureInPicture.beginSession()
             if videoSettings.requestID == 0 { updateVideoSettings() }
-            checkRemoteVersionIfNeeded()
             recordSuccessfulConnectionIfNeeded()
             audioPlayer.setEnabled(audioEnabled)
             bridge.setAudioEnabled(audioEnabled)
@@ -1350,36 +1302,10 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func rtcBridge(_ bridge: CrossDeskRTCBridge, didProvisionIdentity identity: String) {
         guard hasNetworkConsent else { return }
         localIdentity = identity.split(separator: "@").first.map(String.init) ?? identity
-        if let configuration = bridgeConfiguration {
-            announcements.configure(host: configuration.host, port: configuration.signalPort,
-                                    deviceID: localIdentity)
-        }
         refreshRecentConnectionPresence()
         if let pendingPresenceRemoteID {
             requestPresenceProbe(pendingPresenceRemoteID)
         }
-    }
-
-    var announcementsConnected: Bool { hasNetworkConsent && signalConnected }
-
-    func refreshAnnouncements() {
-        guard announcementsConnected else { return }
-        announcements.refresh()
-    }
-
-    func rtcBridge(_ bridge: CrossDeskRTCBridge, didReceiveAnnouncementMessage message: Data) {
-        guard announcementsConnected else { return }
-        let object = (try? JSONSerialization.jsonObject(with: message)) as? [String: Any]
-        if object?["type"] as? String == "announcements_changed" {
-            announcements.catalogChanged(resetPages: object?["reset_pages"] as? Bool == true)
-        } else {
-            announcements.receive(message)
-        }
-    }
-
-    func rtcBridge(_ bridge: CrossDeskRTCBridge, didFailAnnouncementRequest requestID: String) {
-        guard hasNetworkConsent else { return }
-        announcements.failed(requestID: requestID)
     }
 
     func rtcBridge(_ bridge: CrossDeskRTCBridge,
@@ -1462,9 +1388,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             updateVideoSettings()
         }
         remoteHostInfoReceived = true
-        remoteAppVersion = appVersion
         remotePlatform = RemoteHostPlatform(rawValue: platform) ?? .unknown
-        checkRemoteVersionIfNeeded()
         updateActiveConnectionHostInfo(hostName)
         let names = remoteDisplayNames.enumerated().map { index, displayName in
             let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)

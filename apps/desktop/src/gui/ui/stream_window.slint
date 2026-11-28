@@ -21,6 +21,12 @@ export struct NetworkStatsRow {
     loss-rate: string,
 }
 
+export struct ViewingTransform {
+    zoom: float,
+    pan-x: length,
+    pan-y: length,
+}
+
 export struct BitrateTierEntry {
     name: string,
     mbps: int,
@@ -32,9 +38,6 @@ export global StreamStrings {
     in-out property <string> window-maximize: "Maximize";
     in-out property <string> window-restore: "Restore window";
     in-out property <string> window-close: "Close window";
-    in-out property <string> remote-update-title: "Remote update recommended";
-    in-out property <string> remote-update: "Update the remote device to the latest version for improved features and performance.";
-    in-out property <string> remote-update-dismiss: "Got it";
     in-out property <string> settings: "Settings";
     in-out property <string> mouse-sensitivity: "Pointer sensitivity";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
@@ -293,6 +296,7 @@ component CcSliderRow inherits Rectangle {
     in property <string> left-glyph: "";
     in property <float> minimum: 0;
     in property <float> maximum: 100;
+    in property <bool> enabled: true;
     in-out property <float> value: 100;
     callback edited(float);
     callback committed(float);
@@ -322,7 +326,7 @@ component CcSliderRow inherits Rectangle {
         x: root.left-glyph != "" ? 34px : 12px;
         y: 0px; width: 64px; height: parent.height;
         text: root.label;
-        font-size: 12px; color: CcTheme.text;
+        font-size: 12px; color: root.enabled ? CcTheme.text : CcTheme.muted;
         vertical-alignment: center; overflow: elide;
     }
 
@@ -358,7 +362,8 @@ component CcSliderRow inherits Rectangle {
             border-width: 1px; border-color: #c7c7cc;
         }
         slider-touch := TouchArea {
-            mouse-cursor: MouseCursor.pointer;
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
             function apply-at(mx: length) {
                 let r = clamp(mx / max(1px, parent.width), 0, 1);
                 let v = round(root.minimum + r * (root.maximum - root.minimum));
@@ -445,22 +450,58 @@ export component StreamWindow inherits Window {
     changed service-warning => {
         if root.service-warning == "" { root.service-warning-expired = false; }
     }
-    in property <bool> remote-update-visible: false;
     in property <bool> privacy-unlock-visible: false;
     in property <bool> privacy-can-lock: false;
-    out property <bool> modal-visible: root.remote-update-visible || root.privacy-unlock-visible
+    out property <bool> modal-visible: root.privacy-unlock-visible
         || root.bitrate-editor-open || root.network-settings-open;
     callback dismiss-privacy-unlock;
     callback lock-privacy;
-    callback dismiss-remote-update;
 
     in property <[string]> displays;
     in-out property <int> selected-display: 0;
     in property <bool> mouse-control-enabled: true;
+    in property <float> frame-aspect: 1;
+    private property <float> view-zoom: 1;
+    private property <length> view-pan-x;
+    private property <length> view-pan-y;
+    private property <length> fit-width: min(video.width, video.height * root.frame-aspect);
+    private property <length> fit-height: min(video.height, video.width / max(0.001, root.frame-aspect));
+    private property <length> pan-limit-x: max(0px, (root.fit-width * root.view-zoom - video.width) / 2);
+    private property <length> pan-limit-y: max(0px, (root.fit-height * root.view-zoom - video.height) / 2);
+    out property <ViewingTransform> viewing-transform: {
+        zoom: root.mouse-control-enabled ? 1 : root.view-zoom,
+        pan-x: root.mouse-control-enabled ? 0px : clamp(root.view-pan-x, -root.pan-limit-x, root.pan-limit-x),
+        pan-y: root.mouse-control-enabled ? 0px : clamp(root.view-pan-y, -root.pan-limit-y, root.pan-limit-y),
+    };
+    callback viewing-transform-changed;
+    changed viewing-transform => { root.viewing-transform-changed(); }
+    function zoom-at(factor: float, x: length, y: length) {
+        let before = root.viewing-transform;
+        let zoom = clamp(factor, 1, 4);
+        let ratio = zoom / before.zoom;
+        root.view-zoom = zoom;
+        root.view-pan-x = before.pan-x * ratio + (x - video.width / 2) * (1 - ratio);
+        root.view-pan-y = before.pan-y * ratio + (y - video.height / 2) * (1 - ratio);
+    }
+    function reset-view() {
+        root.view-zoom = 1;
+        root.view-pan-x = 0px;
+        root.view-pan-y = 0px;
+    }
     in property <bool> game-mouse-available: false;
     in property <bool> game-mouse-active: false;
     callback toggle-game-mouse;
     callback release-pointer;
+    // Cursor mode: 0 = smart, 1 = controller-side cursor, 2 = host-side cursor.
+    // Game mouse is an independent toggle and never encoded here. Old peers
+    // that cannot switch modes report cursor-mode-supported = false; the UI
+    // then keeps the effective smart mode and hides the explicit choices.
+    in property <int> cursor-mode-index: 0;
+    in property <bool> cursor-mode-supported: true;
+    // Transient mouse-mode status (pending switch, capture constraints, save or
+    // send errors). Empty hides the row; it never changes the selection.
+    in property <string> cursor-mode-status: "";
+    callback choose-cursor-mode(int);
 
     private property <bool> game-mouse-notice-expired: false;
     changed game-mouse-active => {
@@ -535,6 +576,9 @@ export component StreamWindow inherits Window {
     callback toggle-host-lock-on-disconnect(bool);
     in property <bool> force-relay-enabled: false;
     callback toggle-force-relay(bool);
+    in property <bool> gap-compensation-enabled: true;
+    callback toggle-gap-compensation(bool);
+    in property <string> gap-compensation-error;
 
     // Display fit mode: false = adaptive fit, true = actual size 1:1.
     in-out property <bool> window-scale-actual: false;
@@ -546,7 +590,9 @@ export component StreamWindow inherits Window {
     callback export-diagnostics;
     in property <bool> keyboard-shortcut-row-visible: false;
     in property <int> keyboard-shortcut-index: 0;
+    in property <bool> keyboard-ctrl-cmd-swap: false;
     callback choose-keyboard-shortcut(int);
+    callback choose-keyboard-ctrl-cmd-swap(bool);
     callback save-input-sensitivity(int, int);
     function commit-input-sensitivity() {
         root.save-input-sensitivity(round(root.mouse-sensitivity-percent), round(root.wheel-sensitivity-percent));
@@ -610,6 +656,18 @@ export component StreamWindow inherits Window {
     in-out property <bool> overlay-show-resolution-tier: true;
     in-out property <bool> overlay-show-codec: false;
     in-out property <bool> overlay-show-endpoints: false;
+    // Edit state. Locked (the default, including legacy profiles that never
+    // stored the flag) keeps the card display-only: it owns no local pointer
+    // input, so drags, clicks and wheels reach the remote video underneath.
+    in-out property <bool> overlay-editable: false;
+    // Rendered overlay rect inside the video area. It differs from the stored
+    // width/height when the window is smaller than the desired card size.
+    // Exposed so window-level hit tests and UI checks use the same numbers the
+    // card actually renders with.
+    out property <length> overlay-area-x: root.overlay-x;
+    out property <length> overlay-area-y: root.overlay-y;
+    out property <length> overlay-area-width: root.overlay-render-width;
+    out property <length> overlay-area-height: root.overlay-render-height;
     in-out property <bool> network-settings-open: false;
     callback save-network-overlay-config;
     callback reset-network-overlay-config;
@@ -677,12 +735,58 @@ export component StreamWindow inherits Window {
     private property <length> overlay-resize-start-h: 186px;
     private property <length> overlay-resize-start-mx: 0px;
     private property <length> overlay-resize-start-my: 0px;
+    // The persisted size is the user's choice; the rendered size additionally
+    // fits the live video area so shrinking the window can never leave the
+    // card hanging off-screen. Position and drag/resize math all use the
+    // rendered size, so the two never disagree.
+    private property <length> overlay-render-width:
+        max(24px, min(root.overlay-width, video.width - 8px));
+    private property <length> overlay-render-height:
+        max(24px, min(root.overlay-height, video.height - 8px));
+    private property <length> overlay-max-x: max(4px, video.width - root.overlay-render-width - 4px);
+    private property <length> overlay-max-y: max(4px, video.height - root.overlay-render-height - 4px);
     private property <length> overlay-x:
-        clamp(root.overlay-x-ratio * max(1px, video.width - root.overlay-width),
-              4px, max(4px, video.width - root.overlay-width - 4px));
+        clamp(root.overlay-x-ratio * max(1px, video.width - root.overlay-render-width),
+              4px, root.overlay-max-x);
     private property <length> overlay-y:
-        clamp(root.overlay-y-ratio * max(1px, video.height - root.overlay-height),
-              4px, max(4px, video.height - root.overlay-height - 4px));
+        clamp(root.overlay-y-ratio * max(1px, video.height - root.overlay-render-height),
+              4px, root.overlay-max-y);
+    pure function overlay-ratio-x(x: length) -> float {
+        return x / max(1px, video.width - root.overlay-render-width);
+    }
+    pure function overlay-ratio-y(y: length) -> float {
+        return y / max(1px, video.height - root.overlay-render-height);
+    }
+    function move-overlay-to(x: length, y: length) {
+        // Skip writes when clamping leaves the card in place: a drag inside a
+        // viewport too small to move the card must not rewrite (and skew) the
+        // persisted ratio that applies once the window grows again.
+        let nx = clamp(x, 4px, root.overlay-max-x);
+        let ny = clamp(y, 4px, root.overlay-max-y);
+        if nx != root.overlay-x {
+            root.overlay-x-ratio = root.overlay-ratio-x(nx);
+        }
+        if ny != root.overlay-y {
+            root.overlay-y-ratio = root.overlay-ratio-y(ny);
+        }
+    }
+    // Resize around the current top-left anchor, then clamp that anchor into
+    // the post-resize viewport. Without the second step a width increase at the
+    // right edge would push the card past the video area.
+    function set-overlay-size(w: length, h: length) {
+        let old-x = root.overlay-x;
+        let old-y = root.overlay-y;
+        root.overlay-width = w;
+        root.overlay-height = h;
+        root.overlay-x-ratio = root.overlay-ratio-x(clamp(old-x, 4px, root.overlay-max-x));
+        root.overlay-y-ratio = root.overlay-ratio-y(clamp(old-y, 4px, root.overlay-max-y));
+    }
+    changed overlay-editable => {
+        if !root.overlay-editable {
+            root.overlay-dragging = false;
+            root.overlay-resizing = false;
+        }
+    }
 
     in property <bool> file-transfer-visible: false;
     in property <[FileTransferEntry]> file-transfers;
@@ -710,6 +814,7 @@ export component StreamWindow inherits Window {
     callback toggle-maximize-stream-window;
     callback close-stream-window;
     callback pointer-input(PointerEventButton, PointerEventKind, length, length);
+    callback pointer-left-video;
     callback scroll-input(length, length, length, length);
     callback key-input(string, bool, bool, bool, bool, bool);
     callback keyboard-focus-changed(bool);
@@ -721,7 +826,7 @@ export component StreamWindow inherits Window {
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
     }
-    changed selected-display => { root.cc-submenu = -1; root.cc-sub3 = 0; }
+    changed selected-display => { root.cc-submenu = -1; root.cc-sub3 = 0; root.reset-view(); }
     changed fullscreen-enabled => {
         root.control-center-open = false;
     }
@@ -740,6 +845,17 @@ export component StreamWindow inherits Window {
         root.control-center-open = false;
         root.cc-submenu = -1;
         root.cc-sub3 = 0;
+    }
+
+    // The cross-OS keyboard rows are only offered for a live Windows<->macOS
+    // pair with control. When support goes away (platform change, disconnect,
+    // or entering view-only) close the open control center instead of leaving
+    // a stale flyout targeting a peer that no longer accepts those commands.
+    changed secure-attention-supported => {
+        if !root.secure-attention-supported { root.close-control-menus(); }
+    }
+    changed keyboard-shortcut-row-visible => {
+        if !root.keyboard-shortcut-row-visible { root.close-control-menus(); }
     }
 
     function cancel-remote-pointer() {
@@ -846,6 +962,7 @@ export component StreamWindow inherits Window {
     }
     changed mouse-control-enabled => {
         if !root.mouse-control-enabled { root.cancel-remote-pointer(); }
+        root.reset-view();
     }
     changed modal-visible => {
         if root.modal-visible {
@@ -885,9 +1002,16 @@ export component StreamWindow inherits Window {
         let over-ball = root.fullscreen-enabled
             && pointer-x >= root.ball-x && pointer-x <= root.ball-x + root.ball-size
             && pointer-y >= root.ball-y && pointer-y <= root.ball-y + root.ball-size;
+        // The overlay is a local control surface only while it is editable (or
+        // mid drag/resize, so native events keep routing to the drag). When
+        // locked it must not swallow video gestures.
         let over-overlay = root.stats-visible
-            && pointer-x >= root.overlay-x && pointer-x <= root.overlay-x + root.overlay-width
-            && pointer-y >= root.overlay-y && pointer-y <= root.overlay-y + root.overlay-height;
+            && (root.overlay-dragging || root.overlay-resizing
+                || (root.overlay-editable
+                    && pointer-x >= root.overlay-x
+                    && pointer-x <= root.overlay-x + root.overlay-render-width
+                    && pointer-y >= root.overlay-y
+                    && pointer-y <= root.overlay-y + root.overlay-render-height));
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
@@ -1006,9 +1130,11 @@ export component StreamWindow inherits Window {
                 clip: true;
 
                 frame-image := Image {
-                    y: root.fullscreen-transitioning ? root.fullscreen-video-inset(root.width, root.height) : 0px;
-                    width: parent.width;
-                    height: parent.height - self.y;
+                    property <length> inset: root.fullscreen-transitioning ? root.fullscreen-video-inset(root.width, root.height) : 0px;
+                    width: parent.width * root.viewing-transform.zoom;
+                    height: (parent.height - self.inset) * root.viewing-transform.zoom;
+                    x: (parent.width - self.width) / 2 + root.viewing-transform.pan-x;
+                    y: (parent.height + self.inset - self.height) / 2 + root.viewing-transform.pan-y;
                     source: root.frame;
                     image-fit: contain;
                     visible: root.has-frame && !root.native-video-enabled;
@@ -1024,11 +1150,11 @@ export component StreamWindow inherits Window {
 
                 drop-zone := DropArea {
                     can-drop(event) => {
-                        return !root.modal-visible && root.can-drop-file(event.data)
+                        return root.mouse-control-enabled && !root.modal-visible && root.can-drop-file(event.data)
                             ? DragAction.copy : DragAction.none;
                     }
                     dropped(event) => {
-                        if root.modal-visible { return DragAction.none; }
+                        if !root.mouse-control-enabled || root.modal-visible { return DragAction.none; }
                         root.file-dropped(event.data);
                         return DragAction.copy;
                     }
@@ -1039,7 +1165,7 @@ export component StreamWindow inherits Window {
                     focus-gained => { root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible); }
                     focus-lost => { root.keyboard-focus-changed(false); }
                     key-pressed(event) => {
-                        if !root.modal-visible && !root.control-menu-open {
+                        if root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open {
                             root.key-input(event.text, true, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
                         }
                         accept
@@ -1050,14 +1176,12 @@ export component StreamWindow inherits Window {
                                 if root.bitrate-editor-open { root.bitrate-editor-open = false; }
                                 else if root.network-settings-open { root.network-settings-open = false; }
                                 else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); }
-                                else { root.dismiss-remote-update(); }
                             } else if event.text == Key.Return {
                                 if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); }
-                                else if root.remote-update-visible { root.dismiss-remote-update(); }
                             }
                         } else if root.control-menu-open {
                             if event.text == Key.Escape { root.close-control-menus(); }
-                        } else {
+                        } else if root.mouse-control-enabled {
                             root.key-input(event.text, false, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
                         }
                         accept
@@ -1074,6 +1198,7 @@ export component StreamWindow inherits Window {
                             if !self.remote-hover-or-grab {
                                 root.clear-control-handoff();
                                 RemoteCursor.reset();
+                                root.pointer-left-video();
                             }
                         }
                         pointer-event(event) => {
@@ -1084,6 +1209,37 @@ export component StreamWindow inherits Window {
                             accept
                         }
                     }
+                }
+
+                if !root.mouse-control-enabled && !root.control-menu-open && !root.modal-visible: TouchArea {
+                    z: 1;
+                    private property <bool> panning: false;
+                    private property <length> last-x;
+                    private property <length> last-y;
+                    mouse-cursor: root.view-zoom <= 1 ? MouseCursor.default
+                        : self.panning ? MouseCursor.grabbing : MouseCursor.grab;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            self.panning = true;
+                            self.last-x = self.mouse-x;
+                            self.last-y = self.mouse-y;
+                        } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                            self.panning = false;
+                        }
+                    }
+                    moved => {
+                        if self.panning && self.pressed {
+                            root.view-pan-x = root.viewing-transform.pan-x + self.mouse-x - self.last-x;
+                            root.view-pan-y = root.viewing-transform.pan-y + self.mouse-y - self.last-y;
+                            self.last-x = self.mouse-x;
+                            self.last-y = self.mouse-y;
+                        }
+                    }
+                    scroll-event(event) => {
+                        root.zoom-at(root.view-zoom * clamp(1 + event.delta-y / 300px, 0.67, 1.5), self.mouse-x, self.mouse-y);
+                        accept
+                    }
+                    double-clicked => { root.reset-view(); }
                 }
 
                 // Active remote button grab or fullscreen floating-ball drag capture.
@@ -1142,18 +1298,20 @@ export component StreamWindow inherits Window {
                 if root.stats-visible: network-card := Rectangle {
                     x: root.overlay-x;
                     y: root.overlay-y;
-                    width: root.overlay-width;
-                    height: root.overlay-height;
+                    width: root.overlay-render-width;
+                    height: root.overlay-render-height;
                     border-radius: 8px;
                     background: #202226;
                     opacity: clamp(root.overlay-opacity-percent, 20, 100) / 100.0;
-                    border-width: (overlay-drag-touch.has-hover || overlay-resize-touch.has-hover || root.overlay-dragging || root.overlay-resizing) ? 1px : 0px;
+                    border-width: root.overlay-editable ? 1px : 0px;
                     border-color: #ffffff55;
                     clip: true;
                     z: 9;
 
                     overlay-drag-touch := TouchArea {
-                        mouse-cursor: root.overlay-dragging ? MouseCursor.grabbing : MouseCursor.grab;
+                        enabled: root.overlay-editable;
+                        mouse-cursor: !root.overlay-editable ? MouseCursor.default
+                            : root.overlay-dragging ? MouseCursor.grabbing : MouseCursor.grab;
                         pointer-event(event) => {
                             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                                 root.overlay-dragging = true;
@@ -1168,12 +1326,9 @@ export component StreamWindow inherits Window {
                         }
                         moved => {
                             if root.overlay-dragging {
-                                let nx = clamp(network-card.x + self.mouse-x - root.overlay-drag-offset-x,
-                                               4px, max(4px, video.width - root.overlay-width - 4px));
-                                let ny = clamp(network-card.y + self.mouse-y - root.overlay-drag-offset-y,
-                                               4px, max(4px, video.height - root.overlay-height - 4px));
-                                root.overlay-x-ratio = nx / max(1px, video.width - root.overlay-width);
-                                root.overlay-y-ratio = ny / max(1px, video.height - root.overlay-height);
+                                root.move-overlay-to(
+                                    network-card.x + self.mouse-x - root.overlay-drag-offset-x,
+                                    network-card.y + self.mouse-y - root.overlay-drag-offset-y);
                             }
                         }
                         scroll-event(event) => { accept }
@@ -1191,8 +1346,9 @@ export component StreamWindow inherits Window {
                         overflow: clip;
                     }
 
-                    // Bottom-right resize grip (visible on hover/drag).
+                    // Bottom-right resize grip (edit mode only).
                     Rectangle {
+                        visible: root.overlay-editable;
                         x: parent.width - 14px; y: parent.height - 14px;
                         width: 14px; height: 14px;
                         background: transparent;
@@ -1204,12 +1360,13 @@ export component StreamWindow inherits Window {
                             stroke: #ffffffaa; stroke-width: 1.2px;
                         }
                         overlay-resize-touch := TouchArea {
+                            enabled: root.overlay-editable;
                             mouse-cursor: MouseCursor.nwse-resize;
                             pointer-event(event) => {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                                     root.overlay-resizing = true;
-                                    root.overlay-resize-start-w = root.overlay-width;
-                                    root.overlay-resize-start-h = root.overlay-height;
+                                    root.overlay-resize-start-w = network-card.width;
+                                    root.overlay-resize-start-h = network-card.height;
                                     root.overlay-resize-start-mx = network-card.x + parent.x + self.mouse-x;
                                     root.overlay-resize-start-my = network-card.y + parent.y + self.mouse-y;
                                 } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
@@ -1223,12 +1380,11 @@ export component StreamWindow inherits Window {
                                 if root.overlay-resizing {
                                     let cur-mx = network-card.x + parent.x + self.mouse-x;
                                     let cur-my = network-card.y + parent.y + self.mouse-y;
-                                    root.overlay-width = clamp(
-                                        root.overlay-resize-start-w + (cur-mx - root.overlay-resize-start-mx),
-                                        88px, min(460px, video.width - 8px));
-                                    root.overlay-height = clamp(
-                                        root.overlay-resize-start-h + (cur-my - root.overlay-resize-start-my),
-                                        36px, min(460px, video.height - 8px));
+                                    root.set-overlay-size(
+                                        clamp(root.overlay-resize-start-w + (cur-mx - root.overlay-resize-start-mx),
+                                              88px, max(88px, min(420px, video.width - 8px))),
+                                        clamp(root.overlay-resize-start-h + (cur-my - root.overlay-resize-start-my),
+                                              36px, max(36px, min(420px, video.height - 8px))));
                                 }
                             }
                             scroll-event(event) => { accept }
@@ -1459,7 +1615,7 @@ export component StreamWindow inherits Window {
                         root.bitrate-tiers.length * 28px + 28px + 9px
                         + 4 * 28px + 9px
                         + 28px + 9px
-                        + 50px + 16px);
+                        + 56px + 16px);
                     x: root.flyout-x(self.sub-w);
                     y: root.flyout-y(root.cc-menu-y + 65px, self.sub-h);
                     width: self.sub-w;
@@ -1521,8 +1677,13 @@ export component StreamWindow inherits Window {
                             }
                             CcDivider {}
                             CcSubItem {
+                                label: "自动卡顿补偿";
+                                checked: root.gap-compensation-enabled;
+                                detail: root.gap-compensation-error;
+                                activated => { root.toggle-gap-compensation(!root.gap-compensation-enabled); }
+                            }
+                            CcSubItem {
                                 label: "使用安全中转连接";
-                                detail: "画面卡顿时，可提升流畅度，仅本次远控生效。";
                                 checked: root.force-relay-enabled;
                                 activated => { root.toggle-force-relay(!root.force-relay-enabled); }
                             }
@@ -1535,7 +1696,7 @@ export component StreamWindow inherits Window {
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 2: CcMenuSurface {
                     private property <length> sub-w: 220px;
-                    private property <length> sub-h: 132px;
+                    private property <length> sub-h: root.mouse-control-enabled ? 160px : 216px;
                     x: root.flyout-x(self.sub-w);
                     y: root.flyout-y(root.cc-menu-y + 93px, self.sub-h);
                     width: self.sub-w;
@@ -1543,6 +1704,21 @@ export component StreamWindow inherits Window {
                     z: 14;
                     VerticalLayout {
                         padding: 6px; spacing: 0px;
+                        CcSubItem {
+                            label: "观看模式";
+                            checked: !root.mouse-control-enabled;
+                            activated => { root.toggle-mouse-control(); root.close-control-menus(); }
+                        }
+                        if !root.mouse-control-enabled: CcSubItem {
+                            label: "放大";
+                            enabled: root.view-zoom < 4;
+                            activated => { root.zoom-at(root.view-zoom * 1.25, video.width / 2, video.height / 2); }
+                        }
+                        if !root.mouse-control-enabled: CcSubItem {
+                            label: "缩小";
+                            enabled: root.view-zoom > 1;
+                            activated => { root.zoom-at(root.view-zoom / 1.25, video.width / 2, video.height / 2); }
+                        }
                         CcSubItem {
                             label: "自适应";
                             radio-dot: !root.window-scale-actual;
@@ -1613,6 +1789,7 @@ export component StreamWindow inherits Window {
                         CcSubItem {
                             label: "远程结束后，被控端自动锁屏";
                             checked: root.host-lock-on-disconnect;
+                            enabled: root.mouse-control-enabled;
                             activated => { root.toggle-host-lock-on-disconnect(!root.host-lock-on-disconnect); }
                         }
                         CcSubItem {
@@ -1621,7 +1798,7 @@ export component StreamWindow inherits Window {
                                 ? (root.host-mute-enabled ? "被控端已静音。关闭后恢复被控端声音设置。" : "开启后将被控端设为静音，控制端仍可播放声音。")
                                 : "当前被控端不支持静音控制。";
                             checked: root.host-mute-enabled;
-                            enabled: root.host-mute-supported;
+                            enabled: root.host-mute-supported && root.mouse-control-enabled;
                             activated => { root.toggle-host-mute(!root.host-mute-enabled); }
                         }
                         CcSubItem {
@@ -1689,14 +1866,20 @@ export component StreamWindow inherits Window {
                         horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
                             padding: 6px; spacing: 0px;
-                            CcSectionTitle { label: "键盘"; }
-                            CcSubItem {
-                                label: "发送系统快捷键到被控端";
-                                detail: "开启时，系统快捷键（如 Alt+Tab）将传给被控端。";
-                                checked: root.keyboard-shortcut-index == 0;
-                                enabled: root.keyboard-shortcut-row-visible;
+                            if root.keyboard-shortcut-row-visible || root.secure-attention-supported: CcSectionTitle { label: "键盘"; }
+                            if root.keyboard-shortcut-row-visible: CcSubItem {
+                                label: "优先本机快捷键";
+                                detail: "本机快捷键仍会发送副本到被控端。";
+                                checked: root.keyboard-shortcut-index == 1;
                                 activated => {
-                                    root.choose-keyboard-shortcut(root.keyboard-shortcut-index == 0 ? 1 : 0);
+                                    root.choose-keyboard-shortcut(root.keyboard-shortcut-index == 1 ? 0 : 1);
+                                }
+                            }
+                            if root.keyboard-shortcut-row-visible: CcSubItem {
+                                label: "Ctrl 与 ⌘ 互换";
+                                checked: root.keyboard-ctrl-cmd-swap;
+                                activated => {
+                                    root.choose-keyboard-ctrl-cmd-swap(!root.keyboard-ctrl-cmd-swap);
                                 }
                             }
                             if root.secure-attention-supported: CcSubItem {
@@ -1709,10 +1892,13 @@ export component StreamWindow inherits Window {
                                 left-glyph: "\u{f023}";
                                 activated => { root.send-shortcut("Win+L"); root.close-control-menus(); }
                             }
-                            CcDivider {}
+                            if root.keyboard-shortcut-row-visible || root.secure-attention-supported: CcDivider {}
                             CcSectionTitle { label: "鼠标"; }
                             CcSubItem {
                                 label: "鼠标模式";
+                                hint: !root.cursor-mode-supported ? "自动"
+                                    : root.cursor-mode-index == 1 ? "主控端"
+                                    : root.cursor-mode-index == 2 ? "被控端" : "智能";
                                 left-glyph: "\u{f8cc}";
                                 chevron: true;
                                 highlighted: root.cc-sub3 == 3;
@@ -1723,11 +1909,13 @@ export component StreamWindow inherits Window {
                                 label: "鼠标脱离";
                                 hint: StreamStrings.escape-chord;
                                 left-glyph: "\u{f245}";
+                                enabled: root.mouse-control-enabled;
                                 activated => { root.release-pointer(); root.close-control-menus(); }
                             }
                             CcSliderRow {
                                 label: "指针速度";
                                 minimum: 25; maximum: 300;
+                                enabled: root.mouse-control-enabled;
                                 value <=> root.mouse-sensitivity-percent;
                                 value-text: round(root.mouse-sensitivity-percent) + "%";
                                 committed(v) => { root.commit-input-sensitivity(); }
@@ -1735,6 +1923,7 @@ export component StreamWindow inherits Window {
                             CcSliderRow {
                                 label: "滚轮速度";
                                 minimum: 25; maximum: 300;
+                                enabled: root.mouse-control-enabled;
                                 value <=> root.wheel-sensitivity-percent;
                                 value-text: round(root.wheel-sensitivity-percent) + "%";
                                 committed(v) => { root.commit-input-sensitivity(); }
@@ -1746,8 +1935,11 @@ export component StreamWindow inherits Window {
                 // 3rd-level flyout for 外设 -> 鼠标模式 (Reference Image #7)
                 if root.control-center-open && root.cc-submenu == 5 && root.cc-sub3 == 3: CcMenuSurface {
                     private property <length> sub2-x: root.flyout-x(288px);
-                    private property <length> sub3-w: 264px;
-                    private property <length> sub3-h: 196px;
+                    private property <length> sub3-w: 300px;
+                    private property <length> sub3-h: 36px
+                        + (root.cursor-mode-supported ? 84px : 46px)
+                        + (root.game-mouse-available ? 37px : 0px)
+                        + (root.cursor-mode-status != "" ? 28px : 0px);
                     x: self.sub2-x + 288px + 4px + self.sub3-w <= video.width - 6px
                         ? self.sub2-x + 288px + 4px
                         : max(6px, self.sub2-x - self.sub3-w - 4px);
@@ -1757,28 +1949,36 @@ export component StreamWindow inherits Window {
                     z: 15;
                     VerticalLayout {
                         padding: 6px; spacing: 0px;
+                        CcSectionTitle { label: "鼠标模式"; }
                         CcSubItem {
+                            label: "智能鼠标";
+                            detail: root.cursor-mode-supported ? "" : "当前被控端使用默认光标";
+                            radio-dot: root.cursor-mode-index == 0 || !root.cursor-mode-supported;
+                            enabled: root.mouse-control-enabled && root.cursor-mode-supported;
+                            activated => { root.choose-cursor-mode(0); }
+                        }
+                        if root.cursor-mode-supported: CcSubItem {
+                            label: "主控端鼠标";
+                            radio-dot: root.cursor-mode-index == 1;
+                            enabled: root.mouse-control-enabled;
+                            activated => { root.choose-cursor-mode(1); }
+                        }
+                        if root.cursor-mode-supported: CcSubItem {
+                            label: "被控端鼠标";
+                            radio-dot: root.cursor-mode-index == 2;
+                            enabled: root.mouse-control-enabled;
+                            activated => { root.choose-cursor-mode(2); }
+                        }
+                        if root.cursor-mode-status != "": CcSubItem {
+                            label: root.cursor-mode-status;
+                            enabled: false;
+                        }
+                        if root.game-mouse-available: CcDivider {}
+                        if root.game-mouse-available: CcSubItem {
                             label: "游戏鼠标（相对模式）";
-                            detail: "相对移动，不受本机屏幕边缘限制；按 ⌃⌥G 脱离。";
-                            radio-dot: root.game-mouse-active;
-                            enabled: root.game-mouse-available && root.mouse-control-enabled;
-                            activated => { if !root.game-mouse-active { root.toggle-game-mouse(); } root.close-control-menus(); }
-                        }
-                        CcSubItem {
-                            label: "常规鼠标（绝对模式）";
-                            detail: "跟手性好，与本机光标一一对应。";
-                            radio-dot: root.mouse-control-enabled && !root.game-mouse-active;
-                            activated => {
-                                if !root.mouse-control-enabled { root.toggle-mouse-control(); }
-                                else if root.game-mouse-active { root.toggle-game-mouse(); }
-                                root.close-control-menus();
-                            }
-                        }
-                        CcSubItem {
-                            label: "仅查看（禁用鼠标控制）";
-                            detail: "不向被控端发送键鼠操作。";
-                            radio-dot: !root.mouse-control-enabled;
-                            activated => { if root.mouse-control-enabled { root.toggle-mouse-control(); } root.close-control-menus(); }
+                            checked: root.game-mouse-active;
+                            enabled: root.mouse-control-enabled;
+                            activated => { root.toggle-game-mouse(); root.close-control-menus(); }
                         }
                     }
                 }
@@ -1813,6 +2013,7 @@ export component StreamWindow inherits Window {
                         CcSubItem {
                             label: "发送文件…";
                             left-glyph: "\u{f07c}";
+                            enabled: root.mouse-control-enabled;
                             activated => { root.close-control-menus(); root.select-file(); }
                         }
                         CcSubItem {
@@ -2018,6 +2219,47 @@ export component StreamWindow inherits Window {
                                 checked: root.stats-visible;
                                 activated => { root.toggle-stats(); }
                             }
+                            CcSectionTitle { label: "位置与尺寸"; }
+                            HorizontalLayout {
+                                spacing: 8px; height: 30px;
+                                padding-left: 10px; padding-right: 10px;
+                                Rectangle {
+                                    horizontal-stretch: 1; border-radius: 6px;
+                                    background: root.overlay-editable ? CcTheme.accent : #ebebf0;
+                                    Text {
+                                        text: "编辑"; font-size: 12px;
+                                        color: root.overlay-editable ? white : CcTheme.text;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => {
+                                            if !root.overlay-editable {
+                                                root.overlay-editable = true;
+                                                root.save-network-overlay-config();
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1; border-radius: 6px;
+                                    background: !root.overlay-editable ? CcTheme.accent : #ebebf0;
+                                    Text {
+                                        text: "锁定"; font-size: 12px;
+                                        color: !root.overlay-editable ? white : CcTheme.text;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => {
+                                            if root.overlay-editable {
+                                                root.overlay-editable = false;
+                                                root.save-network-overlay-config();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             CcSectionTitle { label: "布局格式"; }
                             HorizontalLayout {
                                 spacing: 8px; height: 30px;
@@ -2049,7 +2291,7 @@ export component StreamWindow inherits Window {
                                     }
                                 }
                             }
-                            CcSectionTitle { label: "外观与尺寸（也可直接拖动和拉伸悬浮框）"; }
+                            CcSectionTitle { label: "外观与尺寸"; }
                             CcSliderRow {
                                 label: "字体大小"; minimum: 8; maximum: 24;
                                 value: root.overlay-font-size;
@@ -2064,19 +2306,24 @@ export component StreamWindow inherits Window {
                                 edited(v) => { root.overlay-opacity-percent = round(v); }
                                 committed(v) => { root.overlay-opacity-percent = round(v); root.save-network-overlay-config(); }
                             }
-                            CcSliderRow {
-                                label: "宽度"; minimum: 88; maximum: 420;
-                                value: root.overlay-width / 1px;
-                                value-text: round(root.overlay-width / 1px) + "";
-                                edited(v) => { root.overlay-width = round(v) * 1px; }
-                                committed(v) => { root.overlay-width = round(v) * 1px; root.save-network-overlay-config(); }
-                            }
-                            CcSliderRow {
-                                label: "高度"; minimum: 36; maximum: 420;
-                                value: root.overlay-height / 1px;
-                                value-text: round(root.overlay-height / 1px) + "";
-                                edited(v) => { root.overlay-height = round(v) * 1px; }
-                                committed(v) => { root.overlay-height = round(v) * 1px; root.save-network-overlay-config(); }
+                            // Geometry keeps its own edit gate: in locked mode the
+                            // card cannot be reshaped either by grip or slider.
+                            if root.overlay-editable: VerticalLayout {
+                                spacing: 4px;
+                                CcSliderRow {
+                                    label: "宽度"; minimum: 88; maximum: 420;
+                                    value: root.overlay-width / 1px;
+                                    value-text: round(root.overlay-width / 1px) + "";
+                                    edited(v) => { root.set-overlay-size(clamp(round(v) * 1px, 88px, 420px), root.overlay-height); }
+                                    committed(v) => { root.set-overlay-size(clamp(round(v) * 1px, 88px, 420px), root.overlay-height); root.save-network-overlay-config(); }
+                                }
+                                CcSliderRow {
+                                    label: "高度"; minimum: 36; maximum: 420;
+                                    value: root.overlay-height / 1px;
+                                    value-text: round(root.overlay-height / 1px) + "";
+                                    edited(v) => { root.set-overlay-size(root.overlay-width, clamp(round(v) * 1px, 36px, 420px)); }
+                                    committed(v) => { root.set-overlay-size(root.overlay-width, clamp(round(v) * 1px, 36px, 420px)); root.save-network-overlay-config(); }
+                                }
                             }
                             CcSectionTitle { label: "显示栏目"; }
                             CcSubItem { label: "时间 (HH:MM:SS)"; checked: root.overlay-show-clock; activated => { root.overlay-show-clock = !root.overlay-show-clock; root.save-network-overlay-config(); } }
@@ -2095,6 +2342,7 @@ export component StreamWindow inherits Window {
                     SecondaryButton {
                         x: 16px; y: parent.height - 46px; width: 96px; height: 32px;
                         text: "恢复默认";
+                        enabled: root.overlay-editable;
                         clicked => { root.reset-network-overlay-config(); }
                     }
                     PrimaryButton {
@@ -2158,36 +2406,6 @@ export component StreamWindow inherits Window {
                         clicked => { root.lock-privacy(); }
                     }
                 }
-                remote-update-banner := DialogSurface {
-                    visible: root.remote-update-visible && !root.privacy-unlock-visible;
-                    x: (parent.width - self.width) / 2;
-                    y: min(max(64px, parent.height * 0.18), max(16px, parent.height - self.height - 16px));
-                    width: min(400px, parent.width - 48px);
-                    height: remote-update-message.y + remote-update-message.height + 84px;
-                    outline-color: UiSurface.edge; border-radius: UiRadius.surface; z: 20;
-                    TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
-                    remote-update-title := Text {
-                        x: 24px; y: 24px; width: parent.width - 80px; height: max(28px, self.preferred-height);
-                        text: StreamStrings.remote-update-title; color: #1b2433; font-size: 20px; font-weight: 600; wrap: word-wrap;
-                    }
-                    remote-update-message := Text {
-                        x: remote-update-title.x; y: remote-update-title.y + remote-update-title.height + 8px;
-                        width: parent.width - 48px; height: max(22px, self.preferred-height);
-                        text: StreamStrings.remote-update; color: #667085; font-size: 15px; wrap: word-wrap;
-                    }
-                    IconButton {
-                        x: parent.width - 44px; y: 12px; width: 32px; height: 32px;
-                        icon: FontAwesomeIcons.xmark; icon-size: 14px;
-                        icon-color: ControlStyle.icon; normal-background: ControlStyle.surface;
-                        clicked => { root.dismiss-remote-update(); }
-                    }
-                    PrimaryButton {
-                        x: parent.width - 128px; y: parent.height - 60px; width: 104px; height: 36px;
-                        border-radius: UiRadius.control; text: StreamStrings.remote-update-dismiss; text-size: 14px;
-                        clicked => { root.dismiss-remote-update(); }
-                    }
-                }
-
                 // Transfer progress overlay at bottom-left.
                 if root.file-transfer-visible: FlatSurface {
                     x: root.file-panel-x; y: root.file-panel-y;

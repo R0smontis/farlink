@@ -1,7 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const ts=require(process.argv[2]),root=process.argv[3], exports_={};
-const textExports={};
-vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'AnnouncementText.ets'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,{exports:textExports});
 let agentResolve, startResolve, pipResolve, creating=0, activeTasks=0, calls=[], ended=[], releases=0;
 const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 const pip={setAutoStartEnabled:v=>calls.push(['auto',v]),on:(type,fn)=>pip[type]=fn,updatePiPControlStatus:(t,s)=>calls.push(['mute',s]),
@@ -11,7 +9,6 @@ const background={BackgroundMode:{DATA_TRANSFER:1},startBackgroundRunning:()=>ne
 vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root,'MobilePlatform.ets'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,
   {exports:exports_,console,Promise,Date,Math,require:name=>{
     if(name==='./Localization')return {tr:text=>text};
-    if(name==='./AnnouncementText')return textExports;
     if(name==='@kit.BasicServicesKit')return {deviceInfo:{deviceType:'phone'}};
     if(name==='@kit.AbilityKit')return {wantAgent:{OperationType:{START_ABILITY:1},WantAgentFlags:{UPDATE_PRESENT_FLAG:1},getWantAgent:()=>new Promise(r=>agentResolve=r)}};
     if(name==='@kit.BackgroundTasksKit')return {backgroundTaskManager:background};

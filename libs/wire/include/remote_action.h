@@ -43,7 +43,27 @@ enum ControlType {
   // supports_host_mute; hosts restore the original speaker state when the
   // controlling session ends.
   host_mute = 17,
+  // Controller -> host: ask which side owns the cursor for this connection.
+  // Carries RemoteAction::cursor_mode. Only sent to hosts advertising
+  // supports_cursor_modes, on the reliable control stream.
+  cursor_mode_request = 18,
+  // Host -> controller: the requested mode echo plus the effective embedded
+  // bit for the shared captured video. A controller rejects a state whose
+  // mode no longer matches its current request (stale response).
+  cursor_mode_state = 19,
 };
+
+// Who draws the remote cursor and hence whether it is burned into the video.
+// The values are wire values; append only.
+enum class CursorMode { smart = 0, controller = 1, host = 2 };
+
+// Packs a cursor mode state into the single atomic controllers publish to
+// their UI: requested mode echo in the high bits, effective embedded bit in
+// the low bit. -1 is the no-acknowledgement sentinel.
+inline constexpr int kCursorModeAckNone = -1;
+inline int EncodeCursorModeAck(CursorMode mode, bool embedded) {
+  return 2 * static_cast<int>(mode) + (embedded ? 1 : 0);
+}
 
 enum MouseFlag {
   move = 0,
@@ -64,6 +84,10 @@ enum MouseFlag {
 enum KeyFlag { key_down = 0, key_up };
 enum ServiceCommandFlag { send_sas = 0, lock_workstation };
 
+// Decoded binary buttons either name an absolute point or use the host cursor.
+// Older JSON buttons follow the preceding movement mode.
+enum class MousePosition : uint8_t { legacy, absolute, current };
+
 struct Mouse {
   float x;
   float y;
@@ -80,6 +104,7 @@ struct Mouse {
   // Zero when absent in the wire message.
   float dx;
   float dy;
+  MousePosition position;
 };
 
 struct Key {
@@ -200,6 +225,11 @@ struct HostInfo {
   // input_wire format (input_wire.h) on the same streams; senders must keep
   // emitting exact JSON for peers that do not advertise this.
   bool supports_binary_input;
+  // Optional capability; absent means the peer has no runtime capture-cursor
+  // switch or cursor-mode state reporting. Controllers must never send
+  // cursor_mode_request to a peer that does not advertise it; legacy peers
+  // drop the unknown control type harmlessly.
+  bool supports_cursor_modes;
 };
 
 struct ServiceStatus {
@@ -275,6 +305,13 @@ struct RemoteAction {
   DisplayResolutionChange resolution_change;
   // Controller preferences sent with its initial host information.
   std::vector<DisplayResolutionPreference> preferred_display_resolutions;
+  // Only meaningful for cursor_mode_request and cursor_mode_state. The state
+  // message echoes the requested mode so a controller can discard responses
+  // that belong to an older request.
+  CursorMode cursor_mode = CursorMode::smart;
+  // Only meaningful for cursor_mode_state: whether the host's captured video
+  // currently embeds the cursor for every viewer of this shared capture.
+  bool cursor_embedded = false;
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

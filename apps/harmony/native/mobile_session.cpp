@@ -2,7 +2,6 @@
 #include "media.h"
 #include "audio.h"
 #include "key_mapping.h"
-#include <app_version.h>
 #include <mobile_controller_protocol.h>
 #include <mobile_device_trust.h>
 #include <mobile_direct_connection.h>
@@ -129,7 +128,7 @@ class MobileSession {
     Dispatch(user, [value](MobileSession* s, bool controller) {
       if (controller || !s->online_) return;
       const auto type = value.value("type", "");
-      if (type == "announcements" || type == "announcements_changed" || type == "presence" || type == "presence_update")
+      if (type == "presence" || type == "presence_update")
         s->Event({{"type", "signalMessage"}, {"message", value}, {"generation", s->signal_generation_}});
     });
   }
@@ -285,17 +284,9 @@ class MobileSession {
         throw std::runtime_error("Unable to configure MiniRTC logging");
       identity_context_=std::make_unique<Context>(Context{this,false,session_});
       auto p=Parameters(false); identity_=MiniRtcCreatePeer(&p); signal_started_=Clock::now();
-      MiniRtcSetAnnouncementCacheDirectory(identity_, (directory_ + "/announcement_catalog").c_str());
       if (!identity_||MiniRtcInit(identity_)!=0) { throw std::runtime_error("Identity initialization failed"); }
     } else if (op=="stop") Stop();
-    else if (op=="version") {
-      const auto body=v.at("body").get<std::string>(), current=v.value("version","");
-      const bool local=v.value("local",false);
-      std::optional<std::string> result;
-      if (local) result=CheckPlatformAppUpdate(current,body,"harmony-arm64");
-      else if (const auto release=ParseVersionInfoJSON(body)) result=AvailableAppUpdate(current,*release).value_or("");
-      Event({{"type","version"},{"request",v.at("request")},{"ok",result.has_value()},{"latest",result.value_or("")}});
-    } else if (op=="surface") renderer_.Surface(std::stoull(v.value("id","0")));
+    else if (op=="surface") renderer_.Surface(std::stoull(v.value("id","0")));
     else if (op=="connect") {
       const auto target = v.at("remote").get<std::string>();
       const bool direct = target.find(':') != std::string::npos;
@@ -328,10 +319,10 @@ class MobileSession {
     else if (op=="release") Release();
     else if (op=="signal" && online_ && identity_) {
       auto request=v.at("message"); const auto type=request.value("type","");
-      if (type!="announcements_list"&&type!="recent_connections_presence") return;
+      if (type!="recent_connections_presence") return;
       request["user_id"]=login_.substr(0,login_.find('@'));
-      const auto bytes=request.dump(); const bool ok=MiniRtcSendSignalMessage(identity_,bytes.data(),bytes.size())==0;
-      if (!ok) Event({{"type","requestFailed"},{"request",request.value("request_id","")}});
+      const auto bytes=request.dump();
+      MiniRtcSendSignalMessage(identity_,bytes.data(),bytes.size());
     } else if (op=="clipboard") {
       if (v.at("session").get<uint64_t>() != session_ || v.at("connection").get<uint64_t>() != connection_) return;
       const auto& text = v.at("text").get_ref<const std::string&>();

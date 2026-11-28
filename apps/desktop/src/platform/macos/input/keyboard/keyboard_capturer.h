@@ -41,6 +41,11 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
                           bool extended = false) override;
 
   void SetShortcutMode(ShortcutMode mode) { shortcut_mode_ = mode; }
+  void SetShortcutMode(int mode) override {
+    SetShortcutMode(mode == 1 ? ShortcutMode::kPreferLocal
+                              : ShortcutMode::kSendToRemote);
+  }
+  bool ShortcutModeRequiresRehook() const override { return true; }
   ShortcutMode GetShortcutMode() const { return shortcut_mode_; }
   // While game mode is active the local escape chord Ctrl+Alt+G belongs to
   // the controller: the key-down that completes it, its auto-repeats and

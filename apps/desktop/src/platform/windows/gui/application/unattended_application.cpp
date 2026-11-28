@@ -63,7 +63,7 @@ int GuiApplication::RunUnattended(void* stop_event) {
       if (CreateConnectionPeer() != 0) CloseConnectionPeer();
     }
     TickControllerTrust();
-    // The GUI owns presence/announcement subscriptions on this transport.
+    // The GUI owns presence subscriptions on this transport.
     // Publishing an empty headless subscription would replace its device list.
     HandleScreenLock();
     HandleWindowsServiceIntegration();

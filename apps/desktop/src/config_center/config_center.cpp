@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -83,6 +84,9 @@ ConfigCenter::~ConfigCenter() {}
 
 int ConfigCenter::Load() {
   SI_Error rc = ini_->LoadFile(config_path_.c_str());
+  const char* gap_override = std::getenv("MINIRTC_GAP_RESERVE");
+  video_gap_compensation_ = ini_->GetBoolValue(section_, "video_gap_compensation",
+      !gap_override || std::strcmp(gap_override, "0") != 0);
   if (rc < 0) {
     std::error_code error;
     if (std::filesystem::exists(config_path_, error) || error) {
@@ -287,6 +291,18 @@ int ConfigCenter::Load() {
       }
     }
   }
+  const auto ctrl_cmd_swaps = nlohmann::json::parse(
+      ini_->GetValue(section_, "device_ctrl_cmd_swap", "{}"), nullptr, false);
+  device_ctrl_cmd_swap_.clear();
+  if (ctrl_cmd_swaps.is_object()) {
+    for (const auto& [device, value] : ctrl_cmd_swaps.items()) {
+      if (!device.empty() && value.is_number_integer()) {
+        const auto enabled = value.get<std::int64_t>();
+        if (enabled >= 0 && enabled <= 1)
+          device_ctrl_cmd_swap_.emplace(device, static_cast<int>(enabled));
+      }
+    }
+  }
   const auto bitrate_caps = nlohmann::json::parse(
       ini_->GetValue(section_, "device_video_bitrate_cap_bps", "{}"), nullptr, false);
   device_video_bitrate_cap_bps_.clear();
@@ -296,6 +312,18 @@ int ConfigCenter::Load() {
         const auto bps = value.get<std::int64_t>();
         if (bps >= 1'000'000 && bps <= 100'000'000 && (bps % 1'000'000) == 0)
           device_video_bitrate_cap_bps_.emplace(device, static_cast<int>(bps));
+      }
+    }
+  }
+  const auto cursor_modes = nlohmann::json::parse(
+      ini_->GetValue(section_, "device_cursor_mode", "{}"), nullptr, false);
+  device_cursor_mode_.clear();
+  if (cursor_modes.is_object()) {
+    for (const auto& [device, value] : cursor_modes.items()) {
+      if (!device.empty() && value.is_number_integer()) {
+        const auto mode = value.get<std::int64_t>();
+        if (mode >= 0 && mode <= 2)
+          device_cursor_mode_.emplace(device, static_cast<int>(mode));
       }
     }
   }
@@ -347,6 +375,7 @@ int ConfigCenter::Load() {
     read_bool("show_resolution_tier", network_overlay_config_.show_resolution_tier);
     read_bool("show_codec", network_overlay_config_.show_codec);
     read_bool("show_endpoints", network_overlay_config_.show_endpoints);
+    read_bool("editable", network_overlay_config_.editable);
   }
   const auto port_forward_allow = nlohmann::json::parse(
       ini_->GetValue(section_, "device_port_forward_allowlist", "{}"), nullptr, false);
@@ -404,9 +433,6 @@ int ConfigCenter::Load() {
   portable_service_prompt_suppressed_ =
       ini_->GetBoolValue(section_, "portable_service_prompt_suppressed",
                         portable_service_prompt_suppressed_);
-  last_presented_release_ = ini_->GetValue(
-      section_, "last_presented_release",
-      ini_->GetValue(section_, "sponsorship_prompt_dismissed_version", ""));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -521,8 +547,6 @@ int ConfigCenter::Save() {
   ini_->SetLongValue(section_, "mouse_sensitivity_percent", GetMouseSensitivityPercent());
   ini_->SetBoolValue(section_, "portable_service_prompt_suppressed",
                     portable_service_prompt_suppressed_);
-  ini_->SetValue(section_, "last_presented_release",
-                last_presented_release_.c_str());
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -672,6 +696,13 @@ int ConfigCenter::SetDesktopRealtimeRateControl(bool enabled) {
   if (desktop_realtime_rate_control_.load() == enabled) return 0;
   if (StoreValues({{"desktop_realtime_rate_control", enabled ? "true" : "false"}}) != 0) return -1;
   desktop_realtime_rate_control_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetVideoGapCompensation(bool enabled) {
+  if (video_gap_compensation_ == enabled) return 0;
+  if (StoreValues({{"video_gap_compensation", enabled ? "true" : "false"}}) != 0) return -1;
+  video_gap_compensation_ = enabled;
   return 0;
 }
 
@@ -982,6 +1013,23 @@ int ConfigCenter::GetKeyboardShortcutMode(const std::string& device) const {
   return found == device_keyboard_shortcut_mode_.end() ? 0 : found->second;
 }
 
+bool ConfigCenter::IsCtrlCommandSwapEnabled(const std::string& device) const {
+  const auto found = device_ctrl_cmd_swap_.find(device);
+  return found != device_ctrl_cmd_swap_.end() && found->second == 1;
+}
+
+int ConfigCenter::SetCtrlCommandSwapEnabled(const std::string& device,
+                                            bool enabled) {
+  if (device.empty()) return -1;
+  if (enabled == IsCtrlCommandSwapEnabled(device)) return 0;
+  auto devices = device_ctrl_cmd_swap_;
+  devices[device] = enabled ? 1 : 0;
+  if (StoreValues({{"device_ctrl_cmd_swap", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_ctrl_cmd_swap_ = std::move(devices);
+  return 0;
+}
+
 int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
   if (device.empty() || mode < 0 || mode > 1) return -1;
   if (mode == GetKeyboardShortcutMode(device)) return 0;
@@ -996,6 +1044,25 @@ int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
 int ConfigCenter::GetVideoBitrateCapBps(const std::string& device) const {
   const auto found = device_video_bitrate_cap_bps_.find(device);
   return found == device_video_bitrate_cap_bps_.end() ? 0 : found->second;
+}
+
+int ConfigCenter::GetDeviceCursorMode(const std::string& device) const {
+  const auto found = device_cursor_mode_.find(device);
+  return found == device_cursor_mode_.end() ? 0 : found->second;
+}
+
+int ConfigCenter::SetDeviceCursorMode(const std::string& device, int mode) {
+  if (device.empty() || mode < 0 || mode > 2) return -1;
+  // Smart is the default for unknown devices, so selecting it needs no entry;
+  // an explicit smart pick after an explicit mode must still persist so the
+  // per-device preference round-trips instead of resurrecting the old mode.
+  if (mode == GetDeviceCursorMode(device)) return 0;
+  auto modes = device_cursor_mode_;
+  modes[device] = mode;
+  if (StoreValues({{"device_cursor_mode", nlohmann::json(modes).dump()}}) != 0)
+    return -1;
+  device_cursor_mode_ = std::move(modes);
+  return 0;
 }
 
 int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
@@ -1084,6 +1151,7 @@ int ConfigCenter::SetNetworkOverlayConfig(const NetworkOverlayConfig& config) {
       {"show_resolution_tier", clamped.show_resolution_tier},
       {"show_codec", clamped.show_codec},
       {"show_endpoints", clamped.show_endpoints},
+      {"editable", clamped.editable},
   };
   if (StoreValues({{"network_overlay_config", payload.dump()}}) != 0) return -1;
   network_overlay_config_ = clamped;
@@ -1122,15 +1190,6 @@ int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
     return -1;
   }
 
-  return 0;
-}
-
-int ConfigCenter::SetLastPresentedRelease(const std::string& version) {
-  if (version.empty() ||
-      StoreValues({{"last_presented_release", version}}) != 0) {
-    return -1;
-  }
-  last_presented_release_ = version;
   return 0;
 }
 
@@ -1206,10 +1265,6 @@ bool ConfigCenter::IsEnablePrivacyScreen() const {
 
 bool ConfigCenter::IsPortableServicePromptSuppressed() const {
   return portable_service_prompt_suppressed_;
-}
-
-std::string ConfigCenter::GetLastPresentedRelease() const {
-  return last_presented_release_;
 }
 
 int ConfigCenter::SetFileTransferSavePath(const std::string& path) {

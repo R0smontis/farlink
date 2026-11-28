@@ -26,9 +26,22 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   PlatformKeyboardCapturer() = default;
   ~PlatformKeyboardCapturer() override;
 
+  // Local-shortcut policy of the hook. SendToRemote swallows keys into the
+  // remote session (the historical behaviour); PreferLocal still forwards a
+  // copy to the peer but lets Windows process the key, so local system
+  // chords keep working on the controller. Unlike the macOS tap the option
+  // is read per event, but changing it mid-capture still re-hooks so held
+  // keys are released to the peer and cannot stick on either side.
+  enum class ShortcutMode { kSendToRemote, kPreferLocal };
+
   int Hook(OnKeyAction on_key_action, void* user_ptr) override;
   int Unhook() override;
   bool IsHookActive() const override;
+  void SetShortcutMode(int mode) override {
+    shortcut_mode_ =
+        mode == 1 ? ShortcutMode::kPreferLocal : ShortcutMode::kSendToRemote;
+  }
+  bool ShortcutModeRequiresRehook() const override { return true; }
   bool SupportsTextInput() const override { return true; }
   int SendTextCommand(const std::string& text) override;
   int SendKeyboardCommand(int key_code, bool is_down, uint32_t scan_code = 0,
@@ -51,6 +64,7 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
 
   OnKeyAction on_key_action_ = nullptr;
   void* user_ptr_ = nullptr;
+  ShortcutMode shortcut_mode_ = ShortcutMode::kSendToRemote;
   HWND capture_window_ = nullptr;
   std::atomic<bool> hook_active_{false};
   std::atomic<bool> stop_requested_{false};

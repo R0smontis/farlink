@@ -261,6 +261,19 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
         add_files("apps/desktop/tests/stream_control_ergonomics_test.cpp")
 
+    -- Matrix test for the cross-OS keyboard controls. The shortcut-
+    -- passthrough preference, the Ctrl<->Command mapping and the Ctrl+Alt+Del
+    -- / Win+L rows may only appear for a Windows<->macOS pair in the supported
+    -- direction; same-platform, unknown, Linux and mobile peers hide the whole
+    -- section. The mapping helper is exercised for both key edges and the
+    -- keyboard_state heartbeat with Windows-host scan metadata.
+    target("keyboard_platform_support_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_files("apps/desktop/tests/keyboard_platform_support_test.cpp")
+
     -- Wave 5D: pixel-precise scroll dispatcher coalescing, sub-notch
     -- accumulation math, and the macOS continuous scroll event field
     -- contract (CGEventCreateScrollWheelEvent2 continuous/fixed-point).
@@ -545,8 +558,19 @@ function setup_targets()
         set_default(false)
         add_deps("crossdesk_wire")
         add_includedirs("apps/desktop/src/common",
-            "apps/desktop/src/gui/runtime")
+            "apps/desktop/src/gui", "apps/desktop/src/gui/runtime")
         add_files("apps/desktop/tests/cursor_position_test.cpp")
+
+    -- Pure shared-capture cursor policy: smart/host/controller resolution,
+    -- forced web embedding, multi-controller union, transition reporting and
+    -- stale acknowledgement rejection. No platform or capture dependency.
+    target("cursor_mode_host_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_files("apps/desktop/tests/cursor_mode_host_test.cpp",
+            "apps/desktop/src/gui/runtime/cursor_mode_host.cpp")
 
     target("port_forward_tunnel_test")
         set_kind("binary")
@@ -662,6 +686,13 @@ function setup_targets()
         add_packages("nlohmann_json")
         add_deps("config_center")
         add_files("apps/desktop/tests/config_video_codec_roundtrip_test.cpp")
+
+    target("config_cursor_mode_roundtrip_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_deps("config_center")
+        add_files("apps/desktop/tests/config_cursor_mode_roundtrip_test.cpp")
 
     -- Pure style-helper checks always compile; the ConfigCenter INI
     -- round-trip section is enabled here through the define and stays

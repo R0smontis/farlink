@@ -563,16 +563,6 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   } catch (const std::exception&) { return nil; }
 }
 
-+ (nullable NSString *)availableUpdateForAppVersion:(NSString *)appVersion
-                                       releaseJSON:(NSData *)releaseJSON {
-  const auto latest = crossdesk::ParseVersionInfoJSON(std::string_view(
-      static_cast<const char *>(releaseJSON.bytes), releaseJSON.length));
-  if (!latest) return nil;
-  const auto update = crossdesk::AvailableAppUpdate(appVersion.UTF8String ?: "",
-                                                   *latest);
-  return update ? [NSString stringWithUTF8String:update->c_str()] : nil;
-}
-
 - (instancetype)init {
   self = [super init];
   if (self) {
@@ -736,32 +726,6 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 
 - (void)invalidatePresence {
   _presenceGeneration.fetch_add(1);
-}
-
-- (void)sendAnnouncementRequest:(NSData *)request requestID:(NSString *)requestID {
-  NSData *payload = [request copy];
-  NSString *identifier = [requestID copy];
-  const uint64_t generation = _identityGeneration.load();
-  const uint64_t signal_generation = _signalGeneration.load();
-  const uint64_t networking_generation = _networkingGeneration.load();
-  dispatch_async(_rtcQueue, ^{
-    if (generation != self->_identityGeneration.load() ||
-        signal_generation != self->_signalGeneration.load() ||
-        networking_generation != self->_networkingGeneration.load()) return;
-    if (self->_state->identity_peer && self->_state->identity_ready &&
-        !self->_state->identity_base.empty() &&
-        MiniRtcSendSignalMessage(self->_state->identity_peer,
-                          static_cast<const char *>(payload.bytes), payload.length) == 0) return;
-    DispatchMain(^{
-      if (generation != self->_identityGeneration.load() ||
-          signal_generation != self->_signalGeneration.load() ||
-          networking_generation != self->_networkingGeneration.load()) return;
-      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
-      if ([delegate respondsToSelector:@selector(rtcBridge:didFailAnnouncementRequest:)]) {
-        [delegate rtcBridge:self didFailAnnouncementRequest:identifier];
-      }
-    });
-  });
 }
 
 - (void)sendVideoSettingsWithQuality:(NSInteger)quality
@@ -1263,9 +1227,6 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   MiniRtcParams params = MakeParams(*_state, _state->identity_with_password,
                              &_state->identity_context);
   _state->identity_peer = MiniRtcCreatePeer(&params);
-  NSString *cache = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-  MiniRtcSetAnnouncementCacheDirectory(_state->identity_peer,
-      [cache stringByAppendingPathComponent:@"CrossDeskMobile/AnnouncementCatalog"].fileSystemRepresentation);
   if (!_state->identity_peer || MiniRtcInit(_state->identity_peer) != 0) {
     [self destroyIdentityPeer];
     [self handleSignalState:CrossDeskSignalStateFailed
@@ -1472,19 +1433,6 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   NSDictionary *object = static_cast<NSDictionary *>(decoded);
   NSString *type = object[@"type"];
   if (![type isKindOfClass:NSString.class]) return;
-
-  if ([type isEqualToString:@"announcements"] ||
-      [type isEqualToString:@"announcements_changed"]) {
-    DispatchMain(^{
-      if (generation != self->_identityGeneration.load() ||
-          signal_generation != self->_signalGeneration.load()) return;
-      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
-      if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveAnnouncementMessage:)]) {
-        [delegate rtcBridge:self didReceiveAnnouncementMessage:payload];
-      }
-    });
-    return;
-  }
 
   NSMutableDictionary<NSString *, NSNumber *> *presence =
       [NSMutableDictionary dictionary];

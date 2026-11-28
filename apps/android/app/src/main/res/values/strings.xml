@@ -4,8 +4,6 @@
     <string name="text_58b6df1059088699" formatted="false">" · Completed"</string>
     <string name="text_53af552fb3af7f6e" formatted="false">" Transfer failed"</string>
     <string name="text_23ebae95d26dfe5e" formatted="false">" devices"</string>
-    <string name="text_a7f4dfd234a43b16" formatted="false">" Article · "</string>
-    <string name="text_2c894057fc526576" formatted="false">" unread items"</string>
     <string name="text_957c79e49d0de639" formatted="false">"Farlink remote connection"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL version 3"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"OpenFEC notice"</string>
@@ -15,10 +13,8 @@
     <string name="text_ef813fec7d6d8a3b" formatted="false">"TURN relay"</string>
     <string name="text_ebede975edd52aee" formatted="false">"{0} transmission failed"</string>
     <string name="text_b3ffb6e982ecf5df" formatted="false">"Devices: {0}"</string>
-    <string name="text_fc66a78b9e27fecf" formatted="false">"{0} unread items"</string>
     <string name="text_dcb59cdcf66150a1" formatted="false">"{0}, receiving {1}, sending {2}, packet loss rate {3}"</string>
     <string name="text_01965b3249458d01" formatted="false">"● Connected"</string>
-    <string name="text_eb4236fe6a926a5a" formatted="false">"Pull down to refresh"</string>
     <string name="text_37772187ab854191" formatted="false">"Loss Rate"</string>
     <string name="text_a567bdaa11367f26" formatted="false">"Medium"</string>
     <string name="text_e6ff95a9fe6acc7f" formatted="false">"Prioritizes keeping the picture smooth, and will reduce resolution more aggressively when bandwidth or encoding pressure is high."</string>
@@ -29,29 +25,17 @@
     <string name="text_3bcdcd330bb3044c" formatted="false">"Save remote screen previews"</string>
     <string name="text_0f197074373e38fd" formatted="false">"Save remote screen preview?"</string>
     <string name="text_71ca53f95a8484da" formatted="false">"The signaling connection is interrupted, please reconnect."</string>
-    <string name="text_231cbc4337c5a60c" formatted="false">"Mark all as read"</string>
-    <string name="text_789f22a8b1b34797" formatted="false">"Announcement loading failed, please try again."</string>
-    <string name="text_00554b17c432937e" formatted="false">"Announcement details"</string>
-    <string name="text_2428420e407fe2e8" formatted="false">"Total "</string>
-    <string name="text_d977c7568cc5201e" formatted="false">"Total {0} items ·{1} unread items"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"About"</string>
     <string name="text_c3ec71e505162929" formatted="false">"About Farlink"</string>
-    <string name="text_390a95b65eb33052" formatted="false">"About, there is a new version"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"Close"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"Close control bar"</string>
     <string name="text_4eb0565cc4658d7f" formatted="false">"Disable privacy screen"</string>
     <string name="text_7d466b69be42fc43" formatted="false">"Balances clarity and smoothness, only gradually reducing resolution under constant pressure."</string>
     <string name="text_b92421822c213c2b" formatted="false">"Resolution"</string>
     <string name="text_2f9daa828907b93f" formatted="false">"Delete"</string>
-    <string name="text_0e46cdb3442edfba" formatted="false">"Delete announcement"</string>
     <string name="text_f2cf9101bb2d8816" formatted="false">"Delete record"</string>
-    <string name="text_d087671ca7df7f0f" formatted="false">"Delete this announcement?"</string>
-    <string name="text_33e7584cd5c252d7" formatted="false">"Refresh announcement"</string>
     <string name="text_8c10e2c1728ddf8e" formatted="false">"Clipboard"</string>
     <string name="text_517405bc78cc0f2f" formatted="false">"No text in clipboard"</string>
-    <string name="text_4927a53bcc886afb" formatted="false">"Loading…"</string>
-    <string name="text_af90a08fec8ee28d" formatted="false">"Load more"</string>
-    <string name="text_a739f24a9fd8a5d9" formatted="false">"Update recommended"</string>
     <string name="text_861521c9e107c648" formatted="false">"Native connection initialization failed"</string>
     <string name="text_edecf0ae6e5144f9" formatted="false">"Send"</string>
     <string name="text_43b7b60867ca51e7" formatted="false">"Send "</string>
@@ -78,7 +62,6 @@
     <string name="text_22dc6217af77bc37" formatted="false">"Letters &amp; numbers"</string>
     <string name="text_9ca1cdaf831182e3" formatted="false">"Secure storage or certificate initialization failed, please try again or clear application data"</string>
     <string name="text_c0b3fbff51ccc40b" formatted="false">"Done"</string>
-    <string name="text_678328f6f02881c7" formatted="false">"You can check for updates after completing privacy authorization"</string>
     <string name="text_c4361f9abdba4882" formatted="false">"Register the local identity after completing privacy authorization"</string>
     <string name="text_c29b888e357d727d" formatted="false">"Password saving failed, this connection can still be used"</string>
     <string name="text_3f31300a23afb390" formatted="false">"Passwords are saved encrypted in the native Android Keystore"</string>
@@ -97,7 +80,6 @@
     <string name="text_c28d86acbedba3b6" formatted="false">"Background keep-alive is enabled, switching applications can continue to maintain the connection"</string>
     <string name="text_506409ec08cb2a79" formatted="false">"Background keepalive enabled to return or disconnect from connection notifications"</string>
     <string name="text_521e65ffc7d0ff2d" formatted="false">"Granted"</string>
-    <string name="text_efdd1a47e4beb2f9" formatted="false">"Read"</string>
     <string name="text_1f672b9b18d18e87" formatted="false">"Connected "</string>
     <string name="text_9c05d9d7fa1b0abd" formatted="false">"Connected to server"</string>
     <string name="text_f9404bf335bc14cf" formatted="false">"Frame rate"</string>
@@ -109,7 +91,6 @@
     <string name="text_c8bb8255390df3b6" formatted="false">"Enable privacy screen"</string>
     <string name="text_c6ecaca362ae1c80" formatted="false">"Open-source components"</string>
     <string name="text_6099db946bdb5ee4" formatted="false">"Open source software rights description"</string>
-    <string name="text_6e86570183c3cdd0" formatted="false">"This is currently the latest version"</string>
     <string name="text_24a52788cf474bf6" formatted="false">"Currently, the remote end does not support direct input of this text. Please use a version of the controlled end that supports text input, or send it through the clipboard."</string>
     <string name="text_33f25b500697a7d9" formatted="false">"Upon successful connection, the nearest remote device will be displayed here."</string>
     <string name="text_70341256d7317e7d" formatted="false">"I have read and agreed to the Privacy Policy"</string>
@@ -137,18 +118,11 @@
     <string name="text_09b1395f50589327" formatted="false">"Will return to the homepage after disconnecting"</string>
     <string name="text_a73c0680db0d2e06" formatted="false">"Disconnect remote connection?"</string>
     <string name="text_a33f3804768e68ee" formatted="false">"Disconnect"</string>
-    <string name="text_47ceaf502c5a05d6" formatted="false">"New version"</string>
-    <string name="text_78823e6cf1a8afe5" formatted="false">"New version available: v"</string>
-    <string name="text_b7e58b67fa8f7e78" formatted="false">"New version available: v{0}"</string>
-    <string name="text_ef23787ec32c5588" formatted="false">"No unread announcements"</string>
-    <string name="text_dca2c418ac967366" formatted="false">"Unable to save reading status locally. Please try again."</string>
-    <string name="text_5c92da76360056cc" formatted="false">"Unable to delete this announcement. Please try again."</string>
     <string name="text_615709dd3129313c" formatted="false">"Unable to initiate remote connection"</string>
     <string name="text_a5c4f4ad79a640ae" formatted="false">"Unable to read open source license"</string>
     <string name="text_1a13ea5910a0c5e6" formatted="false">"Display"</string>
     <string name="text_ffe21a671190323e" formatted="false">"Show password"</string>
     <string name="text_a94460e8a04f04c5" formatted="false">"Not now"</string>
-    <string name="text_6d9a7758610a2432" formatted="false">"No announcements"</string>
     <string name="text_0b290c6600d92f43" formatted="false">"Recent connections"</string>
     <string name="text_2388cbc6a486af9f" formatted="false">"Server"</string>
     <string name="text_dfe408e686175095" formatted="false">"Server TLS certificate verification failed"</string>
@@ -159,23 +133,18 @@
     <string name="text_f95ea7f4c063eea7" formatted="false">"Not enabled"</string>
     <string name="text_c8f7ed6f2186fb98" formatted="false">"No browser found to open the link"</string>
     <string name="text_94bc3d40defef3e9" formatted="false">"Unauthorized"</string>
-    <string name="text_4d0680f9efaef147" formatted="false">"Unread"</string>
     <string name="text_d1fcb66a323a16f5" formatted="false">"Server not connected · Click to try again"</string>
     <string name="text_7eea7966c0b746c5" formatted="false">"This application uses OpenFEC for forward error correction under CeCILL-C 1.0, which provides limited warranties and limits liability. See the full license for details."</string>
     <string name="text_c611b4e50b0dbc08" formatted="false">"Local ID "</string>
     <string name="text_97d10220f08dd7fc" formatted="false">"Local ID {0}"</string>
     <string name="text_91f15d505770d7a0" formatted="false">"Source code and build instructions for this version"</string>
     <string name="text_5b2c8ca2c5a87241" formatted="false">"Source revision is unavailable for this build."</string>
-    <string name="text_f0e274aa130e08a2" formatted="false">"Release to refresh"</string>
     <string name="text_47077144715b7074" formatted="false">"Build instructions"</string>
     <string name="text_837ab2d0b2f4cb98" formatted="false">"Build recipes and project patches"</string>
     <string name="text_921c3b62f1f7d6f4" formatted="false">"View source code"</string>
-    <string name="text_fdd1059f10c4b979" formatted="false">"Check failed. Please try again later."</string>
-    <string name="text_7f68ebad19ba6bcd" formatted="false">"Check for updates"</string>
     <string name="text_4f4d1e704e38c161" formatted="false">"Closing privacy screen…"</string>
     <string name="text_2a05f6fbd3f4436e" formatted="false">"Establishing secure connection…"</string>
     <string name="text_0da575e3c92de73a" formatted="false">"Turning on privacy screen..."</string>
-    <string name="text_91834aebecabcbc3" formatted="false">"Checking for updates…"</string>
     <string name="text_0571a5f5f8ec4c83" formatted="false">"Clearing..."</string>
     <string name="text_0e6336c8fe918730" formatted="false">"Obtaining local ID..."</string>
     <string name="text_faebd20c2801fd0f" formatted="false">"Reading selected file..."</string>
@@ -200,7 +169,6 @@
     <string name="text_12b41b7a3fbcf8ca" formatted="false">"Video Capture Frame Rate"</string>
     <string name="text_66062971234f422d" formatted="false">"Trackpad"</string>
     <string name="text_c421dc051bea3f11" formatted="false">"Relative mouse"</string>
-    <string name="text_de32e20193ad1042" formatted="false">"Got it"</string>
     <string name="text_fac2a67ad87807c4" formatted="false">"OK"</string>
     <string name="text_36f33adaf0942634" formatted="false">"Confirm"</string>
     <string name="text_a5b7fba4dbd8f622" formatted="false">"Confirm connection"</string>
@@ -220,7 +188,6 @@
     <string name="text_dffd0c12b8f27247" formatted="false">"Virtual mouse"</string>
     <string name="text_537f1d58c460e682" formatted="false">"Drag virtual mouse"</string>
     <string name="text_62c199f37bf95869" formatted="false">"The remote privacy screen was unlocked using the local shortcut. Lock it again to restore privacy and disable local shortcut unlocking."</string>
-    <string name="text_a569ce729c1d6e19" formatted="false">"The controlled version is too low, please upgrade to the latest version."</string>
     <string name="text_d814476826827b78" formatted="false">"Remote encoder"</string>
     <string name="text_488402883e27f6f0" formatted="false">"Text to be sent to the remote end"</string>
     <string name="text_c20f7618d330a854" formatted="false">"Video"</string>
@@ -230,7 +197,6 @@
     <string name="text_5e7628f043ce71d0" formatted="false">"Device identity failed to save, please check secure storage"</string>
     <string name="text_5d35ee0d7945fcbc" formatted="false">"Device identity and selected saved access passwords are encrypted using Android Keystore. Connection records are only saved locally and are not included in device backup. The clipboard contents are cleared when the session is ended. Stay in session with picture-in-picture or connected notifications after leaving the app, and disconnect within the app or notifications."</string>
     <string name="text_df3d58c7d84b85f2" formatted="false">"Settings"</string>
-    <string name="text_4f8771952222a011" formatted="false">"Settings, there is a new version"</string>
     <string name="text_f4f712d5be91721a" formatted="false">"Access password"</string>
     <string name="text_dd6c465847af1b60" formatted="false">"The access password is wrong, please re-enter it."</string>
     <string name="text_defba1d2989bfab4" formatted="false">"Certificate verification failed · Click to try again"</string>
@@ -246,7 +212,6 @@
     <string name="text_572cf45ba43634b3" formatted="false">"Back"</string>
     <string name="text_7565f94031582c7c" formatted="false">"Return to control bar"</string>
     <string name="text_55113b6925c362fd" formatted="false">"No connection record yet"</string>
-    <string name="text_3aa527b2106cc987" formatted="false">"This announcement has been updated or deleted, please return to the announcement list to view it."</string>
     <string name="text_e357aa9a0fb28c16" formatted="false">"Remote task is closed"</string>
     <string name="text_c255841f68096d3b" formatted="false">"Remote Desktop"</string>
     <string name="text_133f4c7dabd88b97" formatted="false">"Remote desktop touch area"</string>
@@ -270,14 +235,11 @@
     <string name="text_f741e0536210eafa" formatted="false">"Connection prompt"</string>
     <string name="text_485a26050ce57431" formatted="false">"Connection method"</string>
     <string name="text_5a048351a77fe88d" formatted="false">"Connect to server"</string>
-    <string name="text_5854c4add7ab0f7a" formatted="false">"Connect to the server to get the latest announcements."</string>
     <string name="text_32cd27b5a72515f3" formatted="false">"Connection timed out, please check the device ID, server and remote online status"</string>
     <string name="text_6edc4b54cc1a9838" formatted="false">"Connect to remote desktop"</string>
     <string name="text_d5407b4f3c666681" formatted="false">"Backspace"</string>
-    <string name="text_e02926784fcedb91" formatted="false">"Announcements"</string>
     <string name="text_465a092680d132b3" formatted="false">"Some previews could not be cleared, please try again."</string>
     <string name="text_b8784c8dd5636ff2" formatted="false">"Try again"</string>
-    <string name="text_a504fb6f162bdb20" formatted="false">"Retry saving reading status"</string>
     <string name="text_ff9872a023e3a8aa" formatted="false">"Lock"</string>
     <string name="text_864200bbb241e067" formatted="false">"Keyboard"</string>
     <string name="text_1f0f014d4177a0cc" formatted="false">"Read and authorize"</string>

@@ -16,7 +16,7 @@
 | `desktop-settings-deskhub-*.png` | 桌面墙传输设置 / DeskHub video settings | 1280 × 1008 |
 | `desktop-self-hosted-*.png` | 自托管设置 / Self-hosting | 1280 × 1008 |
 | `desktop-stream-video-settings-*.png` | 会话工具栏与画面设置 / Session video settings | 1920 × 1264 |
-| `desktop-about-*.png` | 关于与检查更新 / About and update check | 1280 × 1008 |
+| `desktop-about-*.png` | 关于与开源许可 / About and open-source licenses | 1280 × 1008 |
 | `desktop-files-*.png` | 双栏文件传输 / Dual-pane file transfer | 1920 × 1304 |
 | `desktop-feedback-*.png` | 反馈与诊断日志入口 / Feedback and diagnostic log export | 1280 × 1008 |
 | `web-client.png`（中文） | Web 连接首页 / Web connection page | 2560 × 1440 |

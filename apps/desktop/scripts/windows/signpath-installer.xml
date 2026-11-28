@@ -3,13 +3,13 @@
   <parameters>
     <parameter name="version" required="true" />
   </parameters>
-  <pe-file path="farlink-win-x64-${version}.exe"
+  <pe-file path="farlink-windows-x64-${version}-setup.exe"
            product-name="Farlink"
            product-version="${version}"
            file-version="${version}"
            company-name="Farlink contributors"
            copyright="Copyright (C) Farlink contributors"
-           original-filename="farlink-win-x64-${version}.exe">
+           original-filename="farlink-windows-x64-${version}-setup.exe">
     <authenticode-sign />
   </pe-file>
 </artifact-configuration>

@@ -4,8 +4,6 @@
     <string name="text_58b6df1059088699" formatted="false">" · 완료"</string>
     <string name="text_53af552fb3af7f6e" formatted="false">" 전송 실패"</string>
     <string name="text_23ebae95d26dfe5e" formatted="false">" 장치"</string>
-    <string name="text_a7f4dfd234a43b16" formatted="false">" 기사 · "</string>
-    <string name="text_2c894057fc526576" formatted="false">" 읽지 않은 항목"</string>
     <string name="text_957c79e49d0de639" formatted="false">"Farlink원격접속"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL 버전 3"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"OpenFEC공지"</string>
@@ -15,10 +13,8 @@
     <string name="text_ef813fec7d6d8a3b" formatted="false">"TURN 릴레이"</string>
     <string name="text_ebede975edd52aee" formatted="false">"{0}전송 실패"</string>
     <string name="text_b3ffb6e982ecf5df" formatted="false">"기기: {0}"</string>
-    <string name="text_fc66a78b9e27fecf" formatted="false">"{0}읽지 않은 항목"</string>
     <string name="text_dcb59cdcf66150a1" formatted="false">"{0}, 수신{1}, 송신{2}, 패킷 손실률{3}"</string>
     <string name="text_01965b3249458d01" formatted="false">"● 연결됨"</string>
-    <string name="text_eb4236fe6a926a5a" formatted="false">"아래로 당겨 새로고침"</string>
     <string name="text_37772187ab854191" formatted="false">"손실률"</string>
     <string name="text_a567bdaa11367f26" formatted="false">"중간"</string>
     <string name="text_e6ff95a9fe6acc7f" formatted="false">"영상을 부드럽게 유지하는 데 우선 순위를 두며 대역폭이나 인코딩 압력이 높을 때 해상도를 더욱 적극적으로 줄입니다."</string>
@@ -29,29 +25,17 @@
     <string name="text_3bcdcd330bb3044c" formatted="false">"원격 화면 미리보기 저장"</string>
     <string name="text_0f197074373e38fd" formatted="false">"원격 화면 미리보기를 저장하시겠습니까?"</string>
     <string name="text_71ca53f95a8484da" formatted="false">"신호 연결이 중단되었습니다. 다시 연결하십시오."</string>
-    <string name="text_231cbc4337c5a60c" formatted="false">"모두 읽음으로 표시"</string>
-    <string name="text_789f22a8b1b34797" formatted="false">"공지사항 로딩에 실패했습니다. 다시 시도해주세요."</string>
-    <string name="text_00554b17c432937e" formatted="false">"공지사항"</string>
-    <string name="text_2428420e407fe2e8" formatted="false">"합계 "</string>
-    <string name="text_d977c7568cc5201e" formatted="false">"총{0}항목 ·{1}읽지 않은 항목"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"소개"</string>
     <string name="text_c3ec71e505162929" formatted="false">"Farlink 정보"</string>
-    <string name="text_390a95b65eb33052" formatted="false">"새 버전이 있습니다."</string>
     <string name="text_3fd47edce45b3603" formatted="false">"닫기"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"컨트롤 바 닫기"</string>
     <string name="text_4eb0565cc4658d7f" formatted="false">"개인 정보 보호 화면 비활성화"</string>
     <string name="text_7d466b69be42fc43" formatted="false">"선명도와 부드러움의 균형을 유지하며 일정한 압력을 가하면 해상도가 점차 감소합니다."</string>
     <string name="text_b92421822c213c2b" formatted="false">"해상도"</string>
     <string name="text_2f9daa828907b93f" formatted="false">"삭제"</string>
-    <string name="text_0e46cdb3442edfba" formatted="false">"공지사항 삭제"</string>
     <string name="text_f2cf9101bb2d8816" formatted="false">"기록 삭제"</string>
-    <string name="text_d087671ca7df7f0f" formatted="false">"이 공지를 삭제하시겠습니까?"</string>
-    <string name="text_33e7584cd5c252d7" formatted="false">"새로고침 안내"</string>
     <string name="text_8c10e2c1728ddf8e" formatted="false">"클립보드"</string>
     <string name="text_517405bc78cc0f2f" formatted="false">"클립보드에 텍스트가 없습니다."</string>
-    <string name="text_4927a53bcc886afb" formatted="false">"로드 중…"</string>
-    <string name="text_af90a08fec8ee28d" formatted="false">"더 로드하기"</string>
-    <string name="text_a739f24a9fd8a5d9" formatted="false">"업데이트 안내"</string>
     <string name="text_861521c9e107c648" formatted="false">"기본 연결 초기화 실패"</string>
     <string name="text_edecf0ae6e5144f9" formatted="false">"송신"</string>
     <string name="text_43b7b60867ca51e7" formatted="false">"보내기 "</string>
@@ -78,7 +62,6 @@
     <string name="text_22dc6217af77bc37" formatted="false">"문자·숫자"</string>
     <string name="text_9ca1cdaf831182e3" formatted="false">"보안 저장 또는 인증서 초기화에 실패했습니다. 다시 시도하거나 애플리케이션 데이터를 삭제하세요."</string>
     <string name="text_c0b3fbff51ccc40b" formatted="false">"완료"</string>
-    <string name="text_678328f6f02881c7" formatted="false">"개인정보 동의 완료 후 업데이트 내용을 확인할 수 있습니다."</string>
     <string name="text_c4361f9abdba4882" formatted="false">"개인정보 인증 완료 후 로컬 신원 등록"</string>
     <string name="text_c29b888e357d727d" formatted="false">"비밀번호 저장에 실패했습니다. 이 연결은 계속 사용할 수 있습니다."</string>
     <string name="text_3f31300a23afb390" formatted="false">"비밀번호는 기본 Android 키 저장소에 암호화되어 저장됩니다."</string>
@@ -97,7 +80,6 @@
     <string name="text_c28d86acbedba3b6" formatted="false">"백그라운드 연결 유지가 활성화되어 전환 애플리케이션이 계속 연결을 유지할 수 있습니다."</string>
     <string name="text_506409ec08cb2a79" formatted="false">"연결 알림에서 돌아가거나 연결을 끊기 위해 백그라운드 연결 유지가 활성화되었습니다."</string>
     <string name="text_521e65ffc7d0ff2d" formatted="false">"승인됨"</string>
-    <string name="text_efdd1a47e4beb2f9" formatted="false">"읽기"</string>
     <string name="text_1f672b9b18d18e87" formatted="false">"연결됨 "</string>
     <string name="text_9c05d9d7fa1b0abd" formatted="false">"서버에 연결됨"</string>
     <string name="text_f9404bf335bc14cf" formatted="false">"프레임 속도"</string>
@@ -109,7 +91,6 @@
     <string name="text_c8bb8255390df3b6" formatted="false">"개인 정보 보호 화면 활성화"</string>
     <string name="text_c6ecaca362ae1c80" formatted="false">"오픈 소스 구성 요소"</string>
     <string name="text_6099db946bdb5ee4" formatted="false">"오픈소스 소프트웨어 권리 설명"</string>
-    <string name="text_6e86570183c3cdd0" formatted="false">"현재 최신 버전입니다."</string>
     <string name="text_24a52788cf474bf6" formatted="false">"현재 원격측에서는 이 텍스트를 직접 입력하는 기능을 지원하지 않습니다. 텍스트 입력을 지원하는 제어된 버전을 사용하거나 클립보드를 통해 보내주세요."</string>
     <string name="text_33f25b500697a7d9" formatted="false">"성공적으로 연결되면 가장 가까운 원격 장치가 여기에 표시됩니다."</string>
     <string name="text_70341256d7317e7d" formatted="false">"개인정보 보호정책을 읽었으며 이에 동의합니다."</string>
@@ -137,18 +118,11 @@
     <string name="text_09b1395f50589327" formatted="false">"연결을 끊으면 홈페이지로 돌아갑니다."</string>
     <string name="text_a73c0680db0d2e06" formatted="false">"원격 연결을 끊으시겠습니까?"</string>
     <string name="text_a33f3804768e68ee" formatted="false">"연결 해제"</string>
-    <string name="text_47ceaf502c5a05d6" formatted="false">"새 버전"</string>
-    <string name="text_78823e6cf1a8afe5" formatted="false">"새 버전 사용 가능: v"</string>
-    <string name="text_b7e58b67fa8f7e78" formatted="false">"새 버전 사용 가능: v{0}"</string>
-    <string name="text_ef23787ec32c5588" formatted="false">"읽지 않은 공지사항 없음"</string>
-    <string name="text_dca2c418ac967366" formatted="false">"읽기 상태를 로컬에 저장할 수 없습니다. 다시 시도해 주세요."</string>
-    <string name="text_5c92da76360056cc" formatted="false">"이 공지를 삭제할 수 없습니다. 다시 시도해 주세요."</string>
     <string name="text_615709dd3129313c" formatted="false">"원격 연결을 시작할 수 없습니다"</string>
     <string name="text_a5c4f4ad79a640ae" formatted="false">"오픈소스 라이선스를 읽을 수 없습니다."</string>
     <string name="text_1a13ea5910a0c5e6" formatted="false">"디스플레이"</string>
     <string name="text_ffe21a671190323e" formatted="false">"비밀번호 표시"</string>
     <string name="text_a94460e8a04f04c5" formatted="false">"나중에"</string>
-    <string name="text_6d9a7758610a2432" formatted="false">"공지 없음"</string>
     <string name="text_0b290c6600d92f43" formatted="false">"최근 연결"</string>
     <string name="text_2388cbc6a486af9f" formatted="false">"서버"</string>
     <string name="text_dfe408e686175095" formatted="false">"ServerTLS인증서 확인 실패"</string>
@@ -159,23 +133,18 @@
     <string name="text_f95ea7f4c063eea7" formatted="false">"활성화되지 않음"</string>
     <string name="text_c8f7ed6f2186fb98" formatted="false">"링크를 열 수 있는 브라우저가 없습니다."</string>
     <string name="text_94bc3d40defef3e9" formatted="false">"무단"</string>
-    <string name="text_4d0680f9efaef147" formatted="false">"읽지 않음"</string>
     <string name="text_d1fcb66a323a16f5" formatted="false">"서버가 연결되지 않았습니다. · 다시 시도하려면 클릭하세요."</string>
     <string name="text_7eea7966c0b746c5" formatted="false">"이 애플리케이션은 제한된 보증과 책임 제한을 제공하는CeCILL-C1.0에 따라 순방향 오류 수정을 위해OpenFEC를 사용합니다. 자세한 내용은 전체 라이센스를 참조하세요."</string>
     <string name="text_c611b4e50b0dbc08" formatted="false">"로컬 ID "</string>
     <string name="text_97d10220f08dd7fc" formatted="false">"로컬 ID{0}"</string>
     <string name="text_91f15d505770d7a0" formatted="false">"이 버전의 소스 코드 및 빌드 지침"</string>
     <string name="text_5b2c8ca2c5a87241" formatted="false">"이 빌드에는 소스 개정을 사용할 수 없습니다."</string>
-    <string name="text_f0e274aa130e08a2" formatted="false">"새로고침하려면 릴리즈하세요"</string>
     <string name="text_47077144715b7074" formatted="false">"빌드 지침"</string>
     <string name="text_837ab2d0b2f4cb98" formatted="false">"레시피 및 프로젝트 패치 빌드"</string>
     <string name="text_921c3b62f1f7d6f4" formatted="false">"소스코드 보기"</string>
-    <string name="text_fdd1059f10c4b979" formatted="false">"확인에 실패했습니다. 나중에 다시 시도해 주세요."</string>
-    <string name="text_7f68ebad19ba6bcd" formatted="false">"업데이트 확인"</string>
     <string name="text_4f4d1e704e38c161" formatted="false">"개인정보 보호 화면을 닫는 중…"</string>
     <string name="text_2a05f6fbd3f4436e" formatted="false">"보안 연결 설정 중…"</string>
     <string name="text_0da575e3c92de73a" formatted="false">"개인정보 보호 화면을 켜는 중..."</string>
-    <string name="text_91834aebecabcbc3" formatted="false">"업데이트 확인 중…"</string>
     <string name="text_0571a5f5f8ec4c83" formatted="false">"지우는 중..."</string>
     <string name="text_0e6336c8fe918730" formatted="false">"로컬 ID를 얻는 중..."</string>
     <string name="text_faebd20c2801fd0f" formatted="false">"선택한 파일을 읽는 중..."</string>
@@ -200,7 +169,6 @@
     <string name="text_12b41b7a3fbcf8ca" formatted="false">"비디오 캡처 프레임 속도"</string>
     <string name="text_66062971234f422d" formatted="false">"트랙패드"</string>
     <string name="text_c421dc051bea3f11" formatted="false">"상대 마우스"</string>
-    <string name="text_de32e20193ad1042" formatted="false">"알겠습니다"</string>
     <string name="text_fac2a67ad87807c4" formatted="false">"알았어"</string>
     <string name="text_36f33adaf0942634" formatted="false">"확인"</string>
     <string name="text_a5b7fba4dbd8f622" formatted="false">"연결 확인"</string>
@@ -220,7 +188,6 @@
     <string name="text_dffd0c12b8f27247" formatted="false">"가상마우스"</string>
     <string name="text_537f1d58c460e682" formatted="false">"가상 마우스 드래그"</string>
     <string name="text_62c199f37bf95869" formatted="false">"로컬 단축키를 사용하여 원격 개인정보 보호 화면을 잠금 해제했습니다. 개인정보 보호를 복원하고 로컬 바로가기 잠금 해제를 비활성화하려면 다시 잠그세요."</string>
-    <string name="text_a569ce729c1d6e19" formatted="false">"제어 버전이 너무 낮습니다. 최신 버전으로 업그레이드하세요."</string>
     <string name="text_d814476826827b78" formatted="false">"리모트 엔코더"</string>
     <string name="text_488402883e27f6f0" formatted="false">"원격지로 보낼 텍스트"</string>
     <string name="text_c20f7618d330a854" formatted="false">"영상"</string>
@@ -230,7 +197,6 @@
     <string name="text_5e7628f043ce71d0" formatted="false">"기기 ID를 저장하지 못했습니다. 보안 저장소를 확인하세요."</string>
     <string name="text_5d35ee0d7945fcbc" formatted="false">"기기 ID와 선택된 저장된 액세스 비밀번호는 Android Keystore를 사용하여 암호화됩니다. 연결 기록은 로컬에만 저장되며 장치 백업에는 포함되지 않습니다. 세션이 종료되면 클립보드 내용이 지워집니다. 앱을 종료한 후에도 PIP(picture-in-picture) 또는 연결된 알림으로 세션을 유지하고 앱 또는 알림 내에서 연결을 끊습니다."</string>
     <string name="text_df3d58c7d84b85f2" formatted="false">"설정"</string>
-    <string name="text_4f8771952222a011" formatted="false">"설정, 새 버전이 있습니다"</string>
     <string name="text_f4f712d5be91721a" formatted="false">"접속 비밀번호"</string>
     <string name="text_dd6c465847af1b60" formatted="false">"접속비밀번호가 잘못되었습니다. 다시 입력해 주세요."</string>
     <string name="text_defba1d2989bfab4" formatted="false">"인증서 확인 실패 · 다시 시도하려면 클릭하세요."</string>
@@ -246,7 +212,6 @@
     <string name="text_572cf45ba43634b3" formatted="false">"뒤로"</string>
     <string name="text_7565f94031582c7c" formatted="false">"컨트롤 바로 돌아가기"</string>
     <string name="text_55113b6925c362fd" formatted="false">"아직 접속기록이 없습니다"</string>
-    <string name="text_3aa527b2106cc987" formatted="false">"본 공지사항은 업데이트 또는 삭제되었습니다. 공지사항 목록으로 돌아가서 확인하시기 바랍니다."</string>
     <string name="text_e357aa9a0fb28c16" formatted="false">"원격 작업이 종료되었습니다."</string>
     <string name="text_c255841f68096d3b" formatted="false">"원격 데스크톱"</string>
     <string name="text_133f4c7dabd88b97" formatted="false">"원격 데스크톱 터치 영역"</string>
@@ -270,14 +235,11 @@
     <string name="text_f741e0536210eafa" formatted="false">"연결 프롬프트"</string>
     <string name="text_485a26050ce57431" formatted="false">"연결 방법"</string>
     <string name="text_5a048351a77fe88d" formatted="false">"서버에 접속"</string>
-    <string name="text_5854c4add7ab0f7a" formatted="false">"서버에 접속하여 최신 공지사항을 받아보세요."</string>
     <string name="text_32cd27b5a72515f3" formatted="false">"연결 시간이 초과되었습니다. 장치 ID, 서버 및 원격 온라인 상태를 확인하십시오."</string>
     <string name="text_6edc4b54cc1a9838" formatted="false">"원격 데스크톱에 연결"</string>
     <string name="text_d5407b4f3c666681" formatted="false">"백스페이스"</string>
-    <string name="text_e02926784fcedb91" formatted="false">"공지사항"</string>
     <string name="text_465a092680d132b3" formatted="false">"일부 미리보기를 삭제할 수 없습니다. 다시 시도해 주세요."</string>
     <string name="text_b8784c8dd5636ff2" formatted="false">"다시 시도해 보세요"</string>
-    <string name="text_a504fb6f162bdb20" formatted="false">"읽은 상태 저장 다시 시도"</string>
     <string name="text_ff9872a023e3a8aa" formatted="false">"잠금"</string>
     <string name="text_864200bbb241e067" formatted="false">"키보드"</string>
     <string name="text_1f0f014d4177a0cc" formatted="false">"읽기 및 승인"</string>

@@ -18,33 +18,30 @@ struct VideoPoint {
   float y;
 };
 
-// Area dimensions and pointer positions must use the same coordinate space.
-// Slint supplies both in logical pixels; remote input is resolution
-// independent.
-inline std::optional<VideoPoint> MapVideoPoint(float x, float y,
-                                               float area_width,
-                                               float area_height,
-                                               int video_width,
-                                               int video_height) {
-  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(area_width) ||
-      !std::isfinite(area_height) || area_width <= 0 || area_height <= 0 ||
-      video_width <= 0 || video_height <= 0) {
-    return std::nullopt;
+// Letterboxed image in the same logical pixels as the incoming pointer.
+struct VideoContentRect {
+  double left, top, width, height;
+
+  static std::optional<VideoContentRect> Fit(float width, float height,
+                                             int video_width, int video_height) {
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0 ||
+        video_width <= 0 || video_height <= 0) return std::nullopt;
+    const double scale = std::min(double(width) / video_width, double(height) / video_height);
+    const double w = video_width * scale, h = video_height * scale;
+    return VideoContentRect{(width - w) / 2, (height - h) / 2, w, h};
   }
 
-  const double scale =
-      std::min(static_cast<double>(area_width) / video_width,
-               static_cast<double>(area_height) / video_height);
-  const double width = video_width * scale;
-  const double height = video_height * scale;
-  const double left = (area_width - width) * 0.5;
-  const double top = (area_height - height) * 0.5;
-  if (x < left || x > left + width || y < top || y > top + height) {
-    return std::nullopt;
+  std::optional<VideoPoint> Normalize(float x, float y) const {
+    if (!(x >= left && x <= left + width && y >= top && y <= top + height))
+      return std::nullopt;
+    return VideoPoint{float((x - left) / width), float((y - top) / height)};
   }
-  return VideoPoint{static_cast<float>((x - left) / width),
-                    static_cast<float>((y - top) / height)};
-}
+
+  VideoPoint Local(VideoPoint normalized) const {
+    return {float(left + normalized.x * width), float(top + normalized.y * height)};
+  }
+};
+
 
 }  // namespace crossdesk
 

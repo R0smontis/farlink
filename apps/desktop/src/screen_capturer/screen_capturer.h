@@ -54,6 +54,20 @@ class ScreenCapturer {
   // Must be safe to call before Start() and while a stream is live; the
   // backend applies it through its normal reconfiguration path.
   virtual void SetTrueColorEnabled(bool enabled) { (void)enabled; }
+  // Live capture-cursor switch used by host-side cursor-mode negotiation.
+  // |enabled| true embeds the system cursor in captured frames so controllers
+  // must not draw their own; false excludes it from capture. Backends without
+  // a live path return non-zero and keep their current behavior. Must be safe
+  // while a stream is live and when capture is stopped (the next Start uses
+  // the value). Append-only virtual: do not reorder existing slots.
+  virtual int SetCursorCapture(bool enabled) {
+    (void)enabled;
+    return -1;
+  }
+  // True only when the cursor is actually embedded in frames produced by the
+  // running backend's most recently applied configuration. Asynchronous
+  // backends must report the last completed configuration, not the request.
+  virtual bool CaptureCursorEmbedded() { return false; }
 };
 }  // namespace crossdesk
 #endif

@@ -1238,7 +1238,7 @@ OpenGlVideoRenderer::RenderOutcome
 OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
                                   int target_width, int target_height,
                                   int top_inset_pixels,
-                                  int corner_radius_pixels) {
+                                  int corner_radius_pixels, float zoom, int pan_x, int pan_y) {
   if (!IsReady()) {
     return {RenderResult::failed};
   }
@@ -1551,6 +1551,12 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
           std::max(1, static_cast<int>(content_height * source_aspect + 0.5));
       video_x = (target_width - video_width) / 2;
     }
+    if (zoom != 1.0f) {
+      video_width = static_cast<int>(std::lround(video_width * zoom));
+      video_height = static_cast<int>(std::lround(video_height * zoom));
+      video_x = (target_width - video_width) / 2 + pan_x;
+      video_y = content_y + (content_height - video_height) / 2 + pan_y;
+    }
   }
 
   while (glGetError() != GL_NO_ERROR) {
@@ -1584,6 +1590,10 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       (source_width > video_width || source_height > video_height) &&
       impl_->ScaleVideo(displayed_y_texture, displayed_uv_texture, source_width,
                         source_height, video_width, video_height);
+  if (zoom != 1.0f && content_y > 0) {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, target_width, content_height);
+  }
   impl_->DrawVideo(
       downscaled ? impl_->scale_textures[1] : displayed_y_texture,
       displayed_uv_texture, downscaled ? video_width : source_width,

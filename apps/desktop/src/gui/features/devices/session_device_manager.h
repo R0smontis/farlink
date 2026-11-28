@@ -65,6 +65,14 @@ public:
   int StartScreenCapturer();
   int StopScreenCapturer();
   void SetTrueColorEnabled(bool enabled);
+  // UI thread: the shared capture-cursor policy resolved from controller
+  // requests and forced-embedded viewers. The next capture start and any live
+  // backend switch use this value; repeated identical calls are inert.
+  void SetCaptureCursorRequested(bool requested);
+  // True only when the running backend's most recently applied configuration
+  // embeds the cursor. Asynchronous backends (ScreenCaptureKit) report the
+  // last completed configuration, never the requested one.
+  bool CaptureCursorEmbedded();
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
                                  unsigned mask = 7);
@@ -89,16 +97,17 @@ public:
   int StartKeyboardCapturer();
   int StopKeyboardCapturer();
 
-#ifdef __APPLE__
-  // 0 = shortcuts go to the remote session (the tap swallows them locally),
-  // 1 = local shortcuts preferred (listen-only tap; copies still reach the
-  // peer). Applied at the next hook; when the capturer is already running
-  // natively the mode switches immediately by re-hooking, with a forced
-  // key release first so the peer never sees stuck modifiers. Inert while
-  // the Slint window-event fallback is active.
+  // 0 = shortcuts go to the remote session (the native capture swallows them
+  // locally), 1 = local shortcuts preferred (copies still reach the peer).
+  // Applied at the next hook; when the capturer is already running natively
+  // the mode switches immediately by re-hooking, with a forced key release
+  // first so the peer never sees stuck modifiers. Inert while the Slint
+  // window-event fallback is active. Backends without a shortcut policy
+  // ignore the mode.
   void SetKeyboardShortcutMode(int mode);
   int GetKeyboardShortcutMode() const { return keyboard_shortcut_mode_; }
 
+#ifdef __APPLE__
   // Game mode captures raw mouse deltas behind a hidden, frozen cursor.
   // scale_x/scale_y convert device points into the wire unit (fraction of
   // the controlled display per axis) and can be refreshed while active.
@@ -173,6 +182,7 @@ private:
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;
   std::atomic<bool> cursor_capture_dirty_{true};
+  std::atomic<bool> cursor_capture_requested_{false};
   SpeakerCaptureController speaker_capture_;
   DeviceControllerFactory *device_controller_factory_ = nullptr;
   MouseController *mouse_controller_ = nullptr;
@@ -188,8 +198,8 @@ private:
   std::thread game_mode_sender_thread_;
   std::atomic<bool> game_mode_sender_stop_{false};
   void GameModeSenderMain();
-  int keyboard_shortcut_mode_ = 0;
 #endif
+  int keyboard_shortcut_mode_ = 0;
   // Guards display_info_list_ (UI thread writes, transport threads read).
   mutable std::mutex display_info_mutex_;
   std::vector<DisplayInfo> display_info_list_;

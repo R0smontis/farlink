@@ -75,8 +75,8 @@ IP 直连不会根据以往连接记录验证被控电脑的证书身份。保�
 | 环境 | 缓存目录 | 配置目录 |
 | --- | --- | --- |
 | macOS / Linux | `~/.cache/CrossDesk/` | `~/.config/CrossDesk/` |
-| Windows 安装版 | `%LOCALAPPDATA%\CrossDesk\cache\` | `%APPDATA%\CrossDesk\` |
-| Windows 便携版 | 可执行文件旁的 `data/` | 同一 `data/` 目录 |
+| Windows 安装版（Inno，便携运行时） | `%LOCALAPPDATA%\Programs\Farlink\data\` | 同一 `data/` 目录 |
+| Windows 便携版 / Debug | 可执行文件旁的 `data/`（Debug 使用工作目录的 `cache/`） | 可执行文件旁的 `data/` |
 
 macOS / Linux 设置了 `XDG_CACHE_HOME` 或 `XDG_CONFIG_HOME` 时，分别使用对应目录下的 `CrossDesk/`。Windows Debug 构建使用工作目录下的 `cache/` 缓存。
 

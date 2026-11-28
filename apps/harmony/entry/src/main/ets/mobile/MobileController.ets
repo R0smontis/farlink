@@ -8,7 +8,6 @@ import { util } from '@kit.ArkTS';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { MobileStore, RecentDevice } from './MobileStore';
 import { MobilePlatform, MobileLifecycle } from './MobilePlatform';
-import { AnnouncementInbox, AnnouncementItem, AnnouncementRequest, AnnouncementResponse } from './AnnouncementInbox';
 import { VideoSettings, VideoValues, NetworkStatistics, NetworkReport, RecentPresence, PresenceMessage, asciiKey } from './ControllerModels';
 
 interface Command {
@@ -20,13 +19,13 @@ interface Command {
   logs?: string; certificates?: string; directory?: string; previewDirectory?: string; remote?: string; password?: string; version?: string;
   id?: string; x?: number; y?: number; flag?: number; scroll?: number; code?: number; down?: boolean;
   index?: number; muted?: boolean; visible?: boolean; text?: string; message?: Object; quality?: number; frameRate?: number;
-  preference?: number; blockLocalInput?: boolean; request?: number; path?: string; name?: string; body?: string; local?: boolean;
+  preference?: number; blockLocalInput?: boolean; request?: number; path?: string; name?: string;
 }
 interface NativeEvent {
   type: string; session: number; connection?: number; status?: number; controller?: boolean; generation?: number;
   id?: string; identity?: string; message?: Object; report?: NetworkReport; width?: number; height?: number;
   frame?: number; latency?: number; latencyCount?: number; text?: string; reason?: string; name?: string; progress?: number;
-  sending?: boolean; path?: string; ok?: boolean; request?: number | string; latest?: string;
+  sending?: boolean; path?: string; ok?: boolean; request?: number | string;
 }
 export interface RemoteDisplay { name: string; }
 interface HostInfo { host_name: string; platform: string; app_version: string; supports_video_settings: boolean; displays: RemoteDisplay[]; display_resolutions?: ResolutionDisplay[]; }
@@ -35,7 +34,6 @@ interface ServiceStatus { available: boolean; interactive_stage?: string; }
 interface VideoCodecStatus { encoder: string; }
 interface ControlData { display_resolution?: ResolutionRequest; display_resolutions?: ResolutionDisplay[]; type: number; host_info?: HostInfo; video_settings?: SettingAck; service_status?: ServiceStatus; privacy_status?: PrivacyStatus; video_codec?: VideoCodecStatus; }
 interface PresenceRequest { type: string; devices: string[]; subscribe: boolean; }
-interface SignalType { type: string; }
 interface TrustInfo { pairing: string; fingerprint: string; }
 
 @Observed
@@ -62,8 +60,6 @@ export class MobileState {
   videoPreference: number = 1;
   autoLandscape: boolean = false;
   version: string = '0.1.0';
-  update: string = '';
-  updateStatus: string = '';
   recent: RecentDevice[] = [];
   recentGroups: string[] = [];
   recentFilter: string | undefined = undefined;
@@ -99,11 +95,6 @@ export class MobileState {
   privacyCanLock: boolean = false;
   privacyVisible: boolean = true;
   networkTime: number = 0;
-  unread: number = 0;
-  announcementTotal: number = 0;
-  announcementSaveFailed: boolean = false;
-  announcements: AnnouncementItem[] = [];
-  announcement?: AnnouncementItem;
   documentTitle: string = '';
   documentText: string = '';
   documentBack: string = 'about';
@@ -120,7 +111,6 @@ export class MobileController {
   private privacyScreen: RemotePrivacyScreen = new RemotePrivacyScreen();
   network: NetworkStatistics = new NetworkStatistics();
   presence: RecentPresence;
-  inbox: AnnouncementInbox;
   releaseInput: () => void = () => {};
   private foreground: boolean = true;
   private context: common.UIAbilityContext;
@@ -136,13 +126,6 @@ export class MobileController {
   private sendingFile: boolean = false;
   private serviceAvailable: boolean = false;
   private settingsTimeout: number = -1;
-  private versionRequest: number = 0;
-  private localVersionRequest: number = 0;
-  private remoteVersionRequest: number = 0;
-  private checkingLocal: boolean = false;
-  private checkedRemote: boolean = false;
-  private remoteVersion: string = '';
-  private receivedHostInfo: boolean = false;
   private previewEligible: boolean = false;
   private historySaved: boolean = false;
   private previewPending: boolean = false;
@@ -172,14 +155,6 @@ export class MobileController {
       const request: PresenceRequest = { type: 'recent_connections_presence', devices: ids, subscribe: true };
       this.send({ op: 'signal', message: request });
     });
-    this.inbox = new AnnouncementInbox((request: AnnouncementRequest) => this.send({ op: 'signal', message: request }),
-      (scope: string) => this.store.text(`inbox:${scope}`, '{}'), (scope: string, body: string) => this.store.put(`inbox:${scope}`, body));
-    this.inbox.changed = () => { this.state.announcements = this.inbox.items.slice(); this.state.unread = this.inbox.unread;
-      this.state.announcementSaveFailed = this.inbox.saveFailed;
-      this.state.announcementTotal = this.inbox.total;
-      const selected = this.state.announcement;
-      if (selected && !this.inbox.loading) this.state.announcement = this.inbox.items.find((item: AnnouncementItem) =>
-        item.id === selected.id && item.revision === selected.revision); };
     MobileLifecycle.foreground = () => this.resume(); MobileLifecycle.background = () => this.background(); MobileLifecycle.destroy = () => this.destroy();
     this.history(); this.timer = setInterval(() => this.poll(), 50);
     if (!this.state.consent) this.state.modal = 'consent'; else this.resume();
@@ -190,22 +165,21 @@ export class MobileController {
   toast(text: string): void { if (this.foreground) promptAction.showToast({ message: text, duration: 3000 }); else this.state.notice = text; }
   async consent(): Promise<void> {
     if (!this.state.privacyAvailable) { this.state.notice = tr("隐私政策无法读取，请重新安装应用"); return; }
-    try { this.store.put('consent', true); this.state.consent = true; this.state.modal = ''; await this.ensureSignal(); this.checkLocal(); }
+    try { this.store.put('consent', true); this.state.consent = true; this.state.modal = ''; await this.ensureSignal(); }
     catch { this.toast(tr("无法保存联网授权，请重试")); }
   }
   revoke(): void {
     this.end(''); this.stopSignal(); this.state.consent = false; this.state.previews = false;
     this.store.put('consent', false); this.store.put('previews', false); this.store.clearPreviews(); this.history();
-    this.state.update = ''; this.state.updateStatus = ''; this.state.page = 'home'; this.state.modal = 'consent';
+    this.state.page = 'home'; this.state.modal = 'consent';
   }
   resume(): void {
     this.foreground = true; this.platform.resume(); this.syncPrivacy();
-    if (this.state.consent) { this.ensureSignal(); this.checkLocal(); this.inbox.connect(this.state.signal === 1); }
+    if (this.state.consent) { this.ensureSignal(); }
     else this.state.modal = 'consent';
   }
   background(): void {
     this.foreground = false; this.uiEpoch++; this.release(); this.platform.background();
-    this.localVersionRequest = this.remoteVersionRequest = 0; this.checkingLocal = false; this.inbox.connect(false);
     if (!this.state.ready && !this.platform.choosing) { if (this.state.connecting) this.end(''); this.stopSignal(); }
   }
   destroy(): void { this.foreground = false; this.end(''); this.stopSignal(); this.platform.dispose(); if (this.timer >= 0) clearInterval(this.timer); this.timer = -1; }
@@ -233,8 +207,7 @@ export class MobileController {
   private stopSignal(): void {
     this.session++; this.starting = this.started = false; this.signalGeneration = -1;
     this.send({ op: 'stop' }); this.state.signal = -1; this.state.identity = ''; this.state.signalText = tr("未连接");
-    this.presence.connect(false, this.now()); this.inbox.connect(false); this.platform.cancelRequests();
-    this.localVersionRequest = this.remoteVersionRequest = 0; this.checkingLocal = false;
+    this.presence.connect(false, this.now());
   }
   reconnect(): void { if (!this.state.consent) { this.state.modal = 'consent'; return; } this.stopSignal(); this.ensureSignal(); }
   saveSettings(server: string, port: string): void {
@@ -244,7 +217,7 @@ export class MobileController {
     }
     const changed = server !== this.state.server || port !== this.state.port;
     this.store.put('server', server); this.store.put('port', port); this.state.server = server; this.state.port = port;
-    if (changed) { this.state.recentFilter = undefined; this.end(''); this.stopSignal(); this.inbox.reset(); this.history(); this.ensureSignal(); }
+    if (changed) { this.state.recentFilter = undefined; this.end(''); this.stopSignal(); this.history(); this.ensureSignal(); }
     this.navigate('settings');
   }
   navigate(page: string): void { this.uiEpoch++; this.state.page = page; this.state.modal = ''; }
@@ -313,8 +286,8 @@ export class MobileController {
     this.state.connecting = true; this.state.ready = false; this.state.modal = 'connecting'; this.state.notice = '';
     this.state.muted = false; this.state.platform = ''; this.state.hostName = ''; this.state.receivedPath = this.state.receivedName = this.state.transfer = '';
     this.state.remoteClipboard = ''; this.state.displays = []; this.state.width = 16; this.state.height = 9; this.state.hasFrame = false;
-    this.state.selectedDisplay = 0; this.state.viewportReset++; this.remoteVersion = ''; this.receivedHostInfo = false;
-    this.serviceAvailable = this.checkedRemote = this.sendingFile = false;
+    this.state.selectedDisplay = 0; this.state.viewportReset++;
+    this.serviceAvailable = this.sendingFile = false;
     this.previewEligible = this.state.previews; this.historySaved = false; this.previewSaved = this.previewPending = false; this.previewAttempts = 0;
     this.network = new NetworkStatistics(); let edge = 1920;
     try { const screen = display.getDefaultDisplaySync(); edge = Math.max(screen.width, screen.height); } catch {}
@@ -337,10 +310,9 @@ export class MobileController {
     this.connection++; this.uiEpoch++; this.pendingPassword = ''; this.joinSent = false; this.sendingFile = false;
     this.privacyScreen = new RemotePrivacyScreen(); this.syncPrivacy();
     this.state.connecting = this.state.ready = false; this.state.page = 'home'; this.state.modal = ''; this.state.password = '';
-    this.state.receivedPath = this.state.receivedName = this.state.remoteClipboard = this.state.clipboardText = ''; this.remoteVersionRequest = 0;
+    this.state.receivedPath = this.state.receivedName = this.state.remoteClipboard = this.state.clipboardText = '';
     if (this.settingsTimeout >= 0) clearTimeout(this.settingsTimeout); this.settingsTimeout = -1;
     this.history(); if (reason) { this.state.notice = reason; this.state.modal = 'notice'; }
-    if (this.foreground && this.state.consent) this.checkLocal();
   }
   release(): void { this.releaseInput(); this.send({ op: 'release' }); }
   pointer(x: number, y: number, flag: number, scroll: number): void { if (this.state.modal === 'privacyUnlock') return; this.send({ op: 'pointer', x: x, y: y, flag: flag, scroll: scroll }); }
@@ -451,25 +423,6 @@ export class MobileController {
   surface(id: string, controller?: XComponentController): void {
     this.send({ op: 'surface', id: id }); if (controller) this.platform.surface(controller, this.state.width, this.state.height);
   }
-  async checkLocal(manual: boolean = false): Promise<void> {
-    if (!this.state.consent || !this.foreground || this.checkingLocal) return;
-    this.checkingLocal = true; const request = ++this.versionRequest; this.localVersionRequest = request;
-    const epoch = this.uiEpoch; if (manual) this.state.updateStatus = tr("正在检查…");
-    const body = await this.platform.version();
-    if (request !== this.localVersionRequest || epoch !== this.uiEpoch || !this.foreground || !this.state.consent) return;
-    this.checkingLocal = false;
-    if (body) this.send({ op: 'version', body: body, local: true, version: this.state.version, request: request });
-    else if (manual) this.state.updateStatus = tr("检查失败，请稍后重试");
-  }
-  private async checkRemote(version: string): Promise<void> {
-    if (this.checkedRemote || !this.foreground || !this.state.consent || !this.state.ready) return;
-    this.checkedRemote = true;
-    if (!version || !/^\d+\.\d+\.\d+/.test(version)) { this.state.notice = tr("被控端版本过低，请升级到最新版本。"); this.state.modal = 'upgrade'; return; }
-    const request = ++this.versionRequest, connection = this.connection; this.remoteVersionRequest = request;
-    const body = await this.platform.version();
-    if (body && request === this.remoteVersionRequest && connection === this.connection && this.foreground && this.state.consent)
-      this.send({ op: 'version', body: body, version: version, request: request });
-  }
   document(name: string, title: string, back: string = 'about'): void {
     try {
       this.state.documentText = name === 'PRIVACY.md' ? this.privacy : util.TextDecoder.create('utf-8').decodeWithStream(this.context.resourceManager.getRawFileContentSync(name));
@@ -519,25 +472,21 @@ export class MobileController {
     }
   }
   private event(e: NativeEvent): void {
-    if (e.type !== 'version' && (e.session !== this.session || (e.connection !== undefined && e.connection !== this.connection))) {
+    if (e.session !== this.session || (e.connection !== undefined && e.connection !== this.connection)) {
       if (e.type === 'preview' && e.path) this.store.discardRaw(e.path); return;
     }
     if (e.type === 'identity' && e.identity) {
       this.state.identity = e.identity.split('@')[0]; const scope = this.scope();
       if (e.identity.includes('@')) this.store.saveSecret(`identity:${scope}`, e.identity).catch(() => this.toast(tr("设备身份保存失败，请检查安全存储")));
-      this.joinIfReady(); this.configureInbox();
+      this.joinIfReady();
     } else if (e.type === 'signal' && !e.controller) {
-      if (e.generation !== this.signalGeneration) { this.signalGeneration = e.generation ?? -1; this.presence.connect(false, this.now()); this.inbox.connect(false); }
+      if (e.generation !== this.signalGeneration) { this.signalGeneration = e.generation ?? -1; this.presence.connect(false, this.now()); }
       this.state.signal = e.status ?? -1; this.state.identity = e.id || this.state.identity;
       const labels = [tr("正在连接…"), tr("已连接"), tr("连接失败"), tr("服务器已断开"), tr("正在重连…"), tr("服务器已断开"), tr("服务器证书校验失败")];
-      this.state.signalText = labels[this.state.signal] ?? tr("未连接"); this.presence.connect(this.state.signal === 1, this.now()); this.configureInbox(); this.joinIfReady();
+      this.state.signalText = labels[this.state.signal] ?? tr("未连接"); this.presence.connect(this.state.signal === 1, this.now()); this.joinIfReady();
     } else if (e.type === 'signalMessage' && e.generation === this.signalGeneration && e.message) {
-      const type = (e.message as SignalType).type;
-      if (type === 'announcements_changed') this.inbox.catalogChanged((e.message as AnnouncementResponse).reset_pages === true);
-      else if (type === 'announcements') this.inbox.receive(e.message as AnnouncementResponse);
-      else this.presence.receive(e.message as PresenceMessage, this.now());
-    } else if (e.type === 'requestFailed') this.inbox.fail(String(e.request ?? ''));
-    else if (e.type === 'connection') {
+      this.presence.receive(e.message as PresenceMessage, this.now());
+    } else if (e.type === 'connection') {
       if (e.status === 1 && !this.state.ready) this.connected();
       else if (e.status === 6) {
         this.end(''); this.state.remote = this.connectingId; this.state.notice = tr("访问密码错误，请重新输入"); this.state.modal = 'password';
@@ -572,21 +521,10 @@ export class MobileController {
       if (e.ok && e.path && this.previewEligible && this.state.previews) {
         this.previewSaved = true; this.store.savePreview(this.scope(), this.connectingId, e.path).then(() => this.history()).catch(() => this.previewSaved = false);
       } else if (e.path) this.store.discardRaw(e.path);
-    } else if (e.type === 'version') {
-      if (e.request === this.localVersionRequest && this.foreground && this.state.consent) {
-        if (e.ok) { this.state.update = e.latest ?? ''; this.state.updateStatus = this.state.update ? tr("发现新版本 {0}", [String(this.state.update)]) : tr("已是最新版本"); }
-        else this.state.updateStatus = tr("暂无鸿蒙版本信息，请稍后重试");
-      } else if (e.request === this.remoteVersionRequest && e.ok && e.latest && this.foreground && this.state.ready) {
-        this.state.notice = tr("被控端版本过低，请升级到最新版本。"); this.state.modal = 'upgrade';
-      }
     } else if (e.type === 'error') {
       this.state.signalText = e.text ?? tr("连接失败"); if (this.state.connecting) { this.end(e.text ?? tr("连接失败")); this.stopSignal(); }
       else if (!this.state.ready) { const text = e.text ?? tr("操作失败"); this.stopSignal(); this.state.signalText = text; } else this.toast(e.text ?? tr("操作失败"));
     }
-  }
-  private configureInbox(): void {
-    if (this.state.identity) this.inbox.configure(`${this.scope()}:${this.state.identity}`);
-    this.inbox.connect(this.state.signal === 1 && this.foreground && this.state.consent);
   }
   private connected(): void {
     this.state.ready = true; this.state.connecting = false; this.state.modal = ''; this.state.page = 'session';
@@ -604,7 +542,6 @@ export class MobileController {
     this.platform.connected(this.state.autoLandscape);
     this.syncResolutions();
     if (this.video.supported && this.video.requestId === 0) this.updateVideo(0, this.video.selection.quality);
-    if (this.receivedHostInfo) this.checkRemote(this.remoteVersion);
   }
   private data(message: ControlData): void {
     if (message.type === 14 && message.video_codec) { this.network.remoteEncoder = message.video_codec.encoder; return; }
@@ -632,7 +569,6 @@ export class MobileController {
       this.store.metadata(this.scope(), this.connectingId, info.host_name, info.platform);
       const supported = this.video.supported; this.video.support(info.supports_video_settings === true); this.syncVideo();
       if (this.state.ready && this.video.supported && !supported) this.updateVideo(0, this.video.selection.quality);
-      this.receivedHostInfo = true; this.remoteVersion = info.app_version; this.checkRemote(info.app_version);
     }
   }
 }

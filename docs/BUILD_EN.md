@@ -29,13 +29,16 @@ xmake r crossdesk
 
 Use `release` for performance measurements; `debug` keeps symbols and disables application compiler optimizations.
 
-Installer packaging also uses NSIS. Copy the repository's [nsProcess.dll](../apps/desktop/scripts/windows/nsProcess.dll) into NSIS's `Plugins/x86-unicode` directory and ensure `makensis` is on `PATH`. After building Release, run:
+Installer packaging uses [Inno Setup](https://jrsoftware.org/isdl.php) 7 (7.0.2 or newer; official 7.1.1 x64 recommended). NSIS and its plugins are no longer required. Install it with `winget install --id JRSoftware.InnoSetup.7 -e -s winget --silent --accept-package-agreements --accept-source-agreements` or the official installer, and ensure `ISCC.exe` is on `PATH` or pass `-Iscc`. The installer is per-user under `%LOCALAPPDATA%\Programs\Farlink`, always creates a Start Menu shortcut with an optional desktop shortcut, registers a current-user Apps & Features uninstall entry, requests no elevation, installs no service or driver, and never closes a running Farlink. Install and uninstall touch only the manifest files; existing versioned folders such as `%LOCALAPPDATA%\Farlink-1.7.7-beta.3`, `data`/`logs`, and other user files are retained.
+
+Build the installer from the portable configuration: add `--CROSSDESK_PORTABLE=y` to the `xmake f` command above. Configuration data lives in `data` beside the executable and survives upgrades and uninstall. After the Release build, package the known build output or a verified portable ZIP:
 
 ```powershell
-.\apps\desktop\scripts\windows\pkg_x64.ps1 1.4.3
+.\apps\desktop\scripts\windows\build_setup.ps1 -Version 1.7.7-beta.4
+.\apps\desktop\scripts\windows\build_setup.ps1 -Version 1.7.7-beta.4 -PortableZip D:\release\farlink-windows-x64-1.7.7-beta.4-portable.zip
 ```
 
-See the [Windows packaging script](../apps/desktop/scripts/windows/pkg_x64.ps1) and [CI workflow](../.github/workflows/build.yml) for the full process. Manual deployment must retain the runtime libraries, both service helpers and the `usbmmidd_v2` driver folder (copied into the output directory by xmake after the build); see [Windows Service](../README.md#windows-service).
+The script validates exactly 7 runtime binaries and 9 `usbmmidd_v2` files, writes `farlink-windows-x64-<version>-setup.exe` (default `dist\v<version>`) and prints the output path and SHA-256. See [farlink_setup.iss](../apps/desktop/scripts/windows/farlink_setup.iss) and [build_setup.ps1](../apps/desktop/scripts/windows/build_setup.ps1). Manual deployment must retain the runtime libraries, both service helpers and the `usbmmidd_v2` driver folder (copied into the output directory by xmake after the build); see [Windows Service](../README.md#windows-service).
 
 ## macOS
 

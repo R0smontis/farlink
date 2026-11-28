@@ -4,13 +4,16 @@ import { common, wantAgent } from '@kit.AbilityKit';
 import { PiPWindow, window, display } from '@kit.ArkUI';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { picker, fileIo as fs, fileUri } from '@kit.CoreFileKit';
-import { http } from '@kit.NetworkKit';
-import { isAnnouncementURL } from './AnnouncementText';
 
 export class MobileLifecycle {
   static foreground: () => void = () => {};
   static background: () => void = () => {};
   static destroy: () => void = () => {};
+}
+function isWebURL(address: string): boolean {
+  if (address.length > 2048 || /[\s\\<>"]/.test(address)) return false;
+  const match = /^https?:\/\/([^\/?#]+)/i.exec(address);
+  return !!match && match[1].length > 0;
 }
 export class MobilePlatform {
   private pip?: PiPWindow.PiPController;
@@ -28,7 +31,6 @@ export class MobilePlatform {
   private foreground: boolean = true;
   choosing: boolean = false;
   pipActive: boolean = false;
-  private requests: http.HttpRequest[] = [];
   readonly context: common.UIAbilityContext;
   private ended: (reason: string) => void;
   private release: () => void;
@@ -96,7 +98,7 @@ export class MobilePlatform {
   }
   videoSize(width: number, height: number): void { try { this.pip?.updateContentSize(width, height); } catch { /* Not supported on this device. */ } }
   async background(): Promise<void> {
-    this.foreground = false; this.release(); this.cancelRequests();
+    this.foreground = false; this.release();
     this.onVisibility(this.pipActive);
     if (!this.active) return;
     const generation = this.generation;
@@ -116,7 +118,7 @@ export class MobilePlatform {
   dispose(): void { this.disconnect(); try { backgroundTaskManager.off('continuousTaskCancel', this.backgroundCancelled); } catch {} }
   disconnect(): void {
     this.autoLandscape = false;
-    this.active = false; this.choosing = false; this.generation++; this.cancelRequests();
+    this.active = false; this.choosing = false; this.generation++;
     const pip = this.pip; this.pip = undefined; this.pipActive = false;
     if (pip) { try { pip.setAutoStartEnabled(false); pip.stopPiP().catch(() => {}); } catch { /* Already stopped. */ } }
     this.backgroundQueue = this.backgroundQueue.then(async () => {
@@ -182,14 +184,8 @@ export class MobilePlatform {
     } catch { if (generation === this.generation) this.feedback(tr("文件保存失败，请重试")); }
     finally { if (generation === this.generation) this.setChoosing(false); }
   }
-  async version(): Promise<string | undefined> {
-    // This fork has no update service: the upstream release manifest is never
-    // contacted, so there is nothing to fetch.
-    return undefined;
-  }
-  cancelRequests(): void { for (const request of this.requests) request.destroy(); this.requests = []; }
   openLink(url: string): void {
-    if (!isAnnouncementURL(url)) return;
+    if (!isWebURL(url)) return;
     this.context.startAbility({ action: 'ohos.want.action.viewData', uri: url }).catch(() => this.feedback(tr("无法打开网页")));
   }
 }

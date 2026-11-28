@@ -88,6 +88,9 @@ class ConfigCenter {
     bool show_resolution_tier = true;
     bool show_codec = false;
     bool show_endpoints = false;
+    // Position/size edit state. Locked by default: legacy profiles without the
+    // key stay display-only and never start swallowing video gestures.
+    bool editable = false;
     bool operator==(const NetworkOverlayConfig& other) const {
       return x_ratio == other.x_ratio && y_ratio == other.y_ratio &&
              width == other.width && height == other.height &&
@@ -103,7 +106,8 @@ class ConfigCenter {
              show_loss == other.show_loss &&
              show_resolution_tier == other.show_resolution_tier &&
              show_codec == other.show_codec &&
-             show_endpoints == other.show_endpoints;
+             show_endpoints == other.show_endpoints &&
+             editable == other.editable;
     }
   };
 
@@ -112,6 +116,7 @@ class ConfigCenter {
   int SetConnectionMode(CONNECTION_MODE mode);
   int SetIpDirectEnabled(bool enabled);
   int SetDesktopRealtimeRateControl(bool enabled);
+  int SetVideoGapCompensation(bool enabled);
   int SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT video_encode_format);
   int SetVideoFrameRatePreference(int frame_rate);
   int SetVideoTrueColor444(bool enabled);
@@ -146,11 +151,14 @@ class ConfigCenter {
   // exactly one explicit preset ceiling in bits per second. Values outside
   // the preset set are rejected; unknown devices default to 0.
   int SetVideoBitrateCapBps(const std::string& device, int bps);
+  // Cursor mode: 0 = smart (auto), 1 = controller-side cursor, 2 = host-side
+  // cursor. Unknown devices resolve to 0 and values outside [0, 2] are
+  // rejected, so a stale or hand-edited profile can never select nothing.
+  int SetDeviceCursorMode(const std::string& device, int mode);
   int SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers);
   int SetNetworkOverlayConfig(const NetworkOverlayConfig& config);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
-  int SetLastPresentedRelease(const std::string& version);
   int SetFileTransferSavePath(const std::string& path);
   // Host-side consent: the exact destination TCP ports an incoming controller
   // device may ask this host to connect to on 127.0.0.1. Persisted per
@@ -170,6 +178,7 @@ class ConfigCenter {
   bool IsIpDirectEnabled() const;
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
+  bool VideoGapCompensationEnabled() const { return video_gap_compensation_; }
   MiniRtcDesktopEncodingMode GetDesktopEncodingMode() const {
     return IsDesktopRealtimeRateControlEnabled() ? MiniRtcDesktopEncodingMode::LowLoad
                                                 : MiniRtcDesktopEncodingMode::EncoderDefault;
@@ -206,12 +215,16 @@ class ConfigCenter {
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
   int GetWheelSensitivityPercent(const std::string& device) const;
   int GetKeyboardShortcutMode(const std::string& device) const;
+  // Ctrl <-> Command swap for Windows<->macOS streams. Off preserves the
+  // existing physical-key mapping; stored per controlled device.
+  bool IsCtrlCommandSwapEnabled(const std::string& device) const;
+  int SetCtrlCommandSwapEnabled(const std::string& device, bool enabled);
   int GetVideoBitrateCapBps(const std::string& device) const;
+  int GetDeviceCursorMode(const std::string& device) const;
   std::vector<BitrateTierConfig> GetBitrateTiers() const;
   NetworkOverlayConfig GetNetworkOverlayConfig() const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
   bool IsPortableServicePromptSuppressed() const;
-  std::string GetLastPresentedRelease() const;
   std::string GetFileTransferSavePath() const;
   std::set<std::uint16_t> GetPortForwardAllowlist(const std::string& device) const;
   std::map<std::uint16_t, std::uint16_t> GetPortForwardRules(
@@ -236,6 +249,7 @@ class ConfigCenter {
   CONNECTION_MODE connection_mode_ = CONNECTION_MODE::DEVICE_ID;
   bool enable_ip_direct_ = true;
   std::atomic<bool> desktop_realtime_rate_control_{true};
+  bool video_gap_compensation_ = true;
   // This member initializer is what a fresh profile actually gets: Load()
   // returns early (before the key is read) when no config file exists yet, so
   // the in-memory default must already be the platform default.
@@ -276,11 +290,12 @@ class ConfigCenter {
   int legacy_wheel_sensitivity_percent_ = 100;
   std::map<std::string, int> device_wheel_sensitivity_;
   std::map<std::string, int> device_keyboard_shortcut_mode_;
+  std::map<std::string, int> device_ctrl_cmd_swap_;
   std::map<std::string, int> device_video_bitrate_cap_bps_;
+  std::map<std::string, int> device_cursor_mode_;
   std::vector<BitrateTierConfig> bitrate_tiers_;
   NetworkOverlayConfig network_overlay_config_;
   bool portable_service_prompt_suppressed_ = false;
-  std::string last_presented_release_;
   std::string file_transfer_save_path_ = "";
   std::map<std::string, std::set<std::uint16_t>> device_port_forward_allowlist_;
   std::map<std::string, std::map<std::uint16_t, std::uint16_t>>

@@ -66,6 +66,7 @@ public:
   bool EnsureAttached();
   void SetTitlebarControlCenterCallback(std::function<void(float anchor_x)> callback);
   void SetTitlebarControlCenterActive(bool active);
+  void UpdateViewingTransform();
   bool NeedsRedraw() const;
 
   PresentResult Present(const Frame& frame);

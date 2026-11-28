@@ -148,6 +148,18 @@ int main() {
            "fresh profile frame-rate preference must default to 60");
   }
 
+  SeedIni(config, "[Settings]\nvideo_gap_compensation = true\n");
+  {
+    ConfigCenter writer(config);
+    Expect(writer.SetVideoGapCompensation(false) == 0, "save disabled gap compensation");
+  }
+  {
+    ConfigCenter saved(config);
+    Expect(!saved.VideoGapCompensationEnabled(), "disabled compensation survives restart");
+    Expect(saved.SetVideoGapCompensation(true) == 0, "save re-enabled gap compensation");
+  }
+  Expect(ConfigCenter(config).VideoGapCompensationEnabled(), "re-enabled compensation survives restart");
+
   // 6. A non-tier value the setter rejects must not be written.
   fs::remove(config);
   {
@@ -178,6 +190,94 @@ int main() {
     Expect(saved.SetVideoTrueColor444(false) == 0, "must persist 4:2:0");
   }
   Expect(!ConfigCenter(config).IsVideoTrueColor444(), "opting out must survive reload");
+
+  // 8. Network overlay lock state. A fresh profile is locked (display-only);
+  //    missing keys from legacy profiles must also resolve to locked.
+  fs::remove(config);
+  {
+    ConfigCenter fresh(config);
+    const auto ov = fresh.GetNetworkOverlayConfig();
+    Expect(!ov.editable, "fresh network overlay must default to locked");
+    Expect(ov.width == 136 && ov.height == 186,
+           "fresh network overlay must keep the default geometry");
+  }
+
+  // 9. Editing state and geometry round-trip together.
+  {
+    ConfigCenter writer(config);
+    ConfigCenter::NetworkOverlayConfig ov{};
+    ov.editable = true;
+    ov.x_ratio = 0.42f;
+    ov.y_ratio = 0.11f;
+    ov.width = 220;
+    ov.height = 240;
+    ov.show_codec = true;
+    ov.show_clock = false;
+    Expect(writer.SetNetworkOverlayConfig(ov) == 0,
+           "persisting an editable overlay config must succeed");
+  }
+  {
+    ConfigCenter reader(config);
+    const auto ov = reader.GetNetworkOverlayConfig();
+    Expect(ov.editable, "overlay edit state must survive reload");
+    Expect(ov.width == 220 && ov.height == 240,
+           "overlay geometry must survive reload");
+    Expect(ov.x_ratio == 0.42f && ov.y_ratio == 0.11f,
+           "overlay position ratios must survive reload");
+    Expect(ov.show_codec && !ov.show_clock,
+           "unrelated overlay field toggles must survive reload");
+  }
+
+  // 10. Locking again persists an explicit locked state.
+  {
+    ConfigCenter writer(config);
+    auto ov = writer.GetNetworkOverlayConfig();
+    ov.editable = false;
+    Expect(writer.SetNetworkOverlayConfig(ov) == 0,
+           "persisting a locked overlay config must succeed");
+  }
+  {
+    ConfigCenter reader(config);
+    Expect(!reader.GetNetworkOverlayConfig().editable,
+           "explicit lock must survive reload");
+  }
+
+  // 11. Legacy JSON without the "editable" key stays locked while its stored
+  //     geometry and field toggles are honored.
+  SeedIni(config,
+          "[Settings]\nnetwork_overlay_config = "
+          "{\"x_ratio\":0.25,\"y_ratio\":0.4,\"width\":200,\"height\":220,"
+          "\"font_size\":13,\"opacity_percent\":90,\"layout_mode\":1,"
+          "\"show_clock\":false,\"show_codec\":true}\n");
+  {
+    ConfigCenter legacy(config);
+    const auto ov = legacy.GetNetworkOverlayConfig();
+    Expect(!ov.editable, "legacy overlay config without editable must load locked");
+    Expect(ov.width == 200 && ov.height == 220,
+           "legacy overlay geometry must still load");
+    Expect(ov.layout_mode == 1 && ov.font_size == 13 && ov.opacity_percent == 90,
+           "legacy overlay appearance must still load");
+    Expect(!ov.show_clock && ov.show_codec,
+           "legacy overlay field toggles must still load");
+  }
+
+  // 12. Out-of-range geometry is clamped even while unlocked.
+  {
+    ConfigCenter writer(config);
+    ConfigCenter::NetworkOverlayConfig ov{};
+    ov.editable = true;
+    ov.width = 900;
+    ov.height = 5;
+    Expect(writer.SetNetworkOverlayConfig(ov) == 0,
+           "clamped overlay config must persist");
+  }
+  {
+    ConfigCenter reader(config);
+    const auto ov = reader.GetNetworkOverlayConfig();
+    Expect(ov.width == 460 && ov.height == 36,
+           "overlay geometry must be clamped to supported bounds");
+    Expect(ov.editable, "clamping must not drop the edit state");
+  }
 
   fs::remove_all(dir);
   if (failures == 0) {

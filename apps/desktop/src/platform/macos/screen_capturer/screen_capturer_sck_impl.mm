@@ -236,6 +236,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   void SetTrueColorEnabled(bool enabled) override;
 
   int Start(bool show_cursor) override;
+  int SetCursorCapture(bool show_cursor) override;
+  bool CaptureCursorEmbedded() override;
 
   int SwitchTo(int monitor_index) override;
 
@@ -590,6 +592,28 @@ int ScreenCapturerSckImpl::Start(bool show_cursor) {
   [helper scheduleHealthCheck:session];
   StartOrReconfigureCapturer();
   return 0;
+}
+
+int ScreenCapturerSckImpl::SetCursorCapture(bool show_cursor) {
+  bool should_reconfigure = false;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (show_cursor_ == show_cursor) return 0;
+    show_cursor_ = show_cursor;
+    // A stopped capturer takes the value on the next Start(); a live one
+    // reconfigure asynchronously. applied_configuration_ remains the previous
+    // completed configuration until the update finishes, so state reporting
+    // never claims the new embedding early.
+    should_reconfigure = capture_requested_;
+  }
+  if (should_reconfigure) StartOrReconfigureCapturer();
+  return 0;
+}
+
+bool ScreenCapturerSckImpl::CaptureCursorEmbedded() {
+  std::lock_guard<std::mutex> lock(lock_);
+  return capture_requested_ && applied_configuration_ != nil &&
+         applied_configuration_.showsCursor;
 }
 
 int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {

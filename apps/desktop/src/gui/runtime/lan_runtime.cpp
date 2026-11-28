@@ -161,11 +161,6 @@ void GuiRuntime::TickLan() {
     InitializeLan();
   }
 }
-std::vector<lan::DiscoveredPeer> GuiRuntime::LanDiscoveredPeers() const {
-  if (!lan_) return {};
-  return lan_->DiscoveredPeers();
-}
-
 void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
                             std::string password, bool remember_password) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
@@ -180,6 +175,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     // start: capture is only armed on stream-open events, which are always
     // delivered after ConnectLan returns on this same thread.
     if (lan_view_only_pending_) {
+      props->watch_only_ = true;
       props->control_mouse_ = false;
       props->enable_mouse_control_ = false;
     }

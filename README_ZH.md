@@ -2,7 +2,9 @@
 >
 > ## 下载与安装（本 fork）
 >
-> Farlink 安装包发布在 [fork 的 GitHub Releases](https://github.com/R0smontis/farlink/releases) 页面；从源码构建（见 [docs/FARLINK.md](docs/FARLINK.md)）是参考路径，本 fork 尚处于预发布阶段。fork 不运营任何更新服务、默认信令服务器和 Web 客户端：安装后请在 **设置 → 服务器** 中配置自托管信令服务器（部署见 [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)），或使用免服务器的 LAN 直连（`--lan-connect` 或主界面的局域网发现条目）。
+> Farlink 目前提供预发布安装包，也支持[从源码构建](docs/FARLINK.md)。ID 连接需要在 **设置 → 服务器** 中填写自托管信令服务器。局域网内可在 **IP 连接** 输入对端地址，也可点选已保存的近期设备卡片，或使用 `--lan-connect`。本 fork 不运营默认信令服务器、更新服务或 Web 客户端。[下载安装包](https://github.com/R0smontis/farlink/releases) · [自建信令服务](docs/SELF_HOSTING.md)
+>
+> Windows 安装包使用 Inno Setup 普通用户安装器（`farlink-windows-x64-<版本>-setup.exe`），安装到 `%LOCALAPPDATA%\Programs\Farlink`，创建开始菜单和可选桌面快捷方式，并在“应用和功能”登记当前用户卸载项；升级和卸载保留 `data`、`logs` 及旧版本目录，不自动安装服务或驱动，也不会关闭正在运行的实例。
 >
 ---
 
@@ -12,6 +14,7 @@
 
 - 其中的官方网站 / 下载 / App Store / Web 客户端链接分发的是**上游**未修改的产品，不是本 fork；
 - 其中描述的更新与默认服务器行为在 fork 中已不存在；
+- 其中的 SignPath 签名策略针对上游构建；本 fork 的 Windows 安装器配方为 [`farlink_setup.iss`](apps/desktop/scripts/windows/farlink_setup.iss)，构建入口为 [`build_setup.ps1`](apps/desktop/scripts/windows/build_setup.ps1)，仅在本 fork 发布流程配置签名时签名；
 - 本 fork 的构建说明见 [docs/FARLINK.md](docs/FARLINK.md)，而非下文。
 
 <div align="center">

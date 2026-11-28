@@ -123,8 +123,7 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
   std::string type = j["type"].get<std::string>();
 #ifdef _WIN32
   if (runtime->unattended_host_ && runtime->local_host_ &&
-      (type == "presence" || type == "presence_update" ||
-       type == "announcements" || type == "announcements_changed"))
+      (type == "presence" || type == "presence_update"))
     runtime->local_host_->Send({{"op", "signal"}, {"message", s}});
 #endif
   if (type == "user_join_transmission" && j.contains("status") &&
@@ -132,10 +131,6 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
       j["transmission_id"].is_string()) {
     const auto props = runtime->FindRemoteSession(j["transmission_id"].get<std::string>());
     if (props && !props->closing_) props->connection_auth_.Rejected(j);
-  } else if (type == "announcements_changed") {
-    runtime->announcements_.Refresh(j.contains("reset_pages") && j["reset_pages"] == true);
-  } else if (type == "announcements") {
-    runtime->announcements_.Receive(j);
   } else if (type == "presence") {
     if (j.contains("devices") && j["devices"].is_array()) {
       for (auto& dev : j["devices"]) {
@@ -228,7 +223,6 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
 
   std::string client_id(user_id, user_id_size);
   if (client_id == runtime->client_id_) {
-    runtime->announcements_.SetConnected(status == MiniRtcSignalStatus::MiniRtcSignalConnected);
     runtime->signal_status_ = status;
     runtime->device_presence_cache_.SetSignalConnected(
         status == MiniRtcSignalStatus::MiniRtcSignalConnected);
@@ -381,6 +375,10 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           props->remote_cursor_state_received_ = false;
           props->cursor_presentation_ = {};
         }
+        // A reconnect re-advertises capabilities; never inherit the previous
+        // connection's cursor acknowledgement.
+        props->supports_cursor_modes_ = false;
+        props->cursor_mode_ack_ = kCursorModeAckNone;
         {
           const auto msg = runtime->BuildHostInformation(true,
               runtime->remote_resolutions_.Get(props->device_preference_key_));
@@ -427,9 +425,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard lock(props->remote_version_mutex_);
           props->remote_host_info_received_ = false;
-          props->remote_app_version_.clear();
           props->remote_platform_ = HostPlatform::Unknown;
-          props->remote_update_dismissed_ = false;
         }
         props->net_traffic_stats_.Reset();
         props->received_video_stats_.Reset();
@@ -452,6 +448,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // (which does not advertise it) would inherit the previous peer's
         // relative-mouse capability and be offered a mode it cannot serve.
         props->supports_relative_mouse_ = false;
+        props->supports_cursor_modes_ = false;
+        props->cursor_mode_ack_ = kCursorModeAckNone;
         props->supports_binary_input_ = false;
         props->clipboard_image_supported_ = false;
         // host_mute_requested_ deliberately survives: it is user intent,
@@ -759,6 +757,10 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
 #else
   action.i.supports_relative_mouse = false;
 #endif
+  // Three-state cursor policy exists only where the capture backend has a
+  // live capture-cursor switch and a truthful embedded-state query. Absent
+  // or false tells controllers to keep their legacy absolute/local behavior.
+  action.i.supports_cursor_modes = HostCursorModeCaptureSupported();
   action.i.supports_high_fps = true;
   // The binary input wire decoder lives in the shared receiver path
   // (peer_data_callbacks.cpp), so every desktop platform accepts it. The

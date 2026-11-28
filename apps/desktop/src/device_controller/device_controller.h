@@ -51,6 +51,14 @@ class KeyboardCapturer : public DeviceController {
   // Permission-denied backends can wait for an OS grant notification rather
   // than repeatedly releasing held fallback keys to retry an impossible hook.
   virtual bool ShouldRetryHook() const { return true; }
+  // 0 = system shortcuts go to the remote session (the controller swallows
+  // them locally), 1 = local shortcuts keep working while copies still reach
+  // the peer. Backends without a shortcut policy ignore the preference; the
+  // UI only offers it for a Windows<->macOS pair.
+  virtual void SetShortcutMode(int mode) { (void)mode; }
+  // True when the mode is baked into the native hook and a change needs a
+  // re-hook to take effect.
+  virtual bool ShortcutModeRequiresRehook() const { return false; }
   virtual bool SupportsTextInput() const { return false; }
   virtual int SendTextCommand(const std::string&) { return -1; }
   virtual int SendKeyboardCommand(int key_code, bool is_down,

@@ -92,6 +92,16 @@ struct RemoteSession {
   // Advertised by peers that inject move_relative correctly; stock hosts
   // never see relative input because the controller gates game mode on this.
   std::atomic<bool> supports_relative_mouse_{false};
+  // Advertised by hosts that implement the three-state cursor policy and
+  // report the effective embedded state. Controllers must not send
+  // cursor_mode_request unless this is true.
+  std::atomic<bool> supports_cursor_modes_{false};
+  // Last cursor_mode_state from the host: 2 * requested_mode + embedded,
+  // kCursorModeAckNone until the first acknowledgement. Read as one atomic so
+  // a UI thread never observes the mode echo and embedded bit from different
+  // messages. Compare the echo with the current request to discard stale
+  // responses.
+  std::atomic<int> cursor_mode_ack_{kCursorModeAckNone};
   // Advertised by peers implementing the zero-allocation binary input wire
   // (libs/wire/include/input_wire.h). Controllers must keep emitting exact
   // JSON RemoteAction frames while this is false; the wire format is
@@ -178,6 +188,9 @@ struct RemoteSession {
   bool mouse_controller_is_started_ = false;
   bool audio_capture_button_pressed_ = true;
   bool control_mouse_ = true;
+  // Explicit view-only intent also excludes this session from gallery group input.
+  // A background gallery preview alone does not impose that restriction.
+  std::atomic<bool> watch_only_{false};
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;
@@ -225,18 +238,21 @@ struct RemoteSession {
   std::atomic<bool> last_focused_stream_{false};
   std::atomic<bool> stream_window_open_{true};
   std::string remote_host_name_;
-  // Host metadata and dismissal state belong to this connection and are
-  // protected by remote_version_mutex_.
+  // Host metadata belongs to this connection and is protected by
+  // remote_version_mutex_.
   std::mutex remote_version_mutex_;
   bool remote_host_info_received_ = false;
-  std::string remote_app_version_;
   HostPlatform remote_platform_ = HostPlatform::Unknown;
+  // Resolved on the UI tick from the per-device preference and this session's
+  // negotiated platform. Read by the input hot path without the version lock;
+  // false for same-platform/Linux/unknown peers so a group leader's swap never
+  // leaks onto followers that cannot use it.
+  std::atomic<bool> ctrl_cmd_swap_active_{false};
   // Retain history metadata after disconnect resets the live capabilities.
   HostPlatform recent_platform_ = HostPlatform::Unknown;
   // Canonical wake station address learned from host information on direct
   // LAN sessions. Empty when the peer does not advertise one.
   std::string recent_wake_mac_address_;
-  bool remote_update_dismissed_ = false;
   bool remote_service_status_received_ = false;
   std::mutex video_settings_mutex_;
   // Requested and confirmed settings for this remote session only.

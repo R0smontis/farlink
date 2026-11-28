@@ -75,13 +75,13 @@ inline int ApplyMainWindowStrings(
   trust.set_candidates(Text(localization::Literal("可添加的已连接设备", language)));
   trust.set_trust(Text(localization::Literal("信任此设备", language)));
   trust.set_remove(Text(localization::Literal("移除信任", language)));
-  trust.set_close(Text(localization::message_close[language]));
+  trust.set_close(Text(localization::Literal("关闭", language)));
   auto& feedback = window->global<ui::FeedbackStrings>();
   feedback.set_title(Text(localization::Literal("导出诊断日志", language)));
   feedback.set_export(Text(localization::Literal("导出诊断日志", language)));
   feedback.set_export_hint(Text(localization::Literal("将 Farlink、MiniRTC 日志和基本版本信息保存为 ZIP 文件。", language)));
   feedback.set_exporting(Text(localization::Literal("正在导出…", language)));
-  feedback.set_close(Text(localization::message_close[language]));
+  feedback.set_close(Text(localization::Literal("关闭", language)));
   auto& strings = window->global<ui::UiStrings>();
   strings.set_system_permissions(Text(localization::system_permissions[language]));
   strings.set_permission_migration_running(Text(localization::permission_migration_running[language]));
@@ -93,22 +93,6 @@ inline int ApplyMainWindowStrings(
   strings.set_save(Text(localization::save[language]));
   strings.set_copyright(Text(localization::copyright_notice[language]));
   strings.set_license(Text(localization::license_notice[language]));
-  auto& messages = window->global<ui::MessageStrings>();
-  messages.set_messages(Text(localization::messages[language]));
-  messages.set_unread(Text(localization::message_unread[language]));
-  messages.set_read(Text(localization::message_read[language]));
-  messages.set_read_all(Text(localization::message_read_all[language]));
-  messages.set_empty(Text(localization::message_empty[language]));
-  messages.set_select_message(Text(localization::message_select[language]));
-  messages.set_retry(Text(localization::Literal("重试", language)));
-  messages.set_loading(Text(localization::message_loading[language]));
-  messages.set_read_save_error(Text(localization::message_read_save_error[language]));
-  messages.set_close(Text(localization::message_close[language]));
-  messages.set_delete_message(Text(localization::message_delete[language]));
-  messages.set_delete_title(Text(localization::message_delete_title[language]));
-  messages.set_delete_confirmation(Text(localization::message_delete_confirmation[language]));
-  messages.set_delete_error(Text(localization::message_delete_error[language]));
-  messages.set_cancel(Text(localization::cancel[language]));
 
   strings.set_local_desktop(Text(localization::local_desktop[language]));
   strings.set_remote_desktop(Text(localization::remote_desktop[language]));
@@ -128,6 +112,7 @@ inline int ApplyMainWindowStrings(
   strings.set_about(Text(localization::about[language]));
   strings.set_ok(Text(localization::ok[language]));
   strings.set_cancel(Text(localization::cancel[language]));
+  strings.set_close(Text(localization::Literal("关闭", language)));
   strings.set_new_password(Text(localization::new_password[language]));
   strings.set_invalid_password(Text(localization::password_format_invalid[language]));
   strings.set_edit_alias(
@@ -175,8 +160,6 @@ inline int ApplyMainWindowStrings(
       Text(localization::signal_reconnect[language]));
   strings.set_signal_reconnecting(
       Text(localization::signal_reconnecting[language]));
-  strings.set_release_notes(Text(localization::release_notes[language]));
-  strings.set_view_release_notes(Text(localization::view_release_notes[language]));
   strings.set_input_password(Text(localization::input_password[language]));
   strings.set_reinput_password(Text(localization::reinput_password[language]));
   strings.set_remember_password(
@@ -231,7 +214,6 @@ inline int ApplyMainWindowStrings(
   strings.set_self_hosted_settings(
       Text(localization::self_hosted_server_settings[language]));
   strings.set_access_website(Text(localization::access_website[language]));
-  strings.set_release_date_label(Text(localization::release_date[language]));
   return language;
 }
 
@@ -245,9 +227,6 @@ inline int ApplyStreamWindowStrings(
   strings.set_window_maximize(Text(localization::window_maximize[language]));
   strings.set_window_restore(Text(localization::window_restore[language]));
   strings.set_window_close(Text(localization::window_close[language]));
-  strings.set_remote_update_title(Text(localization::remote_update_title[language]));
-  strings.set_remote_update(Text(localization::remote_update[language]));
-  strings.set_remote_update_dismiss(Text(localization::remote_update_dismiss[language]));
   strings.set_select_display(Text(localization::select_display[language]));
   strings.set_send_shortcut(Text(localization::send_shortcut[language]));
   strings.set_privacy_unlocked_title(Text(localization::privacy_unlocked_title[language]));

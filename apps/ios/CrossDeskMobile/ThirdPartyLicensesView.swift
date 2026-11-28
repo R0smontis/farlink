@@ -77,45 +77,13 @@ struct SourceMetadata: Decodable {
 }
 
 struct ThirdPartyLicensesView: View {
-    @ObservedObject var session: RemoteSessionModel
-    @EnvironmentObject private var appUpdates: AppUpdateChecker
+    private var applicationVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
     var body: some View {
         List {
             Section {
-                LabeledContent(NSLocalizedString("版本", comment: ""), value: appUpdates.currentVersion)
-                if appUpdates.updateAvailable, let appStoreURL = appUpdates.appStoreURL {
-                    Link(destination: appStoreURL) {
-                        HStack {
-                            UpdateDot()
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(String(format: NSLocalizedString("新版本可用：v%1$@", comment: ""), appUpdates.availableVersion))
-                                Text(NSLocalizedString("前往 App Store 更新", comment: ""))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.up.right")
-                        }
-                    }
-                }
-                if !session.hasNetworkConsent {
-                    Text(NSLocalizedString("完成隐私授权后可检查更新", comment: "")).foregroundStyle(.secondary)
-                } else if appUpdates.status == .checking {
-                    Text(NSLocalizedString("正在检查更新…", comment: "")).foregroundStyle(.secondary)
-                } else if appUpdates.status == .upToDate {
-                    Text(NSLocalizedString("App Store 暂无可用更新", comment: "")).foregroundStyle(.secondary)
-                } else if appUpdates.status == .unavailable {
-                    Text(NSLocalizedString("暂时无法在当前地区的 App Store 查询到此应用", comment: "")).foregroundStyle(.secondary)
-                } else if appUpdates.status == .requiresNewerOS {
-                    Text(String(format: NSLocalizedString("新版本需要 iOS %1$@ 或更高版本", comment: ""), appUpdates.requiredOSVersion))
-                        .foregroundStyle(.secondary)
-                } else if appUpdates.status == .failed {
-                    Text(NSLocalizedString("检查失败，请稍后重试", comment: "")).foregroundStyle(.red)
-                }
-                Button(NSLocalizedString("检查更新", comment: "")) {
-                    if session.hasNetworkConsent { appUpdates.checkNow() }
-                    else { session.showPrivacyNotice() }
-                }
-                .disabled(appUpdates.status == .checking)
+                LabeledContent(NSLocalizedString("版本", comment: ""), value: applicationVersion)
             }
             switch LicenseCatalog.bundled {
             case .success(let catalog):
@@ -151,18 +119,6 @@ struct ThirdPartyLicensesView: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(NSLocalizedString("关于 CrossDesk", comment: ""))
         .navigationBarTitleDisplayMode(.inline)
-        .onValueChange(of: session.hasNetworkConsent) { allowed in
-            if allowed { appUpdates.checkIfNeeded() }
-        }
-    }
-}
-
-struct UpdateDot: View {
-    var body: some View {
-        Circle()
-            .fill(.red)
-            .frame(width: 8, height: 8)
-            .accessibilityHidden(true)
     }
 }
 

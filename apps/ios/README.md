@@ -237,8 +237,7 @@ Mobile releases keep the desktop `latest` tag and GitHub's latest release
 selection unchanged. After uploading the ZIP, the workflow merges its server
 URL, version and release date into `downloads.ios-arm64` in the shared
 `https://version.crossdesk.cn/version.json`.
-This entry describes the unsigned download artifact; the iOS app checks the
-App Store listing for its own updates instead.
+This entry describes the unsigned download artifact.
 Top-level desktop version information and other platforms' entries are retained.
 Uploads preserve other platforms' files and use the existing `SERVER_HOST`,
 `SERVER_USER` and `SERVER_KEY` repository secrets. Regular desktop version tags
@@ -346,58 +345,6 @@ The Windows client, service and session helper must all be updated; updating
 iOS alone cannot enable this fix. Older Windows hosts may advertise
 `supports_text_input` for ordinary desktops while lacking secure desktop text
 forwarding. Actual password entry still requires validation on updated Windows.
-
-## App updates
-
-After network consent, the app queries Apple's public Lookup API on launch,
-on return from the background, and after a remote connection ends while active.
-Successful results are reused in memory for six hours; failed checks defer the
-next automatic attempt for 15 minutes. There is no timer or automatic retry.
-**检查更新** bypasses this cooldown. Concurrent triggers share the pending
-request. Backgrounding or withdrawing consent cancels requests and ignores
-stale replies; failures retain an already discovered update.
-
-`CrossDeskAppStoreID` in `CrossDeskMobile/Info.plist` identifies the App Store
-listing (`6828859211`). Forks must set their own App ID and bundle identifier;
-responses are accepted only when both identities match. Lookup uses the current
-StoreKit storefront, converting its three-letter country code to two letters.
-When StoreKit has no storefront, the device's region is used; an unknown region
-fails the check instead of silently querying the US store.
-
-Only the published App Store `version` is compared numerically with
-`CFBundleShortVersionString`. Desktop patches, build dates, `CFBundleVersion`,
-TestFlight builds and unsigned GitHub artifacts do not trigger App Store update
-notices. An empty Lookup result has its own unavailable message, not an
-up-to-date message. A newer release requiring a newer iOS version shows that
-requirement without an installable-update badge.
-
-Installable new releases show the existing red badge on the home Settings
-button and “新版本” with a red dot in Settings → About. About shows the version
-and **前往 App Store 更新**, linking directly to the application's App Store
-page. The remote desktop's separate upgrade check still uses the CrossDesk
-version manifest.
-
-## Announcements
-
-The home toolbar's bell opens **通知公告** and shows the unread count (capped
-at `99+` on the badge). The identity peer sends its cached catalog ID and revision at login.
-A matching catalog needs no additional network request. For a missing or
-changed catalog, the server sends paced pages of titles, timestamps, IDs and
-revisions. The app installs the complete catalog atomically and uses it to
-compute unread counts. Opening a detail fetches just the missing body for that
-revision. The system caches directory holds the catalog and previously opened
-bodies per endpoint and device. Older servers use the existing paged list.
-Opening a detail marks that revision read.
-Swipe or long-press a row to delete it after confirmation. Read and deleted
-revisions persist only on this device, scoped by server, port and device ID;
-updating an announcement makes its new revision visible and unread again.
-Plain text, line breaks, HTTP(S) URLs and `[label](URL)` links are supported.
-
-Local state lives in Application Support and is excluded from backups. Failed
-writes leave the item unread or undeleted and display a retry message. Failed
-requests time out after 12 seconds and retain previously loaded content.
-Changing servers or withdrawing network consent clears the displayed inbox and
-invalidates pending responses; consent is required before fetching again.
 
 ## Video codecs
 

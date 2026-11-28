@@ -261,6 +261,14 @@ void GuiRuntime::HandleServerControllerDisconnected(
     connection_host_names_.erase(remote_id);
     codec_status_controllers_.erase(remote_id);
     privacy_sessions_.Disconnected(remote_id);
+    // A cursor-mode request belongs to this connection only. Dropping it
+    // recomputes the shared capture policy on the next tick for the peers
+    // that remain.
+    cursor_modes_.RemoveController(remote_id);
+    {
+      std::lock_guard refresh_lock(cursor_position_refresh_mutex_);
+      cursor_position_refresh_.erase(remote_id);
+    }
     ReleaseHostMute(remote_id);
     for (const auto& [id, status] : connection_status_) {
       if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
@@ -491,10 +499,7 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
 }
 
 void GuiRuntime::CloseConnectionPeer() {
-  if (!peer_) {
-    announcements_.Reset();
-    return;
-  }
+  if (!peer_) return;
   {
     std::lock_guard lock(controller_trust_mutex_);
     std::erase_if(controller_trust_, [this](const auto& item) {
@@ -503,7 +508,6 @@ void GuiRuntime::CloseConnectionPeer() {
   }
   peer_events_->StopAccepting();
   transfers_.Cancel(peer_events_.get());
-  announcements_.Reset();
   std::vector<std::string> controllers;
   {
     std::shared_lock lock(connection_status_mutex_);
@@ -674,6 +678,8 @@ void GuiRuntime::ResetRemoteSessionResources(
     props->remote_cursor_state_received_ = false;
     props->cursor_presentation_ = {};
   }
+  props->supports_cursor_modes_ = false;
+  props->cursor_mode_ack_ = kCursorModeAckNone;
 }
 
 std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(

@@ -42,9 +42,20 @@ class ScreenCapturerWin : public ScreenCapturer {
   int Destroy() override;
   int Start(bool show_cursor) override;
   int Stop() override;
-  // Applied on the capture-management thread, including secure-desktop capture.
-  void SetCursorCapture(bool enabled) {
+  // Queues the change for the capture-management thread, which applies it to
+  // the current backend (including secure-desktop capture).
+  int SetCursorCapture(bool enabled) override {
     show_cursor_.store(enabled, std::memory_order_relaxed);
+    cursor_capture_dirty_.store(true, std::memory_order_relaxed);
+    return 0;
+  }
+  // The last successfully applied backend policy. Includes force-embedded
+  // backends (GDI software-cursor composition on the virtual display), so
+  // cursor-mode acknowledgements never claim separate frames when the frames
+  // actually carry a cursor.
+  bool CaptureCursorEmbedded() override {
+    return running_.load(std::memory_order_relaxed) &&
+           applied_show_cursor_.load(std::memory_order_relaxed);
   }
 
   int Pause(int monitor_index) override;
@@ -105,7 +116,8 @@ class ScreenCapturerWin : public ScreenCapturer {
   HeadlessRecovery headless_recovery_;
   std::atomic<bool> paused_{false};
   std::atomic<bool> show_cursor_{true};
-  bool applied_show_cursor_ = true;
+  std::atomic<bool> cursor_capture_dirty_{false};
+  std::atomic<bool> applied_show_cursor_{true};
   // GUI sessions provision on a worker and release after Stop(). Machine
   // hosts prepare before signaling, revalidate before capture, and retain
   // the monitor until a physical screen returns or Destroy() runs.
@@ -166,7 +178,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Management thread: once the worker plugged the virtual display, replace
   // the GDI compatibility backend with a GPU backend on that display.
   void MaybeAdoptVirtualDisplay();
-  void ApplyCursorCaptureSetting();
+  bool ApplyCursorCaptureSetting();
   void SecureDesktopCaptureLoop();
   bool GetCurrentCaptureRegion(int* left, int* top, int* width, int* height,
                                std::string* display_name);

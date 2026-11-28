@@ -95,8 +95,7 @@ private:
   void ReleaseControl(bool preserve_local_ui = false);
   void SyncAudioPlayback();
   void SaveGalleryWindowState();
-  void SyncAnnouncements();
-  void SyncLanDiscoveredPeers();
+
   void SyncConnectionDialog();
   void SyncPlatformDialogs();
   void SyncStreamWindows();
@@ -143,7 +142,9 @@ private:
   void DisconnectSession(const std::string &remote_id);
   void CloseDisconnectedSessions();
   void ResetPointerMotion();
-  std::optional<VideoPoint> MapRemotePointer(RemoteSession& session, float x, float y);
+  std::optional<VideoPoint> MapRemotePointer(RemoteSession& session, float x, float y,
+                                            VideoPoint* relative_delta = nullptr);
+  void SyncCursorMode(StreamView& view, bool connected, int64_t connection_epoch);
   void SendPointerInput(int button, int kind, float x, float y);
   void SendScrollInput(float delta_x, float delta_y, float x, float y);
   void SendKeyInput(const std::string &text, bool pressed, bool control,

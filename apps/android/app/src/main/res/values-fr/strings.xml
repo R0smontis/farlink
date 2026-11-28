@@ -4,8 +4,6 @@
     <string name="text_58b6df1059088699" formatted="false">" · Terminé"</string>
     <string name="text_53af552fb3af7f6e" formatted="false">" Échec du transfert"</string>
     <string name="text_23ebae95d26dfe5e" formatted="false">" appareils"</string>
-    <string name="text_a7f4dfd234a43b16" formatted="false">" Article · "</string>
-    <string name="text_2c894057fc526576" formatted="false">" éléments non lus"</string>
     <string name="text_957c79e49d0de639" formatted="false">"Connexion à distance Farlink"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL version 3"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"Avis OpenFEC"</string>
@@ -15,10 +13,8 @@
     <string name="text_ef813fec7d6d8a3b" formatted="false">"Relais TOUR"</string>
     <string name="text_ebede975edd52aee" formatted="false">"Échec de la transmission {0}"</string>
     <string name="text_b3ffb6e982ecf5df" formatted="false">"Appareils : {0}"</string>
-    <string name="text_fc66a78b9e27fecf" formatted="false">"Éléments non lus {0}"</string>
     <string name="text_dcb59cdcf66150a1" formatted="false">"{0}, réception de {1}, envoi de {2}, taux de perte de paquets {3}"</string>
     <string name="text_01965b3249458d01" formatted="false">"● Connecté"</string>
-    <string name="text_eb4236fe6a926a5a" formatted="false">"Déroulez pour actualiser"</string>
     <string name="text_37772187ab854191" formatted="false">"Taux de perte"</string>
     <string name="text_a567bdaa11367f26" formatted="false">"Moyenne"</string>
     <string name="text_e6ff95a9fe6acc7f" formatted="false">"Donne la priorité au maintien de la fluidité de l\'image et réduira la résolution de manière plus agressive lorsque la bande passante ou la pression d\'encodage est élevée."</string>
@@ -29,29 +25,17 @@
     <string name="text_3bcdcd330bb3044c" formatted="false">"Enregistrer les aperçus de l\'écran distant"</string>
     <string name="text_0f197074373e38fd" formatted="false">"Enregistrer l\'aperçu de l\'écran distant ?"</string>
     <string name="text_71ca53f95a8484da" formatted="false">"La connexion de signalisation est interrompue, veuillez vous reconnecter."</string>
-    <string name="text_231cbc4337c5a60c" formatted="false">"Marquer tout comme lu"</string>
-    <string name="text_789f22a8b1b34797" formatted="false">"Le chargement de l\'annonce a échoué, veuillez réessayer."</string>
-    <string name="text_00554b17c432937e" formatted="false">"Détails de l\'annonce"</string>
-    <string name="text_2428420e407fe2e8" formatted="false">"Total "</string>
-    <string name="text_d977c7568cc5201e" formatted="false">"Total des éléments {0}· Éléments non lus {1}"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"À propos"</string>
     <string name="text_c3ec71e505162929" formatted="false">"À propos de Farlink"</string>
-    <string name="text_390a95b65eb33052" formatted="false">"À propos, il existe une nouvelle version"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"Fermer"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"Fermer la barre de contrôle"</string>
     <string name="text_4eb0565cc4658d7f" formatted="false">"Désactiver l\'écran de confidentialité"</string>
     <string name="text_7d466b69be42fc43" formatted="false">"Équilibre la clarté et la douceur, en réduisant seulement progressivement la résolution sous une pression constante."</string>
     <string name="text_b92421822c213c2b" formatted="false">"Résolution"</string>
     <string name="text_2f9daa828907b93f" formatted="false">"Supprimer"</string>
-    <string name="text_0e46cdb3442edfba" formatted="false">"Supprimer l\'annonce"</string>
     <string name="text_f2cf9101bb2d8816" formatted="false">"Supprimer l\'enregistrement"</string>
-    <string name="text_d087671ca7df7f0f" formatted="false">"Supprimer cette annonce ?"</string>
-    <string name="text_33e7584cd5c252d7" formatted="false">"Actualiser l\'annonce"</string>
     <string name="text_8c10e2c1728ddf8e" formatted="false">"Presse-papiers"</string>
     <string name="text_517405bc78cc0f2f" formatted="false">"Aucun texte dans le presse-papiers"</string>
-    <string name="text_4927a53bcc886afb" formatted="false">"Chargement…"</string>
-    <string name="text_af90a08fec8ee28d" formatted="false">"Charger plus"</string>
-    <string name="text_a739f24a9fd8a5d9" formatted="false">"Mise à jour conseillée"</string>
     <string name="text_861521c9e107c648" formatted="false">"L\'initialisation de la connexion native a échoué"</string>
     <string name="text_edecf0ae6e5144f9" formatted="false">"Envoi"</string>
     <string name="text_43b7b60867ca51e7" formatted="false">"Envoyer "</string>
@@ -78,7 +62,6 @@
     <string name="text_22dc6217af77bc37" formatted="false">"Lettres et chiffres"</string>
     <string name="text_9ca1cdaf831182e3" formatted="false">"Échec du stockage sécurisé ou de l\'initialisation du certificat. Veuillez réessayer ou effacer les données de l\'application."</string>
     <string name="text_c0b3fbff51ccc40b" formatted="false">"Terminé"</string>
-    <string name="text_678328f6f02881c7" formatted="false">"Vous pouvez vérifier les mises à jour après avoir terminé l\'autorisation de confidentialité"</string>
     <string name="text_c4361f9abdba4882" formatted="false">"Enregistrez l\'identité locale après avoir terminé l\'autorisation de confidentialité"</string>
     <string name="text_c29b888e357d727d" formatted="false">"L\'enregistrement du mot de passe a échoué, cette connexion peut toujours être utilisée"</string>
     <string name="text_3f31300a23afb390" formatted="false">"Les mots de passe sont enregistrés cryptés dans le Keystore Android natif"</string>
@@ -97,7 +80,6 @@
     <string name="text_c28d86acbedba3b6" formatted="false">"Le maintien de l\'activité en arrière-plan est activé, les applications de commutation peuvent continuer à maintenir la connexion."</string>
     <string name="text_506409ec08cb2a79" formatted="false">"Keepalive en arrière-plan activé pour revenir ou se déconnecter des notifications de connexion"</string>
     <string name="text_521e65ffc7d0ff2d" formatted="false">"Accordé"</string>
-    <string name="text_efdd1a47e4beb2f9" formatted="false">"Lire"</string>
     <string name="text_1f672b9b18d18e87" formatted="false">"Connecté "</string>
     <string name="text_9c05d9d7fa1b0abd" formatted="false">"Connecté au serveur"</string>
     <string name="text_f9404bf335bc14cf" formatted="false">"Fréquence d\'images"</string>
@@ -109,7 +91,6 @@
     <string name="text_c8bb8255390df3b6" formatted="false">"Activer l\'écran de confidentialité"</string>
     <string name="text_c6ecaca362ae1c80" formatted="false">"Composants open source"</string>
     <string name="text_6099db946bdb5ee4" formatted="false">"Description des droits sur les logiciels open source"</string>
-    <string name="text_6e86570183c3cdd0" formatted="false">"Il s\'agit actuellement de la dernière version"</string>
     <string name="text_24a52788cf474bf6" formatted="false">"Actuellement, l\'extrémité distante ne prend pas en charge la saisie directe de ce texte. Veuillez utiliser une version de l\'extrémité contrôlée qui prend en charge la saisie de texte ou envoyez-la via le presse-papiers."</string>
     <string name="text_33f25b500697a7d9" formatted="false">"Une fois la connexion réussie, l\'appareil distant le plus proche sera affiché ici."</string>
     <string name="text_70341256d7317e7d" formatted="false">"J\'ai lu et accepté la politique de confidentialité"</string>
@@ -137,18 +118,11 @@
     <string name="text_09b1395f50589327" formatted="false">"Reviendra à la page d\'accueil après la déconnexion"</string>
     <string name="text_a73c0680db0d2e06" formatted="false">"Déconnecter la connexion à distance ?"</string>
     <string name="text_a33f3804768e68ee" formatted="false">"Déconnecter"</string>
-    <string name="text_47ceaf502c5a05d6" formatted="false">"Nouvelle version"</string>
-    <string name="text_78823e6cf1a8afe5" formatted="false">"Nouvelle version disponible : v"</string>
-    <string name="text_b7e58b67fa8f7e78" formatted="false">"Nouvelle version disponible : v{0}"</string>
-    <string name="text_ef23787ec32c5588" formatted="false">"Aucune annonce non lue"</string>
-    <string name="text_dca2c418ac967366" formatted="false">"Impossible d\'enregistrer l\'état de lecture localement. Veuillez réessayer."</string>
-    <string name="text_5c92da76360056cc" formatted="false">"Impossible de supprimer cette annonce. Veuillez réessayer."</string>
     <string name="text_615709dd3129313c" formatted="false">"Impossible d\'établir une connexion à distance"</string>
     <string name="text_a5c4f4ad79a640ae" formatted="false">"Impossible de lire la licence open source"</string>
     <string name="text_1a13ea5910a0c5e6" formatted="false">"Écran"</string>
     <string name="text_ffe21a671190323e" formatted="false">"Afficher le mot de passe"</string>
     <string name="text_a94460e8a04f04c5" formatted="false">"Pas maintenant"</string>
-    <string name="text_6d9a7758610a2432" formatted="false">"Aucune annonce"</string>
     <string name="text_0b290c6600d92f43" formatted="false">"Connexions récentes"</string>
     <string name="text_2388cbc6a486af9f" formatted="false">"Serveur"</string>
     <string name="text_dfe408e686175095" formatted="false">"La vérification du certificat Server TLS a échoué"</string>
@@ -159,23 +133,18 @@
     <string name="text_f95ea7f4c063eea7" formatted="false">"Non activé"</string>
     <string name="text_c8f7ed6f2186fb98" formatted="false">"Aucun navigateur trouvé pour ouvrir le lien"</string>
     <string name="text_94bc3d40defef3e9" formatted="false">"Non autorisé"</string>
-    <string name="text_4d0680f9efaef147" formatted="false">"Non lu"</string>
     <string name="text_d1fcb66a323a16f5" formatted="false">"Serveur non connecté · Cliquez pour réessayer"</string>
     <string name="text_7eea7966c0b746c5" formatted="false">"Cette application utilise OpenFEC pour la correction d\'erreur directe sousCeCILL-C1.0, qui offre des garanties limitées et limite la responsabilité. Consultez la licence complète pour plus de détails."</string>
     <string name="text_c611b4e50b0dbc08" formatted="false">"ID local "</string>
     <string name="text_97d10220f08dd7fc" formatted="false">"ID local {0}"</string>
     <string name="text_91f15d505770d7a0" formatted="false">"Code source et instructions de construction pour cette version"</string>
     <string name="text_5b2c8ca2c5a87241" formatted="false">"La révision source n\'est pas disponible pour cette version."</string>
-    <string name="text_f0e274aa130e08a2" formatted="false">"Relâchez pour actualiser"</string>
     <string name="text_47077144715b7074" formatted="false">"Instructions de construction"</string>
     <string name="text_837ab2d0b2f4cb98" formatted="false">"Créer des recettes et des correctifs de projet"</string>
     <string name="text_921c3b62f1f7d6f4" formatted="false">"Afficher le code source"</string>
-    <string name="text_fdd1059f10c4b979" formatted="false">"La vérification a échoué. Veuillez réessayer plus tard."</string>
-    <string name="text_7f68ebad19ba6bcd" formatted="false">"Rechercher des mises à jour"</string>
     <string name="text_4f4d1e704e38c161" formatted="false">"Fermeture de l\'écran de confidentialité…"</string>
     <string name="text_2a05f6fbd3f4436e" formatted="false">"Établir une connexion sécurisée…"</string>
     <string name="text_0da575e3c92de73a" formatted="false">"Activation de l\'écran de confidentialité..."</string>
-    <string name="text_91834aebecabcbc3" formatted="false">"Vérification des mises à jour…"</string>
     <string name="text_0571a5f5f8ec4c83" formatted="false">"Effacement..."</string>
     <string name="text_0e6336c8fe918730" formatted="false">"Obtention d\'une pièce d\'identité locale..."</string>
     <string name="text_faebd20c2801fd0f" formatted="false">"Lecture du fichier sélectionné..."</string>
@@ -200,7 +169,6 @@
     <string name="text_12b41b7a3fbcf8ca" formatted="false">"Fréquence d\'images de capture vidéo"</string>
     <string name="text_66062971234f422d" formatted="false">"Pavé tactile"</string>
     <string name="text_c421dc051bea3f11" formatted="false">"Souris relative"</string>
-    <string name="text_de32e20193ad1042" formatted="false">"Compris"</string>
     <string name="text_fac2a67ad87807c4" formatted="false">"D\'accord"</string>
     <string name="text_36f33adaf0942634" formatted="false">"Confirmer"</string>
     <string name="text_a5b7fba4dbd8f622" formatted="false">"Confirmer la connexion"</string>
@@ -220,7 +188,6 @@
     <string name="text_dffd0c12b8f27247" formatted="false">"Souris virtuelle"</string>
     <string name="text_537f1d58c460e682" formatted="false">"Déplacer la souris virtuelle"</string>
     <string name="text_62c199f37bf95869" formatted="false">"L\'écran de confidentialité à distance a été déverrouillé à l\'aide du raccourci local. Verrouillez-le à nouveau pour restaurer la confidentialité et désactiver le déverrouillage des raccourcis locaux."</string>
-    <string name="text_a569ce729c1d6e19" formatted="false">"La version contrôlée est trop basse, veuillez mettre à niveau vers la dernière version."</string>
     <string name="text_d814476826827b78" formatted="false">"Encodeur déporté"</string>
     <string name="text_488402883e27f6f0" formatted="false">"Texte à envoyer à l\'extrémité distante"</string>
     <string name="text_c20f7618d330a854" formatted="false">"Vidéo"</string>
@@ -230,7 +197,6 @@
     <string name="text_5e7628f043ce71d0" formatted="false">"L\'identité de l\'appareil n\'a pas pu être enregistrée. Veuillez vérifier le stockage sécurisé."</string>
     <string name="text_5d35ee0d7945fcbc" formatted="false">"L\'identité de l\'appareil et les mots de passe d\'accès enregistrés sélectionnés sont cryptés à l\'aide d\'Android Keystore. Les enregistrements de connexion sont uniquement enregistrés localement et ne sont pas inclus dans la sauvegarde de l\'appareil. Le contenu du presse-papiers est effacé à la fin de la session. Restez en session avec des notifications d\'image dans l\'image ou connectées après avoir quitté l\'application, et déconnectez-vous de l\'application ou des notifications."</string>
     <string name="text_df3d58c7d84b85f2" formatted="false">"Réglages"</string>
-    <string name="text_4f8771952222a011" formatted="false">"Paramètres, il existe une nouvelle version"</string>
     <string name="text_f4f712d5be91721a" formatted="false">"Mot de passe d\'accès"</string>
     <string name="text_dd6c465847af1b60" formatted="false">"Le mot de passe d\'accès est erroné, veuillez le saisir à nouveau."</string>
     <string name="text_defba1d2989bfab4" formatted="false">"Échec de la vérification du certificat · Cliquez pour réessayer"</string>
@@ -246,7 +212,6 @@
     <string name="text_572cf45ba43634b3" formatted="false">"Retour"</string>
     <string name="text_7565f94031582c7c" formatted="false">"Retour à la barre de contrôle"</string>
     <string name="text_55113b6925c362fd" formatted="false">"Aucun enregistrement de connexion pour l\'instant"</string>
-    <string name="text_3aa527b2106cc987" formatted="false">"Cette annonce a été mise à jour ou supprimée, veuillez revenir à la liste des annonces pour la consulter."</string>
     <string name="text_e357aa9a0fb28c16" formatted="false">"La tâche distante est fermée"</string>
     <string name="text_c255841f68096d3b" formatted="false">"Bureau à distance"</string>
     <string name="text_133f4c7dabd88b97" formatted="false">"Zone tactile du bureau à distance"</string>
@@ -270,14 +235,11 @@
     <string name="text_f741e0536210eafa" formatted="false">"Invite de connexion"</string>
     <string name="text_485a26050ce57431" formatted="false">"Méthode de connexion"</string>
     <string name="text_5a048351a77fe88d" formatted="false">"Connectez-vous au serveur"</string>
-    <string name="text_5854c4add7ab0f7a" formatted="false">"Connectez-vous au serveur pour recevoir les dernières annonces."</string>
     <string name="text_32cd27b5a72515f3" formatted="false">"La connexion a expiré. Veuillez vérifier l\'ID de l\'appareil, le serveur et l\'état en ligne à distance."</string>
     <string name="text_6edc4b54cc1a9838" formatted="false">"Connectez-vous au bureau à distance"</string>
     <string name="text_d5407b4f3c666681" formatted="false">"Retour arrière"</string>
-    <string name="text_e02926784fcedb91" formatted="false">"Annonces"</string>
     <string name="text_465a092680d132b3" formatted="false">"Certains aperçus n\'ont pas pu être effacés, veuillez réessayer."</string>
     <string name="text_b8784c8dd5636ff2" formatted="false">"Réessayez"</string>
-    <string name="text_a504fb6f162bdb20" formatted="false">"Réessayez d\'enregistrer l\'état de lecture"</string>
     <string name="text_ff9872a023e3a8aa" formatted="false">"Verrouillage"</string>
     <string name="text_864200bbb241e067" formatted="false">"Clavier"</string>
     <string name="text_1f0f014d4177a0cc" formatted="false">"Lire et autoriser"</string>

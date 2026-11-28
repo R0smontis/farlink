@@ -2,7 +2,9 @@
 
 **Farlink** is a GPL-3.0-only fork of [CrossDesk](https://github.com/kunkundi/crossdesk) for low-latency, high-frame-rate remote desktop work. It keeps CrossDesk's device-ID protocol and self-hosting model, and extends the media path with 90/120/144 fps negotiation, hardware HEVC and opt-in 4:4:4 on Apple Silicon, a bounded audio jitter buffer with stereo Opus, adaptive video playout, wide-block RS-FEC with RTX/NACK recovery, serverless LAN direct connect with discovery, game/relative-mouse input, and a live QoE overlay with redacted diagnostics.
 
-The fork operates no signalling server, update service, or web client. Configure your own server in **Settings → Server**, or connect over LAN with `--lan-connect` or LAN discovery. Desktop packages are published on the [fork's GitHub Releases](https://github.com/R0smontis/farlink/releases); building from source is the reference path while the fork is pre-release. Current desktop packages target macOS 14+ on Apple Silicon and Windows 10+ x64.
+The fork operates no signalling server, update service, or web client. Configure your own server in **Settings → Server**, or use **IP Connect** to enter a LAN address or reconnect using a saved device card. The `--lan-connect` option also accepts a LAN endpoint. Desktop packages target macOS 14+ on Apple Silicon and Windows 10+ x64. For pre-release downloads, see the [fork’s GitHub Releases](https://github.com/R0smontis/farlink/releases).
+
+Windows packages use a per-user Inno Setup installer (`farlink-windows-x64-<version>-setup.exe`). It installs under `%LOCALAPPDATA%\Programs\Farlink`, creates a Start Menu shortcut and an optional desktop shortcut, registers a current-user Apps & Features uninstall entry, and retains `data`/`logs` and older versioned folders across upgrades and uninstall. It does not install the Windows service or virtual-display driver and never closes a running instance.
 
 ## Start here
 
@@ -37,6 +39,10 @@ documentation for Farlink:
 - its website/download/App Store/Web Client links distribute **upstream's** unmodified
   product, not this fork;
 - its update and default-server behavior does not exist in the fork;
+- its SignPath policy applies to upstream builds; this fork's installer recipe is
+  [`farlink_setup.iss`](apps/desktop/scripts/windows/farlink_setup.iss) with the
+  [`build_setup.ps1`](apps/desktop/scripts/windows/build_setup.ps1) entry, and fork
+  release binaries are signed only when the fork's release process configures it;
 - build instructions for this fork are in [docs/FARLINK.md](docs/FARLINK.md), not below.
 
 
@@ -230,7 +236,7 @@ For Windows, macOS, and Linux X11 hosts, **Video settings → Resolution** selec
 </p>
 
 - [Session controls](docs/USER_GUIDE_EN.md#session): toolbar, text clipboard, received files, and privacy screens.
-- [Client settings and updates](docs/USER_GUIDE_EN.md#settings): general options, DeskHub video settings, and version checks.
+- [Client settings](docs/USER_GUIDE_EN.md#settings): general options, DeskHub video settings, and connection behavior.
 - [DeskHub guide](docs/deskhub.md) (Chinese): organize devices, use group control, distribute files, and reduce bandwidth use.
 
 <a id="cli"></a>

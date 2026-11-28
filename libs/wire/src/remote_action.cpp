@@ -110,6 +110,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_host_mute = false;
   info.supports_port_forward = false;
   info.supports_binary_input = false;
+  info.supports_cursor_modes = false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -311,6 +312,23 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
     case ControlType::host_mute:
       object["host_mute"] = action.a;
       break;
+    case ControlType::cursor_mode_request: {
+      const int mode = static_cast<int>(action.cursor_mode);
+      if (mode < static_cast<int>(CursorMode::smart) ||
+          mode > static_cast<int>(CursorMode::host))
+        return {};
+      object["cursor_mode_request"] = {{"mode", mode}};
+      break;
+    }
+    case ControlType::cursor_mode_state: {
+      const int mode = static_cast<int>(action.cursor_mode);
+      if (mode < static_cast<int>(CursorMode::smart) ||
+          mode > static_cast<int>(CursorMode::host))
+        return {};
+      object["cursor_mode_state"] = {{"mode", mode},
+                                     {"embedded", action.cursor_embedded}};
+      break;
+    }
     case ControlType::display_id:
       object["display_id"] = action.d;
       break;
@@ -369,7 +387,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_clipboard_image", action.i.supports_clipboard_image},
           {"supports_host_mute", action.i.supports_host_mute},
           {"supports_port_forward", action.i.supports_port_forward},
-          {"supports_binary_input", action.i.supports_binary_input}};
+          {"supports_binary_input", action.i.supports_binary_input},
+          {"supports_cursor_modes", action.i.supports_cursor_modes}};
       // Optional wake target: omitted rather than empty so legacy peers and
       // privacy-sensitive paths never carry a meaningless key.
       if (action.i.mac_address[0] != '\0')
@@ -416,6 +435,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
         break;
       }
       case ControlType::mouse:
+        output.m.position = MousePosition::legacy;
         output.m.x = object.at("mouse").at("x").get<float>();
         output.m.y = object.at("mouse").at("y").get<float>();
         output.m.s = object.at("mouse").at("s").get<int>();
@@ -544,6 +564,30 @@ bool RemoteAction::FromJson(const std::string& json_string,
       case ControlType::host_mute:
         output.a = object.at("host_mute").get<bool>();
         break;
+      case ControlType::cursor_mode_request: {
+        const auto& request = object.at("cursor_mode_request");
+        const auto& mode = request.at("mode");
+        if (!mode.is_number_integer()) return false;
+        const int64_t value = mode.get<int64_t>();
+        if (value < static_cast<int64_t>(CursorMode::smart) ||
+            value > static_cast<int64_t>(CursorMode::host))
+          return false;
+        output.cursor_mode = static_cast<CursorMode>(value);
+        output.cursor_embedded = false;
+        break;
+      }
+      case ControlType::cursor_mode_state: {
+        const auto& state = object.at("cursor_mode_state");
+        const auto& mode = state.at("mode");
+        if (!mode.is_number_integer()) return false;
+        const int64_t value = mode.get<int64_t>();
+        if (value < static_cast<int64_t>(CursorMode::smart) ||
+            value > static_cast<int64_t>(CursorMode::host))
+          return false;
+        output.cursor_mode = static_cast<CursorMode>(value);
+        output.cursor_embedded = state.at("embedded").get<bool>();
+        break;
+      }
       case ControlType::display_id:
         output.d = object.at("display_id").get<int>();
         break;
@@ -666,6 +710,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_port_forward", false);
         output.i.supports_binary_input =
             host_info_object.value("supports_binary_input", false);
+        output.i.supports_cursor_modes =
+            host_info_object.value("supports_cursor_modes", false);
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

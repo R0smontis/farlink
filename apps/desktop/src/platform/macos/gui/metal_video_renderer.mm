@@ -38,6 +38,8 @@
 
 @interface CrossDeskMetalVideoView : CrossDeskDecorationView
 @property(nonatomic, readonly) CAMetalLayer* surface;
+@property(nonatomic) CGFloat viewingZoom;
+@property(nonatomic) NSPoint viewingPan;
 - (NSSize)updateViewport;
 @end
 
@@ -68,6 +70,7 @@
     self.wantsLayer = YES;
     self.layer.backgroundColor = NSColor.blackColor.CGColor;
     self.layer.masksToBounds = YES;
+    _viewingZoom = 1;
     _surface = [CAMetalLayer layer];
     _surface.contentsGravity = kCAGravityResizeAspect;
     [self.layer addSublayer:_surface];
@@ -87,10 +90,18 @@
       (__bridge void*)self, content.width, content.height, &transitioning);
   NSRect viewport = self.bounds;
   viewport.size.height = std::max<CGFloat>(1, NSHeight(viewport) - inset);
-  if (!NSEqualRects(_surface.frame, viewport)) {
+  NSRect surfaceFrame = viewport;
+  if (_viewingZoom != 1) {
+    surfaceFrame.size.width *= _viewingZoom;
+    surfaceFrame.size.height *= _viewingZoom;
+    surfaceFrame.origin.x += (NSWidth(viewport) - NSWidth(surfaceFrame)) / 2 + _viewingPan.x;
+    surfaceFrame.origin.y += (NSHeight(viewport) - NSHeight(surfaceFrame)) / 2
+        + (self.layer.geometryFlipped ? _viewingPan.y : -_viewingPan.y);
+  }
+  if (!NSEqualRects(_surface.frame, surfaceFrame)) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _surface.frame = viewport;
+    _surface.frame = surfaceFrame;
     [CATransaction commit];
   }
   // Use one raster size throughout the zoom, including when no new video arrives.
@@ -2184,6 +2195,13 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::RenderLatest(
     }
     return DrawFrame(remote_id, raster_limit.width, raster_limit.height, true);
   }
+}
+
+void MacMetalVideoRenderer::SetViewingTransform(float zoom, float pan_x, float pan_y) {
+  CrossDeskMetalVideoView* view = impl_->video_view;
+  view.viewingZoom = zoom;
+  view.viewingPan = NSMakePoint(pan_x, pan_y);
+  [view updateViewport];
 }
 
 // Main-thread presentation for the fullscreen-transition handoff and the

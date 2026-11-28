@@ -301,7 +301,7 @@ xmake 选项（`apps/desktop/xmake/options.lua`）：
 快速测试批次的**编译**用 history 中记录的这条命令：
 
 ```sh
-xmake b -y -j4 audio_jitter_buffer_test audio_output_trim_test audio_receive_e2e_test captured_mouse_queue_test config_video_codec_roundtrip_test connection_status_protocol_test cursor_position_test game_mode_buttons_test game_mode_capture_state_test game_mode_exit_ordering_test game_mode_scale_test instance_scope_test macos_keyboard_modifier_state_test macos_relative_mouse_injection_test path_manager_portable_test repository_structure_test slint_popup_render_test slint_stream_render_test slint_ui_smoke_test update_checker_test version_checker_test video_callback_lifetime_test video_toolbox_in_flight_test video_frame_rate_wire_test macos_capture_sigkill_tool
+xmake b -y -j4 audio_jitter_buffer_test audio_output_trim_test audio_receive_e2e_test captured_mouse_queue_test config_video_codec_roundtrip_test connection_status_protocol_test cursor_position_test game_mode_buttons_test game_mode_capture_state_test game_mode_exit_ordering_test game_mode_scale_test instance_scope_test macos_keyboard_modifier_state_test macos_relative_mouse_injection_test path_manager_portable_test repository_structure_test slint_popup_render_test slint_stream_render_test slint_ui_smoke_test video_callback_lifetime_test video_toolbox_in_flight_test video_frame_rate_wire_test macos_capture_sigkill_tool
 ```
 
 编译后逐个直接运行对应二进制（在仓库根目录运行；`repository_structure_test` 会从 cwd 向上
@@ -341,7 +341,6 @@ teardown 压力循环，全程约 6 分钟。它是纯进程内仿真，不读�
 | 内容 | 路径（缺省，未设 XDG） | 走哪条后端 + 调用点 |
 |------|------------------------|---------------------|
 | config.ini | `~/.cache/Farlink/config.ini` | **cache**：`gui_application.cpp:1294` 用 `cache_path_ + "/config.ini"`，`cache_path_` 来自 `GetCachePath()`（`:1291`） |
-| announcement_reads | `~/.cache/Farlink/announcement_reads` | cache：`gui_application.cpp:1292` |
 | trusted-devices | `~/.config/Farlink/trusted-devices` | config：`gui_application.cpp:1308` 用 `GetConfigPath()` |
 | LAN 身份 identity.json | `~/.config/Farlink/lan/identity.json` | config：`gui_application.cpp:5283` `GetConfigPath()/"lan"`；文件名 `identity.json` 见 `:1745`、`device_identity_store.cpp:75` |
 | 日志 | `~/Library/Logs/Farlink` | log：`path_backend.cpp:45-46`（固定 `~/Library/Logs`，无 XDG） |
@@ -426,7 +425,7 @@ teardown 压力循环，全程约 6 分钟。它是纯进程内仿真，不读�
 - **只在本机回环（单台 Mac）验证过**：没有第二台物理机器；WAN / 中继路径完全没有走过——
   中继上的帧率、编码、时延表现均未测试（高帧率档 90/120/144 也只在 60fps 档实测过，
   真实硬件/中继下的高帧率行为未充分实测）。
-- Windows / Linux 的打包改动从未执行过（NSIS / PowerShell 在 macOS 上无法测）。
+- Windows 安装器已改为 Inno Setup 7 普通用户安装器（开始菜单/可选桌面快捷方式、Apps 卸载、保留数据），但 Windows / Linux 打包仍需在对应主机验证；macOS 无法本地执行 PowerShell / ISCC。
 - 诊断导出没有真正点过（无 GUI 交互操作）。
 - `repository_structure_test` 是上游遗留的失败（rc=1，报 "legacy root directory still
   exists: scripts"），与本 fork 改动无关，但确实存在。

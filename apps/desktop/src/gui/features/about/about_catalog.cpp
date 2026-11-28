@@ -80,18 +80,6 @@ slint::SharedString DocumentText(const nlohmann::json& document) {
 
 }  // namespace
 
-void SetInstalledReleaseNotes(const slint::ComponentHandle<ui::MainWindow>& window,
-                              const std::string& language) {
-  const auto& notes = Catalog().at("releaseNotes");
-  const auto& lines = notes.contains(language) ? notes.at(language) : notes.at("en-US");
-  std::vector<slint::SharedString> highlights;
-  for (const auto& line : lines) {
-    highlights.emplace_back(line.get<std::string>());
-  }
-  window->set_installed_release_notes(
-      std::make_shared<slint::VectorModel<slint::SharedString>>(highlights));
-}
-
 void Populate(const slint::ComponentHandle<ui::MainWindow>& window) {
   static const auto model = [] {
     std::vector<ui::AboutComponent> components;

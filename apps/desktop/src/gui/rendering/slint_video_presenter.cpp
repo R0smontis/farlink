@@ -165,9 +165,12 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
                 rounded_window ? static_cast<int>(std::lround(
                                      kStreamWindowCornerRadius * scale_factor))
                                : 0;
+            const auto transform = (*stream)->get_viewing_transform();
             const auto outcome = opengl_renderer->RenderLatest(
                 remote_id, static_cast<int>(window_size.width),
-                static_cast<int>(window_size.height), top_inset, corner_radius);
+                static_cast<int>(window_size.height), top_inset, corner_radius,
+                transform.zoom, std::lround(transform.pan_x * scale_factor),
+                std::lround(transform.pan_y * scale_factor));
             if (outcome.result == VideoRenderer::RenderResult::idle) {
               return;
             }
@@ -294,6 +297,7 @@ bool SlintVideoPresenter::EnsureAttached() {
       impl_->attachment_attempts = 0;
       impl_->displayed_frame_sequence = 0;
       impl_->seeded_frame_sequence = 0;
+      UpdateViewingTransform();
       if (metal_renderer->SetSelectedStream(impl_->remote_id)) {
         impl_->MarkDirty();
       }
@@ -329,6 +333,18 @@ void SlintVideoPresenter::SetTitlebarControlCenterActive(bool active) {
 #else
   (void)active;
 #endif
+}
+
+void SlintVideoPresenter::UpdateViewingTransform() {
+  if (!impl_->stream) return;
+#if defined(__APPLE__)
+  auto* metal = dynamic_cast<MacMetalVideoRenderer*>(impl_->renderer.get());
+  if (metal && metal->IsAttached()) {
+    const auto t = (*impl_->stream)->get_viewing_transform();
+    metal->SetViewingTransform(t.zoom, t.pan_x, t.pan_y);
+  }
+#endif
+  (*impl_->stream)->window().request_redraw();
 }
 
 bool SlintVideoPresenter::NeedsRedraw() const {

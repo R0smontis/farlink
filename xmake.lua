@@ -119,6 +119,14 @@ if os.isdir(path.join(wire_dir, "tests")) then
             "tests/video_frame_rate_wire_test.cpp"))
     target_end()
 
+    target("cursor_mode_wire_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_files(path.join(wire_dir,
+            "tests/cursor_mode_wire_test.cpp"))
+    target_end()
+
     target("clipboard_image_wire_test")
         set_kind("binary")
         set_default(false)

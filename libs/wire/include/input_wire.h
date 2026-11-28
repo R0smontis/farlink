@@ -362,6 +362,7 @@ inline bool Decode(const char* data, std::size_t size, Decoded& output) {
     case Kind::move_abs: {
       result.action.type = ControlType::mouse;
       result.action.m.flag = MouseFlag::move;
+      result.action.m.position = MousePosition::absolute;
       result.action.m.x = detail::LoadFloatLE(payload);
       result.action.m.y = detail::LoadFloatLE(payload + 4);
       result.action.m.s = 0;
@@ -406,9 +407,11 @@ inline bool Decode(const char* data, std::size_t size, Decoded& output) {
         result.cum_dy = detail::LoadLE<int32_t>(payload + 4);
         result.epoch = (header.flags >> kButtonEpochShift) & 0xFFu;
         result.button_has_cumulative = true;
+        result.action.m.position = MousePosition::current;
         result.action.m.x = 0;
         result.action.m.y = 0;
       } else {
+        result.action.m.position = MousePosition::absolute;
         result.action.m.x = detail::LoadFloatLE(payload);
         result.action.m.y = detail::LoadFloatLE(payload + 4);
         if (!std::isfinite(result.action.m.x) ||
@@ -437,6 +440,7 @@ inline bool Decode(const char* data, std::size_t size, Decoded& output) {
                                       : MouseFlag::wheel_horizontal;
       result.action.m.x = 0;
       result.action.m.y = 0;
+      result.action.m.position = MousePosition::current;
       result.action.m.s = vertical ? static_cast<int>(legacy_y)
                                    : static_cast<int>(legacy_x);
       result.action.m.dx = result.scroll_dx_px;

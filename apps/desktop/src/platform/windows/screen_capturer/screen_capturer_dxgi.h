@@ -39,8 +39,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int Destroy() override;
   int Start(bool show_cursor) override;
   int Stop() override;
-  void SetCursorCapture(bool enabled) {
+  int SetCursorCapture(bool enabled) override {
     show_cursor_.store(enabled, std::memory_order_relaxed);
+    return 0;
   }
 
   int Pause(int monitor_index) override;

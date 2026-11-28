@@ -748,7 +748,8 @@ bool ScreenCapturerWin::TryStartBackend(
     std::lock_guard<std::mutex> lock(impl_mutex_);
     impl_ = std::move(candidate);
   }
-  applied_show_cursor_ = BackendCursorCapture(impl_.get(), show_cursor);
+  applied_show_cursor_.store(BackendCursorCapture(impl_.get(), show_cursor),
+                             std::memory_order_relaxed);
   RestoreMonitor(monitor_index);
   committed->store(true, std::memory_order_release);
   LOG_INFO("Windows capturer: started {}", name);
@@ -788,7 +789,7 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   NotifyPrivacyCapture(false);
 
   show_cursor_.store(show_cursor, std::memory_order_relaxed);
-  applied_show_cursor_ = show_cursor;
+  applied_show_cursor_.store(show_cursor, std::memory_order_relaxed);
   ResetPostSecureDesktopState(!IsCurrentSessionUserDesktopActive());
   SharedCapturedCursorState().Reset();
   paused_.store(false, std::memory_order_relaxed);
@@ -823,8 +824,10 @@ int ScreenCapturerWin::Start(bool show_cursor) {
     ReleaseNativeCursor();
     return -1;
   }
-  applied_show_cursor_ = BackendCursorCapture(
-      impl_.get(), show_cursor_.load(std::memory_order_relaxed));
+  applied_show_cursor_.store(
+      BackendCursorCapture(impl_.get(),
+                           show_cursor_.load(std::memory_order_relaxed)),
+      std::memory_order_relaxed);
   running_.store(true, std::memory_order_relaxed);
   NotifyPrivacyCapture(true);
   if (!secure_capture_thread_.joinable()) {
@@ -1302,11 +1305,12 @@ void ScreenCapturerWin::CheckCaptureProgress(ULONGLONG now) {
   last_capture_retry_tick_ = now;
 }
 
-void ScreenCapturerWin::ApplyCursorCaptureSetting() {
+bool ScreenCapturerWin::ApplyCursorCaptureSetting() {
   const bool requested = show_cursor_.load(std::memory_order_relaxed);
-  if (!impl_) return;
+  if (!impl_) return false;
   const bool effective = BackendCursorCapture(impl_.get(), requested);
-  if (effective == applied_show_cursor_) return;
+  if (effective == applied_show_cursor_.load(std::memory_order_relaxed))
+    return true;
   int ret = 0;
   if (auto* gdi = dynamic_cast<ScreenCapturerGdi*>(impl_.get())) {
     gdi->SetCursorCapture(effective);
@@ -1316,12 +1320,13 @@ void ScreenCapturerWin::ApplyCursorCaptureSetting() {
     ret = wgc->SetCursorCapture(effective);
   }
   if (ret == 0) {
-    applied_show_cursor_ = effective;
+    applied_show_cursor_.store(effective, std::memory_order_relaxed);
     LOG_INFO("Windows capturer cursor capture updated: backend={}, requested={}, effective={}",
              CaptureBackendName(impl_.get()), requested, effective);
-  } else {
-    LOG_WARN("Windows capturer cursor update failed, ret={}; will retry", ret);
+    return true;
   }
+  LOG_WARN("Windows capturer cursor update failed, ret={}; will retry", ret);
+  return false;
 }
 
 bool ScreenCapturerWin::GetCurrentCaptureRegion(int* left, int* top, int* width,
@@ -1683,6 +1688,15 @@ void ScreenCapturerWin::SecureDesktopCaptureLoop() {
     if (paused_.load(std::memory_order_relaxed)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
+    }
+
+    // Cursor-mode negotiation publishes the requested bit from another
+    // thread; applying it belongs here, on the thread that replaces backends.
+    if (desktop_available && !post_secure_restart_pending &&
+        !normal_backend_suspended &&
+        cursor_capture_dirty_.exchange(false, std::memory_order_relaxed)) {
+      if (!ApplyCursorCaptureSetting())
+        cursor_capture_dirty_.store(true, std::memory_order_relaxed);
     }
 
     const ULONGLONG now = GetTickCount64();

@@ -215,14 +215,6 @@ struct RemoteSessionView: View {
             }
         }
         .statusBarHidden(hasVerticalSystemBar)
-        .alert(NSLocalizedString("升级提示", comment: ""), isPresented: Binding(
-            get: { !session.privacyScreen.unlockNotice && session.remoteUpdateMessage != nil },
-            set: { if !$0 && !session.privacyScreen.unlockNotice { session.dismissRemoteUpdate() } }
-        )) {
-            Button(NSLocalizedString("知道了", comment: ""), role: .cancel) { session.dismissRemoteUpdate() }
-        } message: {
-            Text(session.remoteUpdateMessage ?? "")
-        }
         .onValueChange(of: session.privacyScreen.unlockNotice) { visible in
             if visible {
                 mouseInput.releaseAll()

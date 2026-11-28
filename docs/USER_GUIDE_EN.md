@@ -115,8 +115,9 @@ Each connection opens its own control window. The first connection uses the defa
 | Control | Action |
 | --- | --- |
 | Display | Switch the remote monitor |
-| Keyboard | Send shortcuts; Windows `Ctrl+Alt+Del` requires the remote service |
-| Mouse | Enable / release remote mouse control |
+| Peripherals → Keyboard | Choose shortcut handling or swap Ctrl and Command when controlling Windows from macOS or macOS from Windows. Sending `Ctrl+Alt+Del` to Windows requires the host service |
+| Peripherals → Mouse mode | Choose Smart, Controller or Host per device. Game Mouse has a separate switch |
+| Window → Watch mode | Scroll to zoom from 1× to 4×, drag to pan, or double-click to fit. Keyboard, pointer and scroll input stay local |
 | Speaker | Play / mute remote audio |
 | Folder | Open the dual-pane file browser and transfer files or folders between local and remote directories |
 | Video settings | Adjust video quality, capture frame rate, supported remote display resolution, and video preference |
@@ -124,6 +125,12 @@ Each connection opens its own control window. The first connection uses the defa
 | Privacy screen | Enable or disable the host's privacy screen; hover to see its status and available actions |
 | Fullscreen | Enter / exit fullscreen |
 | Disconnect | End the current remote session |
+
+Controller Mouse uses absolute coordinates and draws the remote cursor shape locally. Host Mouse sends relative motion and shows the cursor in the video. Smart Mouse switches between them based on the host’s foreground fullscreen state. A controller remembers the choice per device. Older hosts retain their original behavior. When multiple viewers share a capture that includes the cursor, the controller hides its local copy.
+
+To move the network overlay, choose **Tools → Network overlay settings → Edit**, close settings, then drag the card or its bottom-right handle. Choose **Lock** to fix the card in place.
+
+**Quality → Automatic stall compensation** controls the extra playback buffer. Two distinct gaps within 1.5 seconds of continuous motion must each exceed the source frame interval by at least 48 ms before the buffer grows. After 1.5 seconds without another gap, the extra delay drains over subsequent frames. Turning the switch off removes the extra delay immediately and preserves the base jitter buffer.
 
 When a controller connects, the host shows **Controlled** and the number of connected devices to the left of the **☰** menu in the upper-right corner of the main window. Select **Controlled** to open a dropdown listing the controllers. From there you can send a file or disconnect a session. Click outside the dropdown or press Esc to close it.
 
@@ -219,7 +226,7 @@ disable_receiver_padding_probing = true
 
 Both values are in bps and set the local native media sender's initial congestion-control estimate for P2P / direct IP and TURN relay paths, respectively. Desktop defaults are 2.5 Mbps and 1.5 Mbps; the accepted range is 300000–20000000. Missing or invalid values use the corresponding default, which is written to the file on startup. Network feedback continues to adjust bandwidth, and DeskHub bandwidth budgets still apply. To change the stream you watch remotely, edit the host that sends the video. Browser connections use separate bandwidth control and are unaffected.
 
-The file is in `~/.cache/CrossDesk/` on macOS / Linux (`CrossDesk/` under `XDG_CACHE_HOME` when set), and `%LOCALAPPDATA%\CrossDesk\cache\` for installed Windows Release builds. Windows Debug builds use `cache/` under the working directory; portable builds use `data/` beside the executable.
+The file is in `~/.cache/CrossDesk/` on macOS / Linux (`CrossDesk/` under `XDG_CACHE_HOME` when set), and `%LOCALAPPDATA%\Programs\Farlink\data\` for installed Windows Release builds. Windows Debug builds use `cache/` under the working directory; portable builds use `data/` beside the executable.
 
 With a Windows background host configured, the INI string in `host_config` inside `%ProgramData%\CrossDeskUnattended\shared-identity.json` is authoritative. An administrator must stop both the GUI and background service before editing these entries there, then restart both. Editing only the user cache or `host/config.ini` is overwritten by the shared configuration on startup.
 
@@ -242,10 +249,6 @@ Use **Settings → DeskHub** to configure wall sessions together. Saving applies
 </p>
 
 Devices supporting preview subscriptions can pause video while their views are hidden and resume when visible. Older hosts fall back according to their capabilities, so not every resolution, frame-rate, or bandwidth setting will apply.
-
-### Check for updates
-
-**This fork has no automatic update feature** — the upstream update channel is removed. New versions are published as full packages on the fork repository's Releases page; install over the existing copy. Settings and recent connections are preserved in the user configuration directory.
 
 <a id="feedback"></a>
 
@@ -314,7 +317,7 @@ These are development builds. Follow the [HarmonyOS build guide](../apps/harmony
 
 **CrossDesk Service** (`CrossDeskService`) reports protected desktop states and forwards `Ctrl+Alt+Del`, keyboard, and mouse input on lock screens, sign-in screens, credential prompts, and secure desktops.
 
-The installer registers an on-demand service by default. CrossDesk tries to start it on launch. Unless unattended mode is enabled, the service exits when no local CrossDesk client is running. Portable builds offer service installation in the prompt or **Settings → Lock Screen Service**, with administrator privileges.
+The installer does not register the service. Both installed and portable builds offer service installation in the prompt or **Settings → Lock Screen Service**, with administrator privileges. CrossDesk tries to start a registered service on launch; unless unattended mode is enabled, the service exits when no local CrossDesk client is running.
 
 In installed Windows Release builds, **Auto Start** enables remote access before sign-in with the same ID and password. After sign-in, the client starts in the system tray. Existing connections stay active. Turning this off disables unattended startup. **Enable Daemon** separately controls recovery after an interface crash. Portable and Debug builds do not offer unattended Auto Start.
 
@@ -338,7 +341,7 @@ foreach ($serviceAction in '--service-stop', '--service-install', '--service-sta
 }
 ```
 
-Remote control may briefly disconnect while the service restarts. Reconnect and test text input on both the ordinary desktop and lock screen. Keep this build directory in place because the service now uses its binaries. Reinstall the complete installer package to return to the installed release's service registration.
+Remote control may briefly disconnect while the service restarts. Reconnect and test text input on both the ordinary desktop and lock screen. Keep this build directory in place because the service now uses its binaries. To return to the installed release, run the complete installer package again, then re-register the service from the prompt or Settings.
 
 ### Remote access before Windows sign-in
 

@@ -6,7 +6,7 @@ file(GLOB RUNTIME CONFIGURE_DEPENDS "${DESKTOP}/gui/runtime/*.cpp")
 file(GLOB_RECURSE FEATURES CONFIGURE_DEPENDS "${DESKTOP}/gui/features/*.cpp")
 file(GLOB LAN CONFIGURE_DEPENDS "${DESKTOP}/network/lan/*.cpp")
 file(GLOB COMMON CONFIGURE_DEPENDS "${DESKTOP}/common/*.cpp" "${DESKTOP}/thumbnail/*.cpp"
-    "${DESKTOP}/version_checker/*.cpp" "${CROSSDESK_ROOT}/libs/wire/src/*.cpp")
+    "${CROSSDESK_ROOT}/libs/wire/src/*.cpp")
 # Harmony does not advertise desktop automation and has no native backend for it.
 list(REMOVE_ITEM COMMON "${DESKTOP}/common/desktop_automation.cpp")
 target_sources(slint_desktop PRIVATE ${RUNTIME} ${FEATURES} ${COMMON} ${LAN}
@@ -27,7 +27,7 @@ target_include_directories(slint_desktop PRIVATE "${CMAKE_CURRENT_LIST_DIR}/incl
     "${CMAKE_CURRENT_LIST_DIR}" "${HARMONY}/native" "${DESKTOP}" "${DESKTOP}/gui"
     "${DESKTOP}/common" "${DESKTOP}/config_center" "${DESKTOP}/autostart"
     "${DESKTOP}/path_manager" "${DESKTOP}/log" "${DESKTOP}/tools"
-    "${DESKTOP}/thumbnail" "${DESKTOP}/version_checker" "${DESKTOP}/privacy"
+    "${DESKTOP}/thumbnail" "${DESKTOP}/privacy"
     "${DESKTOP}/device_controller" "${DESKTOP}/speaker_capturer" "${DESKTOP}/screen_capturer"
     "${DESKTOP}/platform/common/input" "${CROSSDESK_ROOT}/libs/wire/include"
     "${CROSSDESK_ROOT}/libs/controller/include"

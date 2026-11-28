@@ -62,6 +62,7 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   bool IsAttached() const;
   void SetTitlebarControlCenterCallback(std::function<void(float anchor_x)> callback);
   void SetTitlebarControlCenterActive(bool active);
+  void SetViewingTransform(float zoom, float pan_x, float pan_y);
 
   // Cheap main-thread geometry check used by the UI frame timer. New decoded
   // frames are tracked by GuiRuntime's dirty flag; this covers native resize,

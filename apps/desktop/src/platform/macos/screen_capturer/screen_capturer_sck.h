@@ -32,6 +32,15 @@ class ScreenCapturerSck : public ScreenCapturer {
   void SetTrueColorEnabled(bool enabled) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  int SetCursorCapture(bool show_cursor) override {
+    return screen_capturer_sck_impl_
+               ? screen_capturer_sck_impl_->SetCursorCapture(show_cursor)
+               : -1;
+  }
+  bool CaptureCursorEmbedded() override {
+    return screen_capturer_sck_impl_ &&
+           screen_capturer_sck_impl_->CaptureCursorEmbedded();
+  }
   int Stop() override;
 
   int Pause(int monitor_index) override;

@@ -7,7 +7,7 @@
 namespace crossdesk {
 
 // Presentation state only. The actual connected flag remains authoritative
-// for actions and other UI consumers, including the announcement inbox.
+// for actions and other UI consumers.
 class SignalConnectionIndicator {
  public:
   using Clock = std::chrono::steady_clock;

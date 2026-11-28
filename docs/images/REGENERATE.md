@@ -115,29 +115,10 @@ int main() {
 '''
 # Documentation-only additions for the current UI.
 source = source.replace('window->set_current_version("v1.5.2");',
-    'window->set_current_version("development");\n'
-    '    window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::Idle);')
+    'window->set_current_version("development");')
 source = source.replace('  // Preview DeskHub with the same demo images, without opening any sessions.',
     '  if (options.page == "feedback") window->set_feedback_open(true);\n'
     '  // Preview DeskHub with the same demo images, without opening any sessions.')
-source = source.replace('      stream->set_video_menu_open(true);', r'''      stream->set_video_menu_open(true);
-      stream->set_remote_resolution_visible(true);
-      stream->set_remote_resolution_enabled(true);
-      stream->set_remote_resolutions(std::make_shared<slint::VectorModel<slint::SharedString>>(
-          std::vector<slint::SharedString>{"1280 × 720", "1920 × 1080", "2560 × 1440"}));
-      stream->set_remote_resolution_index(1);''')
-source = source.replace('      // Let settings scroll animations settle as well as hover/focus feedback.', r'''      if (options.page == "stream-video-settings") {
-        stream->set_video_menu_open(false);
-        const slint::LogicalPosition logo({19.0f, 19.0f});
-        stream->window().dispatch_pointer_move_event(logo);
-        stream->window().dispatch_pointer_press_event(logo, slint::PointerEventButton::Left);
-        stream->window().dispatch_pointer_release_event(logo, slint::PointerEventButton::Left);
-        stream->window().dispatch_pointer_move_event(slint::LogicalPosition({950.0f, 590.0f}));
-        stream->set_video_menu_open(true);
-      }
-      // Let settings scroll animations settle as well as hover/focus feedback.''')
-source = source.replace('options.page.rfind("settings", 0) == 0 ? 350 : 150',
-    'options.page == "stream-video-settings" ? 650 : options.page.rfind("settings", 0) == 0 ? 350 : 150')
 source = source.replace('int RunCaptureMode(', r'''int CaptureFileBrowser(const CaptureOptions &options) {
   auto files = crossdesk::ui::FileBrowserWindow::create();
   if (!RegisterFontAwesome(files->window())) return 2;

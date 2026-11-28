@@ -24,7 +24,7 @@
 | 形态 | 当前是否随 fork Release 发布 | 代码入口或打包脚本 | 说明 |
 | --- | --- | --- | --- |
 | macOS 桌面端 | 是，Apple Silicon | [`targets.lua`](../apps/desktop/xmake/targets.lua) 的 `farlink`；[`pkg_arm64.sh`](../apps/desktop/scripts/macos/pkg_arm64.sh) | 最低 macOS 14.0；当前发布物为 arm64 |
-| Windows 桌面端 | 是，x64 | [`farlink` 目标](../apps/desktop/xmake/targets.lua)；[发布页](https://github.com/R0smontis/farlink/releases)附每个版本使用的 `.nsi` 配方 | 便携 ZIP 与当前用户解压程序包含同一组文件。服务与虚拟显示驱动由用户另行启用。 |
+| Windows 桌面端 | 是，x64 | [`farlink` 目标](../apps/desktop/xmake/targets.lua)；[`farlink_setup.iss`](../apps/desktop/scripts/windows/farlink_setup.iss)、[`build_setup.ps1`](../apps/desktop/scripts/windows/build_setup.ps1) | 便携 ZIP 与当前用户 Inno Setup 安装器使用同一组文件；安装器写入 `%LOCALAPPDATA%\Programs\Farlink`。服务与虚拟显示驱动由用户另行启用。 |
 | Windows 登录前服务 | 随 Windows 桌面端 | [`service_host.cpp`](../apps/desktop/src/platform/windows/service/service_host.cpp)；入口分支在 [`main.cpp`](../apps/desktop/src/app/main.cpp) | `farlink_service` 目标；SYSTEM 会话与用户桌面通过本地管道衔接 |
 | Linux 桌面端 | 构建路径存在，当前 fork Release 未发布 | [`package_deb.sh`](../apps/desktop/scripts/linux/package_deb.sh)、[`pkg_amd64.sh`](../apps/desktop/scripts/linux/pkg_amd64.sh) | X11、Wayland/PipeWire、DRM 后端都在源码内 |
 | Linux 无头控制台 | 否，属于 Linux 桌面构建路径 | [`headless_console.h`](../apps/desktop/src/platform/linux/headless/headless_console.h) | 不走 Slint 主窗口，仍复用同一运行时 |
@@ -351,7 +351,7 @@ LAN 管理器的硬边界：
 | 新平台能力 | `platform/<os>/`，接口放 `platform/` 顶层 |
 | MiniRTC 传输、编解码、播放缓冲 | `deps/submodules/minirtc`，按子模块自己的构建和测试流程 |
 | LAN 协议、认证、发现 | `network/lan/` |
-| 打包、签名、发布 | macOS 脚本在 `apps/desktop/scripts/macos/`，Windows 便携安装器配方与校验清单随 [GitHub Releases](https://github.com/R0smontis/farlink/releases) 分发 |
+| 打包、签名、发布 | macOS 脚本在 `apps/desktop/scripts/macos/`；Windows 使用 [`farlink_setup.iss`](../apps/desktop/scripts/windows/farlink_setup.iss) 与 [`build_setup.ps1`](../apps/desktop/scripts/windows/build_setup.ps1)，签名模板为 [`signpath-installer.xml`](../apps/desktop/scripts/windows/signpath-installer.xml)；发布页见 [GitHub Releases](https://github.com/R0smontis/farlink/releases) |
 
 具体目录规则和状态归属见 [GUI 架构](gui-architecture.md)。线上能力位、帧率档位和流名属于兼容契约，改动前先读 [FARLINK.md](FARLINK.md) 第 3 节和 [FORK_CHANGES.md](FORK_CHANGES.md)。
 

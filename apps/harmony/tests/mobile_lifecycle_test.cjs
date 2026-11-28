@@ -20,8 +20,7 @@ class Store {
 class Platform {
   constructor(c,end,release,feedback){this.context=c;this.end=end;this.release=release;platforms.push(this);this.choosing=false;}
   resume(){} async connected(){this.active=true;} async background(){this.release();}
-  disconnect(){this.active=false;} dispose(){this.disconnect();} setMuted(){} cancelRequests(){} orientation(){} videoSize(){} async surface(){}
-  async version(){this.versionCalls=(this.versionCalls??0)+1;return undefined;}
+  disconnect(){this.active=false;} dispose(){this.disconnect();} setMuted(){} orientation(){} videoSize(){} async surface(){}
   async choose(){return undefined;} save(){} openLink(){}
 }
 const modules={};
@@ -48,7 +47,7 @@ const context={cacheDir:'/private/cache',filesDir:'/private',resourceManager:{ge
 const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
 function feed(c,event){events.push({session:c.session,...event});c.poll();}
 (async()=>{
-  const c=new MobileController(context);await flush();assert.equal(commands.length,0);assert.equal(platforms[0].versionCalls,undefined);
+  const c=new MobileController(context);await flush();assert.equal(commands.length,0);
   assert.equal(c.state.modal,'consent');await c.consent();await flush();
   assert(commands.some(c=>c.op==='start'));const start=commands.find(c=>c.op==='start');assert.equal(start.identity,'');
   feed(c,{type:'identity',identity:'123456789@secret'});await flush();
@@ -56,7 +55,7 @@ function feed(c,event){events.push({session:c.session,...event});c.poll();}
   feed(c,{type:'identity',identity:'123456789'});await flush();
   assert.equal(secrets.get('identity:selfhost.example.com:9099'),'123456789@secret'); // Public reconnect report cannot erase the password.
   feed(c,{type:'signal',status:1,controller:false,generation:1,id:'123456789'});
-  assert.equal(c.state.signal,1);assert(commands.some(c=>c.op==='signal'&&c.message.type==='announcements_list'));
+  assert.equal(c.state.signal,1);
   await c.requestConnection('987654321');assert.equal(c.state.modal,'password');c.state.remember=true;c.begin('correct');
   const connect=commands.filter(c=>c.op==='connect').at(-1);assert.equal(connect.password,'correct');assert.equal(c.state.password,'');
   feed(c,{type:'data',connection:connect.connection,message:{type:3,host_info:{host_name:'Early desktop',platform:'windows',app_version:'1.6.1',supports_video_settings:true,displays:[{name:'Early display'}]}}});
@@ -79,7 +78,6 @@ function feed(c,event){events.push({session:c.session,...event});c.poll();}
   assert.equal(c.scope(),'private.example:9443');assert.equal(c.state.recent.length,0);
   feed(c,{session:previousSession,type:'identity',identity:'000000000@stale'});assert.notEqual(c.state.identity,'000000000');
   c.setPreviews(true);assert(c.state.previews);c.revoke();await flush();assert(!c.state.consent);assert(c.store.cleared);
-  const calls=platforms[0].versionCalls;c.resume();await c.checkLocal(true);assert.equal(platforms[0].versionCalls,calls);
   c.destroy();assert.equal(intervals.size,0);
   console.log('PASS: consent-before-network, encrypted identity/password use, duplicate/stale callbacks, controller-only lifecycle, ACK rollback, background retention, server isolation and revocation');
 })().catch(e=>{console.error(e);process.exitCode=1;});

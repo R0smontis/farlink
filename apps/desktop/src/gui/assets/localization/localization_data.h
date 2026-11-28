@@ -588,19 +588,6 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"save", "保存"},
   {"copyright_notice", "© 2026 JUNKUN DI。保留所有权利。"},
   {"license_notice", "依据 GNU GPL v3 许可发布。"},
-  {"messages", "消息"},
-  {"message_unread", "未读"},
-  {"message_read", "已读"},
-  {"message_read_all", "全部已读"},
-  {"message_empty", "暂无公告"},
-  {"message_select", "选择公告查看详情"},
-  {"message_loading", "正在加载…"},
-  {"message_read_save_error", "无法保存本地阅读状态，请重试。"},
-  {"message_close", "关闭"},
-  {"message_delete", "删除"},
-  {"message_delete_title", "删除公告"},
-  {"message_delete_confirmation", "删除这条公告？"},
-  {"message_delete_error", "无法删除这条公告，请重试。"},
   {"console_cli_help", "Linux 无头运行选项：\n  --headless                  自动选择已有桌面并启用控制台\n  --headless-display DISPLAY  高级：指定已有显示会话\n  --headless-size WIDTHxHEIGHT 新建虚拟屏幕；默认1920x1080，偶数尺寸320..8192\n  --headless-session EXECUTABLE 启动桌面环境（startxfce4；none 仅启动裸屏幕）\n  --no-headless               禁用自动回退\n正常启动会自动选择已有桌面，无需填写显示编号。控制台输入 settings 管理设置。\n"},
   {"console_title", "Farlink 无头控制台"},
   {"console_log_file", "日志文件"},
@@ -722,9 +709,6 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"settings", "设置"},
   {"language", "语言"},
   {"video_settings", "画面设置"},
-  {"remote_update_title", "建议升级被控端"},
-  {"remote_update", "新版本包含功能改进和性能优化，建议将被控端升级至最新版本。"},
-  {"remote_update_dismiss", "知道了"},
   {"video_settings_pending", "正在应用…"},
   {"video_settings_failed", "调整失败，请重试。"},
   {"video_settings_unavailable", "连接建立后可调整，需被控端支持。"},
@@ -777,12 +761,8 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"no_such_id", "无此 ID"},
   {"about", "关于"},
   {"notification", "通知"},
-  {"release_notes", "更新内容"},
-  {"view_release_notes", "更新日志"},
   {"version", "版本"},
-  {"release_date", "发布日期: "},
   {"access_website", "访问官网: "},
-  {"update", "更新"},
   {"connection_alias", "修改名称"},
   {"delete_connection", "删除连接"},
   {"connect_to_this_connection", "发起连接"},
@@ -1128,19 +1108,6 @@ inline constexpr const char* kSlintLiterals[] = {
   X(save) \
   X(copyright_notice) \
   X(license_notice) \
-  X(messages) \
-  X(message_unread) \
-  X(message_read) \
-  X(message_read_all) \
-  X(message_empty) \
-  X(message_select) \
-  X(message_loading) \
-  X(message_read_save_error) \
-  X(message_close) \
-  X(message_delete) \
-  X(message_delete_title) \
-  X(message_delete_confirmation) \
-  X(message_delete_error) \
   X(console_cli_help) \
   X(console_title) \
   X(console_log_file) \
@@ -1262,9 +1229,6 @@ inline constexpr const char* kSlintLiterals[] = {
   X(settings) \
   X(language) \
   X(video_settings) \
-  X(remote_update_title) \
-  X(remote_update) \
-  X(remote_update_dismiss) \
   X(video_settings_pending) \
   X(video_settings_failed) \
   X(video_settings_unavailable) \
@@ -1317,12 +1281,8 @@ inline constexpr const char* kSlintLiterals[] = {
   X(no_such_id) \
   X(about) \
   X(notification) \
-  X(release_notes) \
-  X(view_release_notes) \
   X(version) \
-  X(release_date) \
   X(access_website) \
-  X(update) \
   X(connection_alias) \
   X(delete_connection) \
   X(connect_to_this_connection) \

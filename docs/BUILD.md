@@ -29,13 +29,16 @@ xmake r crossdesk
 
 性能复测应使用 `release`；`debug` 保留调试信息并关闭主程序编译优化。
 
-安装包还使用 NSIS，需将仓库中的 [nsProcess.dll](../apps/desktop/scripts/windows/nsProcess.dll) 放入 NSIS 的 `Plugins/x86-unicode` 目录，并确保 `makensis` 在 `PATH` 中。完成 Release 编译后运行：
+安装包使用 [Inno Setup](https://jrsoftware.org/isdl.php) 7（要求 7.0.2 或更新版本，推荐官方 7.1.1 x64），不再需要 NSIS 或额外插件。可通过 `winget install --id JRSoftware.InnoSetup.7 -e -s winget --silent --accept-package-agreements --accept-source-agreements` 或官方安装程序安装；确保 `ISCC.exe` 在 `PATH` 中，或通过 `-Iscc` 指定完整路径。安装包只写入当前用户目录 `%LOCALAPPDATA%\Programs\Farlink`，始终创建开始菜单快捷方式，桌面快捷方式可选；在 Windows“应用和功能”中注册当前用户的卸载项，不申请管理员权限、不安装服务或驱动，也不会关闭正在运行的 Farlink。安装和卸载只处理安装清单内的文件，不会删除已有的 `%LOCALAPPDATA%\Farlink-1.7.7-beta.3` 等版本目录、`data`/`logs` 或其它用户文件。
+
+安装包必须使用便携构建：在 `xmake f` 命令中加入 `--CROSSDESK_PORTABLE=y`，配置数据保存在程序旁的 `data` 目录，升级和卸载不会删除。完成 Release 编译后，可直接使用已知构建输出，或传入已验证的便携 ZIP：
 
 ```powershell
-.\apps\desktop\scripts\windows\pkg_x64.ps1 1.4.3
+.\apps\desktop\scripts\windows\build_setup.ps1 -Version 1.7.7-beta.4
+.\apps\desktop\scripts\windows\build_setup.ps1 -Version 1.7.7-beta.4 -PortableZip D:\release\farlink-windows-x64-1.7.7-beta.4-portable.zip
 ```
 
-完整流程见 [Windows 脚本](../apps/desktop/scripts/windows/pkg_x64.ps1) 和 [CI 工作流](../.github/workflows/build.yml)。手动部署时需保留运行库、两个服务辅助程序以及 `usbmmidd_v2` 驱动文件夹（构建后由 xmake 复制到输出目录），见 [Windows 服务说明](../README_ZH.md#windows-service)。
+脚本校验恰好 7 个运行库/程序文件和 `usbmmidd_v2` 的 9 个文件，输出 `farlink-windows-x64-<版本>-setup.exe`（默认写入 `dist\v<版本>`），并打印输出路径与 SHA-256。配方见 [farlink_setup.iss](../apps/desktop/scripts/windows/farlink_setup.iss)，构建入口见 [build_setup.ps1](../apps/desktop/scripts/windows/build_setup.ps1)。手动部署时需保留运行库、服务辅助程序以及 `usbmmidd_v2` 驱动文件夹（构建后由 xmake 复制到输出目录），见 [Windows 服务说明](../README_ZH.md#windows-service)。
 
 ## macOS
 

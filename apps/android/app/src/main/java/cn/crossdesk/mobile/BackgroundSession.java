@@ -92,6 +92,4 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void displayResolutionFailed(long requestId) { if(view!=null)view.displayResolutionFailed(requestId);else displayResolutions.expire(requestId); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
     @Override public void presence(JSONObject message) { if (view != null) view.presence(message); }
-    @Override public void announcement(JSONObject message) { if (view != null) view.announcement(message); }
-    @Override public void announcementFailed(String id) { if (view != null) view.announcementFailed(id); }
 }

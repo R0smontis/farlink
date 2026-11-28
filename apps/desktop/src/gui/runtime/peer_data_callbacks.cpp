@@ -2,7 +2,6 @@
 
 #include "runtime/peer_event_handler.h"
 
-#include <app_version.h>
 #include <remote_action.h>
 #include <input_wire.h>
 #include <clipboard_image_wire.h>
@@ -37,6 +36,7 @@
 #include "desktop_transition_policy.h"
 #include "interactive_desktop.h"
 #include "service_host.h"
+#include "platform/windows/screen_capturer/secure_desktop_cursor_state.h"
 #include "unattended_config.h"
 #endif
 
@@ -452,6 +452,37 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->QueuePrivacyCommand(remote_id, remote_action.pc);
     return;
   }
+  if (remote_action.type == ControlType::cursor_mode_request) {
+    // Reliable control stream only. Web viewers consume the shared encoded
+    // frames and cannot negotiate a local cursor policy.
+    if (source_id != runtime->control_data_label_ ||
+        remote_id.find("web") != std::string::npos)
+      return;
+    // Mirrored (non-LAN) controllers use the service-owned capture path;
+    // this runtime cannot apply the request or observe its result.
+    if (runtime->managed_host_frontend_ &&
+        remote_id.rfind("lan/", 0) != 0)
+      return;
+    if (!runtime->IsAuthorizedController(remote_id)) return;
+    runtime->RequestHostCursorMode(remote_id, remote_action.cursor_mode);
+    return;
+  }
+  if (remote_action.type == ControlType::cursor_mode_state) {
+    if (auto props = runtime->FindRemoteSession(remote_id)) {
+      // Only the host owns cursor policy; accept the acknowledgement solely
+      // on the negotiated reliable control stream and only after the host
+      // advertised the capability. The echoed requested mode lets the
+      // controller discard a response that belongs to an older request.
+      if (source_id != props->control_data_label_ ||
+          !props->supports_cursor_modes_.load(std::memory_order_acquire))
+        return;
+      props->cursor_mode_ack_.store(
+          EncodeCursorModeAck(remote_action.cursor_mode,
+                              remote_action.cursor_embedded),
+          std::memory_order_release);
+    }
+    return;
+  }
   if (RemoteInputDispatcher::Accepts(remote_action)) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
     if (remote_action.type == ControlType::text_input &&
@@ -584,8 +615,6 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->remote_host_info_received_ = true;
         props->remote_platform_ = remote_action.i.platform;
         props->recent_platform_ = remote_action.i.platform;
-        props->remote_app_version_ = IsValidAppVersion(remote_action.i.app_version)
-                                        ? remote_action.i.app_version : "";
         // Learn the wake target only on authenticated direct LAN sessions;
         // cloud peers never receive the field and therefore cannot seed one.
         if (props->lan_session_ && remote_action.i.mac_address[0] != '\0') {
@@ -609,6 +638,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
         props->supports_relative_mouse_ =
             remote_action.i.supports_relative_mouse;
+        props->supports_cursor_modes_ =
+            remote_action.i.supports_cursor_modes;
         props->supports_binary_input_ =
             remote_action.i.supports_binary_input;
         props->high_fps_supported_ = remote_action.i.supports_high_fps;
@@ -821,21 +852,21 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
               sent, IsDesktopTransitionInputError(error) || blocked, blocked};
         },
         [&]() -> DesktopInputResult {
-          // The secure-desktop IPC protocol carries only x/y/wheel/flag and
-          // the helper injects an absolute move for every event
-          // (service/session_helper_main.cpp InjectMouseInput). move_relative
-          // would teleport to the top-left corner there because x=y=0, so it
-          // is dropped here rather than misinterpreted — secure desktops
-          // (UAC consent, lock screen) are credential prompts, not game
-          // surfaces, and losing camera-relative motion there is correct.
+          // The service accepts physical points. An anchored button or wheel
+          // must use a fresh sample from the same desktop as the helper.
           if (remote_action.m.flag == MouseFlag::move_relative) {
             return {true, false, false};
           }
           int absolute_x = 0;
           int absolute_y = 0;
-          if (!BuildAbsoluteMousePosition(devices_.display_info_list(), display,
-                                          remote_action.m.x, remote_action.m.y,
-                                          &absolute_x, &absolute_y)) {
+          if (remote_action.m.position == MousePosition::current) {
+            SecureDesktopCursorSnapshot cursor{};
+            if (!SharedSecureDesktopCursorState().Get(&cursor) || !cursor.valid) return {};
+            absolute_x = cursor.x;
+            absolute_y = cursor.y;
+          } else if (!BuildAbsoluteMousePosition(devices_.display_info_list(), display,
+                                                 remote_action.m.x, remote_action.m.y,
+                                                 &absolute_x, &absolute_y)) {
             LOG_WARN(
                 "Secure desktop mouse injection skipped, invalid display "
                 "mapping: display_index={}, x={}, y={}",

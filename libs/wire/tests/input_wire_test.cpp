@@ -87,6 +87,8 @@ void TestMouseButtonRoundTrip() {
         "mouse_button flag");
   Check(decoded.action.m.x == 0.5f && decoded.action.m.y == 0.5f,
         "mouse_button coordinates");
+  Check(decoded.action.m.position == crossdesk::MousePosition::absolute,
+        "absolute click retains its explicit point after relative movement");
 }
 
 void TestScrollPixelRoundTrip() {
@@ -105,6 +107,8 @@ void TestScrollPixelRoundTrip() {
   Check(decoded.action.m.flag == crossdesk::MouseFlag::wheel_vertical,
         "scroll_pixel dominant vertical");
   Check(decoded.action.m.s == -1, "scroll_pixel legacy steps");
+  Check(decoded.action.m.position == crossdesk::MousePosition::current,
+        "scroll does not reposition the pointer");
 }
 
 void TestKeyRoundTrip() {
@@ -386,6 +390,8 @@ void TestClickBatchBoundary() {
   Check(Decode(buffer.data(), size, decoded), "cumulative click decodes");
   Check(decoded.kind == Kind::mouse_button, "click kind");
   Check(decoded.button_has_cumulative, "click carries cumulative");
+  Check(decoded.action.m.position == crossdesk::MousePosition::current,
+        "relative click acts at the host cursor without a move to the origin");
   Check(decoded.action.m.flag == crossdesk::MouseFlag::left_down,
         "click flag preserved");
 

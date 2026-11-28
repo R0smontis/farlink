@@ -420,12 +420,19 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 }
 
 bool SessionDeviceManager::ShouldCaptureCursor() const {
-  std::shared_lock lock(owner_.connection_status_mutex_);
-  return std::any_of(owner_.connection_status_.begin(),
-                     owner_.connection_status_.end(), [](const auto& entry) {
-    return entry.second == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
-           entry.first.find("web") != std::string::npos;
-  });
+  return cursor_capture_requested_.load(std::memory_order_relaxed);
+}
+
+void SessionDeviceManager::SetCaptureCursorRequested(bool requested) {
+  if (cursor_capture_requested_.exchange(requested,
+                                         std::memory_order_relaxed) == requested)
+    return;
+  cursor_capture_dirty_.store(true, std::memory_order_relaxed);
+}
+
+bool SessionDeviceManager::CaptureCursorEmbedded() {
+  return owner_.screen_capturer_is_started_ && screen_capturer_ &&
+         screen_capturer_->CaptureCursorEmbedded();
 }
 
 void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
@@ -681,13 +688,7 @@ int SessionDeviceManager::StartKeyboardCapturer() {
     return 0;
   }
 
-#ifdef __APPLE__
-  if (auto* mac_keyboard = dynamic_cast<PlatformKeyboardCapturer*>(keyboard_capturer_)) {
-    mac_keyboard->SetShortcutMode(keyboard_shortcut_mode_ == 1
-        ? PlatformKeyboardCapturer::ShortcutMode::kPreferLocal
-        : PlatformKeyboardCapturer::ShortcutMode::kSendToRemote);
-  }
-#endif
+  keyboard_capturer_->SetShortcutMode(keyboard_shortcut_mode_);
 
   const int hook_ret = keyboard_capturer_->Hook(
       [](int key_code, bool is_down, uint32_t scan_code, bool extended,
@@ -731,27 +732,27 @@ int SessionDeviceManager::StopKeyboardCapturer() {
   return 0;
 }
 
-#ifdef __APPLE__
 void SessionDeviceManager::SetKeyboardShortcutMode(int mode) {
+  if (mode < 0 || mode > 1) return;
   if (mode == keyboard_shortcut_mode_) return;
   keyboard_shortcut_mode_ = mode;
-  // The tap option is fixed at creation time, so a mode change is only
-  // effective through re-hooking. Nothing to do while the capturer is not
-  // running or while the window-event fallback owns input — the mode is
-  // applied the next time StartKeyboardCapturer runs.
+  // The native tap/hook bakes the option in (macOS listen-only tap, Windows
+  // hook that must release held keys before the swallow policy flips), so a
+  // mode change is only effective through re-hooking. Nothing to do while the
+  // capturer is not running or while the window-event fallback owns input —
+  // the mode is applied the next time StartKeyboardCapturer runs.
   if (!owner_.keyboard_capturer_is_started_ ||
-      owner_.keyboard_capturer_uses_window_events_ || !keyboard_capturer_)
+      owner_.keyboard_capturer_uses_window_events_ || !keyboard_capturer_ ||
+      !keyboard_capturer_->ShortcutModeRequiresRehook())
     return;
   // Release everything first: keys pressed under the old mode would
-  // otherwise stay stuck on the peer across the re-hook, because the new
-  // tap starts with a clean modifier tracker.
+  // otherwise stay stuck on the peer across the re-hook.
   owner_.keyboard_.ForceReleasePressedKeys();
   StopKeyboardCapturer();
   if (StartKeyboardCapturer() == 0) {
     owner_.keyboard_capturer_is_started_ = true;
   }
 }
-#endif
 
 int SessionDeviceManager::InitializeAudioOutput() {
   if (output_device_) return 0;
@@ -916,15 +917,13 @@ void SessionDeviceManager::UpdateInteractions() {
       LOG_INFO("host screen unlocked; resuming video and forcing IDR");
     }
   }
-#ifdef _WIN32
-  if (owner_.screen_capturer_is_started_ &&
-      cursor_capture_dirty_.load(std::memory_order_relaxed)) {
-    if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_)) {
-      cursor_capture_dirty_.store(false, std::memory_order_relaxed);
-      windows->SetCursorCapture(ShouldCaptureCursor());
-    }
+  if (owner_.screen_capturer_is_started_ && screen_capturer_ &&
+      cursor_capture_dirty_.exchange(false, std::memory_order_relaxed)) {
+    // Windows applies on its capture-management thread; ScreenCaptureKit
+    // applies through an asynchronous reconfiguration. Neither path blocks
+    // this tick, and unsupported backends keep their existing behavior.
+    screen_capturer_->SetCursorCapture(ShouldCaptureCursor());
   }
-#endif
   // Decide on the device thread from the current controllers. Never hold
   // the connection lock across Stop(): the last frame callback also takes it.
   auto controllers = owner_.ConnectedControllers();

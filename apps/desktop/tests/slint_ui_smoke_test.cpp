@@ -1,7 +1,6 @@
 #include "crossdesk_ui.h"
 #include "fa_solid_900.h"
 #include "features/gallery/gallery_window_state.h"
-#include "ui/release_notes_text.h"
 #include "ui/ui_localization.h"
 
 #include <slint-platform.h>
@@ -179,9 +178,6 @@ void ResetMainCaptureState(
   window->set_settings_open(false);
   window->set_self_host_settings_open(false);
   window->set_about_open(false);
-  window->set_update_open(false);
-  window->set_update_available(false);
-  window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::Idle);
   window->set_reset_password_open(false);
   window->set_reset_password_invalid(false);
   window->set_new_password_input("");
@@ -233,10 +229,6 @@ void ConfigureMainCapturePage(
   if (options.page == "settings" || options.page == "settings-scroll-hover" ||
       options.page == "settings-scrolled" || options.page == "settings-scroll-drag") {
     window->set_settings_open(true);
-  } else if (options.page == "main-menu-badges") {
-    window->set_announcement_unread(4);
-    window->set_update_available(true);
-    window->set_update_open(false);
   } else if (options.page == "settings-deskhub" ||
              options.page == "settings-deskhub-error") {
     window->set_settings_open(true);
@@ -250,67 +242,8 @@ void ConfigureMainCapturePage(
   } else if (options.page == "self-hosted") {
     window->set_settings_open(true);
     window->set_self_host_settings_open(true);
-  } else if (options.page == "about" || options.page == "about-checking" ||
-             options.page == "about-failed" || options.page == "about-update") {
-    window->set_current_version("v1.3.5-1-20260924");
+  } else if (options.page == "about") {
     window->set_about_open(true);
-    window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::UpToDate);
-    if (options.page == "about-checking") {
-      window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::Checking);
-    } else if (options.page == "about-failed" || options.page == "about-update") {
-      window->set_update_available(true);
-      window->set_latest_version("v1.3.6-1-20260924");
-      window->set_update_check_status(options.page == "about-failed"
-          ? crossdesk::ui::UpdateCheckStatus::Failed
-          : crossdesk::ui::UpdateCheckStatus::Available);
-    }
-  } else if (options.page == "update" || options.page == "update-scrolled" ||
-             options.page == "update-short") {
-    window->set_update_available(true);
-    window->set_latest_version("v1.6.1-20261010");
-    window->set_release_name("CrossDesk Preview");
-    window->set_release_date("2026-10-10");
-    // Illustrative notes exercise the production Markdown parser and wrapping,
-    // including enough content to inspect both ends of the scrolling viewport.
-    const char *notes[] = {
-        "**新增功能与改进**\n\n"
-        "1. 增强信令快速重连与连接恢复能力；桌面端配置修改无需重新连接信令服务。\n"
-        "2. Windows 安装版新增登录前远程控制支持，被控端可随系统启动，在尚未登录时接受远程连接。\n"
-        "3. Linux 提供普通版与 Xfce 虚拟桌面版独立安装包，普通版不再强制安装 Xfce 和 Xvfb。\n"
-        "4. 被控端会话窗口改为紧凑的屏幕边缘状态栏。\n"
-        "5. 完善 iOS / Android 原生控制端，优化远程画面、触控与外接键鼠体验。\n\n"
-        "**问题修复**\n\n"
-        "6. 修复连接中断后的状态显示，改善高分辨率屏幕上的文字与按钮边界。\n"
-        "7. 统一窗口、输入框与按钮的圆角，优化更新提示与长文本滚动体验。",
-        "**Features and improvements**\n\n"
-        "1. Improve signaling reconnection and session recovery. Desktop configuration changes no longer require reconnecting to the signaling service.\n"
-        "2. Add remote control before Windows sign-in, allowing the installed client to accept connections when the system starts.\n"
-        "3. Provide separate Linux packages for standard installations and Xfce virtual desktops.\n"
-        "4. Replace the controlled session window with a compact status bar at the edge of the screen.\n"
-        "5. Improve the native iOS and Android clients, including video, touch, and external keyboard and mouse support.\n\n"
-        "**Fixes**\n\n"
-        "6. Correct connection status after interruptions and improve text and control borders on high resolution displays.\n"
-        "7. Unify corner radii and improve update notifications and scrolling for long release notes.",
-        "**Новые возможности и улучшения**\n\n"
-        "1. Улучшено восстановление соединения. Изменение настроек больше не требует повторного подключения к серверу сигнализации.\n"
-        "2. Добавлено удалённое управление Windows до входа пользователя в систему.\n"
-        "3. Подготовлены отдельные пакеты Linux для стандартной установки и виртуальных рабочих столов Xfce.\n"
-        "4. Окно управляемого сеанса заменено компактной строкой состояния у края экрана.\n"
-        "5. Улучшены клиенты iOS и Android, работа с сенсорным экраном, внешней клавиатурой и мышью.\n\n"
-        "**Исправления**\n\n"
-        "6. Исправлено отображение состояния после обрыва соединения, улучшена читаемость на экранах высокого разрешения.\n"
-        "7. Унифицированы скругления элементов и улучшена прокрутка длинных описаний обновлений."};
-    std::vector<crossdesk::ui::ReleaseNoteBlock> blocks;
-    for (const auto &parsed : crossdesk::release_notes_text::Parse(notes[language])) {
-      crossdesk::ui::ReleaseNoteBlock block{};
-      block.content = parsed.content;
-      block.section_gap = parsed.section_gap;
-      blocks.push_back(std::move(block));
-      if (options.page == "update-short" && blocks.size() == 2) break;
-    }
-    window->set_release_note_blocks(
-        std::make_shared<slint::VectorModel<crossdesk::ui::ReleaseNoteBlock>>(blocks));
-    window->set_update_open(true);
   } else if (options.page == "reset-password") {
     window->set_reset_password_open(true);
   } else if (options.page == "reset-password-invalid") {
@@ -470,7 +403,19 @@ int RunCaptureMode(
         slint::LogicalSize(slint::Size<float>{960.0f, client_height}));
   }
   // Workbench states use the same rendered components and demo-only data.
-  if (options.page == "main-empty" || options.page == "main-empty-group") {
+  if (options.page == "main-lan") {
+    auto device = window->get_recent_connections()->row_data(0).value_or(
+        crossdesk::ui::RecentConnection{});
+    device.lan = true;
+    device.display_name = "Workstation";
+    device.platform = "windows";
+    device.endpoint = "192.0.2.40:52888";
+    window->set_ip_direct_enabled(true);
+    window->set_lan_mode(true);
+    window->set_recent_connections(
+        std::make_shared<slint::VectorModel<crossdesk::ui::RecentConnection>>(
+            std::vector{std::move(device)}));
+  } else if (options.page == "main-empty" || options.page == "main-empty-group") {
     window->set_recent_connections(
         std::make_shared<slint::VectorModel<crossdesk::ui::RecentConnection>>());
     window->set_recent_group_index(options.page == "main-empty-group" ? 1 : 0);
@@ -494,9 +439,7 @@ int RunCaptureMode(
   server->hide();
 
   slint::Window *capture_window = &window->window();
-  const bool capture_stream =
-      options.page == "stream" || options.page == "stream-video-settings" ||
-      options.page == "stream-update" || options.page == "stream-update-legacy";
+  const bool capture_stream = options.page == "stream" || options.page == "stream-video-settings";
   if (capture_stream) {
     ConfigureStreamCapturePage(stream, options.language);
     if (!options.demo_assets_path.empty()) {
@@ -515,12 +458,6 @@ int RunCaptureMode(
     }
     if (options.page == "stream-video-settings") {
       stream->set_video_settings_enabled(true);
-      stream->set_video_menu_open(true);
-    }
-    if (options.page == "stream-update" || options.page == "stream-update-legacy") {
-      stream->set_remote_update_visible(true);
-      stream->on_dismiss_remote_update(
-          [stream] { stream->set_remote_update_visible(false); });
     }
     window->hide();
     stream->show();
@@ -562,6 +499,11 @@ int RunCaptureMode(
                     leave ? 2.0f : titlebar + 340.0f}));
           });
         }
+      } else if (options.page == "stream-video-settings") {
+        const auto width = stream->get_video_area_width();
+        stream->invoke_toggle_control_center_at(width);
+        stream->window().dispatch_pointer_move_event(slint::LogicalPosition(
+            {width - 120, stream->get_video_area_top() + 91}));
       } else if (options.page == "settings-scroll-hover" ||
                  options.page == "settings-scrolled" ||
                  options.page == "settings-scroll-drag") {
@@ -584,12 +526,6 @@ int RunCaptureMode(
           window->window().dispatch_pointer_release_event(
               drag_end, slint::PointerEventButton::Left);
         }
-      } else if (options.page == "update-scrolled") {
-        window->window().dispatch_pointer_scroll_event(
-            slint::LogicalPosition(slint::Point<float>{320.0f, 260.0f}),
-            0.0f, -2000.0f);
-        window->window().dispatch_pointer_move_event(
-            slint::LogicalPosition(slint::Point<float>{2.0f, 2.0f}));
       } else if (options.page == "main-recent-scrolled") {
         window->window().dispatch_pointer_scroll_event(
             slint::LogicalPosition(slint::Point<float>{
@@ -597,8 +533,7 @@ int RunCaptureMode(
             -400.0f, 0.0f);
         window->window().dispatch_pointer_move_event(
             slint::LogicalPosition(slint::Point<float>{2.0f, 2.0f}));
-      } else if (options.page == "main-menu" ||
-                 options.page == "main-menu-badges") {
+      } else if (options.page == "main-menu") {
         const auto menu_position = slint::LogicalPosition(
             slint::Point<float>{window->get_minimum_window_width() - 38.0f,
                 window->get_minimum_window_height() - 472.0f + 20.0f});
@@ -854,29 +789,30 @@ bool VerifySystemShortcutMenu() {
     stream->window().dispatch_pointer_press_event(point, slint::PointerEventButton::Left);
     stream->window().dispatch_pointer_release_event(point, slint::PointerEventButton::Left);
   };
-  // The toolbar starts collapsed. Reveal it before targeting its buttons.
-  click(19, 19);
-  settle();
+  const auto open_peripherals = [&] {
+    stream->invoke_toggle_control_center_at(1280);
+    stream->window().dispatch_pointer_move_event(
+        slint::LogicalPosition({1100, stream->get_video_area_top() + 203}));
+    settle();
+  };
+  stream->set_keyboard_shortcut_row_visible(true);
   stream->set_secure_attention_supported(true);
   settle();
-  click(90, 19);
-  if (!stream->invoke_is_local_control_area(90, 90)) return false;
-  click(90, 68);
-
-  // Switching away from a Windows host hides the entire shortcut entry and
-  // closes an open menu; its former rows must no longer dispatch commands.
-  click(90, 19);
-  if (!stream->invoke_is_local_control_area(90, 90)) return false;
+  open_peripherals();
+  click(770, 301);
+  if (commands != std::vector<std::string>{"Ctrl+Alt+Del"}) return false;
+  open_peripherals();
+  stream->set_keyboard_shortcut_row_visible(false);
   stream->set_secure_attention_supported(false);
   settle();
-  if (stream->invoke_is_local_control_area(90, 90)) return false;
-  click(90, 98);
-  if (commands != std::vector<std::string>{"Ctrl+Alt+Del"}) return false;
-
+  if (stream->get_control_center_open()) return false;
+  click(770, 329);
+  if (commands.size() != 1) return false;
+  stream->set_keyboard_shortcut_row_visible(true);
   stream->set_secure_attention_supported(true);
   settle();
-  click(90, 19);
-  click(90, 98);
+  open_peripherals();
+  click(770, 329);
   return commands == std::vector<std::string>{"Ctrl+Alt+Del", "Win+L"};
 }
 
@@ -980,55 +916,6 @@ int main() {
   window->set_about_open(true);
   assert(window->get_settings_open());
   assert(window->get_about_open());
-  if (window->get_update_open()) {
-    std::cerr << "The update dialog must stay closed before an update is found\n";
-    return 8;
-  }
-  window->set_update_available(true);
-  if (!window->get_update_open()) {
-    std::cerr << "Finding an update must automatically open the update dialog\n";
-    return 8;
-  }
-  // The Later button closes the dialog by assigning update-open = false.
-  window->set_update_open(false);
-  window->set_update_available(true);
-  if (window->get_update_open() || !window->get_update_available()) {
-    std::cerr << "Repeated checks must preserve dismissal and the update badge\n";
-    return 8;
-  }
-  bool update_check_requested = false;
-  window->on_check_for_updates([&] {
-    update_check_requested = true;
-    window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::Checking);
-  });
-  window->invoke_check_for_updates();
-  if (!update_check_requested || window->get_update_check_status() !=
-                                     crossdesk::ui::UpdateCheckStatus::Checking) {
-    std::cerr << "Manual update check must expose the checking state\n";
-    return 8;
-  }
-  window->set_update_available(false);
-  window->set_update_available(true);
-  if (window->get_update_open()) {
-    std::cerr << "A dismissed update dialog must stay closed during this launch\n";
-    return 8;
-  }
-  window->set_update_open(true);
-  if (!window->get_update_open()) {
-    std::cerr << "Update details must still be available after dismissal\n";
-    return 8;
-  }
-  window->set_update_open(false);
-  {
-    auto next_launch = crossdesk::ui::MainWindow::create();
-    next_launch->set_update_available(true);
-    if (!next_launch->get_update_open()) {
-      std::cerr << "A new launch must show the available update again\n";
-      return 8;
-    }
-  }
-  window->set_update_available(false);
-  window->set_update_check_status(crossdesk::ui::UpdateCheckStatus::Idle);
   if (const char *snapshot_path =
           std::getenv("CROSSDESK_SETTINGS_UI_SNAPSHOT")) {
     window->set_about_open(false);
@@ -1155,26 +1042,23 @@ int main() {
         if (kind == slint::PointerEventKind::Down) ++remote_pointer_presses;
         if (kind == slint::PointerEventKind::Up) ++remote_pointer_releases;
       });
-  stream->on_dismiss_remote_update([&] {
+  stream->on_dismiss_privacy_unlock([&] {
     ++notice_dismissals;
-    stream->set_remote_update_visible(false);
+    stream->set_privacy_unlock_visible(false);
   });
   const auto outside_notice =
       slint::LogicalPosition(slint::Point<float>{640.0f, 500.0f});
   stream->window().dispatch_pointer_press_event(
       outside_notice, slint::PointerEventButton::Left);
-  stream->set_remote_update_visible(true);
+  stream->set_privacy_unlock_visible(true);
   stream->window().dispatch_pointer_release_event(
       outside_notice, slint::PointerEventButton::Left);
   if (remote_pointer_presses != 1 || remote_pointer_releases != 1) {
-    std::cerr << "Showing the upgrade dialog must finish an active remote gesture\n";
+    std::cerr << "Showing a modal must finish an active remote gesture\n";
     return 9;
   }
-  const float notice_y =
-      std::max(64.0f, stream->get_video_area_height() * 0.18f) + 24.0f;
-  if (!stream->invoke_is_local_control_area(640.0f, notice_y) ||
-      !stream->invoke_is_local_control_area(640.0f, 500.0f)) {
-    std::cerr << "Remote upgrade dialog and backdrop must consume local input\n";
+  if (!stream->invoke_is_local_control_area(640.0f, 500.0f)) {
+    std::cerr << "The privacy prompt must consume pointer input\n";
     return 9;
   }
   stream->window().dispatch_pointer_press_event(
@@ -1185,18 +1069,18 @@ int main() {
   stream->window().dispatch_key_release_event("a");
   if (remote_pointer_presses != 1 || remote_pointer_releases != 1 ||
       remote_key_events != 0 || notice_dismissals != 0) {
-    std::cerr << "Upgrade dialog input must stay local\n";
+    std::cerr << "Input must stay local while the privacy prompt is open\n";
     return 9;
   }
   stream->window().dispatch_key_press_event("\x1b");
   stream->window().dispatch_key_release_event("\x1b");
-  if (stream->get_remote_update_visible() || notice_dismissals != 1 ||
+  if (stream->get_privacy_unlock_visible() || notice_dismissals != 1 ||
       remote_key_events != 0) {
     std::cerr << "Escape must dismiss the dialog without forwarding the key\n";
     return 9;
   }
-  if (stream->invoke_is_local_control_area(640.0f, notice_y)) {
-    std::cerr << "Dismissed upgrade notice must release its input area\n";
+  if (stream->invoke_is_local_control_area(640.0f, 500.0f)) {
+    std::cerr << "Dismissing the privacy prompt must release its input area\n";
     return 9;
   }
   stream->window().dispatch_key_press_event("a");
@@ -1207,20 +1091,7 @@ int main() {
       outside_notice, slint::PointerEventButton::Left);
   if (remote_key_events != 2 || remote_pointer_presses != 2 ||
       remote_pointer_releases != 2) {
-    std::cerr << "Dismissing the upgrade dialog must restore remote input\n";
-    return 9;
-  }
-
-  stream->set_remote_update_visible(true);
-  const auto notice_button = slint::LogicalPosition(slint::Point<float>{
-      764.0f, stream->get_video_area_top() + notice_y - 24.0f + 124.0f});
-  stream->window().dispatch_pointer_press_event(
-      notice_button, slint::PointerEventButton::Left);
-  stream->window().dispatch_pointer_release_event(
-      notice_button, slint::PointerEventButton::Left);
-  if (stream->get_remote_update_visible() || notice_dismissals != 2 ||
-      remote_pointer_presses != 2 || remote_pointer_releases != 2) {
-    std::cerr << "Upgrade confirmation click must not reach the peer\n";
+    std::cerr << "Dismissing the privacy prompt must restore remote input\n";
     return 9;
   }
 

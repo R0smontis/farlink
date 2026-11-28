@@ -4,8 +4,6 @@
     <string name="text_58b6df1059088699" formatted="false">" · 已完成"</string>
     <string name="text_53af552fb3af7f6e" formatted="false">" 传输失败"</string>
     <string name="text_23ebae95d26dfe5e" formatted="false">" 台设备"</string>
-    <string name="text_a7f4dfd234a43b16" formatted="false">" 条 · "</string>
-    <string name="text_2c894057fc526576" formatted="false">" 条未读"</string>
     <string name="text_957c79e49d0de639" formatted="false">"Farlink 远程连接"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL 第 3 版"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"OpenFEC 告知"</string>
@@ -15,10 +13,8 @@
     <string name="text_ef813fec7d6d8a3b" formatted="false">"TURN 中继"</string>
     <string name="text_ebede975edd52aee" formatted="false">"{0} 传输失败"</string>
     <string name="text_b3ffb6e982ecf5df" formatted="false">"{0} 台设备"</string>
-    <string name="text_fc66a78b9e27fecf" formatted="false">"{0} 条未读"</string>
     <string name="text_dcb59cdcf66150a1" formatted="false">"{0}，接收 {1}，发送 {2}，丢包率 {3}"</string>
     <string name="text_01965b3249458d01" formatted="false">"●  已连接"</string>
-    <string name="text_eb4236fe6a926a5a" formatted="false">"下拉刷新"</string>
     <string name="text_37772187ab854191" formatted="false">"丢包率"</string>
     <string name="text_a567bdaa11367f26" formatted="false">"中"</string>
     <string name="text_e6ff95a9fe6acc7f" formatted="false">"优先保持画面流畅，带宽或编码压力较大时会更积极地降低分辨率。"</string>
@@ -29,29 +25,17 @@
     <string name="text_3bcdcd330bb3044c" formatted="false">"保存远程画面预览"</string>
     <string name="text_0f197074373e38fd" formatted="false">"保存远程画面预览？"</string>
     <string name="text_71ca53f95a8484da" formatted="false">"信令连接中断，请重新连接"</string>
-    <string name="text_231cbc4337c5a60c" formatted="false">"全部已读"</string>
-    <string name="text_789f22a8b1b34797" formatted="false">"公告加载失败，请重试。"</string>
-    <string name="text_00554b17c432937e" formatted="false">"公告详情"</string>
-    <string name="text_2428420e407fe2e8" formatted="false">"共 "</string>
-    <string name="text_d977c7568cc5201e" formatted="false">"共 {0} 条 · {1} 条未读"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"关于"</string>
     <string name="text_c3ec71e505162929" formatted="false">"关于 Farlink"</string>
-    <string name="text_390a95b65eb33052" formatted="false">"关于，有新版本"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"关闭"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"关闭控制栏"</string>
     <string name="text_4eb0565cc4658d7f" formatted="false">"关闭隐私屏"</string>
     <string name="text_7d466b69be42fc43" formatted="false">"兼顾清晰度和流畅度，只在持续压力下逐步降低分辨率。"</string>
     <string name="text_b92421822c213c2b" formatted="false">"分辨率"</string>
     <string name="text_2f9daa828907b93f" formatted="false">"删除"</string>
-    <string name="text_0e46cdb3442edfba" formatted="false">"删除公告"</string>
     <string name="text_f2cf9101bb2d8816" formatted="false">"删除记录"</string>
-    <string name="text_d087671ca7df7f0f" formatted="false">"删除这条公告？"</string>
-    <string name="text_33e7584cd5c252d7" formatted="false">"刷新公告"</string>
     <string name="text_8c10e2c1728ddf8e" formatted="false">"剪贴板"</string>
     <string name="text_517405bc78cc0f2f" formatted="false">"剪贴板中没有文本"</string>
-    <string name="text_4927a53bcc886afb" formatted="false">"加载中…"</string>
-    <string name="text_af90a08fec8ee28d" formatted="false">"加载更多"</string>
-    <string name="text_a739f24a9fd8a5d9" formatted="false">"升级提示"</string>
     <string name="text_861521c9e107c648" formatted="false">"原生连接初始化失败"</string>
     <string name="text_edecf0ae6e5144f9" formatted="false">"发送"</string>
     <string name="text_43b7b60867ca51e7" formatted="false">"发送 "</string>
@@ -78,7 +62,6 @@
     <string name="text_22dc6217af77bc37" formatted="false">"字母数字"</string>
     <string name="text_9ca1cdaf831182e3" formatted="false">"安全存储或证书初始化失败，请重试或清除应用数据"</string>
     <string name="text_c0b3fbff51ccc40b" formatted="false">"完成"</string>
-    <string name="text_678328f6f02881c7" formatted="false">"完成隐私授权后可检查更新"</string>
     <string name="text_c4361f9abdba4882" formatted="false">"完成隐私授权后登记本机身份"</string>
     <string name="text_c29b888e357d727d" formatted="false">"密码保存失败，本次连接仍可使用"</string>
     <string name="text_3f31300a23afb390" formatted="false">"密码将加密保存在本机 Android Keystore 中"</string>
@@ -97,7 +80,6 @@
     <string name="text_c28d86acbedba3b6" formatted="false">"已启用后台保活，切换应用可继续保持连接"</string>
     <string name="text_506409ec08cb2a79" formatted="false">"已启用后台保活，可从连接通知返回或断开"</string>
     <string name="text_521e65ffc7d0ff2d" formatted="false">"已授权"</string>
-    <string name="text_efdd1a47e4beb2f9" formatted="false">"已读"</string>
     <string name="text_1f672b9b18d18e87" formatted="false">"已连接 "</string>
     <string name="text_9c05d9d7fa1b0abd" formatted="false">"已连接服务器"</string>
     <string name="text_f9404bf335bc14cf" formatted="false">"帧率"</string>
@@ -109,7 +91,6 @@
     <string name="text_c8bb8255390df3b6" formatted="false">"开启隐私屏"</string>
     <string name="text_c6ecaca362ae1c80" formatted="false">"开源组件"</string>
     <string name="text_6099db946bdb5ee4" formatted="false">"开源软件权利说明"</string>
-    <string name="text_6e86570183c3cdd0" formatted="false">"当前已是最新版本"</string>
     <string name="text_24a52788cf474bf6" formatted="false">"当前远端不支持直接输入此文本，请使用支持文本输入的被控端版本，或通过剪贴板发送"</string>
     <string name="text_33f25b500697a7d9" formatted="false">"成功连接后，这里会显示最近的远程设备。"</string>
     <string name="text_70341256d7317e7d" formatted="false">"我已阅读并同意《隐私政策》"</string>
@@ -137,18 +118,11 @@
     <string name="text_09b1395f50589327" formatted="false">"断开后将返回首页"</string>
     <string name="text_a73c0680db0d2e06" formatted="false">"断开远程连接？"</string>
     <string name="text_a33f3804768e68ee" formatted="false">"断开连接"</string>
-    <string name="text_47ceaf502c5a05d6" formatted="false">"新版本"</string>
-    <string name="text_78823e6cf1a8afe5" formatted="false">"新版本可用：v"</string>
-    <string name="text_b7e58b67fa8f7e78" formatted="false">"新版本可用：v{0}"</string>
-    <string name="text_ef23787ec32c5588" formatted="false">"无未读公告"</string>
-    <string name="text_dca2c418ac967366" formatted="false">"无法保存本地阅读状态，请重试。"</string>
-    <string name="text_5c92da76360056cc" formatted="false">"无法删除这条公告，请重试。"</string>
     <string name="text_615709dd3129313c" formatted="false">"无法发起远程连接"</string>
     <string name="text_a5c4f4ad79a640ae" formatted="false">"无法读取开源许可"</string>
     <string name="text_1a13ea5910a0c5e6" formatted="false">"显示器"</string>
     <string name="text_ffe21a671190323e" formatted="false">"显示密码"</string>
     <string name="text_a94460e8a04f04c5" formatted="false">"暂不同意"</string>
-    <string name="text_6d9a7758610a2432" formatted="false">"暂无公告"</string>
     <string name="text_0b290c6600d92f43" formatted="false">"最近连接"</string>
     <string name="text_2388cbc6a486af9f" formatted="false">"服务器"</string>
     <string name="text_dfe408e686175095" formatted="false">"服务器 TLS 证书校验失败"</string>
@@ -159,23 +133,18 @@
     <string name="text_f95ea7f4c063eea7" formatted="false">"未启用"</string>
     <string name="text_c8f7ed6f2186fb98" formatted="false">"未找到可打开链接的浏览器"</string>
     <string name="text_94bc3d40defef3e9" formatted="false">"未授权"</string>
-    <string name="text_4d0680f9efaef147" formatted="false">"未读"</string>
     <string name="text_d1fcb66a323a16f5" formatted="false">"未连接服务器 · 点击重试"</string>
     <string name="text_7eea7966c0b746c5" formatted="false">"本应用使用 OpenFEC 提供前向纠错功能，遵循 CeCILL-C 1.0 许可。该许可规定了有限保证及责任限制，详情见许可全文。"</string>
     <string name="text_c611b4e50b0dbc08" formatted="false">"本机 ID  "</string>
     <string name="text_97d10220f08dd7fc" formatted="false">"本机 ID  {0}"</string>
     <string name="text_91f15d505770d7a0" formatted="false">"本版本源码与构建说明"</string>
     <string name="text_5b2c8ca2c5a87241" formatted="false">"本版本源码信息暂不可用。"</string>
-    <string name="text_f0e274aa130e08a2" formatted="false">"松开刷新"</string>
     <string name="text_47077144715b7074" formatted="false">"构建说明"</string>
     <string name="text_837ab2d0b2f4cb98" formatted="false">"构建配方与项目补丁"</string>
     <string name="text_921c3b62f1f7d6f4" formatted="false">"查看源码"</string>
-    <string name="text_fdd1059f10c4b979" formatted="false">"检查失败，请稍后重试"</string>
-    <string name="text_7f68ebad19ba6bcd" formatted="false">"检查更新"</string>
     <string name="text_4f4d1e704e38c161" formatted="false">"正在关闭隐私屏…"</string>
     <string name="text_2a05f6fbd3f4436e" formatted="false">"正在建立安全连接…"</string>
     <string name="text_0da575e3c92de73a" formatted="false">"正在开启隐私屏…"</string>
-    <string name="text_91834aebecabcbc3" formatted="false">"正在检查更新…"</string>
     <string name="text_0571a5f5f8ec4c83" formatted="false">"正在清除…"</string>
     <string name="text_0e6336c8fe918730" formatted="false">"正在获取本机 ID…"</string>
     <string name="text_faebd20c2801fd0f" formatted="false">"正在读取所选文件…"</string>
@@ -200,7 +169,6 @@
     <string name="text_12b41b7a3fbcf8ca" formatted="false">"画面采集帧率"</string>
     <string name="text_66062971234f422d" formatted="false">"相对位置"</string>
     <string name="text_c421dc051bea3f11" formatted="false">"相对鼠标"</string>
-    <string name="text_de32e20193ad1042" formatted="false">"知道了"</string>
     <string name="text_fac2a67ad87807c4" formatted="false">"确定"</string>
     <string name="text_36f33adaf0942634" formatted="false">"确认"</string>
     <string name="text_a5b7fba4dbd8f622" formatted="false">"确认连接"</string>
@@ -220,7 +188,6 @@
     <string name="text_dffd0c12b8f27247" formatted="false">"虚拟鼠标"</string>
     <string name="text_537f1d58c460e682" formatted="false">"拖动虚拟鼠标"</string>
     <string name="text_62c199f37bf95869" formatted="false">"被控端已通过组合键解除隐私屏。点击“锁定”将重新开启隐私屏，并禁止本机使用组合键解锁。"</string>
-    <string name="text_a569ce729c1d6e19" formatted="false">"被控端版本过低，请升级到最新版本。"</string>
     <string name="text_d814476826827b78" formatted="false">"被控端编码器"</string>
     <string name="text_488402883e27f6f0" formatted="false">"要发送到远端的文本"</string>
     <string name="text_c20f7618d330a854" formatted="false">"视频"</string>
@@ -230,7 +197,6 @@
     <string name="text_5e7628f043ce71d0" formatted="false">"设备身份保存失败，请检查安全存储"</string>
     <string name="text_5d35ee0d7945fcbc" formatted="false">"设备身份及选择保存的访问密码使用 Android Keystore 加密。连接记录仅保存在本机，不纳入设备备份。剪贴板内容在结束会话时清除。离开应用后通过画中画或连接通知保持会话，可在应用或通知中断开。"</string>
     <string name="text_df3d58c7d84b85f2" formatted="false">"设置"</string>
-    <string name="text_4f8771952222a011" formatted="false">"设置，有新版本"</string>
     <string name="text_f4f712d5be91721a" formatted="false">"访问密码"</string>
     <string name="text_dd6c465847af1b60" formatted="false">"访问密码错误，请重新输入"</string>
     <string name="text_defba1d2989bfab4" formatted="false">"证书校验失败 · 点击重试"</string>
@@ -246,7 +212,6 @@
     <string name="text_572cf45ba43634b3" formatted="false">"返回"</string>
     <string name="text_7565f94031582c7c" formatted="false">"返回控制栏"</string>
     <string name="text_55113b6925c362fd" formatted="false">"还没有连接记录"</string>
-    <string name="text_3aa527b2106cc987" formatted="false">"这条公告已更新或删除，请返回公告列表查看。"</string>
     <string name="text_e357aa9a0fb28c16" formatted="false">"远程任务已关闭"</string>
     <string name="text_c255841f68096d3b" formatted="false">"远程桌面"</string>
     <string name="text_133f4c7dabd88b97" formatted="false">"远程桌面触控区域"</string>
@@ -270,14 +235,11 @@
     <string name="text_f741e0536210eafa" formatted="false">"连接提示"</string>
     <string name="text_485a26050ce57431" formatted="false">"连接方式"</string>
     <string name="text_5a048351a77fe88d" formatted="false">"连接服务器"</string>
-    <string name="text_5854c4add7ab0f7a" formatted="false">"连接服务器后可获取最新公告。"</string>
     <string name="text_32cd27b5a72515f3" formatted="false">"连接超时，请检查设备 ID、服务器及远端在线状态"</string>
     <string name="text_6edc4b54cc1a9838" formatted="false">"连接远程桌面"</string>
     <string name="text_d5407b4f3c666681" formatted="false">"退格"</string>
-    <string name="text_e02926784fcedb91" formatted="false">"通知公告"</string>
     <string name="text_465a092680d132b3" formatted="false">"部分预览图未能清除，请重试。"</string>
     <string name="text_b8784c8dd5636ff2" formatted="false">"重试"</string>
-    <string name="text_a504fb6f162bdb20" formatted="false">"重试保存阅读状态"</string>
     <string name="text_ff9872a023e3a8aa" formatted="false">"锁定"</string>
     <string name="text_864200bbb241e067" formatted="false">"键盘"</string>
     <string name="text_1f0f014d4177a0cc" formatted="false">"阅读并授权"</string>

@@ -1,8 +1,8 @@
 #include "crossdesk_ui.h"
-#include "ui/model_update.h"
 
 #include <slint-platform.h>
 
+#include <cmath>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -51,20 +51,6 @@ int main() {
   stream->set_secure_attention_supported(false);
   stream->set_privacy_visible(true);
   auto rows = std::make_shared<slint::VectorModel<crossdesk::ui::NetworkStatsRow>>();
-  stream->set_stats_rows(rows);
-  std::vector<crossdesk::ui::NetworkStatsRow> stats(4);
-  unsigned samples = 0;
-  bool stats_visible = false;
-  stream->on_toggle_stats([&] { stats_visible = !stats_visible; });
-  // Synchronize inside a Slint timer, exactly as GuiApplication does. Updating
-  // before update_timers_and_animations would use the previous animation tick.
-  slint::Timer sync;
-  sync.start(slint::TimerMode::Repeated, std::chrono::milliseconds(16), [&] {
-    stream->set_stats_visible(stats_visible);
-    // Keep values changing while the panel animates, as during a live session.
-    stats[0].inbound = slint::SharedString(std::to_string(++samples) + " kbps");
-    crossdesk::ui::UpdateModelRows(*rows, stats);
-  });
   const auto tick = [&] {
     slint::platform::update_timers_and_animations();
     adapter.Render();
@@ -75,95 +61,104 @@ int main() {
       tick();
     }
   };
-  settle();
+  tick();
   const float top = stream->get_video_area_top();
-  // The initial control is only the logo. Wait for the toolbar reveal before
-  // clicking network status, just as a user does in a new session.
-  const slint::LogicalPosition logo({19, top + 19});
-  stream->window().dispatch_pointer_move_event(logo);
-  stream->window().dispatch_pointer_press_event(logo, slint::PointerEventButton::Left);
-  stream->window().dispatch_pointer_release_event(logo, slint::PointerEventButton::Left);
-  settle(20);
-  for (bool dock_right : {false, true}) {
-    if (dock_right) {
-      stream->invoke_begin_control_drag(5, 20);
-      stream->invoke_move_control_drag(1275, 20);
-      stream->invoke_end_control_drag();
-      settle();
-    }
-    // With privacy visible and no Windows shortcuts, the toolbar is 344 px.
-    // Its logo moves to the trailing edge when docked on the right.
-    const int control_x = dock_right ? int(stream->get_video_area_width()) - 344 : 0;
-    const slint::LogicalPosition button({float(control_x + (dock_right ? 214 : 250)), top + 19});
-    stream->window().dispatch_pointer_move_event(button);
-    settle(35); // Include the tooltip that appears before the click.
-    for (bool expanded : {true, false, true, false}) {
-      stream->window().dispatch_pointer_press_event(button, slint::PointerEventButton::Left);
-      stream->window().dispatch_pointer_release_event(button, slint::PointerEventButton::Left);
-      settle(); // No pointer movement: animation must finish on its own.
-      if (stats_visible != expanded) {
-        std::cerr << "Network status button did not toggle the panel; dock_right="
-                  << dock_right << '\n';
-        return 1;
-      }
-      for (int y : {65, 195}) {
-        const auto pixel = adapter.pixels[(int(top) + y) * 1280 + control_x + 4];
-        const bool painted = pixel.r >= 240 && pixel.g >= 240 && pixel.b >= 240;
-        const bool cleared = pixel.r == 0 && pixel.g == 0 && pixel.b == 0;
-        if (expanded ? !painted : !cleared) {
-          std::cerr << "Stats must fully " << (expanded ? "expand" : "collapse")
-                    << " without pointer movement; dock_right=" << dock_right
-                    << ", y=" << y << ", pixel=" << int(pixel.r) << ','
-                    << int(pixel.g) << ',' << int(pixel.b) << '\n';
-          return 1;
-        }
-        if (stream->invoke_is_local_control_area(control_x + 4, y) != expanded) {
-          std::cerr << "Stats input area must match the rendered panel\n";
-          return 1;
-        }
-      }
-    }
+  auto& window = stream->window();
+  const auto point = [top](float x, float y) { return slint::LogicalPosition({x, y + top}); };
+  const auto drag = [&](float x, float y, float dx, float dy) {
+    window.dispatch_pointer_move_event(point(x, y));
+    window.dispatch_pointer_press_event(point(x, y), slint::PointerEventButton::Left);
+    window.dispatch_pointer_move_event(point(x + dx, y + dy));
+    window.dispatch_pointer_release_event(point(x + dx, y + dy), slint::PointerEventButton::Left);
+    tick();
+  };
+  int presses = 0, wheels = 0, keys = 0;
+  stream->on_pointer_input([&](auto, auto kind, float, float) {
+    if (kind == slint::PointerEventKind::Down) ++presses;
+  });
+  stream->on_scroll_input([&](float, float, float, float) { ++wheels; });
+  stream->on_key_input([&](auto, bool, bool, bool, bool, bool) { ++keys; });
+  slint::SharedPixelBuffer<slint::Rgb8Pixel> image(64, 32);
+  for (int i = 0; i < 64 * 32; ++i)
+    image.begin()[i] = i % 64 < 32 ? slint::Rgb8Pixel{240, 0, 0} : slint::Rgb8Pixel{0, 240, 0};
+  stream->set_frame(slint::Image(image));
+  stream->set_has_frame(true);
+  stream->set_frame_aspect(2.0f);
+  stream->set_stats_visible(true);
+  stream->set_overlay_x_ratio(0);
+  stream->set_overlay_y_ratio(0);
+  stream->set_overlay_width(136);
+  stream->set_overlay_height(186);
+  tick();
+  const int sample = (static_cast<int>(top) + 340) * 1280 + 610;
+  if (adapter.pixels[sample].r < 200) { std::cerr << "Missing fitted red image half\n"; return 1; }
+  drag(32, 32, 12, 6);
+  if (presses != 1 || stream->get_overlay_x_ratio() != 0) {
+    std::cerr << "Locked overlay consumed a video click or moved\n"; return 1;
+  }
+  stream->set_overlay_editable(true);
+  drag(32, 32, 120, 80);
+  if (presses != 1 || !stream->invoke_is_local_control_area(144, 100) ||
+      stream->invoke_is_local_control_area(32, 32)) {
+    std::cerr << "Edited overlay did not move with its hit area\n"; return 1;
+  }
+  drag(256, 266, 60, 32);
+  if (presses != 1 || std::abs(stream->get_overlay_width() - 196) > 1 ||
+      std::abs(stream->get_overlay_height() - 218) > 1) {
+    std::cerr << "Overlay resize did not retain the dragged size\n"; return 1;
+  }
+  stream->set_overlay_editable(false);
+  stream->set_mouse_control_enabled(false);
+  tick();
+  window.dispatch_pointer_scroll_event(point(640, 340), 0, 120);
+  drag(640, 340, -120, 35);
+  window.dispatch_key_press_event("a");
+  window.dispatch_key_release_event("a");
+  const auto transform = stream->get_viewing_transform();
+  if (transform.zoom <= 1 || transform.pan_x >= -100 || transform.pan_y <= 20 ||
+      adapter.pixels[sample].g < 200 || presses != 1 || wheels != 0 || keys != 0) {
+    std::cerr << "Viewing gesture must move the static picture locally: zoom=" << transform.zoom
+              << " pan=" << transform.pan_x << ',' << transform.pan_y << " remote="
+              << presses << ',' << wheels << ',' << keys << '\n'; return 1;
+  }
+  stream->set_mouse_control_enabled(true);
+  tick();
+  window.dispatch_pointer_scroll_event(point(640, 340), 0, 120);
+  if (stream->get_viewing_transform().zoom != 1 || adapter.pixels[sample].r < 200 || wheels != 1) {
+    std::cerr << "Leaving watch mode must restore fit and normal scroll routing\n"; return 1;
   }
 
-  // --- Game-mouse control: capability gating, state feedback, callback wiring ---
-  // The game-mouse button is the user-facing surface for the relative-mouse /
-  // game mode. Verify, at the binding level the runtime drives each sync tick:
-  //   * capability gate: game_mouse_available is what reveals the button;
-  //   * state: game_mouse_active is what the runtime sets while captured;
-  //   * the toggle callback fires so the runtime can enter/exit the mode;
-  //   * the localized state string (release_game_mouse) is bound so the
-  //     transient entry notice can convey the escape action.
+  // Drive the three radio choices through the same flyouts as a native session.
+  std::vector<int> modes;
+  stream->on_choose_cursor_mode([&](int mode) { modes.push_back(mode); stream->set_cursor_mode_index(mode); });
+  stream->set_keyboard_shortcut_row_visible(false);
+  stream->set_cursor_mode_supported(true);
   stream->set_game_mouse_available(false);
-  stream->set_game_mouse_active(false);
-  settle();
-  if (stream->get_game_mouse_available() || stream->get_game_mouse_active()) {
-    std::cerr << "Game-mouse properties must round-trip to false\n";
-    return 1;
+  auto hover = [&](float x, float y) { window.dispatch_pointer_move_event(point(x, y)); tick(); };
+  auto click = [&](float x, float y) {
+    hover(x, y);
+    window.dispatch_pointer_press_event(point(x, y), slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(point(x, y), slint::PointerEventButton::Left);
+    tick();
+  };
+  stream->invoke_toggle_control_center_at(1280);
+  hover(1100, 203);  // peripherals
+  hover(760, 227);   // mouse mode, with the cross-platform keyboard section absent
+  click(520, 381);
+  click(520, 353);
+  click(520, 325);
+  stream->set_mouse_control_enabled(false);
+  click(520, 381);
+  stream->set_mouse_control_enabled(true);
+  stream->set_cursor_mode_supported(false);
+  click(520, 353);
+  if (modes != std::vector<int>{2, 1, 0} || presses != 1) {
+    std::cerr << "Mouse menu must select host, controller and smart only while eligible; observed:";
+    for (int mode : modes) std::cerr << ' ' << mode;
+    std::cerr << ", remote presses=" << presses << '\n'; return 1;
   }
-  // Capability present -> the control becomes available.
-  stream->set_game_mouse_available(true);
-  settle();
-  if (!stream->get_game_mouse_available()) {
-    std::cerr << "game_mouse_available must round-trip to true\n";
-    return 1;
-  }
-  // The escape/state string must round-trip so the notice can show it. The
-  // localized strings live on the StreamStrings global, exactly where
-  // ui_localization writes them.
-  auto &stream_strings = stream->global<crossdesk::ui::StreamStrings>();
-  stream_strings.set_release_game_mouse(slint::SharedString("Release Game Mouse (Ctrl+Alt+G)"));
-  if (std::string(stream_strings.get_release_game_mouse()) != "Release Game Mouse (Ctrl+Alt+G)") {
-    std::cerr << "release-game-mouse string must round-trip\n";
-    return 1;
-  }
-  // The toggle callback is how the runtime enters/exits the mode.
-  bool game_toggled = false;
-  stream->on_toggle_game_mouse([&] { game_toggled = !game_toggled; });
-  stream->invoke_toggle_game_mouse();
-  if (!game_toggled) {
-    std::cerr << "toggle-game-mouse callback must fire\n";
-    return 1;
-  }
+  stream->set_control_center_open(false);
+
   // --- Transient entry notice ---
   // While captured the hardware cursor is frozen, so neither the toolbar
   // button nor its tooltip is reachable. The escape chord is instead shown
@@ -210,8 +205,6 @@ int main() {
     std::cerr << "Game-mouse notice must clear the moment capture ends\n";
     return 1;
   }
-  std::cout << "Game-mouse notice binding passed.\n";
-  std::cout << "Game-mouse control binding passed.\n";
-  std::cout << "Stream stats retained-buffer rendering passed.\n";
+  std::cout << "Watching gestures, overlay editing and retained-frame rendering passed.\n";
   return 0;
 }

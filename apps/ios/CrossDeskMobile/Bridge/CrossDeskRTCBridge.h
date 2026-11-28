@@ -105,10 +105,6 @@ typedef struct {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didFailDisplayResolutionRequest:(uint32_t)requestID;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
-    didReceiveAnnouncementMessage:(NSData *)message;
-- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
-    didFailAnnouncementRequest:(NSString *)requestID;
-- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveCursorVisible:(BOOL)visible
                       shape:(NSInteger)shape
              positionUpdate:(BOOL)positionUpdate
@@ -158,11 +154,6 @@ typedef struct {
 
 @property(nonatomic, weak, nullable) id<CrossDeskRTCBridgeDelegate> delegate;
 
-// Uses the same release/patch ordering as the desktop controller.
-+ (nullable NSString *)availableUpdateForAppVersion:(NSString *)appVersion
-                                       releaseJSON:(NSData *)releaseJSON
-    NS_SWIFT_NAME(availableUpdate(appVersion:releaseJSON:));
-
 - (void)configureWithSignalHost:(NSString *)host
                      signalPort:(NSInteger)signalPort;
 - (void)setVideoAdaptationPolicy:(CrossDeskVideoAdaptationPolicy)policy;
@@ -181,9 +172,6 @@ typedef struct {
                          subscribe:(BOOL)subscribe
     NS_SWIFT_NAME(requestPresence(remoteIDs:subscribe:));
 - (void)invalidatePresence;
-- (void)sendAnnouncementRequest:(NSData *)request requestID:(NSString *)requestID
-    NS_SWIFT_NAME(sendAnnouncementRequest(_:requestID:));
-
 - (void)connectToRemoteID:(NSString *)remoteID password:(NSString *)password
       displayResolutions:(NSData *)displayResolutions;
 - (void)disconnect;

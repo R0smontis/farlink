@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <system_error>
@@ -19,6 +20,7 @@
 #include <input_wire.h>
 #include "localization.h"
 #include "rd_log.h"
+#include "features/input/key_mapping.h"
 #ifdef _WIN32
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/service/autostart_control.h"
@@ -110,6 +112,7 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
           ? action.k.flag == KeyFlag::key_up : action.ks.pressed_count == 0;
   const auto available = [](const auto& props) {
     return props && props->peer_ && !props->closing_ &&
+           !props->watch_only_ &&
            props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
   };
   std::shared_lock lock(remote_sessions_mutex_);
@@ -121,10 +124,22 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
     return;
   const bool wheel = mouse && (action.m.flag == MouseFlag::wheel_vertical ||
                                action.m.flag == MouseFlag::wheel_horizontal);
-  auto message = wheel ? std::string{} : action.to_json();
+  std::string message;
   for (const auto& [id, props] : remote_sessions_) {
     if ((!group && id != target_id) || !available(props)) continue;
     const bool binary = props->supports_binary_input_.load(std::memory_order_acquire);
+    // Ctrl<->Command is opt-in per device and resolved per session, so a
+    // same-platform group follower never inherits the leader's mapping. Local
+    // chord recognition above already ran on the original action.
+    const bool remap_ctrl_command =
+        !mouse && props->ctrl_cmd_swap_active_.load(std::memory_order_relaxed);
+    std::optional<RemoteAction> mapped_action;
+    const RemoteAction* outgoing = &action;
+    if (remap_ctrl_command) {
+      mapped_action.emplace(action);
+      RemapCtrlCommandAction(*mapped_action);
+      outgoing = &*mapped_action;
+    }
     if (wheel) {
       const int percent = config_center_->GetWheelSensitivityPercent(
           props->device_preference_key_);
@@ -201,22 +216,25 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
           case MouseFlag::right_up:
           case MouseFlag::middle_down:
           case MouseFlag::middle_up:
-            // Absolute-mode clicks position at their own coordinates; the
-            // cumulative variant only applies to game mode, which sends
-            // through SendGameModeActionDirect instead.
-            frame_size = encoder.EncodeMouseButton(
-                frame.data(), action.m.x, action.m.y, action.m.flag, 0,
-                now_us);
+            if (action.m.position == MousePosition::current) {
+              frame_size = encoder.EncodeMouseButtonCumulative(
+                  frame.data(), action.m.flag, 0, now_us);
+            } else {
+              frame_size = encoder.EncodeMouseButton(
+                  frame.data(), action.m.x, action.m.y, action.m.flag, 0, now_us);
+            }
             break;
           default:
             break;
         }
       } else if (action.type == ControlType::keyboard) {
-        frame_size = encoder.EncodeKey(frame.data(), action.k.key_value,
-                                       action.k.scan_code, action.k.extended,
-                                       action.k.flag, now_us);
+        frame_size = encoder.EncodeKey(frame.data(), outgoing->k.key_value,
+                                       outgoing->k.scan_code,
+                                       outgoing->k.extended, outgoing->k.flag,
+                                       now_us);
       } else if (action.type == ControlType::keyboard_state) {
-        frame_size = encoder.EncodeKeyState(frame.data(), action.ks, now_us);
+        frame_size =
+            encoder.EncodeKeyState(frame.data(), outgoing->ks, now_us);
       }
       if (frame_size == 0) continue;
       const int result = mouse_move
@@ -234,11 +252,16 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
     // Move updates supersede old positions and must not wait for KCP retries.
     // Use the negotiated unreliable stream; clicks and wheel events remain
     // on the reliable mouse stream, with their own absolute coordinates.
+    std::string remapped_message;
+    if (remap_ctrl_command) remapped_message = outgoing->to_json();
+    else if (message.empty()) message = action.to_json();
+    const std::string& wire_message =
+        remap_ctrl_command ? remapped_message : message;
     const int result = mouse_move
-        ? MiniRtcSendDataFrame(props->peer_, message.data(), message.size(),
-                        props->data_label_.c_str())
+        ? MiniRtcSendDataFrame(props->peer_, wire_message.data(),
+                        wire_message.size(), props->data_label_.c_str())
         : MiniRtcSendReliableDataFrame(
-              props->peer_, message.data(), message.size(),
+              props->peer_, wire_message.data(), wire_message.size(),
               mouse ? props->mouse_label_.c_str() : props->keyboard_label_.c_str());
     if (result != 0) LOG_WARN("Send remote input failed, ret={}", result);
   }
@@ -502,9 +525,6 @@ int GuiRuntime::CreateConnectionPeer() {
     devices_.EnsureCaptureReady();
     RegisterStreams(peer_, std::max<size_t>(1, devices_.display_info_list().size()));
     MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
-    const auto announcement_cache = path_manager_->GetCachePath() / "announcement_catalog";
-    const auto utf8 = announcement_cache.u8string();
-    MiniRtcSetAnnouncementCacheDirectory(peer_, std::string(utf8.begin(), utf8.end()).c_str());
     const int ret = MiniRtcInit(peer_);
     if (ret == 0) LOG_INFO("Peer initialization finished");
     return ret;

@@ -37,7 +37,7 @@
 #include "runtime/gui_state.h"
 #include "runtime/disconnect_lock_policy.h"
 #include "runtime/display_resolution_restoration.h"
-#include "runtime/announcement_inbox.h"
+#include "runtime/cursor_mode_host.h"
 #include "runtime/peer_event_handler.h"
 #include "runtime/peer_transport.h"
 #include "runtime/privacy_session_policy.h"
@@ -77,7 +77,6 @@ class GuiRuntime : protected gui_detail::GuiState {
   void ApplyLanSettings();
   bool LanAvailable() const;
   void TickLan();
-  std::vector<lan::DiscoveredPeer> LanDiscoveredPeers() const;
   void BeginShutdown();
   bool ShutdownDrained();
   void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count);
@@ -138,6 +137,15 @@ class GuiRuntime : protected gui_detail::GuiState {
   void HandleWindowsServiceIntegration();
   void ProcessAutomationRequests();
   void HandlePrivacy();
+  // Host-side cursor-mode negotiation. Requests arrive on the reliable
+  // control stream and are remembered per authorized controller; this tick
+  // resolves smart mode, applies the shared capture-cursor policy and
+  // acknowledges the effective embedded state to every affected controller.
+  void RequestHostCursorMode(const std::string& remote_id, CursorMode mode);
+  void HandleCursorModes();
+  // UI thread: consume the one-shot request to bypass cursor-position echo
+  // suppression on the first state after a mode transition.
+  bool TakeCursorPositionRefresh(const std::string& remote_id);
   void SyncPrivacyScreenSettings();
   void HandleScreenLock();
   bool IsAuthorizedController(const std::string& remote_id);
@@ -394,7 +402,20 @@ class GuiRuntime : protected gui_detail::GuiState {
     return !unattended_host_;
 #endif
   }
-  AnnouncementInbox announcements_;
+  // Shared-capture cursor policy keyed by authorized controller. Guarded by
+  // its own mutex because requests arrive on transport callbacks while the
+  // tick resolves and acknowledges them.
+  CursorModeHost cursor_modes_;
+  // Set by the transport callback when a smart request arrives; consumed by
+  // the UI tick. Probe timing itself stays UI-thread only.
+  std::atomic<bool> cursor_mode_smart_probe_pending_{false};
+  std::chrono::steady_clock::time_point next_smart_cursor_probe_{};
+  std::chrono::steady_clock::time_point next_cursor_mode_ack_retry_{};
+  // Controllers whose next cursor state must carry a fresh position despite
+  // the short input-echo suppression window. Inserted by the UI tick, consumed
+  // by the UI tick, and erased by transport-thread disconnect cleanup.
+  std::mutex cursor_position_refresh_mutex_;
+  std::set<std::string> cursor_position_refresh_;
   PrivacySessionPolicy privacy_sessions_;
   DisconnectLockPolicy disconnect_lock_;
   std::mutex privacy_commands_mutex_;
