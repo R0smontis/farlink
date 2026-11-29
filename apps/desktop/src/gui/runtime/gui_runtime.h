@@ -226,6 +226,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   struct PairedContactsPeer {
     lan::PairedContactHandshake handshake;
     uint64_t exchange_generation = 0;
+    uint64_t remote_generation = 0;
     bool opt_out_sent = false;
     // True once this session has completed a signed response. Lets a local
     // re-enable probe the same connection without waiting for new host info.

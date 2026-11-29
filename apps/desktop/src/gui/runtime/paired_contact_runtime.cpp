@@ -164,8 +164,14 @@ bool GuiRuntime::HandlePairedContactsChallenge(
   bool controller_side = false;
   if (!PairedContactsSessionMatches(id, events, &controller_side)) return true;
   std::string nonce;
+  uint64_t revision = 0;
   try {
-    if (message.size() != 3 ||
+    const auto revision_field = message.find("revision");
+    if (revision_field != message.end()) {
+      if (!revision_field->is_number_unsigned()) return true;
+      revision = revision_field->get<uint64_t>();
+    }
+    if (message.size() != (revision_field == message.end() ? 3u : 4u) ||
         message.at("version") != lan::kPairedContactsVersion ||
         !message.at("nonce").is_string())
       return true;
@@ -182,11 +188,15 @@ bool GuiRuntime::HandlePairedContactsChallenge(
   peer.last_challenge_receive = now;
   const auto result = peer.handshake.ReceiveChallenge(nonce);
   if (result != lan::PairedContactHandshakeResult::accepted) return true;
-  // A fresh challenge starts a reciprocal round. If our previous challenge
-  // was already accepted, rotate it so this peer's update can reach us too.
-  if (peer.handshake.response_accepted())
+  // A peer announces a changed contact list in its next challenge. Keep an
+  // unanswered nonce valid when both sides challenge each other concurrently.
+  const bool list_changed = revision != peer.remote_generation;
+  peer.remote_generation = revision;
+  if (!peer.handshake.challenge_outstanding() ||
+      (list_changed && peer.handshake.response_accepted())) {
     peer.handshake.ExpireChallenge();
-  peer.next_challenge = now;
+    peer.next_challenge = now;
+  }
   peer.next_response = now;
   return true;
 }
@@ -313,16 +323,15 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
   }
   if (!trusted_devices_->Contains(bundle->sender_public_key)) return true;
   if (!FreshTimestamp(bundle->issued_at, kMaxContactAgeSeconds)) return true;
-  // The signed LAN id must match the identity the current transport already
-  // authenticated. For the host that is the device-trust proof for this very
-  // controller; for a controller it is the host id returned by the auth
-  // exchange. The fresh challenge nonce below binds the proof to this session.
+  // The host uses its persistent LAN ID on the wire. A controller uses a
+  // random ID assigned by this host for this connection. Bind its trust proof
+  // to that wire ID and key; its nonce-signed response supplies its LAN ID.
   const bool identity_matches =
       controller_side
           ? (props->lan_session_ &&
              props->lan_session_->target.device_id == bundle->sender_lan_id)
           : (verified->public_key == bundle->sender_public_key &&
-             verified->device_id == bundle->sender_lan_id);
+             verified->device_id == events->WireId(id));
   if (!identity_matches) return true;
   std::lock_guard lock(paired_contacts_mutex_);
   const auto it = paired_contacts_peers_.find(id);
@@ -332,7 +341,11 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
   peer.handshake.MarkResponseAccepted();
   peer.handshake.MarkPeerVerified(bundle->sender_public_key);
   peer.ever_verified = true;
-  known_lan_ids_[bundle->sender_public_key] = bundle->sender_lan_id;
+  auto& lan_id = known_lan_ids_[bundle->sender_public_key];
+  if (lan_id != bundle->sender_lan_id) {
+    lan_id = bundle->sender_lan_id;
+    ++paired_contacts_generation_;
+  }
   if (pending_paired_contacts_.size() >= kMaxPendingBundles)
     pending_paired_contacts_.erase(pending_paired_contacts_.begin());
   pending_paired_contacts_.push_back({std::move(*bundle), id});
@@ -662,6 +675,7 @@ bool GuiRuntime::SendPairedContactsPayload(const std::string& id,
 
 bool GuiRuntime::SendPairedContactsChallenge(const std::string& id) {
   std::string nonce;
+  uint64_t revision;
   {
     std::lock_guard lock(paired_contacts_mutex_);
     const auto it = paired_contacts_peers_.find(id);
@@ -669,10 +683,12 @@ bool GuiRuntime::SendPairedContactsChallenge(const std::string& id) {
         !it->second.handshake.challenge_outstanding())
       return false;
     nonce = it->second.handshake.challenge_nonce();
+    revision = it->second.exchange_generation;
   }
   const auto payload =
       nlohmann::json{{"type", lan::kPairedContactsChallengeType},
                      {"version", lan::kPairedContactsVersion},
+                     {"revision", revision},
                      {"nonce", nonce}}
           .dump();
   return SendPairedContactsPayload(id, payload);
@@ -693,35 +709,17 @@ bool GuiRuntime::SendPairedContactsResponse(const std::string& id,
   bundle.sender_name = SafeLabel(GetHostName());
   bundle.issued_at = UnixSeconds();
   bundle.nonce = nonce;
-  std::map<std::string, std::string> verified_lan_ids;
+  const auto devices = trusted_devices_->List();
+  bundle.contacts.reserve(devices.size());
   {
-    std::lock_guard lock(controller_trust_mutex_);
-    for (const auto& [_, state] : controller_trust_) {
-      if (state.verified && lan::IsLowerHex(state.verified->device_id, 16))
-        verified_lan_ids[state.verified->public_key] =
-            state.verified->device_id;
+    std::lock_guard lock(paired_contacts_mutex_);
+    for (const auto& device : devices) {
+      if (device.public_key == own_public_key) continue;
+      const auto it = known_lan_ids_.find(device.public_key);
+      const auto& lan_id = it == known_lan_ids_.end() ? device.device_id : it->second;
+      if (!lan::IsLowerHex(lan_id, 16) || lan_id == own_lan_id) continue;
+      bundle.contacts.push_back({lan_id, device.public_key, SafeLabel(device.name), {}, 0});
     }
-  }
-  for (const auto& device : trusted_devices_->List()) {
-    if (device.public_key == own_public_key) continue;
-    std::string lan_id;
-    if (lan::IsLowerHex(device.device_id, 16)) {
-      lan_id = device.device_id;
-    } else if (const auto it = verified_lan_ids.find(device.public_key);
-               it != verified_lan_ids.end()) {
-      // A pairing-info import may carry only the 9-digit cloud id. The proof
-      // exchanged on a live LAN session binds this signing key to its 32-hex
-      // LAN identity, which is what a beacon can be matched against.
-      lan_id = it->second;
-    } else {
-      std::lock_guard lock(paired_contacts_mutex_);
-      if (const auto it = known_lan_ids_.find(device.public_key);
-          it != known_lan_ids_.end())
-        lan_id = it->second;
-    }
-    if (!lan::IsLowerHex(lan_id, 16) || lan_id == own_lan_id) continue;
-    bundle.contacts.push_back(
-        {lan_id, device.public_key, SafeLabel(device.name), {}, 0});
   }
   std::string error;
   const auto payload = lan::BuildSignedPairedContacts(

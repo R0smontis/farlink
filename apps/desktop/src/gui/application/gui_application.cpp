@@ -5164,7 +5164,9 @@ void GuiApplication::BindTrustedDeviceCallbacks(bool gallery_window) {
     if (action == "edit") return;
     try {
       if (copying) {
-        const auto text = trusted_devices_->PairingInfo(client_id_, GetHostName());
+        const auto& pairing_id = lan_ && config_center_->GetConnectionMode() ==
+            ConfigCenter::CONNECTION_MODE::DIRECT_IP ? lan_->identity().id() : client_id_;
+        const auto text = trusted_devices_->PairingInfo(pairing_id, GetHostName());
         if (SDL_SetClipboardText(text.c_str()))
           main->set_trust_copy_notice(message("配对信息已复制。"));
         else set_error("无法访问剪贴板，请重试。");
