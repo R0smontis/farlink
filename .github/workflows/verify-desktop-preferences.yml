@@ -1,0 +1,66 @@
+name: Verify Windows desktop preferences
+on:
+  push:
+    branches: ['ci/desktop-preferences-*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          function Get-Installer($url, $out, $sha) {
+            curl.exe --fail --silent --show-error --location --retry 2 --output $out $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $out).Hash -ne $sha) { throw "Unverified installer $out" }
+          }
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          Get-Installer 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe' $exe 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639'
+          $p = Start-Process $exe -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+          if (Test-Path "$env:ProgramFiles/LLVM/bin/clang-cl.exe") { "$env:ProgramFiles/LLVM/bin" | Out-File -Append $env:GITHUB_PATH }
+          $inno = Join-Path $env:RUNNER_TEMP 'inno-installer.exe'
+          $dest = Join-Path $env:RUNNER_TEMP 'inno'
+          Get-Installer 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' $inno '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          $p = Start-Process $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=$dest" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Build Windows x64
+        shell: pwsh
+        run: |
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y farlink
+          if ($LASTEXITCODE -ne 0) { throw 'Farlink build failed' }
+      - name: Exercise desktop connection preferences
+        shell: pwsh
+        run: |
+          $checks = @('lan_route_test', 'lan_discovery_test', 'windows_autostart_test', 'paired_contacts_test')
+          xmake b -y @checks
+          if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
+          foreach ($check in $checks) {
+            & "./build/windows/x64/release/$check.exe"
+            if ($LASTEXITCODE -ne 0) { throw "$check failed" }
+          }
+      - name: Package candidate
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'candidate'
+          New-Item -ItemType Directory $out | Out-Null
+          ./apps/desktop/scripts/windows/build_setup.ps1 -Version 1.7.7-prefs.6 -BuildDir build/windows/x64/release -Iscc $env:FARLINK_ISCC -OutputDir $out
+          if (!(Test-Path "$out/farlink-windows-x64-1.7.7-prefs.6-setup.exe")) { throw 'Missing setup' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-windows-x64-preferences
+          path: ${{ runner.temp }}/candidate/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
