@@ -49,6 +49,7 @@ class NetTrafficStatsCache {
   void Store(const MiniRtcNetTrafficStats& stats) {
     {
       std::lock_guard lock(text_mutex_);
+      UpdateInteractiveVideoLimit(stats.video_inbound_stats, stats.rtt_ms);
       local_endpoint_.assign(stats.local_endpoint,
           strnlen(stats.local_endpoint, sizeof(stats.local_endpoint)));
       remote_endpoint_.assign(stats.remote_endpoint,
@@ -99,6 +100,10 @@ class NetTrafficStatsCache {
     return stats;
   }
 
+  int InteractiveVideoLongEdge() const {
+    return interactive_video_long_edge_.load(std::memory_order_relaxed);
+  }
+
   uint32_t DataOutboundBitrate() const {
     return data_outbound_stats_.bitrate.load(std::memory_order_relaxed);
   }
@@ -138,6 +143,9 @@ class NetTrafficStatsCache {
     Store(MiniRtcNetTrafficStats{});
     {
       std::lock_guard lock(text_mutex_);
+      previous_video_packets_ = 0;
+      lossy_reports_ = healthy_reports_ = 0;
+      interactive_video_long_edge_.store(0, std::memory_order_relaxed);
       codecs_ = {};
     }
     ResetLatency();
@@ -146,6 +154,33 @@ class NetTrafficStatsCache {
   }
 
  private:
+  // One observation per transport report (~1 s). Require enough video packets
+  // to distinguish sustained loss from one missing packet on an idle desktop.
+  // A square wire bound caps the long edge on landscape and portrait hosts.
+  void UpdateInteractiveVideoLimit(const MiniRtcInboundStats& video, double rtt_ms) {
+    const uint32_t packets = video.rtp_packet_count - previous_video_packets_;
+    previous_video_packets_ = video.rtp_packet_count;
+    const float loss = video.loss_rate;
+    const bool active = video.bitrate > 0 && packets >= 16 && loss >= 0 && loss <= 1;
+    const bool lossy = active && (loss >= 0.05f || (loss >= 0.02f && rtt_ms >= 150));
+    lossy_reports_ = lossy ? lossy_reports_ + 1 : 0;
+    healthy_reports_ = active && loss < 0.01f ? healthy_reports_ + 1 : 0;
+    if (lossy_reports_ == 3) {
+      const int limit = InteractiveVideoLongEdge() == 0 ? 1920 : 1280;
+      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
+      lossy_reports_ = 0;
+    } else if (healthy_reports_ == 15) {
+      const int limit = InteractiveVideoLongEdge() == 1280 ? 1920 : 0;
+      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
+      healthy_reports_ = 0;
+    }
+  }
+
+  uint32_t previous_video_packets_ = 0;  // report state under text_mutex_
+  int lossy_reports_ = 0;
+  int healthy_reports_ = 0;
+  std::atomic<int> interactive_video_long_edge_{0};
+
   struct InboundStats {
     void Store(const MiniRtcInboundStats& stats) {
       bitrate.store(stats.bitrate, std::memory_order_relaxed);

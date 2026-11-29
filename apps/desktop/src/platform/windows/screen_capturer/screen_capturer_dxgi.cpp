@@ -1,6 +1,8 @@
 #include "screen_capturer_dxgi.h"
 
 #include <display_stream_id.h>
+#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +16,7 @@
 #include "dxgi_nv12_frames.h"
 #include "libyuv.h"
 #include "rd_log.h"
+#include "scrgb_normalizer.h"
 #include "windows_thread_dpi.h"
 #include "../virtual_display/usbmmidd_virtual_display.h"
 
@@ -93,6 +96,7 @@ int ScreenCapturerDxgi::Destroy() {
   outputs_.clear();
   display_info_list_.clear();
   display_slots_.Reset();
+  scrgb_normalizer_.reset();
   d3d_context_.Reset();
   d3d_device_.Reset();
   if (nv12_frame_) {
@@ -296,6 +300,11 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   }
   d3d_context_ = std::move(output_context);
   d3d_device_ = std::move(output_device);
+  // The normalizer is bound to the capture device, which is recreated with
+  // the duplication.
+  scrgb_normalizer_.reset();
+  color_state_ = DisplayColorState{};
+  next_color_query_tick_ = 0;
 
   Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
   hr = outputs_[monitor_index]->QueryInterface(
@@ -306,16 +315,52 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   }
 
   duplication_.Reset();
-  hr = output1->DuplicateOutput(d3d_device_.Get(), duplication_.GetAddressOf());
-  if (FAILED(hr)) {
-    LOG_ERROR("DXGI: DuplicateOutput failed, hr={}", (int)hr);
-    return false;
+  bool fp16_requested = false;
+  if (!fp16_duplication_disabled_) {
+    // DuplicateOutput1 can return the FP16 scRGB desktop that HDR and
+    // Advanced Color compose. The legacy call converts it to clipped BGRA8
+    // first, which is the washed-out HDR output this path avoids.
+    Microsoft::WRL::ComPtr<IDXGIOutput5> output5;
+    if (SUCCEEDED(outputs_[monitor_index]->QueryInterface(
+            IID_PPV_ARGS(output5.GetAddressOf())))) {
+      const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                     DXGI_FORMAT_B8G8R8A8_UNORM};
+      hr = output5->DuplicateOutput1(
+          d3d_device_.Get(), 0, ARRAYSIZE(formats), formats,
+          duplication_.GetAddressOf());
+      if (SUCCEEDED(hr)) {
+        fp16_requested = true;
+      } else {
+        LOG_WARN(
+            "DXGI: DuplicateOutput1 failed (hr={}); using 8-bit "
+            "DuplicateOutput",
+            (int)hr);
+        duplication_.Reset();
+      }
+    }
+  }
+  if (!duplication_) {
+    hr =
+        output1->DuplicateOutput(d3d_device_.Get(), duplication_.GetAddressOf());
+    if (FAILED(hr)) {
+      LOG_ERROR("DXGI: DuplicateOutput failed, hr={}", (int)hr);
+      return false;
+    }
   }
 
   staging_.Reset();
   DXGI_OUTDUPL_DESC desc{};
   duplication_->GetDesc(&desc);
   rotation_ = desc.Rotation;
+  const bool fp16_desktop =
+      desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  color_state_ = QueryDisplayColorState(outputs_[monitor_index].Get());
+  next_color_query_tick_ = GetTickCount64() + 1000;
+  if (color_state_.hdr10 && !fp16_desktop) {
+    LOG_WARN(
+        "DXGI: HDR output captured as 8-bit BGRA; the FP16 desktop is "
+        "unavailable and highlights will clip");
+  }
 #if USE_CUDA
   if (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED) {
     DXGI_ADAPTER_DESC adapter{};
@@ -332,9 +377,14 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   SharedDxgiCursorState().BeginOutput(
       display_info_list_[monitor_index].handle, software_cursor_output_);
   last_logged_cursor_embedding_ = -1;
-  LOG_INFO("DXGI: duplication ready, monitor={}, rotation={}, adapter='{}'",
-           monitor_index, static_cast<int>(rotation_),
-           WideToUtf8(adapter_desc.Description));
+  LOG_INFO(
+      "DXGI: duplication ready, monitor={}, rotation={}, adapter='{}', "
+      "requested_fp16={}, desktop_format={}, hdr10={}, "
+      "sdr_white_level={}",
+      monitor_index, static_cast<int>(rotation_),
+      WideToUtf8(adapter_desc.Description), fp16_requested,
+      static_cast<int>(desc.ModeDesc.Format), color_state_.hdr10,
+      color_state_.sdr_white_level);
   return true;
 }
 
@@ -373,6 +423,45 @@ bool ScreenCapturerDxgi::StageTexture(ID3D11Texture2D* texture) {
   }
   d3d_context_->CopyResource(staging_.Get(), texture);
   return true;
+}
+
+void ScreenCapturerDxgi::RefreshDisplayColorState(int monitor_index) {
+  const ULONGLONG now = GetTickCount64();
+  if (now < next_color_query_tick_) return;
+  next_color_query_tick_ = now + 1000;
+  if (monitor_index < 0 ||
+      monitor_index >= static_cast<int>(outputs_.size()) ||
+      !outputs_[monitor_index]) {
+    return;
+  }
+  const auto state = QueryDisplayColorState(outputs_[monitor_index].Get());
+  if (!state.queried) return;
+  if (state.hdr10 != color_state_.hdr10 ||
+      state.sdr_white_level != color_state_.sdr_white_level ||
+      state.color_space != color_state_.color_space) {
+    LOG_INFO(
+        "DXGI: output color changed, monitor={}, hdr10={}, color_space={}, "
+        "sdr_white_level={}",
+        monitor_index, state.hdr10, static_cast<int>(state.color_space),
+        state.sdr_white_level);
+  }
+  color_state_ = state;
+}
+
+ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
+    int monitor_index, ID3D11Texture2D* source) {
+  if (!source || !d3d_device_) return nullptr;
+  RefreshDisplayColorState(monitor_index);
+  if (!scrgb_normalizer_) {
+    scrgb_normalizer_ = std::make_unique<ScRgbNormalizer>(d3d_device_.Get());
+  }
+  // Only a confirmed HDR10 output enables the white-level scale and the
+  // HDR-only highlight shoulder. An output that IDXGIOutput6 cannot describe
+  // keeps the plain sRGB transfer rather than guessing at HDR.
+  const bool hdr10 = color_state_.queried && color_state_.hdr10;
+  const auto plan =
+      PlanSdrNormalization(true, hdr10, color_state_.sdr_white_level);
+  return scrgb_normalizer_->Convert(source, plan);
 }
 
 bool ScreenCapturerDxgi::ConvertFrame(int frame_monitor, const FrameCursor& cursor,
@@ -629,13 +718,52 @@ void ScreenCapturerDxgi::CaptureLoop() {
       continue;
     }
 
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> desktop_bgra = acquired_tex;
+    D3D11_TEXTURE2D_DESC acquired_desc{};
+    acquired_tex->GetDesc(&acquired_desc);
+    if (acquired_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      auto* normalized = NormalizeScRgbFrame(frame_monitor, acquired_tex.Get());
+      if (!normalized) {
+        if (!logged_fp16_failure_) {
+          LOG_WARN(
+              "DXGI: HDR scRGB normalization failed; re-duplicating with "
+              "8-bit BGRA");
+          logged_fp16_failure_ = true;
+        }
+        // The legacy conversion clips HDR, but it is the OS-supported
+        // fallback and keeps the session alive with valid 8-bit frames.
+        fp16_duplication_disabled_ = true;
+        cached_frame_valid = false;
+        ReleaseAcquiredFrame();
+        ReleaseDuplication();
+        next_topology_check = std::chrono::steady_clock::now();
+        continue;
+      }
+      desktop_bgra = normalized;
+    } else if (acquired_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      if (!logged_unexpected_format_) {
+        LOG_WARN(
+            "DXGI: unsupported desktop format {}; re-duplicating with "
+            "8-bit BGRA",
+            static_cast<int>(acquired_desc.Format));
+        logged_unexpected_format_ = true;
+      }
+      cached_frame_valid = false;
+      ReleaseAcquiredFrame();
+      ReleaseDuplication();
+      next_topology_check = std::chrono::steady_clock::now();
+      continue;
+    }
+
     const auto cursor = read_cursor();
     cached_gpu.Reset();
-    if (!cursor.draw && gpu_frames_) cached_gpu = gpu_frames_->Convert(acquired_tex.Get());
+    if (!cursor.draw && gpu_frames_)
+      cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
     bool cursor_embedded = cursor.already_embedded;
     const bool converted = cached_gpu ||
-        (StageTexture(acquired_tex.Get()) &&
-         ConvertFrame(frame_monitor, cursor, &cursor_embedded, cursor_compositor));
+        (StageTexture(desktop_bgra.Get()) &&
+         ConvertFrame(frame_monitor, cursor, &cursor_embedded,
+                      cursor_compositor));
 
     const std::string stream_id = MakeDisplayStreamId(frame_monitor);
     cached_generation = duplication_generation_;

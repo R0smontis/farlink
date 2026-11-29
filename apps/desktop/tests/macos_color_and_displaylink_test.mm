@@ -14,6 +14,12 @@
 //           targetPresentationTimestamp, auto-pauses after a sustained idle,
 //           wakes on unpause(), and cleanly invalidates + joins across 20
 //           rapid attach/detach stress cycles with no leaked threads.
+//   part 3  Native titlebar watch button: the production
+//           FarlinkTitlebarControlView from the same translation unit is
+//           instantiated with a real NSWindow, its labels are checked across
+//           control/watch/read-only states, and the actual NSButton action
+//           is invoked to prove the AppKit callback reaches the toggle
+//           handler (including the disabled --view-only case).
 //
 // The production renderer translation unit is compiled into this test
 // binary directly so the driver under test is the exact code the app runs;
@@ -24,6 +30,8 @@
 // Not part of the default build. Run on an Apple Silicon macOS host:
 //   xmake build macos_color_and_displaylink_test && \
 //   xmake run macos_color_and_displaylink_test
+// The native titlebar check alone needs no Metal device:
+//   xmake run macos_color_and_displaylink_test --titlebar-watch-only
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -54,6 +62,18 @@
 #include <mach/mach.h>
 
 #include "spdlog/spdlog.h"
+
+// Production titlebar accessory is private to metal_video_renderer.mm. The
+// harness links that exact translation unit into this binary, so only the
+// surface it drives is declared here.
+@interface FarlinkTitlebarControlView : NSView
+@property(nonatomic, copy) void (^toggleHandler)(CGFloat anchorX);
+@property(nonatomic, copy) void (^watchToggleHandler)(void);
+@property(nonatomic) BOOL menuActive;
+@property(nonatomic) BOOL watchMode;
+@property(nonatomic) BOOL watchEnabled;
+- (instancetype)initWithWindow:(NSWindow*)window;
+@end
 
 namespace crossdesk {
 
@@ -627,6 +647,83 @@ int RunDisplayLinkTests() {
   return 0;
 }
 
+void RunTitlebarWatchTests() {
+  std::printf("part 3: native titlebar watch button\n");
+  @autoreleasepool {
+    if (NSApp == nil) {
+      [NSApplication sharedApplication];
+      [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+      [NSApp finishLaunching];
+    }
+    NSWindow* window = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(200, 200, 420, 80)
+                  styleMask:NSWindowStyleMaskTitled
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    window.releasedWhenClosed = NO;
+    FarlinkTitlebarControlView* view =
+        [[FarlinkTitlebarControlView alloc] initWithWindow:window];
+    [window.contentView addSubview:view];
+
+    __block int watch_clicks = 0;
+    __block int control_clicks = 0;
+    view.watchToggleHandler = ^{ ++watch_clicks; };
+    view.toggleHandler = ^(CGFloat anchor_x) {
+      (void)anchor_x;
+      ++control_clicks;
+    };
+    view.watchEnabled = YES;
+    view.watchMode = NO;
+
+    NSButton* watch_button = nil;
+    NSButton* control_button = nil;
+    for (NSView* subview in view.subviews) {
+      if (![subview isKindOfClass:NSButton.class]) continue;
+      NSButton* button = (NSButton*)subview;
+      if ([button.title containsString:@"观看模式"] ||
+          [button.title containsString:@"返回控制"] ||
+          [button.title containsString:@"只读"]) {
+        watch_button = button;
+      }
+      if ([button.title containsString:@"控制中心"]) control_button = button;
+    }
+    Check(control_button != nil,
+          "native titlebar still carries the control-center button");
+    Check(watch_button != nil, "native titlebar carries a watch button");
+    if (watch_button == nil) {
+      [window close];
+      return;
+    }
+    Check([watch_button.title containsString:@"观看模式"],
+          "control state labels the native button 观看模式");
+
+    [watch_button performClick:nil];
+    Check(watch_clicks == 1,
+          "actual NSButton action invokes the watch toggle handler once");
+    [control_button performClick:nil];
+    Check(control_clicks == 1,
+          "actual NSButton action still opens the control center");
+
+    view.watchMode = YES;
+    Check([watch_button.title containsString:@"返回控制"],
+          "watch state labels the native button 返回控制");
+    view.watchEnabled = NO;
+    Check([watch_button.title containsString:@"只读"],
+          "permanent view-only lock labels the native button 只读");
+    Check(!watch_button.enabled,
+          "permanent view-only lock disables the native button");
+    [watch_button performClick:nil];
+    Check(watch_clicks == 1,
+          "locked native button never invokes the watch toggle handler");
+
+    view.watchEnabled = YES;
+    view.watchMode = NO;
+    Check([watch_button.title containsString:@"观看模式"],
+          "leaving watch restores the 观看模式 label");
+    [window close];
+  }
+}
+
 void TestRendererBurstAdmission() {
   using Renderer = crossdesk::MacMetalVideoRenderer;
   using crossdesk::VideoLatencyStats;
@@ -652,15 +749,25 @@ void TestRendererBurstAdmission() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   @autoreleasepool {
     std::printf("macos_color_and_displaylink_test\n");
+    if (argc > 1 && std::strcmp(argv[1], "--titlebar-watch-only") == 0) {
+      RunTitlebarWatchTests();
+      if (g_failures == 0) {
+        std::printf("RESULT: all checks passed\n");
+      } else {
+        std::printf("RESULT: %d check(s) failed\n", g_failures);
+      }
+      return g_failures == 0 ? 0 : 1;
+    }
     Gpu gpu;
     if (!SetupGpu(gpu)) return 1;
     std::printf("  PASS shader compiles with zero errors on %s\n",
                 gpu.device.name.UTF8String);
     RunColorTests(gpu);
     RunDisplayLinkTests();
+    RunTitlebarWatchTests();
     TestRendererBurstAdmission();
     if (g_failures == 0) {
       std::printf("RESULT: all checks passed\n");

@@ -191,6 +191,10 @@ struct RemoteSession {
   // Explicit view-only intent also excludes this session from gallery group input.
   // A background gallery preview alone does not impose that restriction.
   std::atomic<bool> watch_only_{false};
+  // --view-only is a launch-time restriction: unlike the in-session watch
+  // toggle it can never be lifted by the UI, so control admission stays denied
+  // for the whole session.
+  std::atomic<bool> view_only_locked_{false};
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;

@@ -66,6 +66,12 @@ public:
   bool EnsureAttached();
   void SetTitlebarControlCenterCallback(std::function<void(float anchor_x)> callback);
   void SetTitlebarControlCenterActive(bool active);
+  // Native (macOS) titlebar watch toggle. |watching| is true only in watch
+  // mode: it drives the label (返回控制 while watching, 观看模式 while
+  // controlling), while the enabled flag carries the permanent --view-only
+  // restriction.
+  void SetTitlebarWatchToggleCallback(std::function<void()> callback);
+  void SetTitlebarWatchState(bool watching, bool enabled);
   void UpdateViewingTransform();
   bool NeedsRedraw() const;
 

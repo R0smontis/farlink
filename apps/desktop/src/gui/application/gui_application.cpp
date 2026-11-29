@@ -2568,22 +2568,39 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_toggle_mouse_control([this, &view] {
     const auto& props = view.session;
-    if (!props->connection_established_) {
+    if (!props->connection_established_ || props->view_only_locked_ ||
+        ui_->releasing_input) {
       return;
     }
-    const bool watch = props->control_mouse_;
-    // Deliver outstanding key/button releases while this session still owns input.
-    if (controlled_remote_id_ == props->remote_id_ || !gallery_group_control_id_.empty())
+    const bool enter_watch = props->control_mouse_;
+    // Admission ordering is the whole safety contract here. Returning from
+    // watch opens the gate first so the flush below can actually leave the
+    // machine; entering watch keeps it open until every held key/button has
+    // been released. watch_only_ is the last thing closed, never the first.
+    if (!enter_watch)
+      props->watch_only_.store(false, std::memory_order_release);
+    // ReleaseControl stops native capture and joins its sender before reading
+    // the held state, so queued, relative and group input cannot land after
+    // the final release. It stays conditional so toggling a background stream
+    // never steals the active window's input session.
+    if (controlled_remote_id_ == props->remote_id_ ||
+        !gallery_group_control_id_.empty()) {
       ReleaseControl(true);
-    props->watch_only_ = watch;
-    props->control_mouse_ = !watch;
-    props->enable_mouse_control_ = !watch;
-    if (watch) {
+    }
+    props->watch_only_.store(enter_watch, std::memory_order_release);
+    props->control_mouse_ = !enter_watch;
+    props->enable_mouse_control_ = !enter_watch;
+    if (enter_watch) {
       props->clipboard_allowed_ = false;
       ui_->file_browsers.erase(props->remote_id_);
     }
-    view.window->set_mouse_control_enabled(!watch);
-    SetStreamKeyboardFocus(view, !watch);
+    view.window->set_mouse_control_enabled(!enter_watch);
+    view.presenter.SetTitlebarWatchState(enter_watch,
+                                         !props->view_only_locked_);
+    // The control center and fullscreen flyouts close before invoking the
+    // toggle, so a return to control re-arms this stream immediately instead
+    // of waiting for the next focus tick.
+    SetStreamKeyboardFocus(view, !enter_watch);
   });
 #ifdef __APPLE__
   stream->on_release_pointer([this] {
@@ -4192,6 +4209,7 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_control_hand_cursor_supported(SupportsControlHandCursor(ui_->main->window()));
   RegisterFontAwesome(stream->window());
   ui_localization::ApplyStreamWindowStrings(stream, localization_language_index_);
+  stream->set_watch_mode_locked(view.session->view_only_locked_);
   stream->set_displays(view.display_model);
   stream->set_remote_resolutions(view.resolution_model);
   stream->set_stats_rows(view.stats_model);
@@ -4240,6 +4258,14 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
           (*handle)->invoke_toggle_control_center_at(anchor_x);
         }
       });
+  view.presenter.SetTitlebarWatchToggleCallback(
+      [weak = slint::ComponentWeakHandle(stream)] {
+        if (auto handle = weak.lock()) {
+          (*handle)->invoke_toggle_watch_mode();
+        }
+      });
+  view.presenter.SetTitlebarWatchState(!view.session->control_mouse_,
+                                       !view.session->view_only_locked_);
   view.session->SetVideoRenderer(view.renderer);
   if (stream->get_custom_titlebar()) view.normal_size.height += kWaylandTitlebarLogicalHeight;
   if (auto saved = config_center_->GetStreamWindowSize(view.session->device_preference_key_))
@@ -4348,6 +4374,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
               ? localization::receiving_screen[localization_language_index_]
               : std::string{}));
   stream->set_mouse_control_enabled(props->control_mouse_);
+  stream->set_watch_mode_locked(props->view_only_locked_);
+  view.presenter.SetTitlebarWatchState(!props->control_mouse_,
+                                       !props->view_only_locked_);
   stream->set_keyboard_shortcut_index(
       config_center_->GetKeyboardShortcutMode(props->device_preference_key_));
 #ifdef __APPLE__
@@ -4689,11 +4718,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     if (have_local_time) {
       std::strftime(clock_text, sizeof(clock_text), "%H:%M:%S", &local_tm);
     }
-    const char* transport = "UDP RELAY";
-    if (mode == MiniRtcTraversalP2P &&
-        status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-      transport = "UDP LAN";
-    }
     std::string resolution_short;
     {
       std::lock_guard lock(props->video_frame_mutex_);
@@ -4717,7 +4741,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
 
     std::vector<std::string> parts;
     if (stream->get_overlay_show_clock()) parts.emplace_back(clock_text);
-    if (stream->get_overlay_show_transport()) parts.emplace_back(transport);
+    if (stream->get_overlay_show_transport()) parts.emplace_back(connection_mode_text);
     if (stream->get_overlay_show_fps()) parts.emplace_back(std::to_string(props->fps_) + " fps");
     if (stream->get_overlay_show_bitrate()) parts.emplace_back(FormatBitrate(net.total_inbound_stats.bitrate));
     if (stream->get_overlay_show_rtt()) parts.emplace_back(connection_latency);
@@ -8231,13 +8255,17 @@ void GuiApplication::SyncGallery() {
               ? gallery::PreviewResolution{}
               : ui_->gallery_focus == id ? gallery_viewport
                                         : gallery_preview_viewport;
-          const auto resolution = props->preview_resolution_.Update(
-              wall.stream_settings.Resolution(
-                  props->wall_managed_, wall_viewport,
-                  stream_visible ? gallery::PreviewResolution::Viewport(
-                      view->window->get_video_area_width(), view->window->get_video_area_height(),
-                      view->window->window().scale_factor()) : gallery::PreviewResolution{}),
-              now, needs_sync);
+          gallery::PreviewResolution desired;
+          if (props->wall_managed_) {
+            desired = wall.stream_settings.Resolution(true, wall_viewport,
+                stream_visible ? gallery::PreviewResolution::Viewport(
+                    view->window->get_video_area_width(), view->window->get_video_area_height(),
+                    view->window->window().scale_factor()) : gallery::PreviewResolution{});
+          } else if (stream_needs_video && config_center_->VideoGapCompensationEnabled()) {
+            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge();
+            desired = {limit, limit};
+          }
+          const auto resolution = props->preview_resolution_.Update(desired, now, needs_sync);
           demand.version = 2;
           demand.width = resolution.width;
           demand.height = resolution.height;

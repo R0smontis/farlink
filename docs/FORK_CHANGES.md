@@ -24,6 +24,9 @@ The bundled media library `deps/submodules/minirtc` is itself a modified version
 
 - Controllers and compatible hosts negotiate Smart, Controller or Host Mouse while the stream runs. Relative clicks preserve the host cursor position.
 - The control center offers a live receive-side stall compensation switch, per-device Windows/macOS keyboard settings, a lockable network overlay, and a local zoom and pan mode with remote input disabled.
+- With stall compensation enabled, interactive desktop sessions on a capable host also reduce the encoded long edge to 1920 then 1280 pixels after sustained video loss. Fifteen healthy reports restore one step. The desktop keeps its display mode.
+- The watch button in the session title bar and beside the fullscreen control switches input mode without reconnecting. The network overlay shows the negotiated direct or relayed connection mode.
+- Windows DXGI and WGC capture FP16 scRGB on supported HDR displays and convert to SDR before cursor composition and encoding. The conversion uses the SDR white level of the selected monitor.
 
 ## Stream scheduling and statistics
 

@@ -20,6 +20,7 @@
 #include <input_wire.h>
 #include "localization.h"
 #include "rd_log.h"
+#include "features/input/input_admission.h"
 #include "features/input/key_mapping.h"
 #ifdef _WIN32
 #include "platform/windows/input/windows_input_injector.h"
@@ -111,16 +112,29 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
       : action.type == ControlType::keyboard
           ? action.k.flag == KeyFlag::key_up : action.ks.pressed_count == 0;
   const auto available = [](const auto& props) {
-    return props && props->peer_ && !props->closing_ &&
-           !props->watch_only_ &&
-           props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
+    return props && SessionAcceptsRemoteInput(
+                        props->peer_ != nullptr, props->closing_.load(),
+                        props->watch_only_.load() ||
+                            props->view_only_locked_.load(),
+                        props->connection_status_.load() ==
+                            MiniRtcConnectionStatus::MiniRtcConnectionConnected);
   };
   std::shared_lock lock(remote_sessions_mutex_);
   const auto source = remote_sessions_.find(target_id);
   // A lost leader must stop new input, but its followers still need key/button
-  // releases before group control is cleared by the UI.
+  // releases before group control is cleared by the UI. A click or key edge
+  // additionally requires the source session to still own control; releases
+  // stay exempt so an already closing transition cannot strand a held input.
   if (!releasing &&
-      (source == remote_sessions_.end() || !available(source->second)))
+      (source == remote_sessions_.end() || !source->second ||
+       !SessionAcceptsControlInput(
+           source->second->peer_ != nullptr,
+           source->second->closing_.load(),
+           source->second->watch_only_.load() ||
+               source->second->view_only_locked_.load(),
+           source->second->connection_status_.load() ==
+               MiniRtcConnectionStatus::MiniRtcConnectionConnected,
+           source->second->control_mouse_)))
     return;
   const bool wheel = mouse && (action.m.flag == MouseFlag::wheel_vertical ||
                                action.m.flag == MouseFlag::wheel_horizontal);

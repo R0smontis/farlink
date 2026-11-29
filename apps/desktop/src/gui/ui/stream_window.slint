@@ -460,6 +460,15 @@ export component StreamWindow inherits Window {
     in property <[string]> displays;
     in-out property <int> selected-display: 0;
     in property <bool> mouse-control-enabled: true;
+    // True for a --view-only launch: the session stays read-only for its
+    // lifetime, so the watch toggle must not offer a way back to control.
+    in property <bool> watch-mode-locked: false;
+    private property <string> watch-toggle-label:
+        root.watch-mode-locked ? "只读"
+        : root.mouse-control-enabled ? "观看模式" : "返回控制";
+    private property <string> watch-toggle-glyph:
+        root.watch-mode-locked ? "\u{f023}"
+        : root.mouse-control-enabled ? "\u{f06e}" : "\u{f8cc}";
     in property <float> frame-aspect: 1;
     private property <float> view-zoom: 1;
     private property <length> view-pan-x;
@@ -698,7 +707,6 @@ export component StreamWindow inherits Window {
             root.cc-sub3 = 0;
         }
     }
-
     // Fullscreen floating ball state (visible ONLY in fullscreen mode).
     private property <length> ball-size: 38px;
     private property <bool> ball-docked-right: true;
@@ -725,6 +733,17 @@ export component StreamWindow inherits Window {
             ? video.width - root.ball-size + (root.ball-idle ? 16px : -10px)
             : (root.ball-idle ? -16px : 10px);
     private property <length> ball-y: clamp(root.ball-pos-y, 12px, max(12px, video.height - root.ball-size - 12px));
+
+    // Fullscreen watch toggle next to the floating ball. It stays reachable
+    // while the ball idles off the edge and never overlaps the ball itself.
+    private property <length> watch-pill-width: 86px;
+    private property <length> watch-pill-height: 28px;
+    private property <length> watch-pill-x: root.ball-docked-right
+        ? root.ball-x - root.watch-pill-width - 8px
+        : root.ball-x + root.ball-size + 8px;
+    private property <length> watch-pill-y:
+        clamp(root.ball-y + (root.ball-size - root.watch-pill-height) / 2,
+              12px, max(12px, video.height - root.watch-pill-height - 12px));
 
     // Network overlay drag/resize state.
     private property <bool> overlay-dragging: false;
@@ -846,6 +865,25 @@ export component StreamWindow inherits Window {
         root.cc-submenu = -1;
         root.cc-sub3 = 0;
     }
+    // Every visible watch toggle closes local menus first. A return to
+    // control can then re-arm the stream inside the same callback instead of
+    // waiting for local input to clear on the next tick.
+    public function toggle-watch-mode() {
+        // --view-only is a permanent launch restriction. Guard the shared
+        // entry point as well as the visible buttons so a native/programmatic
+        // invocation cannot lift it.
+        if !root.watch-mode-locked {
+            root.close-control-menus();
+            root.toggle-mouse-control();
+            // Slint-backed keyboard capture (Wayland) only forwards while the
+            // video FocusScope has focus. Returning to control must re-arm it
+            // now; entering watch leaves the focus alone because input
+            // admission is already closed in the callback above.
+            if root.mouse-control-enabled && !root.modal-visible {
+                input-focus.focus();
+            }
+        }
+    }
 
     // The cross-OS keyboard rows are only offered for a live Windows<->macOS
     // pair with control. When support goes away (platform change, disconnect,
@@ -961,7 +999,13 @@ export component StreamWindow inherits Window {
         }
     }
     changed mouse-control-enabled => {
-        if !root.mouse-control-enabled { root.cancel-remote-pointer(); }
+        if !root.mouse-control-enabled {
+            root.cancel-remote-pointer();
+            // A handoff to a local/native cursor must not survive the switch:
+            // stale approach state would otherwise suppress the first move
+            // after returning to control.
+            root.clear-control-handoff();
+        }
         root.reset-view();
     }
     changed modal-visible => {
@@ -1002,6 +1046,11 @@ export component StreamWindow inherits Window {
         let over-ball = root.fullscreen-enabled
             && pointer-x >= root.ball-x && pointer-x <= root.ball-x + root.ball-size
             && pointer-y >= root.ball-y && pointer-y <= root.ball-y + root.ball-size;
+        let over-watch = root.fullscreen-enabled
+            && pointer-x >= root.watch-pill-x
+            && pointer-x <= root.watch-pill-x + root.watch-pill-width
+            && pointer-y >= root.watch-pill-y
+            && pointer-y <= root.watch-pill-y + root.watch-pill-height;
         // The overlay is a local control surface only while it is editable (or
         // mid drag/resize, so native events keep routing to the drag). When
         // locked it must not swallow video gestures.
@@ -1015,7 +1064,7 @@ export component StreamWindow inherits Window {
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
-        return over-ball || over-overlay || over-file-panel;
+        return over-ball || over-watch || over-overlay || over-file-panel;
     }
 
     // Current display label for row 0 ("显示屏 1 (Built-in Retina Display)")
@@ -1044,7 +1093,7 @@ export component StreamWindow inherits Window {
 
             Text {
                 x: 12px;
-                width: max(0px, topbar-cc-btn.x - 20px);
+                width: max(0px, topbar-watch-btn.x - 20px);
                 height: parent.height;
                 text: root.session-title;
                 color: root.window-active ? CcTheme.text : CcTheme.muted;
@@ -1052,11 +1101,54 @@ export component StreamWindow inherits Window {
                 vertical-alignment: center; overflow: elide;
             }
             if root.custom-titlebar: TouchArea {
-                x: 0px; width: max(0px, topbar-cc-btn.x - 4px); height: parent.height;
+                x: 0px; width: max(0px, topbar-watch-btn.x - 4px); height: parent.height;
                 property <int> phase: self.pressed ? 1 : 0;
                 changed phase => { root.stream-title-drag(phase, self.mouse-x, self.mouse-y); }
                 moved => { if self.pressed { root.stream-title-drag(2, self.mouse-x, self.mouse-y); } }
                 double-clicked => { root.toggle-maximize-stream-window(); }
+            }
+
+            // Direct watch/control toggle. The same mode also lives under
+            // 窗口, but a streaming session must not require opening two menus
+            // to stop sending input to the remote machine.
+            topbar-watch-btn := Rectangle {
+                x: topbar-cc-btn.x - self.width - 6px;
+                y: (parent.height - self.height) / 2;
+                width: 86px; height: 24px;
+                border-radius: 6px;
+                background: !root.mouse-control-enabled && !root.watch-mode-locked ? CcTheme.active
+                    : !root.watch-mode-locked && topbar-watch-touch.has-hover ? CcTheme.hover : transparent;
+                opacity: root.watch-mode-locked ? 0.45 : 1;
+                accessible-role: button;
+                accessible-label: root.watch-toggle-label;
+                accessible-enabled: !root.watch-mode-locked;
+                accessible-action-default => {
+                    if !root.watch-mode-locked { root.toggle-watch-mode(); }
+                }
+                Text {
+                    x: 8px; width: 14px; height: parent.height;
+                    text: root.watch-toggle-glyph;
+                    font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 11px;
+                    color: CcTheme.icon;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                Text {
+                    x: 25px; width: parent.width - 31px; height: parent.height;
+                    text: root.watch-toggle-label;
+                    font-size: 12px; font-weight: 500; color: CcTheme.text;
+                    vertical-alignment: center;
+                }
+                topbar-watch-touch := TouchArea {
+                    // Stay interactive while locked so a click cannot fall
+                    // through to the titlebar drag or the video underneath.
+                    mouse-cursor: root.watch-mode-locked ? MouseCursor.default : MouseCursor.pointer;
+                    clicked => {
+                        if !root.watch-mode-locked {
+                            root.toggle-watch-mode();
+                        }
+                    }
+                    scroll-event(event) => { accept }
+                }
             }
 
             // "控制中心" button sitting inside the window topbar (reference image #1:
@@ -1440,6 +1532,58 @@ export component StreamWindow inherits Window {
                     }
                 }
 
+                // Fullscreen watch/control toggle, docked beside the ball.
+                if root.fullscreen-enabled && !root.fullscreen-transitioning: Rectangle {
+                    x: root.watch-pill-x;
+                    y: root.watch-pill-y;
+                    width: root.watch-pill-width;
+                    height: root.watch-pill-height;
+                    border-radius: root.watch-pill-height / 2;
+                    background: !root.mouse-control-enabled && !root.watch-mode-locked
+                        ? #fffffffa
+                        : !root.watch-mode-locked && watch-pill-touch.has-hover
+                            ? #ffffffff : #fffffff0;
+                    border-width: 1px;
+                    border-color: #00000022;
+                    opacity: root.watch-mode-locked ? 0.5 : (root.ball-idle ? 0.55 : 0.96);
+                    drop-shadow-blur: 10px;
+                    drop-shadow-offset-y: 3px;
+                    drop-shadow-color: #00000033;
+                    z: 12;
+                    animate x, opacity { duration: 150ms; easing: ease-out; }
+                    accessible-role: button;
+                    accessible-label: root.watch-toggle-label;
+                    accessible-enabled: !root.watch-mode-locked;
+                    accessible-action-default => {
+                        if !root.watch-mode-locked { root.toggle-watch-mode(); }
+                    }
+
+                    Text {
+                        x: 10px; width: 14px; height: parent.height;
+                        text: root.watch-toggle-glyph;
+                        font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 11px;
+                        color: CcTheme.icon;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    Text {
+                        x: 30px; width: parent.width - 36px; height: parent.height;
+                        text: root.watch-toggle-label;
+                        font-size: 12px; font-weight: 500; color: CcTheme.text;
+                        vertical-alignment: center;
+                    }
+                    watch-pill-touch := TouchArea {
+                        // Consume clicks even while locked: falling through
+                        // would press the game under a read-only session.
+                        mouse-cursor: root.watch-mode-locked ? MouseCursor.default : MouseCursor.pointer;
+                        clicked => {
+                            if !root.watch-mode-locked {
+                                root.toggle-watch-mode();
+                            }
+                        }
+                        scroll-event(event) => { accept }
+                    }
+                }
+
                 // Click-away backdrop for control center menu.
                 if root.control-center-open: TouchArea {
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -1706,8 +1850,10 @@ export component StreamWindow inherits Window {
                         padding: 6px; spacing: 0px;
                         CcSubItem {
                             label: "观看模式";
+                            hint: root.watch-mode-locked ? "只读" : "";
                             checked: !root.mouse-control-enabled;
-                            activated => { root.toggle-mouse-control(); root.close-control-menus(); }
+                            enabled: !root.watch-mode-locked;
+                            activated => { root.toggle-watch-mode(); }
                         }
                         if !root.mouse-control-enabled: CcSubItem {
                             label: "放大";
@@ -2327,7 +2473,7 @@ export component StreamWindow inherits Window {
                             }
                             CcSectionTitle { label: "显示栏目"; }
                             CcSubItem { label: "时间 (HH:MM:SS)"; checked: root.overlay-show-clock; activated => { root.overlay-show-clock = !root.overlay-show-clock; root.save-network-overlay-config(); } }
-                            CcSubItem { label: "传输通道 (UDP LAN / RELAY)"; checked: root.overlay-show-transport; activated => { root.overlay-show-transport = !root.overlay-show-transport; root.save-network-overlay-config(); } }
+                            CcSubItem { label: "传输通道"; checked: root.overlay-show-transport; activated => { root.overlay-show-transport = !root.overlay-show-transport; root.save-network-overlay-config(); } }
                             CcSubItem { label: "帧率 (fps)"; checked: root.overlay-show-fps; activated => { root.overlay-show-fps = !root.overlay-show-fps; root.save-network-overlay-config(); } }
                             CcSubItem { label: "实时码率 (Mbps)"; checked: root.overlay-show-bitrate; activated => { root.overlay-show-bitrate = !root.overlay-show-bitrate; root.save-network-overlay-config(); } }
                             CcSubItem { label: "网络延时 (RTT)"; checked: root.overlay-show-rtt; activated => { root.overlay-show-rtt = !root.overlay-show-rtt; root.save-network-overlay-config(); } }

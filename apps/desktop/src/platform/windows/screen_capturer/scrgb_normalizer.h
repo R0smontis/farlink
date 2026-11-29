@@ -1,0 +1,316 @@
+/*
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef CROSSDESK_SCRGB_NORMALIZER_H_
+#define CROSSDESK_SCRGB_NORMALIZER_H_
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <d3dcommon.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+#include "hdr_color.h"
+#include "rd_log.h"
+
+namespace crossdesk {
+namespace hdr_detail {
+
+using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR,
+                                      const D3D_SHADER_MACRO*, ID3DInclude*,
+                                      LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**,
+                                      ID3DBlob**);
+
+// The compiler DLL is only needed on HDR desktops, so avoid an import-time
+// dependency. The module stays loaded for the process because the captured
+// function pointer must remain valid.
+inline D3DCompileFn LoadD3DCompile() {
+  static const D3DCompileFn compile = []() -> D3DCompileFn {
+    const HMODULE module = LoadLibraryExW(
+        L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return nullptr;
+    return reinterpret_cast<D3DCompileFn>(GetProcAddress(module, "D3DCompile"));
+  }();
+  return compile;
+}
+
+constexpr char kVertexShaderSource[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+)";
+
+// scRGB (linear BT.709) to sRGB BGRA8. SDR white sits at inverse_sdr_white
+// below 1.0 on HDR outputs; on display-referred Advanced Color SDR outputs the
+// scale is unity.
+//
+// Confirmed HDR output additionally enables a continuous shoulder above 0.75
+// normalized max RGB. HDR games place diffuse white and highlights above SDR
+// white, so hard clipping would collapse distinct bright detail into 255.
+// The shoulder scales RGB together to preserve hue, is monotonic, and is
+// bounded below 1.0 so brighter finite peaks remain ordered instead of all
+// hitting the same endpoint. Tradeoff: SDR white in HDR mode maps near 240/255
+// rather than 255 to create highlight headroom, and this is a display-agnostic
+// normalization, not mastering-metadata-aware tone mapping. Advanced Color
+// SDR keeps the plain sRGB transfer with normal clipping.
+constexpr char kPixelShaderSource[] = R"(
+Texture2D<float4> source : register(t0);
+cbuffer Params : register(b0) {
+  float inverse_sdr_white;
+  float highlight_rolloff;
+  float2 padding;
+};
+static const float knee = 0.75;
+float4 main(float4 position : SV_Position) : SV_Target {
+  float3 rgb =
+      max(source.Load(int3(position.xy, 0)).rgb * inverse_sdr_white,
+          float3(0.0, 0.0, 0.0));
+  if (highlight_rolloff > 0.5) {
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    if (peak > knee) {
+      float over = peak - knee;
+      float mapped = knee + (1.0 - knee) * over / (over + (1.0 - knee));
+      rgb *= mapped / peak;
+    }
+  }
+  rgb = saturate(rgb);
+  float3 low = rgb * 12.92;
+  float3 high = 1.055 * pow(rgb, 1.0 / 2.4) - 0.055;
+  return float4(lerp(high, low, step(rgb, 0.0031308)), 1.0);
+}
+)";
+
+struct ShaderConstants {
+  float inverse_sdr_white;
+  float highlight_rolloff;
+  float padding[2];
+};
+static_assert(sizeof(ShaderConstants) == 16, "constant buffer layout");
+
+}  // namespace hdr_detail
+
+// Converts an FP16 scRGB frame to an SDR BGRA8 texture on the capture device.
+// The returned texture stays valid until the next Convert() call and is owned
+// by this object. Both inputs and output are the same size.
+class ScRgbNormalizer {
+ public:
+  explicit ScRgbNormalizer(ID3D11Device* device) : device_(device) {
+    if (device_) device_->GetImmediateContext(context_.GetAddressOf());
+  }
+
+  ScRgbNormalizer(const ScRgbNormalizer&) = delete;
+  ScRgbNormalizer& operator=(const ScRgbNormalizer&) = delete;
+
+  bool Initialize() {
+    if (failed_) return false;
+    if (initialized_) return true;
+    if (!device_ || !context_) return false;
+    compile_ = hdr_detail::LoadD3DCompile();
+    if (!compile_) {
+      Disable("d3dcompiler_47.dll is unavailable");
+      return false;
+    }
+    Microsoft::WRL::ComPtr<ID3DBlob> vertex_code;
+    Microsoft::WRL::ComPtr<ID3DBlob> pixel_code;
+    if (!Compile(hdr_detail::kVertexShaderSource, "main", "vs_4_0",
+                 vertex_code.GetAddressOf()) ||
+        !Compile(hdr_detail::kPixelShaderSource, "main", "ps_4_0",
+                 pixel_code.GetAddressOf())) {
+      Disable("shader compilation failed");
+      return false;
+    }
+    if (FAILED(device_->CreateVertexShader(
+            vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(),
+            nullptr, vertex_shader_.GetAddressOf())) ||
+        FAILED(device_->CreatePixelShader(
+            pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(),
+            nullptr, pixel_shader_.GetAddressOf()))) {
+      Disable("shader creation failed");
+      return false;
+    }
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = sizeof(hdr_detail::ShaderConstants);
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device_->CreateBuffer(&desc, nullptr,
+                                     constants_.GetAddressOf()))) {
+      Disable("constant buffer creation failed");
+      return false;
+    }
+    initialized_ = true;
+    return true;
+  }
+
+  bool available() const { return initialized_; }
+
+  ID3D11Texture2D* Convert(ID3D11Texture2D* source,
+                           const SdrNormalization& normalization) {
+    if (!source || !normalization.normalize || !Initialize()) return nullptr;
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        desc.SampleDesc.Count != 1) {
+      return nullptr;
+    }
+    if (!EnsureTarget(desc.Width, desc.Height) || !EnsureSource(source)) {
+      return nullptr;
+    }
+
+    hdr_detail::ShaderConstants constants{};
+    constants.inverse_sdr_white =
+        1.0f / (normalization.sdr_white_scale > 0.0f
+                    ? normalization.sdr_white_scale
+                    : 1.0f);
+    constants.highlight_rolloff =
+        normalization.highlight_rolloff ? 1.0f : 0.0f;
+    context_->UpdateSubresource(constants_.Get(), 0, nullptr, &constants, 0, 0);
+
+    const D3D11_VIEWPORT viewport{
+        0.0f, 0.0f, static_cast<float>(desc.Width),
+        static_cast<float>(desc.Height), 0.0f, 1.0f};
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+    context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
+    context_->PSSetShaderResources(0, 1, source_view_.GetAddressOf());
+    context_->RSSetViewports(1, &viewport);
+    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+    context_->Draw(3, 0);
+
+    // Release the source binding before the duplicate/recreated desktop
+    // texture and the encoder-visible target can be reused. Dropping the
+    // view also releases a frame-pool surface as soon as its copy is done.
+    ID3D11ShaderResourceView* no_srv = nullptr;
+    context_->PSSetShaderResources(0, 1, &no_srv);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    context_->VSSetShader(nullptr, nullptr, 0);
+    context_->PSSetShader(nullptr, nullptr, 0);
+    source_view_.Reset();
+    return target_.Get();
+  }
+
+ private:
+  bool Compile(const char* source, const char* entry, const char* target,
+               ID3DBlob** blob) {
+    Microsoft::WRL::ComPtr<ID3DBlob> errors;
+    const HRESULT result = compile_(
+        source, std::strlen(source), nullptr, nullptr, nullptr, entry, target,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob, errors.GetAddressOf());
+    if (FAILED(result)) {
+      std::string message("no compiler output");
+      if (errors) {
+        message.assign(
+            static_cast<const char*>(errors->GetBufferPointer()),
+            errors->GetBufferSize());
+      }
+      LOG_WARN("HDR: {} shader compilation failed ({:#x}): {}", target,
+               static_cast<unsigned>(result), message);
+      return false;
+    }
+    return true;
+  }
+
+  bool EnsureTarget(UINT width, UINT height) {
+    if (target_ && target_width_ == width && target_height_ == height) {
+      return true;
+    }
+    target_.Reset();
+    rtv_.Reset();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr,
+                                        target_.GetAddressOf())) ||
+        FAILED(device_->CreateRenderTargetView(target_.Get(), nullptr,
+                                               rtv_.GetAddressOf()))) {
+      Disable("BGRA render target creation failed");
+      return false;
+    }
+    target_width_ = width;
+    target_height_ = height;
+    return true;
+  }
+
+  bool EnsureSource(ID3D11Texture2D* source) {
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    // Frame-pool surfaces may lack D3D11_BIND_SHADER_RESOURCE even though
+    // they can be copied. Only try a direct view when the resource declares
+    // support, and remember a failed attempt so the copy path is stable.
+    if (!copy_only_ && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+      if (SUCCEEDED(device_->CreateShaderResourceView(
+              source, nullptr, source_view_.ReleaseAndGetAddressOf()))) {
+        return true;
+      }
+      copy_only_ = true;
+    }
+
+    D3D11_TEXTURE2D_DESC existing{};
+    if (source_copy_) source_copy_->GetDesc(&existing);
+    if (!source_copy_ || existing.Width != desc.Width ||
+        existing.Height != desc.Height || existing.Format != desc.Format) {
+      source_copy_.Reset();
+      copy_view_.Reset();
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      desc.CPUAccessFlags = 0;
+      desc.MiscFlags = 0;
+      if (FAILED(device_->CreateTexture2D(&desc, nullptr,
+                                          source_copy_.GetAddressOf()))) {
+        Disable("FP16 copy texture creation failed");
+        return false;
+      }
+      if (FAILED(device_->CreateShaderResourceView(
+              source_copy_.Get(), nullptr, copy_view_.GetAddressOf()))) {
+        Disable("FP16 copy shader resource view creation failed");
+        return false;
+      }
+    }
+    context_->CopyResource(source_copy_.Get(), source);
+    source_view_ = copy_view_;
+    return true;
+  }
+
+  void Disable(const char* reason) {
+    if (!failed_) LOG_WARN("HDR: scRGB normalization unavailable: {}", reason);
+    failed_ = true;
+  }
+
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> target_;
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
+  // View for the current draw only; releasing it drops any frame-pool
+  // surface reference immediately.
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> source_view_;
+  // WGC frame-pool surfaces can reject shader-resource views; render from a
+  // private copy in that case and cache the copy's view.
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> source_copy_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copy_view_;
+  UINT target_width_ = 0;
+  UINT target_height_ = 0;
+  hdr_detail::D3DCompileFn compile_ = nullptr;
+  bool initialized_ = false;
+  bool failed_ = false;
+  bool copy_only_ = false;
+};
+
+}  // namespace crossdesk
+
+#endif  // CROSSDESK_SCRGB_NORMALIZER_H_

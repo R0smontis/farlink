@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "display_color_state.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
 #include "stable_display_slots.h"
@@ -28,6 +29,7 @@ namespace crossdesk {
 
 class CursorFrameCompositor;
 class DxgiNv12Frames;
+class ScRgbNormalizer;
 
 class ScreenCapturerDxgi : public ScreenCapturer {
  public:
@@ -67,6 +69,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool CreateDuplicationForMonitor(int monitor_index);
   void CaptureLoop();
   bool StageTexture(ID3D11Texture2D* texture);
+  ID3D11Texture2D* NormalizeScRgbFrame(int monitor_index,
+                                       ID3D11Texture2D* source);
+  void RefreshDisplayColorState(int monitor_index);
   bool ConvertFrame(int frame_monitor, const FrameCursor& cursor,
                     bool* cursor_embedded, CursorFrameCompositor& compositor);
   void ReleaseDuplication();
@@ -84,6 +89,17 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool frame_acquired_ = false;  // Guarded by switch_mutex_ while capturing.
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
   std::unique_ptr<DxgiNv12Frames> gpu_frames_;
+  // The capture device owns this pass; reset it whenever that device changes.
+  std::unique_ptr<ScRgbNormalizer> scrgb_normalizer_;
+  // Per-output active color mode. HDR can change while the output stays
+  // selected, so this is refreshed while FP16 frames arrive.
+  DisplayColorState color_state_;
+  ULONGLONG next_color_query_tick_ = 0;
+  // Once the FP16 path fails, ask DXGI for its 8-bit conversion instead of
+  // corrupting or dropping every frame. A new capturer instance retries.
+  bool fp16_duplication_disabled_ = false;
+  bool logged_unexpected_format_ = false;
+  bool logged_fp16_failure_ = false;
   DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
   uint64_t duplication_generation_ = 0;
   bool software_cursor_output_ = false;

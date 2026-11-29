@@ -335,6 +335,28 @@ void SlintVideoPresenter::SetTitlebarControlCenterActive(bool active) {
 #endif
 }
 
+void SlintVideoPresenter::SetTitlebarWatchToggleCallback(
+    std::function<void()> callback) {
+#if defined(__APPLE__)
+  if (auto* metal = dynamic_cast<MacMetalVideoRenderer*>(impl_->renderer.get())) {
+    metal->SetTitlebarWatchToggleCallback(std::move(callback));
+  }
+#else
+  (void)callback;
+#endif
+}
+
+void SlintVideoPresenter::SetTitlebarWatchState(bool watching, bool enabled) {
+#if defined(__APPLE__)
+  if (auto* metal = dynamic_cast<MacMetalVideoRenderer*>(impl_->renderer.get())) {
+    metal->SetTitlebarWatchState(watching, enabled);
+  }
+#else
+  (void)watching;
+  (void)enabled;
+#endif
+}
+
 void SlintVideoPresenter::UpdateViewingTransform() {
   if (!impl_->stream) return;
 #if defined(__APPLE__)

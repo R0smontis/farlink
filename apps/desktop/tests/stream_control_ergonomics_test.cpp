@@ -17,6 +17,7 @@
  */
 
 #include "features/settings/bitrate_cap_preset.h"
+#include "features/input/input_admission.h"
 #include "features/input/stream_hotkey_matcher.h"
 
 #include <iostream>
@@ -24,6 +25,8 @@
 namespace {
 
 using crossdesk::BitrateCapPreset;
+using crossdesk::SessionAcceptsControlInput;
+using crossdesk::SessionAcceptsRemoteInput;
 using crossdesk::StreamHotkey;
 using crossdesk::StreamHotkeyMatcher;
 
@@ -280,6 +283,36 @@ void TestDisplayCycling() {
          "negative index stays unchanged");
 }
 
+void TestInputAdmission() {
+  // A session accepts wire input only with a live peer and no read-only lock.
+  Expect(SessionAcceptsRemoteInput(true, false, false, true),
+         "live, controllable session admits remote input");
+  Expect(!SessionAcceptsRemoteInput(false, false, false, true),
+         "missing peer denies remote input");
+  Expect(!SessionAcceptsRemoteInput(true, true, false, true),
+         "closing session denies remote input");
+  Expect(!SessionAcceptsRemoteInput(true, false, true, true),
+         "watch-only session denies remote input");
+  Expect(!SessionAcceptsRemoteInput(true, false, false, false),
+         "disconnected session denies remote input");
+
+  // Non-release events additionally require the source to own control.
+  // Followers are intentionally excluded from this stricter check so group
+  // control keeps working when a follower's own control_mouse_ is false.
+  Expect(SessionAcceptsControlInput(true, false, false, true, true),
+         "controlling source admits non-release input");
+  Expect(!SessionAcceptsControlInput(true, false, false, true, false),
+         "source without control denies non-release input");
+  Expect(!SessionAcceptsControlInput(true, false, true, true, true),
+         "watch-only source denies non-release input even if control_mouse_ is stale");
+  Expect(!SessionAcceptsControlInput(false, false, false, true, true),
+         "peer loss denies non-release input");
+  Expect(!SessionAcceptsControlInput(true, true, false, true, true),
+         "closing source denies non-release input");
+  Expect(!SessionAcceptsControlInput(true, false, false, false, true),
+         "disconnected source denies non-release input");
+}
+
 void TestFullChordSequence() {
   // A realistic sequence: modifiers down, chord fires, key-up swallowed via
   // the contract, modifiers released cleanly; a second chord then fires
@@ -316,6 +349,7 @@ int main() {
   TestSwallowTracking();
   TestPrimingCancellation();
   TestDisplayCycling();
+  TestInputAdmission();
   TestFullChordSequence();
 
   if (failures == 0) {

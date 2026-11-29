@@ -318,6 +318,7 @@ function setup_targets()
         add_deps("minirtc")
         add_packages("spdlog")
         add_includedirs("apps/desktop/src/gui",
+            "deps/submodules/minirtc/src/api",
             "deps/submodules/minirtc/src/common",
             "deps/submodules/minirtc/src/qos",
             "deps/submodules/minirtc/src/transport")
@@ -958,6 +959,20 @@ function setup_targets()
         set_default(false)
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/windows_unattended_policy_test.cpp")
+
+    -- Pure policy vectors run on every desktop host; the Windows branch also
+    -- builds a headless WARP device and drives the production ScRgbNormalizer.
+    target("windows_hdr_color_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src/screen_capturer")
+        add_files("apps/desktop/tests/windows_hdr_color_test.cpp")
+        if is_os("windows") then
+            add_deps("rd_log")
+            add_includedirs("apps/desktop/src/platform/windows/screen_capturer",
+                "apps/desktop/src/log")
+            add_syslinks("d3d11")
+        end
 
     target("windows_mouse_controller_safety_test")
         set_kind("binary")

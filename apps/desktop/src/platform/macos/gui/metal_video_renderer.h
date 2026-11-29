@@ -62,6 +62,9 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   bool IsAttached() const;
   void SetTitlebarControlCenterCallback(std::function<void(float anchor_x)> callback);
   void SetTitlebarControlCenterActive(bool active);
+  void SetTitlebarWatchToggleCallback(std::function<void()> callback);
+  // |watching| is true only in watch mode; the button then reads 返回控制.
+  void SetTitlebarWatchState(bool watching, bool enabled);
   void SetViewingTransform(float zoom, float pan_x, float pan_y);
 
   // Cheap main-thread geometry check used by the UI frame timer. New decoded

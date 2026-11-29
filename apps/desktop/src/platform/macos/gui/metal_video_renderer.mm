@@ -58,7 +58,10 @@
 
 @interface FarlinkTitlebarControlView : NSView
 @property(nonatomic, copy) void (^toggleHandler)(CGFloat anchorX);
+@property(nonatomic, copy) void (^watchToggleHandler)(void);
 @property(nonatomic) BOOL menuActive;
+@property(nonatomic) BOOL watchMode;
+@property(nonatomic) BOOL watchEnabled;
 - (instancetype)initWithWindow:(NSWindow*)window;
 @end
 
@@ -311,19 +314,49 @@
 @implementation FarlinkTitlebarControlView {
   __weak NSWindow* _streamWindow;
   NSButton* _button;
+  NSButton* _watchButton;
   NSTrackingArea* _trackingArea;
+  NSTrackingArea* _watchTrackingArea;
   BOOL _hovered;
+  BOOL _watchHovered;
 }
 
 - (instancetype)initWithWindow:(NSWindow*)window {
-  self = [super initWithFrame:NSMakeRect(0.0, 0.0, 96.0, 28.0)];
+  self = [super initWithFrame:NSMakeRect(0.0, 0.0, 186.0, 28.0)];
   if (self != nil) {
     _streamWindow = window;
-    _button = [[NSButton alloc] initWithFrame:NSMakeRect(6.0, 2.0, 82.0, 24.0)];
+    _watchEnabled = YES;
+    const BOOL fullscreen =
+        (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+
+    _watchButton = [[NSButton alloc] initWithFrame:NSMakeRect(4.0, 2.0, 86.0, 24.0)];
+    _watchButton.bordered = NO;
+    _watchButton.wantsLayer = YES;
+    _watchButton.layer.cornerRadius = 6.0;
+    _watchButton.layer.cornerCurve = kCACornerCurveContinuous;
+    _watchButton.hidden = fullscreen;
+    _watchButton.target = self;
+    _watchButton.action = @selector(handleWatchClick:);
+    if (@available(macOS 11.0, *)) {
+      NSImageSymbolConfiguration* cfg =
+          [NSImageSymbolConfiguration configurationWithPointSize:12.0
+                                                          weight:NSFontWeightMedium];
+      NSImage* img = [NSImage imageWithSystemSymbolName:@"eye"
+                               accessibilityDescription:@"观看模式"];
+      img = [img imageWithSymbolConfiguration:cfg];
+      _watchButton.image = img;
+      _watchButton.imagePosition = NSImageLeading;
+      _watchButton.imageHugsTitle = YES;
+    }
+    _watchButton.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    [self addSubview:_watchButton];
+
+    _button = [[NSButton alloc] initWithFrame:NSMakeRect(96.0, 2.0, 82.0, 24.0)];
     _button.bordered = NO;
     _button.wantsLayer = YES;
     _button.layer.cornerRadius = 6.0;
-    _button.hidden = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    _button.layer.cornerCurve = kCACornerCurveContinuous;
+    _button.hidden = fullscreen;
     NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(fullscreenChanged:)
                name:NSWindowDidEnterFullScreenNotification object:window];
@@ -331,7 +364,6 @@
                name:NSWindowWillExitFullScreenNotification object:window];
     [nc addObserver:self selector:@selector(fullscreenChanged:)
                name:NSWindowDidExitFullScreenNotification object:window];
-    _button.layer.cornerCurve = kCACornerCurveContinuous;
     _button.target = self;
     _button.action = @selector(handleClick:);
     if (@available(macOS 11.0, *)) {
@@ -349,17 +381,34 @@
     _button.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     _button.contentTintColor = [NSColor colorWithWhite:0.12 alpha:1.0];
     [self addSubview:_button];
+
+    [self updateWatchTitle];
     [self updateButtonVisual];
-    [self sizeButtonToFit];
+    [self sizeButtonsToFit];
   }
   return self;
 }
 
-- (void)sizeButtonToFit {
+- (void)sizeButtonsToFit {
   [_button sizeToFit];
-  const CGFloat w = std::max<CGFloat>(78.0, ceil(_button.frame.size.width) + 16.0);
-  _button.frame = NSMakeRect(4.0, 2.0, w, 24.0);
-  [self setFrameSize:NSMakeSize(w + 12.0, 28.0)];
+  const CGFloat menu_width =
+      std::max<CGFloat>(78.0, ceil(_button.frame.size.width) + 16.0);
+  _button.frame = NSMakeRect(_watchButton.frame.origin.x +
+                                 _watchButton.frame.size.width + 6.0,
+                             2.0, menu_width, 24.0);
+  [self setFrameSize:NSMakeSize(NSMaxX(_button.frame) + 8.0, 28.0)];
+}
+
+- (void)updateWatchTitle {
+  if (!_watchEnabled) {
+    _watchButton.title = @" 只读";
+  } else {
+    _watchButton.title = _watchMode ? @" 返回控制" : @" 观看模式";
+  }
+  _watchButton.enabled = _watchEnabled;
+  _watchButton.contentTintColor = _watchEnabled
+      ? [NSColor colorWithWhite:0.12 alpha:1.0]
+      : [NSColor colorWithWhite:0.45 alpha:1.0];
 }
 
 - (void)updateTrackingAreas {
@@ -367,23 +416,34 @@
   if (_trackingArea != nil) {
     [self removeTrackingArea:_trackingArea];
   }
+  if (_watchTrackingArea != nil) {
+    [self removeTrackingArea:_watchTrackingArea];
+  }
   _trackingArea = [[NSTrackingArea alloc]
       initWithRect:_button.frame
            options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
              owner:self
           userInfo:nil];
   [self addTrackingArea:_trackingArea];
+  _watchTrackingArea = [[NSTrackingArea alloc]
+      initWithRect:_watchButton.frame
+           options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
+             owner:self
+          userInfo:nil];
+  [self addTrackingArea:_watchTrackingArea];
 }
 
 - (void)mouseEntered:(NSEvent*)event {
-  (void)event;
-  _hovered = YES;
+  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+  _hovered = NSPointInRect(point, _button.frame);
+  _watchHovered = NSPointInRect(point, _watchButton.frame);
   [self updateButtonVisual];
 }
 
 - (void)mouseExited:(NSEvent*)event {
-  (void)event;
-  _hovered = NO;
+  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+  if (!NSPointInRect(point, _button.frame)) _hovered = NO;
+  if (!NSPointInRect(point, _watchButton.frame)) _watchHovered = NO;
   [self updateButtonVisual];
 }
 
@@ -393,16 +453,39 @@
   [self updateButtonVisual];
 }
 
-- (void)updateButtonVisual {
-  if (_menuActive) {
-    _button.layer.backgroundColor =
+- (void)setWatchMode:(BOOL)mode {
+  if (_watchMode == mode) return;
+  _watchMode = mode;
+  [self updateWatchTitle];
+  [self updateButtonVisual];
+}
+
+- (void)setWatchEnabled:(BOOL)enabled {
+  if (_watchEnabled == enabled) return;
+  _watchEnabled = enabled;
+  [self updateWatchTitle];
+  [self updateButtonVisual];
+}
+
+- (void)applyFillTo:(NSButton*)button
+             active:(BOOL)active
+             hovered:(BOOL)hovered {
+  if (active) {
+    button.layer.backgroundColor =
         [NSColor colorWithWhite:0.0 alpha:0.12].CGColor;
-  } else if (_hovered) {
-    _button.layer.backgroundColor =
+  } else if (hovered) {
+    button.layer.backgroundColor =
         [NSColor colorWithWhite:0.0 alpha:0.07].CGColor;
   } else {
-    _button.layer.backgroundColor = NSColor.clearColor.CGColor;
+    button.layer.backgroundColor = NSColor.clearColor.CGColor;
   }
+}
+
+- (void)updateButtonVisual {
+  [self applyFillTo:_button active:_menuActive hovered:_hovered];
+  [self applyFillTo:_watchButton
+             active:_watchMode && _watchEnabled
+            hovered:_watchHovered && _watchEnabled];
 }
 
 - (void)handleClick:(id)sender {
@@ -419,6 +502,14 @@
   }
 }
 
+- (void)handleWatchClick:(id)sender {
+  (void)sender;
+  if (!_watchEnabled) return;
+  if (self.watchToggleHandler != nil) {
+    self.watchToggleHandler();
+  }
+}
+
 - (BOOL)mouseDownCanMoveWindow {
   return NO;
 }
@@ -429,6 +520,7 @@
   if (window == nil) return;
   const BOOL fs = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
   _button.hidden = fs;
+  _watchButton.hidden = fs;
 }
 
 - (void)dealloc {
@@ -1093,6 +1185,9 @@ struct MacMetalVideoRenderer::Impl {
   NSTitlebarAccessoryViewController* control_accessory_controller = nil;
   std::function<void(float)> titlebar_control_callback;
   bool titlebar_control_active = false;
+  std::function<void()> titlebar_watch_callback;
+  bool titlebar_watching = false;
+  bool titlebar_watch_enabled = true;
   CAMetalLayer* metal_layer = nil;
   struct DrawableRequest {
     id<CAMetalDrawable> drawable = nil;
@@ -1360,6 +1455,7 @@ struct MacMetalVideoRenderer::Impl {
       title_accessory_controller = nil;
       if (control_accessory_controller != nil) {
         ((FarlinkTitlebarControlView*)control_accessory_controller.view).toggleHandler = nil;
+        ((FarlinkTitlebarControlView*)control_accessory_controller.view).watchToggleHandler = nil;
         if (window != nil) {
           const NSUInteger cidx = [window.titlebarAccessoryViewControllers
               indexOfObjectIdenticalTo:control_accessory_controller];
@@ -2057,10 +2153,17 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     FarlinkTitlebarControlView* control_view =
         [[FarlinkTitlebarControlView alloc] initWithWindow:window];
     control_view.menuActive = impl_->titlebar_control_active ? YES : NO;
+    control_view.watchMode = impl_->titlebar_watching ? YES : NO;
+    control_view.watchEnabled = impl_->titlebar_watch_enabled ? YES : NO;
     Impl* raw_impl = impl_.get();
     control_view.toggleHandler = ^(CGFloat anchorX) {
       if (raw_impl->titlebar_control_callback) {
         raw_impl->titlebar_control_callback(static_cast<float>(anchorX));
+      }
+    };
+    control_view.watchToggleHandler = ^{
+      if (raw_impl->titlebar_watch_callback) {
+        raw_impl->titlebar_watch_callback();
       }
     };
     impl_->control_accessory_controller.view = control_view;
@@ -2132,6 +2235,28 @@ void MacMetalVideoRenderer::SetTitlebarControlCenterActive(bool active) {
       FarlinkTitlebarControlView* view =
           (FarlinkTitlebarControlView*)impl_->control_accessory_controller.view;
       view.menuActive = active ? YES : NO;
+    }
+  }
+}
+
+void MacMetalVideoRenderer::SetTitlebarWatchToggleCallback(
+    std::function<void()> callback) {
+  impl_->titlebar_watch_callback = std::move(callback);
+}
+
+void MacMetalVideoRenderer::SetTitlebarWatchState(bool watching, bool enabled) {
+  if (impl_->titlebar_watching == watching &&
+      impl_->titlebar_watch_enabled == enabled) {
+    return;
+  }
+  impl_->titlebar_watching = watching;
+  impl_->titlebar_watch_enabled = enabled;
+  @autoreleasepool {
+    if (impl_->control_accessory_controller != nil) {
+      FarlinkTitlebarControlView* view =
+          (FarlinkTitlebarControlView*)impl_->control_accessory_controller.view;
+      view.watchMode = watching ? YES : NO;
+      view.watchEnabled = enabled ? YES : NO;
     }
   }
 }

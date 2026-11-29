@@ -8,6 +8,7 @@
 #include "alr_detector.h"
 #include "probe_controller.h"
 #include "runtime/connection_latency.h"
+#include "runtime/net_traffic_stats_cache.h"
 #include "video_encoder_rate_control.h"
 
 namespace {
@@ -95,12 +96,43 @@ void TestRttDisplay() {
   rtt.Update(7, start + 8s);
   Expect(rtt.Get(start + 8s) == 7, "a fresh sample must not reuse the expired window");
 }
+
+void TestInteractiveVideoLimit() {
+  crossdesk::gui_detail::NetTrafficStatsCache link;
+  MiniRtcNetTrafficStats sample{};
+  sample.rtt_ms = 195;
+  auto report = [&](int count, float loss, uint32_t packets = 100) {
+    sample.video_inbound_stats.bitrate = packets * 8000;
+    sample.video_inbound_stats.loss_rate = loss;
+    while (count-- > 0) {
+      sample.video_inbound_stats.rtp_packet_count += packets;
+      link.Store(sample);
+    }
+    return link.InteractiveVideoLongEdge();
+  };
+  Expect(report(2, 0.11f) == 0 && report(1, 0) == 0,
+         "isolated loss must keep the source resolution");
+  Expect(report(3, 0.11f) == 1920 && report(3, 0.11f) == 1280,
+         "continuous loss on a high-RTT path must lower the live video bound");
+  Expect(report(20, 0, 0) == 1280 && report(20, 0, 2) == 1280,
+         "paused and sparse video cannot establish recovery");
+  Expect(report(14, 0) == 1280 && report(1, 0.03f) == 1280 &&
+             report(15, 0) == 1920 && report(15, 0) == 0,
+         "only sustained good delivery restores the original size in steps");
+  sample.rtt_ms = 8;
+  Expect(report(4, 0.03f) == 0 && report(3, 0.10f) == 1920,
+         "a short RTT tolerates modest loss but still reacts to heavy loss");
+  link.Reset();
+  Expect(link.InteractiveVideoLongEdge() == 0 && report(1, 0.10f) == 0,
+         "a reconnected peer must start at its own source resolution");
+}
 }  // namespace
 
 int main() {
   TestCodecWrites();
   TestDirectProbe();
   TestRttDisplay();
+  TestInteractiveVideoLimit();
   if (!failures) std::puts("stream_scheduling_test: all tests passed");
   return failures != 0;
 }

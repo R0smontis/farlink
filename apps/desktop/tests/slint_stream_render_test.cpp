@@ -72,12 +72,27 @@ int main() {
     window.dispatch_pointer_release_event(point(x + dx, y + dy), slint::PointerEventButton::Left);
     tick();
   };
+  // Window-space click (titlebar and fullscreen chrome, not the video area).
+  const auto click_window = [&](float x, float y) {
+    const slint::LogicalPosition p({x, y});
+    window.dispatch_pointer_move_event(p);
+    window.dispatch_pointer_press_event(p, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(p, slint::PointerEventButton::Left);
+    tick();
+  };
   int presses = 0, wheels = 0, keys = 0;
   stream->on_pointer_input([&](auto, auto kind, float, float) {
     if (kind == slint::PointerEventKind::Down) ++presses;
   });
   stream->on_scroll_input([&](float, float, float, float) { ++wheels; });
-  stream->on_key_input([&](auto, bool, bool, bool, bool, bool) { ++keys; });
+  stream->on_key_input([&](auto, bool pressed, bool, bool, bool, bool) {
+    if (pressed) ++keys;
+  });
+  int watch_toggles = 0;
+  stream->on_toggle_mouse_control([&] {
+    ++watch_toggles;
+    stream->set_mouse_control_enabled(!stream->get_mouse_control_enabled());
+  });
   slint::SharedPixelBuffer<slint::Rgb8Pixel> image(64, 32);
   for (int i = 0; i < 64 * 32; ++i)
     image.begin()[i] = i % 64 < 32 ? slint::Rgb8Pixel{240, 0, 0} : slint::Rgb8Pixel{0, 240, 0};
@@ -128,6 +143,101 @@ int main() {
     std::cerr << "Leaving watch mode must restore fit and normal scroll routing\n"; return 1;
   }
 
+  // --- Direct watch toggle: windowed titlebar and fullscreen pill ---
+  // The nested 窗口 → 观看模式 row is easy to miss; the visible toggle must
+  // drive the same callback through real pointer events and close remote
+  // admission for mouse, wheel and keyboard while watching.
+  // Put keyboard focus on the video first, so the keyboard assertion below
+  // proves the watch gate rather than an unfocused FocusScope.
+  window.dispatch_pointer_move_event(point(640, 340));
+  window.dispatch_pointer_press_event(point(640, 340), slint::PointerEventButton::Left);
+  window.dispatch_pointer_release_event(point(640, 340), slint::PointerEventButton::Left);
+  tick();
+  const int presses_before_watch_button = presses;
+  const int wheels_before_watch_button = wheels;
+  click_window(1135, 16);  // titlebar watch button, 86px left of 控制中心
+  if (watch_toggles != 1 || stream->get_mouse_control_enabled()) {
+    std::cerr << "Titlebar watch button did not enter watch mode: toggles="
+              << watch_toggles << " control=" << stream->get_mouse_control_enabled() << '\n';
+    return 1;
+  }
+  window.dispatch_pointer_move_event(point(640, 340));
+  window.dispatch_pointer_press_event(point(640, 340), slint::PointerEventButton::Left);
+  window.dispatch_pointer_release_event(point(640, 340), slint::PointerEventButton::Left);
+  window.dispatch_pointer_scroll_event(point(640, 340), 0, 120);
+  window.dispatch_key_press_event("b");
+  window.dispatch_key_release_event("b");
+  tick();
+  if (presses != presses_before_watch_button || wheels != wheels_before_watch_button ||
+      keys != 0 || stream->get_viewing_transform().zoom <= 1) {
+    std::cerr << "Watch mode leaked video input: remote=" << presses << ','
+              << wheels << ',' << keys << " zoom="
+              << stream->get_viewing_transform().zoom << '\n';
+    return 1;
+  }
+  click_window(1135, 16);
+  if (watch_toggles != 2 || !stream->get_mouse_control_enabled() ||
+      stream->get_viewing_transform().zoom != 1) {
+    std::cerr << "Titlebar watch button did not return to control\n";
+    return 1;
+  }
+  // Click the video again so focus is unambiguous, then prove the keyboard
+  // path is live again and remember the remote-press baseline for the menu.
+  window.dispatch_pointer_move_event(point(640, 340));
+  window.dispatch_pointer_press_event(point(640, 340), slint::PointerEventButton::Left);
+  window.dispatch_pointer_release_event(point(640, 340), slint::PointerEventButton::Left);
+  window.dispatch_key_press_event("c");
+  window.dispatch_key_release_event("c");
+  tick();
+  if (keys != 1) {
+    std::cerr << "Keyboard input did not resume after returning to control\n";
+    return 1;
+  }
+  const int presses_before_mouse_menu = presses;
+  window.dispatch_pointer_scroll_event(point(640, 340), 0, 120);
+  if (wheels != wheels_before_watch_button + 1) {
+    std::cerr << "Remote scroll did not resume after returning to control\n";
+    return 1;
+  }
+
+  stream->set_fullscreen_enabled(true);
+  settle();
+  const int toggles_before_fullscreen = watch_toggles;
+  click_window(1181, 139);  // pill left of the docked ball
+  if (watch_toggles != toggles_before_fullscreen + 1 ||
+      stream->get_mouse_control_enabled()) {
+    std::cerr << "Fullscreen watch pill did not enter watch mode\n";
+    return 1;
+  }
+  const int presses_before_fullscreen_watch = presses;
+  window.dispatch_pointer_press_event(point(640, 360), slint::PointerEventButton::Left);
+  window.dispatch_pointer_release_event(point(640, 360), slint::PointerEventButton::Left);
+  tick();
+  if (presses != presses_before_fullscreen_watch) {
+    std::cerr << "Fullscreen watch mode leaked a video press\n";
+    return 1;
+  }
+  click_window(1181, 139);
+  if (watch_toggles != toggles_before_fullscreen + 2 ||
+      !stream->get_mouse_control_enabled()) {
+    std::cerr << "Fullscreen watch pill did not return to control\n";
+    return 1;
+  }
+  // --view-only locks the pill: it must neither toggle nor pass the click
+  // through to the game underneath.
+  stream->set_watch_mode_locked(true);
+  const int toggles_before_lock = watch_toggles;
+  const int presses_before_lock = presses;
+  click_window(1181, 139);
+  if (watch_toggles != toggles_before_lock || !stream->get_mouse_control_enabled() ||
+      presses != presses_before_lock) {
+    std::cerr << "Locked watch pill toggled or leaked a press\n";
+    return 1;
+  }
+  stream->set_watch_mode_locked(false);
+  stream->set_fullscreen_enabled(false);
+  settle();
+
   // Drive the three radio choices through the same flyouts as a native session.
   std::vector<int> modes;
   stream->on_choose_cursor_mode([&](int mode) { modes.push_back(mode); stream->set_cursor_mode_index(mode); });
@@ -152,7 +262,7 @@ int main() {
   stream->set_mouse_control_enabled(true);
   stream->set_cursor_mode_supported(false);
   click(520, 353);
-  if (modes != std::vector<int>{2, 1, 0} || presses != 1) {
+  if (modes != std::vector<int>{2, 1, 0} || presses != presses_before_mouse_menu) {
     std::cerr << "Mouse menu must select host, controller and smart only while eligible; observed:";
     for (int mode : modes) std::cerr << ' ' << mode;
     std::cerr << ", remote presses=" << presses << '\n'; return 1;
@@ -205,6 +315,6 @@ int main() {
     std::cerr << "Game-mouse notice must clear the moment capture ends\n";
     return 1;
   }
-  std::cout << "Watching gestures, overlay editing and retained-frame rendering passed.\n";
+  std::cout << "Watching gestures, direct watch toggle, overlay editing and retained-frame rendering passed.\n";
   return 0;
 }

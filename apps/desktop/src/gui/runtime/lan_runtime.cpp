@@ -176,6 +176,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     // delivered after ConnectLan returns on this same thread.
     if (lan_view_only_pending_) {
       props->watch_only_ = true;
+      props->view_only_locked_ = true;
       props->control_mouse_ = false;
       props->enable_mouse_control_ = false;
     }

@@ -4,7 +4,9 @@
 
 #include <string>
 
+#include "display_color_state.h"
 #include "rd_log.h"
+#include "scrgb_normalizer.h"
 
 namespace crossdesk {
 
@@ -132,28 +134,66 @@ auto WgcSessionImpl::CreateCaptureItemForMonitor(HMONITOR hmonitor) {
   return item;
 }
 
-HRESULT WgcSessionImpl::CreateMappedTexture(
-    winrt::com_ptr<ID3D11Texture2D> src_texture, unsigned int width,
-    unsigned int height) {
-  D3D11_TEXTURE2D_DESC src_desc;
+HRESULT WgcSessionImpl::CreateMappedTexture(ID3D11Texture2D* src_texture,
+                                            DXGI_FORMAT format,
+                                            unsigned int width,
+                                            unsigned int height) {
+  if (!src_texture || !d3d11_device_) return E_INVALIDARG;
+  D3D11_TEXTURE2D_DESC src_desc{};
   src_texture->GetDesc(&src_desc);
-  D3D11_TEXTURE2D_DESC map_desc;
+  D3D11_TEXTURE2D_DESC map_desc{};
   map_desc.Width = width == 0 ? src_desc.Width : width;
   map_desc.Height = height == 0 ? src_desc.Height : height;
-  map_desc.MipLevels = src_desc.MipLevels;
-  map_desc.ArraySize = src_desc.ArraySize;
-  map_desc.Format = src_desc.Format;
-  map_desc.SampleDesc = src_desc.SampleDesc;
+  map_desc.MipLevels = 1;
+  map_desc.ArraySize = 1;
+  map_desc.Format = format;
+  map_desc.SampleDesc.Count = 1;
   map_desc.Usage = D3D11_USAGE_STAGING;
   map_desc.BindFlags = 0;
   map_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   map_desc.MiscFlags = 0;
+  return d3d11_device_->CreateTexture2D(&map_desc, nullptr,
+                                        d3d11_texture_mapped_.put());
+}
 
-  auto d3dDevice =
-      GetDXGIInterfaceFromObject<ID3D11Device>(d3d11_direct_device_);
+bool WgcSessionImpl::EnsureHdrNormalizerLocked() {
+  if (hdr_capture_disabled_) return false;
+  if (!d3d11_device_) {
+    hdr_capture_disabled_ = true;
+    return false;
+  }
+  if (!scrgb_normalizer_) {
+    scrgb_normalizer_ = std::make_unique<ScRgbNormalizer>(d3d11_device_.get());
+  }
+  if (!scrgb_normalizer_->Initialize()) {
+    hdr_capture_disabled_ = true;
+    scrgb_normalizer_.reset();
+    return false;
+  }
+  return true;
+}
 
-  return d3dDevice->CreateTexture2D(&map_desc, nullptr,
-                                    d3d11_texture_mapped_.put());
+bool WgcSessionImpl::RefreshFrameColorLocked() {
+  const ULONGLONG now = GetTickCount64();
+  if (now < next_color_query_tick_) return false;
+  next_color_query_tick_ = now + 1000;
+  const auto state = QueryDisplayColorState(TargetMonitor());
+  if (!state.queried) return false;
+  display_hdr_ = state.hdr10;
+  sdr_white_level_ = state.sdr_white_level;
+  if (state.hdr10 == pool_hdr_) return false;
+  if (state.hdr10 && !EnsureHdrNormalizerLocked()) return false;
+  pool_hdr_ = state.hdr10;
+  frame_pixel_format_ =
+      pool_hdr_ ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                      R16G16B16A16Float
+                : winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                      B8G8R8A8UIntNormalized;
+  LOG_INFO(
+      "WGC: session {} display color changed, fp16={}, hdr={}, "
+      "sdr_white_level={}",
+      id_, pool_hdr_, display_hdr_, sdr_white_level_);
+  return true;
 }
 
 int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
@@ -169,12 +209,43 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
   try {
     if (!capture_session_) {
       auto current_size = capture_item_.Size();
-      capture_framepool_ =
-          winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
-              CreateFreeThreaded(d3d11_direct_device_,
-                                 winrt::Windows::Graphics::DirectX::
-                                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                 2, current_size);
+      const auto color = QueryDisplayColorState(TargetMonitor());
+      display_hdr_ = color.queried && color.hdr10;
+      sdr_white_level_ = color.sdr_white_level;
+      next_color_query_tick_ = GetTickCount64() + 1000;
+      pool_hdr_ = display_hdr_ && EnsureHdrNormalizerLocked();
+      if (display_hdr_ && !pool_hdr_) {
+        LOG_WARN(
+            "WGC: HDR monitor {} has no scRGB normalization; using 8-bit "
+            "BGRA and accepting highlight clipping",
+            id_);
+      }
+      frame_pixel_format_ =
+          pool_hdr_ ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                          R16G16B16A16Float
+                    : winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                          B8G8R8A8UIntNormalized;
+      try {
+        capture_framepool_ =
+            winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
+                CreateFreeThreaded(d3d11_direct_device_, frame_pixel_format_, 2,
+                                   current_size);
+      } catch (const winrt::hresult_error& error) {
+        if (!pool_hdr_) throw;
+        LOG_WARN(
+            "WGC: FP16 frame pool failed (hr=0x{:08X}); using 8-bit BGRA "
+            "and accepting highlight clipping",
+            static_cast<uint32_t>(error.code().value));
+        pool_hdr_ = false;
+        hdr_capture_disabled_ = true;
+        frame_pixel_format_ =
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                B8G8R8A8UIntNormalized;
+        capture_framepool_ =
+            winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
+                CreateFreeThreaded(d3d11_direct_device_, frame_pixel_format_, 2,
+                                   current_size);
+      }
       capture_session_ = capture_framepool_.CreateCaptureSession(capture_item_);
       capture_frame_size_ = current_size;
       capture_framepool_trigger_ = capture_framepool_.FrameArrived(
@@ -188,8 +259,11 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
     }
 
     capture_session_.IsCursorCaptureEnabled(show_cursor);
-    LOG_INFO("WGC: session {} cursor capture enabled={}", id_,
-             capture_session_.IsCursorCaptureEnabled());
+    LOG_INFO(
+        "WGC: session {} cursor capture enabled={} fp16={} hdr={} "
+        "sdr_white_level={}",
+        id_, capture_session_.IsCursorCaptureEnabled(), pool_hdr_,
+        display_hdr_, sdr_white_level_);
     capture_session_.StartCapture();
     is_running_ = true;
     return 0;
@@ -277,16 +351,24 @@ void WgcSessionImpl::OnFrame(
     const auto frame_size = frame.ContentSize();
     if (frame_size.Width <= 0 || frame_size.Height <= 0) return;
 
+    if (RefreshFrameColorLocked()) {
+      // The current surface belongs to the retired pool format.
+      frame.Close();
+      d3d11_texture_mapped_ = nullptr;
+      capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_, 2,
+                                  frame_size);
+      capture_frame_size_ = frame_size;
+      return;
+    }
+
     if (frame_size.Width != capture_frame_size_.Width ||
         frame_size.Height != capture_frame_size_.Height) {
       // ContentSize already describes the new content, while this surface
       // still belongs to the old pool. Retire it before mapping any pixels.
       frame.Close();
       d3d11_texture_mapped_ = nullptr;
-      capture_framepool_.Recreate(
-          d3d11_direct_device_,
-          winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-          2, frame_size);
+      capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_, 2,
+                                  frame_size);
       capture_frame_size_ = frame_size;
       return;
     }
@@ -295,21 +377,63 @@ void WgcSessionImpl::OnFrame(
         GetDXGIInterfaceFromObject<ID3D11Texture2D>(frame.Surface());
     D3D11_TEXTURE2D_DESC desc{};
     frame_captured->GetDesc(&desc);
+    const bool fp16_frame = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (desc.Width != static_cast<UINT>(frame_size.Width) ||
         desc.Height != static_cast<UINT>(frame_size.Height) ||
-        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        (!fp16_frame && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)) {
       return;
     }
+
+    ID3D11Texture2D* content = frame_captured.get();
+    if (fp16_frame) {
+      if (!EnsureHdrNormalizerLocked()) {
+        LOG_WARN(
+            "WGC: scRGB normalization unavailable; falling back to 8-bit "
+            "BGRA");
+        hdr_capture_disabled_ = true;
+        pool_hdr_ = false;
+        frame_pixel_format_ =
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                B8G8R8A8UIntNormalized;
+        d3d11_texture_mapped_ = nullptr;
+        frame.Close();
+        capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_,
+                                    2, frame_size);
+        capture_frame_size_ = frame_size;
+        return;
+      }
+      const auto plan =
+          PlanSdrNormalization(true, display_hdr_, sdr_white_level_);
+      content = scrgb_normalizer_->Convert(frame_captured.get(), plan);
+      if (!content) {
+        LOG_WARN(
+            "WGC: scRGB normalization failed; falling back to 8-bit BGRA");
+        hdr_capture_disabled_ = true;
+        pool_hdr_ = false;
+        frame_pixel_format_ =
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                B8G8R8A8UIntNormalized;
+        d3d11_texture_mapped_ = nullptr;
+        frame.Close();
+        capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_,
+                                    2, frame_size);
+        capture_frame_size_ = frame_size;
+        return;
+      }
+    }
+
     if (!d3d11_texture_mapped_) {
-      HRESULT tex_hr = CreateMappedTexture(frame_captured);
+      HRESULT tex_hr = CreateMappedTexture(
+          content, DXGI_FORMAT_B8G8R8A8_UNORM,
+          static_cast<unsigned int>(frame_size.Width),
+          static_cast<unsigned int>(frame_size.Height));
       if (FAILED(tex_hr)) {
         ReportFrameFailure(tex_hr);
         return;
       }
     }
 
-    d3d11_device_context_->CopyResource(d3d11_texture_mapped_.get(),
-                                        frame_captured.get());
+    d3d11_device_context_->CopyResource(d3d11_texture_mapped_.get(), content);
 
     D3D11_MAPPED_SUBRESOURCE map_result;
     HRESULT hr = d3d11_device_context_->Map(
@@ -416,9 +540,9 @@ int WgcSessionImpl::InitializeLocked() {
     }
 
     // Set up
-    auto d3d11_device =
+    d3d11_device_ =
         GetDXGIInterfaceFromObject<ID3D11Device>(d3d11_direct_device_);
-    d3d11_device->GetImmediateContext(d3d11_device_context_.put());
+    d3d11_device_->GetImmediateContext(d3d11_device_context_.put());
 
   } catch (const winrt::hresult_error& error) {
     LOG_ERROR("WGC: create capture item failed, hr=0x{:08X}, thread={}",
@@ -442,10 +566,21 @@ void WgcSessionImpl::CleanUp() {
 void WgcSessionImpl::CleanUpLocked() {
   StopLocked();
 
+  scrgb_normalizer_.reset();
   capture_item_ = nullptr;
+  d3d11_texture_mapped_ = nullptr;
   d3d11_device_context_ = nullptr;
+  d3d11_device_ = nullptr;
   d3d11_direct_device_ = nullptr;
   capture_frame_size_ = {};
+  pool_hdr_ = false;
+  display_hdr_ = false;
+  hdr_capture_disabled_ = false;
+  sdr_white_level_ = 0;
+  next_color_query_tick_ = 0;
+  frame_pixel_format_ =
+      winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+          B8G8R8A8UIntNormalized;
   is_initialized_ = false;
   is_paused_ = false;
 }
