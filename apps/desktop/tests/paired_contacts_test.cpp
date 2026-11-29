@@ -6,6 +6,7 @@
 //
 //   xmake build paired_contacts_test && xmake run paired_contacts_test
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/private_file.h"
 #include "network/lan/paired_contacts.h"
 #include "nlohmann/json.hpp"
 #include "runtime/trusted_devices.h"
@@ -59,7 +61,7 @@ struct TempRoot {
             std::to_string(std::chrono::steady_clock::now()
                                .time_since_epoch()
                                .count()));
-    std::filesystem::create_directories(path);
+    crossdesk::private_file::EnsureDirectory(path);
   }
   ~TempRoot() {
     std::error_code error;
@@ -494,7 +496,7 @@ void ManualRecordWins() {
 
 }  // namespace
 
-int main() {
+int main() try {
   ThreePeerExchange();
   OptOutAndRemoval();
   ManualRecordWins();
@@ -504,4 +506,7 @@ int main() {
   }
   std::cout << "paired_contacts_test: ok\n";
   return 0;
+} catch (const std::exception& error) {
+  std::cerr << "paired_contacts_test: " << error.what() << '\n';
+  return 1;
 }
