@@ -25,7 +25,11 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -57,8 +61,13 @@ std::string ReadFile(const std::string& path) {
 
 int main() {
   namespace fs = std::filesystem;
+#ifdef _WIN32
+  const auto process_id = ::_getpid();
+#else
+  const auto process_id = ::getpid();
+#endif
   const fs::path dir = fs::temp_directory_path() /
-      ("farlink_cursor_mode_test_" + std::to_string(::getpid()));
+      ("farlink_cursor_mode_test_" + std::to_string(process_id));
   fs::create_directories(dir);
   const std::string config = (dir / "config.ini").string();
 

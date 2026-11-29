@@ -72,6 +72,112 @@ int ReadStartingBitrate(const CSimpleIniA& ini, const char* section,
   return bps;
 }
 
+std::string TrimAsciiWhitespace(std::string value) {
+  const auto is_space = [](unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           c == '\v';
+  };
+  const auto begin = std::find_if_not(value.begin(), value.end(), is_space);
+  if (begin == value.end()) return {};
+  const auto end = std::find_if_not(value.rbegin(), value.rend(), is_space).base();
+  return std::string(begin, end);
+}
+
+ConfigCenter::NetworkOverlayConfig ClampNetworkOverlayConfig(
+    ConfigCenter::NetworkOverlayConfig config) {
+  config.x_ratio = std::clamp(config.x_ratio, 0.0f, 1.0f);
+  config.y_ratio = std::clamp(config.y_ratio, 0.0f, 1.0f);
+  config.width = std::clamp(config.width, 88, 460);
+  config.height = std::clamp(config.height, 36, 460);
+  config.font_size = std::clamp(config.font_size, 8, 24);
+  config.opacity_percent = std::clamp(config.opacity_percent, 20, 100);
+  config.layout_mode = std::clamp(config.layout_mode, 0, 1);
+  return config;
+}
+
+nlohmann::json NetworkOverlayConfigJson(
+    const ConfigCenter::NetworkOverlayConfig& config) {
+  return {
+      {"x_ratio", config.x_ratio},
+      {"y_ratio", config.y_ratio},
+      {"width", config.width},
+      {"height", config.height},
+      {"font_size", config.font_size},
+      {"opacity_percent", config.opacity_percent},
+      {"layout_mode", config.layout_mode},
+      {"show_clock", config.show_clock},
+      {"show_transport", config.show_transport},
+      {"show_fps", config.show_fps},
+      {"show_bitrate", config.show_bitrate},
+      {"show_rtt", config.show_rtt},
+      {"show_frame_latency", config.show_frame_latency},
+      {"show_loss", config.show_loss},
+      {"show_resolution_tier", config.show_resolution_tier},
+      {"show_codec", config.show_codec},
+      {"show_endpoints", config.show_endpoints},
+      {"editable", config.editable},
+  };
+}
+
+ConfigCenter::NetworkOverlayConfig NetworkOverlayConfigFromJson(
+    const nlohmann::json& saved) {
+  ConfigCenter::NetworkOverlayConfig config{};
+  if (!saved.is_object()) return config;
+  const auto clamp_f = [](double v, float lo, float hi) {
+    return static_cast<float>(
+        std::clamp(v, static_cast<double>(lo), static_cast<double>(hi)));
+  };
+  if (saved.contains("x_ratio") && saved["x_ratio"].is_number())
+    config.x_ratio = clamp_f(saved["x_ratio"].get<double>(), 0.0f, 1.0f);
+  if (saved.contains("y_ratio") && saved["y_ratio"].is_number())
+    config.y_ratio = clamp_f(saved["y_ratio"].get<double>(), 0.0f, 1.0f);
+  if (saved.contains("width") && saved["width"].is_number_integer())
+    config.width = std::clamp(saved["width"].get<int>(), 88, 460);
+  if (saved.contains("height") && saved["height"].is_number_integer())
+    config.height = std::clamp(saved["height"].get<int>(), 36, 460);
+  if (saved.contains("font_size") && saved["font_size"].is_number_integer())
+    config.font_size = std::clamp(saved["font_size"].get<int>(), 8, 24);
+  if (saved.contains("opacity_percent") &&
+      saved["opacity_percent"].is_number_integer())
+    config.opacity_percent =
+        std::clamp(saved["opacity_percent"].get<int>(), 20, 100);
+  if (saved.contains("layout_mode") && saved["layout_mode"].is_number_integer())
+    config.layout_mode = std::clamp(saved["layout_mode"].get<int>(), 0, 1);
+  const auto read_bool = [&saved](const char* key, bool& field) {
+    if (saved.contains(key) && saved[key].is_boolean())
+      field = saved[key].get<bool>();
+  };
+  read_bool("show_clock", config.show_clock);
+  read_bool("show_transport", config.show_transport);
+  read_bool("show_fps", config.show_fps);
+  read_bool("show_bitrate", config.show_bitrate);
+  read_bool("show_rtt", config.show_rtt);
+  read_bool("show_frame_latency", config.show_frame_latency);
+  read_bool("show_loss", config.show_loss);
+  read_bool("show_resolution_tier", config.show_resolution_tier);
+  read_bool("show_codec", config.show_codec);
+  read_bool("show_endpoints", config.show_endpoints);
+  read_bool("editable", config.editable);
+  return config;
+}
+
+nlohmann::json NetworkOverlayPresetsJson(
+    const std::vector<ConfigCenter::NetworkOverlayPreset>& presets) {
+  nlohmann::json payload = nlohmann::json::array();
+  for (const auto& preset : presets) {
+    payload.push_back(
+        {{"name", preset.name}, {"config", NetworkOverlayConfigJson(preset.config)}});
+  }
+  return payload;
+}
+
+bool HasNetworkOverlayPresetName(
+    const std::vector<ConfigCenter::NetworkOverlayPreset>& presets,
+    const std::string& name) {
+  return std::any_of(presets.begin(), presets.end(),
+                     [&name](const auto& preset) { return preset.name == name; });
+}
+
 }  // namespace
 
 ConfigCenter::ConfigCenter(const std::string& config_path)
@@ -93,6 +199,7 @@ int ConfigCenter::Load() {
       // An unreadable existing configuration must not silently disable access
       // restrictions or overwrite the user's settings with default values.
       trusted_devices_only_.store(true);
+      discover_paired_shortcuts_.store(false);
       LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
       return -1;
     }
@@ -114,7 +221,14 @@ int ConfigCenter::Load() {
       ini_->Delete(section_, "enable_desktop_quality_optimization");
   persist_config_migration |=
       ini_->Delete(section_, "enable_minimize_to_tray");
-  persist_config_migration |= ini_->Delete(section_, "silent_autostart");
+  silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
+  prefer_fast_lan_route_ = ini_->GetBoolValue(section_, "prefer_fast_lan_route", true);
+  discover_paired_shortcuts_.store(ini_->GetBoolValue(section_, "discover_paired_shortcuts", true));
+  show_network_overlay_ = ini_->GetBoolValue(section_, "show_network_overlay", false);
+  const long default_bitrate = ini_->GetLongValue(section_, "default_bitrate_mbps", 0);
+  const long default_cursor = ini_->GetLongValue(section_, "default_cursor_mode", 0);
+  default_bitrate_mbps_ = default_bitrate >= 0 && default_bitrate <= 100 ? static_cast<int>(default_bitrate) : 0;
+  default_cursor_mode_ = default_cursor >= 0 && default_cursor <= 2 ? static_cast<int>(default_cursor) : 0;
   // The legacy global flag carries no release identity.
   persist_config_migration |=
       ini_->Delete(section_, "sponsorship_prompt_dismissed");
@@ -310,7 +424,7 @@ int ConfigCenter::Load() {
     for (const auto& [device, value] : bitrate_caps.items()) {
       if (!device.empty() && value.is_number_integer()) {
         const auto bps = value.get<std::int64_t>();
-        if (bps >= 1'000'000 && bps <= 100'000'000 && (bps % 1'000'000) == 0)
+        if (bps >= 0 && bps <= 100'000'000 && (bps % 1'000'000) == 0)
           device_video_bitrate_cap_bps_.emplace(device, static_cast<int>(bps));
       }
     }
@@ -343,39 +457,60 @@ int ConfigCenter::Load() {
   network_overlay_config_ = NetworkOverlayConfig{};
   const auto saved_overlay = nlohmann::json::parse(
       ini_->GetValue(section_, "network_overlay_config", "{}"), nullptr, false);
-  if (saved_overlay.is_object()) {
-    auto clamp_f = [](double v, float lo, float hi) {
-      return static_cast<float>(std::clamp(v, static_cast<double>(lo), static_cast<double>(hi)));
-    };
-    if (saved_overlay.contains("x_ratio") && saved_overlay["x_ratio"].is_number())
-      network_overlay_config_.x_ratio = clamp_f(saved_overlay["x_ratio"].get<double>(), 0.0f, 1.0f);
-    if (saved_overlay.contains("y_ratio") && saved_overlay["y_ratio"].is_number())
-      network_overlay_config_.y_ratio = clamp_f(saved_overlay["y_ratio"].get<double>(), 0.0f, 1.0f);
-    if (saved_overlay.contains("width") && saved_overlay["width"].is_number_integer())
-      network_overlay_config_.width = std::clamp(saved_overlay["width"].get<int>(), 88, 460);
-    if (saved_overlay.contains("height") && saved_overlay["height"].is_number_integer())
-      network_overlay_config_.height = std::clamp(saved_overlay["height"].get<int>(), 36, 460);
-    if (saved_overlay.contains("font_size") && saved_overlay["font_size"].is_number_integer())
-      network_overlay_config_.font_size = std::clamp(saved_overlay["font_size"].get<int>(), 8, 24);
-    if (saved_overlay.contains("opacity_percent") && saved_overlay["opacity_percent"].is_number_integer())
-      network_overlay_config_.opacity_percent = std::clamp(saved_overlay["opacity_percent"].get<int>(), 20, 100);
-    if (saved_overlay.contains("layout_mode") && saved_overlay["layout_mode"].is_number_integer())
-      network_overlay_config_.layout_mode = std::clamp(saved_overlay["layout_mode"].get<int>(), 0, 1);
-    auto read_bool = [&](const char* key, bool& field) {
-      if (saved_overlay.contains(key) && saved_overlay[key].is_boolean())
-        field = saved_overlay[key].get<bool>();
-    };
-    read_bool("show_clock", network_overlay_config_.show_clock);
-    read_bool("show_transport", network_overlay_config_.show_transport);
-    read_bool("show_fps", network_overlay_config_.show_fps);
-    read_bool("show_bitrate", network_overlay_config_.show_bitrate);
-    read_bool("show_rtt", network_overlay_config_.show_rtt);
-    read_bool("show_frame_latency", network_overlay_config_.show_frame_latency);
-    read_bool("show_loss", network_overlay_config_.show_loss);
-    read_bool("show_resolution_tier", network_overlay_config_.show_resolution_tier);
-    read_bool("show_codec", network_overlay_config_.show_codec);
-    read_bool("show_endpoints", network_overlay_config_.show_endpoints);
-    read_bool("editable", network_overlay_config_.editable);
+  network_overlay_config_ = NetworkOverlayConfigFromJson(saved_overlay);
+  // Named layouts. A profile written before presets existed has no preset key;
+  // its effective layout becomes the default preset so the migration never
+  // changes what the user sees. Invalid/duplicate entries are dropped, not
+  // turned into surprise layouts.
+  network_overlay_presets_.clear();
+  active_network_overlay_preset_.clear();
+  const auto saved_presets = nlohmann::json::parse(
+      ini_->GetValue(section_, "network_overlay_presets", "[]"), nullptr, false);
+  if (saved_presets.is_array()) {
+    for (const auto& entry : saved_presets) {
+      if (network_overlay_presets_.size() >= kMaxNetworkOverlayPresets) break;
+      if (!entry.is_object()) continue;
+      if (!entry.contains("name") || !entry["name"].is_string()) continue;
+      const auto name =
+          NormalizeNetworkOverlayPresetName(entry["name"].get<std::string>());
+      if (name.empty() || HasNetworkOverlayPresetName(network_overlay_presets_, name))
+        continue;
+      const auto config = entry.find("config");
+      if (config == entry.end() || !config->is_object()) continue;
+      network_overlay_presets_.push_back({name, NetworkOverlayConfigFromJson(*config)});
+    }
+  }
+  bool overlay_presets_migrated = false;
+  if (network_overlay_presets_.empty()) {
+    network_overlay_presets_.push_back(
+        {kDefaultNetworkOverlayPresetName, network_overlay_config_});
+    active_network_overlay_preset_ = kDefaultNetworkOverlayPresetName;
+    overlay_presets_migrated = true;
+  } else {
+    const std::string saved_active = NormalizeNetworkOverlayPresetName(
+        ini_->GetValue(section_, "network_overlay_active_preset", ""));
+    if (!saved_active.empty() &&
+        HasNetworkOverlayPresetName(network_overlay_presets_, saved_active)) {
+      const auto preset = std::find_if(
+          network_overlay_presets_.begin(), network_overlay_presets_.end(),
+          [&saved_active](const auto& entry) { return entry.name == saved_active; });
+      // The active marker means "this layout is the effective layout". A
+      // hand-edited file where they diverged is treated as a custom layout.
+      if (preset->config == network_overlay_config_)
+        active_network_overlay_preset_ = saved_active;
+      else
+        overlay_presets_migrated = true;
+    } else if (!saved_active.empty()) {
+      // An unknown active name is cleared rather than guessed.
+      overlay_presets_migrated = true;
+    }
+  }
+  if (overlay_presets_migrated) {
+    const auto presets_payload = NetworkOverlayPresetsJson(network_overlay_presets_);
+    ini_->SetValue(section_, "network_overlay_presets", presets_payload.dump().c_str());
+    ini_->SetValue(section_, "network_overlay_active_preset",
+                   active_network_overlay_preset_.c_str());
+    persist_config_migration = true;
   }
   const auto port_forward_allow = nlohmann::json::parse(
       ini_->GetValue(section_, "device_port_forward_allowlist", "{}"), nullptr, false);
@@ -504,6 +639,12 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "connection_mode",
                 connection_mode_ == CONNECTION_MODE::DIRECT_IP ? "ip" : "id");
   ini_->SetBoolValue(section_, "enable_ip_direct", enable_ip_direct_);
+  ini_->SetBoolValue(section_, "prefer_fast_lan_route", prefer_fast_lan_route_);
+  ini_->SetBoolValue(section_, "discover_paired_shortcuts", DiscoverPairedShortcuts());
+  ini_->SetBoolValue(section_, "show_network_overlay", show_network_overlay_);
+  ini_->SetBoolValue(section_, "silent_autostart", silent_autostart_);
+  ini_->SetLongValue(section_, "default_bitrate_mbps", default_bitrate_mbps_);
+  ini_->SetLongValue(section_, "default_cursor_mode", default_cursor_mode_);
   ini_->SetBoolValue(section_, "desktop_realtime_rate_control", desktop_realtime_rate_control_.load());
   ini_->SetLongValue(section_, "video_encode_format",
                     static_cast<long>(video_encode_format_));
@@ -699,6 +840,43 @@ int ConfigCenter::SetDesktopRealtimeRateControl(bool enabled) {
   return 0;
 }
 
+ConfigCenter::DesktopPreferences ConfigCenter::GetDesktopPreferences() const {
+  return {prefer_fast_lan_route_, DiscoverPairedShortcuts(), show_network_overlay_,
+          silent_autostart_, video_gap_compensation_, turn_mode_,
+          default_bitrate_mbps_, default_cursor_mode_};
+}
+
+int ConfigCenter::SetDesktopPreferences(const DesktopPreferences& p) {
+  if (!IsValidTurnModeValue(static_cast<long>(p.turn_mode)) || p.default_cursor_mode < 0 ||
+      p.default_cursor_mode > 2 || p.default_bitrate_mbps < 0 || p.default_bitrate_mbps > 100)
+    return -1;
+  if (p.prefer_fast_lan_route == prefer_fast_lan_route_ &&
+      p.discover_paired_shortcuts == DiscoverPairedShortcuts() &&
+      p.show_network_overlay == show_network_overlay_ && p.silent_autostart == silent_autostart_ &&
+      p.gap_compensation == video_gap_compensation_ && p.turn_mode == turn_mode_ &&
+      p.default_bitrate_mbps == default_bitrate_mbps_ && p.default_cursor_mode == default_cursor_mode_)
+    return 0;
+  const auto boolean = [](bool value) { return value ? "true" : "false"; };
+  if (StoreValues({{"prefer_fast_lan_route", boolean(p.prefer_fast_lan_route)},
+                   {"discover_paired_shortcuts", boolean(p.discover_paired_shortcuts)},
+                   {"show_network_overlay", boolean(p.show_network_overlay)},
+                   {"silent_autostart", boolean(p.silent_autostart)},
+                   {"video_gap_compensation", boolean(p.gap_compensation)},
+                   {"turn_mode", std::to_string(static_cast<int>(p.turn_mode))},
+                   {"enable_turn", boolean(p.turn_mode != TURN_MODE::DISABLED)},
+                   {"default_bitrate_mbps", std::to_string(p.default_bitrate_mbps)},
+                   {"default_cursor_mode", std::to_string(p.default_cursor_mode)}}) != 0) return -1;
+  prefer_fast_lan_route_ = p.prefer_fast_lan_route;
+  discover_paired_shortcuts_.store(p.discover_paired_shortcuts);
+  show_network_overlay_ = p.show_network_overlay;
+  silent_autostart_ = p.silent_autostart;
+  video_gap_compensation_ = p.gap_compensation;
+  turn_mode_ = p.turn_mode;
+  default_bitrate_mbps_ = p.default_bitrate_mbps;
+  default_cursor_mode_ = p.default_cursor_mode;
+  return 0;
+}
+
 int ConfigCenter::SetVideoGapCompensation(bool enabled) {
   if (video_gap_compensation_ == enabled) return 0;
   if (StoreValues({{"video_gap_compensation", enabled ? "true" : "false"}}) != 0) return -1;
@@ -737,6 +915,7 @@ int ConfigCenter::SetTurnMode(TURN_MODE mode) {
 }
 
 int ConfigCenter::SetForceRelay(bool force_relay) {
+  if (force_relay == IsForceRelay()) return 0;
   if (!force_relay) {
     return SetTurnMode(TURN_MODE::AUTO_UDP_TCP);
   }
@@ -813,10 +992,25 @@ bool ConfigCenter::MigrateAutostartWhileRunning(const std::string& config_path) 
 
 int ConfigCenter::SetAutostart(bool enabled) {
 #ifdef _WIN32
-  // System registration determines success; INI only mirrors the last
-  // successfully applied preference. Unsupported builds never touch services.
+  // The installed Release arms the machine service; portable and Debug builds
+  // only register an ordinary per-user login entry and must never start,
+  // install or reconfigure the service from a settings save. Registration
+  // determines success; INI only mirrors the last applied preference.
   if (!SupportsServiceAutostart()) {
-    if (enabled) return -1;
+    const bool previous = IsAutostartEnabled(platform::kMachineAppName);
+    // An entry written before login launches were marked must be upgraded, or
+    // the saved hide-at-login preference cannot apply to it.
+    if (enabled && previous &&
+        !platform::MigrateLegacyAutostart(platform::kMachineAppName)) {
+      LOG_ERROR("Failed to migrate the per-user autostart entry");
+      return -1;
+    }
+    if (enabled != previous &&
+        !(enabled ? EnableAutostart(platform::kMachineAppName)
+                  : DisableAutostart(platform::kMachineAppName))) {
+      LOG_ERROR("Cannot configure per-user autostart");
+      return -1;
+    }
   } else if (!ServiceAutostartMatches(enabled)) {
     std::string error;
     if (!SetServiceAutostart(enabled, error)) {
@@ -1043,20 +1237,18 @@ int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
 
 int ConfigCenter::GetVideoBitrateCapBps(const std::string& device) const {
   const auto found = device_video_bitrate_cap_bps_.find(device);
-  return found == device_video_bitrate_cap_bps_.end() ? 0 : found->second;
+  return found == device_video_bitrate_cap_bps_.end() ? default_bitrate_mbps_ * 1'000'000 : found->second;
 }
 
 int ConfigCenter::GetDeviceCursorMode(const std::string& device) const {
   const auto found = device_cursor_mode_.find(device);
-  return found == device_cursor_mode_.end() ? 0 : found->second;
+  return found == device_cursor_mode_.end() ? default_cursor_mode_ : found->second;
 }
 
 int ConfigCenter::SetDeviceCursorMode(const std::string& device, int mode) {
   if (device.empty() || mode < 0 || mode > 2) return -1;
-  // Smart is the default for unknown devices, so selecting it needs no entry;
-  // an explicit smart pick after an explicit mode must still persist so the
-  // per-device preference round-trips instead of resurrecting the old mode.
-  if (mode == GetDeviceCursorMode(device)) return 0;
+  const auto existing = device_cursor_mode_.find(device);
+  if (existing != device_cursor_mode_.end() && existing->second == mode) return 0;
   auto modes = device_cursor_mode_;
   modes[device] = mode;
   if (StoreValues({{"device_cursor_mode", nlohmann::json(modes).dump()}}) != 0)
@@ -1070,12 +1262,10 @@ int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
   // tiers persist cleanly alongside the built-in defaults.
   if (device.empty() || bps < 0 || bps > 100'000'000) return -1;
   if (bps != 0 && (bps < 1'000'000 || (bps % 1'000'000) != 0)) return -1;
-  if (bps == GetVideoBitrateCapBps(device)) return 0;
+  const auto existing = device_video_bitrate_cap_bps_.find(device);
+  if (existing != device_video_bitrate_cap_bps_.end() && existing->second == bps) return 0;
   auto devices = device_video_bitrate_cap_bps_;
-  if (bps == 0)
-    devices.erase(device);  // Auto is the absence of an entry, not a stored 0.
-  else
-    devices[device] = bps;
+  devices[device] = bps;
   if (StoreValues({{"device_video_bitrate_cap_bps", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_video_bitrate_cap_bps_ = std::move(devices);
@@ -1119,42 +1309,103 @@ int ConfigCenter::SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers) {
   return 0;
 }
 
+std::string ConfigCenter::NormalizeNetworkOverlayPresetName(
+    const std::string& name) {
+  std::string normalized = TrimAsciiWhitespace(name);
+  if (normalized.empty() ||
+      normalized.size() > kMaxNetworkOverlayPresetNameBytes)
+    return {};
+  for (const unsigned char c : normalized) {
+    // Names are user-visible single-line labels; reject control characters
+    // (including embedded newlines) but keep arbitrary UTF-8 bytes.
+    if (c < 0x20 || c == 0x7f) return {};
+  }
+  return normalized;
+}
+
 ConfigCenter::NetworkOverlayConfig ConfigCenter::GetNetworkOverlayConfig() const {
   return network_overlay_config_;
 }
 
+std::vector<ConfigCenter::NetworkOverlayPreset>
+ConfigCenter::GetNetworkOverlayPresets() const {
+  return network_overlay_presets_;
+}
+
+std::string ConfigCenter::GetActiveNetworkOverlayPreset() const {
+  return active_network_overlay_preset_;
+}
+
 int ConfigCenter::SetNetworkOverlayConfig(const NetworkOverlayConfig& config) {
-  NetworkOverlayConfig clamped = config;
-  clamped.x_ratio = std::clamp(clamped.x_ratio, 0.0f, 1.0f);
-  clamped.y_ratio = std::clamp(clamped.y_ratio, 0.0f, 1.0f);
-  clamped.width = std::clamp(clamped.width, 88, 460);
-  clamped.height = std::clamp(clamped.height, 36, 460);
-  clamped.font_size = std::clamp(clamped.font_size, 8, 24);
-  clamped.opacity_percent = std::clamp(clamped.opacity_percent, 20, 100);
-  clamped.layout_mode = std::clamp(clamped.layout_mode, 0, 1);
-  if (clamped == network_overlay_config_) return 0;
-  const nlohmann::json payload = {
-      {"x_ratio", clamped.x_ratio},
-      {"y_ratio", clamped.y_ratio},
-      {"width", clamped.width},
-      {"height", clamped.height},
-      {"font_size", clamped.font_size},
-      {"opacity_percent", clamped.opacity_percent},
-      {"layout_mode", clamped.layout_mode},
-      {"show_clock", clamped.show_clock},
-      {"show_transport", clamped.show_transport},
-      {"show_fps", clamped.show_fps},
-      {"show_bitrate", clamped.show_bitrate},
-      {"show_rtt", clamped.show_rtt},
-      {"show_frame_latency", clamped.show_frame_latency},
-      {"show_loss", clamped.show_loss},
-      {"show_resolution_tier", clamped.show_resolution_tier},
-      {"show_codec", clamped.show_codec},
-      {"show_endpoints", clamped.show_endpoints},
-      {"editable", clamped.editable},
-  };
-  if (StoreValues({{"network_overlay_config", payload.dump()}}) != 0) return -1;
+  const NetworkOverlayConfig clamped = ClampNetworkOverlayConfig(config);
+  bool clear_active = false;
+  if (!active_network_overlay_preset_.empty()) {
+    const auto active = std::find_if(
+        network_overlay_presets_.begin(), network_overlay_presets_.end(),
+        [this](const auto& preset) {
+          return preset.name == active_network_overlay_preset_;
+        });
+    // The marker means "this preset is the effective layout". A direct
+    // stream-editor change makes the layout custom, so it is cleared rather
+    // than leaving a preset falsely highlighted.
+    clear_active = active == network_overlay_presets_.end() ||
+                   !(active->config == clamped);
+  }
+  if (clamped == network_overlay_config_ && !clear_active) return 0;
+  const auto payload = NetworkOverlayConfigJson(clamped).dump();
+  const int stored = clear_active
+      ? StoreValues({{"network_overlay_config", payload},
+                     {"network_overlay_active_preset", ""}})
+      : StoreValues({{"network_overlay_config", payload}});
+  if (stored != 0) return -1;
   network_overlay_config_ = clamped;
+  if (clear_active) active_network_overlay_preset_.clear();
+  return 0;
+}
+
+int ConfigCenter::SetNetworkOverlayPresetState(
+    const std::vector<NetworkOverlayPreset>& presets,
+    const std::string& active_name) {
+  std::vector<NetworkOverlayPreset> normalized;
+  normalized.reserve(std::min(presets.size(), kMaxNetworkOverlayPresets));
+  for (const auto& preset : presets) {
+    if (normalized.size() >= kMaxNetworkOverlayPresets) return -1;
+    auto name = NormalizeNetworkOverlayPresetName(preset.name);
+    if (name.empty() || HasNetworkOverlayPresetName(normalized, name)) return -1;
+    normalized.push_back({std::move(name), ClampNetworkOverlayConfig(preset.config)});
+  }
+  std::string active = NormalizeNetworkOverlayPresetName(active_name);
+  if (normalized.empty()) {
+    // Never persist an empty picker: keep one meaningful default captured
+    // from the layout the user is currently seeing.
+    normalized.push_back({kDefaultNetworkOverlayPresetName, network_overlay_config_});
+    active = kDefaultNetworkOverlayPresetName;
+  } else if (!active.empty() && !HasNetworkOverlayPresetName(normalized, active)) {
+    return -1;
+  }
+  NetworkOverlayConfig effective = network_overlay_config_;
+  if (!active.empty()) {
+    const auto preset = std::find_if(
+        normalized.begin(), normalized.end(),
+        [&active](const auto& entry) { return entry.name == active; });
+    effective = preset->config;
+  }
+  if (normalized == network_overlay_presets_ &&
+      active == active_network_overlay_preset_ &&
+      effective == network_overlay_config_)
+    return 0;
+  const auto presets_payload = NetworkOverlayPresetsJson(normalized).dump();
+  const int stored = active.empty()
+      ? StoreValues({{"network_overlay_presets", presets_payload},
+                     {"network_overlay_active_preset", ""}})
+      : StoreValues({{"network_overlay_presets", presets_payload},
+                     {"network_overlay_active_preset", active},
+                     {"network_overlay_config",
+                      NetworkOverlayConfigJson(effective).dump()}});
+  if (stored != 0) return -1;
+  network_overlay_presets_ = std::move(normalized);
+  active_network_overlay_preset_ = std::move(active);
+  network_overlay_config_ = effective;
   return 0;
 }
 
@@ -1247,7 +1498,12 @@ bool ConfigCenter::IsSelfHosted() const { return enable_self_hosted_; }
 
 bool ConfigCenter::IsEnableAutostart() const {
 #ifdef _WIN32
-  return IsServiceAutostartEnabled();
+  // The installed Release reports the machine service registration. Portable
+  // and Debug builds have only the per-user login entry, which Windows startup
+  // settings or the user can remove independently of config.ini.
+  return SupportsServiceAutostart()
+             ? IsServiceAutostartEnabled()
+             : IsAutostartEnabled(platform::kMachineAppName);
 #elif defined(__linux__) && !defined(__OHOS__)
   // Uninstalling or desktop startup settings can remove the registration while
   // leaving config.ini intact. Report the actual entry, not the saved intent.

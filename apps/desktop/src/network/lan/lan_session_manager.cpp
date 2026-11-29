@@ -447,15 +447,16 @@ void SessionManager::HandlePhysicalEvent(const SessionPtr& s,
     // The TLS handshake already proved the pinned certificate. Only routing
     // facts remain: the local socket must be physical and the connection must
     // target the hinted endpoint before the deadline.
+    const bool competitive = route::CompetitivePhysicalPath(s->channel->setup_time, channel->setup_time);
     const auto action = s->physical_route.CandidateOpened(
         OnPhysicalInterface(channel->local_address),
         channel->remote_address == s->physical_hint.address,
-        Clock::now() >= s->physical_deadline);
+        Clock::now() >= s->physical_deadline, competitive);
     if (action == route::SavedProbe::Action::Adopt) {
       AdoptPhysicalRoute(s);
       return;
     }
-    FinishPhysicalRoute(s, action, "candidate unusable");
+    FinishPhysicalRoute(s, action, competitive ? "candidate unusable" : "saved path opened faster");
     return;
   }
   // Closed, or data before authentication (never accepted): the candidate

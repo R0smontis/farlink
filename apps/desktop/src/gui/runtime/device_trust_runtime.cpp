@@ -12,6 +12,7 @@ void GuiRuntime::InitializeTrustedDevices(const std::filesystem::path& directory
     LOG_ERROR("Cannot load trusted devices: {}", error.what());
     // The independent persisted switch stays enabled on identity/store failure.
   }
+  InitializePairedContacts(directory / "paired_contacts.json");
 }
 
 bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
@@ -232,6 +233,7 @@ bool GuiRuntime::AddTrustedDevice(const TrustedDevices::Device& device) {
   catch (const std::exception& error) { LOG_ERROR("Cannot trust device: {}", error.what()); return false; }
   // Local persistence completes before publishing. A shared-store failure
   // must not leave the in-memory trust list behind its own on-disk state.
+  NoteTrustedDevicesChanged();
   return PublishSharedIdentity();
 }
 bool GuiRuntime::RemoveTrustedDevice(const std::string& public_key) {
@@ -241,6 +243,8 @@ bool GuiRuntime::RemoveTrustedDevice(const std::string& public_key) {
   if (!trusted_devices_) return false;
   try { trusted_devices_->Remove(public_key); }
   catch (const std::exception& error) { LOG_ERROR("Cannot remove trusted device: {}", error.what()); return false; }
+  RemovePairedContactsIntroducedBy(public_key);
+  NoteTrustedDevicesChanged();
   TickControllerTrust();
   return PublishSharedIdentity();
 }

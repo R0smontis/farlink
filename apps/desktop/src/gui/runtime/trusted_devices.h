@@ -25,7 +25,10 @@ class TrustedDevices {
  public:
   struct Device {
     std::string public_key, name, device_id;
-    bool operator==(const Device&) const = default;
+    bool operator==(const Device& other) const {
+      return public_key == other.public_key && name == other.name &&
+             device_id == other.device_id;
+    }
   };
   enum class ProofFailure {
     None,
@@ -43,6 +46,12 @@ class TrustedDevices {
   const std::string& PublicKey() const { return public_key_; }
   // Callers supply a canonical, purpose-specific transcript.
   std::string Sign(std::string_view transcript) const;
+  // Verify an arbitrary, domain-separated transcript against a known Ed25519
+  // public key. Returns false for malformed keys/signatures or crypto errors;
+  // never throws on untrusted input.
+  static bool VerifySignature(const std::string& public_key,
+                              std::string_view transcript,
+                              const std::string& signature);
   static std::string Fingerprint(const std::string& public_key);
   static std::string Nonce();
   nlohmann::json Prove(const std::string& nonce,

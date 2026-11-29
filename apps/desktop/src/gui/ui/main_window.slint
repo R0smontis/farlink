@@ -15,6 +15,7 @@ import { GalleryView, GalleryTile, GalleryRecentDevice, GalleryActionDevice } fr
 import { GalleryNetworkDialog, GalleryNetworkDevice } from "gallery_network_dialog.slint";
 import { SettingsDialog, SettingsButton, SettingsSelect, SettingsGroup, SettingsRow, SettingsToggleRow, SettingsHintToggleRow } from "settings_controls.slint";
 import { GallerySettings } from "gallery_settings.slint";
+import { NetworkOverlayPresetsSection } from "network_overlay_presets.slint";
 import { GroupFilter } from "group_filter.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
@@ -71,7 +72,17 @@ export global UiStrings {
     in-out property <string> desktop-rate-control: "Low-load encoding";
     in-out property <string> pause-video-when-minimized: "Pause video when minimized";
     in-out property <string> pause-video-when-minimized-hint: "Pause video reception when the control window is minimized to reduce local decoding resource usage.";
-    in-out property <string> force-relay: "Force relay";
+    in-out property <string> advanced: "Advanced";
+    in-out property <string> prefer-fast-lan: "Compare reconnect paths";
+    in-out property <string> paired-shortcuts: "Discover paired shortcuts";
+    in-out property <string> id-route: "Device ID connections";
+    in-out property <[string]> id-route-options;
+    in-out property <string> show-overlay: "Show network overlay by default";
+    in-out property <string> silent-login: "Hide window at login";
+    in-out property <string> auto-gap: "Automatic stall compensation";
+    in-out property <string> default-bitrate: "Default bitrate cap";
+    in-out property <string> default-cursor: "Default pointer";
+    in-out property <[string]> cursor-options;
     in-out property <string> self-hosted: "Self-hosted server";
     in-out property <string> autostart: "Start with system";
     in-out property <string> daemon: "Run in background";
@@ -497,15 +508,15 @@ export component MainWindow inherits Window {
     function submit-connection() {
         if root.connection-pending || root.lan-connecting { return; }
         if root.lan-mode {
-            root.request-lan-connection(root.remote-id-input, "");
+            root.request-lan-connection(root.remote-id-input, "", true);
         } else { root.connect-requested(root.remote-id-input); }
     }
-    public function request-lan-connection(address: string, saved-device-id: string) {
+    public function request-lan-connection(address: string, saved-device-id: string, use-saved-password: bool) {
         if !root.ip-direct-enabled || root.connection-pending || root.lan-connecting || root.lan-open { return; }
         root.lan-access-password = "";
         root.lan-remember-password = false;
         root.lan-saved-device-id = saved-device-id;
-        let error = root.lan-prepare-connect(address, saved-device-id);
+        let error = root.lan-prepare-connect(address, saved-device-id, use-saved-password);
         root.connection-input-error = error == "Invalid LAN endpoint"
             ? GalleryStrings.texts[55]
             : LanStrings.error-message(error);
@@ -577,7 +588,7 @@ export component MainWindow inherits Window {
     callback lan-reset-password;
     callback lan-copy-text(string) -> bool;
     callback lan-cancel-connect;
-    callback lan-prepare-connect(string, string) -> string;
+    callback lan-prepare-connect(string, string, bool) -> string;
     callback lan-connect(string, string, string, bool, string);
     private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
@@ -651,7 +662,17 @@ export component MainWindow inherits Window {
     in-out property <bool> ip-direct-enabled-draft: true;
     in-out property <bool> lan-listen-all-draft: true;
     in property <string> settings-save-error;
-    in-out property <bool> force-relay-enabled: false;
+    in-out property <bool> prefer-fast-lan: true;
+    in-out property <bool> discover-paired-shortcuts: true;
+    in-out property <bool> show-network-overlay: false;
+    in-out property <bool> silent-autostart: true;
+    in property <bool> silent-autostart-available: true;
+    in-out property <bool> auto-gap: true;
+    in-out property <int> turn-mode-index: 1;
+    in-out property <int> default-cursor-index: 0;
+    in property <[string]> default-bitrate-options;
+    in property <[int]> default-bitrate-values;
+    in-out property <int> default-bitrate-index: 0;
     in-out property <bool> self-hosted-enabled: false;
     in-out property <bool> autostart-enabled: false;
     in property <bool> autostart-available: true;
@@ -1725,6 +1746,9 @@ export component MainWindow inherits Window {
                             width: connection-card.content-width;
                             height: 124px;
                             mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: UiStrings.connect + " " + connection.display-name;
+                            accessible-action-default => { self.clicked(); }
                             clicked => { root.copy-feedback = CopyFeedback.idle; root.recent-connect(connection.remote-id); }
                             image-touch := TouchArea {
                                 x: 0px; y: 0px;
@@ -2650,7 +2674,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Both tabs share one draft and the same save/cancel actions.
+    // All settings tabs share one draft and the same save/cancel actions.
     if root.settings-open: Rectangle {
         background: #15223850;
         z: 45;
@@ -2679,14 +2703,14 @@ export component MainWindow inherits Window {
                 border-width: 1px; border-color: WorkbenchStyle.accent;
                 outline-color: UiSurface.edge;
                 Rectangle {
-                    x: root.settings-tab == 1 ? parent.width / 2 + 1px : 2px;
-                    y: 2px; width: (parent.width - 6px) / 2; height: parent.height - 4px;
+                    x: 2px + root.settings-tab * (parent.width - 4px) / 3;
+                    y: 2px; width: (parent.width - 4px) / 3; height: parent.height - 4px;
                     background: WorkbenchStyle.accent; border-radius: UiRadius.control;
                     animate x { duration: 180ms; easing: ease-in-out; }
                 }
-                for label[index] in [GalleryStrings.texts[113], GalleryStrings.texts[54]]: Rectangle {
-                    x: index == 1 ? parent.width / 2 + 1px : 2px;
-                    y: 2px; width: (parent.width - 6px) / 2; height: parent.height - 4px;
+                for label[index] in [GalleryStrings.texts[113], GalleryStrings.texts[54], UiStrings.advanced]: Rectangle {
+                    x: 2px + index * (parent.width - 4px) / 3;
+                    y: 2px; width: (parent.width - 4px) / 3; height: parent.height - 4px;
                     accessible-role: button; accessible-label: label;
                     accessible-action-default => { tab-touch.clicked(); }
                     Text {
@@ -2751,7 +2775,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         SettingsGroup {
-                            title: GalleryStrings.texts[116]; rows: 4;
+                            title: GalleryStrings.texts[116]; rows: 3;
                             SettingsToggleRow {
                                 label: GalleryStrings.texts[117];
                                 checked <=> root.ip-direct-enabled-draft;
@@ -2761,7 +2785,6 @@ export component MainWindow inherits Window {
                                 checked <=> root.lan-listen-all-draft;
                                 enabled: root.ip-direct-enabled-draft;
                             }
-                            SettingsToggleRow { label: UiStrings.force-relay; checked <=> root.force-relay-enabled; enabled: !root.settings-session-active; }
                             SettingsToggleRow {
                                 label: UiStrings.self-hosted;
                                 label-reserve: self-host-edit.width + 84px;
@@ -2832,13 +2855,17 @@ export component MainWindow inherits Window {
                             }
                         }
                         SettingsGroup {
-                            title: GalleryStrings.texts[123]; rows: 2;
+                            title: GalleryStrings.texts[123]; rows: root.silent-autostart-available ? 3 : 2;
                             if !root.autostart-system-managed: SettingsToggleRow { label: UiStrings.autostart; checked <=> root.autostart-enabled; enabled: root.autostart-available && !root.settings-session-active; }
                             if root.autostart-system-managed: SettingsToggleRow {
                                 label: UiStrings.autostart;
                                 checked: root.autostart-status == AutostartStatus.enabled;
                                 toggle-on-click: false;
                                 clicked => { root.autostart-guide-open = true; }
+                            }
+                            if root.silent-autostart-available: SettingsToggleRow {
+                                label: UiStrings.silent-login; checked <=> root.silent-autostart;
+                                enabled: root.autostart-enabled && root.autostart-available;
                             }
                             SettingsToggleRow { label: UiStrings.daemon; checked <=> root.daemon-enabled; enabled: !root.settings-session-active; divider: false; }
                         }
@@ -2858,6 +2885,40 @@ export component MainWindow inherits Window {
                 frame-rate-index <=> root.gallery-frame-rate-draft;
                 bandwidth-index <=> root.gallery-bandwidth-draft;
                 error: root.gallery-settings-error;
+            }
+            if root.settings-tab == 2: advanced-scroll := ScrollView {
+                x: settings-dialog.content-inset; y: 108px;
+                width: parent.width - 2 * settings-dialog.content-inset + settings-dialog.scrollbar-gutter;
+                height: parent.height - 174px - (root.settings-save-error == "" ? 0px : 28px);
+                viewport-width: self.visible-width; viewport-height: advanced-content.preferred-height;
+                horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: as-needed;
+                advanced-content := VerticalLayout {
+                    width: advanced-scroll.viewport-width; spacing: 14px;
+                    padding-right: settings-dialog.scrollbar-gutter; padding-bottom: 4px;
+                    SettingsGroup {
+                        title: GalleryStrings.texts[116]; rows: 3;
+                        SettingsToggleRow { label: UiStrings.prefer-fast-lan; checked <=> root.prefer-fast-lan; enabled: root.ip-direct-enabled-draft; }
+                        SettingsRow {
+                            label: UiStrings.id-route; label-reserve: 163px; enabled: !root.settings-session-active;
+                            SettingsSelect { x: parent.width - 157px; y: 4px; width: 145px; enabled: !root.settings-session-active; model: UiStrings.id-route-options; current-index <=> root.turn-mode-index; }
+                        }
+                        SettingsToggleRow { label: UiStrings.paired-shortcuts; checked <=> root.discover-paired-shortcuts; divider: false; }
+                    }
+                    SettingsGroup {
+                        title: GalleryStrings.texts[115]; rows: 4;
+                        SettingsToggleRow { label: UiStrings.show-overlay; checked <=> root.show-network-overlay; }
+                        SettingsToggleRow { label: UiStrings.auto-gap; checked <=> root.auto-gap; }
+                        SettingsRow {
+                            label: UiStrings.default-bitrate;
+                            SettingsSelect { x: parent.width - 125px; y: 4px; width: 113px; model: root.default-bitrate-options; current-index <=> root.default-bitrate-index; }
+                        }
+                        SettingsRow {
+                            label: UiStrings.default-cursor; divider: false;
+                            SettingsSelect { x: parent.width - 125px; y: 4px; width: 113px; model: UiStrings.cursor-options; current-index <=> root.default-cursor-index; }
+                        }
+                    }
+                    NetworkOverlayPresetsSection { }
+                }
             }
             if root.settings-save-error != "": Text {
                 x: settings-dialog.content-inset; y: parent.height - 92px;

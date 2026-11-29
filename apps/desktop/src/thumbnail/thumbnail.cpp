@@ -103,6 +103,13 @@ bool IsLanRecordId(const std::string& id) {
            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
          });
 }
+
+bool IsLowerHex(const std::string& value, size_t bytes) {
+  return value.size() == bytes * 2 &&
+         std::all_of(value.begin(), value.end(), [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
 std::string ConnectionKey(const Thumbnail::RecentConnection& connection) {
   if (!connection.lan.device_id.empty()) return connection.remote_id;
   return connection.remote_id + (connection.remember_password ? "Y" : "N") +
@@ -126,16 +133,34 @@ std::string Thumbnail::LanRecordId(const std::string& device_id) {
   return text.str();
 }
 
+std::string Thumbnail::PairedContactRecordId(const std::string& public_key) {
+  if (!IsLowerHex(public_key, 32)) return {};
+  unsigned char digest[32]{};
+  unsigned int size = 0;
+  const std::string input = "paired_contact/" + public_key;
+  if (EVP_Digest(input.data(), input.size(), digest, &size, EVP_sha256(),
+                 nullptr) != 1 ||
+      size != 32)
+    return {};
+  std::ostringstream text;
+  text << "lan-" << std::hex << std::setfill('0');
+  for (const auto byte : digest) text << std::setw(2) << unsigned(byte);
+  return text.str();
+}
+
 bool Thumbnail::WriteRecord(const RecentConnection& connection) {
-  const auto password = connection.remember_password
+  const auto password = connection.remember_password && !connection.auto_paired
       ? AES_encrypt(connection.password, aes128_key_, aes128_iv_) : "";
-  if (connection.remember_password && password.empty()) return false;
+  if (connection.remember_password && !connection.auto_paired && password.empty()) return false;
   const auto path =
       std::filesystem::path(save_path_) / (connection.remote_id + ".json");
   const auto temporary = path.string() + ".tmp";
   nlohmann::json record = {
       {"version", 2},
-      {"kind", connection.lan.device_id.empty() ? "cloud_id" : "lan_direct"},
+      {"kind", connection.auto_paired
+                   ? "paired_contact"
+                   : (connection.lan.device_id.empty() ? "cloud_id"
+                                                       : "lan_direct")},
       {"lan",
        {{"address", connection.lan.address},
         {"port", connection.lan.port},
@@ -144,6 +169,10 @@ bool Thumbnail::WriteRecord(const RecentConnection& connection) {
       {"host_name", connection.remote_host_name},
       {"password", password},
       {"platform", HostPlatformName(connection.platform)}};
+  if (connection.auto_paired) {
+    record["public_key"] = connection.public_key;
+    record["introduced_by"] = connection.introduced_by;
+  }
   if (!connection.wake_mac_address.empty())
     record["wake_mac_address"] = connection.wake_mac_address;
   std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -169,20 +198,43 @@ bool Thumbnail::WriteRecord(const RecentConnection& connection) {
 }
 
 bool Thumbnail::ReadRecord(const std::filesystem::path& path,
-                           RecentConnection* connection) {
+                           RecentConnection* connection) const {
   std::ifstream input(path, std::ios::binary);
   const auto record = nlohmann::json::parse(input, nullptr, false);
   if (!record.is_object()) return false;
   try {
     connection->remote_id = record.value("remote_id", "");
+    connection->auto_paired = false;
+    connection->public_key.clear();
+    connection->introduced_by.clear();
     const auto kind = record.value("kind", "cloud_id");
     if (kind == "lan_direct") {
       const auto& target = record.at("lan");
       connection->lan = {target.at("address"), target.at("device_id"),
                          target.at("port")};
       if (!IsLanRecordId(connection->remote_id) ||
-          connection->lan.device_id.size() != 32 ||
+          !IsLowerHex(connection->lan.device_id, 16) ||
           connection->remote_id != LanRecordId(connection->lan.device_id) ||
+          !connection->lan.port || connection->lan.port > 65535 ||
+          connection->lan.address.empty() ||
+          connection->lan.address.size() > 128)
+        return false;
+    } else if (kind == "paired_contact") {
+      const auto& target = record.at("lan");
+      connection->lan = {target.at("address"), target.at("device_id"),
+                         target.at("port")};
+      connection->auto_paired = true;
+      connection->public_key = record.value("public_key", "");
+      connection->introduced_by = record.value("introduced_by", "");
+      // Credential-free by construction: a record that carries a password is
+      // not one this build wrote and is rejected rather than trusted.
+      if (!record.value("password", "").empty() ||
+          !IsLowerHex(connection->public_key, 32) ||
+          !IsLowerHex(connection->introduced_by, 32) ||
+          !IsLanRecordId(connection->remote_id) ||
+          connection->remote_id !=
+              PairedContactRecordId(connection->public_key) ||
+          !IsLowerHex(connection->lan.device_id, 16) ||
           !connection->lan.port || connection->lan.port > 65535 ||
           connection->lan.address.empty() ||
           connection->lan.address.size() > 128)
@@ -242,6 +294,9 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
   connection.remote_id = remote_id;
   if (!host_name.empty()) connection.remote_host_name = host_name;
   connection.lan = lan ? *lan : LanTarget{};
+  connection.auto_paired = false;
+  connection.public_key.clear();
+  connection.introduced_by.clear();
   connection.password = password;
   connection.remember_password = !connection.password.empty();
   if (platform != HostPlatform::Unknown) connection.platform = platform;
@@ -270,6 +325,59 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
     if (error) return -1;
   }
   return 0;
+}
+
+int Thumbnail::SavePairedContact(const std::string& public_key,
+                                 const std::string& introduced_by,
+                                 const std::string& host_name,
+                                 const LanTarget& lan) {
+  if (!IsLowerHex(public_key, 32) || !IsLowerHex(introduced_by, 32) ||
+      !IsLowerHex(lan.device_id, 16) || lan.address.empty() ||
+      lan.address.size() > 128 || !lan.port || lan.port > 65535)
+    return -1;
+  const auto record_id = PairedContactRecordId(public_key);
+  if (record_id.empty()) return -1;
+  std::lock_guard lock(mutex_);
+  // A manual connection record for the same LAN device wins. Never rewrite or
+  // extend it with a suggestion: its remembered password belongs to the
+  // endpoint the user authenticated, not to an introduced address.
+  const auto manual =
+      std::filesystem::path(save_path_) / (LanRecordId(lan.device_id) + ".json");
+  if (std::filesystem::is_regular_file(manual)) return 0;
+  if (std::filesystem::exists(manual)) return -1;
+  const auto path = std::filesystem::path(save_path_) / (record_id + ".json");
+  RecentConnection connection;
+  if (std::filesystem::is_regular_file(path)) {
+    if (!ReadRecord(path, &connection) || !connection.auto_paired) return -1;
+  } else if (std::filesystem::exists(path)) {
+    return -1;
+  }
+  connection.remote_id = record_id;
+  connection.auto_paired = true;
+  connection.public_key = public_key;
+  connection.introduced_by = introduced_by;
+  if (!host_name.empty()) connection.remote_host_name = host_name;
+  connection.lan = lan;
+  connection.password.clear();
+  connection.remember_password = false;
+  connection.wake_mac_address.clear();
+  if (!WriteRecord(connection)) return -1;
+  return 1;
+}
+
+int Thumbnail::DeletePairedContactRecord(const std::string& public_key) {
+  const auto record_id = PairedContactRecordId(public_key);
+  if (record_id.empty()) return -1;
+  std::lock_guard lock(mutex_);
+  const auto path = std::filesystem::path(save_path_) / (record_id + ".json");
+  if (!std::filesystem::is_regular_file(path)) return 0;
+  RecentConnection connection;
+  if (!ReadRecord(path, &connection) || !connection.auto_paired) return 0;
+  std::error_code error;
+  std::filesystem::remove(path, error);
+  std::filesystem::remove(
+      std::filesystem::path(save_path_) / (record_id + ".png"), error);
+  return 1;
 }
 
 int Thumbnail::LoadThumbnail(
@@ -567,7 +675,7 @@ std::string Thumbnail::AES_encrypt(const std::string& plaintext,
 }
 
 std::string Thumbnail::AES_decrypt(const std::string& ciphertext,
-                                   unsigned char* key, unsigned char* iv) {
+                                   const unsigned char* key, const unsigned char* iv) {
   unsigned char ciphertext_buf[256];
   size_t ciphertext_buf_len = 0;
   unsigned char plaintext[256];

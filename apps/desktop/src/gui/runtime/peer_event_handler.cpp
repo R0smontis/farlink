@@ -318,8 +318,10 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
                             status == MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected)
     runtime->transfers_.Connected(handler, remote_id);
-  else if (disconnected)
+  else if (disconnected) {
     runtime->transfers_.Cancel(handler, remote_id);
+    runtime->ForgetPairedContactsPeer(remote_id);
+  }
   std::shared_ptr<GuiRuntime::RemoteSession> props;
   {
     std::shared_lock lock(runtime->remote_sessions_mutex_);
@@ -796,6 +798,12 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // control router cannot carry it. Negotiate the Web route independently.
   information["host_info"]["supports_web_file_browser"] = UserSessionFeaturesAvailable();
   if (advertise_trust) information["device_trust_version"] = 1;
+  // Advertising is itself the opt-in signal. A disabled or older peer never
+  // receives a contact bundle, and the receiver independently checks its own
+  // setting before accepting anything.
+  if (config_center_ && config_center_->DiscoverPairedShortcuts())
+    information[lan::kPairedContactsCapabilityField] =
+        lan::kPairedContactsVersion;
   return information.dump();
 }
 

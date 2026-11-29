@@ -613,6 +613,21 @@ function setup_targets()
             "apps/desktop/src/common/private_file.cpp")
         add_packages("openssl3", "nlohmann_json")
 
+    target("paired_contacts_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("FMT_CONSTEVAL=")
+        add_deps("thumbnail")
+        add_packages("nlohmann_json", "openssl3", "libyuv")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "apps/desktop/src/common", "libs/wire/include")
+        add_files("apps/desktop/tests/paired_contacts_test.cpp", "apps/desktop/src/network/lan/paired_contacts.cpp",
+            "apps/desktop/src/network/lan/wake_on_lan.cpp", "apps/desktop/src/gui/runtime/trusted_devices.cpp",
+            "apps/desktop/src/gui/runtime/device_identity_store.cpp")
+        if is_os("windows") then
+            add_syslinks("Advapi32", "Ws2_32", "Iphlpapi")
+        end
+
     -- Disposable LAN test-profile seeder. Drives ONLY the production
     -- identity path (Identity::Load/RegisterPassword/SetPassword/
     -- SaveListenerMode + private_file) so a seeded profile is byte-
@@ -1314,7 +1329,7 @@ function setup_targets()
     target("config_center")
         set_kind("object")
         add_packages("nlohmann_json")
-        add_deps("rd_log", "autostart")
+        add_deps("rd_log", "autostart", "minirtc")
         if is_os("linux") then
             add_deps("linux_runtime_daemon")
         elseif is_os("windows") then

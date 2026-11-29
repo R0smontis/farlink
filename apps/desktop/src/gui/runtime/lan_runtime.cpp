@@ -152,6 +152,7 @@ bool GuiRuntime::LanAvailable() const {
   return lan_ && !lan_stopping_ && !stopping_;
 }
 void GuiRuntime::TickLan() {
+  TickPairedContacts();
   if (lan_) lan_->Tick();
   if (lan_ && lan_stopping_ && lan_->Quiescent()) {
     // Drain async authentication, media preparation and callbacks before
@@ -182,7 +183,8 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
       props->enable_mouse_control_ = false;
     }
     lan_view_only_pending_ = false;
-    auto session = lan_->Connect(address, port, std::move(password), saved_device_id);
+    const auto route_hint = config_center_->PreferFastLanRoute() ? saved_device_id : std::string_view{};
+    auto session = lan_->Connect(address, port, std::move(password), route_hint);
     lan_connecting_ = session;
     props->lan_session_ = session;
     props->remote_id_ = session->key;

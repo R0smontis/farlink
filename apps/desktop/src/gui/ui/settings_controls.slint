@@ -132,12 +132,36 @@ export component SettingsToggleRow inherits SettingsRow {
     in-out property <bool> checked;
     in property <bool> toggle-on-click: true;
     callback clicked();
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    forward-focus: row-focus;
+    function activate() {
+        if root.enabled {
+            if root.toggle-on-click { root.checked = !root.checked; }
+            root.clicked();
+        }
+    }
+    accessible-action-default => { root.activate(); }
     label-reserve: 64px;
     ToggleSwitch {
         x: parent.width - self.width - 12px; y: (parent.height - self.height) / 2;
         checked <=> root.checked; enabled: root.enabled;
         toggle-on-click: root.toggle-on-click;
         clicked => { root.clicked(); }
+    }
+    row-focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return { root.activate(); return accept; }
+            reject
+        }
+        if row-focus.has-focus: Rectangle { border-color: UiSurface.focus; border-width: 1px; border-radius: UiRadius.control; }
+    }
+    TouchArea {
+        width: parent.width - 52px; enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { row-focus.focus(); root.activate(); }
     }
 }
 

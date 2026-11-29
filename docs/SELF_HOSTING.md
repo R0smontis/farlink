@@ -4,11 +4,13 @@
 
 CrossDesk 的信令服务与 TURN 中继由独立的 [CrossDesk Server](https://github.com/kunkundi/crossdesk-server) 项目维护。本页说明部署入口与当前客户端的配置方法；服务端文件请使用同一 Release 中的配套版本。
 
-使用公共服务时无需自行部署。需要让设备接入自己的服务器时，再按本页操作。升级到要求设备身份认证的新版客户端前，请先更新服务端，再让两端使用同一服务器地址和端口。
+Farlink 的设备 ID 模式需要你配置自己的信令服务。两端填写同一服务器地址和端口。升级到要求设备身份认证的新版客户端前，请先更新服务端。
 
 ## 1. 部署服务端
 
 以下步骤面向已安装 Docker Engine 和 Compose 插件的 Linux 服务器；先确认 `docker compose version` 可用。当前 Compose 使用主机网络，分别运行信令服务和 Coturn。
+
+低带宽 VPS 适合承载 ID 信令和 STUN 地址发现。P2P 建连成功后，音视频在设备之间传输。在两端选择 **设置 → 高级设置 → 设备 ID 连接策略 → 仅直连**，两端只提供直连候选，打洞失败时会话连接失败。需要中继时可选择 **自动（直连优先）**。经过 TURN 的所有会话共享 VPS 的公网出口，码率还要给音频和协议开销留出余量。同一局域网内用 IP 直连无需部署云服务。
 
 按 [服务端部署文档](https://github.com/kunkundi/crossdesk-server#运行服务)，从其 [Releases](https://github.com/kunkundi/crossdesk-server/releases) 下载 `compose.yaml` 和 `env.example`，放到同一目录。在该目录执行：
 
@@ -97,7 +99,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 - **未连接服务器 / TLS 错误：** 先检查地址、信令端口、证书有效期、证书主机名及根证书信任。
 - **已连服务器但设备离线：** 确认两端连接同一服务、被控端仍在运行，并重新复制当前 ID。
-- **P2P 连接失败：** 默认已允许中继回退；可开启“强制中继连接”排查直连问题。检查 Coturn 状态、TURN 端口和媒体端口范围，并核对客户端与服务端版本兼容性。
+- **P2P 连接失败：** 在“高级设置 → 设备 ID 连接策略”选择强制 UDP 或 TCP 中继并重连。检查 Coturn 状态、TURN 端口和媒体端口范围。
 - **配置修改未生效：** 在配置目录重新执行 `sudo docker compose up -d`；单纯重启容器不会应用修改过的环境变量。
 
 日志、备份和迁移操作请参考 [服务端维护说明](https://github.com/kunkundi/crossdesk-server)。

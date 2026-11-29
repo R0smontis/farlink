@@ -25,6 +25,10 @@ class Thumbnail {
     unsigned port = 52888;
   };
   static std::string LanRecordId(const std::string& device_id);
+  // Distinct record id for a credential-free entry suggested by a paired
+  // introducer. Keeping it separate from LanRecordId guarantees a suggestion
+  // can never inherit a manual record's remembered password.
+  static std::string PairedContactRecordId(const std::string& public_key);
   struct RecentConnection {
     std::filesystem::path image_path;
     std::string remote_id;
@@ -36,6 +40,11 @@ class Thumbnail {
     // Optional learned wake target, canonical AA:BB:CC:DD:EE:FF. Kept outside
     // the LAN endpoint because a sleeping device has no live listener.
     std::string wake_mac_address;
+    // Introduced, credential-free entry. auto_paired records are never used to
+    // prefill passwords and are removed when their store entry goes away.
+    bool auto_paired = false;
+    std::string public_key;
+    std::string introduced_by;
   };
 
  public:
@@ -56,6 +65,16 @@ class Thumbnail {
                       HostPlatform platform = HostPlatform::Unknown,
                       const LanTarget* lan = nullptr,
                       std::string_view wake_mac_address = {});
+
+  // Create or refresh a credential-free quick-connect entry for an introduced
+  // identity. Returns 1 when written, 0 when an existing manual record for the
+  // same LAN device was preserved, and -1 on invalid input/storage failure.
+  // The entry never stores a password and is keyed by public_key, so it cannot
+  // collide with (or overwrite) the manual LanRecordId device record.
+  int SavePairedContact(const std::string& public_key,
+                        const std::string& introduced_by,
+                        const std::string& host_name, const LanTarget& lan);
+  int DeletePairedContactRecord(const std::string& public_key);
 
   int LoadThumbnail(
       std::vector<std::pair<std::string, Thumbnail::RecentConnection>>&
@@ -92,7 +111,8 @@ class Thumbnail {
   int LoadThumbnailLocked(
       std::vector<std::pair<std::string, RecentConnection>>& connections);
   bool WriteRecord(const RecentConnection& connection);
-  bool ReadRecord(const std::filesystem::path& path, RecentConnection* connection);
+  bool ReadRecord(const std::filesystem::path& path,
+                  RecentConnection* connection) const;
 
   std::vector<std::filesystem::path> FindThumbnailPath(
       const std::filesystem::path& directory);
@@ -100,8 +120,8 @@ class Thumbnail {
   std::string AES_encrypt(const std::string& plaintext, unsigned char* key,
                           unsigned char* iv);
 
-  std::string AES_decrypt(const std::string& ciphertext, unsigned char* key,
-                          unsigned char* iv);
+  static std::string AES_decrypt(const std::string& ciphertext,
+                                 const unsigned char* key, const unsigned char* iv);
 
  private:
   mutable std::mutex mutex_;

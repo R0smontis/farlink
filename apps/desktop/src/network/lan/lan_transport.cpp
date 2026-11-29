@@ -348,6 +348,7 @@ struct Transport::Impl {
         Abort(c);
         return;
       }
+      if (!c->incoming) c->setup_time = Clock::now() - c->state->created;
       c->state->opened = true;
       Emit(Event::Open, c);
     });

@@ -30,6 +30,7 @@
 
 namespace crossdesk {
 
+class NetworkOverlayPresetAdapter;
 
 // Slint application shell. GuiRuntime remains the owner of transport, media,
 // device, clipboard, transfer and settings behavior.
@@ -130,6 +131,13 @@ private:
   void ResetSettingsUi(bool gallery_window = false);
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
   bool SaveSettingsFromUi(bool gallery_window = false);
+  // Overlay presets are isolated from the rest of the settings draft: these
+  // helpers bind the preset adapter and reload/commit only its own draft.
+  void SyncNetworkOverlayPresetsUi(bool gallery_window = false);
+  bool SaveNetworkOverlayPresetsFromUi(bool gallery_window = false);
+  void ApplyNetworkOverlayLayoutToStreams(
+      const ConfigCenter::NetworkOverlayConfig& config);
+  NetworkOverlayPresetAdapter& OverlayPresetAdapterFor(bool gallery_window);
   void ApplySettingsFromConfig(bool reconnect);
 #if _WIN32 && CROSSDESK_PORTABLE
   void CheckPortableWindowsService();
@@ -213,6 +221,9 @@ private:
   bool OpenUrl(const std::string &url);
 
   std::unique_ptr<SlintUi> ui_;
+  // Index 0 = connection window, 1 = DeskHub window. Created lazily when the
+  // settings dialog first opens for that window.
+  std::unique_ptr<NetworkOverlayPresetAdapter> overlay_preset_adapters_[2];
   CursorStateProvider cursor_state_provider_;
   std::unordered_map<std::string, CursorDeliveryState>
       cursor_delivery_states_;

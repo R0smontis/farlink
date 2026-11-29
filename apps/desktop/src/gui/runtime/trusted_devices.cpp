@@ -201,6 +201,30 @@ std::string TrustedDevices::Sign(std::string_view text) const {
   return Hex(signature.data(), signature.size());
 }
 
+bool TrustedDevices::VerifySignature(const std::string& public_key,
+                                     std::string_view text,
+                                     const std::string& signature) {
+  try {
+    if (!IsHex(public_key, 32) || !IsHex(signature, 64)) return false;
+    const auto key_bytes = Unhex(public_key, 32);
+    const auto signature_bytes = Unhex(signature, 64);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr,
+                                    key_bytes.data(), key_bytes.size()),
+        EVP_PKEY_free);
+    Context context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!key || !context ||
+        EVP_DigestVerifyInit(context.get(), nullptr, nullptr, nullptr,
+                             key.get()) != 1)
+      return false;
+    return EVP_DigestVerify(
+               context.get(), signature_bytes.data(), signature_bytes.size(),
+               reinterpret_cast<const uint8_t*>(text.data()), text.size()) == 1;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 std::optional<TrustedDevices::Device> TrustedDevices::Verify(
     const nlohmann::json& proof, const std::string& nonce, ProofFailure* failure) {
   if (failure) *failure = ProofFailure::None;
@@ -276,7 +300,7 @@ void TrustedDevices::Add(const Device& device) {
 }
 void TrustedDevices::Remove(const std::string& public_key) {
   std::lock_guard lock(mutex_);
-  if (!devices_.contains(public_key)) return;
+  if (devices_.find(public_key) == devices_.end()) return;
   auto next = devices_;
   next.erase(public_key);
   Save(next);

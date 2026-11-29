@@ -10,6 +10,7 @@
 #include <minirtc.h>
 
 #include <atomic>
+#include <cstddef>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -48,6 +49,17 @@ class ConfigCenter {
     AUTO_UDP_TCP = 1,
     FORCE_UDP = 2,
     FORCE_TCP = 3
+  };
+
+  struct DesktopPreferences {
+    bool prefer_fast_lan_route = true;
+    bool discover_paired_shortcuts = true;
+    bool show_network_overlay = false;
+    bool silent_autostart = true;
+    bool gap_compensation = true;
+    TURN_MODE turn_mode = TURN_MODE::AUTO_UDP_TCP;
+    int default_bitrate_mbps = 0;
+    int default_cursor_mode = 0;
   };
 
  public:
@@ -111,11 +123,30 @@ class ConfigCenter {
     }
   };
 
+  // A named, persisted snapshot of NetworkOverlayConfig. The effective
+  // overlay config above stays separate: editing the live overlay never
+  // silently rewrites a preset, and applying a preset is an explicit action.
+  struct NetworkOverlayPreset {
+    std::string name;
+    NetworkOverlayConfig config;
+    bool operator==(const NetworkOverlayPreset& other) const {
+      return name == other.name && config == other.config;
+    }
+  };
+  static constexpr std::size_t kMaxNetworkOverlayPresets = 8;
+  static constexpr std::size_t kMaxNetworkOverlayPresetNameBytes = 64;
+  static constexpr const char* kDefaultNetworkOverlayPresetName = "默认布局";
+  // Trims surrounding ASCII whitespace and rejects empty, over-long or
+  // control-character names. Returns an empty string when the input is not a
+  // usable preset name.
+  static std::string NormalizeNetworkOverlayPresetName(const std::string& name);
+
   // write config
   int SetLanguage(LANGUAGE language);
   int SetConnectionMode(CONNECTION_MODE mode);
   int SetIpDirectEnabled(bool enabled);
   int SetDesktopRealtimeRateControl(bool enabled);
+  int SetDesktopPreferences(const DesktopPreferences& preferences);
   int SetVideoGapCompensation(bool enabled);
   int SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT video_encode_format);
   int SetVideoFrameRatePreference(int frame_rate);
@@ -147,16 +178,22 @@ class ConfigCenter {
   // 1 = prefer local shortcuts (keys still reach the peer as copies).
   // Anything outside [0, 1] is rejected; unknown devices default to 0.
   int SetKeyboardShortcutMode(const std::string& device, int mode);
-  // bps: 0 = Auto (no cap, congestion/encoder ceiling applies), otherwise
-  // exactly one explicit preset ceiling in bits per second. Values outside
-  // the preset set are rejected; unknown devices default to 0.
+  // Zero leaves the congestion controller uncapped. An explicit per-device
+  // ceiling is a whole number of Mbps in [1, 100]; other devices inherit
+  // the desktop preference.
   int SetVideoBitrateCapBps(const std::string& device, int bps);
-  // Cursor mode: 0 = smart (auto), 1 = controller-side cursor, 2 = host-side
-  // cursor. Unknown devices resolve to 0 and values outside [0, 2] are
-  // rejected, so a stale or hand-edited profile can never select nothing.
+  // Cursor mode: 0 = smart, 1 = controller, 2 = host. A device's explicit
+  // selection takes precedence over the desktop default, including smart.
   int SetDeviceCursorMode(const std::string& device, int mode);
   int SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers);
   int SetNetworkOverlayConfig(const NetworkOverlayConfig& config);
+  // Replaces the whole preset set and the active selection as one persisted
+  // transaction. A non-empty active_name must name one of the presets; its
+  // layout also becomes the effective overlay config. An empty preset list is
+  // repaired into one default preset captured from the effective layout.
+  int SetNetworkOverlayPresetState(
+      const std::vector<NetworkOverlayPreset>& presets,
+      const std::string& active_name);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
   int SetFileTransferSavePath(const std::string& path);
@@ -176,6 +213,11 @@ class ConfigCenter {
   LANGUAGE GetLanguage() const;
   CONNECTION_MODE GetConnectionMode() const;
   bool IsIpDirectEnabled() const;
+  DesktopPreferences GetDesktopPreferences() const;
+  bool PreferFastLanRoute() const { return prefer_fast_lan_route_; }
+  bool DiscoverPairedShortcuts() const { return discover_paired_shortcuts_.load(); }
+  bool ShowNetworkOverlayByDefault() const { return show_network_overlay_; }
+  bool SilentAutostart() const { return silent_autostart_; }
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
   bool VideoGapCompensationEnabled() const { return video_gap_compensation_; }
@@ -223,6 +265,11 @@ class ConfigCenter {
   int GetDeviceCursorMode(const std::string& device) const;
   std::vector<BitrateTierConfig> GetBitrateTiers() const;
   NetworkOverlayConfig GetNetworkOverlayConfig() const;
+  // Always at least one preset: Load() migrates the effective layout into a
+  // default preset and SetNetworkOverlayPresetState repairs an empty list.
+  std::vector<NetworkOverlayPreset> GetNetworkOverlayPresets() const;
+  // Empty when the effective layout is a custom, non-preset layout.
+  std::string GetActiveNetworkOverlayPreset() const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
   bool IsPortableServicePromptSuppressed() const;
   std::string GetFileTransferSavePath() const;
@@ -248,6 +295,12 @@ class ConfigCenter {
   LANGUAGE language_ = LANGUAGE::SYSTEM;
   CONNECTION_MODE connection_mode_ = CONNECTION_MODE::DEVICE_ID;
   bool enable_ip_direct_ = true;
+  bool prefer_fast_lan_route_ = true;
+  std::atomic<bool> discover_paired_shortcuts_{true};
+  bool show_network_overlay_ = false;
+  bool silent_autostart_ = true;
+  int default_bitrate_mbps_ = 0;
+  int default_cursor_mode_ = 0;
   std::atomic<bool> desktop_realtime_rate_control_{true};
   bool video_gap_compensation_ = true;
   // This member initializer is what a fresh profile actually gets: Load()
@@ -295,6 +348,14 @@ class ConfigCenter {
   std::map<std::string, int> device_cursor_mode_;
   std::vector<BitrateTierConfig> bitrate_tiers_;
   NetworkOverlayConfig network_overlay_config_;
+  // In-class defaults also serve the fresh-profile path: Load() returns early
+  // when no config file exists, so a newly created profile must already hold
+  // one meaningful default preset.
+  std::vector<NetworkOverlayPreset> network_overlay_presets_ = {
+      {kDefaultNetworkOverlayPresetName, NetworkOverlayConfig{}}};
+  // Invariant: non-empty only while network_overlay_config_ is exactly this
+  // preset's layout. SetNetworkOverlayConfig clears it on direct edits.
+  std::string active_network_overlay_preset_ = kDefaultNetworkOverlayPresetName;
   bool portable_service_prompt_suppressed_ = false;
   std::string file_transfer_save_path_ = "";
   std::map<std::string, std::set<std::uint16_t>> device_port_forward_allowlist_;

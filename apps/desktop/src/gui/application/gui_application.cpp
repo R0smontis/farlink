@@ -57,6 +57,7 @@
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "features/settings/bitrate_cap_preset.h"
+#include "features/settings/network_overlay_presets.h"
 #include "filesystem_utf8.h"
 #include "app/launch_options.h"
 #include "localization.h"
@@ -1362,8 +1363,18 @@ int GuiApplication::Run(bool login_launch) {
         ApplySettingsFromConfig(effect == SettingEffect::reconnect);
       });
 #endif
+  // Only a login launch that the user asked to keep in the tray may start
+  // without a window. Every manual launch, and every preference to show the
+  // window at login, stays visible. The tray's MinimizeToTray() below still
+  // reports failure when no tray can be created, so a hidden start never
+  // strands the process without a way back.
+  const bool start_hidden = login_launch && config_center_->SilentAutostart();
 #ifdef __APPLE__
-  if (login_launch) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+  // A background app cannot bounce a Dock icon or steal focus while the login
+  // shell is still starting. Apply it only when the window will be hidden:
+  // an accessory app with a visible window would be missing from the Dock and
+  // the application switcher.
+  if (start_hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 #endif
   if (!InitializeSDL()) {
     return -1;
@@ -1394,14 +1405,29 @@ int GuiApplication::Run(bool login_launch) {
   // The native tray icon is managed outside Slint, so Slint cannot count it
   // when deciding whether the last hidden window should stop the event loop.
   // Keep the loop alive until the tray's explicit Exit action requests quit.
-  if (!login_launch || !MinimizeMainWindowToTray()) {
+  const bool hidden_to_tray = start_hidden && MinimizeMainWindowToTray();
+  if (!hidden_to_tray) {
     ui_->main->show();
 #if _WIN32
     ConfigureWindowsWindowIcons(ui_->main->window().win32_hwnd());
 #elif defined(__APPLE__)
     ConfigureMainWindowChrome(ui_->main->window().appkit_view());
+    if (start_hidden) {
+      // The status item needed for a hidden start is unavailable, so the
+      // window fell back to visible. Undo the background-app policy that only
+      // makes sense with a tray, otherwise the window would be absent from the
+      // Dock and the application switcher.
+      MacActivateWindow(ui_->main->window().appkit_view());
+      ui_->main_native_titlebar_attempts = 30;
+    }
     PrepareNativeFileDialog();
 #endif
+  }
+  if (login_launch) {
+    // The distinction matters when diagnosing an unexpected window at login:
+    // either the preference asked for it, or no tray could accept the hide.
+    LOG_INFO("Autostart launch: hide_requested={}, hidden_to_tray={}",
+             start_hidden, hidden_to_tray);
   }
   // The first history refresh makes remembered credentials available to the
   // ordinary LAN connection dialog for a command-line launch as well.
@@ -1752,7 +1778,32 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
     main->set_settings_save_error(
         main->global<ui::LanStrings>().invoke_error_message(UiText(error.what())));
   }
-  main->set_force_relay_enabled(config_center_->IsForceRelay());
+  const auto preferences = config_center_->GetDesktopPreferences();
+  main->set_prefer_fast_lan(preferences.prefer_fast_lan_route);
+  main->set_discover_paired_shortcuts(preferences.discover_paired_shortcuts);
+  main->set_show_network_overlay(preferences.show_network_overlay);
+  main->set_silent_autostart(preferences.silent_autostart);
+#if defined(__OHOS__)
+  main->set_silent_autostart_available(false);
+#endif
+  main->set_auto_gap(preferences.gap_compensation);
+  main->set_turn_mode_index(static_cast<int>(preferences.turn_mode));
+  main->set_default_cursor_index(preferences.default_cursor_mode);
+  std::vector<int> caps{0};
+  for (const auto& tier : config_center_->GetBitrateTiers()) {
+    if (std::find(caps.begin(), caps.end(), tier.mbps) == caps.end()) caps.push_back(tier.mbps);
+  }
+  auto selected = std::find(caps.begin(), caps.end(), preferences.default_bitrate_mbps);
+  const auto cap_index = static_cast<int>(selected - caps.begin());
+  if (selected == caps.end()) caps.push_back(preferences.default_bitrate_mbps);
+  std::vector<slint::SharedString> cap_labels;
+  cap_labels.reserve(caps.size());
+  for (int cap : caps) {
+    cap_labels.emplace_back(cap ? std::to_string(cap) + " Mbps" : localization::Literal("自动", localization_language_index_));
+  }
+  main->set_default_bitrate_values(std::make_shared<slint::VectorModel<int>>(std::move(caps)));
+  main->set_default_bitrate_options(std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(cap_labels)));
+  main->set_default_bitrate_index(cap_index);
   main->set_self_hosted_enabled(enable_self_hosted_);
 #ifdef _WIN32
   // The machine setting can also be changed by the CLI or another admin.
@@ -1805,6 +1856,7 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_gallery_bandwidth_index(ui_->gallery.stream_settings.BandwidthIndex());
   main->set_gallery_bandwidth_draft(ui_->gallery.stream_settings.BandwidthIndex());
   main->set_gallery_settings_error("");
+  SyncNetworkOverlayPresetsUi(gallery_window);
 }
 
 void GuiApplication::BindMainCallbacks(bool gallery_window) {
@@ -2005,7 +2057,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     return true;
   });
   main->on_lan_prepare_connect([this, main](slint::SharedString endpoint,
-                                           slint::SharedString saved_device_id) {
+                                           slint::SharedString saved_device_id,
+                                           bool use_saved_password) {
     try {
       const auto [address, port] = lan::ParseEndpoint(Trim(std::string(endpoint)), 52888);
       if (!LanAvailable()) return UiText(lan_error_.empty() ? "Busy" : lan_error_);
@@ -2014,16 +2067,17 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       main->set_lan_retry_after(lan_->RetryAfter(address, port));
       // History is newest first. Match both address and port, and only use
       // the latest matching record when an endpoint has been reused.
-      for (const auto& [_, recent] : recent_connections_) {
-        if (recent.lan.device_id.empty() || recent.lan.address != address ||
-            recent.lan.port != port ||
-            (!saved_device_id.empty() && recent.lan.device_id != std::string_view(saved_device_id)))
-          continue;
-        if (recent.remember_password && lan::ValidPassword(recent.password)) {
-          main->set_lan_access_password(UiText(recent.password));
-          main->set_lan_remember_password(true);
+      if (use_saved_password) {
+        for (const auto& [_, recent] : recent_connections_) {
+          if (recent.auto_paired || recent.lan.device_id.empty() || recent.lan.address != address ||
+              recent.lan.port != port || (!saved_device_id.empty() &&
+              recent.lan.device_id != std::string_view(saved_device_id))) continue;
+          if (recent.remember_password && lan::ValidPassword(recent.password)) {
+            main->set_lan_access_password(UiText(recent.password));
+            main->set_lan_remember_password(true);
+          }
+          break;
         }
-        break;
       }
       lan_error_.clear();
       main->set_lan_message("");
@@ -2087,6 +2141,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
         recent_connections_.begin(), recent_connections_.end(),
         [&](const auto& entry) { return entry.second.remote_id == remote_id; });
     if (connection != recent_connections_.end()) {
+      NotePairedContactRemoved(remote_id);
       thumbnail_->DeleteThumbnail(connection->first);
       settings_.EraseRecentConnectionAlias(remote_id);
       settings_.SaveRecentConnectionAliases();
@@ -2320,6 +2375,32 @@ bool SendVideoSettingsRequest(gui_detail::RemoteSession& props, int quality,
   props.video_settings_failed_ = false;
   props.video_settings_request_tick_ = SDL_GetTicks();
   return true;
+}
+
+// One source for the overlay fields that follow an activated preset. Stats
+// visibility is deliberately absent: showing/hiding the card is session-local
+// and must never be rewritten by a global settings change.
+void ApplyNetworkOverlayLayout(
+    const slint::ComponentHandle<ui::StreamWindow>& stream,
+    const ConfigCenter::NetworkOverlayConfig& ov) {
+  stream->set_overlay_x_ratio(ov.x_ratio);
+  stream->set_overlay_y_ratio(ov.y_ratio);
+  stream->set_overlay_width(static_cast<float>(ov.width));
+  stream->set_overlay_height(static_cast<float>(ov.height));
+  stream->set_overlay_font_size(ov.font_size);
+  stream->set_overlay_opacity_percent(ov.opacity_percent);
+  stream->set_overlay_layout_mode(ov.layout_mode);
+  stream->set_overlay_show_clock(ov.show_clock);
+  stream->set_overlay_show_transport(ov.show_transport);
+  stream->set_overlay_show_fps(ov.show_fps);
+  stream->set_overlay_show_bitrate(ov.show_bitrate);
+  stream->set_overlay_show_rtt(ov.show_rtt);
+  stream->set_overlay_show_frame_latency(ov.show_frame_latency);
+  stream->set_overlay_show_loss(ov.show_loss);
+  stream->set_overlay_show_resolution_tier(ov.show_resolution_tier);
+  stream->set_overlay_show_codec(ov.show_codec);
+  stream->set_overlay_show_endpoints(ov.show_endpoints);
+  stream->set_overlay_editable(ov.editable);
 }
 
 }  // namespace
@@ -3691,13 +3772,18 @@ void GuiApplication::UpdateLocalization() {
     return;
   }
 #if _WIN32
-  const bool available = SupportsServiceAutostart();
+  // Every Windows build can start at login for the current user. Only the
+  // installed Release additionally arms the pre-login machine service, which
+  // is what the hint describes.
+  const bool service_autostart = SupportsServiceAutostart();
   for (const auto& main : {ui_->main, ui_->wall}) {
-    main->set_service_autostart_platform(true);
-    main->set_autostart_available(available);
-    main->set_service_autostart_hint(UiText(localization::Literal(available
-        ? "开机后无需登录即可连接；登录后继续使用同一 ID、密码和完整功能。"
-        : "开机自启需要安装版 Release；便携版和 Debug 不支持无人值守服务。", language)));
+    main->set_service_autostart_platform(service_autostart);
+    main->set_autostart_available(true);
+    if (service_autostart) {
+      main->set_service_autostart_hint(UiText(localization::Literal(
+          "开机后无需登录即可连接；登录后继续使用同一 ID、密码和完整功能。",
+          language)));
+    }
   }
 #endif
   ui_localization::ApplyMainWindowStrings(ui_->main, language);
@@ -3709,6 +3795,16 @@ void GuiApplication::UpdateLocalization() {
     ui_localization::ApplyStreamWindowStrings(view.window, language);
   for (auto& [_, browser] : ui_->file_browsers)
     browser->UpdateActionLabels(language);
+#if _WIN32
+  if (!service_autostart) {
+    // Portable and Debug builds register an ordinary per-user login entry,
+    // not a machine boot service. Say so and keep the service hint hidden.
+    for (const auto& main : {ui_->main, ui_->wall}) {
+      main->global<ui::UiStrings>().set_autostart(
+          UiText(localization::Literal("登录桌面时自启", language)));
+    }
+  }
+#endif
   ui_->localized_language = language;
 }
 
@@ -4237,26 +4333,17 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   }
   {
     const auto ov = config_center_->GetNetworkOverlayConfig();
-    stream->set_overlay_x_ratio(ov.x_ratio);
-    stream->set_overlay_y_ratio(ov.y_ratio);
-    stream->set_overlay_width(static_cast<float>(ov.width));
-    stream->set_overlay_height(static_cast<float>(ov.height));
-    stream->set_overlay_font_size(ov.font_size);
-    stream->set_overlay_opacity_percent(ov.opacity_percent);
-    stream->set_overlay_layout_mode(ov.layout_mode);
-    stream->set_overlay_show_clock(ov.show_clock);
-    stream->set_overlay_show_transport(ov.show_transport);
-    stream->set_overlay_show_fps(ov.show_fps);
-    stream->set_overlay_show_bitrate(ov.show_bitrate);
-    stream->set_overlay_show_rtt(ov.show_rtt);
-    stream->set_overlay_show_frame_latency(ov.show_frame_latency);
-    stream->set_overlay_show_loss(ov.show_loss);
-    stream->set_overlay_show_resolution_tier(ov.show_resolution_tier);
-    stream->set_overlay_show_codec(ov.show_codec);
-    stream->set_overlay_show_endpoints(ov.show_endpoints);
-    stream->set_overlay_editable(ov.editable);
+    ApplyNetworkOverlayLayout(stream, ov);
     view.overlay_config_loaded = true;
   }
+  // The global default seeds visibility exactly once per session. Later
+  // toggles only update the session object and never write the preference.
+  if (!view.session->net_traffic_stats_seeded_) {
+    view.session->net_traffic_stats_seeded_ = true;
+    view.session->net_traffic_stats_button_pressed_ =
+        config_center_->ShowNetworkOverlayByDefault();
+  }
+  stream->set_stats_visible(view.session->net_traffic_stats_button_pressed_);
   stream->set_host_lock_on_disconnect(config_center_->IsLockOnDisconnect());
   stream->set_force_relay_enabled(config_center_->IsForceRelay());
   BindStreamCallbacks(view);
@@ -4283,6 +4370,50 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
     view.normal_size = *saved;
   stream->window().set_size(slint::LogicalSize({
       static_cast<float>(view.normal_size.width), static_cast<float>(view.normal_size.height)}));
+}
+
+NetworkOverlayPresetAdapter& GuiApplication::OverlayPresetAdapterFor(
+    bool gallery_window) {
+  const size_t slot = gallery_window ? 1 : 0;
+  if (!overlay_preset_adapters_[slot]) {
+    auto adapter = std::make_unique<NetworkOverlayPresetAdapter>(
+        *config_center_,
+        [this](const ConfigCenter::NetworkOverlayConfig& config) {
+          ApplyNetworkOverlayLayoutToStreams(config);
+        });
+    adapter->Bind(ui_->Window(gallery_window));
+    adapter->Reset(localization_language_index_);
+    overlay_preset_adapters_[slot] = std::move(adapter);
+  }
+  return *overlay_preset_adapters_[slot];
+}
+
+void GuiApplication::SyncNetworkOverlayPresetsUi(bool gallery_window) {
+  if (!ui_) return;
+  auto& adapter = OverlayPresetAdapterFor(gallery_window);
+  // Rebind on every open: the settings draft is rebuilt from ConfigCenter and
+  // a replaced window must receive the model and callbacks again.
+  adapter.Bind(ui_->Window(gallery_window));
+  adapter.Reset(localization_language_index_);
+}
+
+bool GuiApplication::SaveNetworkOverlayPresetsFromUi(bool gallery_window) {
+  if (!ui_) return true;
+  auto& main = ui_->Window(gallery_window);
+  auto& adapter = OverlayPresetAdapterFor(gallery_window);
+  if (adapter.Commit(localization_language_index_)) return true;
+  main->set_settings_tab(2);
+  main->set_settings_save_error(UiText(localization::Literal(
+      "保存失败，请重试", localization_language_index_)));
+  return false;
+}
+
+void GuiApplication::ApplyNetworkOverlayLayoutToStreams(
+    const ConfigCenter::NetworkOverlayConfig& config) {
+  if (!ui_) return;
+  for (auto& [_, view] : ui_->streams) {
+    ApplyNetworkOverlayLayout(view.window, config);
+  }
 }
 
 void GuiApplication::SyncStreamWindow(StreamView& view) {
@@ -5696,19 +5827,33 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
   config_center_->SetVideoEncodeFormat(
       static_cast<ConfigCenter::VIDEO_ENCODE_FORMAT>(
           video_encode_format_button_value_));
-  config_center_->SetForceRelay(main->get_force_relay_enabled());
-  main->set_force_relay_enabled(config_center_->IsForceRelay());
+  const auto bitrate = main->get_default_bitrate_values()->row_data(main->get_default_bitrate_index());
+  if (!bitrate || config_center_->SetDesktopPreferences({main->get_prefer_fast_lan(),
+          main->get_discover_paired_shortcuts(), main->get_show_network_overlay(),
+          main->get_silent_autostart(), main->get_auto_gap(),
+          static_cast<ConfigCenter::TURN_MODE>(main->get_turn_mode_index()),
+          *bitrate, main->get_default_cursor_index()}) != 0) {
+    if (wall_changed) ui_->gallery.Save(ui_->gallery_path);
+    main->set_settings_tab(2);
+    main->set_settings_save_error(UiText(localization::Literal("保存失败，请重试", localization_language_index_)));
+    return false;
+  }
 #if !defined(__OHOS__)
   bool identity_ready = true;
 #ifdef _WIN32
-  identity_ready = !enable_autostart_ || PrepareSharedGuiIdentity(false);
+  // A portable/Debug save only writes the per-user login entry; never arm the
+  // machine service from this path.
+  identity_ready = !enable_autostart_ || !SupportsServiceAutostart() ||
+                   PrepareSharedGuiIdentity(false);
 #endif
   if (!identity_ready || config_center_->SetAutostart(enable_autostart_) != 0) {
     enable_autostart_ = config_center_->IsEnableAutostart();
     main->set_autostart_enabled(enable_autostart_);
     main->set_settings_save_error(UiText(
 #ifdef _WIN32
-        localization::Literal("无法配置无人值守服务，请检查管理员权限和安装文件。", localization_language_index_)));
+        localization::Literal(SupportsServiceAutostart()
+            ? "无法配置无人值守服务，请检查管理员权限和安装文件。"
+            : "保存失败，请重试", localization_language_index_)));
 #else
         localization::Literal("保存失败，请重试", localization_language_index_)));
 #endif
@@ -5763,6 +5908,7 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
         "保存失败，请重试", localization_language_index_)));
     return false;
   }
+  if (!SaveNetworkOverlayPresetsFromUi(gallery_window)) return false;
   ApplySettingsFromConfig(previous_server !=
                           GetSignalServerSettings(*config_center_));
   ResetSettingsUi(gallery_window);
@@ -5840,7 +5986,7 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
       if (recent.remote_id == input && !recent.lan.device_id.empty()) {
         ui_->main->invoke_request_lan_connection(
             UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)),
-            UiText(recent.lan.device_id));
+            UiText(recent.lan.device_id), !recent.auto_paired);
         return;
       }
     return;
@@ -5908,7 +6054,7 @@ void GuiApplication::ProcessLanConnectLaunchOption() {
   // address into the main window: validation, remembered-password prefill
   // and retry-after display all come from the same callback.
   LOG_INFO("--lan-connect {}: no password in FARLINK_LAN_PASSWORD, opening the UI dialog", endpoint);
-  ui_->main->invoke_request_lan_connection(UiText(endpoint), slint::SharedString{});
+  ui_->main->invoke_request_lan_connection(UiText(endpoint), slint::SharedString{}, true);
 }
 
 void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& session) {

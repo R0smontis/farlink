@@ -691,12 +691,21 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
   std::shared_lock lock(remote_sessions_mutex_);
   auto it = remote_sessions_.find(remote_id);
   if (it == remote_sessions_.end()) {
-    if (remote_id.rfind("lan-", 0) == 0)
+    if (remote_id.rfind("lan-", 0) == 0) {
+      std::string paired_lan_id;
+      if (PairedContactRecordLanId(remote_id, &paired_lan_id) &&
+          !paired_lan_id.empty())
+        for (const auto& [_, props] : remote_sessions_)
+          if (props->lan_session_ && !props->closing_ &&
+              props->lan_session_->target.device_id == paired_lan_id)
+            return props;
       for (const auto& [_, props] : remote_sessions_)
         if (props->lan_session_ && !props->closing_ &&
             Thumbnail::LanRecordId(props->lan_session_->target.device_id) ==
                 remote_id)
           return props;
+      return nullptr;
+    }
     return nullptr;
   }
   return it->second;

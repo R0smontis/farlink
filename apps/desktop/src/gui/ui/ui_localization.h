@@ -129,7 +129,24 @@ inline int ApplyMainWindowStrings(
       Text(localization::pause_video_when_minimized[language]));
   strings.set_pause_video_when_minimized_hint(
       Text(localization::pause_video_when_minimized_hint[language]));
-  strings.set_force_relay(Text(localization::force_relay[language]));
+  const auto label = [language](const char* key) { return Text(localization::Literal(key, language)); };
+  const auto choices = [&label](std::initializer_list<const char*> keys) {
+    std::vector<slint::SharedString> options;
+    options.reserve(keys.size());
+    for (const char* key : keys) options.push_back(label(key));
+    return std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(options));
+  };
+  strings.set_advanced(label("高级设置"));
+  strings.set_prefer_fast_lan(label("重连时自动选择较快路径"));
+  strings.set_paired_shortcuts(label("自动发现已配对设备的快捷连接"));
+  strings.set_id_route(label("设备 ID 连接策略"));
+  strings.set_id_route_options(choices({"仅直连", "自动（直连优先）", "强制 UDP 中继", "强制 TCP 中继"}));
+  strings.set_show_overlay(label("默认显示网络信息悬浮窗"));
+  strings.set_silent_login(label("自启时隐藏主窗口"));
+  strings.set_auto_gap(label("自动卡顿补偿"));
+  strings.set_default_bitrate(label("默认码率上限"));
+  strings.set_default_cursor(label("默认鼠标模式"));
+  strings.set_cursor_options(choices({"智能鼠标", "主控端鼠标", "被控端鼠标"}));
   strings.set_self_hosted(
       Text(localization::self_hosted_server_config[language]));
   strings.set_autostart(Text(localization::enable_autostart[language]));

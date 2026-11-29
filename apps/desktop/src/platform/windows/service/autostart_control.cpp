@@ -33,7 +33,11 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error) {
   const bool migrate = change == StartupChange::migrate_at_install ||
                        change == StartupChange::migrate_in_gui;
   if (!SupportsServiceAutostart()) {
-    if (migrate) return true;
+    // Portable and Debug builds have no service, but a legacy opt-in may still
+    // live in this user's Run key. Upgrade its command in place so the login
+    // launch can honour the hide-at-startup preference; never opt anyone in.
+    if (migrate)
+      return platform::MigrateLegacyAutostart(platform::kMachineAppName);
     if (change == StartupChange::enable) {
       error = "Unattended startup requires the installed Release build";
       return false;

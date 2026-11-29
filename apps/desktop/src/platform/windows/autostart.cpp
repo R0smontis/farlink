@@ -22,6 +22,9 @@ using Bstr = std::unique_ptr<OLECHAR, decltype(&SysFreeString)>;
 
 constexpr wchar_t kRunKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// Login launches are marked so the GUI can tell them from a manual start and
+// decide whether to stay in the tray. The scheduled task already passes it.
+constexpr wchar_t kAutostartArgument[] = L"--autostart";
 
 Bstr MakeBstr(const std::wstring& value) {
   return Bstr(SysAllocString(value.c_str()), SysFreeString);
@@ -128,6 +131,22 @@ bool RemoveRunEntry(const std::wstring& app_name) {
   return false;
 }
 
+// Reads the value shape this application writes: "<executable>" with an
+// optional trailing --autostart marker. Anything else belongs to another
+// program and must never be migrated or removed as this installation's entry.
+bool ParseRunCommand(const std::wstring& command, std::wstring* executable,
+                     bool* marked) {
+  if (command.size() < 2 || command.front() != L'"') return false;
+  const auto closing = command.find(L'"', 1);
+  if (closing == std::wstring::npos) return false;
+  const std::wstring suffix = command.substr(closing + 1);
+  if (!suffix.empty() && suffix != std::wstring(L" ") + kAutostartArgument)
+    return false;
+  *executable = command.substr(1, closing - 1);
+  *marked = !suffix.empty();
+  return true;
+}
+
 bool EnableRunEntry(const std::wstring& app_name,
                     const std::wstring& executable) {
   HKEY key = nullptr;
@@ -137,7 +156,8 @@ bool EnableRunEntry(const std::wstring& app_name,
     LOG_ERROR("Windows autostart open Run key failed: error={}", opened);
     return false;
   }
-  const std::wstring command = L"\"" + executable + L"\"";
+  const std::wstring command =
+      L"\"" + executable + L"\" " + kAutostartArgument;
   const LONG result = RegSetValueExW(
       key, app_name.c_str(), 0, REG_SZ,
       reinterpret_cast<const BYTE*>(command.c_str()),
@@ -156,7 +176,8 @@ bool RegisterLogonTask(const std::wstring& app_name,
   if (!scheduler.Open()) return false;
   auto name = MakeBstr(AutostartTaskName(app_name, sid));
   auto xml = MakeBstr(BuildAutostartTaskXml(
-      sid, executable.wstring(), executable.parent_path().wstring(), L"--autostart"));
+      sid, executable.wstring(), executable.parent_path().wstring(),
+      kAutostartArgument));
   auto user = MakeBstr(sid);
   if (!name || !xml || !user) return false;
   VARIANT user_id{};
@@ -225,7 +246,7 @@ bool MigrateLogonTask(const std::wstring& app_name, const std::wstring& executab
   if (!Check(exec->get_Arguments(&raw_args), "read logon arguments")) return false;
   Bstr args(raw_args, SysFreeString);
   if (args && *args.get()) return true;  // Already marked or customized.
-  auto marker = MakeBstr(L"--autostart");
+  auto marker = MakeBstr(kAutostartArgument);
   if (!marker || !Check(exec->put_Arguments(marker.get()), "set logon arguments")) return false;
   const VARIANT empty{};
   ComPtr<IRegisteredTask> updated;
@@ -233,6 +254,23 @@ bool MigrateLogonTask(const std::wstring& app_name, const std::wstring& executab
                    name.get(), definition.Get(), TASK_UPDATE | TASK_IGNORE_REGISTRATION_TRIGGERS,
                    empty, empty, TASK_LOGON_INTERACTIVE_TOKEN, empty, updated.GetAddressOf()),
                "update logon arguments");
+}
+
+// Recognises a Run value that belongs to this executable: the quoted form with
+// an optional --autostart marker, or the bare executable path written by older
+// builds. `marked` is false for the legacy bare form. Quoted commands with
+// unknown arguments and other executables are rejected so they are never
+// rewritten.
+bool IsOwnRunCommand(const std::wstring& command, const std::wstring& path,
+                     bool* marked) {
+  std::wstring installed;
+  if (ParseRunCommand(command, &installed, marked))
+    return _wcsicmp(installed.c_str(), path.c_str()) == 0;
+  std::wstring legacy = command;
+  if (legacy.size() >= 2 && legacy.front() == L'"' && legacy.back() == L'"')
+    legacy = legacy.substr(1, legacy.size() - 2);
+  *marked = false;
+  return _wcsicmp(legacy.c_str(), path.c_str()) == 0;
 }
 
 }  // namespace
@@ -287,17 +325,26 @@ bool IsAutostartEnabled(const std::string& app_name) {
 }
 
 bool MigrateLegacyAutostart(const std::string& app_name) {
-  if (!kAutostartRequiresElevation) return true;
   std::wstring command;
   const auto name = FromUtf8(app_name);
   const auto executable = GetAutostartExecutablePath();
   if (name.empty() || executable.empty()) return false;
   const auto path = FromUtf8(executable);
   const LONG result = ReadRunEntry(name, &command);
+  if (!kAutostartRequiresElevation) {
+    // Portable and Debug builds start through the per-user Run key. Upgrade
+    // their own unmarked entry in place so a login launch can be told from a
+    // manual one; entries of other copies are left untouched.
+    if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
+      return true;
+    if (result != ERROR_SUCCESS) return false;
+    bool marked = false;
+    if (!IsOwnRunCommand(command, path, &marked) || marked) return true;
+    return EnableRunEntry(name, path);
+  }
   if (result == ERROR_SUCCESS) {
-    if (command.size() >= 2 && command.front() == L'"' && command.back() == L'"')
-      command = command.substr(1, command.size() - 2);
-    if (_wcsicmp(command.c_str(), path.c_str()) == 0)
+    bool marked = false;
+    if (IsOwnRunCommand(command, path, &marked))
       return EnableAutostart(app_name, executable);
   } else if (result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND) {
     return false;
@@ -346,9 +393,8 @@ bool CollectInstalledAutostart(const std::string& app_name,
   if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
     return true;
   if (result != ERROR_SUCCESS) return false;
-  if (command.size() >= 2 && command.front() == L'"' && command.back() == L'"')
-    command = command.substr(1, command.size() - 2);
-  matching_run_entry = _wcsicmp(command.c_str(), executable.c_str()) == 0;
+  bool marked = false;
+  matching_run_entry = IsOwnRunCommand(command, executable, &marked);
   return true;
 }
 

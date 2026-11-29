@@ -7,6 +7,7 @@
 #ifndef _LAN_TRANSPORT_H_
 #define _LAN_TRANSPORT_H_
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -58,6 +59,7 @@ class Transport {
     // was presented.
     std::string certificate_sha256;
     // Published by Open, immutable thereafter.
+    std::chrono::steady_clock::duration setup_time{};
     std::string local_address, remote_address;
 
    private:

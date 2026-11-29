@@ -184,7 +184,7 @@ Desktop and native mobile controllers remember confirmed resolutions per remote 
 
 ## Client settings and updates
 
-Open **☰ → Settings** in the top-right corner, choose **General / DeskHub**, and click **Save** to apply changes. Switching tabs preserves pending changes; **Cancel** discards them. General settings are grouped into interface, video, networking, and further sections available by scrolling. Configure codecs and connections before connecting; some settings are disabled during an active session. Adjust ordinary session quality, frame rate, and video preference from its toolbar.
+Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save** applies your choices and **Cancel** discards them.
 
 <p align="center">
   <img src="images/desktop-settings-en.png" width="720" alt="Updated General settings with General and DeskHub tabs, language, video codec, and networking options" />
@@ -196,11 +196,14 @@ Open **☰ → Settings** in the top-right corner, choose **General / DeskHub**,
 | Capture Method (Windows) | Auto / DXGI / WGC / GDI; choose Auto for automatic headless adaptation |
 | Video Encode Format | H.264 / AV1; H.264 automatically prefers hardware codecs, with software fallback when unavailable or initialization fails; desktop AV1 uses software codecs |
 | Enable direct IP | Enabled by default; saving starts or stops direct IP immediately. Disabling disconnects IP sessions, stops listeners, and hides the mode button; the choice persists across restarts |
-| Force Relay | When off, automatically select a connection path with P2P and TURN relay fallback; when on, use relay connections only |
+| Device ID connections (Advanced) | Auto prefers a direct connection and permits TURN fallback. Other choices are Direct only, Force UDP relay and Force TCP relay. Choose Direct only on both devices to keep media off your relay |
+| Compare paths on reconnect | Compare the saved address and a verified physical LAN candidate when reconnecting to a saved device. Turn this off to use the saved address |
+| Network overlay | Choose whether new sessions show the overlay and save up to eight named layouts. You can still toggle its visibility within a session |
+| Default bitrate cap and pointer mode | New devices inherit these defaults. An individual device's saved choices take precedence. You can also toggle automatic stall compensation here |
 | Save remote screen previews | On by default. When disabled, the thumbnail area shows the remote device’s platform and existing previews are cleared; connection records and passwords are preserved |
 | Privacy screen on connect | Automatically enable privacy when this computer is controlled remotely; the controller can toggle it from the session toolbar |
 | Self-Hosted Config | Click Edit to set the server address and signaling port, then enable the switch on the right |
-| Auto Start | Installed Windows Release builds use the same ID and password before and after sign-in, with the GUI attaching to the background service after login. Unavailable in portable and Debug Windows builds. With Auto Start enabled, CrossDesk starts in the system tray at desktop login. Open the main window from the tray. |
+| Auto Start / Hide window at login | Choose whether the main window opens at login or stays in the tray. Open Farlink manually or from the tray to show it. Windows unattended boot access uses the service |
 | Enable Daemon | On Windows / macOS / Linux desktops, saving immediately enables or disables restart after an abnormal exit. Normal exit or logoff does not relaunch the app; headless console mode does not use the built-in daemon |
 | File Save Path | Choose where received files are saved |
 

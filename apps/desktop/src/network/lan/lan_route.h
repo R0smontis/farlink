@@ -16,6 +16,13 @@ namespace crossdesk::lan::route {
 // so a stale or unreachable discovery hint must not delay it noticeably.
 inline constexpr std::chrono::milliseconds kProbeWindow{500};
 
+// Use comparable TCP + TLS + WebSocket setup times, measured on the transport
+// thread. Prefer the local path on a near tie to tolerate scheduler jitter.
+inline bool CompetitivePhysicalPath(std::chrono::steady_clock::duration saved,
+                                    std::chrono::steady_clock::duration physical) {
+  return physical <= saved + std::chrono::milliseconds(10);
+}
+
 // Saved-device reconnect candidate lifecycle. Discovery decides which hint is
 // fresh and physical; TLS decides whether the peer holds the saved endpoint's
 // certificate (a mismatch closes the channel before Open). This small state
@@ -39,11 +46,13 @@ class SavedProbe {
   }
 
   // TLS pinning succeeded before this event; these are routing checks only.
-  Action CandidateOpened(bool physical_lan, bool expected_address, bool late) {
+  Action CandidateOpened(bool physical_lan, bool expected_address, bool late,
+                         bool competitive) {
     if (!pending_) return Action::Fail;
     pending_ = false;
-    return !late && physical_lan && expected_address ? Action::Adopt
-                                                     : Unavailable();
+    if (!late && physical_lan && expected_address && (saved_closed_ || competitive))
+      return Action::Adopt;
+    return Unavailable();
   }
   Action CandidateClosed() {
     if (!pending_) return Action::Fail;

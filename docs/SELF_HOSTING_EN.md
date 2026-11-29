@@ -4,11 +4,13 @@
 
 Signaling and TURN deployment are maintained in [CrossDesk Server](https://github.com/kunkundi/crossdesk-server). Use matching server configuration files from the same release. This guide focuses on deployment entry points and the current client UI.
 
-Using the public CrossDesk service does not require deploying a server. Continue here if you want both devices to use your own service. Update the server before upgrading to clients that require device identity authentication, then configure both ends with the same server address and port.
+Farlink requires a configured signaling server for Device ID connections. Configure both ends with the same address and port. Update the server before upgrading clients that require device identity authentication.
 
 ## 1. Deploy the server
 
 These steps target a Linux server with Docker Engine and the Compose plugin installed. Confirm that `docker compose version` works. The current Compose deployment uses host networking and runs signaling and Coturn separately.
+
+A low-bandwidth VPS can host signaling and STUN for remote access. A direct connection carries video and audio between the two devices. To keep media off your server, select **Settings → Advanced → Device ID connections → Direct only** on both clients. If you enable TURN fallback, sessions that use the relay share the VPS uplink. LAN IP connections work independently of the VPS.
 
 Follow the [server deployment guide](https://github.com/kunkundi/crossdesk-server#运行服务). Download `compose.yaml` and `env.example` from its [Releases](https://github.com/kunkundi/crossdesk-server/releases) into one directory and run there:
 

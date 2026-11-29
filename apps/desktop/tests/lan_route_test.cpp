@@ -102,7 +102,7 @@ void AdoptsSameCertificateOnPhysicalPath() {
   // TLS accepted the pinned certificate, the connection opened on a physical
   // local interface, reached the hinted address, and arrived inside the
   // window: adopt it.
-  Expect(probe.CandidateOpened(true, true, false) == Action::Adopt,
+  Expect(probe.CandidateOpened(true, true, false, true) == Action::Adopt,
          "same certificate on a physical path is adopted");
   Expect(!probe.pending(), "adoption ends the probe");
   Expect(probe.CandidateClosed() == Action::Fail,
@@ -122,19 +122,19 @@ void FallsBackWhenCandidateFails() {
   Expect(probe.CandidateTimeout() == Action::Continue,
          "timed out candidate keeps the saved route");
   Expect(!probe.pending(), "timeout ends the probe");
-  Expect(probe.CandidateOpened(true, true, false) == Action::Fail,
+  Expect(probe.CandidateOpened(true, true, false, true) == Action::Fail,
          "a late success never steals an authenticated saved route");
 
   probe.Begin();
-  Expect(probe.CandidateOpened(true, true, true) == Action::Continue,
+  Expect(probe.CandidateOpened(true, true, true, true) == Action::Continue,
          "late candidate keeps the saved route");
 
   probe.Begin();
-  Expect(probe.CandidateOpened(true, false, false) == Action::Continue,
+  Expect(probe.CandidateOpened(true, false, false, true) == Action::Continue,
          "connection to an unexpected address keeps the saved route");
 
   probe.Begin();
-  Expect(probe.CandidateOpened(false, true, false) == Action::Continue,
+  Expect(probe.CandidateOpened(false, true, false, true) == Action::Continue,
          "non-physical local socket keeps the saved route");
 }
 
@@ -143,7 +143,7 @@ void SavedCloseDuringProbe() {
   probe.Begin();
   Expect(probe.SavedClosed() == Action::Wait,
          "saved close keeps waiting for the verified candidate");
-  Expect(probe.CandidateOpened(true, true, false) == Action::Adopt,
+  Expect(probe.CandidateOpened(true, true, false, false) == Action::Adopt,
          "same certificate still completes the reconnect");
 
   probe.Begin();
@@ -158,13 +158,25 @@ void SavedCloseDuringProbe() {
 
   probe.Begin();
   probe.SavedClosed();
-  Expect(probe.CandidateOpened(false, true, false) == Action::Fail,
+  Expect(probe.CandidateOpened(false, true, false, true) == Action::Fail,
          "non-physical candidate after saved close fails the reconnect");
 
   Expect(probe.SavedClosed() == Action::Fail,
          "saved close without a pending candidate does not start one");
-  Expect(probe.CandidateOpened(true, true, false) == Action::Fail,
+  Expect(probe.CandidateOpened(true, true, false, true) == Action::Fail,
          "candidate open without begin is rejected");
+}
+
+void KeepsClearlyFasterSavedPath() {
+  using namespace std::chrono_literals;
+  using crossdesk::lan::route::CompetitivePhysicalPath;
+  SavedProbe probe;
+  probe.Begin();
+  Expect(probe.CandidateOpened(true, true, false, CompetitivePhysicalPath(7ms, 90ms)) ==
+             Action::Continue, "a slower physical interface cannot displace a fast saved path");
+  probe.Begin();
+  Expect(probe.CandidateOpened(true, true, false, CompetitivePhysicalPath(12ms, 15ms)) ==
+             Action::Adopt, "prefer the local path on a near tie");
 }
 
 }  // namespace
@@ -177,6 +189,7 @@ int main() {
   AdoptsSameCertificateOnPhysicalPath();
   FallsBackWhenCandidateFails();
   SavedCloseDuringProbe();
+  KeepsClearlyFasterSavedPath();
   if (failures) {
     std::cerr << failures << " failure(s)\n";
     return 1;

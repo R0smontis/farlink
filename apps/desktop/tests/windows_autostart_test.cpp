@@ -204,6 +204,11 @@ bool CheckTask(ITaskFolder* folder, BSTR task_name,
       "Unicode command round-trips");
   SysFreeString(path);
   path = nullptr;
+  ok &= Expect(SUCCEEDED(exec->get_Arguments(&path)) && path &&
+                   std::wstring(path) == L"--autostart",
+               "login launch is marked for startup visibility handling");
+  SysFreeString(path);
+  path = nullptr;
   ok &= Expect(SUCCEEDED(exec->get_WorkingDirectory(&path)) && path &&
                    executable.parent_path().wstring() == path,
                "working directory is executable directory");
@@ -275,6 +280,8 @@ int RunTests(ITaskFolder* folder) {
                  "portable/debug does not create elevated task");
     ok &= Expect(!ReadRun(name).empty(),
                  "portable/debug retains ordinary startup");
+    ok &= Expect(ReadRun(name) == L"\"" + executable.wstring() + L"\" --autostart",
+                 "portable/debug marks the migrated login launch");
   }
   ok &= Expect(platform::EnableAutostart(app, alternate.u8string()),
                "update executable path");
@@ -294,8 +301,8 @@ int RunTests(ITaskFolder* folder) {
       ok = false;
     }
   } else {
-    ok &= Expect(ReadRun(name) == L"\"" + alternate.wstring() + L"\"",
-                 "Run command quotes Unicode path with spaces");
+    ok &= Expect(ReadRun(name) == L"\"" + alternate.wstring() + L"\" --autostart",
+                 "Run command quotes Unicode path and marks the login launch");
   }
   ok &= Expect(platform::RemoveInstalledAutostart(app),
                "uninstall skips another executable");

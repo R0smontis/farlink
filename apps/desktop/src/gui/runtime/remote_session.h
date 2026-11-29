@@ -184,6 +184,10 @@ struct RemoteSession {
   std::atomic<bool> recent_connection_dirty_{false};
   bool rejoin_ = false;
   bool net_traffic_stats_button_pressed_ = false;
+  // One-shot seed for the global "show overlay by default" preference. Set
+  // when the stream window is first created; later in-session toggles stay
+  // session-local and survive window reopen without re-reading the setting.
+  bool net_traffic_stats_seeded_ = false;
   bool enable_mouse_control_ = true;
   bool mouse_controller_is_started_ = false;
   bool audio_capture_button_pressed_ = true;

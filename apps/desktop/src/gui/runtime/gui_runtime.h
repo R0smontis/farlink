@@ -34,6 +34,7 @@
 #include "features/settings/settings_manager.h"
 #include "features/settings/remote_resolution_store.h"
 #include "network/lan/lan_session_manager.h"
+#include "network/lan/paired_contacts.h"
 #include "privacy_controller.h"
 #include "runtime/gui_state.h"
 #include "runtime/disconnect_lock_policy.h"
@@ -205,7 +206,83 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool AddTrustedDevice(const TrustedDevices::Device& device);
   bool RemoveTrustedDevice(const std::string& public_key);
   int SendTrustMessage(const std::string& remote_id, const nlohmann::json& message);
+  // Introduced-contact exchange over the authenticated reliable control
+  // stream. It only ever produces credential-free quick entries; admission
+  // and remembered passwords stay tied to the device trust/manual flows.
+  void InitializePairedContacts(const std::filesystem::path& directory);
+  void TickPairedContacts();
+  void HandlePairedContactsHostInfo(const std::string& id,
+                                    const nlohmann::json& message);
+  bool HandlePairedContactsMessage(const std::string& id,
+                                   PeerEventHandler* events, const char* data,
+                                   size_t size);
+  void NotePairedContactRemoved(const std::string& record_id);
+  void ForgetPairedContactsPeer(const std::string& id);
+  void NoteTrustedDevicesChanged();
+  void RemovePairedContactsIntroducedBy(const std::string& public_key);
+  bool PairedContactRecordLanId(const std::string& record_id,
+                                std::string* lan_id) const;
   std::unique_ptr<TrustedDevices> trusted_devices_;
+  struct PairedContactsPeer {
+    lan::PairedContactHandshake handshake;
+    uint64_t exchange_generation = 0;
+    bool opt_out_sent = false;
+    // True once this session has completed a signed response. Lets a local
+    // re-enable probe the same connection without waiting for new host info.
+    bool ever_verified = false;
+    std::chrono::steady_clock::time_point last_challenge_receive{};
+    std::chrono::steady_clock::time_point last_opt_out_receive{};
+    std::chrono::steady_clock::time_point challenge_deadline{};
+    std::chrono::steady_clock::time_point next_challenge{};
+    std::chrono::steady_clock::time_point next_response{};
+    uint64_t opt_out_issued_at = 0;
+    std::string opt_out_nonce;
+  };
+  struct PendingPairedContacts {
+    lan::PairedContactBundle bundle;
+    std::string from;
+  };
+  struct PendingPairedOptOut {
+    std::string introducer;
+  };
+  std::unique_ptr<lan::PairedContactsStore> paired_contacts_;
+  mutable std::mutex paired_contacts_mutex_;
+  std::map<std::string, PairedContactsPeer> paired_contacts_peers_;
+  std::vector<PendingPairedContacts> pending_paired_contacts_;
+  std::vector<PendingPairedOptOut> pending_paired_opt_outs_;
+  // LAN ids proven by a direct signed handshake, keyed by public key. Never
+  // populated from third-party contact rows.
+  std::map<std::string, std::string> known_lan_ids_;
+  // Last endpoint/name written for each auto quick entry, so the UI tick does
+  // not rewrite the same record every second.
+  struct PairedContactMaterialized {
+    std::string address;
+    std::string name;
+    unsigned port = 0;
+  };
+  std::map<std::string, PairedContactMaterialized>
+      paired_contact_materialized_;
+  uint64_t paired_contacts_generation_ = 1;
+  std::chrono::steady_clock::time_point next_paired_contacts_tick_{};
+  bool paired_contacts_purged_ = true;
+  bool SendPairedContactsPayload(const std::string& id,
+                                 const std::string& payload);
+  bool SendPairedContactsChallenge(const std::string& id);
+  bool SendPairedContactsResponse(const std::string& id,
+                                  const std::string& nonce);
+  bool SendPairedContactsOptOut(const std::string& id);
+  bool HandlePairedContactsChallenge(const std::string& id,
+                                     PeerEventHandler* events,
+                                     const nlohmann::json& message);
+  bool HandlePairedContactsOptOut(const std::string& id,
+                                  PeerEventHandler* events,
+                                  std::string_view wire);
+  bool PairedContactsPeerIdentityVerified(const std::string& id,
+                                          bool controller_side);
+  bool PairedContactsSessionMatches(const std::string& id,
+                                    PeerEventHandler* events,
+                                    bool* controller_side);
+  void TickPairedContactsPeer(const std::string& id, bool controller_side);
   struct ControllerTrust {
     PeerEventHandler* events = nullptr;
     std::string nonce;
