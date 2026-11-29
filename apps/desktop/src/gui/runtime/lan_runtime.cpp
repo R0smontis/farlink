@@ -162,7 +162,8 @@ void GuiRuntime::TickLan() {
   }
 }
 void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
-                            std::string password, bool remember_password) {
+                            std::string password, bool remember_password,
+                            std::string_view saved_device_id) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
     return;
   try {
@@ -181,7 +182,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
       props->enable_mouse_control_ = false;
     }
     lan_view_only_pending_ = false;
-    auto session = lan_->Connect(address, port, std::move(password));
+    auto session = lan_->Connect(address, port, std::move(password), saved_device_id);
     lan_connecting_ = session;
     props->lan_session_ = session;
     props->remote_id_ = session->key;

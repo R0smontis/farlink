@@ -497,14 +497,15 @@ export component MainWindow inherits Window {
     function submit-connection() {
         if root.connection-pending || root.lan-connecting { return; }
         if root.lan-mode {
-            root.request-lan-connection(root.remote-id-input);
+            root.request-lan-connection(root.remote-id-input, "");
         } else { root.connect-requested(root.remote-id-input); }
     }
-    public function request-lan-connection(address: string) {
+    public function request-lan-connection(address: string, saved-device-id: string) {
         if !root.ip-direct-enabled || root.connection-pending || root.lan-connecting || root.lan-open { return; }
         root.lan-access-password = "";
         root.lan-remember-password = false;
-        let error = root.lan-prepare-connect(address);
+        root.lan-saved-device-id = saved-device-id;
+        let error = root.lan-prepare-connect(address, saved-device-id);
         root.connection-input-error = error == "Invalid LAN endpoint"
             ? GalleryStrings.texts[55]
             : LanStrings.error-message(error);
@@ -565,6 +566,7 @@ export component MainWindow inherits Window {
     }
     in-out property <string> lan-remote-address;
     in-out property <string> lan-remote-port: "52888";
+    private property <string> lan-saved-device-id;
     in-out property <bool> lan-password-pending;
     in-out property <bool> lan-connecting;
     in-out property <int> lan-retry-after;
@@ -575,8 +577,8 @@ export component MainWindow inherits Window {
     callback lan-reset-password;
     callback lan-copy-text(string) -> bool;
     callback lan-cancel-connect;
-    callback lan-prepare-connect(string) -> string;
-    callback lan-connect(string, string, string, bool);
+    callback lan-prepare-connect(string, string) -> string;
+    callback lan-connect(string, string, string, bool, string);
     private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
@@ -589,7 +591,7 @@ export component MainWindow inherits Window {
     function submit-connection-password() {
         if root.lan-open {
             if root.lan-connecting || root.lan-retry-after > 0 || root.lan-access-password.character-count != 6 { return; }
-            root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password, root.lan-remember-password);
+            root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password, root.lan-remember-password, root.lan-saved-device-id);
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, root.connection-remember-password); }
     }

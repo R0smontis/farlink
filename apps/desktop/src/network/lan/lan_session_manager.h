@@ -16,9 +16,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 #include "lan_auth_limiter.h"
 #include "lan_discovery.h"
+#include "lan_route.h"
 #include "lan_transport.h"
 #include "minirtc.h"
 
@@ -38,7 +40,18 @@ struct Session {
     Closed
   } phase = Connecting;
   Transport::ChannelPtr channel;
+  // Always the user's saved logical endpoint, even when media later uses a
+  // verified physical alternative discovered for this same host.
   Target target;
+  // Saved-device reconnect only: the discovery hint and the unauthenticated
+  // channel verifying it. `channel` stays the saved route until the hint
+  // presents the saved endpoint's exact TLS certificate on a physical NIC.
+  DiscoveredPeer physical_hint;
+  Transport::ChannelPtr physical_channel;
+  route::SavedProbe physical_route;
+  std::chrono::steady_clock::time_point physical_deadline;
+  std::string saved_error;
+  bool auth_started = false;
   std::string key, session_id, local_id, remote_id, auth_request;
   std::string password, error;
   bool incoming = false;
@@ -101,8 +114,15 @@ class SessionManager {
   std::optional<ListenerIssue> TakeListenerWarning();
   std::string TakeNewPassword();
   int RetryAfter(const std::string& address, unsigned port) const;
+  // A full 32-hex saved_device_id marks an ordinary saved-device reconnect:
+  // discovery may then offer a fresh physical path for that same host. The
+  // alternative carries no credentials until its real TLS certificate matches
+  // the certificate observed on the saved endpoint and its local socket is on
+  // a physical NIC. Literal-IP and first-use connections pass no id and keep
+  // connecting exactly to the supplied endpoint.
   SessionPtr Connect(const std::string& address, unsigned port,
-                     std::string password);
+                     std::string password,
+                     std::string_view saved_device_id = {});
   void Close(const SessionPtr& session, const std::string& error = {});
   void Tick();
   void Stop();
@@ -116,6 +136,15 @@ class SessionManager {
 
  private:
   void Prepare(const SessionPtr& session);
+  void BeginAuth(const SessionPtr& session);
+  bool StartPhysicalRoute(const SessionPtr& session);
+  void HandlePhysicalEvent(const SessionPtr& session,
+                           const Transport::Event& event);
+  void AdoptPhysicalRoute(const SessionPtr& session);
+  void ClosePhysicalChannel(const SessionPtr& session);
+  void FinishPhysicalRoute(const SessionPtr& session,
+                           route::SavedProbe::Action action,
+                           const char* reason);
   void Message(const SessionPtr& session, const std::string& text);
   bool Send(const SessionPtr& session, nlohmann::json message,
             bool sequenced = false);
@@ -144,6 +173,9 @@ class SessionManager {
   };
   std::vector<AuthJob> auth_jobs_;
   std::vector<PrepareJob> prepare_jobs_;
+  // Unauthenticated saved-route candidates are not sessions: their events are
+  // consumed here and can never authorize, fail or notify the saved session.
+  std::map<uint64_t, SessionPtr> physical_channels_;
   std::vector<std::future<void>> cleanup_jobs_;
   DeviceAuthLimiter auth_limiter_;
   CredentialWorkLimiter credential_work_limiter_;

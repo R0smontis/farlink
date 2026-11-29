@@ -15,6 +15,7 @@
 
 #include <minirtc.h>
 
+#include "lan_certificate.h"
 #include "rd_log.h"
 
 namespace crossdesk::lan {
@@ -514,13 +515,14 @@ void Transport::StopAccept(uint64_t listener) {
     }
   });
 }
-Transport::ChannelPtr Transport::Connect(const Target& target) {
+Transport::ChannelPtr Transport::Connect(
+    const Target& target, const std::string& expected_certificate_sha256) {
   if (!IsIpAddress(target.address) || target.port == 0 || target.port > 65535)
     throw std::runtime_error("Invalid LAN endpoint");
   auto c = std::make_shared<Channel>();
   c->id = impl_->next_id++;
   c->state = std::make_shared<Channel::State>();
-  asio::post(impl_->io, [this, c, target] {
+  asio::post(impl_->io, [this, c, target, expected_certificate_sha256] {
     try {
       if (impl_->stopping || impl_->channels.size() >= 24 ||
           impl_->AdmissionBlocked()) {
@@ -532,15 +534,29 @@ Transport::ChannelPtr Transport::Connect(const Target& target) {
       auto context = TlsContext();
       context->set_verify_mode(asio::ssl::verify_peer);
       context->set_verify_callback(
-          [c](bool, asio::ssl::verify_context& verification) {
+          [c, expected = expected_certificate_sha256](
+              bool, asio::ssl::verify_context& verification) {
             X509_STORE_CTX* store = verification.native_handle();
             auto* certificate = X509_STORE_CTX_get_current_cert(store);
+            const bool leaf = X509_STORE_CTX_get_error_depth(store) == 0;
+            auto fingerprint =
+                leaf ? CertificateFingerprint(certificate) : std::string{};
             // Self-signed LAN certificates establish the encrypted channel.
             // Password verification authorizes access at the receiving host;
             // it does not authenticate this certificate's device identity.
-            const bool valid = X509_STORE_CTX_get_error_depth(store) == 0 &&
-                               VerifyLanCertificate(certificate);
-            if (!valid) c->state->error = "InvalidCertificate";
+            // Saved-device reconnects additionally pin the exact certificate
+            // observed on the saved endpoint, so a discovery hint can never
+            // substitute a different device.
+            const bool pinned = expected.empty() ||
+                                CertificateMatchesPin(fingerprint, expected);
+            const bool valid =
+                leaf && !fingerprint.empty() &&
+                VerifyLanCertificate(certificate) && pinned;
+            if (!valid)
+              c->state->error =
+                  !pinned ? "CertificateMismatch" : "InvalidCertificate";
+            if (leaf && !fingerprint.empty())
+              c->certificate_sha256 = std::move(fingerprint);
             return valid;
           });
       client->set_tls_init_handler([context](Hdl) { return context; });

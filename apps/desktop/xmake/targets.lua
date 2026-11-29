@@ -648,6 +648,13 @@ function setup_targets()
             add_syslinks("Ws2_32", "Iphlpapi")
         end
 
+    target("lan_route_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("openssl3")
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/lan_route_test.cpp")
+
     target("wake_on_lan_test")
         set_kind("binary")
         set_default(false)

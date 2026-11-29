@@ -12,7 +12,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace crossdesk::lan {
@@ -27,7 +29,7 @@ namespace crossdesk::lan {
 //   6  tcp_port   2 bytes  little-endian listener port
 //   8  device_id 16 bytes  ASCII hex prefix of Identity::id(), NUL-padded
 //  24  hostname  32 bytes  UTF-8, NUL-padded, truncated to whole characters
-//  56  ipv4       4 bytes  sender primary IPv4, network byte order
+//  56  ipv4       4 bytes  sender preferred IPv4, network byte order
 //  60  reserved   4 bytes  zero
 inline constexpr size_t kBeaconSize = 64;
 inline constexpr char kBeaconMagic[5] = "FLN1";
@@ -41,7 +43,7 @@ struct Beacon {
   uint16_t tcp_port = 0;
   std::string device_id;  // up to 16 ASCII hex characters; shorter ids are NUL-padded
   std::string hostname;   // UTF-8, at most 31 bytes on the wire
-  std::array<uint8_t, 4> ipv4{};
+  std::array<uint8_t, 4> ipv4{};  // informational hint; receivers use source
 };
 
 // Serializes a validated beacon into exactly kBeaconSize bytes. Returns false
@@ -56,7 +58,7 @@ bool UnpackBeacon(const uint8_t* data, size_t size, Beacon& out);
 struct DiscoveredPeer {
   std::string device_id;
   std::string hostname;
-  std::string address;  // IPv4 dotted-quad the beacon was received from
+  std::string address;  // datagram source of the selected fresh path
   unsigned port = 0;    // TCP listener port advertised by the peer
   std::chrono::steady_clock::time_point last_seen;
 };
@@ -80,8 +82,13 @@ class Discovery {
     std::chrono::milliseconds peer_ttl{15000};
     bool listen_all = true;
     bool password_set = false;
-    std::string device_id;  // own id; beacons carrying it are ignored
+    std::string device_id;  // own id; beacons carrying its prefix are ignored
     std::string hostname;
+    // Test seam: explicit physical IPv4 subnets as "address/prefix" entries.
+    // When they parse successfully they replace the platform NIC probe, so
+    // tests can model an on-link physical network independently of the host.
+    // Production leaves this empty and uses the real interface table.
+    std::vector<std::string> physical_subnets;
   };
 
   // clock is injectable for deterministic TTL and scheduling tests.
@@ -108,7 +115,32 @@ class Discovery {
   void Tick(unsigned tcp_port);
   // One non-blocking drain of pending datagrams.
   void Poll();
+  // One result per device: the freshest fresh physical on-link path when one
+  // exists, otherwise the freshest fresh path of any kind. The address is
+  // always the datagram source; the beacon's ipv4 field is never trusted for
+  // routing.
   std::vector<DiscoveredPeer> Peers() const;
+
+  // Saved-device reconnect hint. Matches the first 16 hex characters of the
+  // full 32-hex persisted id against the beacon prefix, never the claimed
+  // hostname, and returns only a peer whose datagram source is fresh and
+  // on-link with a local physical IPv4 interface. saved_address is preferred
+  // when it is itself one of those fresh physical paths, so an already
+  // working path is not shuffled between physical NICs. Returns nullopt for a
+  // typed literal address (empty/invalid id), an unknown device, a stale
+  // physical path, or no physical beacon at all; callers keep their original
+  // endpoint in that case. The result is only a routing hint: the saved
+  // endpoint's TLS certificate still decides trust before any credential is
+  // exchanged.
+  std::optional<DiscoveredPeer> PhysicalAlternative(
+      std::string_view full_device_id, std::string_view saved_address) const;
+
+  // Test seed: processes one datagram as if it had arrived from
+  // source_address through the normal receive path and clock. Production
+  // never calls this.
+  void ObserveForTesting(std::string_view source_address, const uint8_t* data,
+                         size_t size);
+
   // Test/introspection hook: the UDP port the receive socket is bound to.
   uint16_t bound_port() const;
 

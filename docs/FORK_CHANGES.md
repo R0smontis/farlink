@@ -18,6 +18,7 @@ The bundled media library `deps/submodules/minirtc` is itself a modified version
 
 - Release notes live on GitHub. The clients no longer download an announcement catalog or open a release bulletin after installation.
 - IP mode now shows saved device cards below Recent Connections. The discovered hostnames and addresses beside the heading have been removed.
+- Recent IP connections can use a physical LAN path discovered for the same device. The controller verifies its TLS certificate against the saved endpoint before sending credentials. Entering an IP address explicitly uses that address.
 - Windows setup installs under `%LOCALAPPDATA%\Programs\Farlink` with a stable Inno Setup AppId, a Start menu shortcut, an optional desktop shortcut and a current-user uninstall entry. Upgrades and uninstall preserve `data`, `logs` and older versioned folders. Service registration and driver installation are separate steps.
 
 ## Desktop session controls

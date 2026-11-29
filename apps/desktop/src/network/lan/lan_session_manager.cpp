@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <thread>
 
+#include "lan_route.h"
+#include "rd_log.h"
+
 namespace crossdesk::lan {
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -38,6 +41,12 @@ void Capable(const Json& j, bool ipv6) {
 void Wipe(std::string& text) {
   if (!text.empty()) OPENSSL_cleanse(text.data(), text.size());
   text.clear();
+}
+bool OnPhysicalInterface(const std::string& address) {
+  if (address.empty()) return false;
+  const auto interfaces = LocalIpInterfaces(true);
+  return std::any_of(interfaces.begin(), interfaces.end(),
+                     [&](const auto& i) { return i.address == address; });
 }
 const char* FailureReason(const Session& s, const char* fallback) {
   switch (s.failure_code.load()) {
@@ -330,9 +339,9 @@ void SessionManager::RefreshListeners() {
 std::string SessionManager::TakeNewPassword() {
   return std::exchange(new_password_, {});
 }
-SessionManager::SessionPtr SessionManager::Connect(const std::string& address,
-                                                   unsigned port,
-                                                   std::string password) {
+SessionManager::SessionPtr SessionManager::Connect(
+    const std::string& address, unsigned port, std::string password,
+    std::string_view saved_device_id) {
   if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
     throw std::runtime_error("LAN connection limit reached");
   if (!ValidPassword(password))
@@ -345,6 +354,13 @@ SessionManager::SessionPtr SessionManager::Connect(const std::string& address,
   auto s = std::make_shared<Session>();
   const auto [ip, endpoint_port] = ParseEndpoint(address, port);
   s->target = Target{ip, {}, endpoint_port};
+  if (discovery_ && !saved_device_id.empty()) {
+    // Discovery validates the full id and offers only a fresh endpoint whose
+    // datagram source is on-link with a local physical IPv4 interface. The
+    // hint remains a routing suggestion; TLS pinning below decides trust.
+    auto hint = discovery_->PhysicalAlternative(saved_device_id, ip);
+    if (hint && hint->address != ip) s->physical_hint = std::move(*hint);
+  }
   s->channel = transport_.Connect(s->target);
   s->password = std::move(password);
   s->epoch = epoch_;
@@ -352,6 +368,102 @@ SessionManager::SessionPtr SessionManager::Connect(const std::string& address,
   s->deadline = Clock::now() + std::chrono::seconds(8);
   sessions_[s->channel->id] = s;
   return s;
+}
+void SessionManager::BeginAuth(const SessionPtr& s) {
+  if (s->incoming || s->auth_started) return;
+  s->auth_started = true;
+  s->phase = Session::AwaitAuthResult;
+  s->deadline = Clock::now() + std::chrono::seconds(10);
+  s->auth_request = RandomHex(16);
+  Json auth = {{"type", "auth"},
+               {"request_id", s->auth_request},
+               {"password", std::exchange(s->password, {})},
+               {"capabilities", Capabilities()}};
+  Send(s, auth);
+  Wipe(auth["password"].get_ref<std::string&>());
+}
+bool SessionManager::StartPhysicalRoute(const SessionPtr& s) {
+  if (s->incoming || s->physical_route.pending() || !s->physical_hint.port ||
+      s->physical_hint.address == s->target.address ||
+      OnPhysicalInterface(s->channel->local_address) ||
+      s->channel->certificate_sha256.empty())
+    return false;
+  try {
+    s->physical_channel = transport_.Connect(
+        Target{s->physical_hint.address, {}, s->physical_hint.port},
+        s->channel->certificate_sha256);
+  } catch (const std::exception&) {
+    s->physical_channel.reset();
+    return false;
+  }
+  s->physical_route.Begin();
+  s->physical_deadline = Clock::now() + route::kProbeWindow;
+  physical_channels_[s->physical_channel->id] = s;
+  return true;
+}
+void SessionManager::ClosePhysicalChannel(const SessionPtr& s) {
+  if (auto probe = std::exchange(s->physical_channel, {})) {
+    physical_channels_.erase(probe->id);
+    transport_.Close(probe);
+  }
+}
+void SessionManager::AdoptPhysicalRoute(const SessionPtr& s) {
+  if (!s->physical_channel) return;
+  auto probe = std::exchange(s->physical_channel, {});
+  physical_channels_.erase(probe->id);
+  auto saved = std::exchange(s->channel, probe);
+  sessions_.erase(saved->id);
+  sessions_[probe->id] = s;
+  s->saved_error.clear();
+  transport_.Close(saved);
+  LOG_INFO("LAN saved reconnect: saved {} -> physical {} (local {})",
+           FormatEndpoint(s->target.address, s->target.port),
+           FormatEndpoint(s->physical_hint.address, s->physical_hint.port),
+           probe->local_address);
+  BeginAuth(s);
+}
+void SessionManager::FinishPhysicalRoute(const SessionPtr& s,
+                                         route::SavedProbe::Action action,
+                                         const char* reason) {
+  ClosePhysicalChannel(s);
+  if (s->closing || action == route::SavedProbe::Action::Wait) return;
+  if (action == route::SavedProbe::Action::Fail) {
+    // The saved path failed while the candidate was still unverified; without
+    // a trusted route there is nothing to authenticate.
+    Close(s, s->saved_error.empty() ? "ConnectionClosed" : s->saved_error);
+    return;
+  }
+  LOG_INFO("LAN saved reconnect: kept saved {} ({})",
+           FormatEndpoint(s->target.address, s->target.port), reason);
+  BeginAuth(s);
+}
+void SessionManager::HandlePhysicalEvent(const SessionPtr& s,
+                                         const Transport::Event& event) {
+  if (s->closing || !s->physical_route.pending() ||
+      event.channel != s->physical_channel)
+    return;
+  const auto& channel = event.channel;
+  if (event.kind == Transport::Event::Open) {
+    // The TLS handshake already proved the pinned certificate. Only routing
+    // facts remain: the local socket must be physical and the connection must
+    // target the hinted endpoint before the deadline.
+    const auto action = s->physical_route.CandidateOpened(
+        OnPhysicalInterface(channel->local_address),
+        channel->remote_address == s->physical_hint.address,
+        Clock::now() >= s->physical_deadline);
+    if (action == route::SavedProbe::Action::Adopt) {
+      AdoptPhysicalRoute(s);
+      return;
+    }
+    FinishPhysicalRoute(s, action, "candidate unusable");
+    return;
+  }
+  // Closed, or data before authentication (never accepted): the candidate
+  // cannot be used and the saved route continues.
+  FinishPhysicalRoute(
+      s, s->physical_route.CandidateClosed(),
+      event.kind == Transport::Event::Closed ? "candidate failed"
+                                             : "candidate sent data");
 }
 bool SessionManager::Send(const SessionPtr& s, Json j, bool sequenced) {
   j["version"] = 2;
@@ -591,6 +703,7 @@ void SessionManager::Dispose(const SessionPtr& s) {
 }
 void SessionManager::Close(const SessionPtr& s, const std::string& error) {
   if (!s || s->closing.exchange(true)) return;
+  ClosePhysicalChannel(s);
   s->authorized = false;
   if (error.empty() && !s->session_id.empty() &&
       s->phase >= Session::AwaitOffer)
@@ -744,6 +857,15 @@ void SessionManager::Tick() {
     }
   }
   for (auto& event : transport_.Poll()) {
+    if (auto probe = physical_channels_.find(event.channel->id);
+        probe != physical_channels_.end()) {
+      // Own the session across the call: resolving the candidate erases this
+      // exact map entry, which would otherwise dangle `probe->second`.
+      const auto session = probe->second;
+      HandlePhysicalEvent(session, event);
+      Wipe(event.payload);
+      continue;
+    }
     auto it = sessions_.find(event.channel->id);
     if (it == sessions_.end()) {
       const auto listener = std::find_if(
@@ -769,18 +891,19 @@ void SessionManager::Tick() {
     if (event.kind == Transport::Event::Open) {
       s->deadline = Clock::now() + std::chrono::seconds(10);
       s->phase = s->incoming ? Session::AwaitAuth : Session::AwaitAuthResult;
-      if (!s->incoming) {
-        s->auth_request = RandomHex(16);
-        Json auth = {{"type", "auth"},
-                     {"request_id", s->auth_request},
-                     {"password", std::exchange(s->password, {})},
-                     {"capabilities", Capabilities()}};
-        Send(s, auth);
-        Wipe(auth["password"].get_ref<std::string&>());
-      }
-    } else if (event.kind == Transport::Event::Closed)
-      Close(s, event.payload.empty() ? "ConnectionClosed" : event.payload);
-    else
+      if (!s->incoming && !s->physical_route.pending() &&
+          !StartPhysicalRoute(s))
+        BeginAuth(s);
+    } else if (event.kind == Transport::Event::Closed) {
+      if (!s->incoming && s->physical_route.pending()) {
+        // Keep the certificate anchor while the candidate is verified. The
+        // saved session only fails if no trusted route remains.
+        s->saved_error =
+            event.payload.empty() ? "ConnectionClosed" : event.payload;
+        s->physical_route.SavedClosed();
+      } else
+        Close(s, event.payload.empty() ? "ConnectionClosed" : event.payload);
+    } else
       try {
         Message(s, event.payload);
       } catch (...) {
@@ -791,6 +914,11 @@ void SessionManager::Tick() {
   const auto now = Clock::now();
   for (auto& [_, s] : sessions_) {
     if (s->closing) continue;
+    if (s->physical_route.pending() && now >= s->physical_deadline) {
+      FinishPhysicalRoute(s, s->physical_route.CandidateTimeout(),
+                          "candidate timeout");
+      continue;
+    }
     if (s->failed) {
       Fail(s, FailureReason(*s, "SecureTransportFailed"));
       continue;
@@ -846,7 +974,8 @@ void SessionManager::Tick() {
       RefreshListeners();
     }
     for (auto& [_, s] : sessions_)
-      if (s->phase != Session::Connecting &&
+      if (!s->physical_route.pending() &&
+          s->phase != Session::Connecting &&
           !s->channel->local_address.empty() &&
           std::none_of(local_interfaces.begin(), local_interfaces.end(),
                        [&address = s->channel->local_address](const auto& i) {

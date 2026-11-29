@@ -1137,6 +1137,7 @@ struct GuiApplication::SlintUi {
   SessionEndObserver session_end;
 #endif
   gallery::Workspace gallery;
+  bool lan_launch_pending = false;
   std::filesystem::path gallery_path;
   std::vector<std::string> gallery_ids;
   std::set<std::string> gallery_hidden_active_ids;
@@ -1387,6 +1388,7 @@ int GuiApplication::Run(bool login_launch) {
   // Subsequent ticks only acknowledge that placement and its resolved DPI.
   RestoreWindowGeometry(true);
 
+  lan_view_only_pending_ = GetLaunchOptions().view_only;
   ui_->timer.start(slint::TimerMode::Repeated, 16ms, [this] { Tick(); });
   ScheduleNextVideoFrame();
   // The native tray icon is managed outside Slint, so Slint cannot count it
@@ -1401,7 +1403,9 @@ int GuiApplication::Run(bool login_launch) {
     PrepareNativeFileDialog();
 #endif
   }
-  ProcessLanConnectLaunchOption();
+  // The first history refresh makes remembered credentials available to the
+  // ordinary LAN connection dialog for a command-line launch as well.
+  ui_->lan_launch_pending = GetLaunchOptions().lan_connect;
   slint::run_event_loop(slint::EventLoopMode::RunUntilQuit);
   Cleanup();
   return 0;
@@ -2000,7 +2004,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     }
     return true;
   });
-  main->on_lan_prepare_connect([this, main](slint::SharedString endpoint) {
+  main->on_lan_prepare_connect([this, main](slint::SharedString endpoint,
+                                           slint::SharedString saved_device_id) {
     try {
       const auto [address, port] = lan::ParseEndpoint(Trim(std::string(endpoint)), 52888);
       if (!LanAvailable()) return UiText(lan_error_.empty() ? "Busy" : lan_error_);
@@ -2011,7 +2016,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       // the latest matching record when an endpoint has been reused.
       for (const auto& [_, recent] : recent_connections_) {
         if (recent.lan.device_id.empty() || recent.lan.address != address ||
-            recent.lan.port != port)
+            recent.lan.port != port ||
+            (!saved_device_id.empty() && recent.lan.device_id != std::string_view(saved_device_id)))
           continue;
         if (recent.remember_password && lan::ValidPassword(recent.password)) {
           main->set_lan_access_password(UiText(recent.password));
@@ -2035,10 +2041,11 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_lan_connect([this, main](slint::SharedString address,
                               slint::SharedString port,
-                              slint::SharedString password, bool remember) {
+                              slint::SharedString password, bool remember,
+                              slint::SharedString saved_device_id) {
     try {
       ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
-                 std::string(password), remember);
+                 std::string(password), remember, std::string_view(saved_device_id));
     } catch (const std::exception& error) {
       lan_error_ = error.what();
     }
@@ -3159,6 +3166,10 @@ void GuiApplication::Tick() {
   if (was_reloading_recent_connections && !reload_recent_connections_) {
     ui_->recent_model_signature.clear();
     ui_->recent_preview_images.clear();
+  }
+  if (ui_->lan_launch_pending && !reload_recent_connections_) {
+    ui_->lan_launch_pending = false;
+    ProcessLanConnectLaunchOption();
   }
   HandleConnectionStatusChange();
   HandlePendingPresenceProbe();
@@ -5828,7 +5839,8 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
     for (const auto& [_, recent] : recent_connections_)
       if (recent.remote_id == input && !recent.lan.device_id.empty()) {
         ui_->main->invoke_request_lan_connection(
-            UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)));
+            UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)),
+            UiText(recent.lan.device_id));
         return;
       }
     return;
@@ -5860,7 +5872,6 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
 void GuiApplication::ProcessLanConnectLaunchOption() {
   const auto& options = GetLaunchOptions();
   if (!options.lan_connect) return;
-  if (options.view_only) lan_view_only_pending_ = true;
   const std::string endpoint = Trim(options.lan_endpoint);
   // Validate with the same parser the UI dialog uses. Malformed input lands
   // in the same error surface instead of reaching the transport.
@@ -5897,7 +5908,7 @@ void GuiApplication::ProcessLanConnectLaunchOption() {
   // address into the main window: validation, remembered-password prefill
   // and retry-after display all come from the same callback.
   LOG_INFO("--lan-connect {}: no password in FARLINK_LAN_PASSWORD, opening the UI dialog", endpoint);
-  ui_->main->invoke_request_lan_connection(UiText(endpoint));
+  ui_->main->invoke_request_lan_connection(UiText(endpoint), slint::SharedString{});
 }
 
 void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& session) {

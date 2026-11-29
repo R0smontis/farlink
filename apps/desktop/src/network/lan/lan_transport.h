@@ -38,7 +38,12 @@ class Transport {
   Listener Listen(const Identity& identity, const std::string& address,
                   unsigned port);
   void StopAccept(uint64_t listener);
-  ChannelPtr Connect(const Target& target);
+  // A non-empty expected_certificate_sha256 pins the peer's leaf certificate.
+  // Saved-device reconnects use it to verify a discovered physical endpoint
+  // against the certificate seen on the saved endpoint before any credentials
+  // travel over the new socket.
+  ChannelPtr Connect(const Target& target,
+                     const std::string& expected_certificate_sha256 = {});
   bool Send(const ChannelPtr& channel, std::string message);
   void Authenticated(const ChannelPtr& channel);
   void Close(const ChannelPtr& channel);
@@ -47,6 +52,11 @@ class Transport {
   struct Channel {
     uint64_t id = 0, listener = 0;
     bool incoming = false;
+    // SHA-256 of the peer's leaf TLS certificate (lowercase hex), published by
+    // Open and immutable thereafter. Saved-device reconnects use it as the
+    // pin for a discovered physical alternative. Empty when no certificate
+    // was presented.
+    std::string certificate_sha256;
     // Published by Open, immutable thereafter.
     std::string local_address, remote_address;
 

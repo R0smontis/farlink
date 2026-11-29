@@ -1,8 +1,12 @@
 #include "lan_discovery.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <map>
+#include <string_view>
+#include <system_error>
+#include <utility>
 
 #include "rd_log.h"
 
@@ -13,6 +17,7 @@
 #include <windows.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 // clang-format on
 #else
 #include <arpa/inet.h>
@@ -23,6 +28,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <net/if_dl.h>
+#include <net/if_types.h>
+#endif
 #endif
 
 namespace crossdesk::lan {
@@ -30,6 +39,7 @@ namespace {
 
 constexpr size_t kMaxDatagramsPerPoll = 64;
 constexpr size_t kMaxPeers = 128;
+constexpr size_t kMaxEndpointsPerPeer = 4;
 #ifdef _WIN32
 using SocketHandle = SOCKET;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
@@ -98,48 +108,75 @@ WinsockSession& Winsock() {
 }
 #endif
 
-// IPv4 unicast address plus the subnet broadcast address of every up,
-// non-loopback interface. Loopback is included so tests can exchange beacons
-// over 127.0.0.1 when no LAN interface exists (e.g. CI sandboxes); real
-// loopback traffic stays invisible to other devices.
-std::vector<std::pair<in_addr, in_addr>> BroadcastTargets(
-    bool include_loopback) {
-  std::vector<std::pair<in_addr, in_addr>> result;
+// One up IPv4 interface address. `physical` follows the same rule as
+// LocalIpInterfaces: real hardware only (Ethernet/Wi-Fi on macOS and Windows,
+// a device-backed netdev on Linux). Virtual adapters, VPN/overlay interfaces,
+// bridges and loopback are never physical, so an overlay beacon can never
+// displace a native path.
+struct Ipv4Interface {
+  in_addr address{};
+  in_addr mask{};
+  in_addr broadcast{};
+  bool physical = false;
+  bool loopback = false;
+};
+
+std::vector<Ipv4Interface> EnumerateIpv4Interfaces() {
+  std::vector<Ipv4Interface> result;
 #ifdef _WIN32
   ULONG bytes = 16384;
   std::vector<unsigned char> buffer(bytes);
   auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
   ULONG code = GetAdaptersAddresses(
-      AF_INET, GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
-      adapters, &bytes);
+      AF_INET,
+      GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+          GAA_FLAG_SKIP_ANYCAST,
+      nullptr, adapters, &bytes);
   if (code == ERROR_BUFFER_OVERFLOW) {
     buffer.resize(bytes);
     adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    code = GetAdaptersAddresses(AF_INET,
-                                GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                nullptr, adapters, &bytes);
+    code = GetAdaptersAddresses(
+        AF_INET,
+        GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+            GAA_FLAG_SKIP_ANYCAST,
+        nullptr, adapters, &bytes);
   }
   if (code != NO_ERROR) return result;
   for (auto* a = adapters; a; a = a->Next) {
     if (a->OperStatus != IfOperStatusUp) continue;
     const bool loopback = a->IfType == IF_TYPE_SOFTWARE_LOOPBACK;
-    if (loopback && !include_loopback) continue;
+    bool physical = false;
+    if (!loopback &&
+        (a->IfType == IF_TYPE_ETHERNET_CSMACD ||
+         a->IfType == IF_TYPE_IEEE80211) &&
+        a->PhysicalAddressLength != 0) {
+      MIB_IF_ROW2 row{};
+      row.InterfaceLuid = a->Luid;
+      physical = GetIfEntry2(&row) == NO_ERROR &&
+                 row.InterfaceAndOperStatusFlags.HardwareInterface;
+    }
     for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
       if (!u->Address.lpSockaddr ||
-          u->Address.lpSockaddr->sa_family != AF_INET)
+          u->Address.lpSockaddr->sa_family != AF_INET ||
+          (u->DadState != IpDadStatePreferred &&
+           u->DadState != IpDadStateDeprecated))
         continue;
       const auto* sin =
           reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-      in_addr local = sin->sin_addr;
-      in_addr broadcast;
-      broadcast.s_addr = htonl(0xffffffff);
-      // Compute the subnet broadcast from the prefix length where available.
-      ULONG mask = 0;
-      if (ConvertLengthToIpv4Mask(u->OnLinkPrefixLength, &mask) == NO_ERROR &&
-          mask != 0) {
-        broadcast.s_addr = local.s_addr | ~mask;
+      Ipv4Interface entry;
+      entry.address = sin->sin_addr;
+      entry.physical = physical;
+      entry.loopback = loopback;
+      ULONG raw_mask = 0;
+      if (ConvertLengthToIpv4Mask(u->OnLinkPrefixLength, &raw_mask) ==
+              NO_ERROR &&
+          raw_mask != 0) {
+        entry.mask.s_addr = raw_mask;
+        entry.broadcast.s_addr = entry.address.s_addr | ~raw_mask;
+      } else {
+        entry.broadcast.s_addr = htonl(0xffffffff);
       }
-      result.push_back({local, broadcast});
+      result.push_back(entry);
     }
   }
 #else
@@ -149,25 +186,176 @@ std::vector<std::pair<in_addr, in_addr>> BroadcastTargets(
     if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET ||
         !(a->ifa_flags & IFF_UP))
       continue;
-    const bool loopback = (a->ifa_flags & IFF_LOOPBACK) != 0;
-    if (loopback && !include_loopback) continue;
-    const auto* sin = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
-    in_addr local = sin->sin_addr;
-    in_addr broadcast;
-    broadcast.s_addr = htonl(0xffffffff);
+    Ipv4Interface entry;
+    entry.loopback = (a->ifa_flags & IFF_LOOPBACK) != 0;
+    entry.address =
+        reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr;
+    if (a->ifa_netmask && a->ifa_netmask->sa_family == AF_INET)
+      entry.mask =
+          reinterpret_cast<const sockaddr_in*>(a->ifa_netmask)->sin_addr;
     if ((a->ifa_flags & IFF_BROADCAST) && a->ifa_broadaddr &&
         a->ifa_broadaddr->sa_family == AF_INET) {
-      broadcast =
+      entry.broadcast =
           reinterpret_cast<const sockaddr_in*>(a->ifa_broadaddr)->sin_addr;
-    } else if (a->ifa_netmask && a->ifa_netmask->sa_family == AF_INET) {
-      const auto* mask = reinterpret_cast<const sockaddr_in*>(a->ifa_netmask);
-      broadcast.s_addr = local.s_addr | ~mask->sin_addr.s_addr;
+    } else if (entry.mask.s_addr) {
+      entry.broadcast.s_addr = entry.address.s_addr | ~entry.mask.s_addr;
+    } else {
+      entry.broadcast.s_addr = htonl(0xffffffff);
     }
-    result.push_back({local, broadcast});
+#ifdef __APPLE__
+    // Only en* interfaces backed by a 6-byte Ethernet MAC are physical.
+    // feth/utun/bridge/awdl/ap and friends are virtual or overlay paths.
+    for (auto* link = list; link; link = link->ifa_next)
+      if (link->ifa_addr && link->ifa_addr->sa_family == AF_LINK &&
+          std::strcmp(link->ifa_name, a->ifa_name) == 0) {
+        const auto* dl = reinterpret_cast<sockaddr_dl*>(link->ifa_addr);
+        entry.physical =
+            dl->sdl_type == IFT_ETHER && dl->sdl_alen == 6 &&
+            std::string(a->ifa_name).rfind("en", 0) == 0;
+      }
+#elif defined(__linux__)
+    // A device-backed netdev has a /sys/class/net/<name>/device symlink;
+    // tun/tap/bridge/veth interfaces do not.
+    const std::string device_path =
+        std::string("/sys/class/net/") + a->ifa_name + "/device";
+    entry.physical = ::access(device_path.c_str(), F_OK) == 0;
+#else
+    entry.physical = false;
+#endif
+    if (entry.loopback || (a->ifa_flags & IFF_POINTOPOINT))
+      entry.physical = false;
+    result.push_back(entry);
   }
   freeifaddrs(list);
 #endif
   return result;
+}
+
+struct PhysicalSubnet {
+  uint32_t network = 0;  // network byte order, already masked
+  uint32_t mask = 0;     // network byte order
+};
+
+std::vector<PhysicalSubnet> ParsePhysicalSubnets(
+    const std::vector<std::string>& entries) {
+  std::vector<PhysicalSubnet> result;
+  for (const auto& entry : entries) {
+    const auto slash = entry.find('/');
+    const std::string address = entry.substr(0, slash);
+    in_addr parsed{};
+    if (inet_pton(AF_INET, address.c_str(), &parsed) != 1) continue;
+    unsigned prefix = 32;
+    if (slash != std::string::npos) {
+      const std::string_view text = std::string_view(entry).substr(slash + 1);
+      const auto [end, error] =
+          std::from_chars(text.data(), text.data() + text.size(), prefix);
+      if (error != std::errc{} || end != text.data() + text.size() ||
+          prefix == 0 || prefix > 32)
+        continue;
+    }
+    const uint32_t mask =
+        prefix == 32 ? 0xffffffffu : htonl(0xffffffffu << (32 - prefix));
+    result.push_back({parsed.s_addr & mask, mask});
+  }
+  return result;
+}
+
+// A datagram source is a routing hint only. Reject addresses that can never
+// be a peer on a real link so a malformed or looped-back datagram cannot
+// masquerade as a physical path.
+bool UsableSource(const in_addr& source) {
+  const uint32_t host = ntohl(source.s_addr);
+  if (host == 0 || host == 0xffffffffu) return false;
+  if ((host & 0xff000000u) == 0x7f000000u) return false;  // loopback
+  if ((host & 0xf0000000u) == 0xe0000000u) return false;  // multicast
+  return true;
+}
+
+bool IsPhysicalOnLink(const in_addr& source,
+                      const std::vector<PhysicalSubnet>& subnets) {
+  if (!UsableSource(source)) return false;
+  for (const auto& subnet : subnets)
+    if ((source.s_addr & subnet.mask) == subnet.network) return true;
+  return false;
+}
+
+bool IsFullDeviceId(std::string_view id) {
+  if (id.size() != 32) return false;
+  return std::all_of(id.begin(), id.end(), [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
+// Persisted ids are 32 hex characters; beacons carry the 16-character wire
+// prefix. Short ids exist only in tests and must match exactly.
+bool IsOwnBeacon(const std::string& own, std::string_view beacon) {
+  if (own.size() == 32)
+    return beacon.size() == 16 && std::string_view(own).substr(0, 16) == beacon;
+  return own.size() == beacon.size() && own == beacon;
+}
+
+struct PeerEndpoint {
+  std::string address;
+  std::string hostname;
+  unsigned port = 0;
+  Discovery::Clock::time_point last_seen{};
+  in_addr source{};
+};
+
+bool Fresh(const PeerEndpoint& endpoint, Discovery::Clock::time_point now,
+           std::chrono::milliseconds ttl) {
+  return now - endpoint.last_seen < ttl;
+}
+
+// Device presence is the newest fresh beacon from any path; the selected
+// endpoint may be the quieter physical one while the overlay keeps beaconing.
+Discovery::Clock::time_point NewestSeen(
+    const std::vector<PeerEndpoint>& endpoints,
+    Discovery::Clock::time_point now, std::chrono::milliseconds ttl) {
+  Discovery::Clock::time_point newest{};
+  for (const auto& endpoint : endpoints)
+    if (Fresh(endpoint, now, ttl) && endpoint.last_seen > newest)
+      newest = endpoint.last_seen;
+  return newest;
+}
+
+// Fresh candidates only. Physical paths always beat overlay/virtual ones;
+// `preferred` lets a still-fresh saved physical path win over a newer one so
+// reconnect does not churn between NICs. Ties break on address and then port
+// so the choice never depends on datagram arrival order. On-link membership is
+// evaluated against the current interface table, so a NIC change cannot leave
+// a stale "physical" label behind.
+const PeerEndpoint* ChooseEndpoint(
+    const std::vector<PeerEndpoint>& endpoints,
+    const std::vector<PhysicalSubnet>& subnets,
+    Discovery::Clock::time_point now, std::chrono::milliseconds ttl,
+    bool physical_only, std::string_view preferred) {
+  const PeerEndpoint* best = nullptr;
+  for (const auto& endpoint : endpoints) {
+    if (!Fresh(endpoint, now, ttl)) continue;
+    if (physical_only && !IsPhysicalOnLink(endpoint.source, subnets))
+      continue;
+    if (!preferred.empty() &&
+        std::string_view(endpoint.address) == preferred)
+      return &endpoint;
+    if (!best || endpoint.last_seen > best->last_seen ||
+        (endpoint.last_seen == best->last_seen &&
+         (endpoint.address < best->address ||
+          (endpoint.address == best->address && endpoint.port < best->port))))
+      best = &endpoint;
+  }
+  return best;
+}
+
+DiscoveredPeer Discovered(const std::string& device_id,
+                          const PeerEndpoint& endpoint) {
+  DiscoveredPeer peer;
+  peer.device_id = device_id;
+  peer.hostname = endpoint.hostname;
+  peer.address = endpoint.address;
+  peer.port = endpoint.port;
+  peer.last_seen = endpoint.last_seen;
+  return peer;
 }
 
 }  // namespace
@@ -227,11 +415,16 @@ struct Discovery::Impl {
   bool sockets_ready = false;
   Clock::time_point next_broadcast{};
   Clock::time_point next_targets_refresh{};
+  bool targets_initialized = false;
   bool broadcasting = false;
   unsigned advertised_port = 0;
   in_addr primary_ipv4{};
   std::vector<std::pair<in_addr, in_addr>> targets;
-  std::map<std::string, DiscoveredPeer> peers;
+  std::vector<PhysicalSubnet> physical_subnets;
+  std::vector<PhysicalSubnet> configured_subnets;
+  bool configured_subnets_ready = false;
+  // One entry per device, one endpoint per distinct datagram source (bounded).
+  std::map<std::string, std::vector<PeerEndpoint>> peers;
 
   bool Open() {
 #ifdef _WIN32
@@ -302,18 +495,53 @@ struct Discovery::Impl {
   }
 
   void RefreshTargets(const Clock::time_point& now) {
-    if (now < next_targets_refresh && !targets.empty()) return;
+    if (targets_initialized && now < next_targets_refresh) return;
+    targets_initialized = true;
     next_targets_refresh = now + std::chrono::seconds(2);
-    targets = BroadcastTargets(true);
+    const auto interfaces = EnumerateIpv4Interfaces();
+    targets.clear();
+    targets.reserve(interfaces.size());
     primary_ipv4.s_addr = 0;
-    for (const auto& [local, _] : targets) {
-      const uint32_t host_order = ntohl(local.s_addr);
-      // Prefer a non-loopback address as the advertised primary IPv4.
-      if ((host_order & 0xff000000u) != 0x7f000000u) {
-        primary_ipv4 = local;
-        break;
+    bool have_non_loopback = false, have_physical = false;
+    for (const auto& interface : interfaces) {
+      targets.push_back({interface.address, interface.broadcast});
+      if (interface.loopback) continue;
+      if (!have_non_loopback) {
+        primary_ipv4 = interface.address;
+        have_non_loopback = true;
       }
-      if (!primary_ipv4.s_addr) primary_ipv4 = local;
+      // Advertise a physical address when one exists; the payload is only a
+      // hint (receivers use the datagram source), but keeping it physical
+      // avoids claiming an overlay address on a native beacon.
+      if (interface.physical && !have_physical) {
+        primary_ipv4 = interface.address;
+        have_physical = true;
+      }
+    }
+    if (!have_non_loopback) {
+      for (const auto& interface : interfaces)
+        if (interface.loopback && interface.address.s_addr) {
+          primary_ipv4 = interface.address;
+          break;
+        }
+    }
+    if (!config.physical_subnets.empty()) {
+      if (!configured_subnets_ready) {
+        configured_subnets = ParsePhysicalSubnets(config.physical_subnets);
+        configured_subnets_ready = true;
+      }
+      if (!configured_subnets.empty()) {
+        physical_subnets = configured_subnets;
+        return;
+      }
+    }
+    physical_subnets.clear();
+    for (const auto& interface : interfaces) {
+      if (!interface.physical || interface.loopback || !interface.mask.s_addr)
+        continue;
+      physical_subnets.push_back(
+          {interface.address.s_addr & interface.mask.s_addr,
+           interface.mask.s_addr});
     }
   }
 
@@ -381,26 +609,55 @@ struct Discovery::Impl {
       Beacon beacon;
       if (!UnpackBeacon(buffer, static_cast<size_t>(received), beacon))
         continue;
-      if (beacon.device_id == config.device_id) continue;  // own beacon
-      char text[INET_ADDRSTRLEN]{};
-      if (!inet_ntop(AF_INET, &from.sin_addr, text, sizeof(text))) continue;
-      const auto now = clock();
-      auto& peer = peers[beacon.device_id];
-      if (peer.device_id.empty() && peers.size() > kMaxPeers) {
-        peers.erase(beacon.device_id);
-        return;  // table full of strangers: do not grow unbounded
-      }
-      peer.device_id = beacon.device_id;
-      peer.hostname = beacon.hostname;
-      peer.address = text;
-      peer.port = beacon.tcp_port;
-      peer.last_seen = now;
+      Observe(beacon, from.sin_addr, clock());
     }
+  }
+
+  void Observe(const Beacon& beacon, const in_addr& source,
+               const Clock::time_point& now) {
+    if (IsOwnBeacon(config.device_id, beacon.device_id)) return;
+    // Loopback stays a valid peer source for local/test discovery; it is
+    // rejected later by IsPhysicalOnLink and can never become a hint.
+    if (source.s_addr == 0) return;
+    char text[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &source, text, sizeof(text))) return;
+    auto it = peers.find(beacon.device_id);
+    if (it == peers.end()) {
+      // Table full of strangers: never grow unbounded. Existing entries keep
+      // updating and expire normally.
+      if (peers.size() >= kMaxPeers) return;
+      it = peers.emplace(beacon.device_id, std::vector<PeerEndpoint>{}).first;
+    }
+    auto& endpoints = it->second;
+    for (auto& endpoint : endpoints) {
+      if (endpoint.address != text) continue;
+      endpoint.hostname = beacon.hostname;
+      endpoint.port = beacon.tcp_port;
+      endpoint.last_seen = now;
+      return;
+    }
+    if (endpoints.size() >= kMaxEndpointsPerPeer) {
+      endpoints.erase(std::min_element(
+          endpoints.begin(), endpoints.end(),
+          [](const PeerEndpoint& a, const PeerEndpoint& b) {
+            if (a.last_seen != b.last_seen) return a.last_seen < b.last_seen;
+            return a.address < b.address;
+          }));
+    }
+    endpoints.push_back(
+        {text, beacon.hostname, beacon.tcp_port, now, source});
   }
 
   void Expire(const Clock::time_point& now) {
     for (auto it = peers.begin(); it != peers.end();) {
-      if (now - it->second.last_seen >= config.peer_ttl)
+      auto& endpoints = it->second;
+      endpoints.erase(
+          std::remove_if(endpoints.begin(), endpoints.end(),
+                         [&](const PeerEndpoint& endpoint) {
+                           return now - endpoint.last_seen >= config.peer_ttl;
+                         }),
+          endpoints.end());
+      if (endpoints.empty())
         it = peers.erase(it);
       else
         ++it;
@@ -415,6 +672,10 @@ Discovery::~Discovery() = default;
 bool Discovery::Start() {
   if (!impl_->Open()) return false;
   impl_->next_broadcast = {};  // advertise immediately once a port is known
+  // Load the interface table once so PhysicalAlternative is usable before the
+  // first GUI tick; Tick refreshes it at the same bounded cadence afterwards.
+  impl_->targets_initialized = false;
+  impl_->RefreshTargets(impl_->clock());
   return true;
 }
 
@@ -466,7 +727,23 @@ void Discovery::Poll() {
 std::vector<DiscoveredPeer> Discovery::Peers() const {
   std::vector<DiscoveredPeer> result;
   result.reserve(impl_->peers.size());
-  for (const auto& [_, peer] : impl_->peers) result.push_back(peer);
+  const auto now = impl_->clock();
+  for (const auto& [device_id, endpoints] : impl_->peers) {
+    // One result per device. A fresh native path hides an overlay one; if the
+    // physical path goes silent while the overlay still beacons, the overlay
+    // entry remains visible as the fallback until its own TTL expires.
+    const PeerEndpoint* endpoint = ChooseEndpoint(
+        endpoints, impl_->physical_subnets, now, impl_->config.peer_ttl, true,
+        std::string_view{});
+    if (!endpoint)
+      endpoint = ChooseEndpoint(endpoints, impl_->physical_subnets, now,
+                                impl_->config.peer_ttl, false,
+                                std::string_view{});
+    if (!endpoint) continue;
+    DiscoveredPeer peer = Discovered(device_id, *endpoint);
+    peer.last_seen = NewestSeen(endpoints, now, impl_->config.peer_ttl);
+    result.push_back(std::move(peer));
+  }
   // Presentation order must not follow freshness: every broadcast refreshes
   // last_seen, so ordering by it makes two equally live peers trade places
   // on every poll and the discovery chips visibly jump. Sort by stable
@@ -478,6 +755,34 @@ std::vector<DiscoveredPeer> Discovery::Peers() const {
     return a.port < b.port;
   });
   return result;
+}
+
+std::optional<DiscoveredPeer> Discovery::PhysicalAlternative(
+    std::string_view full_device_id, std::string_view saved_address) const {
+  if (!IsFullDeviceId(full_device_id)) return std::nullopt;
+  const std::string prefix(full_device_id.substr(0, 16));
+  const auto it = impl_->peers.find(prefix);
+  if (it == impl_->peers.end()) return std::nullopt;
+  const auto now = impl_->clock();
+  const PeerEndpoint* endpoint = ChooseEndpoint(
+      it->second, impl_->physical_subnets, now, impl_->config.peer_ttl, true,
+      saved_address);
+  if (!endpoint) return std::nullopt;
+  DiscoveredPeer peer = Discovered(it->first, *endpoint);
+  peer.last_seen = NewestSeen(it->second, now, impl_->config.peer_ttl);
+  return peer;
+}
+
+void Discovery::ObserveForTesting(std::string_view source_address,
+                                  const uint8_t* data, size_t size) {
+  Beacon beacon;
+  if (!UnpackBeacon(data, size, beacon)) return;
+  char text[INET_ADDRSTRLEN]{};
+  if (source_address.empty() || source_address.size() >= sizeof(text)) return;
+  memcpy(text, source_address.data(), source_address.size());
+  in_addr source{};
+  if (inet_pton(AF_INET, text, &source) != 1) return;
+  impl_->Observe(beacon, source, impl_->clock());
 }
 
 }  // namespace crossdesk::lan

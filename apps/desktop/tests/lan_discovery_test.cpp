@@ -31,6 +31,15 @@ Beacon SampleBeacon() {
   return beacon;
 }
 
+constexpr char kFullPeerId[] = "0123456789abcdef0123456789abcdef";
+constexpr char kPeerPrefix[] = "0123456789abcdef";
+
+std::array<uint8_t, kBeaconSize> Packed(const Beacon& beacon) {
+  std::array<uint8_t, kBeaconSize> wire{};
+  crossdesk::lan::PackBeacon(beacon, wire);
+  return wire;
+}
+
 void PackUnpackRoundTrip() {
   std::array<uint8_t, kBeaconSize> wire;
   const auto beacon = SampleBeacon();
@@ -481,6 +490,201 @@ void SortOrder() {
   }
 }
 
+void PhysicalOverlayPreference() {
+  // Both beacons carry the same 16-char wire prefix and a misleading ipv4
+  // payload; only the datagram source distinguishes the native path.
+  auto now = std::chrono::steady_clock::now();
+  Discovery::Config config = TestConfig("ffffffffffffffffffffffffffffffff");
+  config.physical_subnets = {"203.0.113.0/24"};
+  Discovery discovery(config, [&now] { return now; });
+  Expect(discovery.Start(), "preference instance starts");
+
+  Beacon peer = SampleBeacon();
+  peer.device_id = kFullPeerId;
+  peer.hostname = "saved-host";
+  peer.tcp_port = 52888;
+  const auto overlay_wire = Packed(peer);
+  discovery.ObserveForTesting("198.18.0.1", overlay_wire.data(),
+                              overlay_wire.size());
+  const auto overlay_peers = discovery.Peers();
+  Expect(overlay_peers.size() == 1, "overlay beacon tracked");
+  if (overlay_peers.size() == 1)
+    Expect(overlay_peers.front().address == "198.18.0.1",
+           "overlay source recorded while it is the only path");
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "198.18.0.1"),
+         "overlay-only device offers no physical alternative");
+
+  now += std::chrono::milliseconds(100);
+  peer.tcp_port = 52889;
+  const auto physical_wire = Packed(peer);
+  discovery.ObserveForTesting("203.0.113.9", physical_wire.data(),
+                              physical_wire.size());
+  const auto peers = discovery.Peers();
+  Expect(peers.size() == 1, "two paths still yield one result per device");
+  if (peers.size() == 1) {
+    Expect(peers.front().address == "203.0.113.9",
+           "physical source preferred over overlay");
+    Expect(peers.front().port == 52889, "physical endpoint port preferred");
+  }
+  const auto alternative =
+      discovery.PhysicalAlternative(kFullPeerId, "198.18.0.1");
+  Expect(alternative.has_value(),
+         "saved overlay reconnect gets a physical alternative");
+  if (alternative) {
+    Expect(alternative->address == "203.0.113.9",
+           "alternative is the physical datagram source");
+    Expect(alternative->port == 52889, "alternative carries that path's port");
+    Expect(alternative->device_id == kPeerPrefix,
+           "alternative exposes the beacon id prefix");
+  }
+  Expect(!discovery.PhysicalAlternative("", "203.0.113.9"),
+         "typed literal address is never matched");
+  Expect(!discovery.PhysicalAlternative(std::string(16, '0'),
+                                        "203.0.113.9"),
+         "16-char id is not a full persisted id");
+  Expect(!discovery.PhysicalAlternative(std::string(32, '9'), "203.0.113.9"),
+         "different full id offers no alternative");
+
+  // Arrival order must not matter: physical first, overlay last.
+  auto reverse_now = std::chrono::steady_clock::now();
+  Discovery reverse(config, [&reverse_now] { return reverse_now; });
+  Expect(reverse.Start(), "reverse-order instance starts");
+  reverse.ObserveForTesting("203.0.113.9", physical_wire.data(),
+                            physical_wire.size());
+  reverse_now += std::chrono::milliseconds(100);
+  reverse.ObserveForTesting("198.18.0.1", overlay_wire.data(),
+                            overlay_wire.size());
+  const auto reverse_peers = reverse.Peers();
+  Expect(reverse_peers.size() == 1 &&
+             reverse_peers.front().address == "203.0.113.9" &&
+             reverse_peers.front().port == 52889,
+         "overlay arriving last never overrides the native path");
+  const auto reverse_alternative =
+      reverse.PhysicalAlternative(kFullPeerId, "198.18.0.1");
+  Expect(reverse_alternative && reverse_alternative->address == "203.0.113.9",
+         "reverse arrival order still selects the physical path");
+
+  // A full 32-char own id must be filtered against its 16-char wire prefix,
+  // otherwise the local beacon would surface as a peer on the same host.
+  Beacon own = SampleBeacon();
+  own.device_id = config.device_id;
+  own.hostname = "self";
+  const auto own_wire = Packed(own);
+  reverse.ObserveForTesting("203.0.113.10", own_wire.data(), own_wire.size());
+  Expect(reverse.Peers().size() == 1, "own beacon never adds a peer");
+}
+
+void PhysicalFallbackExpiry() {
+  auto now = std::chrono::steady_clock::now();
+  Discovery::Config config = TestConfig("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+  config.physical_subnets = {"203.0.113.0/24"};
+  Discovery discovery(config, [&now] { return now; });
+  Expect(discovery.Start(), "fallback instance starts");
+
+  // Old saved device with no beacon: callers keep their saved endpoint.
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "203.0.113.9"),
+         "no beacon offers no alternative");
+  Expect(discovery.Peers().empty(), "no beacon tracks no peer");
+
+  Beacon peer = SampleBeacon();
+  peer.device_id = kFullPeerId;
+  peer.hostname = "fallback-host";
+  peer.tcp_port = 52000;
+  const auto overlay_wire = Packed(peer);
+  discovery.ObserveForTesting("198.18.0.1", overlay_wire.data(),
+                              overlay_wire.size());
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "203.0.113.9"),
+         "overlay-only device keeps its saved endpoint");
+  Expect(discovery.Peers().size() == 1 &&
+             discovery.Peers().front().address == "198.18.0.1",
+         "overlay remains the visible fallback");
+
+  now += std::chrono::milliseconds(500);
+  peer.tcp_port = 52001;
+  const auto physical_wire = Packed(peer);
+  discovery.ObserveForTesting("203.0.113.9", physical_wire.data(),
+                              physical_wire.size());
+  const auto fresh = discovery.PhysicalAlternative(kFullPeerId, "203.0.113.9");
+  Expect(fresh && fresh->port == 52001, "fresh physical path available");
+
+  // Physical goes silent while the overlay keeps beaconing. At the physical
+  // endpoint's TTL it must stop being offered; the overlay stays visible.
+  now += std::chrono::milliseconds(1500);
+  discovery.ObserveForTesting("198.18.0.1", overlay_wire.data(),
+                              overlay_wire.size());
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "203.0.113.9"),
+         "stale physical endpoint is never offered");
+  const auto fallback = discovery.Peers();
+  Expect(fallback.size() == 1 && fallback.front().address == "198.18.0.1",
+         "overlay fallback survives physical expiry");
+  discovery.Poll();
+  const auto pruned = discovery.Peers();
+  Expect(pruned.size() == 1 && pruned.front().address == "198.18.0.1",
+         "expired physical endpoint is pruned, fallback remains");
+
+  // Once every path goes silent the device disappears entirely.
+  now += std::chrono::milliseconds(1501);
+  discovery.Poll();
+  Expect(discovery.Peers().empty(), "silent device expires");
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "198.18.0.1"),
+         "expired device offers no alternative");
+}
+
+void SavedPhysicalPathPreference() {
+  // Multiple native NICs: a still-fresh saved physical path wins over a newer
+  // one, while the UI still shows the freshest physical endpoint.
+  auto now = std::chrono::steady_clock::now();
+  Discovery::Config config = TestConfig("dddddddddddddddddddddddddddddddd");
+  config.physical_subnets = {"203.0.113.0/24", "198.51.100.0/24"};
+  Discovery discovery(config, [&now] { return now; });
+  Expect(discovery.Start(), "saved-path instance starts");
+
+  Beacon peer = SampleBeacon();
+  peer.device_id = kFullPeerId;
+  peer.hostname = "dual-nic";
+  peer.tcp_port = 5001;
+  const auto first_wire = Packed(peer);
+  discovery.ObserveForTesting("203.0.113.9", first_wire.data(),
+                              first_wire.size());
+  now += std::chrono::milliseconds(100);
+  peer.tcp_port = 5002;
+  const auto second_wire = Packed(peer);
+  discovery.ObserveForTesting("198.51.100.10", second_wire.data(),
+                              second_wire.size());
+
+  const auto newest = discovery.PhysicalAlternative(kFullPeerId, "");
+  Expect(newest && newest->address == "198.51.100.10",
+         "without a saved path the freshest physical endpoint wins");
+  const auto saved =
+      discovery.PhysicalAlternative(kFullPeerId, "203.0.113.9");
+  Expect(saved && saved->address == "203.0.113.9" && saved->port == 5001,
+         "still-fresh saved physical path is preserved");
+  const auto peers = discovery.Peers();
+  Expect(peers.size() == 1 && peers.front().address == "198.51.100.10",
+         "UI list shows the freshest physical endpoint");
+}
+
+void LoopbackNeverPhysical() {
+  // Loopback stays a valid peer source for local discovery but must never
+  // become a routing hint, even if a subnet override claims 127/8.
+  auto now = std::chrono::steady_clock::now();
+  Discovery::Config config = TestConfig("cccccccccccccccccccccccccccccccc");
+  config.physical_subnets = {"127.0.0.0/8"};
+  Discovery discovery(config, [&now] { return now; });
+  Expect(discovery.Start(), "loopback instance starts");
+
+  Beacon peer = SampleBeacon();
+  peer.device_id = kFullPeerId;
+  peer.hostname = "loopback-peer";
+  const auto wire = Packed(peer);
+  discovery.ObserveForTesting("127.0.0.1", wire.data(), wire.size());
+  const auto peers = discovery.Peers();
+  Expect(peers.size() == 1 && peers.front().address == "127.0.0.1",
+         "loopback peer remains visible");
+  Expect(!discovery.PhysicalAlternative(kFullPeerId, "127.0.0.1"),
+         "loopback is never offered as a physical alternative");
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +696,10 @@ int main() {
   TwoInstanceExchange();
   InjectedClockTtl();
   SortOrder();
+  PhysicalOverlayPreference();
+  PhysicalFallbackExpiry();
+  SavedPhysicalPathPreference();
+  LoopbackNeverPhysical();
   if (failures) {
     std::cerr << failures << " failure(s)\n";
     return 1;
