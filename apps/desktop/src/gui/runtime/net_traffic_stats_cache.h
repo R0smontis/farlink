@@ -46,7 +46,10 @@ class NetTrafficStatsCache {
     return codecs_;
   }
 
-  void Store(const MiniRtcNetTrafficStats& stats) {
+  // `now` is the report's observation time. Production always samples the
+  // clock; tests pass a fixed domain to drive freshness deterministically.
+  void Store(const MiniRtcNetTrafficStats& stats,
+             Clock::time_point now = Clock::now()) {
     {
       std::lock_guard lock(text_mutex_);
       UpdateInteractiveVideoLimit(stats.video_inbound_stats, stats.rtt_ms);
@@ -72,10 +75,19 @@ class NetTrafficStatsCache {
     srtp_active_.store(stats.srtp_active, std::memory_order_relaxed);
     rtt_ms_.store(stats.rtt_ms, std::memory_order_relaxed);
     connection_latency_.Update(stats.rtt_ms);
-    last_report_ms_.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            Clock::now().time_since_epoch()).count(),
-        std::memory_order_relaxed);
+    const auto now_ms = ToMilliseconds(now);
+    last_report_ms_.store(now_ms, std::memory_order_relaxed);
+    // Only growth of the peer's cumulative inbound RTP counters is genuine
+    // peer activity. The transport increments them for packets that actually
+    // arrived and passed authentication/validation (SRTP-unprotected when
+    // negotiated), so repeated reports, RTT samples and outbound counters
+    // cannot keep a silent peer looking live. A dropped counter (fresh
+    // transport) rebases silently instead of refreshing.
+    const uint32_t inbound_packets = stats.total_inbound_stats.rtp_packet_count;
+    const uint32_t previous_inbound = last_inbound_packets_.exchange(
+        inbound_packets, std::memory_order_relaxed);
+    if (inbound_packets > previous_inbound)
+      last_inbound_traffic_ms_.store(now_ms, std::memory_order_relaxed);
   }
 
   MiniRtcNetTrafficStats Load() const {
@@ -134,9 +146,19 @@ class NetTrafficStatsCache {
 
   bool HasRecentReport(Clock::time_point now = Clock::now()) const {
     const auto last_report = last_report_ms_.load(std::memory_order_relaxed);
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            now.time_since_epoch()).count();
+    const auto now_ms = ToMilliseconds(now);
     return last_report > 0 && now_ms - last_report < 3000;
+  }
+
+  // True while this session has observed genuine inbound packets from the
+  // peer within the last ~12 s. Reports arrive about once per second, so the
+  // window tolerates several missed reports but still fails closed when the
+  // peer stops sending. A reset session starts unconfirmed.
+  bool HasRecentPeerTraffic(Clock::time_point now = Clock::now()) const {
+    const auto last_traffic =
+        last_inbound_traffic_ms_.load(std::memory_order_relaxed);
+    if (last_traffic <= 0) return false;
+    return ToMilliseconds(now) - last_traffic < kRecentPeerTrafficMaxAgeMs;
   }
 
   void Reset() {
@@ -151,9 +173,19 @@ class NetTrafficStatsCache {
     ResetLatency();
     StoreMediaTiming(-1, -1);
     last_report_ms_.store(0, std::memory_order_relaxed);
+    last_inbound_packets_.store(0, std::memory_order_relaxed);
+    last_inbound_traffic_ms_.store(0, std::memory_order_relaxed);
   }
 
  private:
+  static int64_t ToMilliseconds(Clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               time.time_since_epoch()).count();
+  }
+
+  // Reports arrive about once per second; allow several missed reports
+  // before declaring that the peer is no longer responding.
+  static constexpr int64_t kRecentPeerTrafficMaxAgeMs = 12'000;
   // One observation per transport report (~1 s). Require enough video packets
   // to distinguish sustained loss from one missing packet on an idle desktop.
   // A square wire bound caps the long edge on landscape and portrait hosts.
@@ -225,6 +257,8 @@ class NetTrafficStatsCache {
   std::atomic<bool> srtp_active_{false};
   std::atomic<double> rtt_ms_{-1};
   std::atomic<int64_t> last_report_ms_{0};
+  std::atomic<uint32_t> last_inbound_packets_{0};
+  std::atomic<int64_t> last_inbound_traffic_ms_{0};
   std::atomic<double> video_target_delay_ms_{-1};
   std::atomic<double> audio_target_delay_ms_{-1};
   ConnectionLatencyStats connection_latency_;

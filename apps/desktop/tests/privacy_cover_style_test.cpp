@@ -23,7 +23,11 @@
 #include "config_center.h"
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #endif
 
 namespace {
@@ -290,8 +294,13 @@ int main() {
 
 #ifdef CROSSDESK_TEST_CONFIG_CENTER
   namespace fs = std::filesystem;
+#ifdef _WIN32
+  const auto process_id = ::_getpid();
+#else
+  const auto process_id = ::getpid();
+#endif
   const fs::path dir = fs::temp_directory_path() /
-      ("crossdesk_cover_style_test_" + std::to_string(::getpid()));
+      ("crossdesk_cover_style_test_" + std::to_string(process_id));
   fs::create_directories(dir);
   TestConfigPersistence((dir / "config.ini").string());
   std::error_code ec;

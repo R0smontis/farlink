@@ -126,6 +126,69 @@ void TestInteractiveVideoLimit() {
   Expect(link.InteractiveVideoLongEdge() == 0 && report(1, 0.10f) == 0,
          "a reconnected peer must start at its own source resolution");
 }
+
+void TestRecentPeerTraffic() {
+  using Cache = crossdesk::gui_detail::NetTrafficStatsCache;
+  using Clock = Cache::Clock;
+  Cache link;
+  const auto t0 = Clock::time_point{} + 100s;
+  MiniRtcNetTrafficStats sample{};
+
+  Expect(!link.HasRecentPeerTraffic(t0),
+         "an unobserved session must not confirm inbound peer traffic");
+  link.Store(sample, t0);
+  Expect(!link.HasRecentPeerTraffic(t0),
+         "an empty report is not inbound peer traffic");
+
+  sample.rtt_ms = 12;
+  sample.total_outbound_stats.rtp_packet_count = 64;
+  sample.video_outbound_stats.bitrate = 8000;
+  link.Store(sample, t0 + 1s);
+  Expect(!link.HasRecentPeerTraffic(t0 + 1s),
+         "reports, RTT and outbound counters are not inbound peer traffic");
+
+  sample.total_inbound_stats.rtp_packet_count = 1;
+  link.Store(sample, t0 + 2s);
+  Expect(link.HasRecentPeerTraffic(t0 + 2s),
+         "the first inbound packet must confirm the peer");
+  Expect(link.HasRecentPeerTraffic(t0 + 2s + 11s),
+         "inbound traffic stays fresh inside the window");
+  Expect(!link.HasRecentPeerTraffic(t0 + 2s + 12s),
+         "inbound traffic expires at the window edge");
+
+  link.Store(sample, t0 + 20s);
+  Expect(!link.HasRecentPeerTraffic(t0 + 20s),
+         "a repeated report must not refresh inbound peer traffic");
+
+  sample.total_inbound_stats.rtp_packet_count = 2;
+  link.Store(sample, t0 + 21s);
+  Expect(link.HasRecentPeerTraffic(t0 + 21s),
+         "new inbound packets renew freshness");
+
+  // A new transport restarts cumulative counters at zero. The drop only
+  // rebases the baseline; growth after it is what proves fresh traffic.
+  MiniRtcNetTrafficStats rebased{};
+  rebased.total_inbound_stats.rtp_packet_count = 1;
+  link.Store(rebased, t0 + 41s);
+  Expect(!link.HasRecentPeerTraffic(t0 + 41s),
+         "a counter reset must not refresh inbound peer traffic");
+  rebased.total_inbound_stats.rtp_packet_count = 2;
+  link.Store(rebased, t0 + 42s);
+  Expect(link.HasRecentPeerTraffic(t0 + 42s),
+         "growth after a counter reset renews freshness");
+
+  link.Reset();
+  Expect(!link.HasRecentPeerTraffic(t0 + 42s),
+         "a reset session must re-confirm the peer");
+  MiniRtcNetTrafficStats reconnected{};
+  reconnected.total_inbound_stats.rtp_packet_count = 1;
+  link.Store(reconnected, t0 + 43s);
+  Expect(link.HasRecentPeerTraffic(t0 + 43s),
+         "a reconnected peer is fresh on its first inbound packet");
+  Expect(link.HasRecentReport(t0 + 43s),
+         "injected report time must keep report freshness unchanged");
+  Expect(!link.HasRecentReport(t0 + 43s + 3s), "report freshness still expires");
+}
 }  // namespace
 
 int main() {
@@ -133,6 +196,7 @@ int main() {
   TestDirectProbe();
   TestRttDisplay();
   TestInteractiveVideoLimit();
+  TestRecentPeerTraffic();
   if (!failures) std::puts("stream_scheduling_test: all tests passed");
   return failures != 0;
 }

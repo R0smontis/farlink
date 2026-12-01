@@ -23,6 +23,7 @@ class Thumbnail {
   struct LanTarget {
     std::string address, device_id;
     unsigned port = 52888;
+    std::string certificate_sha256;
   };
   static std::string LanRecordId(const std::string& device_id);
   // Distinct record id for a credential-free entry suggested by a paired

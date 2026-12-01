@@ -3152,7 +3152,8 @@ void GuiApplication::Tick() {
 #ifdef _WIN32
   TickLocalHost();
 #endif
-  TickLan();
+  TickLan(ui_->main->get_lan_mode() && ui_->main->window().is_visible() &&
+          !ui_->main->window().is_minimized());
   TickControllerTrust();
   if (LanAvailable()) {
     const auto address = lan_->identity().settings().value("address", "");
@@ -3930,6 +3931,20 @@ void GuiApplication::UpdateLocalization() {
   ui_->localized_language = language;
 }
 
+std::optional<bool> GuiApplication::IdPresence(
+    const std::string& id, const RemoteSession* session,
+    std::chrono::steady_clock::time_point now) const {
+  if (session && !session->closing_ && session->connection_status_ ==
+          MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+    if (session->net_traffic_stats_.HasRecentPeerTraffic(now)) return true;
+    return std::nullopt;
+  }
+  // The server reports login state, not a reply from the target. It can rule
+  // out a connection but must never turn an unverified card green.
+  if (device_presence_cache_.GetOnline(id, now) == false) return false;
+  return std::nullopt;
+}
+
 void GuiApplication::SyncMainWindow() {
   if (!ui_) {
     return;
@@ -4031,10 +4046,22 @@ void GuiApplication::SyncMainWindow() {
     if (!label.empty()) label += " · ";
     label += member.group;
   }
-  const auto is_connected = [this](const std::string& id) {
-    const auto props = FindRemoteSession(id);
-    return props && props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
-           !props->closing_;
+  const auto presence_now = std::chrono::steady_clock::now();
+  const auto presence = [&](const Thumbnail::RecentConnection& entry,
+                            const RemoteSession* session) -> std::optional<bool> {
+    if (entry.lan.device_id.empty())
+      return IdPresence(entry.remote_id, session, presence_now);
+    if (session && session->connection_status_ ==
+            MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
+        !session->closing_ && !entry.lan.certificate_sha256.empty() &&
+        session->lan_session_->channel->certificate_sha256 == entry.lan.certificate_sha256 &&
+        session->net_traffic_stats_.HasRecentPeerTraffic(presence_now)) return true;
+    return LanAvailable() ? lan_->RecentPresence(entry.remote_id, presence_now)
+                          : std::nullopt;
+  };
+  const auto is_connected = [](const RemoteSession* session) {
+    return session && !session->closing_ && session->connection_status_ ==
+        MiniRtcConnectionStatus::MiniRtcConnectionConnected;
   };
   const auto preview_size = ui_->recent_preview_resolution.Update(
       gallery::PreviewResolution::Viewport(
@@ -4054,6 +4081,9 @@ void GuiApplication::SyncMainWindow() {
                     << bool(ui_->recent_group_filter) << '\0'
                     << ui_->recent_group_filter.value_or("") << '\n';
   for (const auto& [key, connection] : recent_connections_) {
+    if (lan_mode != !connection.lan.device_id.empty()) continue;
+    const auto session = FindRemoteSession(connection.remote_id);
+    const auto online = presence(connection, session.get());
     signature_builder << key << '\0' << connection.remote_id << '\0'
                       << connection.lan.address << ':' << connection.lan.port << '\0'
                       << connection.remote_host_name << '\0'
@@ -4063,8 +4093,8 @@ void GuiApplication::SyncMainWindow() {
                       << group_labels[connection.remote_id] << '\0'
                       << ui_->gallery.MatchesGroup(connection.remote_id,
                                                    ui_->recent_group_filter) << '\0'
-                      << device_presence_cache_.IsOnline(connection.remote_id)
-                      << '\0' << is_connected(connection.remote_id)
+                      << online.has_value() << '\0' << online.value_or(false)
+                      << '\0' << is_connected(session.get())
                       << '\n';
   }
   const std::string signature = signature_builder.str();
@@ -4093,9 +4123,11 @@ void GuiApplication::SyncMainWindow() {
         UiText(item.lan ? lan::FormatEndpoint(connection.lan.address,
                                               connection.lan.port)
                         : "");
-    item.online =
-        !item.lan && device_presence_cache_.IsOnline(connection.remote_id);
-    item.connected = is_connected(connection.remote_id);
+    const auto session = FindRemoteSession(connection.remote_id);
+    const auto online = presence(connection, session.get());
+    item.online = online.value_or(false);
+    item.presence_known = online.has_value();
+    item.connected = is_connected(session.get());
     item.platform = UiText(HostPlatformName(connection.platform));
     item.wake_mac = UiText(connection.wake_mac_address);
     if (save_previews && !connection.image_path.empty()) {
@@ -7853,7 +7885,8 @@ void GuiApplication::GalleryAction(const std::string& action,
       ui::GalleryRecentDevice device{};
       device.id = UiText(recent.remote_id);
       device.name = UiText(settings_.RecentConnectionDisplayName(recent));
-      device.online = device_presence_cache_.IsOnline(recent.remote_id);
+      device.online = IdPresence(recent.remote_id, FindRemoteSession(recent.remote_id).get(),
+                                 std::chrono::steady_clock::now()).value_or(false);
       device.added = wall.Contains(recent.remote_id);
       device.selected = device.added;
       if (!device.added) ++available;
@@ -8311,8 +8344,9 @@ void GuiApplication::SyncGallery() {
     int available = 0, selected = 0;
     for (size_t i = 0; i < ui_->gallery_recent_model->row_count(); ++i) {
       auto device = *ui_->gallery_recent_model->row_data(i);
-      const bool online = device_presence_cache_.IsOnline(std::string(device.id));
-      const bool added = ui_->gallery.Contains(std::string(device.id));
+      const std::string id(device.id);
+      const bool online = IdPresence(id, FindRemoteSession(id).get(), now).value_or(false);
+      const bool added = ui_->gallery.Contains(id);
       if (device.online != online || device.added != added) {
         device.online = online;
         if (device.added != added) device.selected = added;
@@ -8623,9 +8657,9 @@ void GuiApplication::SyncGallery() {
     tile.connected = props &&
                      props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
                      !props->closing_;
-    const auto online = device_presence_cache_.GetOnline(id);
-    tile.online = tile.connected || online.value_or(false);
-    tile.presence_known = tile.connected || online.has_value();
+    const auto online = IdPresence(id, props.get(), now);
+    tile.online = online.value_or(false);
+    tile.presence_known = online.has_value();
     tile.status = UiText(
         tile.connected ? tr("等待画面")
                        : tr("未连接"));

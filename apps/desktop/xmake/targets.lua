@@ -670,6 +670,26 @@ function setup_targets()
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/lan_route_test.cpp")
 
+    target("lan_presence_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("ASIO_STANDALONE", "FMT_CONSTEVAL=")
+        add_deps("rd_log", "private_file", "minirtc")
+        add_packages("asio", "websocketpp", "openssl3", "nlohmann_json")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/common",
+            "deps/submodules/minirtc/src/api")
+        add_files("apps/desktop/tests/lan_presence_test.cpp",
+            "apps/desktop/src/network/lan/lan_session_manager.cpp",
+            "apps/desktop/src/network/lan/lan_transport.cpp",
+            "apps/desktop/src/network/lan/lan_identity.cpp",
+            "apps/desktop/src/network/lan/lan_password.cpp",
+            "apps/desktop/src/network/lan/lan_auth_limiter.cpp",
+            "apps/desktop/src/network/lan/lan_discovery.cpp")
+        if is_os("windows") then
+            add_syslinks("Ws2_32", "Iphlpapi")
+        end
+
     target("wake_on_lan_test")
         set_kind("binary")
         set_default(false)

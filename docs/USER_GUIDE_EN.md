@@ -61,6 +61,8 @@ The regular Windows, macOS, and Linux desktop clients can initiate and accept di
 3. **Connect and verify.** Enter an address such as `192.168.1.20:52888` or `[2001:db8::20]:52888` under **Remote IP / Port**, click **Connect**, and enter the host's six-character password for this mode. Omitting the port uses **52888**. Numeric IPv4 and IPv6 addresses are supported; hostnames are not.
 4. **Save and reconnect.** Select **Remember password** in the password dialog if needed. Desktop clients show separate recent connections for ID and IP modes. Device records are kept even without a saved password; you will be prompted next time. Cards let you reconnect, rename devices, or remove records.
 
+A recent card shows **Online** only after a fresh response from the peer. IP cards use the saved endpoint and verify the host certificate. Reconnect once to verify an older record without a certificate. In ID mode, a server's login status alone does not confirm that the peer is responding. Unconfirmed cards remain clickable.
+
 <p align="center">
   <img src="images/desktop-lan-password-en.png" width="720" alt="Direct IP password dialog with Remember password and demonstration LAN devices in the background" />
 </p>

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <thread>
+#include <utility>
 
 #include "lan_route.h"
 #include "rd_log.h"
@@ -12,6 +13,10 @@ namespace crossdesk::lan {
 namespace {
 using Clock = std::chrono::steady_clock;
 using Json = nlohmann::json;
+constexpr auto kPresenceInterval = std::chrono::seconds(8);
+constexpr auto kPresenceTimeout = std::chrono::seconds(3);
+constexpr auto kPresenceMaxAge = std::chrono::seconds(12);
+constexpr size_t kMaxPresenceProbes = 4;
 template <class T>
 bool Ready(std::future<T>& future) {
   return future.valid() &&
@@ -724,6 +729,7 @@ void SessionManager::Close(const SessionPtr& s, const std::string& error) {
 void SessionManager::Stop() {
   if (stopping_) return;
   stopping_ = true;
+  SetPresenceTargets({});
   // Presence stops with the listeners: a device that no longer accepts LAN
   // connections must not keep advertising itself.
   if (discovery_) discovery_->Stop();
@@ -740,6 +746,67 @@ std::vector<DiscoveredPeer> SessionManager::DiscoveredPeers() const {
   if (!discovery_) return {};
   return discovery_->Peers();
 }
+void SessionManager::SetPresenceTargets(std::vector<PresenceTarget> targets) {
+  decltype(presence_checks_) next;
+  for (auto& target : targets) {
+    if (target.certificate_sha256.empty() || !target.port ||
+        target.port > 65535 || !IsIpAddress(target.address)) continue;
+    auto previous = presence_checks_.find(target.record_id);
+    if (previous != presence_checks_.end() &&
+        previous->second.target.address == target.address &&
+        previous->second.target.port == target.port &&
+        previous->second.certificate_sha256 == target.certificate_sha256) {
+      next.insert(presence_checks_.extract(previous));
+    } else {
+      next.try_emplace(std::move(target.record_id), PresenceCheck{
+          {std::move(target.address), {}, target.port},
+          std::move(target.certificate_sha256)});
+    }
+  }
+  for (const auto& [_, check] : presence_checks_)
+    if (check.channel) transport_.Close(check.channel);
+  presence_checks_ = std::move(next);
+  next_presence_scan_ = {};
+}
+
+void SessionManager::RefreshPresence() {
+  const auto now = Clock::now();
+  if (stopping_ || presence_checks_.empty() || now < next_presence_scan_) return;
+  next_presence_scan_ = now + std::chrono::milliseconds(250);
+  size_t pending = 0;
+  for (auto& [_, check] : presence_checks_) {
+    if (!check.channel) continue;
+    if (now >= check.deadline) FinishPresence(check, false, now);
+    else ++pending;
+  }
+  while (pending < kMaxPresenceProbes) {
+    PresenceCheck* due = nullptr;
+    for (auto& [_, check] : presence_checks_)
+      if (!check.channel && check.next_probe <= now &&
+          (!due || check.next_probe < due->next_probe)) due = &check;
+    if (!due) break;
+    due->channel = transport_.Probe(due->target, due->certificate_sha256);
+    due->deadline = now + kPresenceTimeout;
+    due->next_probe = now + kPresenceInterval;
+    ++pending;
+  }
+}
+
+void SessionManager::FinishPresence(PresenceCheck& check, bool responded,
+                                    Clock::time_point now) {
+  transport_.Close(std::exchange(check.channel, {}));
+  check.responded = responded && now < check.deadline;
+  check.expires = now + kPresenceMaxAge;
+}
+
+std::optional<bool> SessionManager::RecentPresence(
+    std::string_view record_id, Clock::time_point now) const {
+  const auto it = presence_checks_.find(record_id);
+  if (it == presence_checks_.end() || now >= it->second.expires)
+    return std::nullopt;
+  return it->second.responded;
+}
+
 bool SessionManager::Quiescent() const {
   return (!stopping_ || network_drained_) && sessions_.empty() &&
          auth_jobs_.empty() && prepare_jobs_.empty() && cleanup_jobs_.empty() &&
@@ -858,6 +925,16 @@ void SessionManager::Tick() {
     }
   }
   for (auto& event : transport_.Poll()) {
+    if (event.channel->presence_probe) {
+      for (auto& [_, check] : presence_checks_) {
+        if (check.channel != event.channel) continue;
+        FinishPresence(check, event.kind == Transport::Event::PresenceConfirmed,
+                       Clock::now());
+        break;
+      }
+      Wipe(event.payload);
+      continue;
+    }
     if (auto probe = physical_channels_.find(event.channel->id);
         probe != physical_channels_.end()) {
       // Own the session across the call: resolving the candidate erases this

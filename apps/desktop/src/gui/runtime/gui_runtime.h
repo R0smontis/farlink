@@ -78,7 +78,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void InitializeLan();
   void ApplyLanSettings();
   bool LanAvailable() const;
-  void TickLan();
+  void TickLan(bool refresh_presence = false);
   void BeginShutdown();
   bool ShutdownDrained();
   void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count);
@@ -134,6 +134,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   int ForceSignalReconnect();
 
   void HandleRecentConnections();
+  void UpdateLanPresenceTargets();
   void HandleConnectionStatusChange();
   void HandlePendingRejoins();
   void CancelPendingConnection(const std::string& remote_id);

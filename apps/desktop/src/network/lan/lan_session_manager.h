@@ -132,6 +132,17 @@ class SessionManager {
   // through the unchanged PAKE password exchange after connecting.
   void SetDiscoveryHostname(const std::string& hostname);
   std::vector<DiscoveredPeer> DiscoveredPeers() const;
+  using PresenceClock = std::chrono::steady_clock;
+  struct PresenceTarget {
+    std::string record_id;
+    std::string address;
+    unsigned port;
+    std::string certificate_sha256;
+  };
+  void SetPresenceTargets(std::vector<PresenceTarget> targets);
+  void RefreshPresence();
+  std::optional<bool> RecentPresence(
+      std::string_view record_id, PresenceClock::time_point now) const;
 
 
  private:
@@ -176,6 +187,17 @@ class SessionManager {
   // Unauthenticated saved-route candidates are not sessions: their events are
   // consumed here and can never authorize, fail or notify the saved session.
   std::map<uint64_t, SessionPtr> physical_channels_;
+  struct PresenceCheck {
+    Target target;
+    std::string certificate_sha256;
+    Transport::ChannelPtr channel;
+    PresenceClock::time_point next_probe{}, deadline{}, expires{};
+    bool responded = false;
+  };
+  void FinishPresence(PresenceCheck& check, bool responded,
+                      PresenceClock::time_point now);
+  std::map<std::string, PresenceCheck, std::less<>> presence_checks_;
+  PresenceClock::time_point next_presence_scan_{};
   std::vector<std::future<void>> cleanup_jobs_;
   DeviceAuthLimiter auth_limiter_;
   CredentialWorkLimiter credential_work_limiter_;

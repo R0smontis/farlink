@@ -39,6 +39,42 @@ bool WriteWindowSnapshot(const slint::Window &window, const char *path) {
   return output.good();
 }
 
+// The recent-card presence dot and label use WorkbenchStyle.success (#18835a)
+// only when C++ has confirmed the device online. The first card's badge sits
+// near (34..72, 309..329) at the minimum window size; map those logical bounds
+// through the actual snapshot size so native display scaling cannot skew them.
+bool RecentBadgeShowsOnline(slint::Window &window) {
+  const auto snapshot = window.take_snapshot();
+  const auto logical = window.size();
+  if (!snapshot || logical.width <= 0 || logical.height <= 0) {
+    return false;
+  }
+  const float scale_x =
+      static_cast<float>(snapshot->width()) / logical.width;
+  const float scale_y =
+      static_cast<float>(snapshot->height()) / logical.height;
+  const int snapshot_width = static_cast<int>(snapshot->width());
+  const int snapshot_height = static_cast<int>(snapshot->height());
+  const int left = std::max(0, static_cast<int>(28.0f * scale_x));
+  const int right = std::min(snapshot_width, static_cast<int>(72.0f * scale_x));
+  const int top = std::max(0, static_cast<int>(304.0f * scale_y));
+  const int bottom =
+      std::min(snapshot_height, static_cast<int>(336.0f * scale_y));
+  const auto *pixels = snapshot->begin();
+  for (int y = top; y < bottom; ++y) {
+    for (int x = left; x < right; ++x) {
+      const auto &pixel = pixels[y * snapshot_width + x];
+      // Success green dominates both other channels; muted and offline
+      // surfaces do not, even after native color management.
+      if (pixel.g > 80 && pixel.g > pixel.r + 40 &&
+          pixel.g > pixel.b + 20) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool RegisterFontAwesome(slint::Window &window) {
   return !window.window_handle()
               .register_font_from_data(fa_solid_900_ttf,
@@ -151,6 +187,7 @@ bool ConfigureDocumentationDemo(
     connection.display_name = device.name;
     connection.host_name = device.name;
     connection.online = true;
+    connection.presence_known = true;
     connection.thumbnail = thumbnail;
     connection.has_thumbnail = true;
     connections.emplace_back(std::move(connection));
@@ -440,6 +477,7 @@ int RunCaptureMode(
     for (size_t index = 0; index < connections->row_count(); ++index) {
       auto device = connections->row_data(index).value();
       device.online = false;
+      device.presence_known = true;
       connections->set_row_data(index, device);
     }
   }
@@ -938,6 +976,85 @@ bool VerifyRemoteIdEditing() {
   return std::string(window->get_remote_id_input()) == "5";
 }
 
+// A LAN-addressed row with a live session can still lose its confirmed
+// presence. The badge must go from online to the subdued state, while the
+// card's connect action stays available.
+bool VerifyRecentPresenceTransition() {
+  auto window = crossdesk::ui::MainWindow::create();
+  const float width = window->get_minimum_window_width();
+  window->window().set_size(slint::LogicalSize(
+      slint::Size<float>{width, window->get_minimum_window_height()}));
+  crossdesk::ui_localization::ApplyMainWindowStrings(window, 0);
+  crossdesk::ui::RecentConnection connection{};
+  connection.remote_id = "987654321";
+  connection.display_name = "Workstation";
+  connection.host_name = "workstation";
+  connection.lan = true;
+  connection.endpoint = "192.0.2.40:52888";
+  connection.connected = true;
+  connection.online = true;
+  connection.presence_known = true;
+  auto model = std::make_shared<
+      slint::VectorModel<crossdesk::ui::RecentConnection>>(
+      std::vector<crossdesk::ui::RecentConnection>{connection});
+  window->set_recent_connections(model);
+  window->show();
+  const auto settle = [] {
+    for (int i = 0; i < 12; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      slint::platform::update_timers_and_animations();
+    }
+  };
+  settle();
+  if (!RecentBadgeShowsOnline(window->window())) {
+    std::cerr << "Confirmed recent presence must render the online badge\n";
+    window->hide();
+    return false;
+  }
+
+  // Keep LAN addressing and the connected session, but withdraw the fresh
+  // confirmation; the badge must stop claiming online.
+  auto row = model->row_data(0).value();
+  row.online = false;
+  row.presence_known = true;
+  model->set_row_data(0, row);
+  settle();
+  if (RecentBadgeShowsOnline(window->window())) {
+    std::cerr << "LAN and connected state alone must not render online\n";
+    window->hide();
+    return false;
+  }
+
+  // With no presence snapshot at all the badge must stay subdued and the
+  // localized unknown label must render without breaking the card.
+  row.presence_known = false;
+  model->set_row_data(0, row);
+  settle();
+  if (RecentBadgeShowsOnline(window->window())) {
+    std::cerr << "Unknown recent presence must not render online\n";
+    window->hide();
+    return false;
+  }
+
+  bool connect_requested = false;
+  window->on_recent_connect([&](slint::SharedString id) {
+    connect_requested = id == "987654321";
+  });
+  const auto point =
+      slint::LogicalPosition(slint::Point<float>{100.0f, 344.0f});
+  window->window().dispatch_pointer_press_event(point,
+                                                slint::PointerEventButton::Left);
+  window->window().dispatch_pointer_release_event(point,
+                                                  slint::PointerEventButton::Left);
+  settle();
+  window->hide();
+  if (!connect_requested) {
+    std::cerr << "Unconfirmed recent cards must still open a connection\n";
+    return false;
+  }
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -957,6 +1074,10 @@ int main() {
   if (!VerifyWorkbenchActions()) {
     std::cerr << "Workbench controls must retain their pointer and keyboard actions\n";
     return 10;
+  }
+  if (!VerifyRecentPresenceTransition()) {
+    std::cerr << "Recent presence must follow confirmed online state only\n";
+    return 14;
   }
   auto window = crossdesk::ui::MainWindow::create();
   auto stream = crossdesk::ui::StreamWindow::create();

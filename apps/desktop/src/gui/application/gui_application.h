@@ -77,6 +77,9 @@ private:
   void HandlePasswordChangeResult();
   void HandleCredentialRecovery();
   void SyncMainWindow();
+  std::optional<bool> IdPresence(const std::string& id,
+                                const RemoteSession* session,
+                                std::chrono::steady_clock::time_point now) const;
   void ShowGalleryWindow();
   void CloseGalleryWindow();
   void SyncWindowGeometry(bool gallery_window);

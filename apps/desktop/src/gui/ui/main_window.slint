@@ -28,6 +28,7 @@ export struct RecentConnection {
     host-name: string,
     group-names: string,
     online: bool,
+    presence-known: bool,
     lan: bool,
     endpoint: string,
     connected: bool,
@@ -906,6 +907,7 @@ export component MainWindow inherits Window {
     private property <string> recent-tooltip-id: "";
     private property <string> recent-tooltip-groups: "";
     private property <bool> recent-tooltip-online: false;
+    private property <bool> recent-tooltip-presence-known: true;
     private property <length> recent-tooltip-pointer-x: 0px;
     private property <length> recent-tooltip-pointer-y: 0px;
     private property <bool> dialog-focus-pending: false;
@@ -1706,7 +1708,7 @@ export component MainWindow inherits Window {
                         width: root.recent-preview-width;
                         height: 126px;
                         background: transparent;
-                        private property <bool> available: connection.lan || connection.online || connection.connected;
+                        private property <bool> online: connection.online;
                         private property <length> content-width: self.width;
                         private property <length> scroll-offset: recent-scroll.viewport-x;
                         private property <string> device-id: connection.remote-id;
@@ -1727,7 +1729,7 @@ export component MainWindow inherits Window {
                                 y: 0px;
                                 width: parent.width;
                                 height: root.recent-preview-height;
-                                background: !connection-card.available ? DeviceCardStyle.offline-preview :
+                                background: !connection-card.online ? DeviceCardStyle.offline-preview :
                                     connection.platform == "windows" ? #296ebc :
                                     connection.platform == "macos" ? #7d57b9 :
                                     connection.platform == "linux" ? #ad591a :
@@ -1738,7 +1740,7 @@ export component MainWindow inherits Window {
                                     source: connection.thumbnail;
                                     image-fit: cover;
                                     // Keep the saved preview recognizable under the offline gray.
-                                    opacity: connection-card.available ? 1 : 0.16;
+                                    opacity: connection-card.online ? 1 : 0.16;
                                 }
                                 if !connection.has-thumbnail: Text {
                                     x: 8px;
@@ -1748,7 +1750,7 @@ export component MainWindow inherits Window {
                                         connection.platform == "macos" ? "macOS" :
                                         connection.platform == "linux" ? "Linux" :
                                         connection.platform == "ios" ? "iOS" : UiStrings.unknown-platform;
-                                    color: connection-card.available ? white : DeviceCardStyle.offline-placeholder;
+                                    color: connection-card.online ? white : DeviceCardStyle.offline-placeholder;
                                     font-size: 20px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -1762,12 +1764,14 @@ export component MainWindow inherits Window {
                                     Rectangle {
                                         x: 8px; y: (parent.height - self.height) / 2;
                                         width: 5px; height: 5px; border-radius: self.height / 2;
-                                        background: connection-card.available ? WorkbenchStyle.success : WorkbenchStyle.muted;
+                                        background: connection-card.online ? WorkbenchStyle.success : WorkbenchStyle.muted;
                                     }
                                     presence-label := Text {
                                         x: 17px; width: self.preferred-width; height: parent.height;
-                                        text: connection.lan ? "LAN" : connection-card.available ? UiStrings.online : UiStrings.offline;
-                                        color: connection-card.available ? WorkbenchStyle.success : WorkbenchStyle.muted;
+                                        text: connection-card.online ? UiStrings.online
+                                            : connection.presence-known ? UiStrings.offline
+                                            : GalleryStrings.texts[100];
+                                        color: connection-card.online ? WorkbenchStyle.success : WorkbenchStyle.muted;
                                         font-size: 10px; font-weight: 500; vertical-alignment: center;
                                     }
                                 }
@@ -1818,10 +1822,16 @@ export component MainWindow inherits Window {
                                 width: parent.width;
                                 height: 80px;
                                 private property <string> group-names: connection.group-names;
-                                private property <bool> available: connection-card.available;
-                                changed available => {
+                                private property <bool> online: connection-card.online;
+                                private property <bool> presence-known: connection.presence-known;
+                                changed online => {
                                     if self.has-hover && root.recent-tooltip-id == connection.remote-id {
-                                        root.recent-tooltip-online = self.available;
+                                        root.recent-tooltip-online = self.online;
+                                    }
+                                }
+                                changed presence-known => {
+                                    if self.has-hover && root.recent-tooltip-id == connection.remote-id {
+                                        root.recent-tooltip-presence-known = self.presence-known;
                                     }
                                 }
                                 changed group-names => {
@@ -1844,7 +1854,8 @@ export component MainWindow inherits Window {
                                     root.recent-tooltip-host = connection.host-name;
                                     root.recent-tooltip-id = connection.remote-id;
                                     root.recent-tooltip-groups = self.group-names;
-                                    root.recent-tooltip-online = self.available;
+                                    root.recent-tooltip-online = self.online;
+                                    root.recent-tooltip-presence-known = self.presence-known;
                                     root.recent-tooltip-pointer-x = recent-panel.x + recent-list.x
                                         + recent-scroll.x + recent-scroll.viewport-x
                                         + connection-card.x + card-touch.x + self.x + self.mouse-x;
@@ -2041,7 +2052,7 @@ export component MainWindow inherits Window {
         private property <string> device-id: root.gallery-mode ? gallery.hovered-device.id : root.recent-tooltip-id;
         private property <string> group-names: root.gallery-mode ? gallery.hovered-device.group-names : root.recent-tooltip-groups;
         private property <bool> online: root.gallery-mode ? gallery.hovered-device.online : root.recent-tooltip-online;
-        private property <bool> presence-known: !root.gallery-mode || gallery.hovered-device.presence-known;
+        private property <bool> presence-known: root.gallery-mode ? gallery.hovered-device.presence-known : root.recent-tooltip-presence-known;
         private property <bool> has-host-name: self.host-name != "" && self.host-name != self.device-name;
         private property <color> status-color: self.online ? WorkbenchStyle.success : WorkbenchStyle.muted;
         private property <length> label-width: max(tooltip-id.label-text-width, tooltip-group-label.preferred-width);

@@ -23,7 +23,7 @@ class Transport {
   struct Channel;
   using ChannelPtr = std::shared_ptr<Channel>;
   struct Event {
-    enum Kind { Open, Message, Closed } kind;
+    enum Kind { Open, Message, PresenceConfirmed, Closed } kind;
     ChannelPtr channel;
     std::string payload;
   };
@@ -45,6 +45,9 @@ class Transport {
   // travel over the new socket.
   ChannelPtr Connect(const Target& target,
                      const std::string& expected_certificate_sha256 = {});
+  // No credentials or session negotiation: only a Pong to a fresh challenge
+  // on the saved certificate's connection can confirm presence.
+  ChannelPtr Probe(const Target& target, const std::string& certificate_sha256);
   bool Send(const ChannelPtr& channel, std::string message);
   void Authenticated(const ChannelPtr& channel);
   void Close(const ChannelPtr& channel);
@@ -53,6 +56,7 @@ class Transport {
   struct Channel {
     uint64_t id = 0, listener = 0;
     bool incoming = false;
+    bool presence_probe = false;
     // SHA-256 of the peer's leaf TLS certificate (lowercase hex), published by
     // Open and immutable thereafter. Saved-device reconnects use it as the
     // pin for a discovered physical alternative. Empty when no certificate
@@ -69,6 +73,8 @@ class Transport {
   };
 
  private:
+  ChannelPtr Dial(const Target& target, const std::string& certificate_sha256,
+                  bool presence_probe);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

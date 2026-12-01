@@ -131,6 +131,7 @@ void GuiRuntime::InitializeLan() {
     lan_ = std::make_unique<lan::SessionManager>(
         path_manager_->GetConfigPath() / "lan", std::move(hooks));
     lan_->SetDiscoveryHostname(GetHostName());
+    UpdateLanPresenceTargets();
   } catch (const std::exception& error) {
     lan_error_ = error.what();
     LOG_ERROR("LAN initialization failed: {}", error.what());
@@ -151,9 +152,21 @@ void GuiRuntime::ApplyLanSettings() {
 bool GuiRuntime::LanAvailable() const {
   return lan_ && !lan_stopping_ && !stopping_;
 }
-void GuiRuntime::TickLan() {
+void GuiRuntime::UpdateLanPresenceTargets() {
+  if (!LanAvailable()) return;
+  std::vector<lan::SessionManager::PresenceTarget> targets;
+  for (const auto& [_, recent] : recent_connections_)
+    if (!recent.lan.certificate_sha256.empty())
+      targets.push_back({recent.remote_id, recent.lan.address,
+                         recent.lan.port, recent.lan.certificate_sha256});
+  lan_->SetPresenceTargets(std::move(targets));
+}
+void GuiRuntime::TickLan(bool refresh_presence) {
   TickPairedContacts();
-  if (lan_) lan_->Tick();
+  if (lan_) {
+    lan_->Tick();
+    if (refresh_presence) lan_->RefreshPresence();
+  }
   if (lan_ && lan_stopping_ && lan_->Quiescent()) {
     // Drain async authentication, media preparation and callbacks before
     // releasing the manager. A quick off/on waits here before rebinding.

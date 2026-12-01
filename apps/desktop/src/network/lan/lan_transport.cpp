@@ -350,6 +350,13 @@ struct Transport::Impl {
       }
       if (!c->incoming) c->setup_time = Clock::now() - c->state->created;
       c->state->opened = true;
+      if (c->presence_probe) {
+        auto& state = *c->state;
+        state.pending_ping = RandomHex(8);
+        state.last_ping = state.ping_sent = Clock::now();
+        state.ping(state.pending_ping);
+        return;
+      }
       Emit(Event::Open, c);
     });
     auto closed = [this, endpoint](Hdl hdl) {
@@ -380,6 +387,10 @@ struct Transport::Impl {
           auto c = it->second;
           auto& s = *c->state;
           if (s.closing) return;
+          if (c->presence_probe) {
+            Abort(c);
+            return;
+          }
           const auto& text = message->get_payload();
           if (message->get_opcode() != websocketpp::frame::opcode::text ||
               text.empty() || text.size() > 256 * 1024 ||
@@ -409,9 +420,11 @@ struct Transport::Impl {
     endpoint->set_pong_handler([this](Hdl hdl, std::string nonce) {
       auto it = channels.find(hdl);
       if (it == channels.end()) return;
-      auto& s = *it->second->state;
-      if (!s.pending_ping.empty() && nonce == s.pending_ping)
-        s.pending_ping.clear();
+      const auto& c = it->second;
+      auto& s = *c->state;
+      if (s.closing || s.pending_ping.empty() || nonce != s.pending_ping) return;
+      s.pending_ping.clear();
+      if (c->presence_probe) Emit(Event::PresenceConfirmed, c);
     });
   }
 };
@@ -518,10 +531,22 @@ void Transport::StopAccept(uint64_t listener) {
 }
 Transport::ChannelPtr Transport::Connect(
     const Target& target, const std::string& expected_certificate_sha256) {
+  return Dial(target, expected_certificate_sha256, false);
+}
+Transport::ChannelPtr Transport::Probe(
+    const Target& target, const std::string& certificate_sha256) {
+  if (certificate_sha256.empty())
+    throw std::invalid_argument("Missing LAN presence certificate");
+  return Dial(target, certificate_sha256, true);
+}
+Transport::ChannelPtr Transport::Dial(
+    const Target& target, const std::string& expected_certificate_sha256,
+    bool presence_probe) {
   if (!IsIpAddress(target.address) || target.port == 0 || target.port > 65535)
     throw std::runtime_error("Invalid LAN endpoint");
   auto c = std::make_shared<Channel>();
   c->id = impl_->next_id++;
+  c->presence_probe = presence_probe;
   c->state = std::make_shared<Channel::State>();
   asio::post(impl_->io, [this, c, target, expected_certificate_sha256] {
     try {

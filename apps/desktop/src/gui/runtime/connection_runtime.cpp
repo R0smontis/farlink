@@ -466,7 +466,8 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
           const Thumbnail::LanTarget target =
               direct ? Thumbnail::LanTarget{direct->target.address,
                                             direct->target.device_id,
-                                            direct->target.port}
+                                            direct->target.port,
+                                            direct->channel->certificate_sha256}
                      : Thumbnail::LanTarget{};
           const auto record_id = direct
                                      ? Thumbnail::LanRecordId(target.device_id)

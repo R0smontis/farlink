@@ -169,6 +169,8 @@ bool Thumbnail::WriteRecord(const RecentConnection& connection) {
       {"host_name", connection.remote_host_name},
       {"password", password},
       {"platform", HostPlatformName(connection.platform)}};
+  if (!connection.lan.certificate_sha256.empty())
+    record["lan"]["certificate_sha256"] = connection.lan.certificate_sha256;
   if (connection.auto_paired) {
     record["public_key"] = connection.public_key;
     record["introduced_by"] = connection.introduced_by;
@@ -219,6 +221,8 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
           connection->lan.address.empty() ||
           connection->lan.address.size() > 128)
         return false;
+      const auto pin = target.value("certificate_sha256", std::string{});
+      if (IsLowerHex(pin, 32)) connection->lan.certificate_sha256 = pin;
     } else if (kind == "paired_contact") {
       const auto& target = record.at("lan");
       connection->lan = {target.at("address"), target.at("device_id"),

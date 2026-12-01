@@ -452,7 +452,7 @@ void ManualRecordWins() {
   auto c = MakeDevice(root.path, "c");
   Thumbnail thumb((root.path / "thumbs").string());
   const auto manual_id = Thumbnail::LanRecordId(c_lan);
-  const Thumbnail::LanTarget manual{"10.0.0.2", c_lan, 52888};
+  const Thumbnail::LanTarget manual{"10.0.0.2", c_lan, 52888, std::string(64, 'e')};
   Expect(thumb.SaveToThumbnail(nullptr, 0, 0, manual_id, "C manual", "PW1234",
                                crossdesk::HostPlatform::Unknown, &manual) == 0,
          "manual record written");
@@ -465,8 +465,9 @@ void ManualRecordWins() {
   const auto* manual_entry = FindRecent(recent, manual_id);
   Expect(manual_entry && !manual_entry->auto_paired &&
              manual_entry->password == "PW1234" &&
-             manual_entry->lan.address == "10.0.0.2",
-         "manual record and its remembered password are preserved");
+             manual_entry->lan.address == "10.0.0.2" &&
+             manual_entry->lan.certificate_sha256 == manual.certificate_sha256,
+         "manual record preserves its password and authenticated certificate");
   Expect(!FindRecent(recent, Thumbnail::PairedContactRecordId(c->PublicKey())),
          "no duplicate introduced record is created");
 
@@ -479,8 +480,9 @@ void ManualRecordWins() {
   const auto* b_entry =
       FindRecent(recent, Thumbnail::PairedContactRecordId(b->PublicKey()));
   Expect(b_entry && b_entry->auto_paired && b_entry->password.empty() &&
-             b_entry->lan.address == "192.168.1.50",
-         "suggestion remains credential-free");
+             b_entry->lan.address == "192.168.1.50" &&
+             b_entry->lan.certificate_sha256.empty(),
+         "suggestion does not acquire credentials or a certificate from discovery");
   Expect(Thumbnail::PairedContactRecordId(b->PublicKey()) !=
              Thumbnail::LanRecordId(b_lan),
          "suggested and manual ids stay separate");
