@@ -1161,7 +1161,7 @@ function setup_targets()
         add_includedirs("apps/desktop/src/screen_capturer", {public = true})
         add_includedirs("deps/submodules/minirtc/src/api", {public = true})
         if is_os("windows") then
-            add_deps("privacy")
+            add_deps("privacy", "windows_virtual_display")
             add_packages("libyuv", "nlohmann_json")
             add_files("apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
             add_files("apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp",
@@ -1169,8 +1169,7 @@ function setup_targets()
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_gdi.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_factory.cpp")
-            add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp",
-                "apps/desktop/src/platform/windows/virtual_display/virtual_display_provisioner.cpp")
+            add_files("apps/desktop/src/platform/windows/virtual_display/virtual_display_provisioner.cpp")
             add_includedirs("apps/desktop/src/platform/windows",
                 "apps/desktop/src/platform/windows/screen_capturer",
                 "apps/desktop/src/platform/windows/service",
@@ -1307,6 +1306,21 @@ function setup_targets()
             add_includedirs("apps/desktop/src/platform/windows/service")
             add_syslinks("Advapi32", "Shell32", "Ole32", {public = true})
 
+        target("windows_virtual_display")
+            set_kind("object")
+            add_deps("rd_log")
+            add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp")
+            add_syslinks("Setupapi", "User32", "Advapi32", {public = true})
+
+        target("windows_service_host")
+            set_kind("object")
+            add_deps("rd_log", "path_manager", "windows_unattended_config")
+            add_packages("nlohmann_json")
+            add_files("apps/desktop/src/platform/windows/service/service_host.cpp",
+                "apps/desktop/src/platform/windows/service/rdp_session_handoff.cpp")
+            add_includedirs("libs/wire/include", "apps/desktop/src/platform/windows/screen_capturer")
+            add_syslinks("Advapi32", "Wtsapi32", "Ole32", "Userenv", "Shell32", {public = true})
+
         target("windows_unattended_security_test")
             set_kind("binary")
             set_default(false)
@@ -1344,7 +1358,14 @@ function setup_targets()
         if is_os("linux") then
             add_deps("linux_runtime_daemon")
         elseif is_os("windows") then
-            add_deps("windows_runtime_daemon")
+            -- The autostart implementation reads ConfigCenter during migration.
+            add_deps("windows_runtime_daemon", "windows_service_host",
+                "windows_virtual_display", "single_instance")
+            add_files("apps/desktop/src/platform/windows/service/autostart_control.cpp",
+                "apps/desktop/src/platform/windows/service/autostart_state.cpp")
+            if is_config("CROSSDESK_PORTABLE", true) then
+                add_defines("CROSSDESK_PORTABLE=1")
+            end
         elseif is_os("macosx") then
             add_deps("macos_runtime_daemon")
         end
@@ -1520,11 +1541,8 @@ function setup_targets()
             set_kind("binary")
             add_packages("nlohmann_json")
             add_includedirs("libs/wire/include")
-            add_deps("rd_log", "path_manager", "windows_unattended_config")
-            add_links("Advapi32", "Wtsapi32", "Ole32", "Userenv")
-            add_files("apps/desktop/src/platform/windows/service/main.cpp",
-                "apps/desktop/src/platform/windows/service/service_host.cpp",
-                "apps/desktop/src/platform/windows/service/rdp_session_handoff.cpp")
+            add_deps("rd_log", "path_manager", "windows_service_host")
+            add_files("apps/desktop/src/platform/windows/service/main.cpp")
             add_files("apps/desktop/resources/windows/farlink_service.rc",
                 {defines = windows_resource_defines})
             add_includedirs("apps/desktop/src/platform/windows/service",
@@ -1535,12 +1553,11 @@ function setup_targets()
               add_deps("farlink_privacy_cursor_helper", {inherit = false})
               add_deps("wgc_plugin", {inherit = false})
             add_packages("libyuv", "nlohmann_json")
-            add_deps("rd_log", "path_manager")
+            add_deps("rd_log", "path_manager", "windows_virtual_display")
             add_links("Advapi32", "User32", "Wtsapi32", "Gdi32", "Setupapi",
                   "d3d11", "dxgi", "RuntimeObject")
             add_files("apps/desktop/src/platform/windows/service/session_helper_main.cpp")
               add_files("apps/desktop/src/platform/windows/privacy/privacy_cursor_guard.cpp")
-            add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp")
             add_files("apps/desktop/resources/windows/farlink_session_helper.rc",
                 {defines = windows_resource_defines})
             add_includedirs("apps/desktop/src/common",
@@ -1559,10 +1576,6 @@ function setup_targets()
         add_files("apps/desktop/src/app/*.cpp")
         add_includedirs("apps/desktop/src", "apps/desktop/src/app", {public = true})
         if is_os("windows") then
-            add_files("apps/desktop/src/platform/windows/service/autostart_control.cpp",
-                "apps/desktop/src/platform/windows/service/autostart_state.cpp")
-            add_files("apps/desktop/src/platform/windows/service/service_host.cpp",
-                "apps/desktop/src/platform/windows/service/rdp_session_handoff.cpp")
             add_includedirs("apps/desktop/src/platform/windows/service",
                 "apps/desktop/src/platform/windows/screen_capturer")
             add_links("Advapi32", "Wtsapi32", "Ole32", "Userenv")
