@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 80
     env:
-      FARLINK_SOURCE: e69ea7189dfb54dc4f1e3d6c7e9b074172b77919
+      FARLINK_SOURCE: fb3202e32e158b969251ae77dff3a483ae0589c2
       FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
     steps:
       - run: git config --global core.autocrlf false
@@ -19,7 +19,7 @@ jobs:
           path: release-ops
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: e69ea7189dfb54dc4f1e3d6c7e9b074172b77919
+          ref: fb3202e32e158b969251ae77dff3a483ae0589c2
           submodules: recursive
           persist-credentials: false
           path: source
@@ -93,15 +93,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','config_cursor_mode_roundtrip_test','privacy_cover_style_test','connection_status_protocol_test','lan_route_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
+          $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','config_cursor_mode_roundtrip_test','privacy_cover_style_test','connection_status_protocol_test','lan_route_test','lan_presence_test','stream_scheduling_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
           xmake b -y @checks
           if ($LASTEXITCODE -ne 0) { throw 'Regression target build failed' }
           $report = Join-Path $env:RUNNER_TEMP 'windows-regressions.txt'
           foreach ($check in $checks) {
             & "./build/windows/x64/release/$check.exe" 2>&1 | Tee-Object -Variable testOutput
             if ($LASTEXITCODE -ne 0) { throw "$check exited with $LASTEXITCODE" }
-            if ($testOutput -match '(^|\s)SKIP(?:PED)?\b') { "$check SKIPPED" | Add-Content $report }
-            else { "$check PASS" | Add-Content $report }
+            if ($testOutput -match '(^|\s)SKIP(?:PED)?\b') { "$check SKIPPED" | Add-Content $report; throw "$check did not run" }
+            "$check PASS" | Add-Content $report
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
