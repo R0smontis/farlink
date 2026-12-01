@@ -44,6 +44,8 @@ Both contain the same complete application, replace each other and preserve user
 3. **Verify the password.** Enter the host's current connection password when prompted and confirm. Select **Remember password** if you want to save it.
 4. **Reconnect later.** Previously connected devices appear under **Recent Connections**. Reconnect from a card, open its top-right **…** menu to rename it, edit its groups, or remove its record, and use the bottom-right button to connect / disconnect. Use the group filter beside the heading to narrow the list.
 
+If an ID or direct IP connection fails, choose **Retry** to try the same device again, or **Cancel**. Enter a password only when the host requires one or rejects the password you supplied.
+
 The eye button shows or hides the local password, the refresh button generates a new random password, and the pencil button lets you edit it. Passwords use **6 ASCII letters or digits**. Stay connected to the server when editing or refreshing a password. Wait for the change to succeed and the client to reconnect, then copy the current password. Controllers that saved the old password must enter it again.
 
 <a id="lan-direct"></a>
@@ -124,11 +126,11 @@ Each connection opens its own control window. The first connection uses the defa
 | Network statistics | Inspect traffic, packet loss, frame rate, resolution, direct / relay mode, encryption status, the remote encoder, and the local decoder |
 | Privacy screen | Enable or disable the host's privacy screen; hover to see its status and available actions |
 | Fullscreen | Enter / exit fullscreen |
-| Disconnect | End the current remote session |
+| Disconnect | End the session. Updated hosts do not lock on disconnect. The operating system's own lock policy still applies |
 
 Controller Mouse uses absolute coordinates and draws the remote cursor shape locally. Host Mouse sends relative motion and shows the cursor in the video. Smart Mouse switches between them based on the host’s foreground fullscreen state. A controller remembers the choice per device. Older hosts retain their original behavior. When multiple viewers share a capture that includes the cursor, the controller hides its local copy.
 
-To move the network overlay, choose **Tools → Network overlay settings → Edit**, close settings, then drag the card or its bottom-right handle. Choose **Lock** to fix the card in place.
+Choose **Tools → Network overlay settings → Edit**, then close settings. Drag the inside of the card to move it, any edge to change one dimension, or a corner to change both. The opposite edge stays put and the card stops at the video boundary. Choose **Lock** to pass pointer input through the card to the video.
 
 **Quality → Automatic stall compensation** controls the extra playback buffer. Two distinct gaps within 1.5 seconds of continuous motion must each exceed the source frame interval by at least 48 ms before the buffer grows. After 1.5 seconds without another gap, the extra delay drains over subsequent frames. Turning the switch off removes the extra delay immediately and preserves the base jitter buffer.
 
@@ -157,6 +159,10 @@ On macOS, CrossDesk keeps one application icon in the Dock. The main and remote 
 Network statistics show the host encoder and controller decoder actually in use, including software fallback. These details can help diagnose video performance. “—” means the information is unavailable or the host version does not support reporting it.
 
 ### Browse directories and transfer files
+
+With compatible Windows or macOS desktop versions at both ends, switch to control mode and drag one or more files from local File Explorer or Finder into a folder in the remote view. To transfer files the other way, drag them out of the remote file manager into a local folder. You can drop onto a folder icon or the empty space in an open folder window.
+
+A regular drag copies the files. To move them, hold the right mouse button while dragging and choose **Move Here** when you release it. Choose **Cancel** to abandon the transfer. The sender moves the originals only after the receiver confirms the whole batch. If a name is already in use, the incoming file gets a new name. If macOS cannot identify the folder from a Finder window’s background, drop onto its folder icon. Use the two-pane window below to transfer a whole folder.
 
 Open the folder button in the session toolbar to view local and remote file lists side by side. Enter a path, go to the parent directory, filter by name, select files or folders, then click **Send to remote** / **Send to local**, or drag between panes. The destination directory must exist; conflicting names are saved under an alternate name. Remote directory browsing requires a compatible host.
 

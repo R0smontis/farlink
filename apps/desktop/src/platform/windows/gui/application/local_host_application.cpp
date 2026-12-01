@@ -4,6 +4,7 @@
 #include <stream_names.h>
 #include <web_clipboard_protocol.h>
 #include <algorithm>
+#include <array>
 #include <tuple>
 
 #include "interactive_desktop.h"
@@ -43,7 +44,7 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
   const auto type = action.is_object() ? action.value("type", Json{}) : Json{};
   const bool host_info = type == static_cast<int>(ControlType::host_infomation);
   const bool preview = type == "deskhub_preview";
-  const bool user_control = type == "file_browser" ||
+  const bool user_control = type == "file_browser" || type == "shell_drag" ||
       type == static_cast<int>(ControlType::privacy_command);
   const bool audio = type == static_cast<int>(ControlType::audio_capture);
   uint64_t epoch = 0;
@@ -107,6 +108,9 @@ void GuiRuntime::PublishLocalHostStatus() {
                   SDL_GetTicks() - host_capture_tick_.load() < 2000},
       {"cursor_owned", devices_.OwnsNativeCursor()},
       {"password_pending", password_pending}};
+  const int display = selected_display_.load();
+  const auto bounds = devices_.DisplayBoundsAt(display);
+  status["drag_display"] = {display, bounds.left, bounds.top, bounds.right, bounds.bottom};
   // Settings/trust mutations invalidate this profile; reattachment sends a
   // full snapshot. Frequent heartbeats carry only changed large fields.
   const bool refresh_profile = local_host_profile_dirty_.exchange(false);
@@ -116,7 +120,7 @@ void GuiRuntime::PublishLocalHostStatus() {
     if (trusted_devices_)
       for (const auto& device : trusted_devices_->List()) trusted.push_back(DeviceInfo(device));
   }
-  for (const char* field : {"config", "trusted", "controllers"}) {
+  for (const char* field : {"config", "trusted", "controllers", "drag_display"}) {
     if (status.contains(field) && local_host_status_.values.contains(field) &&
         status.at(field) == local_host_status_.values.at(field)) status.erase(field);
   }
@@ -303,6 +307,8 @@ void GuiApplication::TickLocalHost() {
         local_cursor_hidden_sent_.reset();
         local_cursor_request_sent_.reset();
         local_cursor_policy_ready_ = false;
+        std::lock_guard lock(local_host_state_mutex_);
+        mirrored_drag_display_ = -1;
       }
       if (op == "attached") {
         local_host_->Send({{"op", "hello"},
@@ -325,6 +331,12 @@ void GuiApplication::TickLocalHost() {
         // settings request is pending. Detach/attach clears this snapshot.
         local_host_status_.Merge(message);
         const auto& status = local_host_status_.values;
+        if (message.contains("drag_display")) {
+          const auto layout = message.at("drag_display").get<std::array<int, 5>>();
+          std::lock_guard lock(local_host_state_mutex_);
+          mirrored_drag_display_ = layout[0];
+          mirrored_drag_bounds_ = {layout[1], layout[2], layout[3], layout[4]};
+        }
         // Apply before mirroring Connected/resuming privacy. The GUI then
         // reuses this owner instead of launching another cursor hider.
         SharedDxgiCursorState().SetExternalCursorHidden(status.value("cursor_owned", false));

@@ -85,8 +85,8 @@ class ConfigCenter {
   struct NetworkOverlayConfig {
     float x_ratio = 0.015f;     // normalized position inside video area [0..1]
     float y_ratio = 0.03f;
-    int width = 136;            // logical px (88..420)
-    int height = 186;           // logical px (40..420)
+    int width = 136;            // logical px (88..460)
+    int height = 186;           // logical px (36..460)
     int font_size = 11;         // logical px (8..24)
     int opacity_percent = 78;   // 20..100
     int layout_mode = 0;        // 0 = vertical multi-line, 1 = compact horizontal
@@ -169,7 +169,6 @@ class ConfigCenter {
   // style is a PrivacyCoverStyle value passed as int. Unknown values are
   // rejected; kBlack keeps the legacy privacy_black_screen key in sync.
   int SetPrivacyCoverStyle(int style);
-  int SetLockOnDisconnect(bool enabled);
   int SetTrustedDevicesOnly(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
@@ -250,7 +249,6 @@ class ConfigCenter {
   bool IsPrivacyLocalUnlockAllowed() const;
   bool IsPrivacyBlackScreen() const { return privacy_black_screen_.load(); }
   int GetPrivacyCoverStyle() const { return privacy_cover_style_.load(); }
-  bool IsLockOnDisconnect() const;
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -333,7 +331,6 @@ class ConfigCenter {
   std::atomic<bool> privacy_local_unlock_allowed_{true};
   std::atomic<bool> privacy_black_screen_{false};
   std::atomic<int> privacy_cover_style_{0};  // PrivacyCoverStyle::kBranded
-  std::atomic<bool> lock_on_disconnect_{true};
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

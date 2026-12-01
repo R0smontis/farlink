@@ -1,0 +1,1599 @@
+#include "platform/shell_file_drag.h"
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreServices/CoreServices.h>
+#import <objc/runtime.h>
+#include <dispatch/dispatch.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <sys/types.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "rd_log.h"
+#include "platform/macos/input/mac_injected_event.h"
+
+using crossdesk::get_logger;
+using crossdesk::shell_drag::DropCallbacks;
+using crossdesk::shell_drag::Operation;
+using ShellPoint = crossdesk::shell_drag::Point;
+
+// The native stream surface is winit's NSView and the window delegate is
+// winit's WinitWindowDelegate, which already acts as an NSDraggingDestination.
+// This file therefore installs a forwarding window-delegate proxy (the same
+// pattern as window_drag_mac.mm) and keeps winit's delegate at the end of the
+// chain. Inbound drops are accepted only for real file URLs; outbound Finder
+// destinations are resolved from Finder's own Accessibility tree.
+namespace {
+
+constexpr CFIndex kPathBufferSize = 4096;
+constexpr int kMaxAccessibilityDepth = 32;
+constexpr CFIndex kMaxSelectedChildren = 4096;
+constexpr float kAccessibilityTimeout = 0.2f;
+
+class CFAuto {
+ public:
+  explicit CFAuto(CFTypeRef value = nullptr) : value_(value) {}
+  ~CFAuto() {
+    if (value_) CFRelease(value_);
+  }
+  CFAuto(const CFAuto&) = delete;
+  CFAuto& operator=(const CFAuto&) = delete;
+  CFAuto(CFAuto&& other) noexcept : value_(other.value_) { other.value_ = nullptr; }
+  CFAuto& operator=(CFAuto&& other) noexcept {
+    if (this != &other) {
+      if (value_) CFRelease(value_);
+      value_ = other.value_;
+      other.value_ = nullptr;
+    }
+    return *this;
+  }
+  CFTypeRef get() const { return value_; }
+  explicit operator bool() const { return value_ != nullptr; }
+
+ private:
+  CFTypeRef value_ = nullptr;
+};
+
+struct AXDeleter {
+  void operator()(AXUIElementRef element) const {
+    if (element) CFRelease(element);
+  }
+};
+using AXRef = std::unique_ptr<std::remove_pointer_t<AXUIElementRef>, AXDeleter>;
+
+std::string CFStringToUtf8(CFStringRef value) {
+  if (!value) return {};
+  const CFIndex length = CFStringGetLength(value);
+  if (length <= 0 || length > (1 << 20)) return {};
+  const CFIndex capacity = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8);
+  if (capacity <= 0 || capacity > (1 << 24)) return {};
+  std::string result(static_cast<size_t>(capacity), '\0');
+  CFIndex used = 0;
+  if (!CFStringGetBytes(value, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false,
+                        reinterpret_cast<UInt8*>(result.data()), capacity, &used) ||
+      used <= 0) {
+    return {};
+  }
+  result.resize(static_cast<size_t>(used));
+  return result;
+}
+
+bool CFValueToFilePath(CFTypeRef value, std::string* path) {
+  if (!value || !path) return false;
+  CFURLRef url = nullptr;
+  CFURLRef created = nullptr;
+  if (CFGetTypeID(value) == CFURLGetTypeID()) {
+    url = static_cast<CFURLRef>(value);
+  } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
+    CFStringRef text = static_cast<CFStringRef>(value);
+    // AXDocument and AXURL are file URLs. Refuse arbitrary path-like strings
+    // so a malformed accessibility value cannot be mistaken for a shell path.
+    if (!CFStringHasPrefix(text, CFSTR("file://"))) return false;
+    created = CFURLCreateWithString(kCFAllocatorDefault, text, nullptr);
+    if (!created) return false;
+    url = created;
+  }
+  bool ok = false;
+  if (url) {
+    @autoreleasepool {
+      // Finder item URLs are file-reference URLs (file:///.file/id=...).
+      // NSURL.filePathURL resolves those to the real POSIX path; converting the
+      // CFURL directly would leave the opaque "/.file/id=..." spelling.
+      NSURL* ns_url = (__bridge NSURL*)url;
+      NSURL* file_url = ns_url.isFileURL ? ns_url.filePathURL : nil;
+      NSString* file_path = file_url.path;
+      if (file_path.isAbsolutePath) {
+        NSData* data = [file_path dataUsingEncoding:NSUTF8StringEncoding
+                                allowLossyConversion:NO];
+        if (data.length > 0 && data.length < kPathBufferSize) {
+          std::string result(static_cast<const char*>(data.bytes),
+                             static_cast<size_t>(data.length));
+          while (result.size() > 1 && result.back() == '/') result.pop_back();
+          if (result.front() == '/' && result.find('\0') == std::string::npos) {
+            *path = std::move(result);
+            ok = true;
+          }
+        }
+      }
+    }
+  }
+  if (created) CFRelease(created);
+  return ok;
+}
+
+CFTypeRef CopyAccessibilityAttribute(AXUIElementRef element, CFStringRef name) {
+  CFTypeRef value = nullptr;
+  if (!element || !name) return nullptr;
+  if (AXUIElementCopyAttributeValue(element, name, &value) != kAXErrorSuccess) return nullptr;
+  return value;
+}
+
+std::string AccessibilityString(AXUIElementRef element, CFStringRef name) {
+  CFAuto value(CopyAccessibilityAttribute(element, name));
+  if (!value || CFGetTypeID(value.get()) != CFStringGetTypeID()) return {};
+  return CFStringToUtf8(static_cast<CFStringRef>(value.get()));
+}
+
+bool AccessibilityBool(AXUIElementRef element, CFStringRef name) {
+  CFAuto value(CopyAccessibilityAttribute(element, name));
+  return value && CFGetTypeID(value.get()) == CFBooleanGetTypeID() &&
+         CFBooleanGetValue(static_cast<CFBooleanRef>(value.get()));
+}
+
+bool AccessibilityURLPath(AXUIElementRef element, CFStringRef name, std::string* path) {
+  CFAuto value(CopyAccessibilityAttribute(element, name));
+  return value && CFValueToFilePath(value.get(), path);
+}
+
+bool AccessibilityProxyPath(AXUIElementRef window, std::string* path) {
+  // Finder exposes the current folder through the title-bar proxy icon even
+  // when AXDocument is empty. The AXProxy value is normally an AXUIElement
+  // whose AXURL is the folder; tolerate a direct URL/string on other releases.
+  CFAuto value(CopyAccessibilityAttribute(window, kAXProxyAttribute));
+  if (!value) return false;
+  if (CFGetTypeID(value.get()) == AXUIElementGetTypeID()) {
+    AXUIElementRef proxy = static_cast<AXUIElementRef>(const_cast<void*>(value.get()));
+    AXUIElementSetMessagingTimeout(proxy, kAccessibilityTimeout);
+    return AccessibilityURLPath(proxy, kAXURLAttribute, path);
+  }
+  return CFValueToFilePath(value.get(), path);
+}
+
+bool FinderAutomationAllowed(bool allow_prompt) {
+  AEAddressDesc address{};
+  const char* bundle = "com.apple.finder";
+  if (AECreateDesc(typeApplicationBundleID, bundle, static_cast<Size>(strlen(bundle)),
+                   &address) != noErr) {
+    return false;
+  }
+  OSStatus permission =
+      AEDeterminePermissionToAutomateTarget(&address, typeWildCard, typeWildCard, false);
+  if (permission == errAEEventWouldRequireUserConsent && allow_prompt) {
+    // The user just released a drag over a Finder folder and the shipping
+    // plist explains why automation is needed. This is the only prompting
+    // path; tests and passive resolution stay silent.
+    permission = AEDeterminePermissionToAutomateTarget(&address, typeWildCard, typeWildCard,
+                                                       true);
+  }
+  AEDisposeDesc(&address);
+  return permission == noErr;
+}
+
+std::string FinderWindowDirectory(CGWindowID window_id, bool allow_prompt) {
+  if (window_id == kCGNullWindowID || !FinderAutomationAllowed(allow_prompt)) return {};
+  if (!NSThread.isMainThread) {
+    auto result = std::make_shared<std::string>();
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      *result = FinderWindowDirectory(window_id, false);
+      dispatch_semaphore_signal(completed);
+    });
+    if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return {};
+    return *result;
+  }
+  // Finder's scripting window ID is the WindowServer ID. Its URL is UTF-8
+  // percent-encoded even on systems where coercing an alias to text loses Unicode.
+  NSString* source = [NSString stringWithFormat:
+      @"tell application id \"com.apple.finder\" to get URL of target of Finder window id %u", window_id];
+  NSAppleScript* script = [[NSAppleScript alloc] initWithSource:source];
+  NSDictionary* error = nil;
+  NSString* url = [script executeAndReturnError:&error].stringValue;
+  std::string path;
+  if (!error && url) CFValueToFilePath((__bridge CFStringRef)url, &path);
+  return path;
+}
+
+std::vector<std::string> AccessibilityChildPaths(AXUIElementRef element, CFStringRef name) {
+  std::vector<std::string> paths;
+  CFAuto value(CopyAccessibilityAttribute(element, name));
+  if (!value || CFGetTypeID(value.get()) != CFArrayGetTypeID()) return paths;
+  CFArrayRef array = static_cast<CFArrayRef>(value.get());
+  CFIndex count = CFArrayGetCount(array);
+  if (count <= 0) return paths;
+  count = std::min<CFIndex>(count, kMaxSelectedChildren);
+  for (CFIndex index = 0; index < count; ++index) {
+    CFTypeRef item = CFArrayGetValueAtIndex(array, index);
+    if (!item || CFGetTypeID(item) != AXUIElementGetTypeID()) continue;
+    AXUIElementRef child = static_cast<AXUIElementRef>(const_cast<void*>(item));
+    AXUIElementSetMessagingTimeout(child, kAccessibilityTimeout);
+    std::string path;
+    if (AccessibilityURLPath(child, kAXURLAttribute, &path) &&
+        std::find(paths.begin(), paths.end(), path) == paths.end()) {
+      paths.push_back(std::move(path));
+    }
+  }
+  return paths;
+}
+
+struct HitElement {
+  AXRef element;
+  pid_t pid = 0;
+};
+
+HitElement AccessibilityElementAtPoint(ShellPoint point) {
+  // Read the existing permission only. Never show a prompt or open System
+  // Settings from a drag gesture.
+  if (!AXIsProcessTrusted()) return {};
+  if (!std::isfinite(point.x) || !std::isfinite(point.y)) return {};
+  AXRef system(AXUIElementCreateSystemWide());
+  if (!system) return {};
+  AXUIElementSetMessagingTimeout(system.get(), kAccessibilityTimeout);
+  AXUIElementRef raw = nullptr;
+  if (AXUIElementCopyElementAtPosition(system.get(), static_cast<float>(point.x),
+                                      static_cast<float>(point.y), &raw) != kAXErrorSuccess ||
+      !raw) {
+    return {};
+  }
+  AXRef element(raw);
+  AXUIElementSetMessagingTimeout(element.get(), kAccessibilityTimeout);
+  pid_t pid = 0;
+  if (AXUIElementGetPid(element.get(), &pid) != kAXErrorSuccess || pid <= 0) return {};
+  return {std::move(element), pid};
+}
+
+struct TopWindow {
+  bool found = false;
+  pid_t pid = 0;
+  // Finder's normal windows are layer 0. Negative layers are the desktop and
+  // other system surfaces. The list is ordered front to back.
+  NSInteger layer = 0;
+  CGWindowID id = kCGNullWindowID;
+};
+
+TopWindow TopmostWindowAt(ShellPoint point) {
+  if (!std::isfinite(point.x) || !std::isfinite(point.y)) return {};
+  CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+  NSArray<NSDictionary*>* windows = CFBridgingRelease(raw);
+  const CGPoint location = CGPointMake(point.x, point.y);
+  for (NSDictionary* window in windows) {
+    NSNumber* alpha = window[(__bridge NSString*)kCGWindowAlpha];
+    if (alpha && alpha.doubleValue <= 0.01) continue;
+    NSDictionary* bounds = window[(__bridge NSString*)kCGWindowBounds];
+    CGRect rect = CGRectZero;
+    if (!bounds ||
+        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect) ||
+        !CGRectContainsPoint(rect, location)) {
+      continue;
+    }
+    NSNumber* owner = window[(__bridge NSString*)kCGWindowOwnerPID];
+    NSNumber* layer = window[(__bridge NSString*)kCGWindowLayer];
+    // The hardware cursor and the drag image are windows at the release point.
+    // Neither is hit-testable. Menus and normal application windows still occlude Finder.
+    if (layer.integerValue == CGWindowLevelForKey(kCGCursorWindowLevelKey) ||
+        layer.integerValue == CGWindowLevelForKey(kCGDraggingWindowLevelKey)) continue;
+    if (!owner) continue;
+    return {true, static_cast<pid_t>(owner.intValue),
+            layer.integerValue, [window[(__bridge NSString*)kCGWindowNumber] unsignedIntValue]};
+  }
+  return {};
+}
+
+bool IsFinderProcess(pid_t pid) {
+  if (pid <= 0) return false;
+  NSRunningApplication* application =
+      [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  return application != nil &&
+         [application.bundleIdentifier isEqualToString:@"com.apple.finder"];
+}
+
+struct PathInfo {
+  bool exists = false;
+  bool directory = false;
+  bool package = false;
+};
+
+PathInfo InspectPath(const std::string& path) {
+  PathInfo info;
+  if (path.empty() || path.front() != '/' || path.size() >= kPathBufferSize ||
+      path.find('\0') != std::string::npos) {
+    return info;
+  }
+  @autoreleasepool {
+    NSString* text = [NSString stringWithUTF8String:path.c_str()];
+    if (text.length == 0) return info;
+    NSURL* url = [NSURL fileURLWithPath:text];
+    NSNumber* is_directory = nil;
+    NSNumber* is_package = nil;
+    NSError* error = nil;
+    if (![url getResourceValue:&is_directory forKey:NSURLIsDirectoryKey error:&error] ||
+        !is_directory) {
+      return info;
+    }
+    error = nil;
+    if (![url getResourceValue:&is_package forKey:NSURLIsPackageKey error:&error] ||
+        !is_package) {
+      return info;
+    }
+    info.exists = true;
+    info.directory = is_directory.boolValue;
+    info.package = is_package.boolValue;
+  }
+  return info;
+}
+
+bool IsDirectory(const PathInfo& info) { return info.exists && info.directory && !info.package; }
+
+bool DesktopDirectory(std::string* path) {
+  NSArray<NSString*>* paths =
+      NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES);
+  if (paths.count == 0) return false;
+  NSString* directory = paths.firstObject;
+  if (!directory.isAbsolutePath) return false;
+  const char* utf8 = directory.UTF8String;
+  if (!utf8) return false;
+  *path = utf8;
+  return IsDirectory(InspectPath(*path));
+}
+
+bool IsContentAccessibilityRole(const std::string& role) {
+  return role == "AXScrollArea" || role == "AXOutline" || role == "AXList" ||
+         role == "AXTable" || role == "AXBrowser" || role == "AXGroup" ||
+         role == "AXRow" || role == "AXCell" || role == "AXImage" ||
+         role == "AXStaticText" || role == "AXTextField" || role == "AXSplitGroup";
+}
+
+bool IsBlockedAccessibilityRole(const std::string& role, const std::string& subrole) {
+  // Toolbars, titlebars, menus and dialog chrome never identify a drop folder.
+  if (role == "AXMenuBar" || role == "AXMenu" || role == "AXMenuItem" ||
+      role == "AXMenuButton" || role == "AXToolbar" || role == "AXTitleBar" ||
+      role == "AXButton" || role == "AXPopUpButton" || role == "AXSheet" ||
+      role == "AXDialog" || role == "AXSystemDialog") {
+    return true;
+  }
+  if (subrole == "AXDialog" || subrole == "AXSheet" || subrole == "AXSystemDialog") return true;
+  return false;
+}
+
+std::string JoinChildPath(const std::string& directory, const std::string& child) {
+  if (directory.empty() || child.empty() || child == "." || child == ".." ||
+      child.find('/') != std::string::npos || child.find('\0') != std::string::npos) {
+    return {};
+  }
+  if (directory.back() == '/') return directory + child;
+  return directory + "/" + child;
+}
+
+struct ShellHit {
+  bool valid = false;
+  bool blocked = false;
+  bool desktop = false;
+  bool item_path_present = false;
+  bool item_selected = false;
+  bool content_reached = false;
+  PathInfo item;
+  std::string item_path;
+  std::string window_document;
+  PathInfo window_document_info;
+  std::string filename;
+  std::vector<std::string> selected_paths;
+};
+
+ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_prompt = false) {
+  ShellHit hit;
+  if (!std::isfinite(point.x) || !std::isfinite(point.y)) return hit;
+
+  HitElement element = AccessibilityElementAtPoint(point);
+  if (!element.element || !IsFinderProcess(element.pid)) return hit;
+
+  // AX hit testing can return a visible element from a covered Finder window
+  // when another application exposes no accessibility element at that point.
+  // Require the frontmost Core Graphics window under the pointer to be the
+  // same process before trusting any path from Finder.
+  const TopWindow top = TopmostWindowAt(point);
+  if (!top.found || top.pid != element.pid) return hit;
+
+  hit.valid = true;
+  hit.desktop = top.layer < 0;
+
+  AXUIElementRef current = element.element.get();
+  CFAuto parent;
+  for (int depth = 0; depth < kMaxAccessibilityDepth && current; ++depth) {
+    const std::string role = AccessibilityString(current, kAXRoleAttribute);
+    const std::string subrole = AccessibilityString(current, kAXSubroleAttribute);
+    if (IsBlockedAccessibilityRole(role, subrole)) hit.blocked = true;
+    if (!hit.content_reached && IsContentAccessibilityRole(role)) hit.content_reached = true;
+
+    if (subrole == "AXDesktop") hit.desktop = true;
+    if (role == "AXWindow") {
+      AXUIElementSetMessagingTimeout(current, kAccessibilityTimeout);
+      if (!subrole.empty() && subrole != "AXStandardWindow" && subrole != "AXDesktop") {
+        hit.blocked = true;
+      }
+      if (hit.window_document.empty()) {
+        std::string document;
+        if (AccessibilityURLPath(current, kAXDocumentAttribute, &document)) {
+          hit.window_document = std::move(document);
+        }
+        // Some Finder releases publish the folder on the window's AXURL
+        // instead of AXDocument. Treat it as the window background, never as
+        // an item under the pointer (the pointer may be in the titlebar).
+        if (hit.window_document.empty()) {
+          AccessibilityURLPath(current, kAXURLAttribute, &hit.window_document);
+        }
+        if (hit.window_document.empty()) {
+          AccessibilityProxyPath(current, &hit.window_document);
+        }
+      }
+    }
+
+    if (!hit.item_path_present && role != "AXWindow" && role != "AXApplication") {
+      std::string item;
+      if (AccessibilityURLPath(current, kAXURLAttribute, &item)) {
+        hit.item_path = item;
+        hit.item_path_present = true;
+        hit.item = InspectPath(item);
+      }
+    }
+
+    if (hit.filename.empty()) hit.filename = AccessibilityString(current, kAXFilenameAttribute);
+    if (!hit.item_selected) hit.item_selected = AccessibilityBool(current, kAXSelectedAttribute);
+    if (hit.selected_paths.empty()) {
+      hit.selected_paths =
+          AccessibilityChildPaths(current, kAXSelectedChildrenAttribute);
+    }
+
+    CFAuto next(CopyAccessibilityAttribute(current, kAXParentAttribute));
+    if (!next || CFGetTypeID(next.get()) != AXUIElementGetTypeID()) break;
+    current = static_cast<AXUIElementRef>(const_cast<void*>(next.get()));
+    parent = std::move(next);
+  }
+
+  // Finder's desktop has no standard window in its accessibility tree on every
+  // OS release. Its Core Graphics window has a negative layer; that is enough
+  // to treat the pointer as being on the Desktop folder, but only after the
+  // Finder/topmost checks above.
+  if (hit.desktop && hit.window_document.empty()) {
+    std::string desktop;
+    if (DesktopDirectory(&desktop)) hit.window_document = std::move(desktop);
+  }
+  if (resolve_directory && hit.window_document.empty() && !hit.blocked && hit.content_reached &&
+      !hit.item_path_present && hit.filename.empty()) {
+    hit.window_document = FinderWindowDirectory(top.id, allow_prompt);
+  }
+  if (!hit.window_document.empty()) {
+    hit.window_document_info = InspectPath(hit.window_document);
+  }
+  if (hit.desktop) {
+    // Desktop icons may be exposed as buttons on some releases; they are still
+    // genuine Finder objects because the frontmost window belongs to Finder.
+    hit.blocked = false;
+  }
+  return hit;
+}
+
+std::vector<std::string> FilesAtPoint(ShellPoint point) {
+  ShellHit hit = ResolveShellHit(point, false);
+  if (!hit.valid || hit.blocked) return {};
+
+  auto append_existing = [](std::vector<std::string>* paths, const std::string& path) {
+    PathInfo info = InspectPath(path);
+    if (!info.exists) return;
+    if (std::find(paths->begin(), paths->end(), path) == paths->end()) {
+      paths->push_back(path);
+    }
+  };
+
+  bool use_selection = hit.item_selected;
+  if (!use_selection && !hit.item_path.empty()) {
+    use_selection =
+        std::find(hit.selected_paths.begin(), hit.selected_paths.end(), hit.item_path) !=
+        hit.selected_paths.end();
+  }
+  if (use_selection && !hit.selected_paths.empty()) {
+    std::vector<std::string> selected;
+    for (const auto& path : hit.selected_paths) append_existing(&selected, path);
+    if (!selected.empty()) return selected;
+  }
+
+  if (hit.item_path_present) {
+    std::vector<std::string> result;
+    append_existing(&result, hit.item_path);
+    return result;
+  }
+
+  if (!hit.desktop && !hit.content_reached) return {};
+  if (!hit.filename.empty()) {
+    const std::string joined = JoinChildPath(hit.window_document, hit.filename);
+    std::vector<std::string> result;
+    if (!joined.empty()) append_existing(&result, joined);
+    return result;
+  }
+  return {};
+}
+
+std::string DirectoryAtPoint(ShellPoint point, bool allow_prompt) {
+  ShellHit hit = ResolveShellHit(point, true, allow_prompt);
+  if (!hit.valid || hit.blocked) return {};
+
+  if (hit.item_path_present) {
+    return IsDirectory(hit.item) ? hit.item_path : std::string();
+  }
+  if (!hit.desktop && !hit.content_reached) return {};
+  if (!hit.filename.empty()) {
+    const std::string joined = JoinChildPath(hit.window_document, hit.filename);
+    if (joined.empty()) return {};
+    return IsDirectory(InspectPath(joined)) ? joined : std::string();
+  }
+  return IsDirectory(hit.window_document_info) ? hit.window_document : std::string();
+}
+
+ShellPoint DesktopPointFromScreenPoint(NSPoint screen_point) {
+  NSScreen* primary = NSScreen.screens.firstObject;
+  if (!primary) return {NAN, NAN};
+  return {screen_point.x, NSMaxY(primary.frame) - screen_point.y};
+}
+
+bool IsRemoteInjectedEvent(NSEvent* event) {
+  CGEventRef cg = event.CGEvent;
+  return cg && CGEventGetIntegerValueField(cg, kCGEventSourceUserData) == crossdesk::kCrossDeskInjectedEvent;
+}
+
+NSPoint ScreenPositionForEvent(NSEvent* event) {
+  return event.window ? [event.window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
+}
+
+bool LogicalPointForWindowLocation(NSView* view, NSPoint window_point, float* x, float* y) {
+  if (!view || !view.window || !view.window.contentView) return false;
+  const NSRect bounds = view.bounds;
+  if (NSIsEmptyRect(bounds)) return false;
+  const NSPoint point = [view convertPoint:window_point fromView:nil];
+  if (!NSPointInRect(point, bounds)) return false;
+  const CGFloat local_x = point.x - NSMinX(bounds);
+  const CGFloat local_y =
+      view.isFlipped ? point.y - NSMinY(bounds) : NSMaxY(bounds) - point.y;
+  if (!std::isfinite(local_x) || !std::isfinite(local_y)) return false;
+  *x = static_cast<float>(local_x);
+  *y = static_cast<float>(local_y);
+  return true;
+}
+
+void AppendAbsolutePath(NSString* path, std::vector<std::string>* paths) {
+  if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) return;
+  NSData* data = [path dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+  if (!data || data.length == 0) return;
+  std::string value(static_cast<const char*>(data.bytes), static_cast<size_t>(data.length));
+  if (value.find('\0') != std::string::npos) return;
+  if (std::find(paths->begin(), paths->end(), value) == paths->end()) {
+    paths->push_back(std::move(value));
+  }
+}
+
+bool CurrentDragHasSecondaryButton() {
+  return (NSEvent.pressedMouseButtons & 2u) != 0 ||
+         (NSEvent.modifierFlags & NSEventModifierFlagControl) != 0;
+}
+
+// Inbound drags are confined to native file URLs. A plain string (or any other
+// text type) is never interpreted as a path, even if its contents look like one.
+std::vector<std::string> FilePathsFromPasteboard(NSPasteboard* pasteboard) {
+  std::vector<std::string> paths;
+  if (!pasteboard) return paths;
+  NSArray<NSString*>* types = pasteboard.types;
+  const bool has_file_url = [types containsObject:NSPasteboardTypeFileURL];
+  const bool has_legacy_filenames = [types containsObject:@"NSFilenamesPboardType"];
+  if (!has_file_url && !has_legacy_filenames) return paths;
+
+  if (has_file_url) {
+    NSArray<NSURL*>* urls =
+        [pasteboard readObjectsForClasses:@[ NSURL.class ]
+                                  options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+    for (NSURL* url in urls) {
+      if (![url isKindOfClass:NSURL.class] || !url.isFileURL) continue;
+      AppendAbsolutePath(url.path, &paths);
+    }
+  }
+  if (paths.empty() && has_legacy_filenames) {
+    id property_list = [pasteboard propertyListForType:@"NSFilenamesPboardType"];
+    if ([property_list isKindOfClass:NSArray.class]) {
+      NSArray* filenames = property_list;
+      for (id item in filenames) {
+        if ([item isKindOfClass:NSString.class]) AppendAbsolutePath(item, &paths);
+      }
+    }
+  }
+  return paths;
+}
+
+void InvokeLeftStream(const std::function<void()>& callback) {
+  if (!callback) return;
+  try {
+    callback();
+  } catch (...) {
+    LOG_WARN("Shell drag left-stream callback failed");
+  }
+}
+
+bool CanChooseMove(const DropCallbacks& callbacks) {
+  if (!callbacks.can_choose_move) return true;
+  try {
+    return callbacks.can_choose_move();
+  } catch (...) {
+    return false;
+  }
+}
+
+void InvokeFinished(const std::function<void(std::string, Operation)>& callback,
+                    const std::string& directory, Operation operation) {
+  if (!callback) return;
+  try {
+    callback(directory, operation);
+  } catch (...) {
+    LOG_WARN("Shell drag completion callback failed");
+  }
+}
+
+}  // namespace
+
+// Associated-object key. Declared before the interfaces because invalidation
+// runs from an Objective-C method implementation.
+static char kDropDelegateKey;
+
+@class CrossDeskShellDropTarget;
+@class CrossDeskShellDropDelegate;
+
+@interface CrossDeskShellMenuTarget : NSObject
+@property(nonatomic) NSInteger operation;
+- (void)chooseOperation:(NSMenuItem*)item;
+@end
+
+@implementation CrossDeskShellMenuTarget
+- (void)chooseOperation:(NSMenuItem*)item {
+  self.operation = item.tag;
+}
+@end
+
+static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
+  NSScreen* primary = NSScreen.screens.firstObject;
+  if (!primary) return Operation::Cancel;
+  const NSPoint location =
+      NSMakePoint(point.x, NSMaxY(primary.frame) - point.y);
+  CrossDeskShellMenuTarget* target = [[CrossDeskShellMenuTarget alloc] init];
+  target.operation = static_cast<NSInteger>(Operation::Cancel);
+
+  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+  menu.autoenablesItems = NO;
+  NSMenuItem* copy = [[NSMenuItem alloc]
+      initWithTitle:(chinese ? @"复制到此处" : @"Copy Here")
+             action:@selector(chooseOperation:)
+      keyEquivalent:@""];
+  copy.target = target;
+  copy.tag = static_cast<NSInteger>(Operation::Copy);
+  copy.enabled = YES;
+  [menu addItem:copy];
+
+  NSMenuItem* move = [[NSMenuItem alloc]
+      initWithTitle:(chinese ? @"移动到此处" : @"Move Here")
+             action:@selector(chooseOperation:)
+      keyEquivalent:@""];
+  move.target = target;
+  move.tag = static_cast<NSInteger>(Operation::Move);
+  move.enabled = YES;
+  [menu addItem:move];
+
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem* cancel = [[NSMenuItem alloc]
+      initWithTitle:(chinese ? @"取消" : @"Cancel")
+             action:@selector(chooseOperation:)
+      keyEquivalent:@""];
+  cancel.target = target;
+  cancel.tag = static_cast<NSInteger>(Operation::Cancel);
+  cancel.enabled = YES;
+  [menu addItem:cancel];
+
+  // A background application cannot own menu tracking reliably. The drop has
+  // already happened; activating only while the user chooses the operation is
+  // the same focus change a context menu would make.
+  if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+  [menu popUpMenuPositioningItem:nil atLocation:location inView:nil];
+  return static_cast<Operation>(target.operation);
+}
+
+@interface CrossDeskShellDropTarget : NSObject {
+ @private
+  __weak NSView* _view;
+  __weak NSWindow* _window;
+  crossdesk::shell_drag::DropCallbacks _callbacks;
+  BOOL _invalidated;
+  BOOL _inbound_handling;
+  BOOL _inbound_secondary;
+  std::vector<std::string> _inbound_paths;
+
+  BOOL _passive_right_active;
+  BOOL _passive_lookup_done;
+  ShellPoint _passive_origin;
+  std::vector<std::string> _passive_paths;
+  id _passive_local_monitor;
+  id _passive_global_monitor;
+  id _lifecycle_close_observer;
+
+  std::mutex _export_mutex;
+  std::function<void()> _left_stream;
+  std::function<void(std::string, Operation)> _finished;
+  uint64_t _export_generation;
+  BOOL _export_active;
+  BOOL _export_left_called;
+  BOOL _export_secondary;
+  NSUInteger _export_button_mask;
+  id _local_monitor;
+  id _global_monitor;
+  id _close_observer;
+}
+@property(nonatomic, weak) CrossDeskShellDropDelegate* delegate;
+- (instancetype)initWithView:(NSView*)view callbacks:(DropCallbacks)callbacks;
+- (void)invalidate;
+- (BOOL)isHandlingDrag;
+- (void)installPassiveMonitors;
+- (void)stopPassiveMonitors;
+- (void)handlePassiveEvent:(NSEvent*)event;
+- (void)armExport:(BOOL)secondary
+             left:(std::function<void()>)left
+         finished:(std::function<void(std::string, Operation)>)finished;
+- (void)cancelExport;
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender;
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender;
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender;
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender;
+- (void)draggingExited:(id<NSDraggingInfo>)sender;
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender;
+- (void)draggingEnded:(id<NSDraggingInfo>)sender;
+@end
+
+@interface CrossDeskShellDropTarget ()
+- (void)installExportWithSecondary:(BOOL)secondary
+                              left:(std::function<void()>)left
+                          finished:(std::function<void(std::string, Operation)>)finished;
+- (void)handleExportEvent:(NSEvent*)event generation:(uint64_t)generation;
+- (void)stopExportMonitorsAll;
+- (void)stopExportMonitorsForGeneration:(uint64_t)generation;
+- (void)finishExportWithGeneration:(uint64_t)generation
+                         directory:(std::string)directory
+                         operation:(Operation)operation;
+@end
+
+@interface CrossDeskShellDropDelegate : NSObject <NSWindowDelegate, NSDraggingDestination> {
+ @private
+  NSDragOperation _backend_operation;
+}
+@property(nonatomic, weak) id<NSWindowDelegate> backendDelegate;
+@property(nonatomic, weak) CrossDeskShellDropTarget* target;
+@end
+
+@implementation CrossDeskShellDropTarget
+
+- (instancetype)initWithView:(NSView*)view callbacks:(DropCallbacks)callbacks {
+  self = [super init];
+  if (self) {
+    _view = view;
+    _window = view.window;
+    _callbacks = std::move(callbacks);
+    _invalidated = NO;
+    _inbound_handling = NO;
+    _inbound_secondary = NO;
+    _export_generation = 0;
+    _export_active = NO;
+    _export_left_called = NO;
+    _export_secondary = NO;
+    _export_button_mask = 1;
+    _passive_right_active = NO;
+    _passive_lookup_done = NO;
+    _passive_origin.x = 0;
+    _passive_origin.y = 0;
+    __weak CrossDeskShellDropTarget* weak_lifecycle_self = self;
+    _lifecycle_close_observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowWillCloseNotification
+                    object:_window
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification* notification) {
+                  (void)notification;
+                  CrossDeskShellDropTarget* target = weak_lifecycle_self;
+                  if (target) [target invalidate];
+                }];
+    [self installPassiveMonitors];
+  }
+  return self;
+}
+
+- (BOOL)isHandlingDrag {
+  return _inbound_handling;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropTarget* keep_alive = self;
+  (void)keep_alive;
+  // A new drag must never inherit the previous gesture's ownership. If this
+  // one is rejected, the delegate forwards every callback to winit's backend.
+  _inbound_handling = NO;
+  _inbound_paths.clear();
+  _inbound_secondary = NO;
+  if (_invalidated || !_callbacks.accepts) return NSDragOperationNone;
+  NSView* view = _view;
+  if (!view || !view.window) return NSDragOperationNone;
+  float x = 0;
+  float y = 0;
+  if (!LogicalPointForWindowLocation(view, sender.draggingLocation, &x, &y)) {
+    return NSDragOperationNone;
+  }
+  std::vector<std::string> paths = FilePathsFromPasteboard(sender.draggingPasteboard);
+  if (paths.empty()) return NSDragOperationNone;
+
+  bool accepted = false;
+  try {
+    accepted = _callbacks.accepts(x, y);
+  } catch (...) {
+    accepted = false;
+  }
+  // Finder uses the right button for a genuine secondary drag. Cache the
+  // gesture at entry: performDragOperation may run after the button is up.
+  // A drag that starts with the left button may acquire the secondary button
+  // while already inside; draggingUpdated also refreshes this flag.
+  _inbound_paths = std::move(paths);
+  _inbound_secondary = CurrentDragHasSecondaryButton();
+  _inbound_handling = YES;
+  // A real Finder drag wins over the best-effort right-button gesture tracker.
+  _passive_right_active = NO;
+  _passive_lookup_done = NO;
+  _passive_paths.clear();
+  return accepted ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+  if (_invalidated || !_inbound_handling) return NSDragOperationNone;
+  NSView* view = _view;
+  if (!view || !view.window) {
+    _inbound_handling = NO;
+    _inbound_paths.clear();
+    return NSDragOperationNone;
+  }
+  float x = 0;
+  float y = 0;
+  if (!LogicalPointForWindowLocation(view, sender.draggingLocation, &x, &y)) {
+    return NSDragOperationNone;
+  }
+  if (_inbound_paths.empty() || !_callbacks.accepts) return NSDragOperationNone;
+  // File URLs are cached at drag entry. Re-reading and resolving the pasteboard
+  // on every hover is both expensive and unnecessary for one drag gesture.
+  if (CurrentDragHasSecondaryButton()) _inbound_secondary = YES;
+  bool accepted = false;
+  try {
+    accepted = _callbacks.accepts(x, y);
+  } catch (...) {
+    accepted = false;
+  }
+  return accepted ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  return !_invalidated && _inbound_handling;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropTarget* keep_alive = self;
+  (void)keep_alive;
+  if (_invalidated || !_inbound_handling) return NO;
+  NSView* view = _view;
+  if (!view || !view.window) return NO;
+  float x = 0;
+  float y = 0;
+  if (!LogicalPointForWindowLocation(view, sender.draggingLocation, &x, &y)) return NO;
+  if (_inbound_paths.empty() || !_callbacks.accepts || !_callbacks.dropped) return NO;
+  auto dropped = _callbacks.dropped;
+
+  bool accepted = false;
+  try {
+    accepted = _callbacks.accepts(x, y);
+  } catch (...) {
+    accepted = false;
+  }
+  if (!accepted) return NO;
+
+  // A secondary button may be pressed after the drag has entered. Drop-time
+  // state is the final authority.
+  if (CurrentDragHasSecondaryButton()) _inbound_secondary = YES;
+  std::vector<std::string> drop_paths = std::move(_inbound_paths);
+  _inbound_paths.clear();
+  if (drop_paths.empty()) return NO;
+
+  Operation operation = Operation::Copy;
+  if (_inbound_secondary) {
+    // A legacy peer cannot complete a verified move. The callback is absent in
+    // some unit tests, in which case the full menu remains available.
+    if (CanChooseMove(_callbacks)) {
+      const ShellPoint menu_point = DesktopPointFromScreenPoint(NSEvent.mouseLocation);
+      operation = ShowOperationMenu(_callbacks.chinese, menu_point);
+      if (operation == Operation::Cancel) return NO;
+      if (_invalidated) return NO;
+    }
+  }
+
+  try {
+    // Shell drags always advertise copy. The viewer may implement a verified
+    // move after the transfer acknowledgement, but Finder must not be told to
+    // remove the source item before that acknowledgement.
+    dropped(std::move(drop_paths), x, y, operation);
+  } catch (...) {
+    LOG_WARN("Shell drop callback failed");
+    return NO;
+  }
+  return YES;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  _inbound_handling = NO;
+  _inbound_secondary = NO;
+  _inbound_paths.clear();
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  _inbound_handling = NO;
+  _inbound_secondary = NO;
+  _inbound_paths.clear();
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  _inbound_handling = NO;
+  _inbound_secondary = NO;
+  _inbound_paths.clear();
+}
+
+- (void)invalidate {
+  if (!NSThread.isMainThread) {
+    __weak CrossDeskShellDropTarget* weak_self = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak_self invalidate];
+    });
+    return;
+  }
+  if (_invalidated) return;
+  _invalidated = YES;
+  _inbound_handling = NO;
+  _inbound_paths.clear();
+  _passive_right_active = NO;
+  _passive_lookup_done = NO;
+  _passive_paths.clear();
+  [self stopPassiveMonitors];
+  if (_lifecycle_close_observer) {
+    [NSNotificationCenter.defaultCenter removeObserver:_lifecycle_close_observer];
+    _lifecycle_close_observer = nil;
+  }
+  [self cancelExport];
+  _callbacks = {};
+
+  CrossDeskShellDropDelegate* delegate = self.delegate;
+  NSWindow* window = _window;
+  if (window) {
+    if (window.delegate == delegate) {
+      // The delegate property is weak; the associated object below is what
+      // keeps the proxy alive. Restore winit's delegate before dropping it.
+      window.delegate = delegate.backendDelegate;
+      objc_setAssociatedObject(window, &kDropDelegateKey, nil,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    // If another proxy has wrapped ours, the associated object must stay so
+    // that the outer forwarding chain still reaches winit's delegate. The
+    // proxy's target is cleared below and then only forwards.
+  }
+  delegate.target = nil;
+  self.delegate = nil;
+}
+
+- (void)installPassiveMonitors {
+  if (!NSThread.isMainThread || _invalidated) return;
+  const NSEventMask mask =
+      NSEventMaskRightMouseDown | NSEventMaskRightMouseDragged | NSEventMaskRightMouseUp;
+  __weak CrossDeskShellDropTarget* weak_self = self;
+  _passive_local_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                                handler:^NSEvent*(NSEvent* event) {
+    CrossDeskShellDropTarget* strong_self = weak_self;
+    if (strong_self) [strong_self handlePassiveEvent:event];
+    return event;
+  }];
+  // Finder usually owns the mouse sequence that started outside this process.
+  // Observe it without consuming anything, and never suppress an ordinary
+  // Finder click.
+  _passive_global_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask
+                                                                  handler:^(NSEvent* event) {
+    CrossDeskShellDropTarget* strong_self = weak_self;
+    if (strong_self) [strong_self handlePassiveEvent:event];
+  }];
+}
+
+- (void)stopPassiveMonitors {
+  if (!NSThread.isMainThread) {
+    __weak CrossDeskShellDropTarget* weak_self = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak_self stopPassiveMonitors];
+    });
+    return;
+  }
+  if (_passive_local_monitor) {
+    [NSEvent removeMonitor:_passive_local_monitor];
+    _passive_local_monitor = nil;
+  }
+  if (_passive_global_monitor) {
+    [NSEvent removeMonitor:_passive_global_monitor];
+    _passive_global_monitor = nil;
+  }
+}
+
+- (void)handlePassiveEvent:(NSEvent*)event {
+  if (!NSThread.isMainThread || _invalidated || IsRemoteInjectedEvent(event)) return;
+  const NSEventType type = event.type;
+
+  if (type == NSEventTypeRightMouseDown) {
+    _passive_right_active = NO;
+    _passive_lookup_done = NO;
+    _passive_paths.clear();
+    if (_inbound_handling) return;
+    {
+      std::lock_guard<std::mutex> lock(_export_mutex);
+      if (_export_active) return;
+    }
+    NSWindow* window = _window;
+    const NSPoint mouse = ScreenPositionForEvent(event);
+    if (!window || NSPointInRect(mouse, window.frame)) return;
+    const ShellPoint origin = DesktopPointFromScreenPoint(mouse);
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) return;
+    // Only a real Finder origin can produce local source files through
+    // FilesAt. All other right-clicks are left completely untouched.
+    const TopWindow top = TopmostWindowAt(origin);
+    if (!top.found || !IsFinderProcess(top.pid)) return;
+    _passive_right_active = YES;
+    _passive_origin = origin;
+    return;
+  }
+
+  if (!_passive_right_active) return;
+  if (type == NSEventTypeRightMouseDragged) {
+    if (_inbound_handling) {
+      _passive_right_active = NO;
+      _passive_paths.clear();
+      return;
+    }
+    if (!_passive_lookup_done) {
+      _passive_lookup_done = YES;
+      std::vector<std::string> paths = FilesAtPoint(_passive_origin);
+      if (!paths.empty()) _passive_paths = std::move(paths);
+    }
+    return;
+  }
+  if (type != NSEventTypeRightMouseUp) return;
+
+  _passive_right_active = NO;
+  _passive_lookup_done = NO;
+  std::vector<std::string> paths = std::move(_passive_paths);
+  _passive_paths.clear();
+  if (_inbound_handling) return;
+
+  // The Finder context menu can cover the origin during the drag. Retry once
+  // at release, after the gesture has dismissed it.
+  if (paths.empty()) paths = FilesAtPoint(_passive_origin);
+  if (paths.empty()) return;
+
+  NSView* view = _view;
+  NSWindow* window = _window;
+  if (!view || !window) return;
+  const NSPoint mouse = ScreenPositionForEvent(event);
+  if (!NSPointInRect(mouse, window.frame)) return;
+  const NSPoint window_point = [window convertPointFromScreen:mouse];
+  float x = 0;
+  float y = 0;
+  if (!LogicalPointForWindowLocation(view, window_point, &x, &y)) return;
+  if (!_callbacks.accepts || !_callbacks.dropped) return;
+  bool accepted = false;
+  try {
+    accepted = _callbacks.accepts(x, y);
+  } catch (...) {
+    accepted = false;
+  }
+  if (!accepted) return;
+
+  Operation operation = Operation::Copy;
+  if (CanChooseMove(_callbacks)) {
+    const ShellPoint drop_point = DesktopPointFromScreenPoint(mouse);
+    operation = ShowOperationMenu(_callbacks.chinese, drop_point);
+    if (operation == Operation::Cancel || _invalidated) return;
+  }
+  auto dropped = _callbacks.dropped;
+  try {
+    dropped(std::move(paths), x, y, operation);
+  } catch (...) {
+    LOG_WARN("Shell secondary drag callback failed");
+  }
+}
+
+- (void)armExport:(BOOL)secondary
+             left:(std::function<void()>)left
+         finished:(std::function<void(std::string, Operation)>)finished {
+  if (!NSThread.isMainThread) {
+    __weak CrossDeskShellDropTarget* weak_self = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak_self installExportWithSecondary:secondary left:left finished:finished];
+    });
+    return;
+  }
+  [self installExportWithSecondary:secondary
+                              left:std::move(left)
+                          finished:std::move(finished)];
+}
+
+- (void)installExportWithSecondary:(BOOL)secondary
+                              left:(std::function<void()>)left
+                          finished:(std::function<void(std::string, Operation)>)finished {
+  if (_invalidated) return;
+  [self stopExportMonitorsAll];
+
+  uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    generation = ++_export_generation;
+    _left_stream = std::move(left);
+    _finished = std::move(finished);
+    _export_secondary = secondary;
+    _export_active = YES;
+    _export_left_called = NO;
+    // NSEvent.pressedMouseButtons is a bit mask with bit 0 for the left button
+    // and bit 1 for the right button. A Control-left secondary click therefore
+    // remains a left-button gesture but still uses the secondary completion.
+    const NSUInteger pressed = NSEvent.pressedMouseButtons;
+    if (secondary) {
+      _export_button_mask = (pressed & 2u) ? 2u : ((pressed & 1u) ? 1u : 2u);
+    } else {
+      _export_button_mask = (pressed & 1u) ? 1u : ((pressed & 2u) ? 2u : 1u);
+    }
+  }
+
+  NSWindow* window = _window;
+  if (!window) {
+    [self finishExportWithGeneration:generation directory:std::string() operation:Operation::Cancel];
+    return;
+  }
+
+  const NSEventMask mask = NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp |
+                           NSEventMaskRightMouseDragged | NSEventMaskRightMouseUp |
+                           NSEventMaskKeyDown;
+  __weak CrossDeskShellDropTarget* weak_self = self;
+  _local_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                         handler:^NSEvent*(NSEvent* event) {
+    CrossDeskShellDropTarget* strong_self = weak_self;
+    if (strong_self) [strong_self handleExportEvent:event generation:generation];
+    return event;
+  }];
+  // A local monitor stops seeing events once another application owns the
+  // pointer. A global mouse monitor closes that gap without consuming events or
+  // requiring a new permission; it is installed only for the active gesture.
+  _global_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask
+                                                           handler:^(NSEvent* event) {
+    CrossDeskShellDropTarget* strong_self = weak_self;
+    if (strong_self) [strong_self handleExportEvent:event generation:generation];
+  }];
+  _close_observer = [NSNotificationCenter.defaultCenter
+      addObserverForName:NSWindowWillCloseNotification
+                  object:window
+                   queue:NSOperationQueue.mainQueue
+              usingBlock:^(NSNotification* notification) {
+                (void)notification;
+                CrossDeskShellDropTarget* strong_self = weak_self;
+                if (strong_self) [strong_self cancelExport];
+              }];
+}
+
+- (void)stopExportMonitorsAll {
+  if (!NSThread.isMainThread) {
+    __weak CrossDeskShellDropTarget* weak_self = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak_self stopExportMonitorsAll];
+    });
+    return;
+  }
+  if (_local_monitor) {
+    [NSEvent removeMonitor:_local_monitor];
+    _local_monitor = nil;
+  }
+  if (_global_monitor) {
+    [NSEvent removeMonitor:_global_monitor];
+    _global_monitor = nil;
+  }
+  if (_close_observer) {
+    [NSNotificationCenter.defaultCenter removeObserver:_close_observer];
+    _close_observer = nil;
+  }
+}
+
+- (void)stopExportMonitorsForGeneration:(uint64_t)generation {
+  if (!NSThread.isMainThread) {
+    __weak CrossDeskShellDropTarget* weak_self = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weak_self stopExportMonitorsForGeneration:generation];
+    });
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    if (generation != _export_generation) return;
+  }
+  [self stopExportMonitorsAll];
+}
+
+- (void)cancelExport {
+  uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    generation = ++_export_generation;
+    _export_active = NO;
+    _export_left_called = NO;
+    _left_stream = nullptr;
+    _finished = nullptr;
+  }
+  if (NSThread.isMainThread) {
+    [self stopExportMonitorsAll];
+  } else {
+    [self stopExportMonitorsForGeneration:generation];
+  }
+}
+
+- (void)finishExportWithGeneration:(uint64_t)generation
+                         directory:(std::string)directory
+                         operation:(Operation)operation {
+  std::function<void(std::string, Operation)> finished;
+  {
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    if (generation != _export_generation) return;
+    finished = std::move(_finished);
+    _finished = nullptr;
+    _left_stream = nullptr;
+    _export_active = NO;
+    _export_left_called = NO;
+  }
+  InvokeFinished(finished, directory, operation);
+}
+
+- (void)handleExportEvent:(NSEvent*)event generation:(uint64_t)generation {
+  if (!NSThread.isMainThread || IsRemoteInjectedEvent(event)) return;
+  const NSEventType type = event.type;
+  const bool is_key = type == NSEventTypeKeyDown;
+  const bool is_drag = type == NSEventTypeLeftMouseDragged || type == NSEventTypeRightMouseDragged;
+  const bool is_up = type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp;
+  if (!is_key && !is_drag && !is_up) return;
+
+  std::function<void()> left;
+  BOOL secondary = NO;
+  BOOL take_left = NO;
+  BOOL deliver_cancel = NO;
+
+  {
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    if (generation != _export_generation || !_export_active) return;
+
+    if (is_key) {
+      // Escape cancels the gesture without consuming the key; normal keyboard
+      // handling still sees it.
+      if (event.keyCode != 53) return;
+      _export_active = NO;
+      _left_stream = nullptr;
+      deliver_cancel = YES;
+    } else {
+      const NSUInteger button =
+          (type == NSEventTypeLeftMouseDragged || type == NSEventTypeLeftMouseUp) ? 1u : 2u;
+      if ((_export_button_mask & button) == 0) return;
+
+      if (is_up) {
+        _export_active = NO;
+        secondary = _export_secondary;
+        if (!_export_left_called) {
+          _export_left_called = YES;
+          left = std::move(_left_stream);
+          take_left = YES;
+        }
+        _left_stream = nullptr;
+      }
+    }
+  }
+
+  if (deliver_cancel) {
+    [self stopExportMonitorsForGeneration:generation];
+    [self finishExportWithGeneration:generation directory:std::string() operation:Operation::Cancel];
+    return;
+  }
+  if (is_key) return;
+
+  NSWindow* window = _window;
+  const NSPoint mouse = ScreenPositionForEvent(event);
+  const bool outside = window != nil && !NSPointInRect(mouse, window.frame);
+
+  if (is_drag) {
+    if (!outside) return;
+    {
+      std::lock_guard<std::mutex> lock(_export_mutex);
+      if (generation != _export_generation) return;
+      if (!_export_left_called) {
+        _export_left_called = YES;
+        left = std::move(_left_stream);
+        take_left = YES;
+      }
+    }
+    if (take_left) InvokeLeftStream(left);
+    return;
+  }
+
+  // Release monitors before the callback can arm another gesture.
+  [self stopExportMonitorsForGeneration:generation];
+
+  if (outside && take_left) InvokeLeftStream(left);
+
+  if (!outside || window == nil) {
+    [self finishExportWithGeneration:generation directory:std::string()
+                            operation:window ? Operation::ReleasedInside : Operation::Cancel];
+    return;
+  }
+
+  {
+    // The left-stream callback is allowed to cancel or supersede this gesture.
+    std::lock_guard<std::mutex> lock(_export_mutex);
+    if (generation != _export_generation) return;
+  }
+  const ShellPoint desktop_point = DesktopPointFromScreenPoint(mouse);
+  const std::string directory = DirectoryAtPoint(desktop_point, true);
+
+  if (directory.empty()) {
+    [self finishExportWithGeneration:generation directory:std::string() operation:Operation::Cancel];
+    return;
+  }
+
+  Operation operation = Operation::Copy;
+  if (secondary && CanChooseMove(_callbacks)) {
+    operation = ShowOperationMenu(_callbacks.chinese, desktop_point);
+    {
+      std::lock_guard<std::mutex> lock(_export_mutex);
+      if (generation != _export_generation) return;
+    }
+    if (operation == Operation::Cancel) {
+      [self finishExportWithGeneration:generation directory:std::string() operation:Operation::Cancel];
+      return;
+    }
+  }
+  [self finishExportWithGeneration:generation directory:directory operation:operation];
+}
+
+@end
+
+@implementation CrossDeskShellDropDelegate
+
+- (BOOL)respondsToSelector:(SEL)selector {
+  return [super respondsToSelector:selector] ||
+         [self.backendDelegate respondsToSelector:selector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)selector {
+  if ([self.backendDelegate respondsToSelector:selector]) return self.backendDelegate;
+  return [super forwardingTargetForSelector:selector];
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  _backend_operation = NSDragOperationNone;
+  CrossDeskShellDropTarget* target = self.target;
+  if (target) {
+    const NSDragOperation operation = [target draggingEntered:sender];
+    if (target.isHandlingDrag) return operation;
+  }
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(draggingEntered:)]) {
+    _backend_operation = [(id<NSDraggingDestination>)backend draggingEntered:sender];
+  }
+  return _backend_operation;
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  if (target && target.isHandlingDrag) return [target draggingUpdated:sender];
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(draggingUpdated:)]) {
+    _backend_operation = [(id<NSDraggingDestination>)backend draggingUpdated:sender];
+  }
+  // AppKit would preserve the entered operation if we did not implement this
+  // optional method. Mirror that default for winit's delegate, which may only
+  // implement draggingEntered:/performDragOperation:.
+  return _backend_operation;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  if (target && target.isHandlingDrag) return [target prepareForDragOperation:sender];
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(prepareForDragOperation:)]) {
+    return [(id<NSDraggingDestination>)backend prepareForDragOperation:sender];
+  }
+  return NO;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  if (target && target.isHandlingDrag) return [target performDragOperation:sender];
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(performDragOperation:)]) {
+    return [(id<NSDraggingDestination>)backend performDragOperation:sender];
+  }
+  return NO;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  _backend_operation = NSDragOperationNone;
+  if (target && target.isHandlingDrag) {
+    [target draggingExited:sender];
+    return;
+  }
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(draggingExited:)]) {
+    [(id<NSDraggingDestination>)backend draggingExited:sender];
+  }
+}
+
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  _backend_operation = NSDragOperationNone;
+  if (target && target.isHandlingDrag) {
+    [target concludeDragOperation:sender];
+    return;
+  }
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(concludeDragOperation:)]) {
+    [(id<NSDraggingDestination>)backend concludeDragOperation:sender];
+  }
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+  __strong CrossDeskShellDropDelegate* keep_alive = self;
+  (void)keep_alive;
+  CrossDeskShellDropTarget* target = self.target;
+  _backend_operation = NSDragOperationNone;
+  if (target && target.isHandlingDrag) {
+    [target draggingEnded:sender];
+    return;
+  }
+  id<NSWindowDelegate> backend = self.backendDelegate;
+  if ([backend respondsToSelector:@selector(draggingEnded:)]) {
+    [(id<NSDraggingDestination>)backend draggingEnded:sender];
+  }
+}
+
+@end
+
+namespace crossdesk {
+namespace shell_drag {
+namespace {
+
+class DropTargetImpl final : public crossdesk::shell_drag::DropTarget {
+ public:
+  explicit DropTargetImpl(CrossDeskShellDropTarget* target) : target_(target) {}
+  ~DropTargetImpl() override {
+    CrossDeskShellDropTarget* target = target_;
+    target_ = nil;
+    if (!target) return;
+    // Supersede any pending completion before the main-thread teardown. If the
+    // destructor runs on a worker, keep the target alive until the UI cleanup.
+    [target cancelExport];
+    if (NSThread.isMainThread) {
+      [target invalidate];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [target invalidate];
+      });
+    }
+  }
+
+  void ArmExport(bool secondary, std::function<void()> left_stream,
+                 std::function<void(std::string, crossdesk::shell_drag::Operation)> finished) override {
+    [target_ armExport:secondary left:std::move(left_stream) finished:std::move(finished)];
+  }
+
+  void CancelExport() override { [target_ cancelExport]; }
+
+ private:
+  __strong CrossDeskShellDropTarget* target_ = nil;
+};
+
+}  // namespace
+}  // namespace shell_drag
+}  // namespace crossdesk
+
+namespace crossdesk {
+namespace shell_drag {
+
+std::unique_ptr<DropTarget> InstallDropTarget(void* native_view, DropCallbacks callbacks) {
+  @autoreleasepool {
+    if (!native_view || !callbacks.accepts || !callbacks.dropped) return nullptr;
+    if (!NSThread.isMainThread) return nullptr;
+    NSView* view = (__bridge NSView*)native_view;
+    NSWindow* window = view.window;
+    if (!window) return nullptr;
+
+    CrossDeskShellDropDelegate* delegate =
+        objc_getAssociatedObject(window, &kDropDelegateKey);
+    if (delegate && delegate.target) {
+      LOG_WARN("Shell drop target already installed for this window");
+      return nullptr;
+    }
+    CrossDeskShellDropTarget* target =
+        [[CrossDeskShellDropTarget alloc] initWithView:view callbacks:std::move(callbacks)];
+    if (delegate) {
+      // A prior target was invalidated while another window-delegate proxy had
+      // wrapped ours. Reuse the retained proxy so that chain still reaches
+      // winit instead of deallocating a weak backend link.
+      delegate.target = target;
+    } else {
+      delegate = [[CrossDeskShellDropDelegate alloc] init];
+      delegate.backendDelegate = window.delegate;
+      delegate.target = target;
+      window.delegate = delegate;
+      objc_setAssociatedObject(window, &kDropDelegateKey, delegate,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    target.delegate = delegate;
+
+    // Winit already registers its own types and handles DraggedFile events for
+    // this window. Add file URLs as well, without unregistering anything.
+    [window registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+    return std::make_unique<DropTargetImpl>(target);
+  }
+}
+
+std::vector<std::string> FilesAt(crossdesk::shell_drag::Point point) {
+  @autoreleasepool {
+    return FilesAtPoint(point);
+  }
+}
+
+std::string DirectoryAt(crossdesk::shell_drag::Point point) {
+  @autoreleasepool {
+    return DirectoryAtPoint(point, false);
+  }
+}
+
+}  // namespace shell_drag
+}  // namespace crossdesk

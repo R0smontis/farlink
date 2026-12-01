@@ -68,6 +68,7 @@ int main() {
   const auto drag = [&](float x, float y, float dx, float dy) {
     window.dispatch_pointer_move_event(point(x, y));
     window.dispatch_pointer_press_event(point(x, y), slint::PointerEventButton::Left);
+    window.dispatch_pointer_move_event(point(x + dx / 2, y + dy / 2));
     window.dispatch_pointer_move_event(point(x + dx, y + dy));
     window.dispatch_pointer_release_event(point(x + dx, y + dy), slint::PointerEventButton::Left);
     tick();
@@ -121,6 +122,36 @@ int main() {
   if (presses != 1 || std::abs(stream->get_overlay_width() - 196) > 1 ||
       std::abs(stream->get_overlay_height() - 218) > 1) {
     std::cerr << "Overlay resize did not retain the dragged size\n"; return 1;
+  }
+  // Dragging any border/corner changes only its selected edges. A diagonal
+  // pointer movement along a single edge must not change the other dimension.
+  const auto near = [](float a, float b) { return std::abs(a - b) < 0.5f; };
+  for (int ex : {-1, 0, 1}) {
+    for (int ey : {-1, 0, 1}) {
+      if (ex == 0 && ey == 0) continue;
+      stream->set_overlay_width(160);
+      stream->set_overlay_height(120);
+      stream->set_overlay_x_ratio(0.25f);
+      stream->set_overlay_y_ratio(0.25f);
+      const float x = stream->get_overlay_area_x(), y = stream->get_overlay_area_y();
+      drag(x + 80 + 78 * ex, y + 60 + 58 * ey, 24, 18);
+      if (!near(stream->get_overlay_area_x(), x + (ex < 0 ? 24 : 0)) ||
+          !near(stream->get_overlay_area_y(), y + (ey < 0 ? 18 : 0)) ||
+          !near(stream->get_overlay_area_width(), 160 + 24 * ex) ||
+          !near(stream->get_overlay_area_height(), 120 + 18 * ey) || presses != 1) {
+        std::cerr << "Overlay drag did not hold the opposite edge: " << ex << ',' << ey << '\n';
+        return 1;
+      }
+    }
+  }
+  stream->set_overlay_x_ratio(1);
+  stream->set_overlay_y_ratio(1);
+  const float right_x = stream->get_overlay_area_x(), bottom_y = stream->get_overlay_area_y();
+  const float w = stream->get_overlay_area_width(), h = stream->get_overlay_area_height();
+  drag(right_x + w - 3, bottom_y + h - 3, 80, 60);
+  if (!near(stream->get_overlay_area_x(), right_x) || !near(stream->get_overlay_area_y(), bottom_y) ||
+      !near(stream->get_overlay_area_width(), w) || !near(stream->get_overlay_area_height(), h)) {
+    std::cerr << "Resizing past the viewport must stop without moving the opposite corner\n"; return 1;
   }
   stream->set_overlay_editable(false);
   stream->set_mouse_control_enabled(false);

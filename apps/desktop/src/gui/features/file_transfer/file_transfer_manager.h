@@ -15,11 +15,16 @@
 #include "file_transfer.h"
 #include <file_browser.h>
 #include "runtime/remote_session.h"
+#include "shell_drag_notice.h"
 
 namespace crossdesk {
 
 class GuiRuntime;
 class PeerEventHandler;
+namespace shell_drag {
+class Controller;
+enum class SourceHit;
+}  // namespace shell_drag
 
 class FileTransferManager {
  public:
@@ -48,6 +53,22 @@ class FileTransferManager {
   bool BrowserConnected(const std::string& remote);
   bool HandleBrowser(const char* data, size_t size, PeerEventHandler* handler,
                      const std::string& remote);
+  // Shell drag. Both directions are gesture-scoped and use the existing
+  // reliable control/file streams; wire messages never carry paths.
+  void SetShellDragSupport(PeerEventHandler* handler, const std::string& remote,
+                           bool supported);
+  bool ShellDragSupported(const std::string& remote);
+  // x/y are normalized [0,1] on the viewer-selected display. The host maps
+  // them through ShellDragScreenPoint; the viewer never sends desktop pixels.
+  bool DropLocalFiles(const std::string& remote,
+                      const std::vector<std::string>& paths, int display,
+                      float x, float y, bool move);
+  uint32_t BeginShellDrag(const std::string& remote, int display, float x,
+                          float y, bool secondary);
+  bool FinishShellDrag(const std::string& remote, uint32_t gesture,
+                       const std::string& local_directory, bool move);
+  shell_drag::SourceHit ShellExportSource(const std::string& remote, uint32_t gesture);
+  std::vector<shell_drag::Notice> TakeShellDragNotices();
   std::vector<FileTransferState::FileTransferInfo> BrowserTransfers(const std::string& remote);
   void CancelBrowserTransfer(const std::string& remote, uint32_t file_id);
 
@@ -65,6 +86,14 @@ class FileTransferManager {
   void ProcessQueue(std::shared_ptr<RemoteSession> props);
   std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote);
   bool SendBrowser(const std::string& remote, const FileBrowser::Json& message);
+  std::unique_ptr<shell_drag::Controller> MakeShellDragController();
+  bool ShellDragAuthorized(PeerEventHandler* handler, const std::string& remote);
+  bool SendShellControl(PeerEventHandler* handler, const std::string& remote,
+                        const std::string& message);
+  int SendShellFileFrame(PeerEventHandler* handler, const std::string& remote,
+                         const char* label, const char* data, size_t size);
+  void PushShellNotice(const shell_drag::Notice& notice);
+  std::filesystem::path ShellDragStagingRoot();
   void UpdateProgress(FileTransferState& state,
                       const file_transfer::SendState& progress,
                       std::chrono::steady_clock::time_point now);
@@ -93,6 +122,9 @@ class FileTransferManager {
   std::set<std::string> browser_opened_;
   std::set<std::string> browser_supported_;
   FileBrowser browser_;
+  std::unique_ptr<shell_drag::Controller> shell_drag_;
+  std::mutex shell_notice_mutex_;
+  std::vector<shell_drag::Notice> shell_notices_;
 };
 
 }  // namespace crossdesk

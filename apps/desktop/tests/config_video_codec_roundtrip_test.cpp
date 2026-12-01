@@ -66,6 +66,21 @@ int main() {
   fs::create_directories(dir);
   const std::string config = (dir / "config.ini").string();
   {
+    const auto legacy = (dir / "legacy-host.ini").string();
+    SeedIni(legacy, "[Settings]\nlock_on_disconnect=true\nenable_privacy_screen=false\n");
+    ConfigCenter host(legacy);
+    Expect(!host.IsEnablePrivacyScreen(), "removing the legacy lock preference must preserve privacy settings");
+    Expect(host.ApplySharedHostConfig("[Settings]\nshared_identity_config_version=1\n"
+                                      "lock_on_disconnect=true\ntrusted_devices_only=true\n") == 0,
+           "hosts must still accept shared settings from an older controller");
+    std::ifstream input(legacy, std::ios::binary);
+    const std::string persisted((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const auto exported = host.ExportSharedHostConfig();
+    Expect(input.is_open() && !persisted.empty() && persisted.find("lock_on_disconnect") == std::string::npos &&
+               exported.find("lock_on_disconnect") == std::string::npos,
+           "loading or importing a legacy preference must not republish it to the host");
+  }
+  {
     const auto path = (dir / "desktop_prefs.ini").string();
     ConfigCenter writer(path);
     auto prefs = writer.GetDesktopPreferences();

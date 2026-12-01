@@ -1,14 +1,23 @@
 #include "features/file_transfer/file_transfer_manager.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <thread>
 
 #include "filesystem_utf8.h"
+#include "gui/features/file_transfer/shell_drag_controller.h"
+#include "platform/shell_file_drag.h"
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 
 namespace crossdesk {
+namespace {
+bool TraceShellDrag() {
+  static const bool enabled = std::getenv("FARLINK_SHELL_DRAG_DIAGNOSTICS") != nullptr;
+  return enabled;
+}
+}  // namespace
 
 FileTransferManager::FileTransferManager(GuiRuntime& owner)
     : owner_(owner), browser_(
@@ -30,10 +39,13 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
           for (const auto& info : BrowserTransfers(remote))
             if (!info.receiving && info.file_id == id) return CancelSend(id);
           return false;
-        }) {}
+        }) {
+  shell_drag_ = MakeShellDragController();
+}
 FileTransferManager::~FileTransferManager() { Shutdown(); }
 
 void FileTransferManager::Shutdown() {
+  if (shell_drag_) shell_drag_->Stop();
   browser_.Stop();
   std::vector<std::future<void>> workers;
   {
@@ -293,6 +305,7 @@ bool FileTransferManager::CancelSend(uint32_t file_id) {
 
 void FileTransferManager::HandleAck(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  if (shell_drag_ && shell_drag_->HandleAck(handler, remote, data, size)) return;
   FileTransferAck ack{};
   if (!DecodeFileTransferAck(data, size, &ack)) return;
   std::shared_ptr<file_transfer::Session> session;
@@ -397,6 +410,8 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
 
 void FileTransferManager::Receive(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  if (shell_drag_ && shell_drag_->HandleFileData(handler, remote, data, size))
+    return;
   if (auto receiver = ReceiverFor(handler, remote)) receiver->OnData(data, size);
 }
 
@@ -410,6 +425,7 @@ void FileTransferManager::Connected(PeerEventHandler* handler, const std::string
 }
 
 void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& remote) {
+  if (shell_drag_) shell_drag_->Disconnect(handler, remote);
   {
     std::lock_guard lock(browser_mutex_);
     for (auto it = browser_peers_.begin(); it != browser_peers_.end();) {
@@ -438,6 +454,7 @@ void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& r
 }
 
 void FileTransferManager::Poll() {
+  if (shell_drag_) shell_drag_->Poll();
   std::vector<std::shared_ptr<FileReceiver>> receivers;
   {
     std::lock_guard lock(sessions_mutex_);
@@ -539,6 +556,8 @@ bool FileTransferManager::SendBrowser(const std::string& remote, const FileBrows
 
 bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  if (shell_drag_ && shell_drag_->HandleControl(handler, remote, data, size))
+    return true;
   if (!data || size > 60000 || std::string_view(data, size).find("file_browser") == std::string_view::npos)
     return false;
   auto message = FileBrowser::Json::parse(data, data + size, nullptr, false);
@@ -570,6 +589,188 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
   }
   browser_.Handle(remote, std::move(message));
   return true;
+}
+
+void FileTransferManager::SetShellDragSupport(PeerEventHandler* handler,
+    const std::string& remote, bool supported) {
+  auto props = owner_.FindRemoteSession(remote);
+  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+  if (!events || events.get() != handler || !events->DataAllowed()) return;
+  if (shell_drag_) shell_drag_->SetSupport(handler, remote, supported);
+}
+
+bool FileTransferManager::ShellDragSupported(const std::string& remote) {
+  return shell_drag_ && shell_drag_->Supported(remote);
+}
+
+bool FileTransferManager::DropLocalFiles(const std::string& remote,
+    const std::vector<std::string>& paths, int display, float x, float y,
+    bool move) {
+  return shell_drag_ && shell_drag_->DropLocalFiles(remote, paths, display, x,
+                                                    y, move);
+}
+
+uint32_t FileTransferManager::BeginShellDrag(const std::string& remote,
+    int display, float x, float y, bool secondary) {
+  return shell_drag_ ? shell_drag_->BeginExport(remote, display, x, y,
+                                                secondary)
+                     : 0;
+}
+
+bool FileTransferManager::FinishShellDrag(const std::string& remote,
+    uint32_t gesture, const std::string& local_directory, bool move) {
+  return shell_drag_ && shell_drag_->FinishExport(remote, gesture,
+                                                  local_directory, move);
+}
+
+shell_drag::SourceHit FileTransferManager::ShellExportSource(const std::string& remote,
+                                                            uint32_t gesture) {
+  return shell_drag_ ? shell_drag_->ExportSource(remote, gesture) : shell_drag::SourceHit::NoFiles;
+}
+
+std::vector<shell_drag::Notice> FileTransferManager::TakeShellDragNotices() {
+  std::lock_guard lock(shell_notice_mutex_);
+  std::vector<shell_drag::Notice> notices;
+  notices.swap(shell_notices_);
+  return notices;
+}
+
+std::unique_ptr<shell_drag::Controller>
+FileTransferManager::MakeShellDragController() {
+#if defined(_WIN32) || defined(__APPLE__)
+  shell_drag::Controller::Callbacks callbacks;
+  callbacks.events = [this](const std::string& remote) -> PeerEventHandler* {
+    auto props = owner_.FindRemoteSession(remote);
+    auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+    return events.get();
+  };
+  callbacks.authorized =
+      [this](PeerEventHandler* handler, const std::string& remote) {
+        return ShellDragAuthorized(handler, remote);
+      };
+  callbacks.host_shell_allowed = [this] {
+    return !owner_.unattended_host_ && owner_.UserSessionFeaturesAvailable();
+  };
+  callbacks.watch_only = [this](const std::string& remote) {
+    auto props = owner_.FindRemoteSession(remote);
+    return props && (!props->control_mouse_ || props->watch_only_.load() ||
+                     props->view_only_locked_.load());
+  };
+  callbacks.staging_root = [this] { return ShellDragStagingRoot(); };
+  callbacks.trash_root = [] { return std::filesystem::path{}; };
+  callbacks.map_point =
+      [this](const std::string& remote, int display, float x, float y,
+             shell_drag::Point* point) {
+        return point &&
+               owner_.ShellDragScreenPoint(remote, display, x, y, *point);
+      };
+  callbacks.is_viewer_session = [this](const std::string& remote) {
+    return owner_.FindRemoteSession(remote) != nullptr;
+  };
+  callbacks.send_control =
+      [this](PeerEventHandler* handler, const std::string& remote,
+             const std::string& wire) {
+        return SendShellControl(handler, remote, wire);
+      };
+  callbacks.send_file =
+      [this](PeerEventHandler* handler, const std::string& remote,
+             const char* label, const char* data, size_t size) {
+        return SendShellFileFrame(handler, remote, label, data, size);
+      };
+  callbacks.files_at = [](shell_drag::Point point) {
+    auto files = shell_drag::FilesAt(point);
+    if (TraceShellDrag()) LOG_INFO("Shell drag source hit: x={}, y={}, files={}", point.x, point.y, files.size());
+    return files;
+  };
+  callbacks.directory_at = [](shell_drag::Point point) {
+    return shell_drag::DirectoryAt(point);
+  };
+  callbacks.notice = [this](const shell_drag::Notice& notice) {
+    PushShellNotice(notice);
+  };
+  return std::make_unique<shell_drag::Controller>(std::move(callbacks), true);
+#else
+  // Linux/OHOS keep the existing file-browser workflow. Native shell drag is
+  // only implemented on Windows and macOS, so no worker or state is created.
+  return nullptr;
+#endif
+}
+
+bool FileTransferManager::ShellDragAuthorized(PeerEventHandler* handler,
+    const std::string& remote) {
+  if (!handler || owner_.unattended_host_) return false;
+  auto props = owner_.FindRemoteSession(remote);
+  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+  if (!events || events.get() != handler || !events->DataAllowed()) return false;
+  if (props) {
+    return props->connection_established_ && !props->closing_ &&
+           props->control_mouse_ && !props->watch_only_.load() &&
+           !props->view_only_locked_.load();
+  }
+  return owner_.IsAuthorizedController(remote);
+}
+
+bool FileTransferManager::SendShellControl(PeerEventHandler* handler,
+    const std::string& remote, const std::string& message) {
+  if (!handler || message.empty() || owner_.unattended_host_) return false;
+  auto props = owner_.FindRemoteSession(remote);
+  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+  if (!events || events.get() != handler || !events->DataAllowed()) return false;
+  auto callback = events->EnterCallback();
+  if (!callback) return false;
+  MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer()
+                         : props         ? props->peer_
+                                         : owner_.peer_;
+  if (!peer) return false;
+  if (TraceShellDrag()) {
+    const auto frame = nlohmann::json::parse(message, nullptr, false);
+    if (frame.is_object()) LOG_INFO("Shell drag control: {} id={} ok={}",
+        frame.value("op", ""), frame.value("id", 0u), frame.value("ok", true));
+  }
+  const auto wire_id = events->WireId(remote);
+  return PeerSendReliableDataFrameToPeer(
+             peer, message.data(), message.size(),
+             owner_.control_data_label_.c_str(), wire_id.data(),
+             wire_id.size()) == 0;
+}
+
+int FileTransferManager::SendShellFileFrame(PeerEventHandler* handler,
+    const std::string& remote, const char* label, const char* data,
+    size_t size) {
+  if (!handler || !data || !size || owner_.unattended_host_) return -1;
+  auto props = owner_.FindRemoteSession(remote);
+  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+  if (!events || events.get() != handler) return -1;
+  auto callback = events->EnterCallback();
+  if (!callback || !events->DataAllowed()) return -1;
+  MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer()
+                         : props         ? props->peer_
+                                         : owner_.peer_;
+  if (!peer) return -1;
+  const auto wire_id = events->WireId(remote);
+  return PeerSendReliableDataFrameToPeer(
+      peer, data, size, label ? label : kFileStream, wire_id.data(),
+      wire_id.size());
+}
+
+void FileTransferManager::PushShellNotice(const shell_drag::Notice& notice) {
+  if (TraceShellDrag()) LOG_INFO("Shell drag notice: code={}, retained={}",
+      static_cast<int>(notice.code), notice.source_retained);
+  std::lock_guard lock(shell_notice_mutex_);
+  if (shell_notices_.size() >= 64) shell_notices_.erase(shell_notices_.begin());
+  shell_notices_.push_back(notice);
+}
+
+std::filesystem::path FileTransferManager::ShellDragStagingRoot() {
+  const auto configured = owner_.config_center_->GetFileTransferSavePath();
+  if (!configured.empty()) {
+    const auto path = PathFromUtf8(configured);
+    if (!path.empty()) return path / ".farlink-shell-drag";
+  }
+  std::error_code error;
+  const auto temp = std::filesystem::temp_directory_path(error);
+  if (error) return {};
+  return temp / "farlink-shell-drag";
 }
 
 std::vector<FileTransferManager::FileTransferState::FileTransferInfo>

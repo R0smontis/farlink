@@ -14,7 +14,6 @@
 #include "platform/video_renderer.h"
 #include "rd_log.h"
 #include "rendering/video_frame_diagnostics.h"
-#include "screen_lock.h"
 #include "runtime/device_presence_request.h"
 #include "runtime/gui_runtime.h"
 
@@ -160,6 +159,28 @@ void GuiRuntime::CancelPendingConnection(const std::string& remote_id) {
   pending_presence_remember_password_ = false;
 }
 
+void GuiRuntime::RecordConnectionFailure(const std::string& remote_id,
+                                         const std::string& password,
+                                         bool remember_password) {
+  {
+    std::unique_lock lock(remote_sessions_mutex_);
+    auto& props = remote_sessions_[remote_id];
+    if (!props) props = std::make_shared<RemoteSession>();
+    props->remote_id_ = remote_id;
+    if (!password.empty()) {
+      std::strncpy(props->remote_password_, password.c_str(),
+                   sizeof(props->remote_password_) - 1);
+      props->remote_password_[sizeof(props->remote_password_) - 1] = '\0';
+    }
+    props->remember_password_ = remember_password;
+    props->connection_status_.store(
+        MiniRtcConnectionStatus::MiniRtcConnectionFailed);
+  }
+  // The UI thread owns both fields; the transport never reads them.
+  connection_dialog_target_ = remote_id;
+  show_connection_status_window_ = true;
+}
+
 void GuiRuntime::HandlePendingPresenceProbe() {
   bool has_action = false;
   bool should_connect = false;
@@ -196,9 +217,7 @@ void GuiRuntime::HandlePendingPresenceProbe() {
     return;
   }
 
-  offline_warning_text_ =
-      localization::device_offline[localization_language_index_];
-  show_offline_warning_window_ = true;
+  RecordConnectionFailure(remote_id, password, remember_password);
 }
 
 void GuiRuntime::HandlePresenceProbeTimeout() {
@@ -206,12 +225,16 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
   bool presence_probe_timed_out = false;
   std::string presence_remote_id;
+  std::string presence_password;
+  bool presence_remember_password = false;
   {
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
     if (pending_presence_probe_ && !pending_presence_result_ready_ &&
         now - pending_presence_probe_started_at_ >= kPresenceProbeTimeout) {
       presence_probe_timed_out = true;
       presence_remote_id = pending_presence_remote_id_;
+      presence_password = pending_presence_password_;
+      presence_remember_password = pending_presence_remember_password_;
       pending_presence_probe_ = false;
       pending_presence_result_ready_ = false;
       pending_presence_online_ = false;
@@ -222,9 +245,14 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
   }
 
   if (presence_probe_timed_out) {
-    offline_warning_text_ =
-        localization::device_offline[localization_language_index_];
-    show_offline_warning_window_ = true;
+    if (!presence_remote_id.empty()) {
+      RecordConnectionFailure(presence_remote_id, presence_password,
+                              presence_remember_password);
+    } else {
+      offline_warning_text_ =
+          localization::device_offline[localization_language_index_];
+      show_offline_warning_window_ = true;
+    }
     LOG_WARN("Presence probe timed out");
   }
 }
@@ -246,9 +274,6 @@ void GuiRuntime::HandleServerControllerDisconnected(
     connection_status_.erase(remote_id);
     incoming_controllers_changed_ = true;
     preview_subscriptions_.Remove(remote_id);
-    disconnect_lock_.Disconnected(remote_id,
-        config_center_->IsLockOnDisconnect() &&
-        !(managed_host_frontend_ && remote_id.rfind("lan/", 0) != 0));
     remote_input_.Disconnect(remote_id);
     {
       // The binary input decoder is per-session: a reconnecting controller
@@ -303,20 +328,6 @@ void GuiRuntime::HandleServerControllerDisconnected(
   start_mouse_controller_ = false;
   remote_client_id_.clear();
   audio_capture_ = false;
-}
-
-void GuiRuntime::HandleScreenLock() {
-  // Serialize request consumption with incoming admission so a reconnect
-  // cancels a pending lock before it can interrupt the new controller.
-  std::unique_lock lock(connection_status_mutex_);
-  if (!disconnect_lock_.TakeRequest(config_center_->IsLockOnDisconnect()))
-    return;
-  // Restore while the interactive desktop is still available. This forced
-  // path does not reacquire connection_status_mutex_.
-  RestoreHostDisplayResolutions(true);
-#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
-  if (LockScreen()) LOG_INFO("Requested screen lock after last controller disconnected");
-#endif
 }
 
 int GuiRuntime::RequestSingleDevicePresence(const std::string& remote_id,
@@ -735,9 +746,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     int ret = RequestSingleDevicePresence(remote_id, password,
                                           remember_password);
     if (ret != 0) {
-      offline_warning_text_ =
-          localization::device_offline[localization_language_index_];
-      show_offline_warning_window_ = true;
+      RecordConnectionFailure(remote_id, password ? password : "",
+                              remember_password);
       LOG_WARN("Presence probe failed, ret={}", ret);
     } else {
       LOG_INFO("Presence probe requested before connect");

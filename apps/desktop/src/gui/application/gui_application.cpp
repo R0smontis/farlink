@@ -46,6 +46,7 @@
 #include "features/file_transfer/transfer_notification_layout.h"
 #include "features/file_transfer/transfer_notification_state.h"
 #include "features/file_transfer/file_browser_window.h"
+#include "features/file_transfer/shell_drag_controller.h"
 #include "features/gallery/gallery_fullscreen_transition.h"
 #include "features/gallery/gallery_window_state.h"
 #include "features/gallery/gallery_workspace.h"
@@ -457,6 +458,7 @@ std::string Trim(std::string value) {
   return std::string(first, last);
 }
 
+#if !defined(__APPLE__) && !defined(_WIN32)
 std::string DecodeDroppedPath(std::string text) {
   const size_t line_end = text.find_first_of("\r\n");
   if (line_end != std::string::npos) {
@@ -490,15 +492,9 @@ std::string DecodeDroppedPath(std::string text) {
     }
     decoded.push_back(text[i]);
   }
-#if defined(_WIN32)
-  if (decoded.size() >= 3 && decoded[0] == '/' &&
-      std::isalpha(static_cast<unsigned char>(decoded[1])) &&
-      decoded[2] == ':') {
-    decoded.erase(decoded.begin());
-  }
-#endif
   return decoded;
 }
+#endif
 
 std::optional<int> ParsePort(const slint::SharedString& text) {
   const std::string value(text);
@@ -1089,6 +1085,22 @@ struct GuiApplication::StreamView {
   int stream_constraint_capability = -1;
   int stream_constraint_max_frame_rate = -1;
   slint::ComponentHandle<ui::StreamWindow> window = ui::StreamWindow::create();
+#if defined(__APPLE__) || defined(_WIN32)
+  struct ExportGesture {
+    VideoPoint origin;
+    int display;
+    bool secondary;
+    bool requested = false;
+    bool outside = false;
+    uint32_t id = 0;
+    enum class SecondaryPress { None, AwaitingSource, AwaitingRelease };
+    SecondaryPress deferred = SecondaryPress::None;
+    std::optional<VideoPoint> last_motion;
+  };
+  std::optional<ExportGesture> shell_export;
+  std::unique_ptr<shell_drag::DropTarget> shell_drop;
+  bool shell_install_attempted = false;
+#endif
 
   bool Visible() const {
     return window->window().is_visible() && !window->window().is_minimized();
@@ -1127,6 +1139,9 @@ struct GuiApplication::StreamView {
   }
 
   ~StreamView() {
+#if defined(__APPLE__) || defined(_WIN32)
+    shell_drop.reset();
+#endif
     session->SetVideoRenderer(nullptr);
     presenter.Detach();
     window->hide();
@@ -1139,6 +1154,10 @@ struct GuiApplication::SlintUi {
 #endif
   gallery::Workspace gallery;
   bool lan_launch_pending = false;
+  // The one-shot --view-only launch restriction is consumed by ConnectLan on
+  // the first attempt. Keep it for retries of that same LAN attempt so a
+  // failed connection cannot come back with control privileges.
+  bool lan_attempt_view_only = false;
   std::filesystem::path gallery_path;
   std::vector<std::string> gallery_ids;
   std::set<std::string> gallery_hidden_active_ids;
@@ -1828,14 +1847,11 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_privacy_cover_index(static_cast<int>(ResolvePrivacyCoverStyle(
       config_center_->GetPrivacyCoverStyle(), config_center_->IsPrivacyBlackScreen())));
 #endif
-  main->set_lock_on_disconnect_enabled(config_center_->IsLockOnDisconnect());
   main->set_trusted_devices_only(config_center_->IsTrustedDevicesOnly());
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   main->set_privacy_setting_available(true);
-  main->set_lock_on_disconnect_available(true);
 #else
   main->set_privacy_setting_available(false);
-  main->set_lock_on_disconnect_available(false);
 #endif
 #if defined(__OHOS__)
   // The sandbox default is not the system desktop. Show the actual receive
@@ -2059,6 +2075,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_lan_prepare_connect([this, main](slint::SharedString endpoint,
                                            slint::SharedString saved_device_id,
                                            bool use_saved_password) {
+    // The dialog is being reopened: it owns no previous attempt until submit.
+    connection_dialog_target_.clear();
     try {
       const auto [address, port] = lan::ParseEndpoint(Trim(std::string(endpoint)), 52888);
       if (!LanAvailable()) return UiText(lan_error_.empty() ? "Busy" : lan_error_);
@@ -2089,14 +2107,45 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_lan_cancel_connect([this, main] {
     if (lan_ && lan_connecting_) lan_->Close(lan_connecting_);
     lan_connecting_.reset();
-    main->set_lan_connecting(false);
+    // A failed attempt is already closing, so close only what the manager
+    // still tracks, then erase the session record and any deferred reconnect.
+    // Before the first submit there is no attempt to tear down.
+    const bool attempt_active =
+        !lan_error_.empty() || !connection_dialog_target_.empty();
+    const std::string target =
+        attempt_active ? connection_dialog_target_ : std::string{};
+    if (target.rfind("lan/", 0) == 0 && FindRemoteSession(target))
+      DisconnectSession(target);
+    else
+      CancelPendingConnection(target);
+    connection_dialog_target_.clear();
+    ui_->lan_attempt_view_only = false;
+    lan_view_only_pending_ = false;
     lan_error_.clear();
+    main->set_lan_connecting(false);
+    main->set_lan_retry_after(0);
     main->set_lan_message("");
   });
   main->on_lan_connect([this, main](slint::SharedString address,
                               slint::SharedString port,
                               slint::SharedString password, bool remember,
                               slint::SharedString saved_device_id) {
+    // A retry starts from the failed session's record. Tear it down before
+    // creating the replacement so repeated clicks cannot stack sessions.
+    bool view_only = lan_view_only_pending_ || ui_->lan_attempt_view_only;
+    if (!lan_connecting_ && connection_dialog_target_.rfind("lan/", 0) == 0) {
+      const auto previous = FindRemoteSession(connection_dialog_target_);
+      if (previous && previous->lan_session_ &&
+          previous->connection_status_ !=
+              MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        view_only = view_only || previous->view_only_locked_.load();
+        DisconnectSession(previous->remote_id_);
+      }
+    }
+    ui_->lan_attempt_view_only = view_only;
+    // ConnectLan consumes this one-shot flag; re-arm it for the retry so the
+    // replacement session keeps the launch-time view-only lock.
+    if (view_only) lan_view_only_pending_ = true;
     try {
       ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
                  std::string(password), remember, std::string_view(saved_device_id));
@@ -2222,26 +2271,79 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_export_diagnostic_logs([this] { ExportDiagnosticLogs(); });
   main->on_connection_cancel([this] {
-    const auto props = FindRemoteSession(ui_->connection_dialog_remote_id);
-    if (!props) {
-      show_connection_status_window_ = false;
-      return;
-    }
-    DisconnectSession(props->remote_id_);
+    // Cancel owns both the live attempt and any deferred reconnect queued for
+    // the same target. DisconnectSession also clears the gallery batch op.
+    const std::string target = !ui_->connection_dialog_remote_id.empty()
+        ? ui_->connection_dialog_remote_id
+        : connection_dialog_target_;
+    if (!target.empty()) DisconnectSession(target);
+    CancelPendingConnection(target);
+    connection_dialog_target_.clear();
+    ui_->connection_dialog_remote_id.clear();
+    ui_->gallery_auth_id.clear();
+    ui_->connection_password_initialized = false;
     re_enter_remote_id_ = true;
     show_connection_status_window_ = false;
+    for (const auto& window : {ui_->main, ui_->wall}) {
+      window->set_connection_pending(false);
+      window->set_connection_dialog_open(false);
+      window->set_connection_status_text("");
+      window->set_connection_password_required(false);
+      window->set_connection_validating(false);
+      window->set_connection_retrying(false);
+      window->set_connection_retry_after(0);
+      window->set_connection_password("");
+      window->set_connection_remember_password(false);
+    }
   });
-  main->on_connection_acknowledge([this] {
-    const auto props = FindRemoteSession(ui_->connection_dialog_remote_id);
-    if (props) {
-      const MiniRtcConnectionStatus status = props->connection_status_.load();
-      if (status == MiniRtcConnectionStatus::MiniRtcConnectionNoSuchTransmissionId ||
-          status == MiniRtcConnectionStatus::MiniRtcConnectionRemoteUnavailable) {
-        DisconnectSession(props->remote_id_);
-        re_enter_remote_id_ = true;
+  main->on_connection_retry([this] {
+    const std::string target = !ui_->connection_dialog_remote_id.empty()
+        ? ui_->connection_dialog_remote_id
+        : connection_dialog_target_;
+    auto props = FindRemoteSession(target);
+    if (!props) return;
+    // LAN mode retries through the endpoint dialog, which owns its validated
+    // address, port and saved device id.
+    if (props->lan_session_) return;
+    const std::string password = props->remote_password_;
+    const bool remember = props->remember_password_;
+    const bool background = props->wall_managed_.load();
+    if (props->closing_) {
+      bool attempt_active =
+          session_cleanup_tasks_.count(target) != 0 ||
+          pending_reconnects_.count(target) != 0;
+      if (!attempt_active) {
+        std::lock_guard lock(pending_presence_probe_mutex_);
+        attempt_active = pending_presence_probe_ &&
+            pending_presence_remote_id_ == target;
+      }
+      // The first Retry already queued teardown or a probe; ignore duplicates
+      // instead of attaching a second attempt to the closing record.
+      if (attempt_active) return;
+      // A probe that ended offline leaves the closed record behind without
+      // owning an attempt. Drop it so this retry can start a fresh session.
+      CancelPendingConnection(target);
+      ResetRemoteSessionResources(props);
+      {
+        std::unique_lock lock(remote_sessions_mutex_);
+        if (const auto found = remote_sessions_.find(target);
+            found != remote_sessions_.end() && found->second == props)
+          remote_sessions_.erase(found);
       }
     }
-    show_connection_status_window_ = false;
+    // A record with no peer never reached the transport (presence offline,
+    // timeout, send failure, create-peer failure). Retry it through a fresh
+    // presence check so an offline host still reports offline instead of
+    // opening a doomed transport session. Live peers retry directly.
+    const bool bypass_presence_check = props->peer_ != nullptr;
+    if (!bypass_presence_check) {
+      std::lock_guard lock(pending_presence_probe_mutex_);
+      if (pending_presence_probe_ && pending_presence_remote_id_ == target)
+        return;
+    }
+    show_connection_status_window_ = true;
+    ConnectTo(props->remote_id_, password.c_str(), remember,
+              bypass_presence_check, background);
   });
   main->on_connection_submit_password([this](slint::SharedString value,
                                              bool remember) {
@@ -2825,11 +2927,6 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     devices_.SetAudioVolume(view.session->remote_id_,
                             static_cast<float>(clamped) / 100.0f);
   });
-  stream->on_toggle_host_lock_on_disconnect([this, &view](bool enabled) {
-    if (view.session->control_mouse_ && config_center_->SetLockOnDisconnect(enabled) == 0) {
-      view.window->set_host_lock_on_disconnect(enabled);
-    }
-  });
   stream->on_toggle_force_relay([this, &view](bool enabled) {
     if (config_center_->SetForceRelay(enabled) == 0) {
       view.window->set_force_relay_enabled(enabled);
@@ -2959,6 +3056,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_select_file([this, &view] {
     OpenFileManager(view.session->remote_id_);
   });
+#if !defined(__APPLE__) && !defined(_WIN32)
   stream->on_can_drop_file(
       [&view](const slint::DataTransfer& data) { return view.session->control_mouse_ && data.has_plain_text(); });
   stream->on_file_dropped([this, &view](const slint::DataTransfer& data) {
@@ -2973,6 +3071,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
                                      props->remote_id_);
     }
   });
+#endif
   stream->on_toggle_stats([&view] {
     view.session->net_traffic_stats_button_pressed_ =
         !view.session->net_traffic_stats_button_pressed_;
@@ -3061,7 +3160,13 @@ void GuiApplication::Tick() {
     ui_->main->set_lan_password_pending(lan_->password_pending());
     ui_->main->set_lan_listening(lan_->listening());
     if (lan_connecting_ && lan_connecting_->authorized) {
+      // LAN is authorized: drop the dialog's one-attempt credential and
+      // failure state together with the dialog itself. The live session owns
+      // its view-only lock now, so a later new attempt is unrestricted.
+      ui_->main->invoke_reset_lan_retry();
       ui_->main->set_lan_open(false);
+      ui_->lan_attempt_view_only = false;
+      lan_view_only_pending_ = false;
       lan_connecting_.reset();
     } else if (lan_connecting_ && lan_connecting_->closing) {
       lan_connecting_.reset();
@@ -3262,7 +3367,6 @@ void GuiApplication::Tick() {
       window->set_privacy_local_unlock_allowed(config_center_->IsPrivacyLocalUnlockAllowed());
     privacy_settings_changed_ = false;
   }
-  HandleScreenLock();
   HandleWindowsServiceIntegration();
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
   SyncXWaylandWindowActivation();
@@ -3283,6 +3387,24 @@ void GuiApplication::Tick() {
   SyncConnectionDialog();
   SyncPlatformDialogs();
   SyncStreamWindows();
+#if defined(__APPLE__) || defined(_WIN32)
+  for (const auto& notice : transfers_.TakeShellDragNotices()) {
+    auto* view = FindStreamView(notice.remote);
+    if (!view) continue;
+    using Code = shell_drag::NoticeCode;
+    const char* text = "文件传输未完成。";
+    switch (notice.code) {
+      case Code::kNoHostTarget: text = "请将文件放到访达或资源管理器中的文件夹。"; break;
+      case Code::kHostSourceRetained:
+      case Code::kLocalSourceRetained: text = "文件已复制，源文件仍在原处。"; break;
+      case Code::kBusy: text = "其他文件正在传输，请稍后重试。"; break;
+      case Code::kTimeout: text = "文件传输超时。"; break;
+      case Code::kStatusUnknown: text = "未收到移动结果，请检查两端的文件夹。"; break;
+      case Code::kTransferFailed: break;
+    }
+    view->window->invoke_report_shell_drop_error(UiText(localization::Literal(text, localization_language_index_)));
+  }
+#endif
   SyncVideoFrameGapStats();
 #if defined(__APPLE__)
   UpdateVideoFrameScheduler();
@@ -4018,6 +4140,13 @@ void GuiApplication::SyncConnectionDialog() {
     for (const auto& window : {ui_->main, ui_->wall}) {
       window->set_connection_pending(false);
       window->set_connection_dialog_open(false);
+      window->set_connection_status_text("");
+      window->set_connection_password_required(false);
+      window->set_connection_validating(false);
+      window->set_connection_retrying(false);
+      window->set_connection_retry_after(0);
+      window->set_connection_password("");
+      window->set_connection_remember_password(false);
     }
     ui_->connection_password_initialized = false;
     return;
@@ -4032,17 +4161,49 @@ void GuiApplication::SyncConnectionDialog() {
   auto& other = ui_->Window(!gallery_dialog);
   other->set_connection_pending(false);
   other->set_connection_dialog_open(false);
+  other->set_connection_retry_after(0);
   const MiniRtcConnectionStatus status = props->connection_status_.load();
   const auto auth = props->connection_auth_.Get();
-  const bool password_required = auth.password_required ||
-      (status == MiniRtcConnectionStatus::MiniRtcConnectionIncorrectPassword && auth.validating);
-  const bool pending = !password_required &&
-      (status == MiniRtcConnectionStatus::MiniRtcConnectionConnecting || status == MiniRtcConnectionStatus::MiniRtcConnectionGathering);
+  // Only a structured AuthenticationFailed rejection proves the password was
+  // wrong. The shared MiniRtc IncorrectPassword status may merely mean the
+  // host requires authentication, so it must offer the initial password
+  // prompt instead of claiming the user typed an incorrect password.
+  const bool incorrect_password = auth.incorrect_password;
+  // A join rejection (busy, throttled, expired login) is a terminal outcome
+  // even when the transport status has not caught up yet. It belongs in the
+  // failure lane, not in the in-flight Cancel-only lane.
+  const bool join_failed =
+      auth.error != MiniRtcJoinFailureKind::Unknown;
+  bool terminal = false;
+  switch (status) {
+    case MiniRtcConnectionStatus::MiniRtcConnectionFailed:
+    case MiniRtcConnectionStatus::MiniRtcConnectionDisconnected:
+    case MiniRtcConnectionStatus::MiniRtcConnectionClosed:
+    case MiniRtcConnectionStatus::MiniRtcConnectionNoSuchTransmissionId:
+    case MiniRtcConnectionStatus::MiniRtcConnectionRemoteUnavailable:
+    case MiniRtcConnectionStatus::MiniRtcConnectionIncorrectPassword:
+      terminal = true;
+      break;
+    default:
+      break;
+  }
+  const bool password_required =
+      status == MiniRtcConnectionStatus::MiniRtcConnectionIncorrectPassword ||
+      (!terminal && auth.password_required);
+  // Terminal transport states outrank a stale validating flag: a missing
+  // completion callback must not leave the dialog in the Cancel-only lane or
+  // hide the password field behind a permanent "validating" state.
+  const bool validating = auth.validating && !terminal;
+  const bool pending = !password_required && props->peer_ && !join_failed &&
+      !terminal &&
+      (validating ||
+       status == MiniRtcConnectionStatus::MiniRtcConnectionConnecting ||
+       status == MiniRtcConnectionStatus::MiniRtcConnectionGathering);
   std::string text;
   if (password_required) {
-    text = auth.validating
+    text = validating
                ? localization::validate_password[localization_language_index_]
-           : auth.incorrect_password
+           : incorrect_password
                ? localization::reinput_password[localization_language_index_]
                : localization::input_password[localization_language_index_];
   } else if (auth.error == MiniRtcJoinFailureKind::Throttled) {
@@ -4068,8 +4229,24 @@ void GuiApplication::SyncConnectionDialog() {
   dialog->set_connection_status_text(UiText(text));
   dialog->set_connection_pending(pending);
   dialog->set_connection_password_required(password_required);
-  dialog->set_connection_validating(auth.validating);
-  if (password_required && !auth.validating &&
+  dialog->set_connection_validating(validating);
+  dialog->set_connection_retry_after(auth.retry_after);
+  // Disable Retry while the failed peer is being torn down or while a
+  // presence probe already owns the next attempt, so repeated clicks cannot
+  // create competing sessions.
+  bool retry_in_flight = false;
+  if (!pending) {
+    retry_in_flight =
+        session_cleanup_tasks_.count(props->remote_id_) != 0 ||
+        pending_reconnects_.count(props->remote_id_) != 0;
+    if (!retry_in_flight) {
+      std::lock_guard lock(pending_presence_probe_mutex_);
+      retry_in_flight = pending_presence_probe_ &&
+          pending_presence_remote_id_ == props->remote_id_;
+    }
+  }
+  dialog->set_connection_retrying(retry_in_flight);
+  if (password_required && !validating &&
       !ui_->connection_password_initialized) {
     dialog->set_connection_password(props->remote_password_);
     dialog->set_connection_remember_password(props->remember_password_);
@@ -4344,7 +4521,6 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
         config_center_->ShowNetworkOverlayByDefault();
   }
   stream->set_stats_visible(view.session->net_traffic_stats_button_pressed_);
-  stream->set_host_lock_on_disconnect(config_center_->IsLockOnDisconnect());
   stream->set_force_relay_enabled(config_center_->IsForceRelay());
   BindStreamCallbacks(view);
   view.presenter.PrepareWindow(stream, [this, &view] {
@@ -4416,9 +4592,167 @@ void GuiApplication::ApplyNetworkOverlayLayoutToStreams(
   }
 }
 
+#if defined(__APPLE__) || defined(_WIN32)
+void GuiApplication::SyncShellDropTarget(StreamView& view) {
+  const auto& session = view.session;
+  const auto& remote = session->remote_id_;
+  if (!session->connection_established_ || session->closing_ || !view.Visible() ||
+      !session->control_mouse_ || session->watch_only_ || session->view_only_locked_) {
+    if (view.shell_export && view.shell_export->id)
+      transfers_.FinishShellDrag(remote, view.shell_export->id, {}, false);
+    view.shell_export.reset();
+    view.shell_drop.reset();
+    view.shell_install_attempted = false;
+    return;
+  }
+  using Press = StreamView::ExportGesture::SecondaryPress;
+  if (view.shell_export && view.shell_export->deferred == Press::AwaitingSource &&
+      !view.shell_export->outside) {
+    auto& gesture = *view.shell_export;
+    const auto hit = transfers_.ShellExportSource(remote, gesture.id);
+    if (hit == shell_drag::SourceHit::Files) {
+      gesture.deferred = Press::AwaitingRelease;
+    } else if (hit == shell_drag::SourceHit::NoFiles) {
+      const auto motion = gesture.last_motion;
+      ForwardSecondaryPress(view, false);
+      transfers_.FinishShellDrag(remote, gesture.id, {}, false);
+      view.shell_drop->CancelExport();
+      view.shell_export.reset();
+      if (motion && controlled_remote_id_ == remote && ui_->pressed_mouse_buttons.count(2)) {
+        SendPointerInput(0, 3, motion->x, motion->y);
+      }
+    }
+  }
+  if (view.shell_install_attempted) return;
+  auto& window = view.window->window();
+#if defined(__APPLE__)
+  void* handle = window.appkit_view();
+#else
+  void* handle = window.win32_hwnd();
+#endif
+  if (!handle) return;
+  view.shell_install_attempted = true;
+  const auto target_point = [&view](float x, float y) -> std::optional<VideoPoint> {
+    const auto& props = view.session;
+    const auto& stream = view.window;
+    y -= stream->get_video_area_top();
+    if (!view.Visible() || !props->connection_established_ || props->closing_ ||
+        !props->control_mouse_ || props->watch_only_ || props->view_only_locked_ ||
+        !stream->get_has_frame() || stream->get_fullscreen_transitioning() ||
+        stream->get_game_mouse_active() || stream->invoke_is_local_control_area(x, y))
+      return std::nullopt;
+    std::lock_guard lock(props->video_frame_mutex_);
+    const auto rect = VideoContentRect::Fit(stream->get_video_area_width(), stream->get_video_area_height(),
+                                          props->video_width_, props->video_height_);
+    return rect ? rect->Normalize(x, y) : std::nullopt;
+  };
+  view.shell_drop = shell_drag::InstallDropTarget(handle, {
+      [target_point](float x, float y) { return target_point(x, y).has_value(); },
+      [this, &view, target_point](std::vector<std::string> paths, float x, float y, shell_drag::Operation op) {
+        const auto point = target_point(x, y);
+        if (!point || paths.empty() || op == shell_drag::Operation::Cancel) return;
+        if (!transfers_.ShellDragSupported(view.session->remote_id_)) {
+          if (op == shell_drag::Operation::Copy) {
+            for (const auto& path : paths)
+              transfers_.ProcessSelectedFile(path, view.session, view.session->file_label_, view.session->remote_id_);
+          }
+          return;
+        }
+        if (!transfers_.DropLocalFiles(view.session->remote_id_, paths, view.session->selected_display_,
+                                      point->x, point->y, op == shell_drag::Operation::Move)) {
+          view.window->invoke_report_shell_drop_error(UiText(localization::Literal(
+              "文件传输未完成。", localization_language_index_)));
+        }
+      }, localization_language_index_ == 0 || localization_language_index_ == 3,
+      [this, &view] { return transfers_.ShellDragSupported(view.session->remote_id_); }});
+  if (!view.shell_drop) LOG_WARN("Could not register the stream as a native file drop target");
+}
+
+void GuiApplication::BeginShellExport(StreamView& view) {
+  auto& gesture = *view.shell_export;
+  if (gesture.requested) return;
+  gesture.requested = true;
+  gesture.id = transfers_.BeginShellDrag(view.session->remote_id_, gesture.display,
+                                        gesture.origin.x, gesture.origin.y, gesture.secondary);
+}
+
+void GuiApplication::ForwardSecondaryPress(StreamView& view, bool complete_click) {
+  auto& gesture = *view.shell_export;
+  using Press = StreamView::ExportGesture::SecondaryPress;
+  if (gesture.deferred == Press::None) return;
+  gesture.deferred = Press::None;
+  const auto& session = view.session;
+  if (gesture.outside || controlled_remote_id_ != session->remote_id_ ||
+      !ui_->gallery_control_id.empty() || !session->control_mouse_ || session->closing_ ||
+      session->watch_only_ || session->view_only_locked_ || session->selected_display_ != gesture.display) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::mouse;
+  action.m.x = ui_->pointer_x = gesture.origin.x;
+  action.m.y = ui_->pointer_y = gesture.origin.y;
+  action.m.position = view.relative_input ? MousePosition::current : MousePosition::absolute;
+  action.m.flag = MouseFlag::right_down;
+  SendRemoteInput(action);
+  if (complete_click) {
+    action.m.flag = MouseFlag::right_up;
+    SendRemoteInput(action);
+  } else {
+    ui_->pressed_mouse_buttons.insert(2);
+  }
+}
+
+void GuiApplication::ArmShellExport(StreamView& view, VideoPoint source, bool secondary) {
+  if (view.shell_export && view.shell_export->id)
+    transfers_.FinishShellDrag(view.session->remote_id_, view.shell_export->id, {}, false);
+  view.shell_drop->CancelExport();
+  view.shell_export = StreamView::ExportGesture{source, view.session->selected_display_, secondary};
+  // Sending the press first lets Finder open a context menu over the file.
+  if (secondary) {
+    BeginShellExport(view);
+    if (view.shell_export->id)
+      view.shell_export->deferred = StreamView::ExportGesture::SecondaryPress::AwaitingSource;
+  }
+  view.shell_drop->ArmExport(secondary, [this, &view] {
+    if (!view.shell_export) return;
+    view.shell_export->outside = true;
+    if (controlled_remote_id_ != view.session->remote_id_ || !ui_->gallery_control_id.empty() ||
+        !view.session->control_mouse_) return;
+    BeginShellExport(view);
+    // Cancel the drag in the remote file manager before releasing its button.
+    // A plain button-up could otherwise move the file within the remote folder.
+    if (!ui_->pressed_mouse_buttons.empty()) {
+      if (transfers_.ShellExportSource(view.session->remote_id_, view.shell_export->id) ==
+          shell_drag::SourceHit::Files) {
+        keyboard_.SendWindowKey(0x1b, true, false);
+        keyboard_.SendWindowKey(0x1b, false, false);
+      }
+      ReleasePressedInput(true);
+    }
+  }, [this, &view](std::string directory, shell_drag::Operation op) {
+    if (!view.shell_export) return;
+    if (op == shell_drag::Operation::ReleasedInside) ForwardSecondaryPress(view, true);
+    const auto gesture = *view.shell_export;
+    view.shell_export.reset();
+    if (!gesture.id) return;
+    if (!gesture.outside || op == shell_drag::Operation::Cancel ||
+        view.session->selected_display_ != gesture.display || !view.session->control_mouse_ ||
+        view.session->closing_ || view.session->watch_only_ || view.session->view_only_locked_)
+      directory.clear();
+    if (gesture.outside) LOG_INFO("File drag released: operation={}, local_folder={}",
+        static_cast<int>(op), !directory.empty());
+    transfers_.FinishShellDrag(view.session->remote_id_, gesture.id, std::move(directory),
+                               gesture.secondary && op == shell_drag::Operation::Move);
+  });
+}
+#endif
+
 void GuiApplication::SyncStreamWindow(StreamView& view) {
   auto& stream = view.window;
   const auto& props = view.session;
+#if defined(__APPLE__) || defined(_WIN32)
+  SyncShellDropTarget(view);
+#endif
   const auto name = SessionDisplayName(props->remote_id_);
   auto title = std::string(platform::kMachineAppName) + " — " + (name.empty() ? view.endpoint : name + " (" + view.endpoint + ")");
   if (view.endpoint_window_number > 1) title += " #" + std::to_string(view.endpoint_window_number);
@@ -4675,7 +5009,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       stream->set_bitrate_cap_index(
           BitrateCapPreset::IndexForBps(tiers, props->video_bitrate_cap_bps_.load()));
     }
-    stream->set_host_lock_on_disconnect(config_center_->IsLockOnDisconnect());
     stream->set_force_relay_enabled(config_center_->IsForceRelay());
     stream->set_host_mute_supported(
         props->control_mouse_ && status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
@@ -5745,15 +6078,6 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
         localization::Literal("无法保存 IP 连接设置，请重试。", localization_language_index_)));
     return false;
   }
-#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
-  if (config_center_->SetLockOnDisconnect(main->get_lock_on_disconnect_enabled()) != 0) {
-    if (wall_changed && !ui_->gallery.Save(ui_->gallery_path))
-      LOG_ERROR("Failed to restore DeskHub settings after lock preference save failure");
-    main->set_settings_save_error(UiText(
-        localization::Literal("无法保存断开后锁屏设置，请重试。", localization_language_index_)));
-    return false;
-  }
-#endif
   if (config_center_->SetPrivacyLocalUnlock(main->get_privacy_local_unlock_allowed()) != 0) {
     if (wall_changed) ui_->gallery.Save(ui_->gallery_path);
     main->set_settings_save_error(UiText(
@@ -6023,12 +6347,8 @@ void GuiApplication::ProcessLanConnectLaunchOption() {
   const std::string endpoint = Trim(options.lan_endpoint);
   // Validate with the same parser the UI dialog uses. Malformed input lands
   // in the same error surface instead of reaching the transport.
-  std::string address;
-  unsigned port = 0;
   try {
-    const auto parsed = lan::ParseEndpoint(endpoint, 52888);
-    address = parsed.first;
-    port = parsed.second;
+    lan::ParseEndpoint(endpoint, 52888);
   } catch (const std::exception& error) {
     LOG_WARN("--lan-connect rejected: {}", error.what());
     ui_->main->set_connection_input_error(UiText(error.what()));
@@ -6041,14 +6361,13 @@ void GuiApplication::ProcessLanConnectLaunchOption() {
     return;
   }
   // The password never travels through argv. With FARLINK_LAN_PASSWORD set,
-  // connect through the exact runtime entry the UI password dialog uses.
+  // enter the same dialog state machine a typed password uses, so a failure
+  // exposes the same Retry/Cancel lane and retry keeps the launch mode.
   const char* password = std::getenv("FARLINK_LAN_PASSWORD");
   if (password && password[0] != '\0') {
     LOG_INFO("--lan-connect {} (view-only={})", endpoint, options.view_only);
-    ConnectLan(address, port, std::string(password), false);
-    if (!lan_error_.empty()) LOG_WARN("--lan-connect {} failed: {}", endpoint, lan_error_);
-    ui_->main->set_lan_connecting(lan_connecting_ != nullptr);
-    ui_->main->set_lan_message(UiText(lan_error_));
+    ui_->main->invoke_request_lan_connection_credential(
+        UiText(endpoint), UiText(password), slint::SharedString{});
     return;
   }
   // Without a password, open the ordinary dialog with the endpoint filled
@@ -6273,8 +6592,29 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
     ReleaseControl();
     return;
   }
-  if (kind == 2 && !ui_->pressed_mouse_buttons.count(button)) return;
   auto* view = ui_->gallery_control_id.empty() ? FindStreamView(props->remote_id_) : nullptr;
+#if defined(__APPLE__) || defined(_WIN32)
+  using Press = StreamView::ExportGesture::SecondaryPress;
+  if (view && view->shell_export && view->shell_export->outside) return;
+  if (view && view->shell_export && view->shell_export->deferred != Press::None) {
+    if (kind == 3) {
+      if (view->shell_export->deferred == Press::AwaitingSource) {
+        view->shell_export->last_motion = VideoPoint{x, y};
+      }
+      return;
+    }
+    if (kind == 1 && button != 2) ForwardSecondaryPress(*view, false);
+  }
+#endif
+  if (kind == 2 && !ui_->pressed_mouse_buttons.count(button)) {
+#if defined(__APPLE__) || defined(_WIN32)
+    // Native mouse-up completes the click. Its callback can follow Slint's on Windows.
+    if (button == 2 && view && view->shell_export && view->shell_export->deferred == Press::AwaitingSource) {
+      view->shell_export->deferred = Press::AwaitingRelease;
+    }
+#endif
+    return;
+  }
   const bool relative = view && view->relative_input;
   VideoPoint delta{};
   auto point = MapRemotePointer(*props, x, y, &delta);
@@ -6282,6 +6622,23 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
     if (kind != 2) return;
     point = VideoPoint{ui_->pointer_x, ui_->pointer_y};
   }
+#if defined(__APPLE__) || defined(_WIN32)
+  if (view && view->shell_drop && !view->window->get_game_mouse_active()) {
+    if (kind == 1 && (button == 1 || button == 2) && ui_->pressed_mouse_buttons.empty() &&
+        transfers_.ShellDragSupported(props->remote_id_)) {
+      std::optional<VideoPoint> source = relative ? std::nullopt : point;
+      if (relative) {
+        std::lock_guard lock(props->remote_cursor_state_mutex_);
+        const auto& cursor = props->remote_cursor_state_;
+        if (props->remote_cursor_state_received_ && cursor.position_valid &&
+            cursor.display_id == props->selected_display_) source = VideoPoint{cursor.x, cursor.y};
+      }
+      if (source) ArmShellExport(*view, *source, button == 2);
+    } else if (kind == 3 && view->shell_export && !ui_->pressed_mouse_buttons.empty()) {
+      BeginShellExport(*view);
+    }
+  }
+#endif
 
   RemoteAction action{};
   action.type = ControlType::mouse;
@@ -6328,6 +6685,10 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
     props->input_encoder_.AddRelative(delta.x, delta.y);
   }
 
+#if defined(__APPLE__) || defined(_WIN32)
+  if (kind == 1 && button == 2 && view && view->shell_export && view->shell_export->deferred != Press::None)
+    return;
+#endif
   if (kind == 1) ui_->pressed_mouse_buttons.insert(button);
   if (kind == 2) ui_->pressed_mouse_buttons.erase(button);
   ui_->pointer_x = point->x;
@@ -7092,6 +7453,9 @@ void GuiApplication::ReleasePressedInput(bool preserve_local_ui) {
   }
   ui_->pressed_mouse_buttons.clear();
   if (auto* view = FindStreamView(controlled_remote_id_); view && ui_->gallery_control_id.empty()) {
+#if defined(__APPLE__) || defined(_WIN32)
+    if (view->shell_export) view->shell_export->deferred = StreamView::ExportGesture::SecondaryPress::None;
+#endif
     if (preserve_local_ui) view->window->invoke_reset_pressed_input();
     else view->window->invoke_reset_input_state();
   }
@@ -8555,7 +8919,6 @@ void GuiApplication::Cleanup() {
   keyboard_.ReleaseAllRemotePressedKeys("application_exit");
   devices_.DestroyDevices();
   privacy_.Shutdown();
-  HandleScreenLock();
   devices_.DestroyFactories();
   CloseAllRemoteSessions();
   WaitForSessionCleanup();

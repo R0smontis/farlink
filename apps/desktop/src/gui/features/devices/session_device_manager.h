@@ -23,6 +23,7 @@
 #include "common/screen_lock_monitor.h"
 #include "device_controller.h"
 #include "display_info.h"
+#include "platform/shell_file_drag.h"
 #include "features/input/captured_keyboard_queue.h"
 #include "features/input/captured_mouse_queue.h"
 #include "features/input/remote_mouse_buttons.h"
@@ -140,6 +141,7 @@ public:
   // tick while transport threads build host information and map mouse input
   // from it, so callers get a copy taken under the lock.
   std::vector<DisplayInfo> display_info_list() const;
+  shell_drag::DisplayBounds DisplayBoundsAt(int index) const;
   // The same snapshot in the wire's host information form.
   std::vector<HostDisplay> host_display_list() const;
 

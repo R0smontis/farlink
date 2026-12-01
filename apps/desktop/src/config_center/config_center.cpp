@@ -221,6 +221,10 @@ int ConfigCenter::Load() {
       ini_->Delete(section_, "enable_desktop_quality_optimization");
   persist_config_migration |=
       ini_->Delete(section_, "enable_minimize_to_tray");
+  // Automatic screen lock on disconnect was removed. Drop the legacy key on
+  // load so a stored `true` is ignored and cannot survive the next rewrite.
+  persist_config_migration |=
+      ini_->Delete(section_, "lock_on_disconnect");
   silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
   prefer_fast_lan_route_ = ini_->GetBoolValue(section_, "prefer_fast_lan_route", true);
   discover_paired_shortcuts_.store(ini_->GetBoolValue(section_, "discover_paired_shortcuts", true));
@@ -360,8 +364,6 @@ int ConfigCenter::Load() {
     privacy_cover_style_.store(static_cast<int>(loaded));
     privacy_black_screen_.store(loaded == PrivacyCoverStyle::kBlack);
   }
-  lock_on_disconnect_.store(
-      ini_->GetBoolValue(section_, "lock_on_disconnect", true));
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
@@ -679,7 +681,6 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "privacy_cover_style",
                 PrivacyCoverStyleToString(
                     static_cast<PrivacyCoverStyle>(privacy_cover_style_.load())));
-  ini_->SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
@@ -738,7 +739,6 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   host.SetBoolValue(section_, "nvenc_single_pass", realtime_rc);
   host.SetLongValue(section_, "video_encode_format", static_cast<long>(video_encode_format_));
   host.SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
-  host.SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
   host.SetBoolValue(section_, "enable_privacy_screen", false);
   host.SetBoolValue(section_, "save_remote_previews", false);
   host.SetBoolValue(section_, "enable_ip_direct", false);
@@ -767,7 +767,6 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
       section_, "disable_receiver_padding_probing",
       kDefaultDisableReceiverPaddingProbing);
   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
-  const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", true);
   MiniRtcSignalServerAddress address{};
   if (!IsValidTurnModeValue(turn) || codec < 0 || codec > static_cast<long>(VIDEO_ENCODE_FORMAT::H265) ||
       (self_hosted && (port < 1 || port > 65535 ||
@@ -780,8 +779,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
                    {"relay_start_bitrate_bps", std::to_string(relay_bps)},
                    {"disable_receiver_padding_probing",
                     disable_receiver_padding_probing ? "true" : "false"},
-                   {"trusted_devices_only", trusted ? "true" : "false"},
-                   {"lock_on_disconnect", lock ? "true" : "false"}}) != 0) return -1;
+                   {"trusted_devices_only", trusted ? "true" : "false"}}) != 0) return -1;
   enable_self_hosted_ = self_hosted;
   signal_server_host_ = server;
   signal_server_port_ = static_cast<int>(port);
@@ -792,7 +790,6 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
   desktop_realtime_rate_control_.store(realtime_rc);
   video_encode_format_ = static_cast<VIDEO_ENCODE_FORMAT>(codec);
   trusted_devices_only_.store(trusted);
-  lock_on_disconnect_.store(lock);
   return 0;
 }
 
@@ -1141,17 +1138,6 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
   return 0;
 }
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
-
-int ConfigCenter::SetLockOnDisconnect(bool enabled) {
-  if (StoreValues({{"lock_on_disconnect", enabled ? "true" : "false"}}) != 0)
-    return -1;
-  lock_on_disconnect_.store(enabled);
-  return 0;
-}
-
-bool ConfigCenter::IsLockOnDisconnect() const {
-  return lock_on_disconnect_.load();
-}
 
 int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
   if (StoreValues({{"save_remote_previews", enabled ? "true" : "false"}}) != 0) {

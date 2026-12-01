@@ -2,7 +2,7 @@
 
 **Farlink** is a modified version of **CrossDesk** (<https://github.com/kunkundi/crossdesk>),
 forked at upstream base commit `0551055` (`[fix] migrate legacy autostart settings on upgrade, refs #242`).
-Fork modification date range: **2026-11-25 – 2026-11-29**.
+Fork modification date range: **2026-11-25 – 2026-11-30**.
 
 This file is the prominent notice of modification required by the GNU General Public
 License v3 §5(a) (and, for the bundled `deps/submodules/minirtc`, the GNU Lesser General
@@ -19,6 +19,7 @@ The bundled media library `deps/submodules/minirtc` is itself a modified version
 - Release notes live on GitHub. The clients no longer download an announcement catalog or open a release bulletin after installation.
 - IP mode now shows saved device cards below Recent Connections. The discovered hostnames and addresses beside the heading have been removed.
 - Saved IP connections compare the saved endpoint with a discovered physical route after checking the candidate's TLS certificate. Advanced settings can disable this comparison or set the Device ID connection policy. A manually entered IP is used as supplied.
+- Desktop connection failures offer Retry and Cancel. Password prompts are reserved for authentication.
 - Paired desktop peers can exchange quick-connect entries through an authenticated session. Each device can disable discovery. A shortcut still requires the target's usual credentials.
 - Windows setup installs under `%LOCALAPPDATA%\Programs\Farlink` with a stable Inno Setup AppId, a Start menu shortcut, an optional desktop shortcut and a current-user uninstall entry. Upgrades and uninstall preserve `data`, `logs` and older versioned folders. Service registration and driver installation are separate steps.
 
@@ -29,6 +30,9 @@ The bundled media library `deps/submodules/minirtc` is itself a modified version
 - Advanced settings store the initial network-overlay visibility, named layouts, stall compensation and default pointer and bitrate modes. Login starts can keep the main window in the tray. Interactive launches show the window.
 - With stall compensation enabled, interactive desktop sessions on a capable host also reduce the encoded long edge to 1920 then 1280 pixels after sustained video loss. Fifteen healthy reports restore one step. The desktop keeps its display mode.
 - The watch button in the session title bar and beside the fullscreen control switches input mode without reconnecting. The network overlay shows the negotiated direct or relayed connection mode.
+- Disconnecting no longer locks the host desktop. Manual lock commands and operating-system policies are unchanged.
+- In overlay edit mode, drag the body to move or drag any edge or corner to resize while keeping the opposite edge fixed. Mouse-mode values and submenu arrows have separate space.
+- On compatible Windows and macOS desktops, drag files between the stream window and Explorer or Finder. A regular drag copies. A secondary drag offers Copy, Move and Cancel. The sender waits for the selected files to arrive before moving the originals.
 - Windows DXGI and WGC capture FP16 scRGB on supported HDR displays and convert to SDR before cursor composition and encoding. The conversion uses the SDR white level of the selected monitor.
 
 ## Stream scheduling and statistics

@@ -555,7 +555,6 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
         runtime->preview_subscriptions_.Remove(remote_id);
-        runtime->disconnect_lock_.Connected(remote_id);
         // Local privacy requires explicit desktop capability. Host info may
         // arrive before Connected; consume that saved capability here.
         const bool automatic_enable = runtime->privacy_sessions_.Connected(
@@ -756,6 +755,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // sessions whose hosts teleported the cursor or dropped motion.
 #if defined(__APPLE__) || defined(_WIN32)
   action.i.supports_relative_mouse = true;
+  action.i.supports_shell_file_drag = UserSessionFeaturesAvailable();
 #else
   action.i.supports_relative_mouse = false;
 #endif

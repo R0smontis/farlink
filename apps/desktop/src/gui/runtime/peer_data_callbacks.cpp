@@ -88,6 +88,20 @@ void LogSecureDesktopInputBlocked(uint32_t *last_tick, const char *side,
 
 } // namespace
 
+bool GuiRuntime::ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
+                                     shell_drag::Point& point) {
+  if (unattended_host_ || devices_.IsHostScreenLocked() || display < 0) return false;
+#ifdef _WIN32
+  if (!IsCurrentSessionUserDesktopActive()) return false;
+  if (managed_host_frontend_ && remote.rfind("lan/", 0) != 0) {
+    std::lock_guard lock(local_host_state_mutex_);
+    return mirrored_controllers_.count(remote) && display == mirrored_drag_display_ &&
+           mirrored_drag_bounds_.Resolve(x, y, point);
+  }
+#endif
+  return display == selected_display_.load() && devices_.DisplayBoundsAt(display).Resolve(x, y, point);
+}
+
 bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
                                       const char* label, size_t label_size) {
   if (!direct_bound_) return false;
@@ -592,6 +606,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (source_id == runtime->control_data_label_ || source_id == kWebControlStream) {
       runtime->transfers_.SetBrowserSupport(handler, remote_id,
           remote_action.i.supports_file_browser);
+      runtime->transfers_.SetShellDragSupport(handler, remote_id,
+          remote_action.i.supports_shell_file_drag);
       runtime->clipboard_.SetFileSupport(remote_id, handler,
           remote_action.i.supports_file_clipboard && remote_action.i.file_clipboard_version == 2);
       runtime->clipboard_.SetImageSupport(remote_id, handler,

@@ -280,11 +280,14 @@ int main() {
     crossdesk::RemoteAction capable = crossdesk::MakeHostInformation(
         "Host", {}, true, "1.5.3-20260928");
     capable.i.supports_relative_mouse = true;
+    capable.i.supports_shell_file_drag = true;
     const auto capable_json = capable.to_json();
     crossdesk::RemoteAction parsed_capable{};
     ok &= Expect(parsed_capable.from_json(capable_json) &&
                      parsed_capable.i.supports_relative_mouse,
                  "supports_relative_mouse must survive a JSON round trip");
+    ok &= Expect(parsed_capable.i.supports_shell_file_drag,
+                 "compatible peers must negotiate shell drag independently of the file browser");
     crossdesk::FreeRemoteAction(parsed_capable);
     crossdesk::FreeRemoteAction(capable);
     ok &= Expect(capable_json.find("supports_relative_mouse") != std::string::npos,
@@ -296,6 +299,8 @@ int main() {
                      "\"display_num\":0,\"displays\":[]}}") &&
                      !legacy_host.i.supports_relative_mouse,
                  "host info without the capability must default to unsupported");
+    ok &= Expect(!legacy_host.i.supports_shell_file_drag,
+                 "legacy peers must not start a native shell drag");
     crossdesk::FreeRemoteAction(legacy_host);
   }
 

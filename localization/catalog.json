@@ -12,6 +12,78 @@
     "pt-BR"
   ],
   "strings": {
+    "请将文件放到访达或资源管理器中的文件夹。": {
+      "zh-Hans": "请将文件放到访达或资源管理器中的文件夹。",
+      "en": "Drop the files into a folder in Finder or File Explorer.",
+      "ru": "Перетащите файлы в папку Finder или Проводника.",
+      "zh-Hant": "請將檔案放到 Finder 或檔案總管的資料夾。",
+      "ja": "Finder またはエクスプローラーのフォルダーにドロップしてください。",
+      "ko": "Finder 또는 파일 탐색기의 폴더에 놓으세요.",
+      "de": "Dateien in einem Ordner im Finder oder Explorer ablegen.",
+      "fr": "Déposez les fichiers dans un dossier du Finder ou de l’Explorateur.",
+      "es": "Suelta los archivos en una carpeta del Finder o del Explorador.",
+      "pt-BR": "Solte os arquivos em uma pasta do Finder ou do Explorador."
+    },
+    "文件已复制，源文件仍在原处。": {
+      "zh-Hans": "文件已复制，源文件仍在原处。",
+      "en": "Files copied. The source files were kept.",
+      "ru": "Файлы скопированы. Исходные файлы сохранены.",
+      "zh-Hant": "檔案已複製，來源檔案仍在原處。",
+      "ja": "コピーしました。元のファイルは元の場所に残っています。",
+      "ko": "복사했습니다. 원본 파일은 그대로 유지됩니다.",
+      "de": "Dateien kopiert. Die Originale wurden beibehalten.",
+      "fr": "Fichiers copiés. Les originaux ont été conservés.",
+      "es": "Archivos copiados. Se conservaron los originales.",
+      "pt-BR": "Arquivos copiados. Os originais foram mantidos."
+    },
+    "文件传输未完成。": {
+      "zh-Hans": "文件传输未完成。",
+      "en": "File transfer did not finish.",
+      "ru": "Передача файлов не завершена.",
+      "zh-Hant": "檔案傳輸未完成。",
+      "ja": "ファイル転送が完了しませんでした。",
+      "ko": "파일 전송이 완료되지 않았습니다.",
+      "de": "Dateiübertragung nicht abgeschlossen.",
+      "fr": "Le transfert de fichiers n’a pas abouti.",
+      "es": "La transferencia de archivos no se completó.",
+      "pt-BR": "A transferência de arquivos não foi concluída."
+    },
+    "其他文件正在传输，请稍后重试。": {
+      "zh-Hans": "其他文件正在传输，请稍后重试。",
+      "en": "Other transfers are in progress. Try again shortly.",
+      "ru": "Идут другие передачи. Повторите попытку позже.",
+      "zh-Hant": "其他檔案正在傳輸，請稍後再試。",
+      "ja": "他のファイルを転送中です。しばらくしてからやり直してください。",
+      "ko": "다른 파일을 전송 중입니다. 잠시 후 다시 시도하세요.",
+      "de": "Andere Übertragungen laufen. Versuchen Sie es gleich noch einmal.",
+      "fr": "D’autres transferts sont en cours. Réessayez dans un instant.",
+      "es": "Hay otras transferencias en curso. Vuelve a intentarlo en un momento.",
+      "pt-BR": "Há outras transferências em andamento. Tente novamente em instantes."
+    },
+    "文件传输超时。": {
+      "zh-Hans": "文件传输超时。",
+      "en": "File transfer timed out.",
+      "ru": "Время передачи файлов истекло.",
+      "zh-Hant": "檔案傳輸逾時。",
+      "ja": "ファイル転送がタイムアウトしました。",
+      "ko": "파일 전송 시간이 초과되었습니다.",
+      "de": "Zeitüberschreitung bei der Dateiübertragung.",
+      "fr": "Le délai de transfert des fichiers est dépassé.",
+      "es": "Se agotó el tiempo de transferencia.",
+      "pt-BR": "O tempo de transferência dos arquivos se esgotou."
+    },
+    "未收到移动结果，请检查两端的文件夹。": {
+      "zh-Hans": "未收到移动结果，请检查两端的文件夹。",
+      "en": "Move status unknown. Check both folders.",
+      "ru": "Результат перемещения неизвестен. Проверьте обе папки.",
+      "zh-Hant": "未收到移動結果，請檢查兩端的資料夾。",
+      "ja": "移動結果を確認できません。両方のフォルダーを確認してください。",
+      "ko": "이동 결과를 확인할 수 없습니다. 양쪽 폴더를 확인하세요.",
+      "de": "Ergebnis des Verschiebens unbekannt. Prüfen Sie beide Ordner.",
+      "fr": "Le résultat du déplacement est inconnu. Vérifiez les deux dossiers.",
+      "es": "Se desconoce el resultado del movimiento. Comprueba ambas carpetas.",
+      "pt-BR": "O resultado da movimentação é desconhecido. Confira ambas as pastas."
+    },
     "高级设置": {
       "zh-Hans": "高级设置",
       "en": "Advanced",
@@ -5064,18 +5136,6 @@
       "es": "No se puede guardar el registro de recuperación de contraseña; no se envió ningún cambio. Consulta el registro.",
       "pt-BR": "Não foi possível salvar o registro de recuperação de senha; nenhuma alteração enviada. Verifique o registro."
     },
-    "无法保存断开后锁屏设置，请重试。": {
-      "zh-Hans": "无法保存断开后锁屏设置，请重试。",
-      "en": "Could not save lock-on-disconnect settings. Try again.",
-      "ru": "Не удалось сохранить настройку блокировки при отключении. Повторите попытку.",
-      "zh-Hant": "無法儲存斷開後鎖屏設定，請重試。",
-      "ja": "切断時ロック設定を保存できませんでした。もう一度やり直してください。",
-      "ko": "연결 해제 시 잠금 설정을 저장할 수 없습니다. 다시 시도해 보세요.",
-      "de": "Lock-on-Disconnect-Einstellungen konnten nicht gespeichert werden. Versuchen Sie es erneut.",
-      "fr": "Impossible d'enregistrer les paramètres de verrouillage à la déconnexion. Essayer à nouveau.",
-      "es": "No se pudo guardar la configuración de bloqueo al desconectar. Intentar otra vez.",
-      "pt-BR": "Não foi possível salvar as configurações de bloqueio ao desconectar. Tente novamente."
-    },
     "无法保存本地阅读状态，请重试。": {
       "zh-Hans": "无法保存本地阅读状态，请重试。",
       "en": "Unable to save reading status locally. Please try again.",
@@ -5567,18 +5627,6 @@
       "fr": "Notes de version",
       "es": "Notas de la versión",
       "pt-BR": "Notas de lançamento"
-    },
-    "最后一个远程控制端断开后，自动锁定本机。": {
-      "zh-Hans": "最后一个远程控制端断开后，自动锁定本机。",
-      "en": "Lock this device when the last remote controller disconnects.",
-      "ru": "Блокировать это устройство после отключения последнего управляющего клиента.",
-      "zh-Hant": "最後一個遠端控制端斷開後，自動鎖定本機。",
-      "ja": "最後の送信機が切断されたときに、このデバイスをロックします。",
-      "ko": "마지막 리모컨의 연결이 끊어지면 이 장치를 잠급니다.",
-      "de": "Sperren Sie dieses Gerät, wenn die letzte Fernbedienung getrennt wird.",
-      "fr": "Verrouillez cet appareil lorsque la dernière télécommande se déconnecte.",
-      "es": "Bloquee este dispositivo cuando se desconecte el último control remoto.",
-      "pt-BR": "Bloqueie este dispositivo quando o último controle remoto for desconectado."
     },
     "最大化": {
       "zh-Hans": "最大化",
@@ -9396,18 +9444,6 @@
       "pt-BR": "Solicitação de conexão",
       "ru": "Запрос на подключение"
     },
-    "连接断开后锁屏": {
-      "zh-Hans": "连接断开后锁屏",
-      "en": "Lock screen on disconnect",
-      "ru": "Блокировка при отключении",
-      "zh-Hant": "連線斷開後鎖屏",
-      "ja": "切断時のロック画面",
-      "ko": "연결 해제 시 잠금 화면",
-      "de": "Bildschirm beim Trennen sperren",
-      "fr": "Écran de verrouillage à la déconnexion",
-      "es": "Pantalla de bloqueo al desconectar",
-      "pt-BR": "Bloquear tela ao desconectar"
-    },
     "连接方式": {
       "zh-Hans": "连接方式",
       "en": "Connection method",
@@ -12650,7 +12686,6 @@
     "enable_autostart": "开机自启",
     "enable_daemon": "启用守护进程",
     "privacy_on_connect": "被连接时开启隐私屏",
-    "lock_on_disconnect": "连接断开后锁屏",
     "takes_effect_after_restart": "重启后生效",
     "select_file": "选择文件发送",
     "file_transfer_progress": "文件传输进度",
@@ -12873,7 +12908,7 @@
     "编辑",
     "关闭 IP 连接将隐藏模式按钮，并断开 IP 连接会话。",
     "隐私保护",
-    "最后一个远程控制端断开后，自动锁定本机。",
+    "",
     "本地存储",
     "启动与后台",
     "设置开机自启动",
@@ -12977,6 +13012,12 @@
   ],
   "platforms": {
     "desktop": [
+      "请将文件放到访达或资源管理器中的文件夹。",
+      "文件已复制，源文件仍在原处。",
+      "文件传输未完成。",
+      "其他文件正在传输，请稍后重试。",
+      "文件传输超时。",
+      "未收到移动结果，请检查两端的文件夹。",
       "高级设置",
       "重连时自动选择较快路径",
       "自动发现已配对设备的快捷连接",
@@ -13221,7 +13262,6 @@
       "无法使用此端口，",
       "无法保存 IP 连接设置，请重试。",
       "无法保存密码修改记录，未提交修改。请检查日志。",
-      "无法保存断开后锁屏设置，请重试。",
       "无法保存本地阅读状态，请重试。",
       "无法保存连接模式，下次启动可能不会恢复当前模式。",
       "无法保存隐私屏解锁设置，请重试。",
@@ -13248,7 +13288,6 @@
       "更新",
       "更新内容",
       "更新日志",
-      "最后一个远程控制端断开后，自动锁定本机。",
       "最大化",
       "最小化",
       "有远程会话或密码修改正在进行，暂时不能更改连接设置。",
@@ -13433,7 +13472,6 @@
       "连接密码",
       "连接延时",
       "连接建立后可调整，需被控端支持。",
-      "连接断开后锁屏",
       "连接时自动开启隐私屏",
       "连接模式",
       "连接状态:",
@@ -13566,7 +13604,8 @@
       "唤醒包发送失败",
       "唤醒包已发送；设备上线后即可连接",
       "MAC 地址",
-      "MAC 地址无效"
+      "MAC 地址无效",
+      "重试"
     ],
     "android": [
       " · 已完成",

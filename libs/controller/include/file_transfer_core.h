@@ -46,6 +46,10 @@ struct ReceiveState {
   std::string name;
   uint64_t total = 0, received = 0;
   ReceiveStatus status = ReceiveStatus::Receiving;
+  // Final published path (UTF-8) for Completed; empty otherwise. The id/path
+  // pair lets adapters bind each received file to a gesture without guessing
+  // from a name that may collide within the same stream.
+  std::string path;
 };
 
 class Session {
@@ -247,7 +251,10 @@ class Session {
   };
   void NotifyReceive(uint32_t id, const Incoming& file, ReceiveStatus status) {
     if (receive_progress_)
-      receive_progress_({id, file.name, file.total, file.received, status});
+      receive_progress_({id, file.name, file.total, file.received, status,
+                         status == ReceiveStatus::Completed
+                             ? PathUtf8(file.path)
+                             : std::string{}});
   }
   FileTransferAck ReceiveLocked(const FileChunkView& chunk, size_t size, Clock::time_point now) {
     const auto& h = chunk.header;
@@ -405,6 +412,10 @@ class Session {
     if (next != file.ranges.end() && next->first == end) { end = next->second; file.ranges.erase(next); }
     file.ranges.emplace(start, end);
     return file.ranges.size() <= 1024;
+  }
+  static std::string PathUtf8(const std::filesystem::path& path) {
+    const auto value = path.u8string();
+    return {value.begin(), value.end()};
   }
   static std::filesystem::path NamePath(const std::string& name) {
 #if defined(__cpp_char8_t)

@@ -1231,6 +1231,13 @@ std::vector<DisplayInfo> SessionDeviceManager::display_info_list() const {
   return display_info_list_;
 }
 
+shell_drag::DisplayBounds SessionDeviceManager::DisplayBoundsAt(int index) const {
+  std::lock_guard lock(display_info_mutex_);
+  if (index < 0 || static_cast<size_t>(index) >= display_info_list_.size()) return {};
+  const auto& d = display_info_list_[index];
+  return {d.left, d.top, d.right, d.bottom};
+}
+
 std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
   std::lock_guard<std::mutex> lock(display_info_mutex_);
   std::vector<HostDisplay> displays;

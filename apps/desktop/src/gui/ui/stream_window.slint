@@ -158,6 +158,22 @@ component CcSectionTitle inherits Rectangle {
     }
 }
 
+component CcRowTrail inherits Rectangle {
+    in property <string> hint;
+    in property <bool> chevron;
+    width: hint-text.width + (root.chevron ? 28px : 10px);
+    hint-text := Text {
+        x: 0px; width: min(100px, self.preferred-width); height: parent.height;
+        text: root.hint; font-size: 11px; color: CcTheme.muted;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+    if root.chevron: Text {
+        x: parent.width - 20px; width: 14px; height: parent.height;
+        text: "›"; font-size: 15px; color: CcTheme.muted;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
 // Primary control-center menu row: 28px height, 14px left icon, 13px label,
 // right-aligned muted shortcut hint or subtle chevron.
 component CcMenuRow inherits Rectangle {
@@ -186,26 +202,16 @@ component CcMenuRow inherits Rectangle {
     }
     Text {
         x: 34px;
-        width: parent.width - 34px - (root.hint != "" ? 86px : (root.chevron ? 24px : 10px));
+        width: max(0px, trail.x - self.x - 4px);
         height: parent.height;
         text: root.label;
         font-size: 13px;
         color: !root.enabled ? CcTheme.muted : root.danger ? CcTheme.danger : CcTheme.text;
         vertical-alignment: center; overflow: elide;
     }
-    if root.hint != "": Text {
-        x: parent.width - 84px; width: 74px; height: parent.height;
-        text: root.hint;
-        font-size: 11px;
-        color: CcTheme.muted;
-        horizontal-alignment: right; vertical-alignment: center;
-    }
-    if root.chevron: Text {
-        x: parent.width - 20px; width: 14px; height: parent.height;
-        text: "›";
-        font-size: 15px;
-        color: CcTheme.muted;
-        horizontal-alignment: center; vertical-alignment: center;
+    trail := CcRowTrail {
+        x: parent.width - self.width; height: parent.height;
+        hint: root.hint; chevron: root.chevron;
     }
 
     touch := TouchArea {
@@ -252,25 +258,17 @@ component CcSubItem inherits Rectangle {
 
     Text {
         x: 26px; y: root.has-detail ? 6px : 0px;
-        width: parent.width - 26px - (root.hint != "" ? 82px : (root.chevron ? 22px : 10px));
+        width: max(0px, trail.x - self.x - 4px);
         height: root.has-detail ? 18px : parent.height;
         text: root.label;
         font-size: 13px;
         color: !root.enabled ? CcTheme.muted : CcTheme.text;
         vertical-alignment: center; overflow: elide;
     }
-    if root.hint != "": Text {
-        x: parent.width - 80px; y: root.has-detail ? 6px : 0px;
-        width: 70px; height: root.has-detail ? 18px : parent.height;
-        text: root.hint;
-        font-size: 11px; color: CcTheme.muted;
-        horizontal-alignment: right; vertical-alignment: center;
-    }
-    if root.chevron: Text {
-        x: parent.width - 20px; y: root.has-detail ? 6px : 0px;
-        width: 14px; height: root.has-detail ? 18px : parent.height;
-        text: "›"; font-size: 15px; color: CcTheme.muted;
-        horizontal-alignment: center; vertical-alignment: center;
+    trail := CcRowTrail {
+        x: parent.width - self.width; y: root.has-detail ? 6px : 0px;
+        height: root.has-detail ? 18px : parent.height;
+        hint: root.hint; chevron: root.chevron;
     }
     detail-text := Text {
         visible: root.has-detail;
@@ -450,6 +448,17 @@ export component StreamWindow inherits Window {
     changed service-warning => {
         if root.service-warning == "" { root.service-warning-expired = false; }
     }
+    private property <string> shell-drop-error;
+    public function report-shell-drop-error(message: string) {
+        root.shell-drop-error = message;
+        shell-error-timer.running = true;
+        shell-error-timer.restart();
+    }
+    shell-error-timer := Timer {
+        interval: 6s;
+        running: false;
+        triggered => { root.shell-drop-error = ""; self.running = false; }
+    }
     in property <bool> privacy-unlock-visible: false;
     in property <bool> privacy-can-lock: false;
     out property <bool> modal-visible: root.privacy-unlock-visible
@@ -581,8 +590,6 @@ export component StreamWindow inherits Window {
     callback toggle-host-mute(bool);
     in property <bool> true-color-enabled;
     callback toggle-true-color(bool);
-    in property <bool> host-lock-on-disconnect: false;
-    callback toggle-host-lock-on-disconnect(bool);
     in property <bool> force-relay-enabled: false;
     callback toggle-force-relay(bool);
     in property <bool> gap-compensation-enabled: true;
@@ -745,15 +752,10 @@ export component StreamWindow inherits Window {
         clamp(root.ball-y + (root.ball-size - root.watch-pill-height) / 2,
               12px, max(12px, video.height - root.watch-pill-height - 12px));
 
-    // Network overlay drag/resize state.
-    private property <bool> overlay-dragging: false;
-    private property <bool> overlay-resizing: false;
-    private property <length> overlay-drag-offset-x: 0px;
-    private property <length> overlay-drag-offset-y: 0px;
-    private property <length> overlay-resize-start-w: 136px;
-    private property <length> overlay-resize-start-h: 186px;
-    private property <length> overlay-resize-start-mx: 0px;
-    private property <length> overlay-resize-start-my: 0px;
+    private property <bool> overlay-grabbed: false;
+    private property <length> overlay-min-width: 88px;
+    private property <length> overlay-min-height: 36px;
+    private property <length> overlay-max-size: 460px;
     // The persisted size is the user's choice; the rendered size additionally
     // fits the live video area so shrinking the window can never leave the
     // card hanging off-screen. Position and drag/resize math all use the
@@ -801,10 +803,10 @@ export component StreamWindow inherits Window {
         root.overlay-y-ratio = root.overlay-ratio-y(clamp(old-y, 4px, root.overlay-max-y));
     }
     changed overlay-editable => {
-        if !root.overlay-editable {
-            root.overlay-dragging = false;
-            root.overlay-resizing = false;
-        }
+        if !root.overlay-editable { root.overlay-grabbed = false; }
+    }
+    changed stats-visible => {
+        if !root.stats-visible { root.overlay-grabbed = false; }
     }
 
     in property <bool> file-transfer-visible: false;
@@ -996,6 +998,7 @@ export component StreamWindow inherits Window {
             root.cancel-remote-pointer();
             root.ball-drag-pending = false;
             root.ball-dragging = false;
+            root.overlay-grabbed = false;
         }
     }
     changed mouse-control-enabled => {
@@ -1055,7 +1058,7 @@ export component StreamWindow inherits Window {
         // mid drag/resize, so native events keep routing to the drag). When
         // locked it must not swallow video gestures.
         let over-overlay = root.stats-visible
-            && (root.overlay-dragging || root.overlay-resizing
+            && (root.overlay-grabbed
                 || (root.overlay-editable
                     && pointer-x >= root.overlay-x
                     && pointer-x <= root.overlay-x + root.overlay-render-width
@@ -1382,10 +1385,8 @@ export component StreamWindow inherits Window {
                 }
 
                 // =============================================================
-                // Network status overlay: draggable, resizable (bottom-right handle),
-                // customizable font size, opacity, layout, and fields.
-                // Default visual matches Image #8 (136x186, #787878 at opacity,
-                // Menlo 11px white monospace lines, 8px radius).
+                // Locked cards pass input through. In edit mode one pointer owner
+                // handles the body, all four borders and their intersections.
                 // =============================================================
                 if root.stats-visible: network-card := Rectangle {
                     x: root.overlay-x;
@@ -1400,32 +1401,6 @@ export component StreamWindow inherits Window {
                     clip: true;
                     z: 9;
 
-                    overlay-drag-touch := TouchArea {
-                        enabled: root.overlay-editable;
-                        mouse-cursor: !root.overlay-editable ? MouseCursor.default
-                            : root.overlay-dragging ? MouseCursor.grabbing : MouseCursor.grab;
-                        pointer-event(event) => {
-                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                root.overlay-dragging = true;
-                                root.overlay-drag-offset-x = self.mouse-x;
-                                root.overlay-drag-offset-y = self.mouse-y;
-                            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
-                                if root.overlay-dragging {
-                                    root.overlay-dragging = false;
-                                    root.save-network-overlay-config();
-                                }
-                            }
-                        }
-                        moved => {
-                            if root.overlay-dragging {
-                                root.move-overlay-to(
-                                    network-card.x + self.mouse-x - root.overlay-drag-offset-x,
-                                    network-card.y + self.mouse-y - root.overlay-drag-offset-y);
-                            }
-                        }
-                        scroll-event(event) => { accept }
-                    }
-
                     Text {
                         x: 10px; y: 8px;
                         width: parent.width - 20px;
@@ -1438,49 +1413,78 @@ export component StreamWindow inherits Window {
                         overflow: clip;
                     }
 
-                    // Bottom-right resize grip (edit mode only).
-                    Rectangle {
-                        visible: root.overlay-editable;
-                        x: parent.width - 14px; y: parent.height - 14px;
-                        width: 14px; height: 14px;
-                        background: transparent;
-                        Path {
-                            visible: overlay-drag-touch.has-hover || overlay-resize-touch.has-hover || root.overlay-resizing;
-                            width: 12px; height: 12px; x: 1px; y: 1px;
-                            viewbox-width: 12; viewbox-height: 12;
-                            commands: "M 3 11 L 11 3 M 7 11 L 11 7";
-                            stroke: #ffffffaa; stroke-width: 1.2px;
+                    if root.overlay-editable: Path {
+                        width: 12px; height: 12px;
+                        x: parent.width - 15px; y: parent.height - 15px;
+                        viewbox-width: 12; viewbox-height: 12;
+                        commands: "M 3 11 L 11 3 M 7 11 L 11 7";
+                        stroke: #ffffffbb; stroke-width: 1.2px;
+                    }
+                    TouchArea {
+                        enabled: root.overlay-editable;
+                        // A wider corner target is easier to catch than the thin edges.
+                        private property <bool> near-corner:
+                            min(self.mouse-x, self.width - self.mouse-x) <= 14px
+                            && min(self.mouse-y, self.height - self.mouse-y) <= 14px;
+                        private property <length> grip: self.near-corner ? 14px : 6px;
+                        private property <int> edge-x: self.mouse-x <= self.grip ? -1
+                            : self.mouse-x >= self.width - self.grip ? 1 : 0;
+                        private property <int> edge-y: self.mouse-y <= self.grip ? -1
+                            : self.mouse-y >= self.height - self.grip ? 1 : 0;
+                        private property <int> drag-x;
+                        private property <int> drag-y;
+                        private property <int> cursor-x: root.overlay-grabbed ? self.drag-x : self.edge-x;
+                        private property <int> cursor-y: root.overlay-grabbed ? self.drag-y : self.edge-y;
+                        private property <length> start-x;
+                        private property <length> start-y;
+                        private property <length> start-w;
+                        private property <length> start-h;
+                        private property <length> press-video-x;
+                        private property <length> press-video-y;
+                        mouse-cursor: self.cursor-x != 0 && self.cursor-y != 0
+                            ? (self.cursor-x == self.cursor-y ? MouseCursor.nwse-resize : MouseCursor.nesw-resize)
+                            : self.cursor-x != 0 ? MouseCursor.ew-resize : self.cursor-y != 0 ? MouseCursor.ns-resize
+                            : root.overlay-grabbed ? MouseCursor.grabbing : MouseCursor.grab;
+
+                        pure function extent(edge: int, start: length, size: length, delta: length,
+                                             viewport: length, minimum: length) -> length {
+                            let room = edge < 0 ? start + size - 4px : viewport - start - 4px;
+                            if edge == 0 || room < minimum { return size; }
+                            return clamp(size + edge * delta, minimum, min(root.overlay-max-size, room));
                         }
-                        overlay-resize-touch := TouchArea {
-                            enabled: root.overlay-editable;
-                            mouse-cursor: MouseCursor.nwse-resize;
-                            pointer-event(event) => {
-                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                    root.overlay-resizing = true;
-                                    root.overlay-resize-start-w = network-card.width;
-                                    root.overlay-resize-start-h = network-card.height;
-                                    root.overlay-resize-start-mx = network-card.x + parent.x + self.mouse-x;
-                                    root.overlay-resize-start-my = network-card.y + parent.y + self.mouse-y;
-                                } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
-                                    if root.overlay-resizing {
-                                        root.overlay-resizing = false;
-                                        root.save-network-overlay-config();
-                                    }
-                                }
+                        function drag-to-pointer() {
+                            // The TouchArea moves with the card. Compute the displacement
+                            // in video coordinates, always relative to the original press.
+                            let dx = network-card.x + self.mouse-x - self.press-video-x;
+                            let dy = network-card.y + self.mouse-y - self.press-video-y;
+                            if self.drag-x == 0 && self.drag-y == 0 {
+                                root.move-overlay-to(self.start-x + dx, self.start-y + dy);
+                                return;
                             }
-                            moved => {
-                                if root.overlay-resizing {
-                                    let cur-mx = network-card.x + parent.x + self.mouse-x;
-                                    let cur-my = network-card.y + parent.y + self.mouse-y;
-                                    root.set-overlay-size(
-                                        clamp(root.overlay-resize-start-w + (cur-mx - root.overlay-resize-start-mx),
-                                              88px, max(88px, min(420px, video.width - 8px))),
-                                        clamp(root.overlay-resize-start-h + (cur-my - root.overlay-resize-start-my),
-                                              36px, max(36px, min(420px, video.height - 8px))));
-                                }
-                            }
-                            scroll-event(event) => { accept }
+                            let w = self.extent(self.drag-x, self.start-x, self.start-w, dx, video.width, root.overlay-min-width);
+                            let h = self.extent(self.drag-y, self.start-y, self.start-h, dy, video.height, root.overlay-min-height);
+                            if self.drag-x != 0 && w != network-card.width { root.overlay-width = w; }
+                            if self.drag-y != 0 && h != network-card.height { root.overlay-height = h; }
+                            root.move-overlay-to(self.start-x + (self.drag-x < 0 ? self.start-w - w : 0px),
+                                                 self.start-y + (self.drag-y < 0 ? self.start-h - h : 0px));
                         }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                self.drag-x = self.edge-x; self.drag-y = self.edge-y;
+                                self.start-x = network-card.x; self.start-y = network-card.y;
+                                self.start-w = network-card.width; self.start-h = network-card.height;
+                                self.press-video-x = self.start-x + self.mouse-x;
+                                self.press-video-y = self.start-y + self.mouse-y;
+                                root.overlay-grabbed = true;
+                            } else if root.overlay-grabbed && (event.kind == PointerEventKind.cancel
+                                || (event.kind == PointerEventKind.up && event.button == PointerEventButton.left)) {
+                                if event.kind == PointerEventKind.up { self.drag-to-pointer(); }
+                                root.overlay-grabbed = false;
+                                root.save-network-overlay-config();
+                            }
+                        }
+                        moved => { if root.overlay-grabbed { self.drag-to-pointer(); } }
+                        scroll-event(event) => { accept }
                     }
                 }
 
@@ -1924,7 +1928,7 @@ export component StreamWindow inherits Window {
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 4: CcMenuSurface {
                     private property <length> sub-w: 276px;
-                    private property <length> sub-h: 176px;
+                    private property <length> sub-h: 148px;
                     x: root.flyout-x(self.sub-w);
                     y: root.flyout-y(root.cc-menu-y + 149px, self.sub-h);
                     width: self.sub-w;
@@ -1932,12 +1936,6 @@ export component StreamWindow inherits Window {
                     z: 14;
                     VerticalLayout {
                         padding: 6px; spacing: 0px;
-                        CcSubItem {
-                            label: "远程结束后，被控端自动锁屏";
-                            checked: root.host-lock-on-disconnect;
-                            enabled: root.mouse-control-enabled;
-                            activated => { root.toggle-host-lock-on-disconnect(!root.host-lock-on-disconnect); }
-                        }
                         CcSubItem {
                             label: "被控端静音运行";
                             detail: root.host-mute-supported
@@ -1971,7 +1969,7 @@ export component StreamWindow inherits Window {
                     x: self.sub2-x + 276px + 4px + self.sub3-w <= video.width - 6px
                         ? self.sub2-x + 276px + 4px
                         : max(6px, self.sub2-x - self.sub3-w - 4px);
-                    y: root.flyout-y(root.cc-menu-y + 260px, self.sub3-h);
+                    y: root.flyout-y(root.cc-menu-y + 232px, self.sub3-h);
                     width: self.sub3-w;
                     height: self.sub3-h;
                     z: 15;
@@ -2457,18 +2455,18 @@ export component StreamWindow inherits Window {
                             if root.overlay-editable: VerticalLayout {
                                 spacing: 4px;
                                 CcSliderRow {
-                                    label: "宽度"; minimum: 88; maximum: 420;
+                                    label: "宽度"; minimum: root.overlay-min-width / 1px; maximum: root.overlay-max-size / 1px;
                                     value: root.overlay-width / 1px;
                                     value-text: round(root.overlay-width / 1px) + "";
-                                    edited(v) => { root.set-overlay-size(clamp(round(v) * 1px, 88px, 420px), root.overlay-height); }
-                                    committed(v) => { root.set-overlay-size(clamp(round(v) * 1px, 88px, 420px), root.overlay-height); root.save-network-overlay-config(); }
+                                    edited(v) => { root.set-overlay-size(round(v) * 1px, root.overlay-height); }
+                                    committed(v) => { root.set-overlay-size(round(v) * 1px, root.overlay-height); root.save-network-overlay-config(); }
                                 }
                                 CcSliderRow {
-                                    label: "高度"; minimum: 36; maximum: 420;
+                                    label: "高度"; minimum: root.overlay-min-height / 1px; maximum: root.overlay-max-size / 1px;
                                     value: root.overlay-height / 1px;
                                     value-text: round(root.overlay-height / 1px) + "";
-                                    edited(v) => { root.set-overlay-size(root.overlay-width, clamp(round(v) * 1px, 36px, 420px)); }
-                                    committed(v) => { root.set-overlay-size(root.overlay-width, clamp(round(v) * 1px, 36px, 420px)); root.save-network-overlay-config(); }
+                                    edited(v) => { root.set-overlay-size(root.overlay-width, round(v) * 1px); }
+                                    committed(v) => { root.set-overlay-size(root.overlay-width, round(v) * 1px); root.save-network-overlay-config(); }
                                 }
                             }
                             CcSectionTitle { label: "显示栏目"; }
@@ -2499,7 +2497,7 @@ export component StreamWindow inherits Window {
                 }
 
                 // Transient notices
-                if root.service-warning != "" && !root.service-warning-expired && !root.modal-visible: FlatSurface {
+                if (root.shell-drop-error != "" || (root.service-warning != "" && !root.service-warning-expired)) && !root.modal-visible: FlatSurface {
                     x: (parent.width - self.width) / 2; y: 12px;
                     width: min(600px, parent.width - 32px);
                     height: service-warning-text.preferred-height + 20px;
@@ -2507,7 +2505,8 @@ export component StreamWindow inherits Window {
                     Timer { interval: 3s; triggered => { root.service-warning-expired = true; } }
                     service-warning-text := Text {
                         x: 12px; y: 10px; width: parent.width - 24px;
-                        text: root.service-warning; color: #805b12; font-size: 12px; wrap: word-wrap;
+                        text: root.shell-drop-error != "" ? root.shell-drop-error : root.service-warning;
+                        color: #805b12; font-size: 12px; wrap: word-wrap;
                     }
                 }
                 if root.game-mouse-notice-visible: FlatSurface {

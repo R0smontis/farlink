@@ -65,7 +65,6 @@ int GuiApplication::RunUnattended(void* stop_event) {
     TickControllerTrust();
     // The GUI owns presence subscriptions on this transport.
     // Publishing an empty headless subscription would replace its device list.
-    HandleScreenLock();
     HandleWindowsServiceIntegration();
     devices_.UpdateInteractions();
     ShareLocalCursorState();
@@ -93,7 +92,6 @@ int GuiApplication::RunUnattended(void* stop_event) {
   devices_.DestroyDevices();
   devices_.DestroyFactories();
   privacy_.Shutdown();
-  HandleScreenLock();
   WriteUnattendedStatus(settings_.ActiveIdentity(), false, session);
   SDL_Quit();
   return 0;

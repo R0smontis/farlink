@@ -115,7 +115,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>NSMicrophoneUsageDescription</key>
     <string>应用需要访问麦克风</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>应用需要发送 Apple 事件</string>
+    <string>Farlink 使用访达确定拖入文件的目标文件夹。</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>应用需要录屏权限以捕获屏幕内容</string>
 </dict>

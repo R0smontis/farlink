@@ -1019,6 +1019,17 @@ function setup_targets()
         add_includedirs("apps/desktop/src/platform/windows/service")
         add_files("apps/desktop/tests/windows_sas_guard_test.cpp")
 
+    target("shell_drag_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_deps("crossdesk_wire")
+        add_packages("nlohmann_json")
+        add_includedirs("apps/desktop/src", "libs/controller/include")
+        add_files("apps/desktop/tests/shell_drag_test.cpp",
+            "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp")
+        if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid") end
+
     target("crossdesk_ui")
         set_kind("static")
         set_languages("c++20")
@@ -1439,10 +1450,12 @@ function setup_targets()
             add_syslinks("Wtsapi32")
             add_links("opengl32")
             add_syslinks("Comctl32", "Iphlpapi", "Ws2_32", "Advapi32", {public = true})
+            add_syslinks("UIAutomationCore", "OleAut32", "Shell32", {public = true})
             add_files("apps/desktop/src/platform/windows/gui/tray/win_tray.cpp",
                 "apps/desktop/src/platform/windows/gui/slint_backend.cpp",
                 "apps/desktop/src/platform/windows/gui/window_icons.cpp",
                 "apps/desktop/src/platform/windows/gui/window_taskbar.cpp",
+                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp",
                 "apps/desktop/src/platform/windows/gui/session_end_observer.cpp",
                 "apps/desktop/src/platform/windows/gui/slint_renderer_probe.cpp",
                 "apps/desktop/src/platform/common/gui/opengl_video_renderer.cpp",
@@ -1461,6 +1474,7 @@ function setup_targets()
                 "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm",
                 "apps/desktop/src/platform/macos/gui/video_frame_scheduler.mm",
                 "apps/desktop/src/platform/macos/gui/video_renderer_factory_metal.mm")
+            add_files("apps/desktop/src/platform/macos/gui/shell_file_drag.mm", {mxxflags = "-fobjc-arc"})
             add_frameworks("Security", "UniformTypeIdentifiers", {public = true})
             add_includedirs("apps/desktop/src/platform/macos/gui",
                 "apps/desktop/src/platform/macos/gui/tray")

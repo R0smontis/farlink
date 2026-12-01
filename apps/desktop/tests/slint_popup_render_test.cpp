@@ -167,9 +167,14 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   screen.Click(width - 78, 56, 4);
   if (!Check(main->get_settings_open(), "Application menu must open settings on click")) return false;
   const float settings_y = (height - 446) / 2;
-  screen.Click(width / 2 + 87, settings_y + 76, 4);
+  const float settings_tab_step =
+      (std::min(400.0f, width - 40.0f) - 56.0f) / 3.0f;
+  const auto settings_tab_x = [&](int index) {
+    return width / 2 + (index - 1) * settings_tab_step;
+  };
+  screen.Click(settings_tab_x(1), settings_y + 76, 4);
   if (!Check(main->get_settings_tab() == 1, "Settings tabs must switch without pointer movement")) return false;
-  screen.Click(width / 2 - 87, settings_y + 76, 4);
+  screen.Click(settings_tab_x(0), settings_y + 76, 4);
   if (!Check(main->get_settings_tab() == 0, "Settings tabs must switch back immediately")) return false;
   // The first row uses the same CompactComboBox as codec/capture settings.
   const int combo_x = int(width / 2 + 100);
@@ -212,6 +217,7 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
   const float height = main->get_minimum_window_height();
   main->window().set_size(slint::LogicalSize({width, height}));
   main->set_autostart_system_managed(true);
+  main->set_silent_autostart_available(false); // Harmony does not offer silent login.
   main->set_autostart_enabled(true); // Stale app preference must not label system state.
   main->set_autostart_status(Status::Disabled);
   int refreshes = 0;
@@ -277,10 +283,11 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
   main->set_autostart_guide_open(true); main->set_settings_open(false); screen.Settle();
   if (!Check(!main->get_autostart_guide_open(), "Closing settings must also dismiss its guide")) return false;
   main->set_autostart_system_managed(false);
+  main->set_silent_autostart_available(true);
   main->set_settings_open(true); screen.Settle();
   main->window().dispatch_pointer_scroll_event(slint::LogicalPosition({width / 2, top + 260}), 0, -1200);
   screen.Settle();
-  screen.Click(toggle_x, toggle_y);
+  screen.Click(toggle_x, toggle_y - 36); // The extra desktop login row is below Autostart.
   return Check(refreshes == 2 && !main->get_autostart_enabled() && !main->get_autostart_guide_open(),
                "Other platforms toggle their autostart preference directly without querying Harmony or opening guidance");
 }

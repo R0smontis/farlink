@@ -36,8 +36,8 @@
 #include "network/lan/lan_session_manager.h"
 #include "network/lan/paired_contacts.h"
 #include "privacy_controller.h"
+#include "platform/shell_file_drag.h"
 #include "runtime/gui_state.h"
-#include "runtime/disconnect_lock_policy.h"
 #include "runtime/display_resolution_restoration.h"
 #include "runtime/cursor_mode_host.h"
 #include "runtime/peer_event_handler.h"
@@ -126,6 +126,11 @@ class GuiRuntime : protected gui_detail::GuiState {
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   int RequestSingleDevicePresence(const std::string& remote_id,
                                   const char* password, bool remember_password);
+  // Records a failed pre-connect presence attempt as a peerless session so
+  // the connection dialog can offer Retry/Cancel instead of a bare alert.
+  void RecordConnectionFailure(const std::string& remote_id,
+                               const std::string& password,
+                               bool remember_password);
   int ForceSignalReconnect();
 
   void HandleRecentConnections();
@@ -150,7 +155,6 @@ class GuiRuntime : protected gui_detail::GuiState {
   // suppression on the first state after a mode transition.
   bool TakeCursorPositionRefresh(const std::string& remote_id);
   void SyncPrivacyScreenSettings();
-  void HandleScreenLock();
   bool IsAuthorizedController(const std::string& remote_id);
   // Port forwarding (Wave 4B). Admission requires the advertised capability,
   // an interactive control grant, negotiated SRTP, and direction-specific
@@ -452,8 +456,13 @@ class GuiRuntime : protected gui_detail::GuiState {
       const std::vector<DisplayResolutionPreference>& preferences = {},
       bool include_wake_mac = false);
   void AnnounceHostCapabilities(const std::string& id);
+  bool ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
+                            shell_drag::Point& point);
 #ifdef _WIN32
   std::shared_ptr<LocalHostChannel> local_host_;
+  // The service owns the capture display for mirrored ID connections.
+  int mirrored_drag_display_ = -1;
+  shell_drag::DisplayBounds mirrored_drag_bounds_;
   std::atomic<bool> local_gui_ready_{false};
   std::mutex local_host_state_mutex_;
   std::map<std::string, nlohmann::json> local_controller_info_;
@@ -497,7 +506,6 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex cursor_position_refresh_mutex_;
   std::set<std::string> cursor_position_refresh_;
   PrivacySessionPolicy privacy_sessions_;
-  DisconnectLockPolicy disconnect_lock_;
   std::mutex privacy_commands_mutex_;
   std::deque<std::pair<std::string, PrivacyCommand>> privacy_commands_;
   struct PendingDisplayResolution {

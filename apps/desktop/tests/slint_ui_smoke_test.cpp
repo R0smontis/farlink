@@ -268,6 +268,14 @@ void ConfigureMainCapturePage(
         crossdesk::localization::reinput_password[language]));
     window->set_connection_password_required(true);
     window->set_connection_dialog_open(true);
+  } else if (options.page == "connection-failed") {
+    // Production failure view: no password input, exactly Retry and Cancel.
+    window->set_connection_status_text(crossdesk::ui_localization::Text(
+        crossdesk::localization::p2p_failed[language]));
+    window->set_connection_pending(false);
+    window->set_connection_password_required(false);
+    window->set_connection_validating(false);
+    window->set_connection_dialog_open(true);
   } else if (options.page == "service") {
     window->set_portable_service_settings_visible(true);
     window->set_portable_service_dialog_open(true);
@@ -439,7 +447,9 @@ int RunCaptureMode(
   server->hide();
 
   slint::Window *capture_window = &window->window();
-  const bool capture_stream = options.page == "stream" || options.page == "stream-video-settings";
+  const bool capture_stream = options.page == "stream" ||
+      options.page == "stream-video-settings" ||
+      options.page == "stream-overlay";
   if (capture_stream) {
     ConfigureStreamCapturePage(stream, options.language);
     if (!options.demo_assets_path.empty()) {
@@ -458,6 +468,15 @@ int RunCaptureMode(
     }
     if (options.page == "stream-video-settings") {
       stream->set_video_settings_enabled(true);
+    }
+    if (options.page == "stream-overlay") {
+      // Deterministic overlay fixture for visual checks and move/resize
+      // coverage; no peer or host setting is involved.
+      stream->set_stats_visible(true);
+      stream->set_overlay_editable(true);
+      stream->set_cursor_mode_supported(true);
+      stream->set_cursor_mode_index(2);
+      stream->set_network_overlay_text("60 fps\n18 ms");
     }
     window->hide();
     stream->show();
@@ -499,11 +518,11 @@ int RunCaptureMode(
                     leave ? 2.0f : titlebar + 340.0f}));
           });
         }
-      } else if (options.page == "stream-video-settings") {
+      } else if (options.page == "stream-video-settings" || options.page == "stream-overlay") {
         const auto width = stream->get_video_area_width();
         stream->invoke_toggle_control_center_at(width);
         stream->window().dispatch_pointer_move_event(slint::LogicalPosition(
-            {width - 120, stream->get_video_area_top() + 91}));
+            {width - 120, stream->get_video_area_top() + (options.page == "stream-overlay" ? 203 : 91)}));
       } else if (options.page == "settings-scroll-hover" ||
                  options.page == "settings-scrolled" ||
                  options.page == "settings-scroll-drag") {
@@ -692,13 +711,18 @@ bool VerifyWorkbenchActions() {
   click(width - 78, 56);
   if (!window->get_settings_open()) return false;
   // Both tabs must remain at the same position, including with a save error.
-  click(width / 2 + 87, 89);
+  const float settings_tab_step =
+      (std::min(400.0f, width - 40.0f) - 56.0f) / 3.0f;
+  const auto settings_tab_x = [&](int index) {
+    return width / 2 + (index - 1) * settings_tab_step;
+  };
+  click(settings_tab_x(1), 89);
   if (window->get_settings_tab() != 1) return false;
-  click(width / 2 - 87, 89);
+  click(settings_tab_x(0), 89);
   if (window->get_settings_tab() != 0) return false;
-  click(width / 2 + 87, 89);
+  click(settings_tab_x(1), 89);
   window->set_gallery_settings_error("Unable to save settings. Please try again.");
-  click(width / 2 - 87, 89);
+  click(settings_tab_x(0), 89);
   if (window->get_settings_tab() != 0) return false;
   window->set_gallery_settings_error("");
   window->set_settings_open(false);
@@ -730,6 +754,73 @@ bool VerifyWorkbenchActions() {
   click(width / 2 - 62, 312);
   if (!password_submitted || !cancelled) return false;
   window->set_connection_dialog_open(false);
+
+  // Generic failures show exactly Retry and Cancel, never the password field.
+  // A retry in flight disables Retry so repeated clicks cannot stack sessions.
+  bool retried = false;
+  window->on_connection_retry([&] { retried = true; });
+  window->set_connection_password("");
+  window->set_connection_password_required(false);
+  window->set_connection_pending(false);
+  window->set_connection_validating(false);
+  window->set_connection_status_text("Connection failed");
+  window->set_connection_dialog_open(true);
+  if (!window->get_connection_failed()) {
+    std::cerr << "Failure dialog state was not classified as a failure\n";
+    return false;
+  }
+  click(width / 2 + 62, 278);
+  if (!retried) {
+    std::cerr << "Failure Retry button did not invoke its callback\n";
+    return false;
+  }
+  window->set_connection_retrying(true);
+  retried = false;
+  cancelled = false;
+  click(width / 2 + 62, 278);
+  click(width / 2 - 62, 278);
+  if (retried || !cancelled) {
+    std::cerr << "Failure Retry must be disabled during teardown; Cancel must work\n";
+    return false;
+  }
+  window->set_connection_retrying(false);
+  window->set_connection_retry_after(1);
+  retried = false;
+  click(width / 2 + 62, 278);
+  if (retried) {
+    std::cerr << "Failure Retry must stay disabled during the auth cooldown\n";
+    return false;
+  }
+  window->set_connection_retry_after(0);
+  window->set_connection_dialog_open(false);
+
+  int lan_attempts = 0;
+  bool same_credential = true;
+  window->on_lan_connect([&](auto, auto, slint::SharedString password, bool remember, auto) {
+    ++lan_attempts;
+    same_credential &= password == "654321" && !remember;
+  });
+  window->invoke_request_lan_connection_credential("192.0.2.1:52888", "654321", "");
+  window->set_lan_message("AuthenticationRateLimited");
+  window->set_lan_retry_after(1);
+  click(width / 2 + 62, 278);
+  if (!window->get_lan_failed() || lan_attempts != 1) {
+    std::cerr << "LAN throttling must keep the failure dialog open until the cooldown expires\n";
+    return false;
+  }
+  window->set_lan_retry_after(0);
+  click(width / 2 + 62, 278);
+  if (lan_attempts != 2 || !same_credential) {
+    std::cerr << "LAN retry must reuse the submitted credential and its remember choice\n";
+    return false;
+  }
+  window->set_lan_message("InvalidCredentials");
+  if (window->get_lan_failed() || !window->get_lan_access_password().empty()) {
+    std::cerr << "A rejected LAN password must reopen authentication with an empty field\n";
+    return false;
+  }
+  click(width / 2 - 62, 312);
+  if (window->get_lan_open()) return false;
 
   // Rounded frames must preserve editor focus, text bindings and Enter actions.
   auto type = [&](std::string_view text) {

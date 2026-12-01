@@ -59,6 +59,7 @@ export global UiStrings {
     in-out property <string> about: "About";
     in-out property <string> ok: "OK";
     in-out property <string> cancel: "Cancel";
+    in-out property <string> retry: "Retry";
     in-out property <string> close: "Close";
     in-out property <string> save: "Save";
     in-out property <string> new-password: "New password (6 characters)";
@@ -95,7 +96,6 @@ export global UiStrings {
     in-out property <string> privacy-cover-black: "Black";
     in-out property <string> privacy-cover-wallpaper: "Wallpaper";
     in-out property <string> privacy-on-connect: "Privacy screen on connect";
-    in-out property <string> lock-on-disconnect: "Lock screen on disconnect";
     in-out property <string> file-save-path: "File save path";
     in-out property <string> default-desktop: "Desktop";
     in-out property <string> server-host: "Server host";
@@ -446,6 +446,8 @@ export component MainWindow inherits Window {
     in property <bool> ip-direct-enabled: true;
     changed ip-direct-enabled => {
         if !root.ip-direct-enabled {
+            if root.lan-open { root.lan-cancel-connect(); }
+            root.reset-lan-retry();
             root.lan-port-dirty = false;
             root.lan-port-editing = false;
             root.lan-apply-pending = false;
@@ -471,7 +473,6 @@ export component MainWindow inherits Window {
     }
     in-out property <bool> lan-open;
     changed lan-open => {
-        if !root.lan-open { root.lan-access-password = ""; }
         if root.lan-open { root.gallery-action("release", ""); }
     }
     in-out property <bool> lan-mode;
@@ -521,10 +522,26 @@ export component MainWindow inherits Window {
             ? GalleryStrings.texts[55]
             : LanStrings.error-message(error);
         if error == "" {
+            root.lan-awaiting-auth = true;
+            root.lan-pending-password = "";
+            root.lan-pending-remember = false;
+            root.lan-message = "";
             root.lan-open = true;
             if root.lan-remember-password && root.lan-access-password != "" && root.lan-retry-after == 0 {
                 root.submit-connection-password();
             }
+        }
+    }
+    // Used by --lan-connect when FARLINK_LAN_PASSWORD supplies the one-time
+    // password. The value is handed to the same dialog state machine as a
+    // typed password, so a failure exposes the same Retry/Cancel lane.
+    public function request-lan-connection-credential(address: string, password: string, saved-device-id: string) {
+        if root.lan-open { return; }
+        root.request-lan-connection(address, saved-device-id, false);
+        if root.lan-open && !root.lan-connecting && password.character-count == 6 {
+            root.lan-access-password = password;
+            root.lan-remember-password = false;
+            root.submit-connection-password();
         }
     }
     in-out property <bool> lan-listening;
@@ -585,31 +602,70 @@ export component MainWindow inherits Window {
     in-out property <bool> lan-remember-password;
     in-out property <string> lan-new-password;
     in-out property <string> lan-message;
+    // Last password submitted for this LAN attempt. It stays in memory only,
+    // is never rendered, and lets Retry reuse credentials the user already
+    // authorized without persisting them or skipping the peer's auth check.
+    private property <string> lan-pending-password;
+    private property <bool> lan-pending-remember;
+    // True before the first submit for this dialog, and again when a failure
+    // has no reusable credential. It keeps the ordinary password prompt
+    // instead of treating an untried endpoint as a failed connection.
+    private property <bool> lan-awaiting-auth: true;
+    private property <bool> lan-auth-error: root.lan-message == "InvalidCredentials"
+        || root.lan-message == "CredentialsChanged"
+        || root.lan-message == "LAN password must contain exactly 6 ASCII letters or digits";
+    out property <bool> lan-failed: root.lan-open && !root.lan-connecting
+        && !root.lan-awaiting-auth && root.lan-message != ""
+        && !root.lan-auth-error;
     callback lan-reset-password;
     callback lan-copy-text(string) -> bool;
     callback lan-cancel-connect;
     callback lan-prepare-connect(string, string, bool) -> string;
     callback lan-connect(string, string, string, bool, string);
-    private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
+    private property <bool> prompt-password-required: root.lan-open
+        ? !root.lan-failed : root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
+    private property <bool> prompt-failed: root.lan-open ? root.lan-failed : root.connection-failed;
     private property <string> prompt-status-text: !root.lan-open ? root.connection-status-text
         : root.lan-connecting ? GalleryStrings.texts[56]
         : root.lan-retry-after > 0 ? GalleryStrings.retry-after(root.lan-retry-after)
+        : root.lan-failed ? LanStrings.error-message(root.lan-message)
         : root.lan-message == "InvalidCredentials" ? UiStrings.reinput-password
-        : root.lan-message == "" || root.lan-message == "AuthenticationRateLimited" ? UiStrings.input-password
+        : root.lan-message == "" ? UiStrings.input-password
         : LanStrings.error-message(root.lan-message);
     function submit-connection-password() {
         if root.lan-open {
             if root.lan-connecting || root.lan-retry-after > 0 || root.lan-access-password.character-count != 6 { return; }
+            root.lan-pending-password = root.lan-access-password;
+            root.lan-pending-remember = root.lan-remember-password;
+            root.lan-awaiting-auth = false;
+            root.lan-message = "";
             root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password, root.lan-remember-password, root.lan-saved-device-id);
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, root.connection-remember-password); }
     }
+    public function reset-lan-retry() {
+        root.lan-access-password = "";
+        root.lan-pending-password = "";
+        root.lan-pending-remember = false;
+        root.lan-awaiting-auth = false;
+        root.lan-message = "";
+    }
+    function retry-connection() {
+        if root.lan-open {
+            if root.lan-pending-password.character-count == 6 && root.lan-retry-after == 0 {
+                root.lan-message = "";
+                root.lan-connect(root.lan-remote-address, root.lan-remote-port,
+                    root.lan-pending-password, root.lan-pending-remember,
+                    root.lan-saved-device-id);
+            }
+        } else { root.connection-retry(); }
+    }
     function cancel-connection-prompt() {
         if root.lan-open {
             root.lan-cancel-connect();
-            root.lan-access-password = "";
+            root.reset-lan-retry();
             root.lan-open = false;
             focus-sink.focus();
         } else { root.connection-cancel(); }
@@ -637,6 +693,15 @@ export component MainWindow inherits Window {
     in property <bool> connection-pending: false;
     in property <bool> connection-password-required: false;
     in property <bool> connection-validating: false;
+    // A terminal failure is neither an auth prompt nor an in-flight attempt.
+    // Retry is disabled while the runtime tears down the previous peer.
+    in-out property <bool> connection-retrying: false;
+    // Server-requested cooldown for the same target; Retry is disabled until
+    // it expires, matching the countdown appended to the status text.
+    in-out property <int> connection-retry-after: 0;
+    out property <bool> connection-failed: root.connection-dialog-open
+        && !root.connection-password-required && !root.connection-pending
+        && !root.connection-validating;
     in-out property <string> connection-password: "";
     in-out property <bool> connection-remember-password: false;
     in property <bool> permission-dialog-open: false;
@@ -700,8 +765,6 @@ export component MainWindow inherits Window {
     in-out property <bool> privacy-black-screen: false;
     // 0 = branded, 1 = black, 2 = wallpaper — mirrors PrivacyCoverStyle.
     in-out property <int> privacy-cover-index: 0;
-    in property <bool> lock-on-disconnect-available: false;
-    in-out property <bool> lock-on-disconnect-enabled: true;
     in-out property <bool> trusted-devices-only: false;
     in-out property <bool> trusted-devices-open: false;
     in property <[TrustedDeviceEntry]> trusted-devices;
@@ -740,7 +803,7 @@ export component MainWindow inherits Window {
     callback browse-save-path;
     callback signal-reconnect-requested;
     callback connection-cancel;
-    callback connection-acknowledge;
+    callback connection-retry;
     callback connection-submit-password(string, bool);
     callback reset-remote-id;
     callback request-screen-recording-permission;
@@ -2503,7 +2566,7 @@ export component MainWindow inherits Window {
                 text <=> root.connection-password;
                 accepted => { root.submit-connection-password(); }
             }
-            if root.lan-open && !root.lan-connecting: PasswordInput {
+            if root.lan-open && root.prompt-password-required && !root.lan-connecting: PasswordInput {
                 x: (parent.width - self.width) / 2; y: connection-prompt-text.y + connection-prompt-text.height + 16px;
                 width: 164px; height: 36px; text-size: 16px; max-length: 6;
                 border-radius: UiRadius.control;
@@ -2531,18 +2594,24 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 x: 24px; y: parent.height - 60px; width: parent.width - 48px; height: 36px;
                 spacing: 12px; alignment: center;
-                if root.prompt-password-required || root.prompt-pending: WorkbenchButton {
+                if root.prompt-password-required || root.prompt-pending || root.prompt-failed: WorkbenchButton {
                     text: UiStrings.cancel;
                     clicked => { root.cancel-connection-prompt(); }
                 }
                 if root.prompt-password-required && !root.prompt-validating: WorkbenchButton {
                     primary: true; text: UiStrings.ok;
-                    enabled: !root.lan-open || (root.lan-retry-after == 0 && root.lan-access-password.character-count == 6);
+                    enabled: root.lan-open
+                        ? (root.lan-retry-after == 0 && root.lan-access-password.character-count == 6)
+                        : root.connection-retry-after == 0;
                     clicked => { root.submit-connection-password(); }
                 }
-                if !root.prompt-password-required && !root.prompt-pending: WorkbenchButton {
-                    primary: true; text: UiStrings.ok;
-                    clicked => { root.connection-acknowledge(); }
+                if root.prompt-failed: WorkbenchButton {
+                    primary: true; text: UiStrings.retry;
+                    enabled: !root.connection-retrying
+                        && (root.lan-open
+                            ? (root.lan-retry-after == 0 && root.lan-pending-password.character-count == 6)
+                            : root.connection-retry-after == 0);
+                    clicked => { root.retry-connection(); }
                 }
             }
         }
@@ -2804,7 +2873,7 @@ export component MainWindow inherits Window {
                         }
                         SettingsGroup {
                             title: GalleryStrings.texts[120];
-                            rows: 5 + (root.privacy-black-screen-available ? 1 : 0)
+                            rows: 4 + (root.privacy-black-screen-available ? 1 : 0)
                                 + (root.mac-permission-settings-visible ? 1 : 0)
                                 + (root.portable-service-settings-visible ? 1 : 0);
                             SettingsToggleRow { label: UiStrings.privacy-on-connect; checked <=> root.privacy-on-connect-enabled; enabled: root.privacy-setting-available; }
@@ -2813,7 +2882,6 @@ export component MainWindow inherits Window {
                                 SettingsSelect { x: parent.width - 132px; y: 4px; width: 120px; enabled: root.privacy-setting-available; model: [UiStrings.privacy-cover-branded, UiStrings.privacy-cover-black, UiStrings.privacy-cover-wallpaper]; current-index <=> root.privacy-cover-index; }
                             }
                             SettingsToggleRow { label: UiStrings.privacy-local-unlock; checked <=> root.privacy-local-unlock-allowed; enabled: root.privacy-setting-available; }
-                            SettingsToggleRow { label: UiStrings.lock-on-disconnect; checked <=> root.lock-on-disconnect-enabled; enabled: root.lock-on-disconnect-available; }
                             SettingsToggleRow { label: TrustStrings.only; checked <=> root.trusted-devices-only; }
                             SettingsRow {
                                 label: TrustStrings.title; divider: root.mac-permission-settings-visible || root.portable-service-settings-visible;

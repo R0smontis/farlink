@@ -112,6 +112,12 @@ inline int ApplyMainWindowStrings(
   strings.set_about(Text(localization::about[language]));
   strings.set_ok(Text(localization::ok[language]));
   strings.set_cancel(Text(localization::cancel[language]));
+  // "重试" is the ordinary retry label. Fall back to the localized reconnect
+  // wording on catalogs generated before that key existed.
+  const auto& retry_label = localization::Literal("重试", language);
+  strings.set_retry(Text(retry_label.empty()
+                             ? localization::signal_reconnect[language]
+                             : retry_label));
   strings.set_close(Text(localization::Literal("关闭", language)));
   strings.set_new_password(Text(localization::new_password[language]));
   strings.set_invalid_password(Text(localization::password_format_invalid[language]));
@@ -160,7 +166,6 @@ inline int ApplyMainWindowStrings(
   strings.set_privacy_cover_black(Text(localization::privacy_cover_black[language]));
   strings.set_privacy_cover_wallpaper(Text(localization::privacy_cover_wallpaper[language]));
   strings.set_privacy_on_connect(Text(localization::privacy_on_connect[language]));
-  strings.set_lock_on_disconnect(Text(localization::lock_on_disconnect[language]));
   strings.set_file_save_path(
       Text(localization::file_transfer_save_path[language]));
   strings.set_default_desktop(Text(localization::default_desktop[language]));
