@@ -7,9 +7,9 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 80
     env:
-      FARLINK_SOURCE: a7a5196736a770a7a8c0970dffcb9a0b91470bf2
+      FARLINK_SOURCE: e69ea7189dfb54dc4f1e3d6c7e9b074172b77919
       FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
     steps:
       - run: git config --global core.autocrlf false
@@ -19,7 +19,7 @@ jobs:
           path: release-ops
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: a7a5196736a770a7a8c0970dffcb9a0b91470bf2
+          ref: e69ea7189dfb54dc4f1e3d6c7e9b074172b77919
           submodules: recursive
           persist-credentials: false
           path: source
@@ -44,23 +44,7 @@ jobs:
           $p = Start-Process $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=$dest" -Wait -PassThru
           if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
           "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
-      - name: Build the background updater
-        continue-on-error: true
-        shell: cmd
-        run: |
-          mkdir "%RUNNER_TEMP%\deploy"
-          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          if errorlevel 1 exit /b %errorlevel%
-          cl.exe /nologo /std:c11 /W4 /WX /O2 /MT /utf-8 /Fo"%RUNNER_TEMP%\deploy\windows_update.obj" /Fe"%RUNNER_TEMP%\deploy\FarlinkUpdate.exe" "%GITHUB_WORKSPACE%\release-ops\.github\farlink-release\windows_update.c" /link /SUBSYSTEM:WINDOWS user32.lib iphlpapi.lib advapi32.lib shell32.lib bcrypt.lib ws2_32.lib
-          if errorlevel 1 exit /b %errorlevel%
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        continue-on-error: true
-        with:
-          name: farlink-beta5-deployment-helper
-          path: ${{ runner.temp }}/deploy/FarlinkUpdate.exe
-          if-no-files-found: error
-          retention-days: 2
-      - name: Build Windows x64 and exercise desktop regressions
+      - name: Build Windows x64
         working-directory: source
         shell: pwsh
         run: |
@@ -72,17 +56,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Localization check failed' }
           xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
           if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
-          $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','connection_status_protocol_test','lan_route_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
-          xmake b -y farlink @checks
+          xmake b -y farlink
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
           $out = Join-Path $env:RUNNER_TEMP 'candidate'
           New-Item -ItemType Directory $out | Out-Null
-          foreach ($check in $checks) {
-            & "./build/windows/x64/release/$check.exe" 2>&1 | Tee-Object -Variable testOutput
-            if ($LASTEXITCODE -ne 0) { throw "$check exited with $LASTEXITCODE" }
-            if ($testOutput -match '(^|\s)SKIP(?:PED)?\b') { "$check SKIPPED" | Add-Content "$out/windows-verification.txt" }
-            else { "$check PASS" | Add-Content "$out/windows-verification.txt" }
-          }
       - name: Package matching portable ZIP and installer
         working-directory: source
         shell: pwsh
@@ -109,5 +86,26 @@ jobs:
         with:
           name: farlink-windows-x64-beta5
           path: ${{ runner.temp }}/candidate/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exercise desktop regressions
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','config_cursor_mode_roundtrip_test','privacy_cover_style_test','connection_status_protocol_test','lan_route_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
+          xmake b -y @checks
+          if ($LASTEXITCODE -ne 0) { throw 'Regression target build failed' }
+          $report = Join-Path $env:RUNNER_TEMP 'windows-regressions.txt'
+          foreach ($check in $checks) {
+            & "./build/windows/x64/release/$check.exe" 2>&1 | Tee-Object -Variable testOutput
+            if ($LASTEXITCODE -ne 0) { throw "$check exited with $LASTEXITCODE" }
+            if ($testOutput -match '(^|\s)SKIP(?:PED)?\b') { "$check SKIPPED" | Add-Content $report }
+            else { "$check PASS" | Add-Content $report }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-beta5-regressions
+          path: ${{ runner.temp }}/windows-regressions.txt
           if-no-files-found: error
           retention-days: 7
