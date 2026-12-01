@@ -1,0 +1,113 @@
+name: Package Windows beta.5
+on:
+  push:
+    branches: ['ci/release-beta.5']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      FARLINK_SOURCE: a7a5196736a770a7a8c0970dffcb9a0b91470bf2
+      FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: release-ops
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: a7a5196736a770a7a8c0970dffcb9a0b91470bf2
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Install pinned build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Installer($url, $output, $digest) {
+            curl.exe --fail --silent --show-error --location --retry 2 --output $output $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $output).Hash -ne $digest) { throw "Unverified installer $output" }
+          }
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          Get-Installer 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe' $exe 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639'
+          $p = Start-Process $exe -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+          if (Test-Path "$env:ProgramFiles/LLVM/bin/clang-cl.exe") { "$env:ProgramFiles/LLVM/bin" | Out-File -Append $env:GITHUB_PATH }
+          $inno = Join-Path $env:RUNNER_TEMP 'inno-installer.exe'
+          $dest = Join-Path $env:RUNNER_TEMP 'inno'
+          Get-Installer 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' $inno '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          $p = Start-Process $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=$dest" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Build the background updater
+        continue-on-error: true
+        shell: cmd
+        run: |
+          mkdir "%RUNNER_TEMP%\deploy"
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          cl.exe /nologo /std:c11 /W4 /WX /O2 /MT /utf-8 /Fo"%RUNNER_TEMP%\deploy\windows_update.obj" /Fe"%RUNNER_TEMP%\deploy\FarlinkUpdate.exe" "%GITHUB_WORKSPACE%\release-ops\.github\farlink-release\windows_update.c" /link /SUBSYSTEM:WINDOWS user32.lib iphlpapi.lib advapi32.lib shell32.lib bcrypt.lib ws2_32.lib
+          if errorlevel 1 exit /b %errorlevel%
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        continue-on-error: true
+        with:
+          name: farlink-beta5-deployment-helper
+          path: ${{ runner.temp }}/deploy/FarlinkUpdate.exe
+          if-no-files-found: error
+          retention-days: 2
+      - name: Build Windows x64 and exercise desktop regressions
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:FARLINK_SOURCE -or (git -C deps/submodules/minirtc rev-parse HEAD) -ne $env:FARLINK_MINIRTC) { throw 'Unpinned source' }
+          python scripts/version.py check
+          if ($LASTEXITCODE -ne 0) { throw 'Version checks failed' }
+          python localization/generate.py --check
+          if ($LASTEXITCODE -ne 0) { throw 'Localization check failed' }
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','connection_status_protocol_test','lan_route_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
+          xmake b -y farlink @checks
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $out = Join-Path $env:RUNNER_TEMP 'candidate'
+          New-Item -ItemType Directory $out | Out-Null
+          foreach ($check in $checks) {
+            & "./build/windows/x64/release/$check.exe" 2>&1 | Tee-Object -Variable testOutput
+            if ($LASTEXITCODE -ne 0) { throw "$check exited with $LASTEXITCODE" }
+            if ($testOutput -match '(^|\s)SKIP(?:PED)?\b') { "$check SKIPPED" | Add-Content "$out/windows-verification.txt" }
+            else { "$check PASS" | Add-Content "$out/windows-verification.txt" }
+          }
+      - name: Package matching portable ZIP and installer
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'candidate'
+          $build = Join-Path $pwd 'build/windows/x64/release'
+          $payload = Join-Path $env:RUNNER_TEMP 'payload'
+          New-Item -ItemType Directory $payload | Out-Null
+          $runtime = @('farlink.exe','farlink_service.exe','farlink_session_helper.exe','farlink_privacy_window.dll','farlink_privacy_cursor_helper.exe','slint_cpp.dll','wgc_plugin.dll')
+          foreach ($name in $runtime) { Copy-Item -LiteralPath "$build/$name" -Destination $payload }
+          $driver = if (Test-Path "$build/usbmmidd_v2/License.txt") { "$build/usbmmidd_v2" } else { 'apps/desktop/resources/windows/usbmmidd_v2' }
+          Copy-Item -LiteralPath $driver -Destination "$payload/usbmmidd_v2" -Recurse
+          $dll = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$payload/farlink.exe"))
+          if (!$dll.Contains($env:FARLINK_SOURCE) -or !$dll.Contains($env:FARLINK_MINIRTC)) { throw 'Binary source identifiers missing' }
+          $zip = "$out/farlink-windows-x64-1.7.7-beta.5-portable.zip"
+          Compress-Archive -Path "$payload/*" -DestinationPath $zip
+          $digest = (Get-FileHash -LiteralPath $zip).Hash
+          ./apps/desktop/scripts/windows/build_setup.ps1 -Version 1.7.7-beta.5 -PortableZip $zip -PortableZipSha256 $digest -Iscc $env:FARLINK_ISCC -OutputDir $out
+          if (!(Test-Path "$out/farlink-windows-x64-1.7.7-beta.5-setup.exe" -PathType Leaf)) { throw 'Missing setup' }
+          "Source $env:FARLINK_SOURCE" | Add-Content "$out/windows-verification.txt"
+          "MiniRTC $env:FARLINK_MINIRTC" | Add-Content "$out/windows-verification.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-windows-x64-beta5
+          path: ${{ runner.temp }}/candidate/*
+          if-no-files-found: error
+          retention-days: 7
