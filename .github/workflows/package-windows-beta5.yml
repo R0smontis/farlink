@@ -68,7 +68,7 @@ jobs:
           if ((git rev-parse HEAD) -ne $env:FARLINK_SOURCE -or (git -C deps/submodules/minirtc rev-parse HEAD) -ne $env:FARLINK_MINIRTC) { throw 'Unpinned source' }
           python scripts/version.py check
           if ($LASTEXITCODE -ne 0) { throw 'Version checks failed' }
-          python localization/generate.py --check
+          python -X utf8 localization/generate.py --check
           if ($LASTEXITCODE -ne 0) { throw 'Localization check failed' }
           xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
           if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
