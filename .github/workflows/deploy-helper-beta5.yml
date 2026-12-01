@@ -1,0 +1,42 @@
+name: Validate the Windows deployment helper
+on:
+  push:
+    branches: [ci/deploy-beta5]
+permissions:
+  contents: read
+jobs:
+  helper:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compile the GUI-subsystem helper
+        shell: cmd
+        run: |
+          mkdir "%RUNNER_TEMP%\deploy"
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b %errorlevel%
+          cl.exe /nologo /std:c11 /W4 /WX /O2 /MT /utf-8 /Fo"%RUNNER_TEMP%\deploy\windows_update.obj" /Fe"%RUNNER_TEMP%\deploy\FarlinkUpdate.exe" ".github\farlink-release\windows_update.c" /link /SUBSYSTEM:WINDOWS user32.lib iphlpapi.lib advapi32.lib shell32.lib bcrypt.lib ws2_32.lib
+          if errorlevel 1 exit /b %errorlevel%
+      - name: Check inspection and checksum refusal
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deploy = Join-Path $env:RUNNER_TEMP 'deploy'
+          $exe = Join-Path $deploy 'FarlinkUpdate.exe'
+          $report = Join-Path $deploy 'result.tsv'
+          $p = Start-Process $exe -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or 'inspect_complete' -notin (Get-Content $report)) { throw 'Inspection failed' }
+          Remove-Item $report
+          'wrong-checksum' | Set-Content (Join-Path $deploy 'installer.sha256')
+          Copy-Item $exe (Join-Path $deploy 'farlink-setup.exe')
+          $p = Start-Process $exe -Wait -PassThru
+          if ($p.ExitCode -ne 4 -or 'installer_hash_mismatch' -notin (Get-Content $report)) { throw 'Unverified installer was accepted' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-beta5-deployment-helper
+          path: ${{ runner.temp }}/deploy/FarlinkUpdate.exe
+          if-no-files-found: error
+          retention-days: 2
