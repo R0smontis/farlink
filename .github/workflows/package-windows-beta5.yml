@@ -91,6 +91,8 @@ jobs:
       - name: Exercise desktop regressions
         working-directory: source
         shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
         run: |
           $ErrorActionPreference = 'Stop'
           $checks = @('shell_drag_test','crossdesk_wire_test','paired_contacts_test','config_video_codec_roundtrip_test','config_cursor_mode_roundtrip_test','privacy_cover_style_test','connection_status_protocol_test','lan_route_test','lan_presence_test','stream_scheduling_test','windows_autostart_test','video_obsolete_arrival_feedback_test','slint_stream_render_test','slint_popup_render_test','slint_ui_smoke_test')
