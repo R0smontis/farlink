@@ -57,7 +57,7 @@ jobs:
           $src = Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate-prep/rm_probe.c'
           $out = Join-Path $env:RUNNER_TEMP 'rm_probe.exe'
           $vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
-          $cmd = "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /utf-8 /Fe:`"$out`" `"$src`" /link /SUBSYSTEM:CONSOLE rstrtmgr.lib"
+          $cmd = "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /utf-8 /Fe:`"$out`" `"$src`" /link /SUBSYSTEM:CONSOLE rstrtmgr.lib user32.lib"
           cmd.exe /c $cmd
           if ($LASTEXITCODE -ne 0 -or !(Test-Path $out)) { throw 'rm_probe build failed' }
           "RM_PROBE=$out" | Out-File -Append $env:GITHUB_ENV
