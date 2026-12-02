@@ -11,7 +11,6 @@ concurrency:
 env:
   FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
   FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
-  CUDA_PATH: ${{ runner.temp }}\cuda
 jobs:
   windows:
     runs-on: windows-2022
@@ -121,9 +120,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '7a313bc0c93b1a50bb03aa9783a199ae70c3b66e2d8084da65e8254a8577b925') { throw 'Unverified CUDA cudart archive' }
           $extract = Join-Path $env:RUNNER_TEMP 'cudart'
           Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-          $include = Join-Path $env:CUDA_PATH 'include'
+          $dest = Join-Path $env:RUNNER_TEMP 'cuda'
+          "CUDA_PATH=$dest" | Out-File -Append $env:GITHUB_ENV
+          $include = Join-Path $dest 'include'
           New-Item -ItemType Directory $include -Force | Out-Null
-          New-Item -ItemType Directory (Join-Path $env:CUDA_PATH 'lib/x64') -Force | Out-Null
+          New-Item -ItemType Directory (Join-Path $dest 'lib/x64') -Force | Out-Null
           foreach ($name in @('cuda.h', 'cudaTypedefs.h')) {
             $found = Get-ChildItem -Path $extract -Recurse -Filter $name | Select-Object -First 1
             if (-not $found) { throw "CUDA header $name missing from archive" }
