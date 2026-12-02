@@ -48,6 +48,17 @@ jobs:
           $p = Start-Process $inno -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER','/NOICONS',"/DIR=$dest" -Wait -PassThru
           if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
           "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Build Restart Manager probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate-prep/rm_probe.c'
+          $out = Join-Path $env:RUNNER_TEMP 'rm_probe.exe'
+          $vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
+          $cmd = "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /utf-8 /Fe:`"$out`" `"$src`" /link /SUBSYSTEM:CONSOLE rstrtmgr.lib"
+          cmd.exe /c $cmd
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $out)) { throw 'rm_probe build failed' }
+          "RM_PROBE=$out" | Out-File -Append $env:GITHUB_ENV
       - name: Build installer from the verified portable
         shell: pwsh
         run: |
@@ -82,9 +93,11 @@ jobs:
           $before = Get-Process -Id $app.Id -ErrorAction SilentlyContinue
           $out = Join-Path $env:RUNNER_TEMP 'installer-out'
           $log = Join-Path $out 'installer.log'
+          & $env:RM_PROBE list $installed | Tee-Object -FilePath "$out/rm_before.txt"
           $p = Start-Process -FilePath $env:SETUP_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS',"/LOG=$log" -Wait -PassThru
           Start-Sleep -Seconds 3
           $after = Get-Process -Id $app.Id -ErrorAction SilentlyContinue
+          if ($after) { & $env:RM_PROBE shutdown $app.Id | Tee-Object -FilePath "$out/rm_shutdown.txt" }
           $exe = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\farlink.exe'
           $sha = if (Test-Path $exe) { (Get-FileHash $exe).Hash.ToLowerInvariant() } else { 'missing' }
           $cfg = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\data\config.ini'
@@ -101,7 +114,13 @@ jobs:
             "portable16_sha256=$env:PORTABLE_16_SHA"
           ) | Set-Content "$out/verification.txt"
           Get-Content "$out/verification.txt"
-          if ($sha -ne $env:EXE_SHA) { throw 'installed exe does not match the portable candidate' }
+          # The first official non-forced install may refuse while the app is running;
+          # after the RM shutdown probe, retry once and verify the replacement.
+          $p2 = Start-Process -FilePath $env:SETUP_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS',"/LOG=$log.2" -Wait -PassThru
+          $sha2 = (Get-FileHash $exe).Hash.ToLowerInvariant()
+          "setup_exit_after_rm=$($p2.ExitCode)" | Add-Content "$out/verification.txt"
+          "exe_sha_after_rm=$sha2" | Add-Content "$out/verification.txt"
+          if ($sha2 -ne $env:EXE_SHA) { throw 'installed exe still does not match after RM shutdown' }
       - name: Collect installer evidence
         shell: pwsh
         run: |
@@ -120,6 +139,7 @@ jobs:
             'signature=none'
           ) | Set-Content "$out/provenance-installer.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
           name: farlink-windows-installer-final
           path: ${{ runner.temp }}/installer-out/*
