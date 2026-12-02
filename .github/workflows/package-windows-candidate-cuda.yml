@@ -116,7 +116,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $patch = Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate/nvenc_test.patch'
           $actual = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne '7597f43ff43742520f3706233326f810d622665c974ce567b4dd249e1e3d3950') { throw "NVENC test patch digest mismatch: $actual" }
+          if ($actual -ne '8f35ddfc63bbdbd2ebb0649f4fa1b1a266c7b2912912c5e74a98a8db54307db6') { throw "NVENC test patch digest mismatch: $actual" }
           $source = Join-Path $env:GITHUB_WORKSPACE 'source'
           git -C $source apply --check --whitespace=nowarn $patch
           if ($LASTEXITCODE -ne 0) { throw 'NVENC test patch does not apply' }
