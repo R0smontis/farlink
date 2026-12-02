@@ -1,0 +1,1525 @@
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/cursor_capture_rect.h b/apps/desktop/src/platform/windows/screen_capturer/cursor_capture_rect.h
+new file mode 100644
+index 00000000..a4127a4a
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/screen_capturer/cursor_capture_rect.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
++ */
++
++#ifndef CROSSDESK_CURSOR_CAPTURE_RECT_H_
++#define CROSSDESK_CURSOR_CAPTURE_RECT_H_
++
++#include <cstdint>
++
++namespace crossdesk {
++
++// Pointer icon bounds in capture-local pixels. The origin can be negative
++// when the pointer is clipped by the captured monitor edge.
++struct CursorCaptureRect {
++  int64_t x = 0;
++  int64_t y = 0;
++  int64_t width = 0;
++  int64_t height = 0;
++};
++
++// Clips an icon rectangle to the capture surface. Returns false when the icon
++// is completely outside or any size is empty. The CPU cursor compositor and
++// the device-side overlay share this helper so both apply identical clipping,
++// hotspot handling and edge behavior.
++inline bool ClipCursorToCapture(int64_t icon_x, int64_t icon_y,
++                                int64_t icon_width, int64_t icon_height,
++                                int64_t capture_width, int64_t capture_height,
++                                CursorCaptureRect* clipped) {
++  if (!clipped || icon_width <= 0 || icon_height <= 0 ||
++      capture_width <= 0 || capture_height <= 0) {
++    return false;
++  }
++  const int64_t left = icon_x > 0 ? icon_x : 0;
++  const int64_t top = icon_y > 0 ? icon_y : 0;
++  const int64_t right =
++      icon_x + icon_width < capture_width ? icon_x + icon_width : capture_width;
++  const int64_t bottom = icon_y + icon_height < capture_height
++                             ? icon_y + icon_height
++                             : capture_height;
++  if (right <= left || bottom <= top) return false;
++  clipped->x = left;
++  clipped->y = top;
++  clipped->width = right - left;
++  clipped->height = bottom - top;
++  return true;
++}
++
++}  // namespace crossdesk
++
++#endif  // CROSSDESK_CURSOR_CAPTURE_RECT_H_
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/cursor_draw.h b/apps/desktop/src/platform/windows/screen_capturer/cursor_draw.h
+index ba2e591f..90a91980 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/cursor_draw.h
++++ b/apps/desktop/src/platform/windows/screen_capturer/cursor_draw.h
+@@ -11,12 +11,23 @@
+ 
+ #include <cstdint>
+ 
++#include "cursor_capture_rect.h"
++
+ namespace crossdesk {
+ 
+-// ptScreenPos is the input hotspot; DrawIconEx expects the bitmap's top-left.
+-inline bool CursorIntersectsCapture(const CURSORINFO& cursor, int left, int top,
+-                                    int width, int height, POINT* origin = nullptr) {
+-  if (!(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor) return false;
++struct CursorIconBounds {
++  int width = 0;
++  int height = 0;
++  int hotspot_x = 0;
++  int hotspot_y = 0;
++};
++
++// Reads the pointer bitmap metrics and hotspot. GetIconInfo returns owned
++// copies of the color and mask bitmaps, so they are released immediately.
++inline bool GetCursorIconBounds(const CURSORINFO& cursor,
++                                CursorIconBounds* bounds) {
++  if (!bounds || !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor)
++    return false;
+   struct CursorIconInfo : ICONINFO {
+     CursorIconInfo() : ICONINFO{} {}
+     ~CursorIconInfo() {
+@@ -27,19 +38,36 @@ inline bool CursorIntersectsCapture(const CURSORINFO& cursor, int left, int top,
+   if (!GetIconInfo(cursor.hCursor, &icon)) return false;
+   BITMAP bitmap{};
+   if (!GetObject(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(bitmap),
+-                 &bitmap))
++                 &bitmap)) {
+     return false;
+-  const int cursor_width = bitmap.bmWidth;
+-  const int cursor_height =
+-      icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
++  }
++  bounds->width = bitmap.bmWidth;
++  bounds->height = icon.hbmColor ? bitmap.bmHeight : bitmap.bmHeight / 2;
++  bounds->hotspot_x = static_cast<int>(icon.xHotspot);
++  bounds->hotspot_y = static_cast<int>(icon.yHotspot);
++  return bounds->width > 0 && bounds->height > 0;
++}
++
++// ptScreenPos is the input hotspot; DrawIconEx expects the bitmap's top-left.
++// origin receives that bitmap origin in capture-local coordinates, which can
++// be negative for a pointer clipped by a monitor edge.
++inline bool CursorIntersectsCapture(const CURSORINFO& cursor, int left, int top,
++                                    int width, int height,
++                                    POINT* origin = nullptr) {
++  CursorIconBounds bounds;
++  if (!GetCursorIconBounds(cursor, &bounds)) return false;
+   const int64_t x =
+-      static_cast<int64_t>(cursor.ptScreenPos.x) - left - icon.xHotspot;
++      static_cast<int64_t>(cursor.ptScreenPos.x) - left - bounds.hotspot_x;
+   const int64_t y =
+-      static_cast<int64_t>(cursor.ptScreenPos.y) - top - icon.yHotspot;
+-  if (x >= width || y >= height || x + cursor_width <= 0 ||
+-      y + cursor_height <= 0)
++      static_cast<int64_t>(cursor.ptScreenPos.y) - top - bounds.hotspot_y;
++  CursorCaptureRect clipped;
++  if (!ClipCursorToCapture(x, y, bounds.width, bounds.height, width, height,
++                           &clipped)) {
+     return false;
+-  if (origin) *origin = {static_cast<LONG>(x), static_cast<LONG>(y)};
++  }
++  if (origin) {
++    *origin = {static_cast<LONG>(x), static_cast<LONG>(y)};
++  }
+   return true;
+ }
+ 
+@@ -53,4 +81,4 @@ inline bool DrawCursorInCapture(HDC dc, const CURSORINFO& cursor, int left,
+ 
+ }  // namespace crossdesk
+ 
+-#endif
+\ No newline at end of file
++#endif  // _CURSOR_DRAW_H_
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp b/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp
+new file mode 100644
+index 00000000..d56ecdcd
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp
+@@ -0,0 +1,191 @@
++#include "dxgi_cursor_compositor.h"
++
++#include <cstring>
++
++#include "cursor_capture_rect.h"
++#include "cursor_draw.h"
++
++namespace crossdesk {
++
++DxgiCursorCompositor::DxgiCursorCompositor(ID3D11Device* device)
++    : device_(device) {
++  if (device_) device_->GetImmediateContext(context_.GetAddressOf());
++}
++
++DxgiCursorCompositor::~DxgiCursorCompositor() { Reset(); }
++
++void DxgiCursorCompositor::Reset() {
++  staging_.Reset();
++  ResetSurface();
++  last_rect_ = {};
++  last_readback_pixels_ = 0;
++  failed_ = false;
++}
++
++bool DxgiCursorCompositor::Compose(ID3D11Texture2D* clean,
++                                   ID3D11Texture2D* target,
++                                   const CURSORINFO& cursor, int display_left,
++                                   int display_top, bool refresh_all,
++                                   bool* cursor_drawn) {
++  if (cursor_drawn) *cursor_drawn = false;
++  last_readback_pixels_ = 0;
++  if (failed_ || !device_ || !context_ || !clean || !target) return false;
++  if (clean == target) return false;
++  D3D11_TEXTURE2D_DESC clean_desc{}, target_desc{};
++  clean->GetDesc(&clean_desc);
++  target->GetDesc(&target_desc);
++  if (clean_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
++      target_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
++      clean_desc.Width != target_desc.Width ||
++      clean_desc.Height != target_desc.Height || !target_desc.Width ||
++      !target_desc.Height) {
++    return false;
++  }
++
++  const bool restore_last =
++      !refresh_all && last_rect_.right > last_rect_.left &&
++      last_rect_.bottom > last_rect_.top &&
++      last_rect_.left >= 0 && last_rect_.top >= 0 &&
++      static_cast<UINT>(last_rect_.right) <= target_desc.Width &&
++      static_cast<UINT>(last_rect_.bottom) <= target_desc.Height;
++  if (refresh_all || (!restore_last && (last_rect_.right > last_rect_.left ||
++                                        last_rect_.bottom > last_rect_.top))) {
++    // A new desktop, a resized target or an unverified overlay state must not
++    // inherit pixels from a previous frame.
++    context_->CopyResource(target, clean);
++    last_rect_ = {};
++  } else if (restore_last) {
++    const D3D11_BOX box{static_cast<UINT>(last_rect_.left),
++                        static_cast<UINT>(last_rect_.top), 0,
++                        static_cast<UINT>(last_rect_.right),
++                        static_cast<UINT>(last_rect_.bottom), 1};
++    context_->CopySubresourceRegion(target, 0, last_rect_.left, last_rect_.top,
++                                    0, clean, 0, &box);
++    last_rect_ = {};
++  }
++
++  CursorIconBounds icon;
++  if (!GetCursorIconBounds(cursor, &icon)) return true;
++  const int64_t icon_x = static_cast<int64_t>(cursor.ptScreenPos.x) -
++                         display_left - icon.hotspot_x;
++  const int64_t icon_y = static_cast<int64_t>(cursor.ptScreenPos.y) -
++                         display_top - icon.hotspot_y;
++  CursorCaptureRect clipped;
++  if (!ClipCursorToCapture(icon_x, icon_y, icon.width, icon.height,
++                           target_desc.Width, target_desc.Height, &clipped)) {
++    return true;
++  }
++  const UINT width = static_cast<UINT>(clipped.width);
++  const UINT height = static_cast<UINT>(clipped.height);
++  const UINT left = static_cast<UINT>(clipped.x);
++  const UINT top = static_cast<UINT>(clipped.y);
++  if (!EnsureStaging(width, height)) {
++    failed_ = true;
++    return false;
++  }
++
++  const D3D11_BOX source_box{left, top, 0, left + width, top + height, 1};
++  context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, clean, 0,
++                                  &source_box);
++  D3D11_MAPPED_SUBRESOURCE mapped{};
++  if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
++    failed_ = true;
++    return false;
++  }
++  if (!EnsureSurface(static_cast<int>(width), static_cast<int>(height))) {
++    context_->Unmap(staging_.Get(), 0);
++    failed_ = true;
++    return false;
++  }
++  const auto* source = static_cast<const uint8_t*>(mapped.pData);
++  auto* destination = static_cast<uint8_t*>(bits_);
++  const size_t row_bytes = static_cast<size_t>(width) * 4;
++  const size_t destination_pitch = static_cast<size_t>(width_) * 4;
++  for (UINT row = 0; row < height; ++row) {
++    std::memcpy(destination + row * destination_pitch,
++                source + static_cast<size_t>(row) * mapped.RowPitch, row_bytes);
++  }
++  context_->Unmap(staging_.Get(), 0);
++
++  const int draw_x = static_cast<int>(icon_x - clipped.x);
++  const int draw_y = static_cast<int>(icon_y - clipped.y);
++  const bool drew =
++      DrawIconEx(dc_, draw_x, draw_y, cursor.hCursor, 0, 0, 0, nullptr,
++                 DI_NORMAL) != FALSE;
++  GdiFlush();
++  if (!drew) return true;
++
++  const D3D11_BOX destination_box{left, top, 0, left + width, top + height, 1};
++  context_->UpdateSubresource(target, 0, &destination_box, bits_,
++                              static_cast<UINT>(width_) * 4, 0);
++  last_rect_ = {static_cast<LONG>(left), static_cast<LONG>(top),
++                static_cast<LONG>(left + width), static_cast<LONG>(top + height)};
++  last_readback_pixels_ = width * height;
++  if (cursor_drawn) *cursor_drawn = true;
++  return true;
++}
++
++bool DxgiCursorCompositor::EnsureStaging(UINT width, UINT height) {
++  D3D11_TEXTURE2D_DESC existing{};
++  if (staging_) staging_->GetDesc(&existing);
++  if (staging_ && existing.Width >= width && existing.Height >= height) {
++    return true;
++  }
++  staging_.Reset();
++  D3D11_TEXTURE2D_DESC desc{};
++  desc.Width = width;
++  desc.Height = height;
++  desc.MipLevels = 1;
++  desc.ArraySize = 1;
++  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  desc.SampleDesc.Count = 1;
++  desc.Usage = D3D11_USAGE_STAGING;
++  desc.BindFlags = 0;
++  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  desc.MiscFlags = 0;
++  return SUCCEEDED(device_->CreateTexture2D(
++      &desc, nullptr, staging_.ReleaseAndGetAddressOf()));
++}
++
++bool DxgiCursorCompositor::EnsureSurface(int width, int height) {
++  if (bits_ && width_ >= width && height_ >= height) return true;
++  ResetSurface();
++  if (width <= 0 || height <= 0) return false;
++  dc_ = CreateCompatibleDC(nullptr);
++  if (!dc_) return false;
++  BITMAPINFO info{};
++  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++  info.bmiHeader.biWidth = width;
++  info.bmiHeader.biHeight = -height;
++  info.bmiHeader.biPlanes = 1;
++  info.bmiHeader.biBitCount = 32;
++  info.bmiHeader.biCompression = BI_RGB;
++  bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &bits_, nullptr, 0);
++  if (!bitmap_ || !bits_) {
++    ResetSurface();
++    return false;
++  }
++  previous_ = SelectObject(dc_, bitmap_);
++  if (!previous_ || previous_ == HGDI_ERROR) {
++    previous_ = nullptr;
++    ResetSurface();
++    return false;
++  }
++  width_ = width;
++  height_ = height;
++  return true;
++}
++
++void DxgiCursorCompositor::ResetSurface() {
++  if (dc_ && previous_) SelectObject(dc_, previous_);
++  if (bitmap_) DeleteObject(bitmap_);
++  if (dc_) DeleteDC(dc_);
++  dc_ = nullptr;
++  bitmap_ = nullptr;
++  previous_ = nullptr;
++  bits_ = nullptr;
++  width_ = 0;
++  height_ = 0;
++}
++
++}  // namespace crossdesk
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.h b/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.h
+new file mode 100644
+index 00000000..7772dbc7
+--- /dev/null
++++ b/apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.h
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
++ */
++
++#ifndef CROSSDESK_DXGI_CURSOR_COMPOSITOR_H_
++#define CROSSDESK_DXGI_CURSOR_COMPOSITOR_H_
++
++#include <Windows.h>
++#include <d3d11.h>
++#include <wrl/client.h>
++
++#include <cstdint>
++
++namespace crossdesk {
++
++// Composites the Windows pointer into a private BGRA desktop copy on the
++// capture device. Only the pointer's clipped rectangle is read back, drawn by
++// GDI and uploaded again; the clean desktop texture is never modified. A
++// cursor-only update therefore avoids a full-screen staging readback.
++class DxgiCursorCompositor {
++ public:
++  explicit DxgiCursorCompositor(ID3D11Device* device);
++  ~DxgiCursorCompositor();
++
++  DxgiCursorCompositor(const DxgiCursorCompositor&) = delete;
++  DxgiCursorCompositor& operator=(const DxgiCursorCompositor&) = delete;
++
++  // Draws |cursor| over |clean| into |target|. |refresh_all| copies the whole
++  // clean desktop first and is required after a new desktop present; otherwise
++  // only the previously drawn cursor rectangle is restored. Returns false when
++  // the device or texture is unusable, in which case the caller must fall back
++  // to the CPU compositor. |cursor_drawn| reports whether GDI actually drew
++  // the pointer; a failed draw leaves the target equal to the clean desktop.
++  bool Compose(ID3D11Texture2D* clean, ID3D11Texture2D* target,
++               const CURSORINFO& cursor, int display_left, int display_top,
++               bool refresh_all, bool* cursor_drawn);
++
++  void Reset();
++
++  // Diagnostics shared by the capture log and the narrow device test. The
++  // readback count is exactly the clipped pointer area, never the frame.
++  UINT LastReadbackPixels() const { return last_readback_pixels_; }
++  RECT LastCursorRect() const { return last_rect_; }
++
++ private:
++  bool EnsureStaging(UINT width, UINT height);
++  bool EnsureSurface(int width, int height);
++  void ResetSurface();
++
++  Microsoft::WRL::ComPtr<ID3D11Device> device_;
++  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
++  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
++  HDC dc_ = nullptr;
++  HBITMAP bitmap_ = nullptr;
++  HGDIOBJ previous_ = nullptr;
++  void* bits_ = nullptr;
++  int width_ = 0;
++  int height_ = 0;
++  RECT last_rect_{};
++  UINT last_readback_pixels_ = 0;
++  bool failed_ = false;
++};
++
++}  // namespace crossdesk
++
++#endif  // CROSSDESK_DXGI_CURSOR_COMPOSITOR_H_
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp b/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp
+index 3de481e4..5b4b0341 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp
++++ b/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp
+@@ -3,6 +3,7 @@
+ #include <d3d10.h>
+ #include <libyuv.h>
+ 
++#include "dxgi_cursor_compositor.h"
+ #include "rd_log.h"
+ 
+ namespace crossdesk {
+@@ -185,29 +186,118 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
+ }
+ 
+ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* desktop) {
+-  D3D11_TEXTURE2D_DESC desc{};
+-  desktop->GetDesc(&desc);
+-  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+-      ((desc.Width | desc.Height) & 1))
+-    return {};
+-  return Convert(desktop, desc.Width, desc.Height);
++  return ConvertFrom(desktop, nullptr, 0, 0, nullptr);
+ }
+ 
+-ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
+-                                              UINT width, UINT height) {
+-  if (disabled_) return {};
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertWithCursor(
++    ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
++    int display_top, bool* cursor_drawn) {
++  return ConvertFrom(desktop, &cursor, display_left, display_top, cursor_drawn);
++}
++
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::Recapture() {
++  return ConvertFrom(nullptr, nullptr, 0, 0, nullptr);
++}
++
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::RecaptureWithCursor(
++    const CURSORINFO& cursor, int display_left, int display_top,
++    bool* cursor_drawn) {
++  return ConvertFrom(nullptr, &cursor, display_left, display_top, cursor_drawn);
++}
++
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
++    ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
++    int display_top, bool* cursor_drawn) {
++  if (cursor_drawn) *cursor_drawn = false;
++  if (disabled_ || !device_) return {};
+   D3D11_TEXTURE2D_DESC desc{};
+-  texture->GetDesc(&desc);
++  if (desktop) {
++    desktop->GetDesc(&desc);
++    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
++        ((desc.Width | desc.Height) & 1)) {
++      return {};
++    }
++  } else {
++    if (!source_) return {};
++    source_->GetDesc(&desc);
++  }
+   if (processor_ &&
+-      (source_width_ != desc.Width || source_height_ != desc.Height))
++      (source_width_ != desc.Width || source_height_ != desc.Height)) {
++    // A pointer-only update has no desktop to seed rebuilt resources.
++    if (!desktop) return {};
+     *this = DxgiNv12Frames(device_.Get());
+-  if (!processor_ && !Init(desc, width, height)) {
++  }
++  if (!processor_ && !Init(desc, desc.Width, desc.Height)) {
+     disabled_ = true;
+     LOG_WARN(
+         "DXGI: BGRA to NV12 video processing unavailable; using CPU "
+         "conversion");
+     return {};
+   }
++  if (desktop) {
++    if (!source_) return {};
++    context_->CopyResource(source_.Get(), desktop);
++    // Any present invalidates the private composed copy, even when the pointer
++    // is hidden, because desktop pixels outside the cursor rectangle changed.
++    composed_valid_ = false;
++  }
++  ID3D11VideoProcessorInputView* view = input_.Get();
++  if (cursor) {
++    if (cursor_overlay_unavailable_) return {};
++    if (!EnsureComposed()) {
++      cursor_overlay_unavailable_ = true;
++      return {};
++    }
++    bool drew = false;
++    if (!cursor_compositor_->Compose(source_.Get(), composed_.Get(), *cursor,
++                                     display_left, display_top,
++                                     !composed_valid_, &drew)) {
++      composed_valid_ = false;
++      cursor_overlay_unavailable_ = true;
++      return {};
++    }
++    composed_valid_ = true;
++    if (drew) {
++      view = composed_input_.Get();
++      if (cursor_drawn) *cursor_drawn = true;
++    }
++  }
++  return Blit(view, desc.Width, desc.Height);
++}
++
++bool DxgiNv12Frames::EnsureComposed() {
++  if (composed_) {
++    if (cursor_compositor_) return true;
++    composed_.Reset();
++    composed_input_.Reset();
++  }
++  if (!source_ || !video_ || !enumerator_ || !device_) return false;
++  D3D11_TEXTURE2D_DESC desc{};
++  source_->GetDesc(&desc);
++  desc.Usage = D3D11_USAGE_DEFAULT;
++  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
++  desc.CPUAccessFlags = 0;
++  desc.MiscFlags = 0;
++  if (FAILED(device_->CreateTexture2D(&desc, nullptr,
++                                      composed_.GetAddressOf()))) {
++    return false;
++  }
++  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
++  view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
++  if (FAILED(video_->CreateVideoProcessorInputView(
++          composed_.Get(), enumerator_.Get(), &view,
++          composed_input_.GetAddressOf()))) {
++    composed_.Reset();
++    return false;
++  }
++  cursor_compositor_ = std::make_unique<DxgiCursorCompositor>(device_.Get());
++  composed_valid_ = false;
++  return true;
++}
++
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::Blit(
++    ID3D11VideoProcessorInputView* view, UINT width, UINT height) {
++  if (!view || !processor_ || !video_context_) return {};
+   for (auto& slot : slots_) {
+     if (!slot) {
+       slot.Attach(new DxgiNv12Frame);
+@@ -225,22 +315,9 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
+     // done.
+     if (slot->refs_.load() != 1 || slot->key_->AcquireSync(0, 0) != S_OK)
+       continue;
+-    ComPtr<ID3D11VideoProcessorInputView> view = input_;
+-    if (source_) {
+-      context_->CopyResource(source_.Get(), texture);
+-    } else {
+-      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
+-      input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+-      if (FAILED(video_->CreateVideoProcessorInputView(
+-              texture, enumerator_.Get(), &input_desc, &view))) {
+-        slot->key_->ReleaseSync(0);
+-        disabled_ = true;
+-        return {};
+-      }
+-    }
+     D3D11_VIDEO_PROCESSOR_STREAM stream{};
+     stream.Enable = TRUE;
+-    stream.pInputSurface = view.Get();
++    stream.pInputSurface = view;
+     const HRESULT blt = video_context_->VideoProcessorBlt(
+         processor_.Get(), slot->output_.Get(), 0, 1, &stream);
+     const HRESULT released = slot->key_->ReleaseSync(0);
+@@ -257,4 +334,35 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
+   return {};
+ }
+ 
++ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
++                                              UINT width, UINT height) {
++  if (disabled_) return {};
++  D3D11_TEXTURE2D_DESC desc{};
++  texture->GetDesc(&desc);
++  if (processor_ &&
++      (source_width_ != desc.Width || source_height_ != desc.Height))
++    *this = DxgiNv12Frames(device_.Get());
++  if (!processor_ && !Init(desc, width, height)) {
++    disabled_ = true;
++    LOG_WARN(
++        "DXGI: BGRA to NV12 video processing unavailable; using CPU "
++        "conversion");
++    return {};
++  }
++  ComPtr<ID3D11VideoProcessorInputView> view = input_;
++  if (source_) {
++    context_->CopyResource(source_.Get(), texture);
++  } else {
++    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
++    input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
++    if (FAILED(video_->CreateVideoProcessorInputView(
++            texture, enumerator_.Get(), &input_desc,
++            view.ReleaseAndGetAddressOf()))) {
++      disabled_ = true;
++      return {};
++    }
++  }
++  return Blit(view.Get(), width, height);
++}
++
+ }  // namespace crossdesk
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.h b/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.h
+index 9de91157..eb342614 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.h
++++ b/apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.h
+@@ -7,6 +7,7 @@
+ #ifndef _DXGI_NV12_FRAMES_H_
+ #define _DXGI_NV12_FRAMES_H_
+ 
++#include <Windows.h>
+ #include <d3d11.h>
+ #include <wrl/client.h>
+ 
+@@ -15,6 +16,7 @@
+ #include <memory>
+ #include <mutex>
+ 
++#include "dxgi_cursor_compositor.h"
+ #include "minirtc.h"
+ 
+ namespace crossdesk {
+@@ -49,6 +51,19 @@ class DxgiNv12Frames {
+  public:
+   explicit DxgiNv12Frames(ID3D11Device* device) : device_(device) {}
+   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* desktop);
++  // Draws the live pointer into a private device-side copy of the desktop,
++  // then converts that copy. The clean desktop returned by CleanDesktop() is
++  // never modified, so later cursor-only updates can reuse it. |cursor_drawn|
++  // is false when GDI could not draw the pointer; the frame is then clean.
++  Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertWithCursor(
++      ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
++      int display_top, bool* cursor_drawn);
++  // Re-emit the last clean desktop without a new present. These are the
++  // pointer-only update paths: no desktop readback and no duplicate acquire.
++  Microsoft::WRL::ComPtr<DxgiNv12Frame> Recapture();
++  Microsoft::WRL::ComPtr<DxgiNv12Frame> RecaptureWithCursor(
++      const CURSORINFO& cursor, int display_left, int display_top,
++      bool* cursor_drawn);
+   ID3D11Texture2D* CleanDesktop() const { return source_.Get(); }
+ 
+  private:
+@@ -56,7 +71,13 @@ class DxgiNv12Frames {
+   friend struct DxgiNv12Scaler;
+   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* texture,
+                                                 UINT width, UINT height);
++  Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertFrom(
++      ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
++      int display_top, bool* cursor_drawn);
++  Microsoft::WRL::ComPtr<DxgiNv12Frame> Blit(
++      ID3D11VideoProcessorInputView* view, UINT width, UINT height);
+   bool Init(const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height);
++  bool EnsureComposed();
+   std::shared_ptr<DxgiNv12Scaler> scaler_;
+   UINT source_width_ = 0, source_height_ = 0;
+   Microsoft::WRL::ComPtr<ID3D11Device> device_;
+@@ -67,6 +88,16 @@ class DxgiNv12Frames {
+   Microsoft::WRL::ComPtr<ID3D11VideoProcessor> processor_;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> source_;
+   Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> input_;
++  // Private copy used only when the pointer must be embedded. It is kept
++  // between frames so a cursor move can restore the previous rectangle and
++  // redraw a small region instead of copying the whole desktop.
++  Microsoft::WRL::ComPtr<ID3D11Texture2D> composed_;
++  Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> composed_input_;
++  std::unique_ptr<DxgiCursorCompositor> cursor_compositor_;
++  bool composed_valid_ = false;
++  // A device/driver that rejects the composed input view keeps using the CPU
++  // compositor until the duplication (and this object) is rebuilt.
++  bool cursor_overlay_unavailable_ = false;
+   std::array<Microsoft::WRL::ComPtr<DxgiNv12Frame>, 3> slots_;
+   bool disabled_ = false;
+ };
+diff --git a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp
+index c5dbfffb..fb0883e3 100644
+--- a/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp
++++ b/apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp
+@@ -361,7 +361,14 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
+         "DXGI: HDR output captured as 8-bit BGRA; the FP16 desktop is "
+         "unavailable and highlights will clip");
+   }
+-#if USE_CUDA
++  // MiniRTC's encoder factory now builds NvidiaVideoEncoder on every Windows
++  // x64 target, including USE_CUDA=0, because that backend consumes shared
++  // D3D11 NV12 textures without CUDA. Keep the capture-side texture path on
++  // the same platform capability. The NVIDIA vendor check and
++  // DxgiNv12Frame::Init's keyed-mutex shared-handle check still decide
++  // whether a frame actually stays on the GPU; otherwise Convert() returns
++  // null and the CPU compositor remains in use.
++#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)
+   if (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED) {
+     DXGI_ADAPTER_DESC adapter{};
+     if (SUCCEEDED(output_adapter->GetDesc(&adapter)) && adapter.VendorId == 0x10DE)
+@@ -556,6 +563,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
+   bool cached_cursor_embedded = false;
+   FrameCursor cached_cursor;
+   Microsoft::WRL::ComPtr<DxgiNv12Frame> cached_gpu;
++  bool cached_gpu_has_cursor = false;
++  // True while staging_ holds the latest desktop present, which happens after
++  // a CPU conversion. A GPU-only present leaves only source_ current.
++  bool staging_current = false;
+   const auto deliver = [&](const std::string& stream_id, bool embedded) {
+     CapturedCursorFrameScope cursor_scope(embedded);
+     if (cached_gpu) {
+@@ -576,6 +587,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
+   while (running_) {
+     if (paused_) {
+       cached_gpu.Reset();
++      cached_gpu_has_cursor = false;
++      staging_current = false;
+       cached_frame_valid = false;
+       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+       continue;
+@@ -588,6 +601,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
+     if (cached_generation != duplication_generation_) {
+       // A switched or lost output may never deliver another present.
+       cached_gpu.Reset();
++      cached_gpu_has_cursor = false;
++      staging_current = false;
+       cached_frame_valid = false;
+     }
+     const auto now = std::chrono::steady_clock::now();
+@@ -603,6 +618,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+       const bool changed = EnumerateDisplays();
+       if (changed || refresh || !duplication_) {
+         cached_frame_valid = false;
++        staging_current = false;
+         ReleaseDuplication();
+         CreateDuplicationForMonitor(monitor_index_.load());
+         capture_lock.unlock();
+@@ -614,6 +630,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+     }
+     if (!duplication_) {
+       cached_frame_valid = false;
++      staging_current = false;
+       capture_lock.unlock();
+       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+       continue;
+@@ -634,19 +651,70 @@ void ScreenCapturerDxgi::CaptureLoop() {
+       const auto delivery_time = std::chrono::steady_clock::now();
+       if (!redraw && delivery_time - last_delivery < kStaticRefreshInterval)
+         return;
+-      if (cached_gpu && redraw && cursor.draw) {
+-        // Cursor composition must start from the clean BGRA desktop, even on
+-        // a pointer-only acquire. The next desktop present can use NV12 again.
+-        if (!StageTexture(gpu_frames_->CleanDesktop())) return;
++      // A failed GDI cursor draw is retried on the next refresh.
++      const bool needs_conversion =
++          redraw || (cursor.draw && !cached_cursor_embedded);
++      const auto convert_cpu = [&]() {
++        // A GPU-only present leaves source_ current but staging_ stale.
++        if (!staging_current) {
++          if (!gpu_frames_ || !gpu_frames_->CleanDesktop() ||
++              !StageTexture(gpu_frames_->CleanDesktop())) {
++            return false;
++          }
++          staging_current = true;
++        }
+         cached_gpu.Reset();
+-      }
+-      if (cached_gpu) cached_cursor_embedded = cursor.already_embedded;
+-      // Retry a failed GDI cursor draw on the next refresh.
+-      if (!cached_gpu && (redraw || (cursor.draw && !cached_cursor_embedded)) &&
+-          !ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
+-                        cursor_compositor)) {
+-        cached_frame_valid = false;
+-        return;
++        cached_gpu_has_cursor = false;
++        return ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
++                            cursor_compositor) != 0;
++      };
++      if (needs_conversion) {
++        bool have_frame = false;
++        if (cursor.draw) {
++          // Pointer-only updates reuse the clean desktop already on the
++          // device. No new acquire and no full-screen readback is involved.
++          if (gpu_frames_) {
++            const auto& display = display_info_list_[cached_monitor];
++            bool drawn = false;
++            auto gpu = gpu_frames_->RecaptureWithCursor(
++                cursor.info, display.left, display.top, &drawn);
++            if (gpu) {
++              cached_gpu = gpu;
++              cached_gpu_has_cursor = drawn;
++              cached_cursor_embedded = cursor.already_embedded || drawn;
++              have_frame = true;
++            }
++          }
++          if (!have_frame) {
++            if (!convert_cpu()) {
++              cached_frame_valid = false;
++              return;
++            }
++            have_frame = true;
++          }
++        } else {
++          if (cached_gpu && !cached_gpu_has_cursor) {
++            // The cached frame already matches the hidden/embedded pointer.
++            cached_cursor_embedded = cursor.already_embedded;
++            have_frame = true;
++          } else if (gpu_frames_) {
++            auto gpu = gpu_frames_->Recapture();
++            if (gpu) {
++              cached_gpu = gpu;
++              cached_gpu_has_cursor = false;
++              cached_cursor_embedded = cursor.already_embedded;
++              have_frame = true;
++            }
++          }
++          if (!have_frame) {
++            if (!convert_cpu()) {
++              cached_frame_valid = false;
++              return;
++            }
++            have_frame = true;
++          }
++        }
++        if (!have_frame) return;
+       }
+       cached_cursor = cursor;
+       last_delivery = delivery_time;
+@@ -668,6 +736,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+     // a backend rebuild. Display recovery retains the session privacy state.
+     if (FAILED(hr)) {
+       cached_frame_valid = false;
++      staging_current = false;
+       LOG_ERROR("DXGI: AcquireNextFrame failed, hr={}", (int)hr);
+       ReleaseDuplication();
+       // A single ACCESS_LOST (mode switch, fullscreen toggle, UAC return) is
+@@ -696,6 +765,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+     if (frame_info.LastPresentTime.QuadPart == 0) {
+       if (FAILED(ReleaseAcquiredFrame())) {
+         cached_frame_valid = false;
++        staging_current = false;
+         ReleaseDuplication();
+         next_topology_check = std::chrono::steady_clock::now();
+       } else {
+@@ -734,6 +804,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+         // fallback and keeps the session alive with valid 8-bit frames.
+         fp16_duplication_disabled_ = true;
+         cached_frame_valid = false;
++        staging_current = false;
+         ReleaseAcquiredFrame();
+         ReleaseDuplication();
+         next_topology_check = std::chrono::steady_clock::now();
+@@ -749,6 +820,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+         logged_unexpected_format_ = true;
+       }
+       cached_frame_valid = false;
++      staging_current = false;
+       ReleaseAcquiredFrame();
+       ReleaseDuplication();
+       next_topology_check = std::chrono::steady_clock::now();
+@@ -757,13 +829,37 @@ void ScreenCapturerDxgi::CaptureLoop() {
+ 
+     const auto cursor = read_cursor();
+     cached_gpu.Reset();
+-    if (!cursor.draw && gpu_frames_)
+-      cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
++    cached_gpu_has_cursor = false;
+     bool cursor_embedded = cursor.already_embedded;
+-    const bool converted = cached_gpu ||
+-        (StageTexture(desktop_bgra.Get()) &&
+-         ConvertFrame(frame_monitor, cursor, &cursor_embedded,
+-                      cursor_compositor));
++    bool converted = false;
++    if (gpu_frames_) {
++      if (cursor.draw) {
++        const auto& display = display_info_list_[frame_monitor];
++        bool drawn = false;
++        cached_gpu = gpu_frames_->ConvertWithCursor(
++            desktop_bgra.Get(), cursor.info, display.left, display.top,
++            &drawn);
++        if (cached_gpu) {
++          cached_gpu_has_cursor = drawn;
++          cursor_embedded = cursor.already_embedded || drawn;
++          converted = true;
++          staging_current = false;
++        }
++      } else {
++        cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
++        if (cached_gpu) {
++          cursor_embedded = cursor.already_embedded;
++          converted = true;
++          staging_current = false;
++        }
++      }
++    }
++    if (!converted) {
++      converted = StageTexture(desktop_bgra.Get()) &&
++                  ConvertFrame(frame_monitor, cursor, &cursor_embedded,
++                               cursor_compositor);
++      staging_current = converted;
++    }
+ 
+     const std::string stream_id = MakeDisplayStreamId(frame_monitor);
+     cached_generation = duplication_generation_;
+@@ -785,6 +881,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
+     // A mode/desktop transition can invalidate the acquire during readback.
+     // Do not publish that frame if releasing it reports the lost capture.
+     if (FAILED(ReleaseAcquiredFrame())) {
++      staging_current = false;
+       ReleaseDuplication();
+       next_topology_check = std::chrono::steady_clock::now();
+       continue;
+diff --git a/apps/desktop/tests/windows_dxgi_cursor_compositor_test.cpp b/apps/desktop/tests/windows_dxgi_cursor_compositor_test.cpp
+new file mode 100644
+index 00000000..d3e00884
+--- /dev/null
++++ b/apps/desktop/tests/windows_dxgi_cursor_compositor_test.cpp
+@@ -0,0 +1,570 @@
++/*
++ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
++ *
++ * Pointer overlay checks for the DXGI capture path.
++ *
++ * The clipping vectors run on every desktop host. On Windows the test also
++ * drives the production DxgiCursorCompositor over a headless WARP device with
++ * synthetic desktop and icon bitmaps: no window, no network and no access to
++ * the real desktop. Every GPU result is read back and compared byte-for-byte
++ * with the production CPU compositor. Cursor-only updates are timed against
++ * clean frames to show that only the pointer rectangle is read back.
++ */
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#ifdef CROSSDESK_CURSOR_TEST_NO_EXIT
++#include <stdexcept>
++#endif
++
++#include "cursor_capture_rect.h"
++
++#ifdef _WIN32
++#include <Windows.h>
++#include <d3d11.h>
++#include <wrl/client.h>
++
++#include <algorithm>
++#include <chrono>
++#include <string>
++
++#include "cursor_frame_compositor.h"
++#include "dxgi_cursor_compositor.h"
++#endif
++
++namespace {
++
++void Fail(const std::string& message) {
++  std::cerr << message << '\n';
++#ifdef CROSSDESK_CURSOR_TEST_NO_EXIT
++  // The headless GUI harness records the failure in a result file instead of
++  // exiting without flushing a console that does not exist.
++  throw std::runtime_error(message);
++#else
++  std::exit(1);
++#endif
++}
++
++void Expect(bool value, const std::string& message) {
++  if (!value) Fail(message);
++}
++
++void RunClipChecks() {
++  using crossdesk::ClipCursorToCapture;
++  using crossdesk::CursorCaptureRect;
++
++  CursorCaptureRect rect;
++  Expect(ClipCursorToCapture(10, 12, 16, 16, 100, 80, &rect),
++         "inside pointer must intersect");
++  Expect(rect.x == 10 && rect.y == 12 && rect.width == 16 && rect.height == 16,
++         "inside pointer must keep the icon bounds");
++
++  Expect(ClipCursorToCapture(-5, -7, 16, 16, 100, 80, &rect),
++         "top-left clipped pointer must intersect");
++  Expect(rect.x == 0 && rect.y == 0 && rect.width == 11 && rect.height == 9,
++         "top-left clipping must keep only the visible icon part");
++
++  Expect(ClipCursorToCapture(95, 75, 16, 16, 100, 80, &rect),
++         "bottom-right clipped pointer must intersect");
++  Expect(rect.x == 95 && rect.y == 75 && rect.width == 5 && rect.height == 5,
++         "bottom-right clipping must keep only the visible icon part");
++
++  Expect(ClipCursorToCapture(0, 0, 100, 80, 100, 80, &rect),
++         "exact-fit pointer must intersect");
++  Expect(rect.width == 100 && rect.height == 80,
++         "exact-fit pointer must keep the full bounds");
++
++  Expect(!ClipCursorToCapture(100, 0, 16, 16, 100, 80, &rect),
++         "pointer beyond the right edge must not intersect");
++  Expect(!ClipCursorToCapture(-16, 0, 16, 16, 100, 80, &rect),
++         "pointer beyond the left edge must not intersect");
++  Expect(!ClipCursorToCapture(0, 80, 16, 16, 100, 80, &rect),
++         "pointer beyond the bottom edge must not intersect");
++  Expect(!ClipCursorToCapture(0, -16, 16, 16, 100, 80, &rect),
++         "pointer beyond the top edge must not intersect");
++  Expect(!ClipCursorToCapture(0, 0, 0, 16, 100, 80, &rect),
++         "zero-width icon must not intersect");
++  Expect(!ClipCursorToCapture(0, 0, 16, 0, 100, 80, &rect),
++         "zero-height icon must not intersect");
++  Expect(!ClipCursorToCapture(0, 0, 16, 16, 0, 80, &rect),
++         "zero-width capture must not intersect");
++}
++
++#ifdef _WIN32
++
++using Microsoft::WRL::ComPtr;
++
++std::vector<uint8_t> MakeDesktop(int width, int height) {
++  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
++  for (int y = 0; y < height; ++y) {
++    for (int x = 0; x < width; ++x) {
++      const size_t offset = (static_cast<size_t>(y) * width + x) * 4;
++      pixels[offset + 0] = static_cast<uint8_t>((x * 7 + y * 3) & 0xff);
++      pixels[offset + 1] = static_cast<uint8_t>((x * 13 + y * 5) & 0xff);
++      pixels[offset + 2] = static_cast<uint8_t>((x * 17 + y * 11) & 0xff);
++      pixels[offset + 3] = 255;
++    }
++  }
++  return pixels;
++}
++
++ComPtr<ID3D11Texture2D> CreateBgraTexture(ID3D11Device* device, UINT width,
++                                          UINT height,
++                                          const std::vector<uint8_t>* pixels) {
++  D3D11_TEXTURE2D_DESC desc{};
++  desc.Width = width;
++  desc.Height = height;
++  desc.MipLevels = 1;
++  desc.ArraySize = 1;
++  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  desc.SampleDesc.Count = 1;
++  desc.Usage = D3D11_USAGE_DEFAULT;
++  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
++  D3D11_SUBRESOURCE_DATA data{};
++  if (pixels) {
++    data.pSysMem = pixels->data();
++    data.SysMemPitch = width * 4;
++  }
++  ComPtr<ID3D11Texture2D> texture;
++  if (FAILED(device->CreateTexture2D(&desc, pixels ? &data : nullptr,
++                                     texture.GetAddressOf()))) {
++    return {};
++  }
++  return texture;
++}
++
++std::vector<uint8_t> ReadBgra(ID3D11Device* device,
++                              ID3D11DeviceContext* context,
++                              ID3D11Texture2D* texture, UINT width,
++                              UINT height) {
++  D3D11_TEXTURE2D_DESC desc{};
++  texture->GetDesc(&desc);
++  desc.Usage = D3D11_USAGE_STAGING;
++  desc.BindFlags = 0;
++  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  desc.MiscFlags = 0;
++  ComPtr<ID3D11Texture2D> staging;
++  if (FAILED(device->CreateTexture2D(&desc, nullptr,
++                                     staging.GetAddressOf()))) {
++    return {};
++  }
++  context->CopyResource(staging.Get(), texture);
++  D3D11_MAPPED_SUBRESOURCE mapped{};
++  if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
++    return {};
++  }
++  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
++  for (UINT row = 0; row < height; ++row) {
++    std::memcpy(pixels.data() + static_cast<size_t>(row) * width * 4,
++                static_cast<const uint8_t*>(mapped.pData) +
++                    static_cast<size_t>(row) * mapped.RowPitch,
++                static_cast<size_t>(width) * 4);
++  }
++  context->Unmap(staging.Get(), 0);
++  return pixels;
++}
++
++HBITMAP CreateMaskBitmap(int width, int height, bool pattern) {
++  const size_t stride = static_cast<size_t>((width + 15) / 16) * 2;
++  std::vector<uint8_t> bits(stride * height, 0);
++  if (pattern) {
++    for (int y = 0; y < height; ++y) {
++      for (int x = 0; x < width; ++x) {
++        if (((x / 4) + (y / 4)) & 1) {
++          bits[static_cast<size_t>(y) * stride + x / 8] |=
++              static_cast<uint8_t>(0x80u >> (x & 7));
++        }
++      }
++    }
++  }
++  return CreateBitmap(width, height, 1, 1, bits.data());
++}
++
++HICON CreateColorCursor(int width, int height, int hotspot_x, int hotspot_y) {
++  HDC dc = CreateCompatibleDC(nullptr);
++  if (!dc) return nullptr;
++  BITMAPINFO info{};
++  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++  info.bmiHeader.biWidth = width;
++  info.bmiHeader.biHeight = -height;
++  info.bmiHeader.biPlanes = 1;
++  info.bmiHeader.biBitCount = 32;
++  info.bmiHeader.biCompression = BI_RGB;
++  void* bits = nullptr;
++  HBITMAP color =
++      CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
++  DeleteDC(dc);
++  if (!color || !bits) return nullptr;
++  auto* pixels = static_cast<uint8_t*>(bits);
++  for (int y = 0; y < height; ++y) {
++    for (int x = 0; x < width; ++x) {
++      uint8_t* pixel = pixels + (static_cast<size_t>(y) * width + x) * 4;
++      if (x < width / 2) {
++        pixel[0] = 30;
++        pixel[1] = 60;
++        pixel[2] = 220;
++        pixel[3] = 255;
++      } else if (x < width * 3 / 4) {
++        pixel[0] = 220;
++        pixel[1] = 180;
++        pixel[2] = 20;
++        pixel[3] = 128;
++      } else {
++        pixel[0] = 255;
++        pixel[1] = 255;
++        pixel[2] = 255;
++        pixel[3] = 0;
++      }
++    }
++  }
++  HBITMAP mask = CreateMaskBitmap(width, height, false);
++  ICONINFO icon{};
++  icon.fIcon = FALSE;
++  icon.xHotspot = hotspot_x;
++  icon.yHotspot = hotspot_y;
++  icon.hbmMask = mask;
++  icon.hbmColor = color;
++  HICON cursor = CreateIconIndirect(&icon);
++  DeleteObject(color);
++  DeleteObject(mask);
++  return cursor;
++}
++
++HICON CreateMonoCursor(int width, int height, int hotspot_x, int hotspot_y) {
++  HBITMAP mask = CreateMaskBitmap(width, height * 2, true);
++  ICONINFO icon{};
++  icon.fIcon = FALSE;
++  icon.xHotspot = hotspot_x;
++  icon.yHotspot = hotspot_y;
++  icon.hbmMask = mask;
++  icon.hbmColor = nullptr;
++  HICON cursor = CreateIconIndirect(&icon);
++  DeleteObject(mask);
++  return cursor;
++}
++
++struct CursorFixture {
++  HICON icon = nullptr;
++  CURSORINFO info{};
++  CursorFixture(HICON handle, int x, int y) : icon(handle) {
++    info.cbSize = sizeof(info);
++    info.flags = CURSOR_SHOWING;
++    info.hCursor = handle;
++    info.ptScreenPos = {x, y};
++  }
++  ~CursorFixture() {
++    if (icon) DestroyIcon(icon);
++  }
++  CursorFixture(const CursorFixture&) = delete;
++  CursorFixture& operator=(const CursorFixture&) = delete;
++};
++
++std::vector<uint8_t> CpuComposite(const std::vector<uint8_t>& desktop,
++                                  int width, int height,
++                                  const CURSORINFO& cursor, int display_left,
++                                  int display_top, bool* drawn) {
++  crossdesk::CursorFrameCompositor compositor;
++  const auto* result = compositor.Draw(desktop.data(), width * 4, width, height,
++                                       cursor, display_left, display_top);
++  if (!result) {
++    *drawn = false;
++    return desktop;
++  }
++  *drawn = true;
++  return std::vector<uint8_t>(
++      result, result + static_cast<size_t>(width) * height * 4);
++}
++
++void ComparePixels(const std::vector<uint8_t>& expected,
++                   const std::vector<uint8_t>& actual, UINT width,
++                   const std::string& label) {
++  Expect(expected.size() == actual.size(), label + ": readback size mismatch");
++  for (size_t i = 0; i < expected.size(); ++i) {
++    if (expected[i] == actual[i]) continue;
++    std::cerr << label << ": pixel byte " << i << " expected "
++              << static_cast<int>(expected[i]) << " got "
++              << static_cast<int>(actual[i]) << " at (" << (i / 4) % width
++              << "," << (i / 4) / width << ")\n";
++    Fail(label + ": GPU cursor composite differs from the CPU path");
++  }
++}
++
++void CheckCompose(ID3D11Device* device, ID3D11DeviceContext* context,
++                  const std::vector<uint8_t>& desktop, UINT width, UINT height,
++                  const CURSORINFO& cursor, int display_left, int display_top,
++                  bool refresh_all, bool expect_drawn,
++                  UINT expected_readback, const std::string& label) {
++  auto clean = CreateBgraTexture(device, width, height, &desktop);
++  auto target = CreateBgraTexture(device, width, height, nullptr);
++  Expect(clean && target, label + ": texture creation failed");
++  crossdesk::DxgiCursorCompositor compositor(device);
++  bool drawn = false;
++  Expect(compositor.Compose(clean.Get(), target.Get(), cursor, display_left,
++                            display_top, refresh_all, &drawn),
++         label + ": Compose failed");
++  Expect(drawn == expect_drawn, label + ": cursor draw state mismatch");
++  Expect(compositor.LastReadbackPixels() == expected_readback,
++         label + ": readback must cover only the clipped pointer");
++  const auto actual = ReadBgra(device, context, target.Get(), width, height);
++  Expect(actual.size() == desktop.size(), label + ": target readback failed");
++  bool reference_drawn = false;
++  const auto expected = CpuComposite(desktop, width, height, cursor, display_left,
++                                     display_top, &reference_drawn);
++  Expect(reference_drawn == expect_drawn, label + ": CPU reference draw state");
++  ComparePixels(expected, actual, width, label);
++  // The clean desktop is reused by later frames and must never gain a pointer.
++  const auto clean_after = ReadBgra(device, context, clean.Get(), width, height);
++  ComparePixels(desktop, clean_after, width, label + " clean desktop");
++}
++
++bool CreateTestDevice(D3D_DRIVER_TYPE driver, ComPtr<ID3D11Device>* device,
++                      ComPtr<ID3D11DeviceContext>* context, HRESULT* result) {
++  D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,
++                                D3D_FEATURE_LEVEL_10_1,
++                                D3D_FEATURE_LEVEL_10_0};
++  D3D_FEATURE_LEVEL level{};
++  device->Reset();
++  context->Reset();
++  const HRESULT hr = D3D11CreateDevice(
++      nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
++      ARRAYSIZE(levels), D3D11_SDK_VERSION, device->GetAddressOf(), &level,
++      context->GetAddressOf());
++  if (result) *result = hr;
++  return SUCCEEDED(hr) && *device && *context;
++}
++
++void RunDeviceChecksFor(const ComPtr<ID3D11Device>& device,
++                        const ComPtr<ID3D11DeviceContext>& context,
++                        const char* driver_name) {
++  constexpr UINT kWidth = 320;
++  constexpr UINT kHeight = 200;
++  const auto desktop = MakeDesktop(kWidth, kHeight);
++
++  CursorFixture color(CreateColorCursor(32, 32, 5, 5), 100, 80);
++  Expect(color.icon != nullptr, "color cursor creation failed");
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               color.info, 0, 0, true, true, 32 * 32, "color cursor inside");
++
++  CursorFixture offset(CreateColorCursor(32, 32, 5, 5), 2000, 100);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               offset.info, 1920, 0, true, true, 32 * 32,
++               "display origin and hotspot");
++
++  CursorFixture left_edge(CreateColorCursor(32, 32, 5, 5), -10, 40);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               left_edge.info, 0, 0, true, true, 17 * 32, "left edge clip");
++
++  CursorFixture top_edge(CreateColorCursor(32, 32, 5, 5), 50, -12);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               top_edge.info, 0, 0, true, true, 32 * 15, "top edge clip");
++
++  CursorFixture right_edge(CreateColorCursor(32, 32, 5, 5), 310, 60);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               right_edge.info, 0, 0, true, true, 15 * 32, "right edge clip");
++
++  CursorFixture bottom_edge(CreateColorCursor(32, 32, 5, 5), 80, 190);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               bottom_edge.info, 0, 0, true, true, 32 * 15,
++               "bottom edge clip");
++
++  CursorFixture mono(CreateMonoCursor(24, 24, 4, 9), 120, 90);
++  Expect(mono.icon != nullptr, "monochrome cursor creation failed");
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               mono.info, 0, 0, true, true, 24 * 24, "XOR monochrome cursor");
++
++  CursorFixture outside(CreateColorCursor(32, 32, 5, 5), -100, -100);
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               outside.info, 0, 0, true, false, 0, "cursor outside");
++
++  CursorFixture hidden(CreateColorCursor(32, 32, 5, 5), 100, 80);
++  hidden.info.flags = 0;
++  CheckCompose(device.Get(), context.Get(), desktop, kWidth, kHeight,
++               hidden.info, 0, 0, true, false, 0, "hidden cursor");
++
++  // Sequential pointer-only moves must erase the previous icon by restoring
++  // from the clean desktop. The full surface is compared after every move.
++  {
++    auto clean = CreateBgraTexture(device.Get(), kWidth, kHeight, &desktop);
++    auto target =
++        CreateBgraTexture(device.Get(), kWidth, kHeight, nullptr);
++    Expect(clean && target, "move textures failed");
++    crossdesk::DxgiCursorCompositor compositor(device.Get());
++    const int positions[][2] = {{30, 20},  {210, 130}, {290, 10},
++                                {10, 180}, {150, 60},  {300, 170}};
++    for (size_t i = 0; i < ARRAYSIZE(positions); ++i) {
++      CursorFixture moving(CreateColorCursor(32, 32, 5, 5), positions[i][0],
++                           positions[i][1]);
++      bool drawn = false;
++      Expect(compositor.Compose(clean.Get(), target.Get(), moving.info, 0, 0,
++                                i == 0, &drawn),
++             "sequential move Compose failed");
++      Expect(drawn, "sequential move did not draw the pointer");
++      const auto actual =
++          ReadBgra(device.Get(), context.Get(), target.Get(), kWidth, kHeight);
++      bool reference_drawn = false;
++      const auto expected =
++          CpuComposite(desktop, kWidth, kHeight, moving.info, 0, 0,
++                       &reference_drawn);
++      Expect(reference_drawn, "sequential CPU reference did not draw");
++      ComparePixels(expected, actual, kWidth, "sequential pointer move");
++    }
++  }
++
++  // Reject mismatched resources instead of copying a partial overlay.
++  {
++    auto clean = CreateBgraTexture(device.Get(), kWidth, kHeight, &desktop);
++    auto small = CreateBgraTexture(device.Get(), kWidth / 2, kHeight / 2,
++                                   nullptr);
++    crossdesk::DxgiCursorCompositor compositor(device.Get());
++    bool drawn = false;
++    Expect(!compositor.Compose(clean.Get(), small.Get(), color.info, 0, 0, true,
++                               &drawn),
++           "mismatched texture sizes must be rejected");
++    crossdesk::DxgiCursorCompositor invalid(nullptr);
++    Expect(!invalid.Compose(clean.Get(), clean.Get(), color.info, 0, 0, true,
++                            &drawn),
++           "null device must be rejected");
++  }
++
++  // Frame cost with and without a pointer. The compositor's cursor-only path
++  // reads back exactly the icon rectangle; the full refresh is shown for
++  // comparison, together with the GPU clean-copy and the old full-frame CPU
++  // compositor. Timings are informative because CI hosts vary.
++  {
++    constexpr UINT kLargeWidth = 1920;
++    constexpr UINT kLargeHeight = 1080;
++    const auto large = MakeDesktop(kLargeWidth, kLargeHeight);
++    auto clean =
++        CreateBgraTexture(device.Get(), kLargeWidth, kLargeHeight, &large);
++    auto target = CreateBgraTexture(device.Get(), kLargeWidth, kLargeHeight,
++                                    nullptr);
++    Expect(clean && target, "large textures failed");
++    crossdesk::DxgiCursorCompositor compositor(device.Get());
++    CursorFixture large_cursor(CreateColorCursor(32, 32, 5, 5), 900, 500);
++    Expect(large_cursor.icon != nullptr, "large cursor creation failed");
++    bool drawn = false;
++    Expect(compositor.Compose(clean.Get(), target.Get(), large_cursor.info, 0,
++                              0, true, &drawn) &&
++               drawn,
++           "large warmup compose failed");
++
++    constexpr int kIterations = 8;
++    std::vector<double> region_us, refresh_us, copy_us, cpu_us;
++    for (int i = 0; i < kIterations; ++i) {
++      CursorFixture moving(CreateColorCursor(32, 32, 5, 5), 400 + i * 37,
++                           300 + i * 19);
++      const auto start = std::chrono::steady_clock::now();
++      Expect(compositor.Compose(clean.Get(), target.Get(), moving.info, 0, 0,
++                                false, &drawn) &&
++                 drawn,
++             "large region compose failed");
++      const auto end = std::chrono::steady_clock::now();
++      region_us.push_back(
++          std::chrono::duration<double, std::micro>(end - start).count());
++    }
++    Expect(compositor.LastReadbackPixels() <= 32 * 32,
++           "cursor-only compose must read back only the icon rectangle");
++
++    for (int i = 0; i < kIterations; ++i) {
++      const auto start = std::chrono::steady_clock::now();
++      Expect(compositor.Compose(clean.Get(), target.Get(), large_cursor.info, 0,
++                                0, true, &drawn) &&
++                 drawn,
++             "large refresh compose failed");
++      const auto end = std::chrono::steady_clock::now();
++      refresh_us.push_back(
++          std::chrono::duration<double, std::micro>(end - start).count());
++    }
++    // Force the full copy to complete with a one-pixel staging map so the
++    // clean-frame number is comparable to the compositor paths, which also
++    // synchronize through their small cursor readback.
++    D3D11_TEXTURE2D_DESC sync_desc{};
++    sync_desc.Width = sync_desc.Height = 1;
++    sync_desc.MipLevels = sync_desc.ArraySize = 1;
++    sync_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    sync_desc.SampleDesc.Count = 1;
++    sync_desc.Usage = D3D11_USAGE_STAGING;
++    sync_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    ComPtr<ID3D11Texture2D> sync_texture;
++    Expect(SUCCEEDED(device->CreateTexture2D(
++               &sync_desc, nullptr, sync_texture.GetAddressOf())),
++           "sync texture creation failed");
++    const D3D11_BOX one_pixel{0, 0, 0, 1, 1, 1};
++    for (int i = 0; i < kIterations; ++i) {
++      const auto start = std::chrono::steady_clock::now();
++      context->CopyResource(target.Get(), clean.Get());
++      context->CopySubresourceRegion(sync_texture.Get(), 0, 0, 0, 0,
++                                     target.Get(), 0, &one_pixel);
++      D3D11_MAPPED_SUBRESOURCE mapped{};
++      Expect(SUCCEEDED(context->Map(sync_texture.Get(), 0, D3D11_MAP_READ, 0,
++                                    &mapped)),
++             "clean-copy synchronization failed");
++      context->Unmap(sync_texture.Get(), 0);
++      const auto end = std::chrono::steady_clock::now();
++      copy_us.push_back(
++          std::chrono::duration<double, std::micro>(end - start).count());
++    }
++    crossdesk::CursorFrameCompositor cpu_compositor;
++    for (int i = 0; i < kIterations; ++i) {
++      const auto start = std::chrono::steady_clock::now();
++      const auto* composited = cpu_compositor.Draw(
++          large.data(), kLargeWidth * 4, kLargeWidth, kLargeHeight,
++          large_cursor.info, 0, 0);
++      const auto end = std::chrono::steady_clock::now();
++      Expect(composited != nullptr, "large CPU composite failed");
++      cpu_us.push_back(
++          std::chrono::duration<double, std::micro>(end - start).count());
++    }
++    const auto median = [](std::vector<double> values) {
++      std::sort(values.begin(), values.end());
++      return values[values.size() / 2];
++    };
++    std::cout << '[' << driver_name
++              << "] 1920x1080 composite medians (us): clean-copy="
++              << median(copy_us) << " cursor-region=" << median(region_us)
++              << " cursor-full-refresh=" << median(refresh_us)
++              << " cpu-full-frame=" << median(cpu_us) << '\n';
++  }
++}
++
++void RunDeviceChecks() {
++  ComPtr<ID3D11Device> device;
++  ComPtr<ID3D11DeviceContext> context;
++  HRESULT hr = S_OK;
++  if (!CreateTestDevice(D3D_DRIVER_TYPE_WARP, &device, &context, &hr)) {
++    std::cerr << "WARP D3D11 device creation failed: 0x" << std::hex
++              << static_cast<unsigned>(hr) << '\n';
++    std::exit(1);
++  }
++  std::cout << "running cursor compositor checks on WARP\n";
++  RunDeviceChecksFor(device, context, "WARP");
++
++  if (CreateTestDevice(D3D_DRIVER_TYPE_HARDWARE, &device, &context, &hr)) {
++    std::cout << "running cursor compositor checks on the hardware device\n";
++    RunDeviceChecksFor(device, context, "hardware");
++  } else {
++    std::cout << "hardware D3D11 device unavailable (0x" << std::hex
++              << static_cast<unsigned>(hr)
++              << "); hardware checks skipped\n";
++  }
++}
++
++#endif  // _WIN32
++
++}  // namespace
++
++int main() {
++  RunClipChecks();
++#ifdef _WIN32
++  RunDeviceChecks();
++  std::cout << "DXGI cursor compositor checks passed (clipping + WARP)\n";
++#else
++  std::cout << "DXGI cursor clipping checks passed (device checks on Windows)\n";
++#endif
++  return 0;
++}
+diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
+index 1fa9cb05..79de9590 100644
+--- a/apps/desktop/xmake/targets.lua
++++ b/apps/desktop/xmake/targets.lua
+@@ -1016,6 +1016,20 @@ function setup_targets()
+             add_syslinks("d3d11")
+         end
+ 
++    -- Headless WARP pixel test for the GPU pointer overlay used by the DXGI
++    -- capture path. The clipping vectors run on every desktop host; Windows
++    -- additionally compares device readbacks with the production CPU
++    -- compositor. It creates no window and never touches the real desktop.
++    target("windows_dxgi_cursor_compositor_test")
++        set_kind("binary")
++        set_default(false)
++        add_includedirs("apps/desktop/src/platform/windows/screen_capturer")
++        add_files("apps/desktop/tests/windows_dxgi_cursor_compositor_test.cpp")
++        if is_os("windows") then
++            add_files("apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp")
++            add_syslinks("d3d11", "gdi32", "user32")
++        end
++
+     target("windows_mouse_controller_safety_test")
+         set_kind("binary")
+         set_default(false)
+@@ -1186,6 +1200,7 @@ function setup_targets()
+             add_files("apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
+             add_files("apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp",
+                 "apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp",
++                "apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp",
+                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_gdi.cpp",
+                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp",
+                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_factory.cpp")
