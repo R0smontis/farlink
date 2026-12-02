@@ -1,0 +1,101 @@
+name: Windows hot frame-rate probe
+on:
+  push:
+    branches: ['ci/hot-nvenc']
+permissions:
+  contents: read
+env:
+  FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
+  FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
+  SENDCORE_SHA: 0eaedbf58ccf3a1e2d69cd363107c538c65708c577161d7db354502e99b7fc82
+  DEFAULT_NVENC_SHA: 87392c8d8a3231cf923f63f2782510b024e2254f1392edc573279c20930e6ffc
+  HOT_SHA: 02077b14bbe744080b181130e8ae4e99602f997edbadbec24c6a2120f5eae5d1
+  HOT_TEST_SHA: 3de404210403dee1d94b26097926e663abef7a9c3fe8711e173df281cd1df86c
+jobs:
+  hot:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false, path: release-ops }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.FARLINK_BASE }}
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Apply pinned patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE; $source = Join-Path $root 'source'; $mini = Join-Path $source 'deps/submodules/minirtc'
+          if ((git -C $source rev-parse HEAD).Trim() -ne $env:FARLINK_BASE) { throw 'source mismatch' }
+          if ((git -C $mini rev-parse HEAD).Trim() -ne $env:FARLINK_MINIRTC) { throw 'mini mismatch' }
+          function Apply([string]$label,[string]$dir,[string]$file,[string]$sha) {
+            $p = Join-Path $root "release-ops/candidate-prep/$file"
+            if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw "$label digest mismatch" }
+            git -C $dir apply --check --whitespace=nowarn $p
+            if ($LASTEXITCODE -ne 0) { throw "$label does not apply" }
+            git -C $dir apply --whitespace=nowarn $p
+            if ($LASTEXITCODE -ne 0) { throw "$label apply failed" }
+          }
+          Apply 'send-core' $mini 'sendcore.patch' $env:SENDCORE_SHA
+          Apply 'default-nvenc' $mini 'default-nvenc.patch' $env:DEFAULT_NVENC_SHA
+          Apply 'hot-nvenc' $mini 'hot_nvenc.patch' $env:HOT_SHA
+          Apply 'hot-test' $source 'nvenc_hot_test.patch' $env:HOT_TEST_SHA
+      - name: Install pinned xmake
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'; $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $exe 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $exe).Hash -ne 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639') { throw 'Unverified xmake' }
+          $p = Start-Process $exe -ArgumentList '/NOADMIN','/S',"/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake install failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+      - name: Restore build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: source/build/windows/x64/release
+          key: xmake-hot-build-${{ env.FARLINK_BASE }}-v1
+          restore-keys: |
+            xmake-build-${{ env.FARLINK_BASE }}-
+            xmake-hot-build-${{ env.FARLINK_BASE }}-
+      - name: Build hot probe (USE_CUDA=n)
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y nvenc_hot_test
+          if ($LASTEXITCODE -ne 0) { throw 'Hot probe build failed' }
+      - name: Run hot probe on runner (record only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:GITHUB_WORKSPACE 'source/build/windows/x64/release'
+          $out = Join-Path $env:RUNNER_TEMP 'hot'; New-Item -ItemType Directory $out -Force | Out-Null
+          $p = Start-Process -FilePath (Join-Path $build 'nvenc_hot_test.exe') -ArgumentList @("$out/hot_runner.json","$out/logs_runner","1") -Wait -PassThru
+          "runner_exit=$($p.ExitCode)" | Set-Content "$out/notes.txt"
+          if (Test-Path "$out/hot_runner.json") { Get-Content "$out/hot_runner.json" | Add-Content "$out/notes.txt" }
+          @(
+            'candidate=hot-nvenc-probe',
+            "farlink_base=$env:FARLINK_BASE",
+            "minirtc_base=$env:FARLINK_MINIRTC",
+            "sendcore_patch_sha256=$env:SENDCORE_SHA",
+            "default_nvenc_patch_sha256=$env:DEFAULT_NVENC_SHA",
+            "hot_patch_sha256=$env:HOT_SHA",
+            "hot_test_patch_sha256=$env:HOT_TEST_SHA",
+            'use_cuda=0',
+            'release_tag=none'
+          ) | Set-Content "$out/provenance.txt"
+          Copy-Item (Join-Path $build 'nvenc_hot_test.exe') "$out/hot_probe.exe"
+          "hot_probe_sha256=$((Get-FileHash "$out/hot_probe.exe").Hash.ToLowerInvariant())" | Add-Content "$out/provenance.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-hot-nvenc-probe
+          path: ${{ runner.temp }}/hot/*
+          if-no-files-found: error
+          retention-days: 7

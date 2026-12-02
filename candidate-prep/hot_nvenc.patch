@@ -1,0 +1,126 @@
+diff --git a/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp b/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp
+index 8a969d2..71e0da9 100644
+--- a/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp
++++ b/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp
+@@ -1,5 +1,6 @@
+ #include "nvidia_video_encoder.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ 
+ #include "log.h"
+@@ -117,6 +118,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
+   average_bitrate_ = ClampEncoderTargetBitrate(
+       config.average_bitrate, static_cast<int>(max_bitrate_));
+   max_fps_ = config.max_frame_rate;
++  min_fps_ = config.min_frame_rate;
+   // Always the fastest preset with the ultra-low-latency tuning. The preset is
+   // not a latency/quality dial we can afford to move: P7 (the tier that a
+   // resolution-preferring degradation setting used to select) is tuned for
+@@ -250,7 +252,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
+     } else {
+       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
+       h264.idrPeriod = encodeConfig.gopLength;
+-      h264.level = NV_ENC_LEVEL_H264_52;
++      h264.level = NV_ENC_LEVEL_AUTOSELECT;
+       h264.disableSPSPPS = 0;
+       h264.repeatSPSPPS = 1;
+     }
+@@ -507,7 +509,7 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
+     LOG_WARN("NVENC target bitrate clamped: requested={} max={}", bitrate,
+              max_bitrate_);
+   }
+-  average_bitrate_ = target_bitrate;
++  if (target_bitrate == static_cast<int>(average_bitrate_)) return 0;
+ 
+   NV_ENC_RECONFIGURE_PARAMS reconfig_params;
+   memset(&reconfig_params, 0, sizeof(reconfig_params));
+@@ -516,18 +518,23 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
+   NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+   init_params.encodeConfig = &encode_config;
+   encoder_->GetInitializeParams(&init_params);
++  // The driver's frame-rate fields must match the latest effective target:
++  // NVENC derives the per-frame bitrate budget from frameRateNum/Den.
+   init_params.frameRateDen = 1;
+-  init_params.frameRateNum = init_params.frameRateDen * max_fps_;
++  init_params.frameRateNum = max_fps_ > 0 ? max_fps_ : 1;
+   init_params.encodeConfig->rcParams.averageBitRate = target_bitrate;
+   init_params.encodeConfig->rcParams.maxBitRate = target_bitrate;
+   reconfig_params.reInitEncodeParams = init_params;
+   reconfig_params.forceIDR = 0;
+   try {
+-    return encoder_->Reconfigure(&reconfig_params) ? 0 : -1;
++    if (!encoder_->Reconfigure(&reconfig_params)) return -1;
+   } catch (const NVENCException& error) {
+     LOG_WARN("NVENC bitrate reconfiguration failed: {}", error.what());
+     return -1;
+   }
++  // Publish only after the driver accepted the new configuration.
++  average_bitrate_ = target_bitrate;
++  return 0;
+ }
+ 
+ #ifdef _WIN32
+@@ -538,7 +545,35 @@ int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
+   return fallback_ ? fallback_->SetInputFrameRate(fps) : -1;
+ }
+ int NvidiaVideoEncoder::SetTargetFrameRate(int fps) {
+-  return fallback_ ? fallback_->SetTargetFrameRate(fps) : -1;
++  if (fallback_) return fallback_->SetTargetFrameRate(fps);
++  if (!encoder_ || fps <= 0) return -1;
++  const uint32_t requested = static_cast<uint32_t>(fps);
++  const uint32_t lower = std::max<uint32_t>(1, min_fps_);
++  const uint32_t upper =
++      std::max<uint32_t>(lower, initial_config_.max_frame_rate);
++  const uint32_t effective = std::min(std::max(requested, lower), upper);
++  if (effective == max_fps_) return 0;
++
++  NV_ENC_RECONFIGURE_PARAMS reconfig_params;
++  memset(&reconfig_params, 0, sizeof(reconfig_params));
++  reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
++  NV_ENC_INITIALIZE_PARAMS init_params;
++  NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
++  init_params.encodeConfig = &encode_config;
++  encoder_->GetInitializeParams(&init_params);
++  init_params.frameRateDen = 1;
++  init_params.frameRateNum = effective;
++  reconfig_params.reInitEncodeParams = init_params;
++  // No forced IDR here: the caller's key-frame schedule still owns IDR cadence.
++  reconfig_params.forceIDR = 0;
++  try {
++    if (!encoder_->Reconfigure(&reconfig_params)) return -1;
++  } catch (const NVENCException& error) {
++    LOG_WARN("NVENC frame-rate reconfiguration failed: {}", error.what());
++    return -1;
++  }
++  max_fps_ = effective;
++  return 0;
+ }
+ #endif
+ 
+@@ -547,6 +582,11 @@ MediaCodecConfig NvidiaVideoEncoder::CurrentConfig(unsigned width, unsigned heig
+   config.init_width = width;
+   config.init_height = height;
+   config.init_bitrate = config.average_bitrate = average_bitrate_;
++  // Reopen/fallback/retry must keep the last effective frame rate, not the
++  // original negotiated maximum. max_fps_ is published only after a successful
++  // reconfiguration.
++  config.min_frame_rate = static_cast<int>(min_fps_);
++  config.max_frame_rate = static_cast<int>(max_fps_);
+   return config;
+ }
+ 
+diff --git a/src/media/video/encode/nvcodec/nvidia_video_encoder.h b/src/media/video/encode/nvcodec/nvidia_video_encoder.h
+index 1ef631b..a67f0df 100644
+--- a/src/media/video/encode/nvcodec/nvidia_video_encoder.h
++++ b/src/media/video/encode/nvcodec/nvidia_video_encoder.h
+@@ -125,7 +125,9 @@ class NvidiaVideoEncoder : public MediaCodec {
+   uint32_t key_frame_interval_ = 3000;
+   uint32_t average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
+   uint32_t max_bitrate_ = static_cast<uint32_t>(MaxEncoderBitrateCap());
++  // Effective target frame rate: the last successfully applied reconfiguration.
+   uint32_t max_fps_ = 60;
++  uint32_t min_fps_ = MINIRTC_MIN_FRAME_RATE;
+   MediaCodecConfig initial_config_;
+   NvEncoder* encoder_ = nullptr;
+ #ifdef _WIN32

@@ -1,0 +1,114 @@
+diff --git a/apps/desktop/tests/nvenc_hot_test.cpp b/apps/desktop/tests/nvenc_hot_test.cpp
+new file mode 100644
+index 00000000..243e7164
+--- /dev/null
++++ b/apps/desktop/tests/nvenc_hot_test.cpp
+@@ -0,0 +1,83 @@
++// Hot frame-rate / resolution probe for the normal factory encoder entry.
++// One instance: 1080p30 -> 1080p120 -> 1080p60 -> 1080p144 -> 4K144 ->
++// portrait1080x1920@60 -> 720p30. Records driver rc, reconfig time, first
++// callback, output slices, SPS level and actual cadence. GUI subsystem, no net.
++#include <windows.h>
++#include <d3d11.h>
++#include <dxgi1_2.h>
++#include <wrl/client.h>
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <exception>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++#include "encoded_frame.h"
++#include "log.h"
++#include "media_codec.h"
++#include "minirtc.h"
++#include "raw_frame.h"
++#include "video_encoder_factory.h"
++using Microsoft::WRL::ComPtr;
++using Clock = std::chrono::steady_clock;
++namespace {
++struct Stage { int fps; uint32_t w, h; int frames; };
++const Stage kStages[] = {{30,1920,1080,20},{120,1920,1080,40},{60,1920,1080,25},
++                         {144,1920,1080,48},{144,3840,2160,20},{60,1080,1920,20},
++                         {30,1280,720,15}};
++void WriteText(const char* p,const std::string& t){FILE* f=nullptr; if(fopen_s(&f,p,"wb")==0&&f){fwrite(t.data(),1,t.size(),f);fclose(f);}}
++void NoRetain(void*){} void NoRelease(void*){} int NoCopy(void*,uint8_t*,size_t){return -1;}
++bool Inspect(const uint8_t* d,size_t n,int* level,int* slices,int* keys){ bool a=false; *slices=0; *keys=0; if(!d)return false;
++  size_t i=0; while(i+3<n){size_t sc=0; if(d[i]==0&&d[i+1]==0&&d[i+2]==1)sc=3; else if(d[i]==0&&d[i+1]==0&&d[i+2]==0&&d[i+3]==1)sc=4; else{++i;continue;}
++    if(i+sc>=n)break; a=true; int t=d[i+sc]&0x1f; if(t==1||t==5)++*slices; if(t==5)++*keys; if(t==7&&i+sc+3<n){int lv=d[i+sc+3]; if(lv>*level)*level=lv;} i+=sc+1;} return a;}
++std::string Esc(const char* t){std::string o; for(const char* p=t;p&&*p;++p){if(*p=='"'||*p=='\\')o.push_back('\\'); if(*p=='\n'){o+="\\n";continue;} o.push_back(*p);} return o;}
++void Fill(std::vector<uint8_t>& c,uint32_t w,uint32_t h,int f){ for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x)c[size_t(y)*w+x]=uint8_t((x*3+y*5+f*7)&0xff); for(size_t i=size_t(w)*h;i+1<c.size();i+=2){c[i]=uint8_t((128+f*3)&0xff);c[i+1]=uint8_t((64+f*11)&0xff);} }
++}
++int main(int argc,char** argv){
++  const char* out=argc>1?argv[1]:"hot.json"; const std::string logdir=argc>2?argv[2]:"logs"; const bool hardware=argc>3?(std::atoi(argv[3])!=0):true;
++  try{
++    minirtc::InitLogger(logdir); auto clock=std::make_shared<minirtc::SystemClock>();
++    minirtc::MediaCodecConfig cfg; cfg.init_width=1920; cfg.init_height=1080; cfg.min_frame_rate=30; cfg.max_frame_rate=144; cfg.key_frame_interval=60;
++    auto enc=minirtc::VideoEncoderFactory::CreateInitializedVideoEncoder(clock,cfg,hardware,minirtc::VideoCodecType::H264);
++    if(!enc){WriteText(out,std::string("{\"ok\":false,\"available\":false,\"hardware\":")+(hardware?"true":"false")+",\"error\":\"factory null\"}\n");return 2;}
++    std::string name=enc->GetEncoderName(); bool d3d_ok=false; ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx; ComPtr<ID3D11Texture2D> tex,st; ComPtr<IDXGIKeyedMutex> km; MiniRtcNativeVideoFrame nf{}; HANDLE sh=nullptr;
++    if(enc->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12)){
++      ComPtr<IDXGIFactory1> fac; ComPtr<IDXGIAdapter1> ad;
++      if(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) for(UINT i=0;fac->EnumAdapters1(i,ad.ReleaseAndGetAddressOf())==S_OK;++i){DXGI_ADAPTER_DESC1 d{}; if(FAILED(ad->GetDesc1(&d)))continue; if(d.VendorId==0x10DE&&!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))break; ad.Reset();}
++      const D3D_FEATURE_LEVEL lv[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0}; D3D_FEATURE_LEVEL got{};
++      if(ad&&SUCCEEDED(D3D11CreateDevice(ad.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,lv,2,D3D11_SDK_VERSION,&dev,&got,nullptr))){
++        dev->GetImmediateContext(&ctx); D3D11_TEXTURE2D_DESC td{}; td.Width=1920;td.Height=1080;td.Format=DXGI_FORMAT_NV12;td.ArraySize=1;td.MipLevels=1;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_RENDER_TARGET;td.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++        if(SUCCEEDED(dev->CreateTexture2D(&td,nullptr,&tex))){ComPtr<IDXGIResource> res; if(SUCCEEDED(tex.As(&res))&&SUCCEEDED(res->GetSharedHandle(&sh))&&sh&&SUCCEEDED(tex.As(&km))){D3D11_TEXTURE2D_DESC sd=td; sd.Usage=D3D11_USAGE_STAGING;sd.BindFlags=0;sd.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;sd.MiscFlags=0; if(SUCCEEDED(dev->CreateTexture2D(&sd,nullptr,&st))){nf.struct_size=sizeof(nf);nf.type=MiniRtcNativeVideoFrameD3D11Nv12;nf.width=1920;nf.height=1080;nf.payload.d3d11_nv12.texture=tex.Get();nf.payload.d3d11_nv12.shared_handle=sh;nf.owner=&nf;nf.retain=NoRetain;nf.release=NoRelease;nf.copy_to_nv12=NoCopy;d3d_ok=true;}}}}
++    }
++    std::string stages; int total_cb=0,total_slice=0,total_empty=0; uint64_t total_bytes=0; int failures=0;
++    for(const auto& st:kStages){
++      std::vector<uint8_t> cpu(size_t(st.w)*st.h*3/2);
++      minirtc::RawFrame native(nf); if(d3d_ok){native.UpdateBuffer(cpu.data(),cpu.size());native.SetWidth(st.w);native.SetHeight(st.h);} 
++      minirtc::RawFrame plain(cpu.data(),cpu.size(),st.w,st.h);
++      int level=0,slices=0,keys=0,cb=0,empty=0; uint64_t bytes=0; int64_t first_us=-1; bool shared_used=false;
++      auto r0=Clock::now(); int rc_fps=enc->SetTargetFrameRate(st.fps); auto r1=Clock::now(); int rc_br=enc->SetTargetBitrate(std::max(1, st.fps)*100000);
++      auto t0=Clock::now();
++      for(int i=0;i<st.frames;++i){
++        Fill(cpu,st.w,st.h,i);
++        if(d3d_ok&&st.w==1920&&st.h==1080){native.UpdateBuffer(cpu.data(),cpu.size()); D3D11_MAPPED_SUBRESOURCE m{}; if(SUCCEEDED(ctx->Map(st.Get(),0,D3D11_MAP_WRITE,0,&m))){const uint8_t* s=cpu.data(); for(uint32_t y=0;y<st.h;++y)memcpy((uint8_t*)m.pData+size_t(y)*m.RowPitch,s+size_t(y)*st.w,st.w); uint8_t* uv=(uint8_t*)m.pData+size_t(m.RowPitch)*st.h; const uint8_t* us=cpu.data()+size_t(st.w)*st.h; for(uint32_t y=0;y<st.h/2;++y)memcpy(uv+size_t(y)*m.RowPitch,us+size_t(y)*st.w,st.w); ctx->Unmap(st.Get(),0); if(SUCCEEDED(km->AcquireSync(0,0))){ctx->CopyResource(tex.Get(),st.Get());km->ReleaseSync(0);shared_used=true;}}}
++        const minirtc::RawFrame& fr=(d3d_ok&&st.w==1920&&st.h==1080)?native:plain;
++        int rc=enc->Encode(fr,[&](const minirtc::EncodedFrame& e){++cb;bytes+=e.Size(); if(e.Size()==0)++empty; int ls=0,ks=0; Inspect(e.Buffer(),e.Size(),&level,&ls,&ks); slices+=ls; keys+=ks; if(first_us<0)first_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-t0).count(); return 0;});
++        if(rc!=0){++failures;} if(rc!=0&&cb==0)break;
++        if(st.fps<=144) std::this_thread::sleep_for(std::chrono::microseconds(std::max(1000, 1000000/st.fps)));
++      }
++      auto t1=Clock::now(); double wall_ms=std::chrono::duration<double,std::milli>(t1-t0).count(); double actual_fps=wall_ms>0?st.frames*1000.0/wall_ms:0;
++      if(rc_fps!=0)++failures; if(rc_br!=0)++failures;
++      char buf[420]; snprintf(buf,sizeof(buf),"{\"fps\":%d,\"w\":%u,\"h\":%u,\"frames\":%d,\"rc_fps\":%d,\"rc_bitrate\":%d,\"reconfig_us\":%lld,\"callbacks\":%d,\"slices\":%d,\"keys\":%d,\"empty\":%d,\"bytes\":%llu,\"sps_level_idc\":%d,\"first_cb_us\":%lld,\"wall_ms\":%.1f,\"actual_fps\":%.2f,\"shared\":%s}",st.fps,st.w,st.h,st.frames,rc_fps,rc_br,(long long)std::chrono::duration_cast<std::chrono::microseconds>(r1-r0).count(),cb,slices,keys,empty,(unsigned long long)bytes,level,(long long)first_us,wall_ms,actual_fps,shared_used?"true":"false");
++      if(!stages.empty())stages+=","; stages+=buf; total_cb+=cb; total_slice+=slices; total_empty+=empty; total_bytes+=bytes;
++      if(!d3d_ok) shared_used=false;
++    }
++    if(minirtc::get_logger()) minirtc::get_logger()->flush();
++    char json[4096]; snprintf(json,sizeof(json),"{\"ok\":%s,\"encoder\":\"%s\",\"hardware\":%s,\"supports_d3d11\":%s,\"callbacks\":%d,\"slices\":%d,\"empty\":%d,\"bytes\":%llu,\"failures\":%d,\"stages\":[%s]}\n",(failures==0&&total_slice>0)?"true":"false",Esc(name.c_str()).c_str(),hardware?"true":"false",enc->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12)?"true":"false",total_cb,total_slice,total_empty,(unsigned long long)total_bytes,failures,stages.c_str());
++    WriteText(out,json); return failures==0?0:1;
++  }catch(const std::exception& e){WriteText(out,std::string("{\"ok\":false,\"error\":\"")+Esc(e.what())+"\"}\n");return 1;}catch(...){WriteText(out,"{\"ok\":false,\"error\":\"unknown\"}\n");return 1;}
++}
+diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
+index 1fa9cb05..a4812c6a 100644
+--- a/apps/desktop/xmake/targets.lua
++++ b/apps/desktop/xmake/targets.lua
+@@ -1635,4 +1635,20 @@ function setup_targets()
+             add_frameworks("CoreAudio", "Foundation")
+         end
+ 
++
++    target("nvenc_hot_test")
++        set_kind("binary")
++        set_default(false)
++        add_deps("minirtc")
++        add_packages("spdlog")
++        add_includedirs("deps/submodules/minirtc/src/api",
++            "deps/submodules/minirtc/src/frame",
++            "deps/submodules/minirtc/src/media",
++            "deps/submodules/minirtc/src/common",
++            "deps/submodules/minirtc/src/log",
++            "deps/submodules/minirtc/src/media/video/encode")
++        add_files("apps/desktop/tests/nvenc_hot_test.cpp")
++        add_syslinks("d3d11", "dxgi")
++        add_ldflags("/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup", {force = true})
++
+ end
