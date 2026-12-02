@@ -43,7 +43,8 @@ jobs:
           Apply 'send-core' $mini 'sendcore.patch' $env:SENDCORE_SHA
           Apply 'default-nvenc' $mini 'default-nvenc.patch' $env:DEFAULT_NVENC_SHA
           Apply 'gpu-cursor' $source 'gpu-cursor.patch' $env:CAPTURE_SHA
-          (git -C $mini status --porcelain; git -C $source status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          (git -C $mini status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          (git -C $source status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
       - name: Install pinned xmake
         shell: pwsh
         run: |
