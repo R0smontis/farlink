@@ -409,7 +409,7 @@ index 24e1109..1041464 100644
    bool SupportsNativeFrameInput(
        MiniRtcNativeVideoFrameType frame_type) const override {
 diff --git a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
-index d15b25a..abad242 100644
+index d15b25a..a48f1b0 100644
 --- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
 +++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
 @@ -8,6 +8,7 @@
@@ -600,7 +600,7 @@ index d15b25a..abad242 100644
    // Revoke pending output before invalidation so it cannot be delivered as
    // frames from the replacement session.
    session_generation_.fetch_add(1);
-@@ -546,6 +551,10 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+@@ -546,9 +551,18 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
      CFRelease(session_);
      session_ = nullptr;
    }
@@ -610,8 +610,17 @@ index d15b25a..abad242 100644
 +  }
  
    VTCompressionSessionRef new_session = nullptr;
-   if (CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
-@@ -567,6 +576,26 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+-  if (CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
++  // A spatial upgrade is judged within half a second. Configure the fast
++  // encoder before that trial when the session already prioritizes high FPS.
++  if (!retry_failed_session && screen_content_ && max_fps_ > 60 && prioritize_encoding_speed_) {
++    CreateCompressionSession(width, height, false, &new_session, /*require_speed=*/true);
++  }
++  if (!new_session && CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
+     next_recovery_attempt_ms_ = clock_->CurrentTimeMs() + 1000;
+     return -1;
+   }
+@@ -567,6 +581,26 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
    return 0;
  }
  
@@ -638,7 +647,7 @@ index d15b25a..abad242 100644
  int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef session,
                                                        int bitrate, bool low_latency) {
    if (!session || bitrate <= 0) {
-@@ -575,7 +604,9 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+@@ -575,7 +609,9 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
    }
  
  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
@@ -649,7 +658,7 @@ index d15b25a..abad242 100644
      if (@available(macOS 13.0, *)) {
        CFNumberRef bit_rate_ref =
            CFNumberCreate(nullptr, kCFNumberSInt32Type, &bitrate);
-@@ -672,7 +703,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+@@ -672,7 +708,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
      VTCompressionSessionRef session, CVPixelBufferRef pixel_buffer) {
    if (!session || !pixel_buffer) return;
    // The untagged NV12 API contract is BT.601 (sdr_color.h), and
@@ -658,7 +667,7 @@ index d15b25a..abad242 100644
    // absent attachment on native input therefore means 601 as well. Only
    // an explicit ITU_R_709_2 attachment (Wave 6C SCK native capture)
    // selects the 709 family.
-@@ -800,6 +831,11 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+@@ -800,6 +836,11 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
    // delta frame at the new resolution.
    seq_ = 0;
    force_idr_ = true;
@@ -670,7 +679,7 @@ index d15b25a..abad242 100644
    // Chroma truth belongs to the session generation: a rebuilt session
    // re-verifies from its own first emitted keyframe SPS.
    verified_chroma_idc_.store(-1);
-@@ -810,33 +846,36 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+@@ -810,33 +851,36 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
    }
  }
  
@@ -731,7 +740,7 @@ index d15b25a..abad242 100644
    }
  
    // Tag the BT.601 matrix explicitly so the encoder cannot guess BT.709
-@@ -904,27 +943,15 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -904,27 +948,15 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
            CVPixelBufferGetHeight(pixel_buffer), pixel_format);
        return -1;
      }
@@ -759,7 +768,7 @@ index d15b25a..abad242 100644
        LOG_ERROR("Failed to reset VideoToolbox encoder resolution to {}x{}",
                  raw_width, raw_height);
        return -1;
-@@ -934,6 +961,18 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -934,6 +966,18 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
        LOG_INFO("VideoToolbox encoder session recovered at {}x{}", raw_width,
                 raw_height);
      }
@@ -778,7 +787,7 @@ index d15b25a..abad242 100644
    }
  
    // Crisp-refresh pulse: apply the boosted quality/bitrate exactly once,
-@@ -1073,7 +1112,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1073,7 +1117,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
  }
  
  bool VideoToolboxEncoder::Impl::TakeFrameCallback(
@@ -787,7 +796,7 @@ index d15b25a..abad242 100644
    if (!source_frame_ref_con || !context) {
      return false;
    }
-@@ -1088,9 +1127,22 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1088,9 +1132,22 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
    *context = std::move(it->second);
    pending_frame_callbacks_.erase(it);
    frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
@@ -811,7 +820,7 @@ index d15b25a..abad242 100644
    ++active_callbacks_;
    return true;
  }
-@@ -1145,31 +1197,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1145,31 +1202,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
    }
  }
  
@@ -843,7 +852,7 @@ index d15b25a..abad242 100644
  
  
  
-@@ -1298,9 +1325,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1298,9 +1330,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
        "hardware_accelerated"));
    return out;
  }
@@ -853,7 +862,7 @@ index d15b25a..abad242 100644
  
  int VideoToolboxEncoder::Impl::ForceIdr() {
    force_idr_ = true;
-@@ -1342,9 +1366,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1342,9 +1371,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
    if (!session_ || !SupportsDynamicEncodingSpeedPriority()) {
      return -1;
    }
@@ -863,7 +872,7 @@ index d15b25a..abad242 100644
    if (ApplyEncodingSpeedPriority(session_, prioritize_speed) != 0) {
      return -1;
    }
-@@ -1373,7 +1394,9 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1373,7 +1399,9 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
    }
  
    FrameCallbackContext context;
@@ -874,7 +883,7 @@ index d15b25a..abad242 100644
      return;
    }
  
-@@ -1388,13 +1411,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1388,13 +1416,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
      encoder->RecordSessionFailure(status, context.generation);
      return;
    }
@@ -889,7 +898,7 @@ index d15b25a..abad242 100644
    encoder->HandleEncodedSampleBuffer(sampleBuffer, std::move(context));
  }
  
-@@ -1648,6 +1665,8 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+@@ -1648,6 +1670,8 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
    return impl_->SupportsDynamicEncodingSpeedPriority();
  }
  
@@ -899,7 +908,7 @@ index d15b25a..abad242 100644
      bool prioritize_speed) {
    return impl_->SetPrioritizeEncodingSpeedOverQuality(prioritize_speed);
 diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
-index 77d2303..e73edcb 100644
+index 77d2303..164a2ec 100644
 --- a/src/transport/ice_transport_controller.cpp
 +++ b/src/transport/ice_transport_controller.cpp
 @@ -2195,6 +2195,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
@@ -916,7 +925,22 @@ index 77d2303..e73edcb 100644
    // Resolution priority adapts temporal load through the frame dropper before
    // encoding. Keep its spatial detail while the network budget recovers.
    if (maintain_resolution) {
-@@ -2862,6 +2869,14 @@ void IceTransportController::ApplyFpsCapTransition(
+@@ -2537,12 +2544,8 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
+                                      sustained_high_pacer_rejection,
+                                      sustained_high_encode_queue_drop));
+ 
+-  // D6a: before any spatial downgrade, consume temporal headroom. The pressure
+-  // evidence here is broader than the spatial trigger above — it also fires
+-  // for the frame-health signals that only MaintainFrameRate turns into a
+-  // spatial step — because sacrificing 144->96 or 120->60 preserves razor-sharp
+-  // native resolution, which every mode wants before blurring pixels. The
+-  // ladder is a no-op unless the session is high-FPS and the feature is on.
++  // The same pressure can move the temporal or spatial ladder. The selected
++  // preference decides which one may move on this measurement window.
+   const bool fps_ladder_pressure =
+       startup_critical_encode_backlog || sustained_encode_backlog ||
+       VideoAdaptationPolicy::ShouldDowngradeForFrameHealth(
+@@ -2862,6 +2865,14 @@ void IceTransportController::ApplyFpsCapTransition(
      const char* cause, int64_t now_ms) {
    const int old_cap = EffectiveFrameRateCap(context);
    if (new_cap <= 0 || new_cap == old_cap) return;
@@ -931,7 +955,29 @@ index 77d2303..e73edcb 100644
    LOG_INFO("FPS cap step {}: {} -> {} (configured={}, cause={})",
             new_cap < old_cap ? "down" : "up", old_cap, new_cap,
             media_config_.max_frame_rate, cause);
-@@ -2976,12 +2991,14 @@ void IceTransportController::EvaluateFpsCapLadder(
+@@ -2936,12 +2947,18 @@ void IceTransportController::EvaluateFpsCapLadder(
+       now_ms - context->fps_cap_last_transition_ms >=
+           VideoAdaptationPolicy::kFpsCapStepDownCooldownMs;
+ 
+-  // Step down: the same pressure evidence that would otherwise trigger a
+-  // spatial downgrade first consumes temporal headroom. This is strictly
+-  // preferred for high-FPS screen content because it preserves native pixels.
++  // Fine spatial steps keep motion smooth without committing to a much lower
++  // cadence. At the spatial floor, reducing cadence can still relieve load.
+   if (should_downgrade_for_health && stepdown_cooled &&
+       VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+           configured, cap, pref, capture_limited)) {
++    if (pref == MiniRtcVideoDegradationPreference::MaintainFrameRate && resolution_adapter_) {
++      const auto lower = resolution_adapter_->GetNextLowerResolution(
++          context->target_width.value_or(context->source_width),
++          context->target_height.value_or(context->source_height),
++          context->source_width, context->source_height);
++      if (lower.first > 0) return;
++    }
+     const int next = VideoAdaptationPolicy::NextLowerFrameRateCap(cap);
+     ApplyFpsCapTransition(channel_name, context, next, "frame_health", now_ms);
+     return;
+@@ -2976,12 +2993,14 @@ void IceTransportController::EvaluateFpsCapLadder(
    // Anti-oscillation guard: encoded-rate health is measured at the encoder,
    // which the network does not limit, so a capped stream almost always reads
    // healthy and would step straight back up — only for the bandwidth ceiling
@@ -952,7 +998,7 @@ index 77d2303..e73edcb 100644
    const int64_t source_area =
        static_cast<int64_t>(context->source_width) * context->source_height;
    const int64_t current_area =
-@@ -2989,9 +3006,13 @@ void IceTransportController::EvaluateFpsCapLadder(
+@@ -2989,9 +3008,13 @@ void IceTransportController::EvaluateFpsCapLadder(
        context->target_height.value_or(context->source_height);
    const bool resolution_at_native =
        source_area <= 0 || current_area >= source_area;
@@ -967,7 +1013,7 @@ index 77d2303..e73edcb 100644
        VideoAdaptationPolicy::ShouldStepUpFpsCap(configured, cap)) {
      const int next =
          VideoAdaptationPolicy::NextHigherFrameRateCap(cap, configured);
-@@ -4967,6 +4988,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+@@ -4967,6 +4990,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                target_width > 0 && target_height > 0 &&
                static_cast<int64_t>(target_width) * target_height <
                    static_cast<int64_t>(source_width) * source_height &&
@@ -976,7 +1022,7 @@ index 77d2303..e73edcb 100644
                VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
                    media_config_.max_frame_rate, EffectiveFrameRateCap(context),
                    media_config_.video_degradation_preference,
-@@ -5223,6 +5246,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+@@ -5223,6 +5248,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                  VideoAdaptationPolicy::IsFpsCapLadderRelevant(
                      media_config_.max_frame_rate) &&
                  !context->zero_hz_detector.idle() &&
