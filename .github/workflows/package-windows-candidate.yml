@@ -11,7 +11,6 @@ concurrency:
 env:
   FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
   FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
-  XMAKE_GLOBALDIR: ${{ github.workspace }}\.xmake
 jobs:
   windows:
     runs-on: windows-2022
@@ -111,11 +110,6 @@ jobs:
           if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
           $bin | Out-File -Append $env:GITHUB_PATH
           if (Test-Path "$env:ProgramFiles/LLVM/bin/clang-cl.exe") { "$env:ProgramFiles/LLVM/bin" | Out-File -Append $env:GITHUB_PATH }
-      - name: Restore xmake package cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: .xmake
-          key: xmake-pkg-3.1.2-win-x64-v1
       - name: Restore Windows build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
