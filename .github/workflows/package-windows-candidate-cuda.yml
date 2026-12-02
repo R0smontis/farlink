@@ -110,6 +110,19 @@ jobs:
           if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
           $bin | Out-File -Append $env:GITHUB_PATH
           if (Test-Path "$env:ProgramFiles/LLVM/bin/clang-cl.exe") { "$env:ProgramFiles/LLVM/bin" | Out-File -Append $env:GITHUB_PATH }
+      - name: Apply pinned NVENC test patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate/nvenc_test.patch'
+          $actual = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne '6359b0a30b7babc10bbd3ea1e7d777a5895e03d5589c9f373f2f97ed5af03aa2') { throw "NVENC test patch digest mismatch: $actual" }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'source'
+          git -C $source apply --check --whitespace=nowarn $patch
+          if ($LASTEXITCODE -ne 0) { throw 'NVENC test patch does not apply' }
+          git -C $source apply --whitespace=nowarn $patch
+          if ($LASTEXITCODE -ne 0) { throw 'NVENC test patch application failed' }
+          "NVENC_TEST_PATCH_SHA256=$actual" | Out-File -Append $env:GITHUB_ENV
       - name: Stage pinned CUDA headers
         shell: pwsh
         run: |
@@ -150,6 +163,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
           xmake b -y farlink
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          xmake b -y nvenc_synthetic_test
+          if ($LASTEXITCODE -ne 0) { throw 'NVENC synthetic test build failed' }
       - name: Verify build identity and package candidate
         working-directory: source
         shell: pwsh
@@ -183,6 +198,11 @@ jobs:
           }
           $driver = if (Test-Path "$build/usbmmidd_v2/License.txt") { "$build/usbmmidd_v2" } else { 'apps/desktop/resources/windows/usbmmidd_v2' }
           Copy-Item -LiteralPath $driver -Destination "$payload/usbmmidd_v2" -Recurse
+          $testExe = Join-Path $build 'nvenc_synthetic_test.exe'
+          if (!(Test-Path -LiteralPath $testExe -PathType Leaf)) { throw 'nvenc_synthetic_test.exe is missing' }
+          Copy-Item -LiteralPath $testExe -Destination $payload
+          $testHash = (Get-FileHash -LiteralPath $testExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "nvenc_synthetic_test_sha256=$testHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
           $bytes = [IO.File]::ReadAllBytes((Join-Path $payload 'farlink.exe'))
           $ascii = [Text.Encoding]::ASCII.GetString($bytes)
           if (!$ascii.Contains($env:FARLINK_BASE) -or !$ascii.Contains($env:FARLINK_MINIRTC)) { throw 'Binary does not embed the pinned source identifiers' }
@@ -205,7 +225,9 @@ jobs:
             "farlink_exe_sha256=$exeHash",
             "use_cuda=1",
             "cuda_headers=cudart-12.6.77",
-            "cuda_h_sha256=$env:CUDA_H_SHA256"
+            "cuda_h_sha256=$env:CUDA_H_SHA256",
+            "nvenc_test_patch_sha256=$env:NVENC_TEST_PATCH_SHA256",
+            "nvenc_synthetic_test_sha256=$testHash"
           )
           $provenance | Set-Content (Join-Path $out 'provenance.txt')
           Copy-Item -LiteralPath (Join-Path $out 'provenance.txt') -Destination $payload
