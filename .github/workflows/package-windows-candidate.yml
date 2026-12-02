@@ -1,0 +1,206 @@
+name: Candidate Windows send core
+on:
+  push:
+    branches: ['ci/candidate-sendcore']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: candidate-windows-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
+  FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
+  XMAKE_GLOBALDIR: ${{ github.workspace }}\.xmake
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - run: git config --global core.autocrlf false
+      - name: Checkout release operations
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: release-ops
+      - name: Checkout pinned official base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.FARLINK_BASE }}
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Verify base and apply pinned patch
+        id: patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $expectedPath = Join-Path $root 'release-ops/candidate/expected.env'
+          if (!(Test-Path -LiteralPath $expectedPath)) { throw 'Missing candidate/expected.env' }
+          $pin = @{}
+          foreach ($raw in Get-Content -LiteralPath $expectedPath) {
+            $line = $raw.Trim()
+            if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
+            $eq = $line.IndexOf('=')
+            if ($eq -lt 1) { throw "Malformed expected.env line: $line" }
+            $pin[$line.Substring(0, $eq).Trim()] = $line.Substring($eq + 1).Trim()
+          }
+          foreach ($name in @('FARLINK_BASE', 'MINIRTC_BASE', 'PATCH_STATE', 'FARLINK_PATCH_SHA256', 'MINIRTC_PATCH_SHA256', 'FARLINK_PATCH_FILES', 'MINIRTC_PATCH_FILES')) {
+            if (-not $pin.ContainsKey($name)) { throw "expected.env is missing $name" }
+          }
+          if ($pin['FARLINK_BASE'] -ne $env:FARLINK_BASE -or $pin['MINIRTC_BASE'] -ne $env:FARLINK_MINIRTC) { throw 'expected.env pins a different base' }
+          if ($pin['PATCH_STATE'] -notin @('base', 'patched')) { throw 'Unknown PATCH_STATE' }
+          $source = Join-Path $root 'source'
+          $mini = Join-Path $source 'deps/submodules/minirtc'
+          $head = (git -C $source rev-parse HEAD).Trim()
+          $miniHead = (git -C $mini rev-parse HEAD).Trim()
+          if ($head -ne $env:FARLINK_BASE or $miniHead -ne $env:FARLINK_MINIRTC) { throw "Unexpected checkout $head / $miniHead" }
+          function Apply-PinnedPatch([string]$label, [string]$dir, [string]$patchName, [string]$expectedSha, [string]$fileList) {
+            if ($expectedSha -eq '-') {
+              if ($fileList -ne '-') { throw "$label file list pinned without a patch" }
+              return @()
+            }
+            if ($expectedSha -notmatch '^[0-9a-f]{64}$') { throw "$label patch digest is malformed" }
+            $patchPath = Join-Path $root "release-ops/candidate/$patchName"
+            if (!(Test-Path -LiteralPath $patchPath)) { throw "$label patch file is missing" }
+            $actual = (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expectedSha) { throw "$label patch digest mismatch: $actual" }
+            git -C $dir apply --check --whitespace=nowarn $patchPath
+            if ($LASTEXITCODE -ne 0) { throw "$label patch does not apply to the pinned base" }
+            git -C $dir apply --whitespace=nowarn $patchPath
+            if ($LASTEXITCODE -ne 0) { throw "$label patch application failed" }
+            $changed = @(@(git -C $dir diff --name-only) + @(git -C $dir ls-files --others --exclude-standard))
+            $changed = @($changed | Where-Object { $_ } | Sort-Object -Unique)
+            $approved = @($fileList.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+            $delta = Compare-Object $approved $changed
+            if ($delta) { throw "$label patched files differ from the approved list: $($delta | Out-String)" }
+            return $changed
+          }
+          $farlinkChanged = Apply-PinnedPatch 'Farlink' $source 'farlink.patch' $pin['FARLINK_PATCH_SHA256'] $pin['FARLINK_PATCH_FILES']
+          $miniChanged = Apply-PinnedPatch 'MiniRTC' $mini 'minirtc.patch' $pin['MINIRTC_PATCH_SHA256'] $pin['MINIRTC_PATCH_FILES']
+          if ($pin['PATCH_STATE'] -eq 'base' -and ($farlinkChanged.Count -gt 0 -or $miniChanged.Count -gt 0)) { throw 'Base-only state applied a patch' }
+          if ($pin['PATCH_STATE'] -eq 'patched' -and $farlinkChanged.Count -eq 0 -and $miniChanged.Count -eq 0) { throw 'Patched state has no patch' }
+          $patchId = 'base'
+          if ($pin['PATCH_STATE'] -eq 'patched') {
+            $seed = "$($pin['FARLINK_PATCH_SHA256'])|$($pin['MINIRTC_PATCH_SHA256'])"
+            $digest = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
+            $patchId = -join ($digest[0..5] | ForEach-Object { $_.ToString('x2') })
+          }
+          $farlinkPatched = if ($farlinkChanged.Count -gt 0) { '1' } else { '0' }
+          $miniPatched = if ($miniChanged.Count -gt 0) { '1' } else { '0' }
+          "patch_id=$patchId" | Out-File -Append $env:GITHUB_OUTPUT
+          "FARLINK_PATCHED=$farlinkPatched" | Out-File -Append $env:GITHUB_ENV
+          "MINIRTC_PATCHED=$miniPatched" | Out-File -Append $env:GITHUB_ENV
+          "PATCH_ID=$patchId" | Out-File -Append $env:GITHUB_ENV
+          "Farlink patched: $($farlinkChanged -join ', ')" | Write-Host
+          "MiniRTC patched: $($miniChanged -join ', ')" | Write-Host
+          "patch=$patchId" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - name: Install pinned build tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Installer($url, $output, $digest) {
+            curl.exe --fail --silent --show-error --location --retry 2 --output $output $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $output).Hash -ne $digest) { throw "Unverified installer $output" }
+          }
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          Get-Installer 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe' $exe 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639'
+          $p = Start-Process $exe -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+          if (Test-Path "$env:ProgramFiles/LLVM/bin/clang-cl.exe") { "$env:ProgramFiles/LLVM/bin" | Out-File -Append $env:GITHUB_PATH }
+      - name: Restore xmake package cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .xmake
+          key: xmake-pkg-3.1.2-win-x64-v1
+      - name: Restore Windows build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: source/build/windows/x64/release
+          key: xmake-build-${{ env.FARLINK_BASE }}-${{ steps.patch.outputs.patch_id }}
+          restore-keys: |
+            xmake-build-${{ env.FARLINK_BASE }}-
+      - name: Build Windows candidate
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/version.py check
+          if ($LASTEXITCODE -ne 0) { throw 'Version checks failed' }
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y farlink
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Verify build identity and package candidate
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = $pwd.Path
+          $build = Join-Path $source 'build/windows/x64/release'
+          $exePath = Join-Path $build 'farlink.exe'
+          if (!(Test-Path -LiteralPath $exePath -PathType Leaf)) { throw 'farlink.exe was not produced' }
+          $header = Get-ChildItem -Path (Join-Path $source 'build') -Recurse -Filter 'build_identity_generated.h' | Select-Object -First 1
+          if (-not $header) { throw 'Generated build identity header not found' }
+          $text = Get-Content -LiteralPath $header.FullName -Raw
+          $ids = @{}
+          foreach ($name in @('CROSSDESK_BUILD_REVISION', 'CROSSDESK_BUILD_STATE', 'MINIRTC_BUILD_REVISION', 'MINIRTC_BUILD_STATE')) {
+            if ($text -match "#define $name `"([^`"]*)`"") { $ids[$name] = $Matches[1] } else { throw "Missing $name in build identity" }
+          }
+          if ($ids['CROSSDESK_BUILD_REVISION'] -ne $env:FARLINK_BASE) { throw "Built CrossDesk revision $($ids['CROSSDESK_BUILD_REVISION']) is not the pinned base" }
+          if ($ids['MINIRTC_BUILD_REVISION'] -ne $env:FARLINK_MINIRTC) { throw "Built MiniRTC revision $($ids['MINIRTC_BUILD_REVISION']) is not the pinned base" }
+          $expectedMiniState = if ($env:MINIRTC_PATCHED -eq '1') { 'dirty' } else { 'clean' }
+          $expectedRootState = if ($env:MINIRTC_PATCHED -eq '1' -or $env:FARLINK_PATCHED -eq '1') { 'dirty' } else { 'clean' }
+          if ($ids['MINIRTC_BUILD_STATE'] -ne $expectedMiniState) { throw "MiniRTC build state $($ids['MINIRTC_BUILD_STATE']) is not $expectedMiniState" }
+          if ($ids['CROSSDESK_BUILD_STATE'] -ne $expectedRootState) { throw "CrossDesk build state $($ids['CROSSDESK_BUILD_STATE']) is not $expectedRootState" }
+          $out = Join-Path $env:RUNNER_TEMP 'candidate'
+          $payload = Join-Path $env:RUNNER_TEMP 'payload'
+          New-Item -ItemType Directory $out -Force | Out-Null
+          New-Item -ItemType Directory $payload -Force | Out-Null
+          $runtime = @('farlink.exe', 'farlink_service.exe', 'farlink_session_helper.exe', 'farlink_privacy_window.dll', 'farlink_privacy_cursor_helper.exe', 'slint_cpp.dll', 'wgc_plugin.dll')
+          foreach ($name in $runtime) {
+            if (!(Test-Path -LiteralPath "$build/$name" -PathType Leaf)) { throw "Runtime file $name is missing" }
+            Copy-Item -LiteralPath "$build/$name" -Destination $payload
+          }
+          $driver = if (Test-Path "$build/usbmmidd_v2/License.txt") { "$build/usbmmidd_v2" } else { 'apps/desktop/resources/windows/usbmmidd_v2' }
+          Copy-Item -LiteralPath $driver -Destination "$payload/usbmmidd_v2" -Recurse
+          $bytes = [IO.File]::ReadAllBytes((Join-Path $payload 'farlink.exe'))
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$ascii.Contains($env:FARLINK_BASE) -or !$ascii.Contains($env:FARLINK_MINIRTC)) { throw 'Binary does not embed the pinned source identifiers' }
+          $exeHash = (Get-FileHash -LiteralPath (Join-Path $payload 'farlink.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $digestLines = @($runtime | ForEach-Object { "$((Get-FileHash -LiteralPath (Join-Path $payload $_ ) -Algorithm SHA256).Hash.ToLowerInvariant())  $_" })
+          $digestLines | Set-Content (Join-Path $out 'digests.txt')
+          $pinLines = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate/expected.env') | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }
+          $provenance = @(
+            'candidate=windows-x64',
+            "run=$env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT",
+            "ref=$env:GITHUB_REF",
+            "head=$env:GITHUB_SHA",
+            "release_tag=none",
+            "signature=none"
+          ) + $pinLines + @(
+            "built_crossdesk_revision=$($ids['CROSSDESK_BUILD_REVISION'])",
+            "built_crossdesk_state=$($ids['CROSSDESK_BUILD_STATE'])",
+            "built_minirtc_revision=$($ids['MINIRTC_BUILD_REVISION'])",
+            "built_minirtc_state=$($ids['MINIRTC_BUILD_STATE'])",
+            "farlink_exe_sha256=$exeHash"
+          )
+          $provenance | Set-Content (Join-Path $out 'provenance.txt')
+          Copy-Item -LiteralPath (Join-Path $out 'provenance.txt') -Destination $payload
+          $zip = Join-Path $out "farlink-windows-x64-candidate-$($env:PATCH_ID).zip"
+          Compress-Archive -Path "$payload/*" -DestinationPath $zip
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "candidate_exe_sha256=$exeHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "candidate_zip_sha256=$zipHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "### Windows candidate $($env:PATCH_ID)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "farlink.exe sha256: $exeHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          Write-Host "farlink.exe sha256: $exeHash"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-windows-x64-candidate
+          path: ${{ runner.temp }}/candidate/*
+          if-no-files-found: error
+          retention-days: 7
