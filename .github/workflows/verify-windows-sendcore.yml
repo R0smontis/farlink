@@ -1,5 +1,7 @@
 name: Verify Windows send core locally
 on:
+  push:
+    branches: ['ci/verify-sendcore']
   workflow_dispatch:
 permissions:
   contents: read
