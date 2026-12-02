@@ -1,0 +1,75 @@
+# Scratch recipe: Windows default build (USE_CUDA=n, no CUDA SDK) must expose
+# D3D11 NVENC through the normal factory entry. Do not trigger until
+# 'default-nvenc-ready'. Set FARLINK_SOURCE_REF to the verified base commit
+# that contains the default-NVENC change (Main provides it).
+name: Windows default-NVENC factory test (scratch)
+on:
+  push:
+    branches: ['ci/default-nvenc-test']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FARLINK_SOURCE_REF: fb3202e32e158b969251ae77dff3a483ae0589c2  # replace after default-nvenc-ready
+  TEST_PATCH_SHA256: ebac78a04fbb3a9fde40c4b27922f924bef1e37cb0a906162dc6e8c375000457
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false, path: release-ops }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.FARLINK_SOURCE_REF }}
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Apply pinned factory test patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'release-ops/candidate-prep/nvenc_factory_test.patch'
+          if ((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:TEST_PATCH_SHA256) { throw 'Test patch digest mismatch' }
+          git -C (Join-Path $env:GITHUB_WORKSPACE 'source') apply --check --whitespace=nowarn $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Test patch does not apply to the selected base' }
+          git -C (Join-Path $env:GITHUB_WORKSPACE 'source') apply --whitespace=nowarn $patch
+      - name: Install pinned xmake
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'; $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $exe 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $exe).Hash -ne 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639') { throw 'Unverified xmake installer' }
+          $p = Start-Process $exe -ArgumentList '/NOADMIN','/S',"/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+      - name: Build default (no CUDA SDK)
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y nvenc_factory_test
+          if ($LASTEXITCODE -ne 0) { throw 'Factory test build failed' }
+      - name: Run factory test (hw=false then hw=true)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = Join-Path $env:GITHUB_WORKSPACE 'source/build/windows/x64/release'
+          $out = Join-Path $env:RUNNER_TEMP 'factory-evidence'; New-Item -ItemType Directory $out -Force | Out-Null
+          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw0.json" "$out/logs0" 0
+          if ($LASTEXITCODE -ne 0) { throw "hardware=false run failed: $LASTEXITCODE" }
+          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw1.json" "$out/logs1" 1
+          $code = $LASTEXITCODE
+          if ($code -eq 2) { 'hardware=true: no encoder available on this runner (recorded)' | Add-Content "$out/notes.txt" }
+          elseif ($code -ne 0) { throw "hardware=true run failed: $code" }
+          Get-Content "$out/hw0.json","$out/hw1.json" | Set-Content "$out/summary.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-default-nvenc-factory
+          path: ${{ runner.temp }}/factory-evidence/*
+          if-no-files-found: error
+          retention-days: 7

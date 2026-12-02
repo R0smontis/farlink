@@ -1,0 +1,280 @@
+diff --git a/apps/desktop/tests/nvenc_factory_test.cpp b/apps/desktop/tests/nvenc_factory_test.cpp
+new file mode 100644
+index 00000000..415c1c31
+--- /dev/null
++++ b/apps/desktop/tests/nvenc_factory_test.cpp
+@@ -0,0 +1,249 @@
++// CI-only acceptance test for the normal encoder entry
++// VideoEncoderFactory::CreateInitializedVideoEncoder(). GUI subsystem, no
++// network. Verifies the selected encoder, native-input capabilities, and every
++// callback (Annex-B, slice, IDR, bytes) for hardware=false and hardware=true.
++// Writes a JSON result file.
++
++#include <windows.h>
++#include <d3d11.h>
++#include <dxgi1_2.h>
++#include <wrl/client.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <exception>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "encoded_frame.h"
++#include "log.h"
++#include "media_codec.h"
++#include "minirtc.h"
++#include "raw_frame.h"
++#include "video_encoder_factory.h"
++
++using Microsoft::WRL::ComPtr;
++using Clock = std::chrono::steady_clock;
++
++namespace {
++constexpr uint32_t kWidth = 1920, kHeight = 1080;
++constexpr int kFrames = 90;
++
++void WriteText(const char* path, const std::string& text) {
++  FILE* f = nullptr;
++  if (fopen_s(&f, path, "wb") == 0 && f) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
++}
++double Pct(std::vector<double> v, double p) {
++  if (v.empty()) return -1;
++  std::sort(v.begin(), v.end());
++  return v[size_t(p * (v.size() - 1))];
++}
++void NoRetain(void*) {}
++void NoRelease(void*) {}
++int NoCopy(void*, uint8_t*, size_t) { return -1; }
++void Inspect(const uint8_t* d, size_t n, bool* a, bool* s, bool* k) {
++  *a = false; *s = false; *k = false;
++  if (!d) return;
++  size_t i = 0;
++  while (i + 3 < n) {
++    size_t sc = 0;
++    if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) sc = 3;
++    else if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) sc = 4;
++    else { ++i; continue; }
++    if (i + sc >= n) break;
++    *a = true;
++    int t = d[i + sc] & 0x1f;
++    if (t == 1 || t == 5) *s = true;
++    if (t == 5) *k = true;
++    i += sc + 1;
++  }
++}
++bool SharedUsed(const std::string& dir) {
++  std::ifstream f(dir + "/minirtc.log");
++  std::string l;
++  while (std::getline(f, l))
++    if (l.find("consuming shared DXGI NV12 textures directly") != std::string::npos) return true;
++  return false;
++}
++std::string Esc(const char* t) {
++  std::string o;
++  for (const char* p = t; p && *p; ++p) {
++    if (*p == '"' || *p == '\\') o.push_back('\\');
++    if (*p == '\n') { o += "\\n"; continue; }
++    o.push_back(*p);
++  }
++  return o;
++}
++void Fill(std::vector<uint8_t>& c, int f) {
++  for (uint32_t y = 0; y < kHeight; ++y)
++    for (uint32_t x = 0; x < kWidth; ++x)
++      c[size_t(y) * kWidth + x] = uint8_t((x * 3 + y * 5 + f * 7) & 0xff);
++  for (size_t i = size_t(kWidth) * kHeight; i + 1 < c.size(); i += 2) {
++    c[i] = uint8_t((128 + f * 3) & 0xff);
++    c[i + 1] = uint8_t((64 + f * 11) & 0xff);
++  }
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  const char* out = argc > 1 ? argv[1] : "nvenc_factory_result.json";
++  const std::string logdir = argc > 2 ? argv[2] : "logs";
++  const bool hardware = argc > 3 ? (std::atoi(argv[3]) != 0) : true;
++  try {
++    minirtc::InitLogger(logdir);
++    auto clock = std::make_shared<minirtc::SystemClock>();
++    minirtc::MediaCodecConfig cfg;
++    cfg.init_width = kWidth; cfg.init_height = kHeight;
++    cfg.min_frame_rate = 60; cfg.max_frame_rate = 60; cfg.key_frame_interval = 60;
++    auto enc = minirtc::VideoEncoderFactory::CreateInitializedVideoEncoder(
++        clock, cfg, hardware, minirtc::VideoCodecType::H264);
++    if (!enc) {
++      WriteText(out, std::string("{\"ok\":false,\"available\":false,\"hardware\":") +
++                          (hardware ? "true" : "false") +
++                          ",\"error\":\"factory returned null\"}\n");
++      return 2;
++    }
++    const std::string name = enc->GetEncoderName();
++    const bool supports_d3d11 =
++        enc->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12);
++    const bool supports_cpu =
++        enc->SupportsNativeFrameInput(MiniRtcNativeVideoFrameCpuNv12);
++
++    ComPtr<ID3D11Device> dev;
++    ComPtr<ID3D11DeviceContext> ctx;
++    ComPtr<ID3D11Texture2D> tex, staging;
++    ComPtr<IDXGIKeyedMutex> km;
++    MiniRtcNativeVideoFrame nf{};
++    HANDLE shared_handle = nullptr;
++    bool d3d_ready = false;
++    if (supports_d3d11) {
++      ComPtr<IDXGIFactory1> fac;
++      ComPtr<IDXGIAdapter1> ad;
++      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
++        for (UINT i = 0; fac->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i) {
++          DXGI_ADAPTER_DESC1 d{};
++          if (FAILED(ad->GetDesc1(&d))) continue;
++          if (d.VendorId == 0x10DE && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) break;
++          ad.Reset();
++        }
++      }
++      const D3D_FEATURE_LEVEL lv[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
++      D3D_FEATURE_LEVEL got{};
++      if (ad && SUCCEEDED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
++                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 2,
++                                            D3D11_SDK_VERSION, &dev, &got, nullptr))) {
++        dev->GetImmediateContext(&ctx);
++        D3D11_TEXTURE2D_DESC td{};
++        td.Width = kWidth; td.Height = kHeight; td.Format = DXGI_FORMAT_NV12;
++        td.ArraySize = 1; td.MipLevels = 1; td.SampleDesc.Count = 1;
++        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
++        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++        if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex))) {
++          ComPtr<IDXGIResource> res;
++          if (SUCCEEDED(tex.As(&res)) && SUCCEEDED(res->GetSharedHandle(&shared_handle)) &&
++              shared_handle && SUCCEEDED(tex.As(&km))) {
++            D3D11_TEXTURE2D_DESC sd = td;
++            sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0;
++            sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; sd.MiscFlags = 0;
++            if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &staging))) {
++              nf.struct_size = sizeof(nf);
++              nf.type = MiniRtcNativeVideoFrameD3D11Nv12;
++              nf.width = kWidth; nf.height = kHeight;
++              nf.payload.d3d11_nv12.texture = tex.Get();
++              nf.payload.d3d11_nv12.shared_handle = shared_handle;
++              nf.payload.d3d11_nv12.scale = nullptr;
++              nf.owner = &nf; nf.retain = NoRetain; nf.release = NoRelease;
++              nf.copy_to_nv12 = NoCopy;
++              d3d_ready = true;
++            }
++          }
++        }
++      }
++    }
++
++    std::vector<uint8_t> cpu(size_t(kWidth) * kHeight * 3 / 2);
++    minirtc::RawFrame native_frame(nf);
++    if (d3d_ready) {
++      native_frame.UpdateBuffer(cpu.data(), cpu.size());
++      native_frame.SetWidth(kWidth);
++      native_frame.SetHeight(kHeight);
++    }
++    minirtc::RawFrame cpu_frame(cpu.data(), cpu.size(), kWidth, kHeight);
++
++    int callbacks = 0, slices = 0, annexb_n = 0, keys = 0, empty = 0, packets = 0;
++    uint64_t bytes = 0;
++    bool updated = false;
++    std::vector<double> ms;
++    for (int i = 0; i < kFrames; ++i) {
++      Fill(cpu, i);
++      if (d3d_ready) {
++        native_frame.UpdateBuffer(cpu.data(), cpu.size());
++        updated = false;
++        D3D11_MAPPED_SUBRESOURCE m{};
++        if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_WRITE, 0, &m))) {
++          const uint8_t* s = cpu.data();
++          for (uint32_t y = 0; y < kHeight; ++y)
++            memcpy((uint8_t*)m.pData + size_t(y) * m.RowPitch, s + size_t(y) * kWidth, kWidth);
++          uint8_t* uv = (uint8_t*)m.pData + size_t(m.RowPitch) * kHeight;
++          const uint8_t* us = cpu.data() + size_t(kWidth) * kHeight;
++          for (uint32_t y = 0; y < kHeight / 2; ++y)
++            memcpy(uv + size_t(y) * m.RowPitch, us + size_t(y) * kWidth, kWidth);
++          ctx->Unmap(staging.Get(), 0);
++          if (SUCCEEDED(km->AcquireSync(0, 0))) {
++            ctx->CopyResource(tex.Get(), staging.Get());
++            km->ReleaseSync(0);
++            updated = true;
++          }
++        }
++      }
++      const minirtc::RawFrame& frame = d3d_ready ? native_frame : cpu_frame;
++      auto t0 = Clock::now();
++      const int rc = enc->Encode(frame, [&](const minirtc::EncodedFrame& e) {
++        ++callbacks; ++packets; bytes += e.Size();
++        bool a = false, s = false, k = false;
++        Inspect(e.Buffer(), e.Size(), &a, &s, &k);
++        if (e.Size() == 0) ++empty;
++        if (a) ++annexb_n;
++        if (s) ++slices;
++        if (k) ++keys;
++        return 0;
++      });
++      auto t1 = Clock::now();
++      ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
++      if (rc != 0)
++        throw std::runtime_error("Encode returned " + std::to_string(rc));
++    }
++    if (minirtc::get_logger()) minirtc::get_logger()->flush();
++    const bool shared = d3d_ready && SharedUsed(logdir);
++    char json[2000];
++    snprintf(json, sizeof(json),
++             "{\"ok\":%s,\"available\":true,\"hardware_requested\":%s,"
++             "\"encoder\":\"%s\",\"supports_d3d11_input\":%s,\"supports_cpu_input\":%s,"
++             "\"d3d11_path_used\":%s,\"shared_texture_used\":%s,"
++             "\"frames_requested\":%d,\"callbacks\":%d,\"frames_with_slice\":%d,"
++             "\"frames_with_annexb\":%d,\"frames_with_key\":%d,\"empty_callbacks\":%d,"
++             "\"total_packets\":%d,\"total_bytes\":%llu,"
++             "\"encode_p50_ms\":%.3f,\"encode_p95_ms\":%.3f,\"encode_max_ms\":%.3f,"
++             "\"texture_updated_last\":%s}\n",
++             (slices >= kFrames ? "true" : "false"), hardware ? "true" : "false",
++             Esc(name.c_str()).c_str(), supports_d3d11 ? "true" : "false",
++             supports_cpu ? "true" : "false", d3d_ready ? "true" : "false",
++             shared ? "true" : "false", kFrames, callbacks, slices, annexb_n, keys,
++             empty, packets, (unsigned long long)bytes, Pct(ms, 0.5), Pct(ms, 0.95),
++             Pct(ms, 1.0), updated ? "true" : "false");
++    WriteText(out, json);
++    return 0;
++  } catch (const std::exception& e) {
++    WriteText(out, std::string("{\"ok\":false,\"available\":true,\"error\":\"") +
++                        Esc(e.what()) + "\"}\n");
++    return 1;
++  } catch (...) {
++    WriteText(out, "{\"ok\":false,\"available\":true,\"error\":\"unknown\"}\n");
++    return 1;
++  }
++}
+diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
+index 1fa9cb05..a8ce05b5 100644
+--- a/apps/desktop/xmake/targets.lua
++++ b/apps/desktop/xmake/targets.lua
+@@ -1635,4 +1635,20 @@ function setup_targets()
+             add_frameworks("CoreAudio", "Foundation")
+         end
+ 
++
++    target("nvenc_factory_test")
++        set_kind("binary")
++        set_default(false)
++        add_deps("minirtc")
++        add_packages("spdlog")
++        add_includedirs("deps/submodules/minirtc/src/api",
++            "deps/submodules/minirtc/src/frame",
++            "deps/submodules/minirtc/src/media",
++            "deps/submodules/minirtc/src/common",
++            "deps/submodules/minirtc/src/log",
++            "deps/submodules/minirtc/src/media/video/encode")
++        add_files("apps/desktop/tests/nvenc_factory_test.cpp")
++        add_syslinks("d3d11", "dxgi")
++        add_ldflags("/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup", {force = true})
++
+ end

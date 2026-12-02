@@ -1,0 +1,132 @@
+name: Windows default-NVENC factory test
+on:
+  push:
+    branches: ['ci/default-nvenc']
+permissions:
+  contents: read
+env:
+  FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
+  FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
+  DEFAULT_NVENC_SHA256: 87392c8d8a3231cf923f63f2782510b024e2254f1392edc573279c20930e6ffc
+  TEST_PATCH_SHA256: ebac78a04fbb3a9fde40c4b27922f924bef1e37cb0a906162dc6e8c375000457
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { persist-credentials: false, path: release-ops }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.FARLINK_BASE }}
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Apply pinned default-NVENC and factory test patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $source = Join-Path $root 'source'
+          $mini = Join-Path $source 'deps/submodules/minirtc'
+          if ((git -C $source rev-parse HEAD).Trim() -ne $env:FARLINK_BASE) { throw 'Unexpected source checkout' }
+          if ((git -C $mini rev-parse HEAD).Trim() -ne $env:FARLINK_MINIRTC) { throw 'Unexpected MiniRTC checkout' }
+          $miniPatch = Join-Path $root 'release-ops/candidate-prep/default-nvenc.patch'
+          if ((Get-FileHash -LiteralPath $miniPatch -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:DEFAULT_NVENC_SHA256) { throw 'default-nvenc patch digest mismatch' }
+          git -C $mini apply --check --whitespace=nowarn $miniPatch
+          if ($LASTEXITCODE -ne 0) { throw 'default-nvenc patch does not apply' }
+          git -C $mini apply --whitespace=nowarn $miniPatch
+          if ($LASTEXITCODE -ne 0) { throw 'default-nvenc patch application failed' }
+          (git -C $mini status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $testPatch = Join-Path $root 'release-ops/candidate-prep/nvenc_factory_test.patch'
+          if ((Get-FileHash -LiteralPath $testPatch -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:TEST_PATCH_SHA256) { throw 'factory test patch digest mismatch' }
+          git -C $source apply --check --whitespace=nowarn $testPatch
+          if ($LASTEXITCODE -ne 0) { throw 'factory test patch does not apply' }
+          git -C $source apply --whitespace=nowarn $testPatch
+          if ($LASTEXITCODE -ne 0) { throw 'factory test patch application failed' }
+      - name: Install pinned xmake
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'; $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $exe 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $exe).Hash -ne 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639') { throw 'Unverified xmake installer' }
+          $p = Start-Process $exe -ArgumentList '/NOADMIN','/S',"/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+      - name: Restore build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: source/build/windows/x64/release
+          key: xmake-build-${{ env.FARLINK_BASE }}-defaultnvenc-v1
+          restore-keys: |
+            xmake-build-${{ env.FARLINK_BASE }}-
+      - name: Build default (USE_CUDA=n, no CUDA SDK)
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y nvenc_factory_test
+          if ($LASTEXITCODE -ne 0) { throw 'Factory test build failed' }
+          xmake b -y farlink
+          if ($LASTEXITCODE -ne 0) { throw 'Farlink portable build failed' }
+      - name: Run factory test hw=false and hw=true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'source'
+          $build = Join-Path $source 'build/windows/x64/release'
+          $out = Join-Path $env:RUNNER_TEMP 'evidence'; New-Item -ItemType Directory $out -Force | Out-Null
+          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw0.json" "$out/logs0" 0
+          if ($LASTEXITCODE -ne 0) { throw "hw0 failed: $LASTEXITCODE" }
+          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw1.json" "$out/logs1" 1
+          $code = $LASTEXITCODE
+          if ($code -eq 2) { 'hw1: no encoder available (recorded)' | Add-Content "$out/notes.txt" }
+          elseif ($code -ne 0) { throw "hw1 failed: $code" }
+          Get-Content "$out/hw0.json","$out/hw1.json" | Set-Content "$out/summary.txt"
+          $hw1 = Get-Content "$out/hw1.json" -Raw | ConvertFrom-Json
+          if ($hw1.available -and -not $hw1.ok) { throw 'hw1 produced no valid H264 frames' }
+      - name: Package portable exe, test exe and provenance
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = $pwd.Path
+          $build = Join-Path $source 'build/windows/x64/release'
+          $out = Join-Path $env:RUNNER_TEMP 'evidence'
+          $payload = Join-Path $env:RUNNER_TEMP 'payload'; New-Item -ItemType Directory $payload -Force | Out-Null
+          $runtime = @('farlink.exe','farlink_service.exe','farlink_session_helper.exe','farlink_privacy_window.dll','farlink_privacy_cursor_helper.exe','slint_cpp.dll','wgc_plugin.dll')
+          foreach ($name in $runtime) { Copy-Item -LiteralPath "$build/$name" -Destination $payload }
+          Copy-Item -LiteralPath "$build/nvenc_factory_test.exe" -Destination $payload
+          $driver = if (Test-Path "$build/usbmmidd_v2/License.txt") { "$build/usbmmidd_v2" } else { 'apps/desktop/resources/windows/usbmmidd_v2' }
+          Copy-Item -LiteralPath $driver -Destination "$payload/usbmmidd_v2" -Recurse
+          $exeHash = (Get-FileHash -LiteralPath "$payload/farlink.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $testHash = (Get-FileHash -LiteralPath "$payload/nvenc_factory_test.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            'candidate=windows-x64-default-nvenc',
+            "farlink_base=$env:FARLINK_BASE",
+            "minirtc_base=$env:FARLINK_MINIRTC",
+            "default_nvenc_patch_sha256=$env:DEFAULT_NVENC_SHA256",
+            "factory_test_patch_sha256=$env:TEST_PATCH_SHA256",
+            'use_cuda=0',
+            'release_tag=none',
+            'signature=none',
+            "farlink_exe_sha256=$exeHash",
+            "factory_test_exe_sha256=$testHash",
+            ("minirtc_status=" + ((git -C (Join-Path $source 'deps/submodules/minirtc') status --porcelain) -join '; '))
+          ) | Set-Content "$out/provenance.txt"
+          Copy-Item -LiteralPath "$out/provenance.txt" -Destination $payload
+          $zip = Join-Path $out 'farlink-windows-x64-default-nvenc.zip'
+          Compress-Archive -Path "$payload/*" -DestinationPath $zip
+          "farlink_exe_sha256=$exeHash" | Add-Content "$out/artifact-digests.txt"
+          "factory_test_exe_sha256=$testHash" | Add-Content "$out/artifact-digests.txt"
+          "zip_sha256=$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())" | Add-Content "$out/artifact-digests.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-default-nvenc-factory
+          path: ${{ runner.temp }}/evidence/*
+          if-no-files-found: error
+          retention-days: 7

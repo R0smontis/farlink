@@ -1,0 +1,492 @@
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -292,15 +292,20 @@
+         "src/media/video/decode/dav1d", {public = true})
+         add_syslinks("d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid",
+             "wmcodecdspuuid", "ole32", "oleaut32", "strmiids", {public = true})
++        if is_arch("x64", "x86_64") or is_config("USE_CUDA", true) then
++            add_files("src/media/video/encode/nvcodec/*.cpp",
++                "src/media/nvcodec/NvEncoder.cpp",
++                "src/media/nvcodec/nv_encoder_d3d11.cpp",
++                "src/media/nvcodec/nvcodec_api.cpp")
++            add_includedirs("src/media/video/encode/nvcodec", "src/media/nvcodec",
++                "thirdparty/nvcodec/interface", {public = true})
++        end
+         if is_config("USE_CUDA", true) then
+-            add_files("src/media/video/encode/nvcodec/*.cpp",
+-            "src/media/video/decode/nvcodec/*.cpp",
+-            "src/media/nvcodec/*.cpp")
+-            add_includedirs("src/media/video/encode/nvcodec",
+-            "src/media/video/decode/nvcodec",
+-            "src/media/nvcodec",
+-            "thirdparty/nvcodec/interface", {public = true})
+-            add_includedirs(path.join(get_cuda_dir(), "include"), {public = true})
++            add_files("src/media/video/decode/nvcodec/*.cpp",
++                "src/media/nvcodec/NvDecoder.cpp", "src/media/nvcodec/NvEncoderCuda.cpp",
++                "src/media/nvcodec/nvcodec_common.cpp")
++            add_includedirs("src/media/video/decode/nvcodec",
++                path.join(get_cuda_dir(), "include"), {public = true})
+         end
+     elseif is_os("linux") or is_android or is_harmony then
+         add_files("src/media/video/encode/*.cpp",
+--- a/src/media/nvcodec/nvcodec_api.cpp
++++ b/src/media/nvcodec/nvcodec_api.cpp
+@@ -1,7 +1,6 @@
+ #include "nvcodec_api.h"
+ 
+-#ifdef _WIN32
+-#else
++#ifndef _WIN32
+ #include <dlfcn.h>
+ #endif
+ 
+@@ -14,10 +13,14 @@
+ // Successful loads are process-lifetime. Unloading NVIDIA's driver modules
+ // while codecs or driver callbacks may still exist leaves cached entry points
+ // dangling and lets one transport invalidate another.
++static bool nvencode_api_loaded = false;
++static std::mutex nvcodec_dll_mutex;
++
++#if USE_CUDA
+ static bool cuda_driver_loaded = false;
+-static bool nvencode_api_loaded = false;
+ static bool nvdecode_api_loaded = false;
+-static std::mutex nvcodec_dll_mutex;
++static void* nvcuda_dll = nullptr;
++static void* nvcuvid_dll = nullptr;
+ 
+ TcuInit cuInit_ld = NULL;
+ TcuDeviceGet cuDeviceGet_ld = NULL;
+@@ -60,24 +63,17 @@
+ TcuvidCreateVideoParser cuvidCreateVideoParser_ld = NULL;
+ TcuvidParseVideoData cuvidParseVideoData_ld = NULL;
+ TcuvidDestroyVideoParser cuvidDestroyVideoParser_ld = NULL;
++#endif
+ 
+ TNvEncodeAPICreateInstance NvEncodeAPICreateInstance_ld = NULL;
+ TNvEncodeAPIGetMaxSupportedVersion NvEncodeAPIGetMaxSupportedVersion_ld = NULL;
+ 
+-#ifdef _WIN32
+-static HMODULE nvcuda_dll = NULL;
+-static HMODULE nvcuvid_dll = NULL;
+-static HMODULE nvencodeapi_dll = NULL;
+-#else
+-static void* nvcuda_dll = NULL;
+-static void* nvcuvid_dll = NULL;
+-static void* nvencodeapi_dll = NULL;
+-#endif
++static void* nvencodeapi_dll = nullptr;
+ 
+ static int LoadLibraryHelper(void** library, const char* winLib,
+                              const char* linuxLib) {
+ #ifdef _WIN32
+-  *library = LoadLibraryA(winLib);
++  *library = LoadLibraryExA(winLib, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+ #else
+   *library = dlopen(linuxLib, RTLD_LAZY);
+ #endif
+@@ -103,6 +99,7 @@
+   }
+ }
+ 
++#if USE_CUDA
+ static void ResetCudaFunctions() {
+   cuInit_ld = NULL;
+   cuDeviceGet_ld = NULL;
+@@ -147,6 +144,7 @@
+   cuvidParseVideoData_ld = NULL;
+   cuvidDestroyVideoParser_ld = NULL;
+ }
++#endif
+ 
+ static void ResetNvEncodeFunctions() {
+   NvEncodeAPICreateInstance_ld = NULL;
+@@ -156,7 +154,7 @@
+ static int LoadFunctionHelper(void* library, void** func,
+                               const char* funcName) {
+ #ifdef _WIN32
+-  *func = GetProcAddress((HMODULE)library, funcName);
++  *func = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), funcName));
+ #else
+   *func = dlsym(library, funcName);
+ #endif
+@@ -167,6 +165,7 @@
+   return 0;
+ }
+ 
++#if USE_CUDA
+ int LoadCudaDriver() {
+   std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
+ 
+@@ -268,13 +267,13 @@
+   LOG_INFO("Load NVDEC API success");
+   return 0;
+ }
++#endif
+ 
+ int LoadNvEncodeApi() {
+-  if (LoadCudaDriver() != 0) return -1;
+   std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
+   if (nvencode_api_loaded) return 0;
+ 
+-  if (LoadLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll),
++  if (LoadLibraryHelper(&nvencodeapi_dll,
+                         "nvEncodeAPI64.dll", "libnvidia-encode.so.1") != 0) {
+     return -1;
+   }
+@@ -284,7 +283,7 @@
+       LoadFunctionHelper(nvencodeapi_dll,
+                          (void**)&NvEncodeAPIGetMaxSupportedVersion_ld,
+                          "NvEncodeAPIGetMaxSupportedVersion") != 0) {
+-    FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
++    FreeLibraryHelper(&nvencodeapi_dll);
+     ResetNvEncodeFunctions();
+     return -1;
+   }
+@@ -294,6 +293,7 @@
+   return 0;
+ }
+ 
++#if USE_CUDA
+ int LoadNvCodecDll() {
+   const int encode = LoadNvEncodeApi();
+   const int decode = LoadNvDecodeApi();
+@@ -343,4 +343,5 @@
+   return 0;
+ }
+ #endif
++#endif
+ }  // namespace minirtc
+--- a/src/media/nvcodec/nvcodec_api.h
++++ b/src/media/nvcodec/nvcodec_api.h
+@@ -7,19 +7,22 @@
+ #ifndef _NVCODEC_API_H_
+ #define _NVCODEC_API_H_
+ 
+-#if __WIN32__
++#ifdef _WIN32
+ #include <Windows.h>
+ #endif
+ 
+ #include <iostream>
+ 
++#include "nvEncodeAPI.h"
++#if USE_CUDA
+ #include "cuda.h"
+ #include "cuviddec.h"
+-#include "nvEncodeAPI.h"
+ #include "nvcuvid.h"
++#endif
+ 
+ namespace minirtc {
+ 
++#if USE_CUDA
+ // nvcuda.dll
+ typedef CUresult (*TcuInit)(unsigned int Flags);
+ 
+@@ -141,19 +144,19 @@
+ extern TcuvidParseVideoData cuvidParseVideoData_ld;
+ extern TcuvidDestroyVideoParser cuvidDestroyVideoParser_ld;
+ 
++int LoadNvCodecDll();
++int LoadCudaDriver();
++int LoadNvDecodeApi();
++#endif
++
+ // nvEncodeAPI64.dll
+-typedef NVENCSTATUS (*TNvEncodeAPICreateInstance)(
+-    NV_ENCODE_API_FUNCTION_LIST *functionList);
+-typedef NVENCSTATUS (*TNvEncodeAPIGetMaxSupportedVersion)(uint32_t *version);
++using TNvEncodeAPICreateInstance = decltype(&::NvEncodeAPICreateInstance);
++using TNvEncodeAPIGetMaxSupportedVersion = decltype(&::NvEncodeAPIGetMaxSupportedVersion);
+ 
+ extern TNvEncodeAPICreateInstance NvEncodeAPICreateInstance_ld;
+ extern TNvEncodeAPIGetMaxSupportedVersion NvEncodeAPIGetMaxSupportedVersion_ld;
+ 
+-int LoadNvCodecDll();
+-// A failed load in one direction must not unload the other direction's API.
+-int LoadCudaDriver();
+ int LoadNvEncodeApi();
+-int LoadNvDecodeApi();
+ 
+ }  // namespace minirtc
+ #endif
+--- a/src/media/video/encode/video_encoder_factory.cpp
++++ b/src/media/video/encode/video_encoder_factory.cpp
+@@ -13,11 +13,12 @@
+ #include "video_toolbox/video_toolbox_encoder.h"
+ #endif
+ 
+-#if USE_CUDA && (defined(_WIN32) || (defined(__linux__) && defined(__x86_64__)))
+-#define MINIRTC_HAS_CUDA_ENCODER 1
++#if (defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)) || \
++    (USE_CUDA && defined(__linux__) && defined(__x86_64__))
++#define MINIRTC_HAS_NVENC 1
+ #include "nvcodec/nvidia_video_encoder.h"
+ #else
+-#define MINIRTC_HAS_CUDA_ENCODER 0
++#define MINIRTC_HAS_NVENC 0
+ #endif
+ 
+ #if defined(__ANDROID__)
+@@ -60,8 +61,8 @@
+ #endif
+   if (codec_type == VideoCodecType::H265) {
+     if (!hardware_acceleration) return nullptr;
+-#if MINIRTC_HAS_CUDA_ENCODER
+-    if (CheckIsCudaHevcEncodeSupported())
++#if MINIRTC_HAS_NVENC
++    if (NvidiaVideoEncoder::IsSupported(codec_type))
+       return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
+ #endif
+ #if defined(_WIN32) || defined(_WIN64)
+@@ -86,8 +87,8 @@
+ 
+ #if defined(_WIN32) || defined(_WIN64)
+   if (hardware_acceleration) {
+-#if USE_CUDA
+-    if (CheckIsCudaEncodeSupported()) {
++#if MINIRTC_HAS_NVENC
++    if (NvidiaVideoEncoder::IsSupported(codec_type)) {
+       return std::make_unique<NvidiaVideoEncoder>(clock);
+     }
+ #endif
+@@ -111,7 +112,7 @@
+ #else
+ #if USE_CUDA
+   if (hardware_acceleration) {
+-    if (CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
++    if (NvidiaVideoEncoder::IsSupported(codec_type)) {
+       return std::make_unique<NvidiaVideoEncoder>(clock);
+     } else {
+       return nullptr;
+@@ -132,9 +133,8 @@
+   if (codec_type == VideoCodecType::H264 ||
+       codec_type == VideoCodecType::H265) {
+     if (hardware_acceleration) {
+-#if MINIRTC_HAS_CUDA_ENCODER
+-      if (codec_type == VideoCodecType::H265 ? CheckIsCudaHevcEncodeSupported()
+-                                             : CheckIsCudaEncodeSupported()) {
++#if MINIRTC_HAS_NVENC
++      if (NvidiaVideoEncoder::IsSupported(codec_type)) {
+         if (auto encoder = TryInitEncoder(
+                 std::make_unique<NvidiaVideoEncoder>(clock, codec_type),
+                 config)) {
+@@ -187,8 +187,8 @@
+ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
+     VideoCodecType codec_type) {
+   if (codec_type == VideoCodecType::H265) {
+-#if MINIRTC_HAS_CUDA_ENCODER
+-    if (CheckIsCudaHevcEncodeSupported()) return true;
++#if MINIRTC_HAS_NVENC
++    if (NvidiaVideoEncoder::IsSupported(codec_type)) return true;
+ #endif
+ #if defined(_WIN32) || defined(_WIN64)
+     return WmfVideoEncoder::IsSupported(codec_type);
+@@ -205,15 +205,15 @@
+     return false;
+   }
+ #if defined(_WIN32) || defined(_WIN64)
+-#if USE_CUDA
+-  if (CheckIsCudaEncodeSupported()) return true;
++#if MINIRTC_HAS_NVENC
++  if (NvidiaVideoEncoder::IsSupported(codec_type)) return true;
+ #endif
+   return WmfVideoEncoder::IsSupported(codec_type);
+ #elif defined(__APPLE__)
+   return true;
+ #elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__)) && \
+     USE_CUDA
+-  return CheckIsCudaEncodeSupported();
++  return NvidiaVideoEncoder::IsSupported(codec_type);
+ #else
+   return false;
+ #endif
+--- a/src/media/video/encode/nvcodec/nvidia_video_encoder.h
++++ b/src/media/video/encode/nvcodec/nvidia_video_encoder.h
+@@ -6,10 +6,9 @@
+ #include <functional>
+ #include <memory>
+ 
+-#include "NvEncoderCuda.h"
++#include "NvEncoder.h"
+ #include "log.h"
+ #include "media_codec.h"
+-#include "nvcodec_common.h"
+ 
+ namespace minirtc {
+ 
+@@ -22,6 +21,8 @@
+   NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
+                      VideoCodecType codec = VideoCodecType::H264);
+   virtual ~NvidiaVideoEncoder();
++
++  static bool IsSupported(VideoCodecType codec);
+ 
+   int Init(const MediaCodecConfig& config) override;
+ 
+@@ -91,8 +92,11 @@
+ 
+  private:
+   std::shared_ptr<SystemClock> clock_ = nullptr;
++#if USE_CUDA
+   int index_of_gpu_ = 0;
+   CUdevice cuda_device_ = 0;
++  CUcontext cuda_context_ = nullptr;
++#endif
+ 
+ #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+   // Microseconds spent in the two synchronous stages of the last Encode().
+@@ -129,7 +133,6 @@
+   int64_t retry_backend_at_ms_ = 0;
+   NvEncoderD3D11* directx_ = nullptr;  // Owned by encoder_.
+ #endif
+-  CUcontext cuda_context_ = nullptr;
+   std::vector<std::vector<uint8_t>> encoded_packets_;
+   std::vector<uint32_t> encoded_packet_qps_;
+   unsigned char* encoded_image_ = nullptr;
+--- a/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp
++++ b/src/media/video/encode/nvcodec/nvidia_video_encoder.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include "log.h"
+ #include "video_encoder_factory.h"
++#if USE_CUDA
++#include "nvcodec_common.h"
++#endif
+ #ifdef _WIN32
+ #include "nv_encoder_d3d11.h"
+ #endif
+@@ -12,6 +15,38 @@
+ // #define SAVE_ENCODED_H264_STREAM
+ 
+ namespace minirtc {
++
++bool NvidiaVideoEncoder::IsSupported(VideoCodecType codec) {
++  const auto probe = [](VideoCodecType type) {
++#ifdef _WIN32
++    try {
++      auto encoder = NvEncoderD3D11::Create(1920, 1080);
++      const auto guid = type == VideoCodecType::H265 ? NV_ENC_CODEC_HEVC_GUID
++                                                     : NV_ENC_CODEC_H264_GUID;
++      if (encoder && encoder->GetCapabilityValue(guid, NV_ENC_CAPS_WIDTH_MAX) >= 1920 &&
++          encoder->GetCapabilityValue(guid, NV_ENC_CAPS_HEIGHT_MAX) >= 1080)
++        return true;
++    } catch (const NVENCException& error) {
++      LOG_DEBUG("D3D11 NVENC capability query failed: {}", error.what());
++    }
++#endif
++#if USE_CUDA
++    return type == VideoCodecType::H265 ? CheckIsCudaHevcEncodeSupported()
++                                        : CheckIsCudaEncodeSupported();
++#else
++    return false;
++#endif
++  };
++  if (codec == VideoCodecType::H264) {
++    static const bool h264 = probe(VideoCodecType::H264);
++    return h264;
++  }
++  if (codec == VideoCodecType::H265) {
++    static const bool hevc = probe(VideoCodecType::H265);
++    return hevc;
++  }
++  return false;
++}
+ 
+ NvidiaVideoEncoder::NvidiaVideoEncoder(std::shared_ptr<SystemClock> clock,
+                                      VideoCodecType codec)
+@@ -56,16 +91,19 @@
+ #endif
+   }
+ 
++#if USE_CUDA
+   if (cuda_context_) {
+     cuCtxDestroy_ld(cuda_context_);
+     cuda_context_ = nullptr;
+   }
++#endif
+ }
+ 
+ int NvidiaVideoEncoder::Init(const MediaCodecConfig& config) {
+   initial_config_ = config;
+ #ifdef _WIN32
+-  if (InitBackend(config, true) == 0) return 0;
++  const int directx = InitBackend(config, true);
++  if (directx == 0 || !USE_CUDA) return directx;
+ #endif
+   return InitBackend(config, false);
+ }
+@@ -91,7 +129,6 @@
+   tuning_info_ = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+ 
+   try {
+-    if (LoadNvEncodeApi() != 0) return -1;
+ #ifdef _WIN32
+     if (use_directx) {
+       directx_ = NvEncoderD3D11::Create(frame_width_, frame_height_).release();
+@@ -100,6 +137,8 @@
+     } else
+ #endif
+     {
++#if USE_CUDA
++      if (LoadNvEncodeApi() != 0) return -1;
+       if (!CudaInitializer::Init()) return -1;
+       int num_of_gpu = 0;
+       if (cuDeviceGetCount_ld(&num_of_gpu) != CUDA_SUCCESS) return -1;
+@@ -116,6 +155,9 @@
+ 
+       encoder_ = new NvEncoderCuda(cuda_context_, frame_width_, frame_height_,
+                                    buffer_format_, 0, false, false);
++#else
++      return -1;
++#endif
+     }
+ 
+     NV_ENC_INITIALIZE_PARAMS init_params = {NV_ENC_INITIALIZE_PARAMS_VER};
+@@ -281,7 +323,7 @@
+       ReleaseEncoderResources();
+       seq_ = 0;
+       next_frame_is_key_ = true;
+-      if (was_directx && InitBackend(config, false) == 0)
++      if (USE_CUDA && was_directx && InitBackend(config, false) == 0)
+         return Encode(raw_frame, std::move(on_encoded_image));
+ #else
+       return -1;
+@@ -343,7 +385,6 @@
+   auto start = std::chrono::steady_clock::now();
+ #endif
+ 
+-  const MiniRtcNativeVideoFrame* native_frame = raw_frame.NativeFrame();
+ #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+   using StageClock = std::chrono::steady_clock;
+   const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
+@@ -356,6 +397,8 @@
+   } else
+ #endif
+   {
++#if USE_CUDA
++    const auto* native_frame = raw_frame.NativeFrame();
+     const NvEncInputFrame* encoder_inputframe = encoder_->GetNextInputFrame();
+     if (native_frame && native_frame->type == MiniRtcNativeVideoFrameCpuNv12) {
+       const auto& nv12 = native_frame->payload.cpu_nv12;
+@@ -375,6 +418,9 @@
+           encoder_inputframe->bufferFormat, encoder_inputframe->chromaOffsets,
+           encoder_inputframe->numChromaPlanes);
+     }
++#else
++    return -1;
++#endif
+   }
+ #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+   const auto submit_start = sample_timings ? StageClock::now() : StageClock::time_point{};
+--- a/src/media/nvcodec/nv_encoder_d3d11.cpp
++++ b/src/media/nvcodec/nv_encoder_d3d11.cpp
+@@ -20,6 +20,7 @@
+     if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != 0x10de ||
+         (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+       continue;
++    if (LoadNvEncodeApi() != 0) return {};
+     ComPtr<ID3D11Device> device;
+     if (SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                                     nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
