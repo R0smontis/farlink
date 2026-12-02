@@ -1,6 +1,6 @@
 diff --git a/apps/desktop/tests/nvenc_hot_test.cpp b/apps/desktop/tests/nvenc_hot_test.cpp
 new file mode 100644
-index 00000000..243e7164
+index 00000000..9bc92b5b
 --- /dev/null
 +++ b/apps/desktop/tests/nvenc_hot_test.cpp
 @@ -0,0 +1,83 @@
@@ -61,24 +61,24 @@ index 00000000..243e7164
 +        if(SUCCEEDED(dev->CreateTexture2D(&td,nullptr,&tex))){ComPtr<IDXGIResource> res; if(SUCCEEDED(tex.As(&res))&&SUCCEEDED(res->GetSharedHandle(&sh))&&sh&&SUCCEEDED(tex.As(&km))){D3D11_TEXTURE2D_DESC sd=td; sd.Usage=D3D11_USAGE_STAGING;sd.BindFlags=0;sd.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;sd.MiscFlags=0; if(SUCCEEDED(dev->CreateTexture2D(&sd,nullptr,&st))){nf.struct_size=sizeof(nf);nf.type=MiniRtcNativeVideoFrameD3D11Nv12;nf.width=1920;nf.height=1080;nf.payload.d3d11_nv12.texture=tex.Get();nf.payload.d3d11_nv12.shared_handle=sh;nf.owner=&nf;nf.retain=NoRetain;nf.release=NoRelease;nf.copy_to_nv12=NoCopy;d3d_ok=true;}}}}
 +    }
 +    std::string stages; int total_cb=0,total_slice=0,total_empty=0; uint64_t total_bytes=0; int failures=0;
-+    for(const auto& st:kStages){
-+      std::vector<uint8_t> cpu(size_t(st.w)*st.h*3/2);
-+      minirtc::RawFrame native(nf); if(d3d_ok){native.UpdateBuffer(cpu.data(),cpu.size());native.SetWidth(st.w);native.SetHeight(st.h);} 
-+      minirtc::RawFrame plain(cpu.data(),cpu.size(),st.w,st.h);
++    for(const auto& stage:kStages){
++      std::vector<uint8_t> cpu(size_t(stage.w)*stage.h*3/2);
++      minirtc::RawFrame native(nf); if(d3d_ok){native.UpdateBuffer(cpu.data(),cpu.size());native.SetWidth(stage.w);native.SetHeight(stage.h);} 
++      minirtc::RawFrame plain(cpu.data(),cpu.size(),stage.w,stage.h);
 +      int level=0,slices=0,keys=0,cb=0,empty=0; uint64_t bytes=0; int64_t first_us=-1; bool shared_used=false;
-+      auto r0=Clock::now(); int rc_fps=enc->SetTargetFrameRate(st.fps); auto r1=Clock::now(); int rc_br=enc->SetTargetBitrate(std::max(1, st.fps)*100000);
++      auto r0=Clock::now(); int rc_fps=enc->SetTargetFrameRate(stage.fps); auto r1=Clock::now(); int rc_br=enc->SetTargetBitrate(std::max(1, stage.fps)*100000);
 +      auto t0=Clock::now();
-+      for(int i=0;i<st.frames;++i){
-+        Fill(cpu,st.w,st.h,i);
-+        if(d3d_ok&&st.w==1920&&st.h==1080){native.UpdateBuffer(cpu.data(),cpu.size()); D3D11_MAPPED_SUBRESOURCE m{}; if(SUCCEEDED(ctx->Map(st.Get(),0,D3D11_MAP_WRITE,0,&m))){const uint8_t* s=cpu.data(); for(uint32_t y=0;y<st.h;++y)memcpy((uint8_t*)m.pData+size_t(y)*m.RowPitch,s+size_t(y)*st.w,st.w); uint8_t* uv=(uint8_t*)m.pData+size_t(m.RowPitch)*st.h; const uint8_t* us=cpu.data()+size_t(st.w)*st.h; for(uint32_t y=0;y<st.h/2;++y)memcpy(uv+size_t(y)*m.RowPitch,us+size_t(y)*st.w,st.w); ctx->Unmap(st.Get(),0); if(SUCCEEDED(km->AcquireSync(0,0))){ctx->CopyResource(tex.Get(),st.Get());km->ReleaseSync(0);shared_used=true;}}}
-+        const minirtc::RawFrame& fr=(d3d_ok&&st.w==1920&&st.h==1080)?native:plain;
++      for(int i=0;i<stage.frames;++i){
++        Fill(cpu,stage.w,stage.h,i);
++        if(d3d_ok&&stage.w==1920&&stage.h==1080){native.UpdateBuffer(cpu.data(),cpu.size()); D3D11_MAPPED_SUBRESOURCE m{}; if(SUCCEEDED(ctx->Map(st.Get(),0,D3D11_MAP_WRITE,0,&m))){const uint8_t* s=cpu.data(); for(uint32_t y=0;y<stage.h;++y)memcpy((uint8_t*)m.pData+size_t(y)*m.RowPitch,s+size_t(y)*stage.w,stage.w); uint8_t* uv=(uint8_t*)m.pData+size_t(m.RowPitch)*stage.h; const uint8_t* us=cpu.data()+size_t(stage.w)*stage.h; for(uint32_t y=0;y<stage.h/2;++y)memcpy(uv+size_t(y)*m.RowPitch,us+size_t(y)*stage.w,stage.w); ctx->Unmap(st.Get(),0); if(SUCCEEDED(km->AcquireSync(0,0))){ctx->CopyResource(tex.Get(),st.Get());km->ReleaseSync(0);shared_used=true;}}}
++        const minirtc::RawFrame& fr=(d3d_ok&&stage.w==1920&&stage.h==1080)?native:plain;
 +        int rc=enc->Encode(fr,[&](const minirtc::EncodedFrame& e){++cb;bytes+=e.Size(); if(e.Size()==0)++empty; int ls=0,ks=0; Inspect(e.Buffer(),e.Size(),&level,&ls,&ks); slices+=ls; keys+=ks; if(first_us<0)first_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-t0).count(); return 0;});
 +        if(rc!=0){++failures;} if(rc!=0&&cb==0)break;
-+        if(st.fps<=144) std::this_thread::sleep_for(std::chrono::microseconds(std::max(1000, 1000000/st.fps)));
++        if(stage.fps<=144) std::this_thread::sleep_for(std::chrono::microseconds(std::max(1000, 1000000/stage.fps)));
 +      }
 +      auto t1=Clock::now(); double wall_ms=std::chrono::duration<double,std::milli>(t1-t0).count(); double actual_fps=wall_ms>0?st.frames*1000.0/wall_ms:0;
 +      if(rc_fps!=0)++failures; if(rc_br!=0)++failures;
-+      char buf[420]; snprintf(buf,sizeof(buf),"{\"fps\":%d,\"w\":%u,\"h\":%u,\"frames\":%d,\"rc_fps\":%d,\"rc_bitrate\":%d,\"reconfig_us\":%lld,\"callbacks\":%d,\"slices\":%d,\"keys\":%d,\"empty\":%d,\"bytes\":%llu,\"sps_level_idc\":%d,\"first_cb_us\":%lld,\"wall_ms\":%.1f,\"actual_fps\":%.2f,\"shared\":%s}",st.fps,st.w,st.h,st.frames,rc_fps,rc_br,(long long)std::chrono::duration_cast<std::chrono::microseconds>(r1-r0).count(),cb,slices,keys,empty,(unsigned long long)bytes,level,(long long)first_us,wall_ms,actual_fps,shared_used?"true":"false");
++      char buf[420]; snprintf(buf,sizeof(buf),"{\"fps\":%d,\"w\":%u,\"h\":%u,\"frames\":%d,\"rc_fps\":%d,\"rc_bitrate\":%d,\"reconfig_us\":%lld,\"callbacks\":%d,\"slices\":%d,\"keys\":%d,\"empty\":%d,\"bytes\":%llu,\"sps_level_idc\":%d,\"first_cb_us\":%lld,\"wall_ms\":%.1f,\"actual_fps\":%.2f,\"shared\":%s}",stage.fps,stage.w,stage.h,stage.frames,rc_fps,rc_br,(long long)std::chrono::duration_cast<std::chrono::microseconds>(r1-r0).count(),cb,slices,keys,empty,(unsigned long long)bytes,level,(long long)first_us,wall_ms,actual_fps,shared_used?"true":"false");
 +      if(!stages.empty())stages+=","; stages+=buf; total_cb+=cb; total_slice+=slices; total_empty+=empty; total_bytes+=bytes;
 +      if(!d3d_ok) shared_used=false;
 +    }
