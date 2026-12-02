@@ -1,0 +1,127 @@
+name: Windows installer upgrade regression (final)
+on:
+  push:
+    branches: ['ci/installer-final']
+permissions:
+  contents: read
+  actions: read
+env:
+  PORTABLE_RUN: '46877880352'
+  PORTABLE_SHA: c8bf2719faebe625894b20f612e7775ad674e4eaea99daf0c578367da4d63afc
+  EXE_SHA: ebfe770de12d71c451a43e18e6eb7f191a144e84c02aad701b3d01cacb120061
+  STOCK_RUN: '46671255000'
+  VERSION: 1.7.7-beta.5
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: fb3202e32e158b969251ae77dff3a483ae0589c2
+          persist-credentials: false
+          path: source
+      - name: Download verified portable artifact (no rebuild)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download $env:PORTABLE_RUN -R $env:GITHUB_REPOSITORY -n farlink-windows-x64-portable-final -D portable
+          if ($LASTEXITCODE -ne 0) { throw 'portable artifact download failed' }
+          $zip = Get-ChildItem portable -Filter *.zip | Select-Object -First 1
+          if ((Get-FileHash $zip.FullName).Hash.ToLowerInvariant() -ne $env:PORTABLE_SHA) { throw 'portable zip digest mismatch' }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath portable\payload -Force
+          Remove-Item -LiteralPath portable\payload\provenance.txt -Force
+          $files = @(Get-ChildItem portable\payload -Recurse -File)
+          if ($files.Count -ne 16) { throw "installer payload must be exactly 16 files, got $($files.Count)" }
+          Compress-Archive -Path 'portable\payload\*' -DestinationPath portable\farlink-windows-x64-portable-16.zip
+          $sha16 = (Get-FileHash portable\farlink-windows-x64-portable-16.zip).Hash.ToLowerInvariant()
+          "PORTABLE_16_SHA=$sha16" | Out-File -Append $env:GITHUB_ENV
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inno = Join-Path $env:RUNNER_TEMP 'inno-installer.exe'; $dest = Join-Path $env:RUNNER_TEMP 'inno'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $inno 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $inno).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') { throw 'Unverified Inno Setup' }
+          $p = Start-Process $inno -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER','/NOICONS',"/DIR=$dest" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+      - name: Build installer from the verified portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'installer-out'; New-Item -ItemType Directory $out -Force | Out-Null
+          ./source/apps/desktop/scripts/windows/build_setup.ps1 -Version $env:VERSION -PortableZip (Resolve-Path portable\farlink-windows-x64-portable-16.zip).Path -PortableZipSha256 $env:PORTABLE_16_SHA -Iscc $env:FARLINK_ISCC -OutputDir $out
+          $setup = Get-ChildItem $out -Filter *-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw 'setup exe missing' }
+          "SETUP_PATH=$($setup.FullName)" | Out-File -Append $env:GITHUB_ENV
+          "SETUP_SHA=$((Get-FileHash $setup.FullName).Hash.ToLowerInvariant())" | Out-File -Append $env:GITHUB_ENV
+      - name: Baseline install of stock beta.5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download $env:STOCK_RUN -R $env:GITHUB_REPOSITORY -n farlink-windows-x64-beta5 -D stock
+          if ($LASTEXITCODE -ne 0) { throw 'stock artifact download failed' }
+          $stock = Get-ChildItem stock -Filter *-setup.exe | Select-Object -First 1
+          if (-not $stock) { throw 'stock setup missing' }
+          $p = Start-Process $stock.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\farlink.exe'
+          if ($p.ExitCode -ne 0 -or !(Test-Path $installed)) { throw "stock install failed: $($p.ExitCode)" }
+          "STOCK_EXE_SHA=$((Get-FileHash $installed).Hash.ToLowerInvariant())" | Out-File -Append $env:GITHUB_ENV
+          $cfg = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\data\config.ini'
+          if (Test-Path $cfg) { Add-Content -LiteralPath $cfg -Value "harness_marker=KEEP_ME" }
+      - name: Start idle stock app then upgrade with official flags
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\farlink.exe'
+          $app = Start-Process -FilePath $installed -ArgumentList '--autostart' -PassThru
+          Start-Sleep -Seconds 8
+          $before = Get-Process -Id $app.Id -ErrorAction SilentlyContinue
+          $out = Join-Path $env:RUNNER_TEMP 'installer-out'
+          $log = Join-Path $out 'installer.log'
+          $p = Start-Process -FilePath $env:SETUP_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/CLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS',"/LOG=$log" -Wait -PassThru
+          Start-Sleep -Seconds 3
+          $after = Get-Process -Id $app.Id -ErrorAction SilentlyContinue
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\farlink.exe'
+          $sha = if (Test-Path $exe) { (Get-FileHash $exe).Hash.ToLowerInvariant() } else { 'missing' }
+          $cfg = Join-Path $env:LOCALAPPDATA 'Programs\Farlink\data\config.ini'
+          $marker = if (Test-Path $cfg) { (Select-String -LiteralPath $cfg -Pattern 'harness_marker=KEEP_ME' -Quiet) } else { $false }
+          @(
+            "setup_exit=$($p.ExitCode)",
+            "stock_process_before=$([bool]$before)",
+            "stock_process_after=$([bool]$after)",
+            "installed_exe_sha256=$sha",
+            "expected_exe_sha256=$env:EXE_SHA",
+            "config_marker_preserved=$marker",
+            "stock_exe_sha256=$env:STOCK_EXE_SHA",
+            "setup_sha256=$env:SETUP_SHA",
+            "portable16_sha256=$env:PORTABLE_16_SHA"
+          ) | Set-Content "$out/verification.txt"
+          Get-Content "$out/verification.txt"
+          if ($sha -ne $env:EXE_SHA) { throw 'installed exe does not match the portable candidate' }
+      - name: Collect installer evidence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'installer-out'
+          Copy-Item portable\farlink-windows-x64-portable-16.zip $out
+          Copy-Item (Get-ChildItem stock -Filter *-setup.exe | Select-Object -First 1).FullName $out
+          @(
+            'candidate=installer-final',
+            "portable_zip_sha256=$env:PORTABLE_SHA",
+            "portable16_zip_sha256=$env:PORTABLE_16_SHA",
+            "farlink_exe_sha256=$env:EXE_SHA",
+            "setup_sha256=$env:SETUP_SHA",
+            "version=$env:VERSION",
+            'release_tag=none',
+            'signature=none'
+          ) | Set-Content "$out/provenance-installer.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-windows-installer-final
+          path: ${{ runner.temp }}/installer-out/*
+          if-no-files-found: error
+          retention-days: 7
