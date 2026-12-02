@@ -1,0 +1,510 @@
+diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
+index 5be142d8..3d90f51f 100644
+--- a/apps/desktop/src/gui/application/gui_application.cpp
++++ b/apps/desktop/src/gui/application/gui_application.cpp
+@@ -21,6 +21,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <future>
++#include <iterator>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -2152,6 +2153,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+     } catch (const std::exception& error) {
+       lan_error_ = error.what();
+     }
++    if (lan_connecting_) SampleSessionDisplayRefresh(lan_connecting_->key);
+     main->set_lan_connecting(lan_connecting_ != nullptr);
+     main->set_lan_message(UiText(lan_error_));
+   });
+@@ -2344,6 +2346,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+     show_connection_status_window_ = true;
+     ConnectTo(props->remote_id_, password.c_str(), remember,
+               bypass_presence_check, background);
++    if (!background) SampleSessionDisplayRefresh(props->remote_id_);
+   });
+   main->on_connection_submit_password([this](slint::SharedString value,
+                                              bool remember) {
+@@ -2509,6 +2512,9 @@ void ApplyNetworkOverlayLayout(
+ 
+ void GuiApplication::BindStreamCallbacks(StreamView& view) {
+   auto& stream = view.window;
++  static const auto frame_rate_tiers = std::make_shared<slint::VectorModel<int>>(
++      std::vector<int>(std::rbegin(kVideoFrameRateTiers), std::rend(kVideoFrameRateTiers)));
++  stream->set_frame_rate_tiers(frame_rate_tiers);
+ #if defined(__APPLE__)
+   stream->on_fullscreen_video_inset([&view](float width, float height) {
+     return StreamWindowVideoTransitionInset(view.window->window().appkit_view(), width, height);
+@@ -4578,6 +4584,18 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
+     view.normal_size = *saved;
+   stream->window().set_size(slint::LogicalSize({
+       static_cast<float>(view.normal_size.width), static_cast<float>(view.normal_size.height)}));
++  // Publish the panel refresh before the host's first advertisement is
++  // processed so the initial video-settings request is already clamped to a
++  // tier this display can present. The transport thread only reads the atomic;
++  // SDL and AppKit stay on this UI thread.
++  const double refresh_hz = RefreshRateForSlintWindow(stream->window());
++  if (refresh_hz > 0.0) {
++    view.stream_display = DisplayForSlintWindow(stream->window());
++    view.stream_refresh_hz = refresh_hz;
++    view.stream_display_max_frame_rate = MaxVideoFrameRateForRefresh(refresh_hz);
++    view.session->display_refresh_hz_.store(refresh_hz,
++                                           std::memory_order_relaxed);
++  }
+ }
+ 
+ NetworkOverlayPresetAdapter& GuiApplication::OverlayPresetAdapterFor(
+@@ -4972,6 +4990,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
+         view.stream_refresh_hz = RefreshRateForSlintWindow(stream->window());
+         view.stream_display_max_frame_rate =
+             MaxVideoFrameRateForRefresh(view.stream_refresh_hz);
++        props->display_refresh_hz_.store(view.stream_refresh_hz,
++                                         std::memory_order_relaxed);
+       }
+       stream->set_display_max_frame_rate(view.stream_display_max_frame_rate);
+       // Re-evaluate the capture tier whenever a constraint it depends on
+@@ -6367,10 +6387,20 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
+     if (connection.remote_id == remote_id) {
+       ConnectTo(remote_id, connection.password.c_str(),
+                 connection.remember_password);
++      SampleSessionDisplayRefresh(remote_id);
+       return;
+     }
+   }
+   ConnectTo(remote_id, "", false);
++  SampleSessionDisplayRefresh(remote_id);
++}
++
++void GuiApplication::SampleSessionDisplayRefresh(const std::string& remote_id) {
++  auto props = FindRemoteSession(remote_id);
++  if (!props) return;
++  const double refresh_hz = RefreshRateForSlintWindow(ui_->main->window());
++  props->display_refresh_hz_.store(refresh_hz > 0.0 ? refresh_hz : 0.0,
++                                   std::memory_order_relaxed);
+ }
+ 
+ void GuiApplication::ProcessLanConnectLaunchOption() {
+@@ -8819,7 +8849,10 @@ void GuiApplication::SyncGallery() {
+                     view->window->get_video_area_width(), view->window->get_video_area_height(),
+                     view->window->window().scale_factor()) : gallery::PreviewResolution{});
+           } else if (stream_needs_video && config_center_->VideoGapCompensationEnabled()) {
+-            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge();
++            const auto& display = view->resolution_choices;
++            const int source_edge = display.display_id == props->selected_display_
++                ? std::max(display.current.width, display.current.height) : 0;
++            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge(source_edge);
+             desired = {limit, limit};
+           }
+           const auto resolution = props->preview_resolution_.Update(desired, now, needs_sync);
+diff --git a/apps/desktop/src/gui/application/gui_application.h b/apps/desktop/src/gui/application/gui_application.h
+index 5267e8d1..39e03010 100644
+--- a/apps/desktop/src/gui/application/gui_application.h
++++ b/apps/desktop/src/gui/application/gui_application.h
+@@ -154,6 +154,9 @@ private:
+   void JoinPortableWindowsServiceInstallThread();
+ #endif
+   void ConnectFromUi(const std::string &remote_id);
++  // Sample the UI-thread display refresh for the window this connection will
++  // open on. Called once per foreground connection attempt; never per tick.
++  void SampleSessionDisplayRefresh(const std::string &remote_id);
+   void ProcessLanConnectLaunchOption();
+   void InstallTerminationSignalHandlers();
+   void DisconnectSession(const std::string &remote_id);
+diff --git a/apps/desktop/src/gui/rendering/video_latency.cpp b/apps/desktop/src/gui/rendering/video_latency.cpp
+index d4292dc6..bc1dc5a6 100644
+--- a/apps/desktop/src/gui/rendering/video_latency.cpp
++++ b/apps/desktop/src/gui/rendering/video_latency.cpp
+@@ -120,18 +120,24 @@ std::string SerializeInterPresentGap(
+     over_50_ms -= gap.buckets[i];
+   }
+   out += " over_50_ms=" + std::to_string(over_50_ms);
+-  out += " mapped_capture_samples=" + std::to_string(gap.mapped_capture_samples);
+-  out += " mapped_capture_to_present_mean_ms=";
+-  if (gap.mapped_capture_samples) {
+-    std::snprintf(buf, sizeof(buf), "%.2f",
+-                  gap.mapped_capture_to_present_total_ms / gap.mapped_capture_samples);
+-    out += buf;
+-  } else {
+-    out += "none";
+-  }
+   return out;
+ }
+ 
++std::string SerializeMappedCapture(const VideoLatencyStats::InterPresentGapStats& gap) {
++  if (gap.mapped_capture_samples == 0) {
++    return "mapped_capture_samples=0 mapped_capture_to_present_mean_ms=none "
++           "mapped_capture_to_present_p95_upper_ms=none mapped_capture_to_present_max_ms=none";
++  }
++  char buffer[256];
++  std::snprintf(buffer, sizeof(buffer),
++                "mapped_capture_samples=%llu mapped_capture_to_present_mean_ms=%.2f "
++                "mapped_capture_to_present_p95_upper_ms=%.2f mapped_capture_to_present_max_ms=%.2f",
++                static_cast<unsigned long long>(gap.mapped_capture_samples),
++                gap.mapped_capture_to_present_total_ms / gap.mapped_capture_samples,
++                gap.MappedCaptureP95UpperMs(), gap.mapped_capture_to_present_max_ms);
++  return buffer;
++}
++
+ 
+ // Serialize the per-stage decode/render rolling windows (D8 stage
+ // attribution) as a compact key=value block on the same machine-readable
+@@ -255,8 +261,8 @@ void LogVideoSessionSummary(const VideoLatencyStats& stats,
+   // resolves sub-second freezes and measures real freeze durations. It covers
+   // only intervals between two presentations: silence after the final frame is
+   // outside its window and stays unmeasured, exactly like the histogram.
+-  const std::string inter_present = SerializeInterPresentGap(
+-      stats.TakeInterPresentGapStats(), stats.TakeInterPresentWindow());
++  const auto gap = stats.TakeInterPresentGapStats();
++  const std::string inter_present = SerializeInterPresentGap(gap, stats.TakeInterPresentWindow());
+   // Per-stage attribution (D8): the decode/render rolling windows identify
+   // whether the trailing second of the session was bound on decode or
+   // render. Emitted on the same line so one teardown record carries every
+@@ -264,12 +270,12 @@ void LogVideoSessionSummary(const VideoLatencyStats& stats,
+   // transport side of the same log stream.
+   const std::string stage = SerializeStageBreakdown(stats.TakeStageSnapshot());
+   LOG_INFO(
+-      "Session metrics (controller): remote={} {} resolutions={} {} {}",
++      "Session metrics (controller): remote={} {} resolutions={} {} {} {}",
+       context->remote_id,
+       fps_series.empty() ? "fps_seconds=none" : "fps_seconds " + fps_series,
+       resolutions.empty() ? "none" : resolutions,
+       inter_present.empty() ? "inter_present=none" : inter_present,
+-      stage);
++      SerializeMappedCapture(gap), stage);
+   // Render-stage funnel counters, emitted as a separate companion line so the
+   // machine-readable metrics line above stays byte-compatible with every
+   // existing parser. Each counter is monotonic per session and zero means the
+diff --git a/apps/desktop/src/gui/rendering/video_latency.h b/apps/desktop/src/gui/rendering/video_latency.h
+index e32c5049..23dac1c6 100644
+--- a/apps/desktop/src/gui/rendering/video_latency.h
++++ b/apps/desktop/src/gui/rendering/video_latency.h
+@@ -242,6 +242,30 @@ class VideoLatencyStats
+     double interval_max_ms = 0;
+     uint64_t mapped_capture_samples = 0;
+     double mapped_capture_to_present_total_ms = 0;
++    double mapped_capture_to_present_max_ms = 0;
++    // Four-millisecond upper bounds through 512 ms. For the overflow bin,
++    // report the observed maximum so the percentile never understates a stall.
++    static constexpr size_t kCaptureBinMs = 4;
++    static constexpr size_t kCaptureOverflow = 512 / kCaptureBinMs + 1;
++    std::array<uint64_t, kCaptureOverflow + 1> mapped_capture_buckets{};
++
++    void AddMappedCapture(double ms) {
++      if (!(ms >= 0 && ms <= 5000)) return;
++      ++mapped_capture_samples;
++      mapped_capture_to_present_total_ms += ms;
++      mapped_capture_to_present_max_ms = std::max(mapped_capture_to_present_max_ms, ms);
++      const auto bin = static_cast<size_t>(std::ceil(ms / kCaptureBinMs));
++      ++mapped_capture_buckets[std::min(bin, kCaptureOverflow)];
++    }
++
++    double MappedCaptureP95UpperMs() const {
++      uint64_t rank = mapped_capture_samples - mapped_capture_samples / 20;
++      for (size_t bin = 0; bin < kCaptureOverflow; ++bin) {
++        if (mapped_capture_buckets[bin] >= rank) return bin * kCaptureBinMs;
++        rank -= mapped_capture_buckets[bin];
++      }
++      return mapped_capture_to_present_max_ms;
++    }
+     // Freeze events: intervals strictly greater than the threshold. Exactly
+     // 200 ms is not a freeze. gap_total_ms/gap_max_ms cover freeze intervals
+     // only, so mean freeze duration is gap_total_ms / gap_count.
+@@ -765,10 +789,7 @@ class VideoLatencyStats
+       // redraws and out-of-order delivery must not count twice.
+       if (frame.id > last_presented_id_) {
+         last_presented_id_ = frame.id;
+-        if (frame.capture_valid && ms >= 0 && ms <= 5000) {
+-          ++inter_present_.mapped_capture_samples;
+-          inter_present_.mapped_capture_to_present_total_ms += ms;
+-        }
++        if (frame.capture_valid) inter_present_.AddMappedCapture(ms);
+         // Inter-presentation gap: the actual elapsed monotonic time since the
+         // previous counted fresh presentation of this stream. Out-of-order
+         // callback delivery can move `now` backwards across frames; like the
+diff --git a/apps/desktop/src/gui/runtime/lan_runtime.cpp b/apps/desktop/src/gui/runtime/lan_runtime.cpp
+index 9d1b3070..bf049444 100644
+--- a/apps/desktop/src/gui/runtime/lan_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/lan_runtime.cpp
+@@ -1,6 +1,7 @@
+ #include <display_stream_id.h>
+ #include <video_frame_rate.h>
+ 
++#include "network/lan/lan_media_plan.h"
+ #include "platform.h"
+ #include "rd_log.h"
+ #include "runtime/gui_runtime.h"
+@@ -35,9 +36,14 @@ void GuiRuntime::InitializeLan() {
+     if (!lan_stopping_ && !stopping_) lan_error_ = error;
+   };
+   hooks.prepare = [this](const std::shared_ptr<lan::Session>& session) {
+-    if (stopping_ || lan_stopping_ || devices_.EnsureCaptureReady() != 0)
++    // Only the host side captures. An outgoing controller must negotiate and
++    // receive media without local screen-capture permission; requiring
++    // capture here aborted every controller start before SDP exchange.
++    if (stopping_ || lan_stopping_ ||
++        (session->incoming && devices_.EnsureCaptureReady() != 0))
+       throw std::runtime_error("Capture initialization failed");
+-    const size_t displays = devices_.display_info_list().size();
++    const size_t displays = lan::VideoStreamCountForSession(
++        session->incoming, devices_.display_info_list().size());
+     auto events = std::make_shared<PeerEventHandler>(*this);
+     events->BindDirect(session);
+     // Direct initialization must not depend on cloud login/configuration having
+diff --git a/apps/desktop/src/gui/runtime/net_traffic_stats_cache.h b/apps/desktop/src/gui/runtime/net_traffic_stats_cache.h
+index 8a1c8f94..5efc3fde 100644
+--- a/apps/desktop/src/gui/runtime/net_traffic_stats_cache.h
++++ b/apps/desktop/src/gui/runtime/net_traffic_stats_cache.h
+@@ -7,6 +7,7 @@
+ #ifndef _NET_TRAFFIC_STATS_CACHE_H_
+ #define _NET_TRAFFIC_STATS_CACHE_H_
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstring>
+ #include <mutex>
+@@ -112,8 +113,15 @@ class NetTrafficStatsCache {
+     return stats;
+   }
+ 
+-  int InteractiveVideoLongEdge() const {
+-    return interactive_video_long_edge_.load(std::memory_order_relaxed);
++  int InteractiveVideoLongEdge(int source_edge) const {
++    const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
++    if (level == 0) return 0;
++    if (source_edge <= 0) return level == 1 ? 1920 : 1280;
++    if (source_edge <= 320) return 0;
++    // Anchor both limits to the native screen. Reusing decoded dimensions
++    // here would shrink the stream again each time a bound takes effect.
++    const int edge = level == 1 ? (source_edge / 3) * 2 : (source_edge / 2) & ~1;
++    return std::clamp(edge, 320, 16384);
+   }
+ 
+   uint32_t DataOutboundBitrate() const {
+@@ -167,7 +175,7 @@ class NetTrafficStatsCache {
+       std::lock_guard lock(text_mutex_);
+       previous_video_packets_ = 0;
+       lossy_reports_ = healthy_reports_ = 0;
+-      interactive_video_long_edge_.store(0, std::memory_order_relaxed);
++      interactive_video_reduction_.store(0, std::memory_order_relaxed);
+       codecs_ = {};
+     }
+     ResetLatency();
+@@ -198,12 +206,12 @@ class NetTrafficStatsCache {
+     lossy_reports_ = lossy ? lossy_reports_ + 1 : 0;
+     healthy_reports_ = active && loss < 0.01f ? healthy_reports_ + 1 : 0;
+     if (lossy_reports_ == 3) {
+-      const int limit = InteractiveVideoLongEdge() == 0 ? 1920 : 1280;
+-      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
++      const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
++      interactive_video_reduction_.store(std::min(level + 1, 2), std::memory_order_relaxed);
+       lossy_reports_ = 0;
+     } else if (healthy_reports_ == 15) {
+-      const int limit = InteractiveVideoLongEdge() == 1280 ? 1920 : 0;
+-      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
++      const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
++      interactive_video_reduction_.store(std::max(level - 1, 0), std::memory_order_relaxed);
+       healthy_reports_ = 0;
+     }
+   }
+@@ -211,7 +219,7 @@ class NetTrafficStatsCache {
+   uint32_t previous_video_packets_ = 0;  // report state under text_mutex_
+   int lossy_reports_ = 0;
+   int healthy_reports_ = 0;
+-  std::atomic<int> interactive_video_long_edge_{0};
++  std::atomic<int> interactive_video_reduction_{0};
+ 
+   struct InboundStats {
+     void Store(const MiniRtcInboundStats& stats) {
+diff --git a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+index 81b35af0..53fffdff 100644
+--- a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
++++ b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+@@ -6,6 +6,7 @@
+ #include <input_wire.h>
+ #include <clipboard_image_wire.h>
+ #include <stream_names.h>
++#include <video_frame_rate.h>
+ #include <nlohmann/json.hpp>
+ 
+ #include <algorithm>
+@@ -687,6 +688,23 @@ void PeerEventHandler::OnReceiveDataBuffer(
+         if (first_advertisement && props->video_settings_supported_) {
+           RemoteAction settings{};
+           settings.type = ControlType::video_settings;
++          // The first request must already be a tier this display can present:
++          // asking for 144 on a 120 Hz panel and then re-requesting 120 would
++          // rebuild the host encoder for a tier that can never be shown. The
++          // requested tier itself stays untouched (it is the user's intent and
++          // lets a later display/capability change raise the wire tier), so
++          // only the wire value is clamped. With no known display, preserve
++          // the legacy capability-only clamp and converge on the UI tick.
++          const double display_refresh_hz =
++              props->display_refresh_hz_.load(std::memory_order_relaxed);
++          props->video_settings_.frame_rate =
++              display_refresh_hz > 0.0
++                  ? EffectiveVideoFrameRate(
++                        props->requested_video_frame_rate_,
++                        remote_action.i.supports_high_fps, display_refresh_hz)
++                  : NegotiatedVideoFrameRate(
++                        props->requested_video_frame_rate_,
++                        remote_action.i.supports_high_fps);
+           ++props->video_settings_.request_id;
+           props->video_settings_pending_ = true;
+           props->video_settings_request_tick_ = SDL_GetTicks();
+diff --git a/apps/desktop/src/gui/runtime/remote_session.h b/apps/desktop/src/gui/runtime/remote_session.h
+index e80f41b9..93e88731 100644
+--- a/apps/desktop/src/gui/runtime/remote_session.h
++++ b/apps/desktop/src/gui/runtime/remote_session.h
+@@ -272,6 +272,13 @@ struct RemoteSession {
+   // Being per-session, a fresh session re-seeds it from the preference rather
+   // than inheriting whatever tier a prior session happened to end on.
+   int requested_video_frame_rate_ = 60;
++  // Refresh rate of the display the stream window is on, published by the UI
++  // thread before/while the session negotiates. The transport callback thread
++  // reads this atomic so the very first video-settings request can obey the
++  // panel without touching SDL or AppKit off the UI thread. Zero means the
++  // display is not known yet; callers then apply only the peer capability and
++  // let the UI re-evaluation converge once a display is known.
++  std::atomic<double> display_refresh_hz_{0.0};
+   bool video_settings_supported_ = false;
+   VideoSettings applied_video_settings_{2, 60, 1, 0, false};
+   bool video_settings_pending_ = false;
+diff --git a/apps/desktop/src/gui/ui/stream_window.slint b/apps/desktop/src/gui/ui/stream_window.slint
+index 273520b2..2b517201 100644
+--- a/apps/desktop/src/gui/ui/stream_window.slint
++++ b/apps/desktop/src/gui/ui/stream_window.slint
+@@ -186,6 +186,10 @@ component CcMenuRow inherits Rectangle {
+     in property <bool> enabled: true;
+     callback activated;
+     callback hovered;
++    accessible-role: button;
++    accessible-label: root.label;
++    accessible-enabled: root.enabled;
++    accessible-action-default => { if root.enabled { root.activated(); } }
+ 
+     height: 28px;
+     border-radius: CcTheme.row-radius;
+@@ -237,6 +241,10 @@ component CcSubItem inherits Rectangle {
+     in property <bool> enabled: true;
+     callback activated;
+     callback hovered;
++    accessible-role: button;
++    accessible-label: root.label;
++    accessible-enabled: root.enabled;
++    accessible-action-default => { if root.enabled { root.activated(); } }
+ 
+     private property <bool> has-detail: root.detail != "";
+     height: root.has-detail ? max(46px, detail-text.preferred-height + 30px) : 28px;
+@@ -563,6 +571,7 @@ export component StreamWindow inherits Window {
+     in property <int> display-max-frame-rate: 144;
+     in property <string> video-settings-feedback: "";
+     in-out property <int> video-quality-index: 2;
++    in property <[int]> frame-rate-tiers;
+     in-out property <int> frame-rate-index: 1;
+     in-out property <int> adaptation-policy-index: 1;
+     callback change-video-settings(int, int, int);
+@@ -1761,7 +1770,7 @@ export component StreamWindow inherits Window {
+                     private property <length> sub-w: 272px;
+                     private property <length> sub-h: min(video.height - 16px,
+                         root.bitrate-tiers.length * 28px + 28px + 9px
+-                        + 4 * 28px + 9px
++                        + root.frame-rate-tiers.length * 28px + 9px
+                         + 28px + 9px
+                         + 56px + 16px);
+                     x: root.flyout-x(self.sub-w);
+@@ -1792,30 +1801,13 @@ export component StreamWindow inherits Window {
+                                 }
+                             }
+                             CcDivider {}
+-                            // Frame-rate tiers (exact reference order: 144 / 90 / 60 / 30 帧)
+-                            CcSubItem {
+-                                label: "144 帧";
+-                                radio-dot: root.frame-rate-index == 4;
+-                                enabled: root.video-settings-enabled && root.high-fps-supported && root.display-max-frame-rate >= 144;
+-                                activated => { root.change-video-settings(2, 4, 2); }
+-                            }
+-                            CcSubItem {
+-                                label: "90 帧";
+-                                radio-dot: root.frame-rate-index == 2;
+-                                enabled: root.video-settings-enabled && root.high-fps-supported && root.display-max-frame-rate >= 90;
+-                                activated => { root.change-video-settings(2, 2, 2); }
+-                            }
+-                            CcSubItem {
+-                                label: "60 帧";
+-                                radio-dot: root.frame-rate-index == 1;
+-                                enabled: root.video-settings-enabled;
+-                                activated => { root.change-video-settings(2, 1, 2); }
+-                            }
+-                            CcSubItem {
+-                                label: "30 帧";
+-                                radio-dot: root.frame-rate-index == 0;
+-                                enabled: root.video-settings-enabled;
+-                                activated => { root.change-video-settings(2, 0, 2); }
++                            for rate[index] in root.frame-rate-tiers: CcSubItem {
++                                private property <int> tier-index: root.frame-rate-tiers.length - 1 - index;
++                                label: "\{rate} 帧";
++                                radio-dot: root.frame-rate-index == self.tier-index;
++                                enabled: root.video-settings-enabled && (rate <= 60 ||
++                                    (root.high-fps-supported && root.display-max-frame-rate >= rate));
++                                activated => { root.change-video-settings(2, self.tier-index, 2); }
+                             }
+                             CcDivider {}
+                             CcSubItem {
+diff --git a/apps/desktop/src/network/lan/lan_session_manager.cpp b/apps/desktop/src/network/lan/lan_session_manager.cpp
+index dbfd6a15..ad858a63 100644
+--- a/apps/desktop/src/network/lan/lan_session_manager.cpp
++++ b/apps/desktop/src/network/lan/lan_session_manager.cpp
+@@ -530,7 +530,16 @@ void SessionManager::Prepare(const SessionPtr& s) {
+     s->local_id = identity_.id();
+     s->remote_id = RandomHex(16);
+   }
+-  auto work = hooks_.prepare(s);
++  // A prepare hook may reject synchronously (for example when host capture
++  // cannot start). Keep that a distinct failure instead of letting the
++  // exception escape into Message(), where it is reported as InvalidSignal.
++  std::function<Prepared()> work;
++  try {
++    work = hooks_.prepare(s);
++  } catch (...) {
++    Fail(s, "PeerPreparationFailed");
++    return;
++  }
+   prepare_jobs_.push_back(
+       {s, std::async(std::launch::async, [s, work = std::move(work)] {
+          if (s->closing) return Prepared{};
+diff --git a/apps/desktop/src/network/lan/lan_media_plan.h b/apps/desktop/src/network/lan/lan_media_plan.h
+new file mode 100644
+index 00000000..fedae8c2
+--- /dev/null
++++ b/apps/desktop/src/network/lan/lan_media_plan.h
+@@ -0,0 +1,29 @@
++/*
++ * @Author: Farlink contributors
++ * @Date: 2026-12-02
++ * Copyright (c) 2026 by Farlink contributors.
++ * SPDX-License-Identifier: GPL-3.0-only
++ */
++
++#ifndef _LAN_MEDIA_PLAN_H_
++#define _LAN_MEDIA_PLAN_H_
++
++#include <cstddef>
++
++namespace crossdesk::lan {
++
++// A host (incoming controller) captures and sends its displays, so its stream
++// count follows the local display list after capture initialization. A
++// controller (outgoing session) only receives media: it must never require
++// local capture, and a captureless controller still registers the host's
++// first display stream so the offer contains a video m-line. Controllers that
++// can capture keep their existing per-local-display stream count.
++inline std::size_t VideoStreamCountForSession(bool host,
++                                              std::size_t local_displays) {
++  if (host) return local_displays;
++  return local_displays == 0 ? 1 : local_displays;
++}
++
++}  // namespace crossdesk::lan
++
++#endif

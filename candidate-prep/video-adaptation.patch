@@ -1,0 +1,987 @@
+diff --git a/src/media/media_codec.h b/src/media/media_codec.h
+index abea6da..208c756 100644
+--- a/src/media/media_codec.h
++++ b/src/media/media_codec.h
+@@ -289,6 +289,10 @@ class MediaCodec {
+   virtual std::string GetEncoderName() const { return ""; }
+ 
+   virtual std::string GetDecoderName() const { return ""; }
++
++  // Called from an output callback on sustained encoder admission drops. Only
++  // signal here: a hardware session must be reconfigured on its encode queue.
++  virtual void NotifyEncoderOverload() {}
+ };
+ }  // namespace minirtc
+ 
+diff --git a/src/media/resolution_adapter/resolution_adapter.cpp b/src/media/resolution_adapter/resolution_adapter.cpp
+index fb8b1b1..3c1dee9 100644
+--- a/src/media/resolution_adapter/resolution_adapter.cpp
++++ b/src/media/resolution_adapter/resolution_adapter.cpp
+@@ -5,7 +5,6 @@
+ #include <limits>
+ 
+ #include "libyuv.h"
+-#include "log.h"
+ #include "nv12_scaler.h"
+ 
+ namespace minirtc {
+@@ -59,34 +58,178 @@ constexpr float kDownscaleStep = 0.88f;
+ // jumping across multiple spatial steps at once.
+ constexpr float kUpscaleStep = 1.0f / kDownscaleStep;
+ 
++// Area of the smallest tier (320x180). Kept as a constant so the hot ladder
++// queries do not build the whole bitrate-limit table just to read its ends.
++constexpr int64_t kMinTierArea =
++    static_cast<int64_t>(kResolutionSteps[0].first) *
++    kResolutionSteps[0].second;
++
+ int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v);
+ 
++// NV12 requires even dimensions. Round to the nearest even value.
++int RoundEvenDimension(double value) {
++  return static_cast<int>(std::llround(value)) & ~1;
++}
++
++int64_t AspectError(int w, int h, int src_w, int src_h) {
++  const int64_t error = static_cast<int64_t>(w) * src_h -
++                        static_cast<int64_t>(h) * src_w;
++  return error < 0 ? -error : error;
++}
++
+ // Aspect-preserving resize with plain even sizing. Given a target pixel area,
+ // scale the source dimensions by sqrt(target_area / source_area) and round
+-// width and height to the nearest even value (NV12 requires even dimensions),
+-// which preserves the aspect ratio as exactly as even dimensions allow, then
+-// clamp the result into the [min_area, max_area] window. Strictness of the
+-// lower/higher step is NOT decided here: the callers pass a window already
+-// bounded at current_area - 1 (GetNextLowerResolution) or current_area + 1
+-// (GetNextHigherResolution), so the result is strictly below/above the
+-// current size. Returns false when the rounded size cannot fit the window.
++// width and height to the nearest even value, which preserves the aspect ratio
++// as exactly as even dimensions allow, then fit the result into the
++// [min_area, max_area] window. Strictness of the lower/higher step is NOT
++// decided here: the callers pass a window already bounded at current_area - 1
++// (GetNextLowerResolution) or current_area + 1 (GetNextHigherResolution), so
++// the result is strictly below/above the current size.
++//
++// Plain rounding can land just outside the window: a 3440x1440 or 16:10
++// desktop, an odd-sized window, or a source smaller than the 320x180 tier
++// loses more than the window's slack when both dimensions round down. Capping
++// a wide source by trimming only one dimension is also off-aspect. In those
++// cases repair the fit by searching even heights near the clamped target and
++// at the window's width/height bounds. The repair balances the pixel-area
++// distance from the request against the aspect error (both in pixel-area
++// units) so neither a distant exactly-proportional size nor an area-exact but
++// visibly squashed size wins. Never upscales past the source. The optional
++// per-dimension caps keep a caller's next rung strictly smaller in both axes.
+ bool BuildEvenAspectResolution(int src_w, int src_h, int64_t target_area,
+                                int64_t min_area, int64_t max_area, int* out_w,
+-                               int* out_h) {
+-  if (!out_w || !out_h || src_w <= 0 || src_h <= 0) return false;
+-  const double scale = std::sqrt(static_cast<double>(ClampI64(
+-                                     target_area, min_area, max_area)) /
+-                                 (static_cast<double>(src_w) * src_h));
+-  int w = static_cast<int>(std::llround(src_w * scale)) & ~1;
+-  int h = static_cast<int>(std::llround(src_h * scale)) & ~1;
+-  if (w < 2 || h < 2) return false;
+-  // Clamp back inside the window if rounding pushed the area out.
+-  while (static_cast<int64_t>(w) * h > max_area && w > 2 && h > 2) {
++                               int* out_h, int max_fit_w = 0,
++                               int max_fit_h = 0) {
++  if (!out_w || !out_h || src_w < 2 || src_h < 2) return false;
++  const int even_src_w = src_w & ~1;
++  const int even_src_h = src_h & ~1;
++  if (even_src_w < 2 || even_src_h < 2) return false;
++  // Optional per-dimension caps keep a caller's next rung strictly smaller in
++  // both axes (a rung that only trims one axis is not a spatial step).
++  const int even_fit_w =
++      max_fit_w > 0 ? std::min(even_src_w, max_fit_w & ~1) : even_src_w;
++  const int even_fit_h =
++      max_fit_h > 0 ? std::min(even_src_h, max_fit_h & ~1) : even_src_h;
++  if (even_fit_w < 2 || even_fit_h < 2) return false;
++  const int64_t even_source_area =
++      static_cast<int64_t>(even_src_w) * even_src_h;
++  // Encoded dimensions are even, so the largest attainable area is the even
++  // fit. A degenerate source can sit below the nominal tier floor; never
++  // demand more than the source can deliver and never upscale to reach it.
++  min_area = std::min(min_area, even_source_area);
++  max_area = std::min(max_area, even_source_area);
++  if (min_area > max_area) return false;
++
++  const int64_t clamped_area = ClampI64(target_area, min_area, max_area);
++  const double scale =
++      std::sqrt(static_cast<double>(clamped_area) /
++                (static_cast<double>(src_w) * src_h));
++  int w = std::min(RoundEvenDimension(src_w * scale), even_fit_w);
++  int h = std::min(RoundEvenDimension(src_h * scale), even_fit_h);
++  // A very narrow source can round a dimension below the two-pixel minimum.
++  // Keep the pair valid for the repair search instead of failing outright.
++  const bool base_degenerate = w < 2 || h < 2;
++  w = std::max(w, 2);
++  h = std::max(h, 2);
++
++  // Clamp a shrunk fit back inside the window.
++  bool clamped_by_max = false;
++  while (static_cast<int64_t>(w) * h > max_area) {
+     if (w >= h) w -= 2; else h -= 2;
++    if (w < 2 || h < 2) return false;
++    clamped_by_max = true;
+   }
+-  if (static_cast<int64_t>(w) * h < min_area) return false;
+-  *out_w = w;
+-  *out_h = h;
++  if (static_cast<int64_t>(w) * h >= min_area && !clamped_by_max &&
++      !base_degenerate) {
++    *out_w = w;
++    *out_h = h;
++    return true;
++  }
++
++  // Even sizing landed outside (or was clamped inside by one dimension only):
++  // search nearby heights. For each height the width window is exact, and the
++  // even width nearest the source aspect is the best fit for that height.
++  const double src_ratio = static_cast<double>(src_h) / src_w;
++  // A repaired fit must stay within about one even step of the clamped
++  // target area and within a few even pixels of the source aspect. Without
++  // these bounds the search prefers any distant exactly-proportional size
++  // (e.g. 2150x900 for a 3440x1440 source under a 1080p cap) or an area-exact
++  // but visibly squashed cap fill (1440x640).
++  const int64_t area_band =
++      2 * static_cast<int64_t>(std::max(even_fit_w, even_fit_h)) + 4;
++  const int64_t aspect_budget =
++      2 * (static_cast<int64_t>(src_w) + src_h);
++  int best_w = -1;
++  int best_h = -1;
++  int64_t best_cost = std::numeric_limits<int64_t>::max();
++  int64_t best_area_delta = std::numeric_limits<int64_t>::max();
++
++  auto consider_height = [&](int candidate_h) {
++    if (candidate_h < 2 || candidate_h > even_fit_h) return;
++    const int64_t min_w = (min_area + candidate_h - 1) / candidate_h;
++    const int64_t max_w = max_area / candidate_h;
++    const int even_min_w =
++        static_cast<int>((std::max<int64_t>(min_w, 2) + 1) & ~1);
++    const int even_max_w =
++        static_cast<int>(std::min<int64_t>(max_w, even_fit_w) & ~1);
++    if (even_min_w > even_max_w) return;
++    int candidate_w = RoundEvenDimension(candidate_h / src_ratio);
++    candidate_w = std::clamp(candidate_w, even_min_w, even_max_w);
++    const int64_t area = static_cast<int64_t>(candidate_w) * candidate_h;
++    const int64_t area_delta = area > clamped_area ? area - clamped_area
++                                                   : clamped_area - area;
++    if (area_delta > area_band) return;
++    const int64_t aspect_error = AspectError(candidate_w, candidate_h, src_w,
++                                             src_h);
++    if (aspect_error > aspect_budget) return;
++    // Both terms are pixel areas: how far the candidate is from the
++    // requested budget plus how many pixels its aspect deviates. Trading a
++    // large shape error for a tiny area saving is a bad fit (a floor-clamped
++    // low bitrate must not stretch the desktop by nearly two percent to save
++    // one percent of pixels), while a distant exactly-proportional size must
++    // not win over a near-target fit.
++    const int64_t cost = area_delta + aspect_error;
++    if (cost < best_cost ||
++        (cost == best_cost && area_delta < best_area_delta)) {
++      best_w = candidate_w;
++      best_h = candidate_h;
++      best_cost = cost;
++      best_area_delta = area_delta;
++    }
++  };
++
++  // The base height sits at the clamped target, so the nearest fitting height
++  // is within a rounding step. The window's height bounds cover degenerate
++  // aspect ratios where even height rounding forces the width to the source.
++  for (int delta = 0; delta <= 64; delta += 2) {
++    consider_height(h + delta);
++    if (delta != 0) consider_height(h - delta);
++  }
++  const int height_low = static_cast<int>(std::ceil(
++      std::sqrt(static_cast<double>(min_area) * src_ratio)));
++  const int height_high = static_cast<int>(std::floor(
++      std::sqrt(static_cast<double>(max_area) * src_ratio)));
++  consider_height(height_low & ~1);
++  consider_height((height_low + 1) & ~1);
++  consider_height(height_high & ~1);
++  consider_height((height_high + 1) & ~1);
++  // A source strip whose width is smaller than its height cannot be reached
++  // from the proportional height bound above (e.g. 17x3440: the even fit is
++  // 16x3440, but the proportional bound stays near 3337). The even native
++  // height and the tallest rectangle at the full even width cover it.
++  consider_height(even_fit_h);
++  consider_height(even_fit_h - 2);
++  const int64_t max_height_at_max_width = max_area / even_fit_w;
++  consider_height(static_cast<int>(max_height_at_max_width & ~1));
++  consider_height(static_cast<int>((max_height_at_max_width + 1) & ~1));
++  const int64_t min_height_at_max_width =
++      (min_area + even_fit_w - 1) / even_fit_w;
++  consider_height(static_cast<int>(min_height_at_max_width & ~1));
++  consider_height(static_cast<int>((min_height_at_max_width + 1) & ~1));
++
++  if (best_w < 0) return false;
++  *out_w = best_w;
++  *out_h = best_h;
+   return true;
+ }
+ 
+@@ -198,20 +341,16 @@ int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
+     return -1;
+   const int64_t source_pixels =
+       static_cast<int64_t>(source_width) * source_height;
+-  const int max_pixels = static_cast<int>(std::min<int64_t>(
+-      source_pixels, std::min(1280 * 720, GetMaxPixelsForQuality())));
+-  if (BuildEvenAspectResolution(source_width, source_height, max_pixels,
+-                                std::min(320 * 180, max_pixels), max_pixels,
+-                                target_width, target_height)) {
+-    return 0;
++  const int64_t max_pixels = std::min<int64_t>(
++      source_pixels, std::min<int64_t>(1280 * 720, GetMaxPixelsForQuality()));
++  if (!BuildEvenAspectResolution(source_width, source_height, max_pixels,
++                                 std::min(kMinTierArea, max_pixels), max_pixels,
++                                 target_width, target_height)) {
++    *target_width = -1;
++    *target_height = -1;
++    return -1;
+   }
+-  // Sizes such as 1366x768 cannot be reduced to exactly the same ratio with
+-  // even dimensions. Round down by at most one NV12 pixel pair instead.
+-  const double scale =
+-      std::sqrt(static_cast<double>(max_pixels) / source_pixels);
+-  *target_width = static_cast<int>(source_width * scale) & ~1;
+-  *target_height = static_cast<int>(source_height * scale) & ~1;
+-  return *target_width >= 2 && *target_height >= 2 ? 0 : -1;
++  return 0;
+ }
+ 
+ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
+@@ -222,17 +361,11 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
+     return -1;
+   }
+ 
+-  auto limits = GetBitrateLimits();
+-  if (limits.empty()) {
+-    *target_width = -1;
+-    *target_height = -1;
+-    return -1;
+-  }
+-
+-  const int source_pixels = current_width * current_height;
+-  const int max_pixels = std::min(GetMaxPixelsForQuality(), source_pixels);
+-  const int min_pixels =
+-      std::min(limits.front().width * limits.front().height, max_pixels);
++  const int64_t source_pixels =
++      static_cast<int64_t>(current_width) * current_height;
++  const int64_t max_pixels =
++      std::min<int64_t>(GetMaxPixelsForQuality(), source_pixels);
++  const int64_t min_pixels = std::min(kMinTierArea, max_pixels);
+ 
+   const float estimated_pixels_f =
+       video_degradation_preference_ ==
+@@ -330,20 +463,18 @@ std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
+                                                               int current_h,
+                                                               int source_w,
+                                                               int source_h) {
+-  auto limits = GetBitrateLimits();
+-  if (limits.empty()) {
+-    return {-1, -1};
+-  }
+   if (current_w <= 0 || current_h <= 0 || source_w <= 0 || source_h <= 0) {
+     return {-1, -1};
+   }
+ 
+-  const int source_area = source_w * source_h;
+-  const int min_area = std::min(
+-      limits.front().width * limits.front().height, source_area);
++  const int64_t source_area = static_cast<int64_t>(source_w) * source_h;
++  const int64_t min_area = std::min(kMinTierArea, source_area);
+   const int64_t current_area = static_cast<int64_t>(current_w) * current_h;
+   if (current_area > source_area) {
+-    return {source_w, source_h};
++    const int even_w = source_w & ~1;
++    const int even_h = source_h & ~1;
++    if (even_w < 2 || even_h < 2) return {-1, -1};
++    return {even_w, even_h};
+   }
+   if (current_area <= min_area) {
+     return {-1, -1};
+@@ -357,11 +488,11 @@ std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
+   // sizing preserves the aspect ratio as exactly as even dimensions allow;
+   // the window below is bounded at current_area - 1 so the result is
+   // strictly smaller than the current size.
+-  const int max_area = static_cast<int>(
+-      std::min<int64_t>(current_area - 1, static_cast<int64_t>(source_area)));
+-  const bool resolved =
+-      BuildEvenAspectResolution(source_w, source_h, target_area, min_area,
+-                                max_area, &next_w, &next_h);
++  const int64_t max_area =
++      std::min<int64_t>(current_area - 1, source_area);
++  const bool resolved = BuildEvenAspectResolution(
++      source_w, source_h, target_area, min_area, max_area, &next_w, &next_h,
++      (current_w - 1) & ~1, (current_h - 1) & ~1);
+   if (!resolved || next_w >= current_w || next_h >= current_h) {
+     return {-1, -1};
+   }
+@@ -372,17 +503,13 @@ std::pair<int, int> ResolutionAdapter::GetNextHigherResolution(int current_w,
+                                                                int current_h,
+                                                                int source_w,
+                                                                int source_h) {
+-  auto limits = GetBitrateLimits();
+-  if (limits.empty()) {
+-    return {-1, -1};
+-  }
+   if (current_w <= 0 || current_h <= 0 || source_w <= 0 || source_h <= 0) {
+     return {-1, -1};
+   }
+ 
+-  const int source_area = source_w * source_h;
+-  const int max_area =
+-      std::min(limits.back().width * limits.back().height, source_area);
++  const int64_t source_area = static_cast<int64_t>(source_w) * source_h;
++  const int64_t max_area =
++      std::min<int64_t>(GetMaxPixelsForQuality(), source_area);
+   const int64_t current_area = static_cast<int64_t>(current_w) * current_h;
+   if (current_area >= max_area) {
+     return {-1, -1};
+@@ -396,13 +523,14 @@ std::pair<int, int> ResolutionAdapter::GetNextHigherResolution(int current_w,
+   // sizing preserves the aspect ratio as exactly as even dimensions allow;
+   // the window below is bounded at current_area + 1 so the result is
+   // strictly larger than the current size. When the window reaches the
+-  // native source area, the even scaling converges to the native size
+-  // itself, so the top rung remains full source.
++  // native source area, the even scaling converges to the largest even fit
++  // under the source (the native size itself when both dimensions are even),
++  // so the top rung never upscales and never leaves the source.
+   const bool resolved =
+       BuildEvenAspectResolution(source_w, source_h, target_area,
+-                                static_cast<int>(current_area + 1), max_area,
+-                                &next_w, &next_h);
+-  if (!resolved) {
++                                current_area + 1, max_area, &next_w, &next_h);
++  if (!resolved ||
++      static_cast<int64_t>(next_w) * next_h <= current_area) {
+     return {-1, -1};
+   }
+   return {next_w, next_h};
+diff --git a/src/media/resolution_adapter/video_adaptation_policy.h b/src/media/resolution_adapter/video_adaptation_policy.h
+index 8edb470..628f5ed 100644
+--- a/src/media/resolution_adapter/video_adaptation_policy.h
++++ b/src/media/resolution_adapter/video_adaptation_policy.h
+@@ -321,6 +321,29 @@ public:
+     return NextHigherFrameRateCap(current_cap, configured_fps) != 0;
+   }
+ 
++  // Whether bandwidth pressure may proactively spend frame rate to buy
++  // pixels. MaintainFrameRate exists to keep the configured cadence: under a
++  // bandwidth squeeze it must shrink resolution, not halve the frame rate and
++  // then let the larger spatial rung pass the probe at the lowered bar.
++  // Balanced and MaintainResolution users explicitly chose pixels over motion,
++  // so the proactive temporal trade remains theirs.
++  static bool ShouldTradeFpsCapForBandwidth(
++      MiniRtcVideoDegradationPreference preference) {
++    return preference != MiniRtcVideoDegradationPreference::MaintainFrameRate;
++  }
++
++  // Whether a cap step-up must wait for the spatial size to return to native.
++  // That requirement protects pixel-priority modes from a bandwidth-driven
++  // cap/fps ping-pong, but it is a ratchet for MaintainFrameRate: when the
++  // link cannot afford native at any cap, the cap can never climb back even
++  // though the encoder sustains the lower cadence. Frame-rate priority
++  // recovers on encoder health alone; the reactive frame-health ladder still
++  // steps it down again if the higher cadence cannot be held.
++  static bool FpsCapStepUpNeedsNativeResolution(
++      MiniRtcVideoDegradationPreference preference) {
++    return preference != MiniRtcVideoDegradationPreference::MaintainFrameRate;
++  }
++
+   // Env kill-switch resolution, kept as a pure function of the raw value so
+   // the exact parsing contract is unit-testable. Default on; MINIRTC_FPS_CAP_LADDER=0
+   // reverts to the static max_frame_rate behavior for exact A/B measurement.
+diff --git a/src/media/video/encode/video_toolbox/video_toolbox_encoder.h b/src/media/video/encode/video_toolbox/video_toolbox_encoder.h
+index 24e1109..1041464 100644
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.h
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.h
+@@ -57,6 +57,7 @@ class VideoToolboxEncoder : public MediaCodec {
+   int SetTargetFrameRate(int frame_rate) override;
+ 
+   bool SupportsDynamicEncodingSpeedPriority() const override;
++  void NotifyEncoderOverload() override;
+ 
+   bool SupportsNativeFrameInput(
+       MiniRtcNativeVideoFrameType frame_type) const override {
+diff --git a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
+index d15b25a..abad242 100644
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
+@@ -8,6 +8,7 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ #include <mutex>
+ #include <unordered_map>
+@@ -59,6 +60,7 @@ bool SupportsDynamicEncodingSpeedPriority() const {
+     return speed_priority_supported_.load();
+   }
+   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
++  void NotifyEncoderOverload() { overload_requested_.store(true, std::memory_order_relaxed); }
+   int GetResolution(int* width, int* height);
+   // Number of frames submitted to VideoToolbox whose output callback has not
+   // fired yet. This is exactly the size of the pending-callback map: a frame
+@@ -84,11 +86,12 @@ int FramesInFlight() const {
+   };
+ 
+   int CreateCompressionSession(int width, int height, bool try_realtime_options,
+-                               VTCompressionSessionRef* session_out);
++                               VTCompressionSessionRef* session_out, bool require_speed = false);
+   int TryCompressionSession(int width, int height, CFDictionaryRef encoder_spec,
+                             bool low_latency, bool try_spatial_aq,
+-                            VTCompressionSessionRef* session_out);
++                            VTCompressionSessionRef* session_out, bool require_speed = false);
+   int ResetEncodeResolution(int width, int height);
++  void TryThroughputSession();
+   int ApplyBitrateProperties(VTCompressionSessionRef session, int bitrate, bool low_latency);
+   int ApplyEncodingSpeedPriority(VTCompressionSessionRef session,
+                                  bool prioritize_speed);
+@@ -120,22 +123,13 @@ static void CompressionOutputCallback(void* outputCallbackRefCon, void* sourceFr
+                                         CMSampleBufferRef sampleBuffer);
+   void* RegisterFrameCallback(
+       function<int(const EncodedFrame&)> callback);
+-  bool TakeFrameCallback(void* source_frame_ref_con,
+-                         FrameCallbackContext* context);
++  bool TakeFrameCallback(void* source_frame_ref_con, bool has_output,
++                         bool dropped, FrameCallbackContext* context);
+   void CancelFrameCallback(void* context);
+   void CancelPendingFrameCallbacks();
+   void FinishActiveCallback();
+   void WaitForActiveCallbacks();
+   void RecordSessionFailure(OSStatus status, uint64_t generation);
+-  // The compression output callback is the only place a synchronously dropped
+-  // frame is observable: VideoToolbox reports success on EncodeFrame yet hands
+-  // back a NULL sample buffer with kVTEncodeInfo_FrameDropped. Left untracked,
+-  // a resolution/frame-rate combination the hardware cannot service streams a
+-  // black screen forever with no error surfaced anywhere. Count consecutive
+-  // dropped outputs; once they clearly dominate, fail the session so the
+-  // encoder rebuilds (and adaptation can lower the load) instead of staying silent.
+-  void NoteDroppedOutputFrame(uint64_t generation, bool dropped_by_encoder);
+-  void NoteProducedOutputFrame();
+ 
+  private:
+   std::shared_ptr<SystemClock> clock_;
+@@ -167,6 +161,8 @@ bool TakeFrameCallback(void* source_frame_ref_con,
+   int seq_ = 0;
+   bool prioritize_encoding_speed_ = false;
+   bool low_latency_active_ = false;
++  std::atomic<bool> overload_requested_{false};
++  bool throughput_trial_attempted_ = false;
+ #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   bool desktop_realtime_rate_control_ = false;
+ #endif
+@@ -205,15 +201,16 @@ bool TakeFrameCallback(void* source_frame_ref_con,
+   int refresh_applied_frames_ = -1;
+ 
+   VTCompressionSessionRef session_ = nullptr;
++  CVPixelBufferPoolRef upload_pool_ = nullptr;  // CPU NV12 input at the session's current size.
+   mutex lock_;
+   atomic<uint64_t> session_generation_{0};
+   // Readers in transport/adaptation must never wait for a VideoToolbox call.
+   // Publish both dimensions together so a resize cannot expose a mixed pair.
+   atomic<uint64_t> resolution_snapshot_{0};
+   atomic<uint64_t> failed_generation_{0};
+-  // Consecutive output callbacks that produced no sample, reset on real output.
+-  // Atomic because output callbacks must never acquire lock_.
+-  atomic<int> consecutive_dropped_outputs_{0};
++  // Protected by callback_lock_, reset before submission to each new session.
++  int consecutive_dropped_outputs_ = 0;
++  bool awaiting_first_realtime_output_ = false;
+   int64_t next_recovery_attempt_ms_ = 0;
+ 
+   mutex callback_lock_;
+@@ -277,6 +274,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+       CFRelease(session_);
+       session_ = nullptr;
+     }
++    if (upload_pool_) CVPixelBufferPoolRelease(upload_pool_);
+   }
+ 
+   CancelPendingFrameCallbacks();
+@@ -332,7 +330,8 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+ }
+ 
+ int VideoToolboxEncoder::Impl::CreateCompressionSession(
+-    int width, int height, bool try_realtime_options, VTCompressionSessionRef* session_out) {
++    int width, int height, bool try_realtime_options, VTCompressionSessionRef* session_out,
++    bool require_speed) {
+   if (!session_out || width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
+     LOG_ERROR("Invalid VideoToolbox encoder resolution [{}x{}]", width, height);
+     return -1;
+@@ -356,10 +355,9 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+         kCFBooleanTrue);
+   }
+ #else
+-  CFDictionarySetValue(
+-      encoder_spec, hevc_ ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+-                          : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+-      kCFBooleanTrue);
++  CFDictionarySetValue(encoder_spec, (hevc_ || require_speed)
++      ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
++      : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
+ #endif
+ 
+ #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
+@@ -377,14 +375,14 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   }
+ #endif
+   const int result = TryCompressionSession(width, height, encoder_spec, false,
+-                                           try_realtime_options, session_out);
++                                           try_realtime_options, session_out, require_speed);
+   CFRelease(encoder_spec);
+   return result;
+ }
+ 
+ int VideoToolboxEncoder::Impl::TryCompressionSession(
+     int width, int height, CFDictionaryRef encoder_spec, bool low_latency,
+-    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out) {
++    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out, bool require_speed) {
+   VTCompressionSessionRef new_session = nullptr;
+   const CMVideoCodecType codec = hevc_ ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+   OSStatus status = VTCompressionSessionCreate(nullptr, width, height, codec, encoder_spec,
+@@ -396,14 +394,18 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   }
+ 
+   const bool speed_priority_supported =
+-      ApplyEncodingSpeedPriority(new_session, prioritize_encoding_speed_) == 0;
++      ApplyEncodingSpeedPriority(new_session, require_speed || prioritize_encoding_speed_) == 0;
++  if (require_speed && !speed_priority_supported) {
++    VTCompressionSessionInvalidate(new_session);
++    CFRelease(new_session);
++    return -1;
++  }
+   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_MoreFramesBeforeStart,
+                        kCFBooleanFalse);
+   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowFrameReordering,
+                        kCFBooleanFalse);
+-  CFStringRef profile = low_latency ? kVTProfileLevel_H264_High_AutoLevel
+-                                    : kVTProfileLevel_H264_High_5_2;
++  CFStringRef profile = kVTProfileLevel_H264_High_AutoLevel;
+   if (hevc_) {
+     profile = kVTProfileLevel_HEVC_Main_AutoLevel;
+     VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+@@ -483,7 +485,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+       VTSessionSetProperty(new_session, kVTCompressionPropertyKey_Quality,
+                            baseline_quality_ref);
+   CFRelease(baseline_quality_ref);
+-  quality_supported_ = quality_status == noErr;
++  const bool quality_supported = quality_status == noErr;
+ 
+   if (ApplyBitrateProperties(new_session, average_bitrate_, low_latency) != 0) {
+     VTCompressionSessionInvalidate(new_session);
+@@ -518,11 +520,13 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+     VTCompressionSessionInvalidate(new_session);
+     CFRelease(new_session);
+     if (applied_aq) {
+-      return TryCompressionSession(width, height, encoder_spec, low_latency, false, session_out);
++      return TryCompressionSession(width, height, encoder_spec, low_latency, false, session_out,
++                                   require_speed);
+     }
+     return -1;
+   }
+ 
++  quality_supported_ = quality_supported;
+   low_latency_active_ = low_latency;
+   speed_priority_supported_.store(speed_priority_supported);
+   *session_out = new_session;
+@@ -536,6 +540,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   const bool retry_failed_session =
+       session_ && failed_generation_.load() == session_generation_.load() &&
+       width == previous_width && height == previous_height;
++  throughput_trial_attempted_ = false;
+   // Revoke pending output before invalidation so it cannot be delivered as
+   // frames from the replacement session.
+   session_generation_.fetch_add(1);
+@@ -546,6 +551,10 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+     CFRelease(session_);
+     session_ = nullptr;
+   }
++  if (upload_pool_ && (width != previous_width || height != previous_height)) {
++    CVPixelBufferPoolRelease(upload_pool_);
++    upload_pool_ = nullptr;
++  }
+ 
+   VTCompressionSessionRef new_session = nullptr;
+   if (CreateCompressionSession(width, height, !retry_failed_session, &new_session) != 0) {
+@@ -567,6 +576,26 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   return 0;
+ }
+ 
++void VideoToolboxEncoder::Impl::TryThroughputSession() {
++  if (!low_latency_active_ || throughput_trial_attempted_) return;
++  throughput_trial_attempted_ = true;
++  // The low-latency encoder can accept a size but serialize frames too slowly.
++  // Prepare the replacement first: unsupported hardware keeps its live stream.
++  VTCompressionSessionRef replacement = nullptr;
++  if (CreateCompressionSession(width_, height_, false, &replacement, /*require_speed=*/true) != 0)
++    return;
++  session_generation_.fetch_add(1);
++  CancelPendingFrameCallbacks();
++  VTCompressionSessionInvalidate(session_);
++  CFRelease(session_);
++  session_ = replacement;
++  applied_color_matrix_ = 0;
++  refresh_frames_remaining_ = 0;
++  ResetCodecState();  // New codec configuration and IDR; never a delta from the old session.
++  LOG_INFO("{} switched to standard rate control after encoder overload at {}x{}@{}",
++           GetEncoderName(), width_, height_, max_fps_);
++}
++
+ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef session,
+                                                       int bitrate, bool low_latency) {
+   if (!session || bitrate <= 0) {
+@@ -575,7 +604,9 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   }
+ 
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 130000
+-  if (!low_latency) {
++  // A desktop bitrate target is a budget, not an instruction to pad simple
++  // motion up to link capacity. Reserve strict CBR for non-screen sources.
++  if (!low_latency && !screen_content_) {
+     if (@available(macOS 13.0, *)) {
+       CFNumberRef bit_rate_ref =
+           CFNumberCreate(nullptr, kCFNumberSInt32Type, &bitrate);
+@@ -672,7 +703,7 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+     VTCompressionSessionRef session, CVPixelBufferRef pixel_buffer) {
+   if (!session || !pixel_buffer) return;
+   // The untagged NV12 API contract is BT.601 (sdr_color.h), and
+-  // CreateNV12PixelBufferFromData tags its buffers 601 explicitly; an
++  // the CPU NV12 upload tags its buffers 601 explicitly. An
+   // absent attachment on native input therefore means 601 as well. Only
+   // an explicit ITU_R_709_2 attachment (Wave 6C SCK native capture)
+   // selects the 709 family.
+@@ -800,6 +831,11 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   // delta frame at the new resolution.
+   seq_ = 0;
+   force_idr_ = true;
++  {
++    lock_guard<mutex> guard(callback_lock_);
++    consecutive_dropped_outputs_ = 0;
++    awaiting_first_realtime_output_ = low_latency_active_;
++  }
+   // Chroma truth belongs to the session generation: a rebuilt session
+   // re-verifies from its own first emitted keyframe SPS.
+   verified_chroma_idc_.store(-1);
+@@ -810,33 +846,36 @@ void HandleEncodedSampleBuffer(CMSampleBufferRef sampleBuffer,
+   }
+ }
+ 
+-static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t width,
+-                                                      size_t height) {
++static CVPixelBufferRef CopyNV12ToPixelBuffer(const uint8_t* source, size_t width,
++                                             size_t height, CVPixelBufferPoolRef& pool) {
++  if (!pool) {
++    NSDictionary* attributes = @{
++      (id)kCVPixelBufferWidthKey : @(width),
++      (id)kCVPixelBufferHeightKey : @(height),
++      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
++      (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
++    };
++    if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attributes,
++                                &pool) != kCVReturnSuccess) return nullptr;
++  }
+   CVPixelBufferRef pixelBuffer = nullptr;
+-
+-  NSDictionary* pixelAttributes = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+-
+-  CVReturn status =
+-      CVPixelBufferCreate(nullptr, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+-                          (__bridge CFDictionaryRef)pixelAttributes, &pixelBuffer);
+-  if (status != kCVReturnSuccess || !pixelBuffer) {
++  if (CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &pixelBuffer) != kCVReturnSuccess)
++    return nullptr;
++  if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
++    CVPixelBufferRelease(pixelBuffer);
+     return nullptr;
+   }
+-
+-  CVPixelBufferLockBaseAddress(pixelBuffer, 0);
+-
+-  uint8_t* dstY = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+-  size_t strideY = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+-  const uint8_t* srcY = (const uint8_t*)data;
+-  for (size_t row = 0; row < height; ++row) {
+-    memcpy(dstY + row * strideY, srcY + row * width, width);
+-  }
+-
+-  uint8_t* dstUV = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+-  size_t strideUV = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+-  const uint8_t* srcUV = (const uint8_t*)(data + width * height);
+-  for (size_t row = 0; row < height / 2; ++row) {
+-    memcpy(dstUV + row * strideUV, srcUV + row * width, width);
++  for (size_t plane = 0; plane < 2; ++plane) {
++    auto* destination = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane));
++    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane);
++    const size_t rows = plane == 0 ? height : height / 2;
++    if (width == stride) {
++      std::memcpy(destination, source, width * rows);
++    } else {
++      for (size_t row = 0; row < rows; ++row)
++        std::memcpy(destination + row * stride, source + row * width, width);
++    }
++    source += width * rows;
+   }
+ 
+   // Tag the BT.601 matrix explicitly so the encoder cannot guess BT.709
+@@ -904,27 +943,15 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+           CVPixelBufferGetHeight(pixel_buffer), pixel_format);
+       return -1;
+     }
+-    CVPixelBufferRetain(pixel_buffer);
+-  } else {
+-    pixel_buffer = CreateNV12PixelBufferFromData(
+-        reinterpret_cast<const char*>(raw_frame.Buffer()), raw_frame.Width(),
+-        raw_frame.Height());
+-    if (!pixel_buffer) {
+-      LOG_ERROR("Failed to create VideoToolbox pixel buffer [{}x{}]", raw_width,
+-                raw_height);
+-      return -1;
+-    }
+   }
+ 
+   const bool recovering =
+       !session_ || failed_generation_.load() == session_generation_.load();
+   if (recovering && clock_->CurrentTimeMs() < next_recovery_attempt_ms_) {
+-    CFRelease(pixel_buffer);
+     return -1;
+   }
+   if (recovering || raw_width != width_ || raw_height != height_) {
+     if (ResetEncodeResolution(raw_width, raw_height) != 0) {
+-      CFRelease(pixel_buffer);
+       LOG_ERROR("Failed to reset VideoToolbox encoder resolution to {}x{}",
+                 raw_width, raw_height);
+       return -1;
+@@ -934,6 +961,18 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+       LOG_INFO("VideoToolbox encoder session recovered at {}x{}", raw_width,
+                raw_height);
+     }
++    overload_requested_.store(false, std::memory_order_relaxed);
++  } else if (overload_requested_.exchange(false, std::memory_order_relaxed)) {
++    TryThroughputSession();
++  }
++  if (has_native_pixel_buffer) {
++    CVPixelBufferRetain(pixel_buffer);
++  } else {
++    pixel_buffer = CopyNV12ToPixelBuffer(raw_frame.Buffer(), raw_width, raw_height, upload_pool_);
++    if (!pixel_buffer) {
++      LOG_ERROR("Failed to upload VideoToolbox pixel buffer [{}x{}]", raw_width, raw_height);
++      return -1;
++    }
+   }
+ 
+   // Crisp-refresh pulse: apply the boosted quality/bitrate exactly once,
+@@ -1073,7 +1112,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+ }
+ 
+ bool VideoToolboxEncoder::Impl::TakeFrameCallback(
+-    void* source_frame_ref_con, FrameCallbackContext* context) {
++    void* source_frame_ref_con, bool has_output, bool dropped, FrameCallbackContext* context) {
+   if (!source_frame_ref_con || !context) {
+     return false;
+   }
+@@ -1088,9 +1127,22 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+   *context = std::move(it->second);
+   pending_frame_callbacks_.erase(it);
+   frames_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+-  if (shutting_down_) {
++  if (shutting_down_ || context->generation != session_generation_.load()) {
+     return false;
+   }
++  if (has_output) {
++    consecutive_dropped_outputs_ = 0;
++    awaiting_first_realtime_output_ = false;
++  } else if (dropped && ++consecutive_dropped_outputs_ == 8) {
++    if (awaiting_first_realtime_output_) {
++      // RTVC can accept the configuration and drop every input. Let the encode
++      // queue open standard rate control once at the same size and frame rate.
++      failed_generation_.store(context->generation);
++      LOG_WARN("{} dropped its first 8 frames; retrying with standard rate control", GetEncoderName());
++    } else {
++      LOG_WARN("{} dropped 8 consecutive frames at generation {}", GetEncoderName(), context->generation);
++    }
++  }
+   ++active_callbacks_;
+   return true;
+ }
+@@ -1145,31 +1197,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+   }
+ }
+ 
+-void VideoToolboxEncoder::Impl::NoteDroppedOutputFrame(uint64_t generation,
+-                                                       bool dropped_by_encoder) {
+-  // Only hardware-reported drops count toward failure. A NULL buffer without
+-  // the drop flag is a benign transient (e.g. reordering) and must not tear
+-  // down a healthy session.
+-  if (!dropped_by_encoder) {
+-    return;
+-  }
+-  const int consecutive = consecutive_dropped_outputs_.fetch_add(1) + 1;
+-  // Log a sustained run of hardware drops, but never fail the session over it.
+-  // An earlier version called RecordSessionFailure here so the rebuild path
+-  // would re-run adaptation, but the rebuild recreates the identical
+-  // resolution/frame rate, so it cannot lower the load: the encoder just
+-  // re-dropped every frame after each costly invalidate/recreate cycle. That
+-  // turned a degraded-but-working pipeline (e.g. 4K HEVC at high fps still
+-  // delivering partial output) into one that produced nothing at all. Hardware
+-  // drops are a load signal for the adaptation layer, not a session fault.
+-  if (consecutive == 8) {
+-    LOG_WARN("VideoToolbox encoder dropped {} consecutive output frames "
+-             "(generation={}): encoder cannot sustain this resolution/frame "
+-             "rate at the current bitrate; relying on adaptation to lower load",
+-             consecutive, generation);
+-  }
+-  (void)generation;
+-}
+ 
+ 
+ 
+@@ -1298,9 +1325,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+       "hardware_accelerated"));
+   return out;
+ }
+-void VideoToolboxEncoder::Impl::NoteProducedOutputFrame() {
+-  consecutive_dropped_outputs_.store(0);
+-}
+ 
+ int VideoToolboxEncoder::Impl::ForceIdr() {
+   force_idr_ = true;
+@@ -1342,9 +1366,6 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+   if (!session_ || !SupportsDynamicEncodingSpeedPriority()) {
+     return -1;
+   }
+-  if (prioritize_encoding_speed_ == prioritize_speed) {
+-    return 0;
+-  }
+   if (ApplyEncodingSpeedPriority(session_, prioritize_speed) != 0) {
+     return -1;
+   }
+@@ -1373,7 +1394,9 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+   }
+ 
+   FrameCallbackContext context;
+-  if (!encoder->TakeFrameCallback(sourceFrameRefCon, &context)) {
++  const bool has_output = status == noErr && sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer);
++  const bool dropped = status == noErr && (infoFlags & kVTEncodeInfo_FrameDropped) != 0;
++  if (!encoder->TakeFrameCallback(sourceFrameRefCon, has_output, dropped, &context)) {
+     return;
+   }
+ 
+@@ -1388,13 +1411,7 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+     encoder->RecordSessionFailure(status, context.generation);
+     return;
+   }
+-  if (!sampleBuffer ||
+-      !CMSampleBufferDataIsReady(sampleBuffer)) {
+-    encoder->NoteDroppedOutputFrame(context.generation,
+-                                    (infoFlags & kVTEncodeInfo_FrameDropped) != 0);
+-    return;
+-  }
+-  encoder->NoteProducedOutputFrame();
++  if (!has_output) return;
+   encoder->HandleEncodedSampleBuffer(sampleBuffer, std::move(context));
+ }
+ 
+@@ -1648,6 +1665,8 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
+   return impl_->SupportsDynamicEncodingSpeedPriority();
+ }
+ 
++void VideoToolboxEncoder::NotifyEncoderOverload() { impl_->NotifyEncoderOverload(); }
++
+ int VideoToolboxEncoder::SetPrioritizeEncodingSpeedOverQuality(
+     bool prioritize_speed) {
+   return impl_->SetPrioritizeEncodingSpeedOverQuality(prioritize_speed);
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 77d2303..e73edcb 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -2195,6 +2195,13 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
+     }
+   }
+ 
++  if (encoded_frame_rate_window_updated && !zero_hz_idle && !capture_limited &&
++      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent &&
++      sustained_high_encode_queue_drop && context->encoded_frame_rate_ready &&
++      context->measured_encoded_frame_rate < minimum_upgrade_frame_rate && context->codec) {
++    context->codec->NotifyEncoderOverload();
++  }
++
+   // Resolution priority adapts temporal load through the frame dropper before
+   // encoding. Keep its spatial detail while the network budget recovers.
+   if (maintain_resolution) {
+@@ -2862,6 +2869,14 @@ void IceTransportController::ApplyFpsCapTransition(
+     const char* cause, int64_t now_ms) {
+   const int old_cap = EffectiveFrameRateCap(context);
+   if (new_cap <= 0 || new_cap == old_cap) return;
++  // An active resolution probe is judging the encoder against the cadence it
++  // was launched at. Changing the cap now rewrites that frame-rate bar
++  // mid-trial: a 90->60 step landing inside a 1 s probe turned a measured
++  // 76 fps (below the 90 fps bar of 82) into a pass against the 60 fps bar of
++  // 55 and kept a size the launch cadence could not sustain. The probe's own
++  // backlog/frame-rate verdict ends it within a bounded window; defer the cap
++  // decision until then so the trial measures one operating point.
++  if (context->resolution_upgrade_probe_active) return;
+   LOG_INFO("FPS cap step {}: {} -> {} (configured={}, cause={})",
+            new_cap < old_cap ? "down" : "up", old_cap, new_cap,
+            media_config_.max_frame_rate, cause);
+@@ -2976,12 +2991,14 @@ void IceTransportController::EvaluateFpsCapLadder(
+   // Anti-oscillation guard: encoded-rate health is measured at the encoder,
+   // which the network does not limit, so a capped stream almost always reads
+   // healthy and would step straight back up — only for the bandwidth ceiling
+-  // to force it down again (an observed 48<->60 ping-pong). Resolution is the
+-  // priority in every mode, so only recover the cap once the spatial size has
+-  // itself recovered to native: while bandwidth still holds the resolution
+-  // below the source, a higher cap would just re-tighten the same ceiling and
+-  // cost pixels. Once native is restored the bandwidth constraint is no longer
+-  // the binding one and a healthy cadence genuinely means temporal headroom.
++  // to force it down again (an observed 48<->60 ping-pong). Pixel-priority
++  // modes recover the cap only once the spatial size is native: a higher cap
++  // would shrink the affordable size and cost pixels. MaintainFrameRate is
++  // the opposite contract — it recovers the configured cadence on encoder
++  // health alone, because waiting for native would ratchet the cap down
++  // forever whenever the link cannot afford native at any cadence. A cadence
++  // change is also deferred while a spatial probe is measuring at the current
++  // one (ApplyFpsCapTransition enforces the same rule).
+   const int64_t source_area =
+       static_cast<int64_t>(context->source_width) * context->source_height;
+   const int64_t current_area =
+@@ -2989,9 +3006,13 @@ void IceTransportController::EvaluateFpsCapLadder(
+       context->target_height.value_or(context->source_height);
+   const bool resolution_at_native =
+       source_area <= 0 || current_area >= source_area;
++  const bool native_required =
++      VideoAdaptationPolicy::FpsCapStepUpNeedsNativeResolution(
++          media_config_.video_degradation_preference);
++  const bool resolution_recovered = !native_required || resolution_at_native;
+   if (!should_downgrade_for_health && healthy_now && stepup_held &&
+       stepup_cooled && not_blocked && !capture_limited &&
+-      resolution_at_native &&
++      !context->resolution_upgrade_probe_active && resolution_recovered &&
+       VideoAdaptationPolicy::ShouldStepUpFpsCap(configured, cap)) {
+     const int next =
+         VideoAdaptationPolicy::NextHigherFrameRateCap(cap, configured);
+@@ -4967,6 +4988,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+               target_width > 0 && target_height > 0 &&
+               static_cast<int64_t>(target_width) * target_height <
+                   static_cast<int64_t>(source_width) * source_height &&
++              VideoAdaptationPolicy::ShouldTradeFpsCapForBandwidth(
++                  media_config_.video_degradation_preference) &&
+               VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+                   media_config_.max_frame_rate, EffectiveFrameRateCap(context),
+                   media_config_.video_degradation_preference,
+@@ -5223,6 +5246,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
+                 VideoAdaptationPolicy::IsFpsCapLadderRelevant(
+                     media_config_.max_frame_rate) &&
+                 !context->zero_hz_detector.idle() &&
++                VideoAdaptationPolicy::ShouldTradeFpsCapForBandwidth(
++                    media_config_.video_degradation_preference) &&
+                 VideoAdaptationPolicy::ShouldStepDownFpsCapBeforeResolution(
+                     media_config_.max_frame_rate, EffectiveFrameRateCap(context),
+                     media_config_.video_degradation_preference,

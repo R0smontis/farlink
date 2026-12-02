@@ -1,0 +1,138 @@
+diff --git a/src/common/clock/system_clock.cpp b/src/common/clock/system_clock.cpp
+index 8a0719d..7187ad9 100644
+--- a/src/common/clock/system_clock.cpp
++++ b/src/common/clock/system_clock.cpp
+@@ -13,10 +13,8 @@
+ #include <mach/mach_time.h>
+ #endif
+ #if defined(_WIN32)
+-// clang-format off: mmsystem.h requires Windows types declared by windows.h.
++#include <chrono>
+ #include <windows.h>
+-#include <mmsystem.h>
+-// clang-format on
+ #endif
+ 
+ namespace minirtc {
+@@ -51,24 +49,9 @@ int64_t ReadMonotonicTimeNs() {
+   ticks = kNumNanosecsPerSec * static_cast<int64_t>(ts.tv_sec) +
+           static_cast<int64_t>(ts.tv_nsec);
+ #elif defined(_WIN32)
+-  static volatile LONG last_timegettime = 0;
+-  static volatile int64_t num_wrap_timegettime = 0;
+-  volatile LONG *last_timegettime_ptr = &last_timegettime;
+-  DWORD now = timeGetTime();
+-  // Atomically update the last gotten time
+-  DWORD old = InterlockedExchange(last_timegettime_ptr, now);
+-  if (now < old) {
+-    // If now is earlier than old, there may have been a race between threads.
+-    // 0x0fffffff ~3.1 days, the code will not take that long to execute
+-    // so it must have been a wrap around.
+-    if (old > 0xf0000000 && now < 0x0fffffff) {
+-      num_wrap_timegettime++;
+-    }
+-  }
+-  ticks = now + (num_wrap_timegettime << 32);
+-  // TODO(deadbeef): Calculate with nanosecond precision. Otherwise, we're
+-  // just wasting a multiply and divide when doing Time() on Windows.
+-  ticks = ticks * 1000000LL; // Convert milliseconds to nanoseconds
++  // The capture and pacing clocks must share the QPC-backed steady timebase.
++  ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(
++              std::chrono::steady_clock::now().time_since_epoch()).count();
+ #endif
+   return ticks;
+ }
+diff --git a/src/common/rtc_base/system_time.cc b/src/common/rtc_base/system_time.cc
+index 402e35c..dd83f7d 100644
+--- a/src/common/rtc_base/system_time.cc
++++ b/src/common/rtc_base/system_time.cc
+@@ -24,13 +24,7 @@
+ #endif
+ 
+ #if defined(_WIN32)
+-// clang-format off
+-// clang formatting would put <windows.h> last,
+-// which leads to compilation failure.
+-#include <windows.h>
+-#include <mmsystem.h>
+-#include <sys/timeb.h>
+-// clang-format on
++#include <chrono>
+ #endif
+ 
+ #include "rtc_base/numerics/safe_conversions.h"
+@@ -65,35 +59,8 @@ int64_t SystemTimeNanos() {
+ #elif defined(WINUWP)
+   ticks = WinUwpSystemTimeNanos();
+ #elif defined(_WIN32)
+-  // TODO(webrtc:14601): Fix the volatile increment instead of suppressing the
+-  // warning.
+-#if defined(__clang__)
+-#pragma clang diagnostic push
+-#pragma clang diagnostic ignored "-Wdeprecated-volatile"
+-#endif
+-  static volatile LONG last_timegettime = 0;
+-  static volatile int64_t num_wrap_timegettime = 0;
+-  volatile LONG* last_timegettime_ptr = &last_timegettime;
+-  DWORD now = timeGetTime();
+-  // Atomically update the last gotten time
+-  DWORD old = InterlockedExchange(last_timegettime_ptr, now);
+-  if (now < old) {
+-    // If now is earlier than old, there may have been a race between threads.
+-    // 0x0fffffff ~3.1 days, the code will not take that long to execute
+-    // so it must have been a wrap around.
+-    if (old > 0xf0000000 && now < 0x0fffffff) {
+-      num_wrap_timegettime++;
+-    }
+-  }
+-  ticks = now + (num_wrap_timegettime << 32);
+-  // TODO(deadbeef): Calculate with nanosecond precision. Otherwise, we're
+-#if defined(__clang__)
+-#pragma clang diagnostic pop
+-#endif
+-  ticks = ticks * kNumNanosecsPerMillisec;
+-#if defined(__clang__)
+-#pragma clang diagnostic pop
+-#endif
++  ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(
++              std::chrono::steady_clock::now().time_since_epoch()).count();
+ #else
+ #error Unsupported platform.
+ #endif
+diff --git a/xmake.lua b/xmake.lua
+index 517eb65..91c9420 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -169,8 +169,6 @@ target("common")
+     "src/common/api/ntp/*.cc")
+     if not is_os("windows") then
+         remove_files("src/common/rtc_base/win32.cc")
+-    else
+-        add_syslinks("winmm", {public = true})
+     end
+     add_includedirs("src/common", {public = true})
+ 
+@@ -565,12 +627,6 @@ target("native_frame_materialization_test")
+         add_frameworks("VideoToolbox", "CoreMedia", "CoreVideo",
+             "Foundation")
+     end
+-    if is_os("windows") then
+-        -- system_clock.cpp is compiled directly into this target (not via the
+-        -- `common` object target, which carries winmm publicly) and calls
+-        -- timeGetTime()  -  declare the dependency explicitly.
+-        add_syslinks("winmm")
+-    end
+ 
+ -- Windows-only offline exerciser for the real Media Foundation hardware
+ -- encode path. Feeds packed and retained CPU NV12 into the real
+@@ -596,9 +652,8 @@ if is_os("windows") then
+             "src/media/video/encode/wmf",
+             "src/media/video/encode/openh264")
+         add_packages("spdlog", "openh264", "libyuv")
+-        -- winmm: same timeGetTime reason as native_frame_materialization_test above.
+         add_syslinks("mfplat", "mf", "mfuuid", "ole32", "oleaut32",
+-            "strmiids", "winmm")
++            "strmiids")
+     target_end()
+ end
+ 

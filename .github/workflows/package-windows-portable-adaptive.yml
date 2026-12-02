@@ -1,4 +1,4 @@
-name: Windows portable candidate (integrated)
+name: Windows portable candidate (adaptive)
 on:
   push:
     branches: ['ci/candidate-integrated']
@@ -10,8 +10,13 @@ env:
   SENDCORE_SHA: 0eaedbf58ccf3a1e2d69cd363107c538c65708c577161d7db354502e99b7fc82
   QOS_DELTA_SHA: 32fa860eb1ce79411455e9f35531c117bb63ba9b1bb23d74d5efbf826d103b3f
   DEFAULT_NVENC_SHA: 87392c8d8a3231cf923f63f2782510b024e2254f1392edc573279c20930e6ffc
+  HOT_NVENC_SHA: 02077b14bbe744080b181130e8ae4e99602f997edbadbec24c6a2120f5eae5d1
+  ADAPT_SHA: 3011f5136245a1f1bd785341cffdc50c366b2dee9393f5e8fec8c4c619cebad1
+  CLOCK_SHA: e6012344c4d9abae4041824aa21728108753968b1c4d1a51f5425776438356c5
   GPU_CURSOR_SHA: 018e116ffa41817a40050593d149eb11af9c1670c5c26413f8d4597fa031951a
-  INTEGRATION_SHA: PENDING
+  DESKTOP_SHA: d80fa59dd7450ae582ff3bbcfcf14f6eb46da9803b46e83e22206a00bfeada6d
+  NVENC_CPP_SHA: cadc9908de402bf7e2d2057d363e6fc15b581174d20c1e34411822f0c697ce56
+  NVENC_H_SHA: b4f5ca3b297b2e64562e84f9ad09d5030906e8d0477933770a6617f728fc387a
 jobs:
   windows:
     runs-on: windows-2022
@@ -26,7 +31,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
           path: source
-      - name: Apply pinned production patches and the integrated delta
+      - name: Apply pinned patches and verify the NVENC identity
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -46,8 +51,18 @@ jobs:
           Apply 'send-core' $mini 'sendcore.patch' $env:SENDCORE_SHA
           Apply 'qos-delta' $mini 'qos-delta.patch' $env:QOS_DELTA_SHA
           Apply 'default-nvenc' $mini 'default-nvenc.patch' $env:DEFAULT_NVENC_SHA
+          Apply 'hot-nvenc' $mini 'hot-nvenc.patch' $env:HOT_NVENC_SHA
+          Apply 'video-adaptation' $mini 'video-adaptation.patch' $env:ADAPT_SHA
+          Apply 'windows-clock' $mini 'windows-clock.patch' $env:CLOCK_SHA
           Apply 'gpu-cursor' $source 'gpu-cursor.patch' $env:GPU_CURSOR_SHA
-          if ($env:INTEGRATION_SHA -ne 'PENDING') { Apply 'integration' $mini 'integration.patch' $env:INTEGRATION_SHA }
+          Apply 'desktop-adaptive-session' $source 'desktop-adaptive-session.patch' $env:DESKTOP_SHA
+          $nsCpp = Join-Path $mini 'src/media/video/encode/nvcodec/nvidia_video_encoder.cpp'
+          $nsH = Join-Path $mini 'src/media/video/encode/nvcodec/nvidia_video_encoder.h'
+          $cppHash = (Get-FileHash -LiteralPath $nsCpp -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hHash = (Get-FileHash -LiteralPath $nsH -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($cppHash -ne $env:NVENC_CPP_SHA -or $hHash -ne $env:NVENC_H_SHA) { throw "NVENC source identity mismatch: $cppHash $hHash" }
+          "nvidia_video_encoder.cpp=$cppHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "nvidia_video_encoder.h=$hHash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
           (git -C $mini status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
           (git -C $source status --porcelain) | Out-File -Append $env:GITHUB_STEP_SUMMARY
       - name: Install pinned xmake
@@ -60,14 +75,7 @@ jobs:
           $p = Start-Process $exe -ArgumentList '/NOADMIN','/S',"/D=$bin" -Wait -PassThru
           if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
           $bin | Out-File -Append $env:GITHUB_PATH
-      - name: Restore build cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: source/build/windows/x64/release
-          key: xmake-build-${{ env.FARLINK_BASE }}-integrated-v1
-          restore-keys: |
-            xmake-build-${{ env.FARLINK_BASE }}-
-      - name: Build portable candidate (USE_CUDA=n)
+      - name: Build portable candidate (clean, USE_CUDA=n)
         working-directory: source
         shell: pwsh
         run: |
@@ -93,15 +101,22 @@ jobs:
           $ids = @{}
           if ($header) { $text = Get-Content -LiteralPath $header.FullName -Raw; foreach ($n in @('CROSSDESK_BUILD_REVISION','CROSSDESK_BUILD_STATE','MINIRTC_BUILD_REVISION','MINIRTC_BUILD_STATE')) { if ($text -match "#define $n `"([^`"]*)`"") { $ids[$n] = $Matches[1] } } }
           @(
-            'candidate=windows-x64-portable-integrated',
+            'candidate=windows-x64-portable-adaptive',
             "farlink_base=$env:FARLINK_BASE",
             "minirtc_base=$env:FARLINK_MINIRTC",
             "sendcore_patch_sha256=$env:SENDCORE_SHA",
             "qos_delta_patch_sha256=$env:QOS_DELTA_SHA",
             "default_nvenc_patch_sha256=$env:DEFAULT_NVENC_SHA",
+            "hot_nvenc_patch_sha256=$env:HOT_NVENC_SHA",
+            "video_adaptation_patch_sha256=$env:ADAPT_SHA",
+            "windows_clock_patch_sha256=$env:CLOCK_SHA",
             "gpu_cursor_patch_sha256=$env:GPU_CURSOR_SHA",
-            "integration_patch_sha256=$env:INTEGRATION_SHA",
+            "desktop_adaptive_patch_sha256=$env:DESKTOP_SHA",
+            "nvidia_video_encoder_cpp_sha256=$env:NVENC_CPP_SHA",
+            "nvidia_video_encoder_h_sha256=$env:NVENC_H_SHA",
+            'hot_probe_evidence=run 46898622144',
             'use_cuda=0',
+            'build_cache=none',
             'release_tag=none',
             'signature=none',
             "farlink_exe_sha256=$exeHash",
@@ -111,13 +126,13 @@ jobs:
             "built_minirtc_state=$($ids['MINIRTC_BUILD_STATE'])"
           ) | Set-Content "$out/provenance.txt"
           Copy-Item -LiteralPath "$out/provenance.txt" -Destination $payload
-          $zip = Join-Path $out 'farlink-windows-x64-portable-integrated.zip'
+          $zip = Join-Path $out 'farlink-windows-x64-portable-adaptive.zip'
           Compress-Archive -Path "$payload/*" -DestinationPath $zip
           "farlink_exe_sha256=$exeHash" | Add-Content "$out/digests.txt"
           "zip_sha256=$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())" | Add-Content "$out/digests.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: farlink-windows-x64-portable-integrated
+          name: farlink-windows-x64-portable-adaptive
           path: ${{ runner.temp }}/candidate/*
           if-no-files-found: error
           retention-days: 7
