@@ -80,10 +80,10 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE 'source'
           $build = Join-Path $source 'build/windows/x64/release'
           $out = Join-Path $env:RUNNER_TEMP 'evidence'; New-Item -ItemType Directory $out -Force | Out-Null
-          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw0.json" "$out/logs0" 0
-          if ($LASTEXITCODE -ne 0) { throw "hw0 failed: $LASTEXITCODE" }
-          & (Join-Path $build 'nvenc_factory_test.exe') "$out/hw1.json" "$out/logs1" 1
-          $code = $LASTEXITCODE
+          $p0 = Start-Process -FilePath (Join-Path $build 'nvenc_factory_test.exe') -ArgumentList @("$out/hw0.json", "$out/logs0", "0") -Wait -PassThru
+          if ($p0.ExitCode -ne 0) { throw "hw0 failed: $($p0.ExitCode)" }
+          $p1 = Start-Process -FilePath (Join-Path $build 'nvenc_factory_test.exe') -ArgumentList @("$out/hw1.json", "$out/logs1", "1") -Wait -PassThru
+          $code = $p1.ExitCode
           if ($code -eq 2) { 'hw1: no encoder available (recorded)' | Add-Content "$out/notes.txt" }
           elseif ($code -ne 0) { throw "hw1 failed: $code" }
           Get-Content "$out/hw0.json","$out/hw1.json" | Set-Content "$out/summary.txt"
