@@ -55,7 +55,7 @@ jobs:
           $mini = Join-Path $source 'deps/submodules/minirtc'
           $head = (git -C $source rev-parse HEAD).Trim()
           $miniHead = (git -C $mini rev-parse HEAD).Trim()
-          if ($head -ne $env:FARLINK_BASE or $miniHead -ne $env:FARLINK_MINIRTC) { throw "Unexpected checkout $head / $miniHead" }
+          if ($head -ne $env:FARLINK_BASE -or $miniHead -ne $env:FARLINK_MINIRTC) { throw "Unexpected checkout $head / $miniHead" }
           function Apply-PinnedPatch([string]$label, [string]$dir, [string]$patchName, [string]$expectedSha, [string]$fileList) {
             if ($expectedSha -eq '-') {
               if ($fileList -ne '-') { throw "$label file list pinned without a patch" }
