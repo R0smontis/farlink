@@ -1,6 +1,6 @@
 diff --git a/apps/desktop/tests/nvenc_hot_test.cpp b/apps/desktop/tests/nvenc_hot_test.cpp
 new file mode 100644
-index 00000000..9bc92b5b
+index 00000000..e4a2ba20
 --- /dev/null
 +++ b/apps/desktop/tests/nvenc_hot_test.cpp
 @@ -0,0 +1,83 @@
@@ -76,7 +76,7 @@ index 00000000..9bc92b5b
 +        if(rc!=0){++failures;} if(rc!=0&&cb==0)break;
 +        if(stage.fps<=144) std::this_thread::sleep_for(std::chrono::microseconds(std::max(1000, 1000000/stage.fps)));
 +      }
-+      auto t1=Clock::now(); double wall_ms=std::chrono::duration<double,std::milli>(t1-t0).count(); double actual_fps=wall_ms>0?st.frames*1000.0/wall_ms:0;
++      auto t1=Clock::now(); double wall_ms=std::chrono::duration<double,std::milli>(t1-t0).count(); double actual_fps=wall_ms>0?stage.frames*1000.0/wall_ms:0;
 +      if(rc_fps!=0)++failures; if(rc_br!=0)++failures;
 +      char buf[420]; snprintf(buf,sizeof(buf),"{\"fps\":%d,\"w\":%u,\"h\":%u,\"frames\":%d,\"rc_fps\":%d,\"rc_bitrate\":%d,\"reconfig_us\":%lld,\"callbacks\":%d,\"slices\":%d,\"keys\":%d,\"empty\":%d,\"bytes\":%llu,\"sps_level_idc\":%d,\"first_cb_us\":%lld,\"wall_ms\":%.1f,\"actual_fps\":%.2f,\"shared\":%s}",stage.fps,stage.w,stage.h,stage.frames,rc_fps,rc_br,(long long)std::chrono::duration_cast<std::chrono::microseconds>(r1-r0).count(),cb,slices,keys,empty,(unsigned long long)bytes,level,(long long)first_us,wall_ms,actual_fps,shared_used?"true":"false");
 +      if(!stages.empty())stages+=","; stages+=buf; total_cb+=cb; total_slice+=slices; total_empty+=empty; total_bytes+=bytes;
