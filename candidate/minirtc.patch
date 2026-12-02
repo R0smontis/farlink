@@ -60,22 +60,24 @@ index 1078e8b..b93081a 100644
    DataRate max_bitrate_ = DataRate::PlusInfinity();
    DataRate delay_based_estimate_ = DataRate::PlusInfinity();
 diff --git a/src/qos/send_side_bandwidth_estimation.cc b/src/qos/send_side_bandwidth_estimation.cc
-index c831771..07a66b0 100644
+index c831771..6fb52a3 100644
 --- a/src/qos/send_side_bandwidth_estimation.cc
 +++ b/src/qos/send_side_bandwidth_estimation.cc
-@@ -162,6 +162,11 @@ void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increas
+@@ -162,6 +162,13 @@ void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increas
    loss_based_bwe_ = std::make_unique<LossBasedBweV2>(loss_recovery_max_increase);
    loss_based_state_ = LossBasedState::kDelayBasedEstimate;
    acknowledged_rate_.reset();
 +  loss_test_active_ = false;
 +  loss_test_upward_ = false;
 +  loss_test_start_ = Timestamp::MinusInfinity();
++  loss_test_last_update_ = Timestamp::MinusInfinity();
 +  next_loss_test_time_ = Timestamp::MinusInfinity();
++  loss_test_samples_ = 0;
 +  rate_ceiling_.reset();
    min_bitrate_history_.clear();
    link_capacity_ = LinkCapacityTracker();
    rtt_backoff_ = RttBasedBackoff();
-@@ -264,12 +269,105 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
+@@ -264,12 +271,143 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
  }
  
  void SendSideBandwidthEstimation::UpdateLossBasedEstimator(
@@ -91,20 +93,37 @@ index c831771..07a66b0 100644
    UpdateEstimate(report.feedback_time);
 +  UpdateRateSensitivityTest(report.feedback_time,
 +                            last_fraction_loss_ / 255.0f,
-+                            delay_detector_state);
++                            delay_detector_state, in_alr);
 +}
 +
 +void SendSideBandwidthEstimation::UpdateRateSensitivityTest(
-+    Timestamp at_time, float loss, BandwidthUsage delay_state) {
++    Timestamp at_time, float loss, BandwidthUsage delay_state, bool in_alr) {
 +  // The loss tracker publishes on a one-second cadence; wait past one full
 +  // window before sampling the lower/higher rate.
 +  constexpr TimeDelta kSettle = TimeDelta::Millis(2000);
 +  constexpr TimeDelta kTestDuration = TimeDelta::Millis(2600);
 +
 +  if (loss_test_active_) {
++    const bool risk =
++        in_alr || delay_state == BandwidthUsage::kBwOverusing ||
++        loss >= 0.20f || rtt_backoff_.IsRttAboveLimit();
++    const bool feedback_gap =
++        loss_test_last_update_.IsFinite() &&
++        at_time - loss_test_last_update_ > TimeDelta::Millis(500);
++    if (risk || feedback_gap) {
++      // A real backoff or a sparse-feedback window must win. Cancel without a
++      // capacity conclusion; leave the target UpdateEstimate just produced.
++      loss_test_active_ = false;
++      loss_test_samples_ = 0;
++      if (loss_test_upward_)
++        rate_ceiling_ = loss_test_baseline_ceiling_;
++      ApplyTargetLimits(at_time);
++      return;
++    }
 +    // Hold the controlled rate for the whole window; the ordinary estimator
 +    // may publish anything, but the test must exercise the chosen rate.
 +    UpdateTargetBitrate(loss_test_test_target_, at_time);
++    loss_test_last_update_ = at_time;
 +    const TimeDelta elapsed = at_time - loss_test_start_;
 +    if (!loss_test_upward_ && elapsed <= TimeDelta::Millis(500)) {
 +      // A fresh drop can still be climbing when the test starts. Keep the
@@ -114,10 +133,21 @@ index c831771..07a66b0 100644
 +    }
 +    if (elapsed >= kSettle && elapsed <= kTestDuration) {
 +      loss_test_lowest_loss_ = std::min(loss_test_lowest_loss_, loss);
++      ++loss_test_samples_;
 +    }
 +    if (elapsed < kTestDuration) return;
 +
++    if (loss_test_samples_ < 4) {
++      // Do not turn one late sample into a capacity conclusion.
++      loss_test_active_ = false;
++      loss_test_samples_ = 0;
++      if (loss_test_upward_)
++        rate_ceiling_ = loss_test_baseline_ceiling_;
++      ApplyTargetLimits(at_time);
++      return;
++    }
 +    loss_test_active_ = false;
++    loss_test_samples_ = 0;
 +    if (loss_test_upward_) {
 +      // Accept headroom only if the higher rate did not add material loss.
 +      if (loss_test_lowest_loss_ <= loss_test_baseline_loss_ + 0.015f) {
@@ -143,6 +173,12 @@ index c831771..07a66b0 100644
 +    return;
 +  }
 +
++  if (in_alr || loss >= 0.20f ||
++      delay_state == BandwidthUsage::kBwOverusing ||
++      rtt_backoff_.IsRttAboveLimit()) {
++    return;
++  }
++
 +  if (rate_ceiling_ && loss <= 0.02f &&
 +      at_time >= next_loss_test_time_ &&
 +      current_target_ >= *rate_ceiling_ * 0.98) {
@@ -154,6 +190,8 @@ index c831771..07a66b0 100644
 +    loss_test_active_ = true;
 +    loss_test_upward_ = true;
 +    loss_test_start_ = at_time;
++    loss_test_last_update_ = at_time;
++    loss_test_samples_ = 0;
 +    loss_test_baseline_ceiling_ = *rate_ceiling_;
 +    loss_test_baseline_loss_ = loss;
 +    loss_test_lowest_loss_ = 1.0f;
@@ -176,6 +214,8 @@ index c831771..07a66b0 100644
 +    loss_test_active_ = true;
 +    loss_test_upward_ = false;
 +    loss_test_start_ = at_time;
++    loss_test_last_update_ = at_time;
++    loss_test_samples_ = 0;
 +    loss_test_baseline_target_ = current_target_;
 +    loss_test_baseline_loss_ = loss;
 +    loss_test_lowest_loss_ = 1.0f;
@@ -185,7 +225,7 @@ index c831771..07a66b0 100644
  }
  
  void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
-@@ -496,6 +594,7 @@ void SendSideBandwidthEstimation::MaybeLogLowBitrateWarning(DataRate bitrate,
+@@ -496,6 +634,7 @@ void SendSideBandwidthEstimation::MaybeLogLowBitrateWarning(DataRate bitrate,
  void SendSideBandwidthEstimation::UpdateTargetBitrate(DataRate new_bitrate,
                                                        Timestamp at_time) {
    new_bitrate = std::min(new_bitrate, GetUpperLimit());
@@ -194,7 +234,7 @@ index c831771..07a66b0 100644
      MaybeLogLowBitrateWarning(new_bitrate, at_time);
      new_bitrate = min_bitrate_configured_;
 diff --git a/src/qos/send_side_bandwidth_estimation.h b/src/qos/send_side_bandwidth_estimation.h
-index 7875c62..a1bbea0 100644
+index 7875c62..ea94e30 100644
 --- a/src/qos/send_side_bandwidth_estimation.h
 +++ b/src/qos/send_side_bandwidth_estimation.h
 @@ -145,6 +145,10 @@ class SendSideBandwidthEstimation {
@@ -204,11 +244,11 @@ index 7875c62..a1bbea0 100644
 +  // Runs the controlled target dip and turns its loss response into a
 +  // temporary capacity ceiling.
 +  void UpdateRateSensitivityTest(Timestamp at_time, float loss,
-+                                 BandwidthUsage delay_state);
++                                 BandwidthUsage delay_state, bool in_alr);
  
    std::unique_ptr<LossBasedBweV2> loss_based_bwe_ =
        std::make_unique<LossBasedBweV2>();
-@@ -159,6 +163,20 @@ class SendSideBandwidthEstimation {
+@@ -159,6 +163,22 @@ class SendSideBandwidthEstimation {
  
    std::optional<DataRate> acknowledged_rate_;
    DataRate current_target_;
@@ -219,7 +259,9 @@ index 7875c62..a1bbea0 100644
 +  bool loss_test_active_ = false;
 +  bool loss_test_upward_ = false;
 +  Timestamp loss_test_start_ = Timestamp::MinusInfinity();
++  Timestamp loss_test_last_update_ = Timestamp::MinusInfinity();
 +  Timestamp next_loss_test_time_ = Timestamp::MinusInfinity();
++  int loss_test_samples_ = 0;
 +  DataRate loss_test_baseline_target_;
 +  DataRate loss_test_test_target_;
 +  DataRate loss_test_baseline_ceiling_;
