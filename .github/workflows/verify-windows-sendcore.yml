@@ -1,0 +1,143 @@
+name: Verify Windows send core locally
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FARLINK_BASE: fb3202e32e158b969251ae77dff3a483ae0589c2
+  FARLINK_MINIRTC: fe4692f1407a7aed7e5991ceb07ee916065467e7
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - name: Checkout release operations
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: release-ops
+      - name: Checkout pinned official base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.FARLINK_BASE }}
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Verify base and apply pinned patch
+        id: patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $pin = @{}
+          foreach ($raw in Get-Content -LiteralPath (Join-Path $root 'release-ops/candidate/expected.env')) {
+            $line = $raw.Trim()
+            if ($line.Length -eq 0 -or $line.StartsWith('#')) { continue }
+            $eq = $line.IndexOf('=')
+            if ($eq -lt 1) { throw "Malformed expected.env line: $line" }
+            $pin[$line.Substring(0, $eq).Trim()] = $line.Substring($eq + 1).Trim()
+          }
+          if ($pin['FARLINK_BASE'] -ne $env:FARLINK_BASE -or $pin['MINIRTC_BASE'] -ne $env:FARLINK_MINIRTC) { throw 'Pinned base mismatch' }
+          if ($pin['PATCH_STATE'] -ne 'patched') { throw 'This verification requires the patched candidate' }
+          $source = Join-Path $root 'source'
+          $mini = Join-Path $source 'deps/submodules/minirtc'
+          if ((git -C $source rev-parse HEAD).Trim() -ne $env:FARLINK_BASE) { throw 'Unexpected source checkout' }
+          if ((git -C $mini rev-parse HEAD).Trim() -ne $env:FARLINK_MINIRTC) { throw 'Unexpected MiniRTC checkout' }
+          $patchPath = Join-Path $root 'release-ops/candidate/minirtc.patch'
+          $actual = (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $pin['MINIRTC_PATCH_SHA256']) { throw "Patch digest mismatch: $actual" }
+          git -C $mini apply --check --whitespace=nowarn $patchPath
+          if ($LASTEXITCODE -ne 0) { throw 'Patch does not apply to the pinned base' }
+          git -C $mini apply --whitespace=nowarn $patchPath
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+          $changed = @(@(git -C $mini diff --name-only) + @(git -C $mini ls-files --others --exclude-standard))
+          $changed = @($changed | Where-Object { $_ } | Sort-Object -Unique)
+          $approved = @($pin['MINIRTC_PATCH_FILES'].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+          $delta = Compare-Object $approved $changed
+          if ($delta) { throw "Patched files differ from the approved list: $($delta | Out-String)" }
+          $seed = "$($pin['FARLINK_PATCH_SHA256'])|$($pin['MINIRTC_PATCH_SHA256'])"
+          $digest = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
+          $patchId = -join ($digest[0..5] | ForEach-Object { $_.ToString('x2') })
+          "patch_id=$patchId" | Out-File -Append $env:GITHUB_OUTPUT
+          "MINIRTC_PATCH_SHA256=$($pin['MINIRTC_PATCH_SHA256'])" | Out-File -Append $env:GITHUB_ENV
+          "PATCH_ID=$patchId" | Out-File -Append $env:GITHUB_ENV
+          "patch=$patchId" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - name: Install pinned xmake
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $exe 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe'
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $exe).Hash -ne 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639') { throw 'Unverified xmake installer' }
+          $p = Start-Process $exe -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+      - name: Restore candidate build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: source/build/windows/x64/release
+          key: xmake-build-${{ env.FARLINK_BASE }}-${{ steps.patch.outputs.patch_id }}
+          restore-keys: |
+            xmake-build-${{ env.FARLINK_BASE }}-
+      - name: Build local harnesses
+        working-directory: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_VERSION=1.7.7 --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+          xmake b -y minirtc_direct_harness
+          if ($LASTEXITCODE -ne 0) { throw 'minirtc_direct_harness build failed' }
+          xmake b -y wmf_encode_synthetic_test
+          if ($LASTEXITCODE -ne 0) { throw 'wmf_encode_synthetic_test build failed' }
+          xmake b -y native_frame_materialization_test
+          if ($LASTEXITCODE -ne 0) { throw 'native_frame_materialization_test build failed' }
+      - name: Run synthetic encode and local nested E2E
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'source'
+          $build = Join-Path $source 'build/windows/x64/release'
+          $out = Join-Path $env:RUNNER_TEMP 'evidence'
+          New-Item -ItemType Directory $out -Force | Out-Null
+          $summary = Join-Path $out 'summary.txt'
+          function Log([string]$line) { $line | Tee-Object -FilePath $summary -Append }
+          Log "base=$env:FARLINK_BASE"
+          Log "minirtc_base=$env:FARLINK_MINIRTC"
+          Log "patch_sha256=$env:MINIRTC_PATCH_SHA256"
+          Log "patch_id=$env:PATCH_ID"
+          Log ("minirtc_status=" + ((git -C (Join-Path $source 'deps/submodules/minirtc') status --porcelain) -join '; '))
+          Log ("xmake=" + ((& xmake --version) -join ' '))
+          & (Join-Path $build 'native_frame_materialization_test.exe') 2>&1 | Tee-Object -FilePath (Join-Path $out 'native_frame_materialization.log')
+          if ($LASTEXITCODE -ne 0) { throw "native_frame_materialization_test failed: $LASTEXITCODE" }
+          Log 'native_frame_materialization=PASS'
+          & (Join-Path $build 'wmf_encode_synthetic_test.exe') 2>&1 | Tee-Object -FilePath (Join-Path $out 'wmf_encode_synthetic.log')
+          $wmfCode = $LASTEXITCODE
+          if ($wmfCode -eq 77) { Log 'wmf_encode_synthetic=UNSUPPORTED(77:no-hardware-encoder)' }
+          elseif ($wmfCode -ne 0) { throw "wmf_encode_synthetic_test failed: $wmfCode" }
+          else { Log 'wmf_encode_synthetic=PASS' }
+          $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.PrefixOrigin -ne 'WellKnown' -and $_.AddressState -eq 'Preferred' } |
+            Select-Object -ExpandProperty IPAddress -Unique)
+          if ($addresses.Count -eq 0) { throw 'No LAN IPv4 address found' }
+          if ($addresses.Count -gt 3) { $addresses = $addresses[0..2] }
+          $ran = $false
+          foreach ($ip in $addresses) {
+            $log = Join-Path $out ("minirtc_direct_harness_" + ($ip -replace '\.', '_') + '.log')
+            & (Join-Path $build 'minirtc_direct_harness.exe') $ip 240 2>&1 | Tee-Object -FilePath $log
+            $code = $LASTEXITCODE
+            Get-Content -LiteralPath $log | Where-Object { $_ -like 'HARNESS-RESULT*' } | ForEach-Object { Log "ip=$ip $_" }
+            if ($code -eq 0) { Log "minirtc_direct_harness=PASS ip=$ip"; $ran = $true; break }
+            Log "minirtc_direct_harness=FAIL ip=$ip exit=$code"
+          }
+          if (-not $ran) { throw 'minirtc_direct_harness failed on every LAN address' }
+          Log 'note=local loopback/nested E2E on the CI runner; not the GT3 desktop or remote-input path'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sendcore-windows-local-e2e
+          path: ${{ runner.temp }}/evidence/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
