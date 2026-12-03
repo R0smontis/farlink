@@ -250,12 +250,10 @@ bool ReadHDropPaths(IDataObject* data, std::vector<std::string>* paths) {
 }
 
 ComPtr<IDropTarget> ExistingDropTarget(HWND window) {
-  if (!window) return nullptr;
-  auto* unknown = reinterpret_cast<IUnknown*>(GetPropW(window, kOleDropTargetProperty));
-  if (!unknown) return nullptr;
-  ComPtr<IDropTarget> target;
-  if (FAILED(unknown->QueryInterface(IID_PPV_ARGS(&target)))) return nullptr;
-  return target;
+  // On the owning HWND thread this is the IDropTarget passed to RegisterDragDrop.
+  // Retain it before revoking: winit 0.30.13 aborts in its QueryInterface.
+  return ComPtr<IDropTarget>(
+      reinterpret_cast<IDropTarget*>(GetPropW(window, kOleDropTargetProperty)));
 }
 
 // ---------------------------------------------------------------- shell views

@@ -82,6 +82,15 @@ jobs:
           xmake f -y -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:FARLINK_VERSION" --CROSSDESK_PORTABLE=y --USE_CUDA=n
           xmake b -y farlink
 
+      - name: Open and reopen a native stream window with Explorer file drops
+        timeout-minutes: 5
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          xmake b -y windows_stream_drop_target_test
+          xmake r windows_stream_drop_target_test
+
       - name: Verify build provenance and package the release
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
