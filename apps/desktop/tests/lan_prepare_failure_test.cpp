@@ -177,6 +177,12 @@ int main() {
     ++failures;
   }
 
+  // MiniRTC keeps its rotating sink for the process lifetime. Close it before
+  // deleting the fixture directory on Windows, where the log cannot be unlinked.
+  if (MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr) != 0) {
+    std::cerr << "could not close the fixture log\n";
+    ++failures;
+  }
   std::filesystem::remove_all(root);
   if (failures != 0) return 1;
   std::cout << "lan prepare failure: ok\n";
