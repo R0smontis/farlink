@@ -176,7 +176,9 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
       if (!active()) break;
       const auto available = QueryHostDisplayResolutions();
       const auto display = std::find_if(available.begin(), available.end(),
-          [&](const auto &info) { return info.display_key == preference.display_key; });
+          [&](const auto& info) {
+            return ConfigCenter::MatchesDisplayPreferenceKey(info.display_key, preference.display_key);
+          });
       if (display == available.end()) continue;
       // Resolve a fresh slot from the native identity: hotplug can reorder the
       // list, and another display must never inherit the remembered mode.

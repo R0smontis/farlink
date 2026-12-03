@@ -110,6 +110,7 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
 }
 
 void GuiRuntime::ProcessAutomationRequests() {
+  if (remote_input_.InputPaused()) return;
   std::function<void()> task;
   {
     std::lock_guard lock(automation_mutex_);

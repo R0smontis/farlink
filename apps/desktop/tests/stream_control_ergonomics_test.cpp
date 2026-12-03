@@ -249,6 +249,36 @@ void TestPrimingCancellation() {
   }
 }
 
+void TestPointerReleaseChord() {
+  constexpr int g = StreamHotkeyMatcher::kVkG;
+  StreamHotkeyMatcher matcher;
+  PressCtrlAlt(matcher);
+  Expect(matcher.Update(g, true, false) == StreamHotkey::kNone && !matcher.SwallowsKey(g),
+         "unsupported streams forward Ctrl+Alt+G");
+  Expect(matcher.Update(g, true, true) == StreamHotkey::kNone,
+         "enabling release while G is held must not make a repeat a shortcut");
+  matcher.Update(g, false, true);
+  Expect(matcher.Update(g, true, true) == StreamHotkey::kReleasePointer,
+         "a fresh Ctrl+Alt+G releases a supported pointer");
+  Expect(matcher.SwallowsKey(g), "repeats stay local after pointer release");
+  matcher.Update(g, true, false);
+  Expect(matcher.Update(StreamHotkeyMatcher::kVkF, true) == StreamHotkey::kToggleFullscreen &&
+             matcher.SwallowsKey(g),
+         "a second shortcut cannot send the first shortcut's held key to the host");
+  matcher.Update(g, false, false);
+  Expect(!matcher.SwallowsKey(g), "a release key-up ends local G ownership");
+
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    matcher.Reset();
+    Expect(matcher.Update(g, true, true) == StreamHotkey::kNone,
+           "focus changes discard stale Ctrl and Alt state");
+    matcher.Update(g, false, true);
+    PressCtrlAlt(matcher);
+    Expect(matcher.Update(g, true, true) == StreamHotkey::kReleasePointer,
+           "a new chord works after each focus change");
+  }
+}
+
 void TestDisplayCycling() {
   // Single display: cycling is a no-op in both directions.
   Expect(StreamHotkeyMatcher::CycleDisplay(0, 1, true) == 0,
@@ -348,6 +378,7 @@ int main() {
   TestRepeatSuppression();
   TestSwallowTracking();
   TestPrimingCancellation();
+  TestPointerReleaseChord();
   TestDisplayCycling();
   TestInputAdmission();
   TestFullChordSequence();

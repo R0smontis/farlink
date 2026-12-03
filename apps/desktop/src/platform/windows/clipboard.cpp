@@ -7,8 +7,8 @@
 
 #include <string>
 #include <cstring>
-#include <vector>
 #include <combaseapi.h>
+#include <vector>
 
 #include "clipboard_image_wire.h"
 #include "platform/clipboard_backend.h"
@@ -28,6 +28,24 @@ LRESULT CALLBACK ClipboardWindowProc(HWND window, UINT message, WPARAM wparam,
     return 0;
   }
   return DefWindowProc(window, message, wparam, lparam);
+}
+
+UINT PrivateTextFormat() {
+  static const UINT format = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+  return format;
+}
+
+bool PublishClipboardFormat(UINT format, const void* data, size_t size) {
+  if (!format) return false;
+  auto memory = GlobalAlloc(GMEM_MOVEABLE, size);
+  if (!memory) return false;
+  if (auto* destination = GlobalLock(memory)) {
+    std::memcpy(destination, data, size);
+    GlobalUnlock(memory);
+    if (SetClipboardData(format, memory)) return true;
+  }
+  GlobalFree(memory);
+  return false;
 }
 
 }  // namespace
@@ -94,6 +112,31 @@ bool Clipboard::SetText(const std::string& text) {
   }
   CloseClipboard();
   return true;
+}
+
+bool Clipboard::SetPrivateText(const char* text, void* native_window) {
+  const auto window = static_cast<HWND>(native_window);
+  if (!window) return false;
+  const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
+  if (length <= 1 || !OpenClipboard(window)) return false;
+  std::wstring wide(length, L'\0');
+  const bool converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide.data(), length) != 0;
+  static const UINT history_format = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+  static const UINT cloud_format = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+  constexpr DWORD disabled = 0;
+  const bool copied = converted && EmptyClipboard() &&
+      PublishClipboardFormat(PrivateTextFormat(), &disabled, sizeof(disabled)) &&
+      PublishClipboardFormat(history_format, &disabled, sizeof(disabled)) &&
+      PublishClipboardFormat(cloud_format, &disabled, sizeof(disabled)) &&
+      PublishClipboardFormat(CF_UNICODETEXT, wide.data(), wide.size() * sizeof(wchar_t));
+  CloseClipboard();
+  SecureZeroMemory(wide.data(), wide.size() * sizeof(wchar_t));
+  return copied;
+}
+
+bool Clipboard::HasPrivateText() {
+  const auto format = PrivateTextFormat();
+  return format && IsClipboardFormatAvailable(format);
 }
 
 bool Clipboard::HasText() {

@@ -153,8 +153,7 @@ int main(int argc, char** argv) {
 
   const std::string password = ReadSinglePasswordLine();
   if (!crossdesk::lan::ValidPassword(password)) {
-    std::fprintf(stderr,
-                 "password must be exactly 6 ASCII letters/digits\n");
+    std::fprintf(stderr, "password must be 6-64 printable ASCII characters, excluding @ and all spaces\n");
     return 2;
   }
 
@@ -185,8 +184,10 @@ int main(int argc, char** argv) {
       crossdesk::lan::Identity check(dir);
       check.Load();
       reloaded = true;
-      verify_ok = crossdesk::lan::Identity::VerifyPassword(
-          check.verifier(), password);
+      // Check the decrypted value too: a valid hash alone would miss a
+      // truncated clipboard password after restart.
+      verify_ok = check.ReadPassword() == password &&
+          crossdesk::lan::Identity::VerifyPassword(check.verifier(), password);
       port_ok = check.PortFor(crossdesk::lan::kAllInterfaces) == port;
       cert_key_present = std::filesystem::exists(check.certificate()) &&
                          std::filesystem::exists(check.private_key());

@@ -201,10 +201,9 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     runtime->password_change_succeeded_ =
         j.contains("status") && j["status"].is_string() &&
         j["status"].get<std::string>() == "success";
-    runtime->password_change_error_ =
-        j.contains("reason") && j["reason"].is_string()
-            ? j["reason"].get<std::string>()
-            : "Password change failed";
+    runtime->password_change_six_only_ =
+        j.contains("reason") && j["reason"].is_string() &&
+        j["reason"].get_ref<const std::string&>() == "Password must contain exactly 6 characters";
     // A rejected replay cannot tell us whether the original request committed.
     runtime->password_change_result_uncertain_ = runtime->password_change_recovery_ &&
                                                 !runtime->password_change_succeeded_;
@@ -331,6 +330,15 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
     }
   }
 
+  if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+    if (props && props->peer_events_.get() == handler) {
+      props->supports_settings_sync_ = false;
+      std::lock_guard lock(props->settings_sync_mutex_);
+      props->settings_sync_.Cancel();
+    } else if (!props) {
+      runtime->WithdrawSettingsSync(remote_id, handler);
+    }
+  }
   if (!props) {
     if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
       if (!runtime->BeginControllerTrust(remote_id, handler)) return;
@@ -383,7 +391,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->cursor_mode_ack_ = kCursorModeAckNone;
         {
           const auto msg = runtime->BuildHostInformation(true,
-              runtime->remote_resolutions_.Get(props->device_preference_key_));
+              runtime->config_center_->GetRemoteDisplayPreferences(props->device_preference_key_));
           const int ret =
               MiniRtcSendReliableDataFrame(props->peer_, msg.data(), msg.size(),
                                     runtime->control_data_label_.c_str());
@@ -600,55 +608,24 @@ void PeerEventHandler::OnNetStatusReport(
   if (!callback) return;
   GuiRuntime* runtime = &handler->owner_;
 
-  if (const char* at_pos = handler->IsDirect() ? nullptr : strchr(client_id, '@');
-      at_pos && strchr(user_id, '-') == nullptr) {
-    const std::string id(client_id, at_pos - client_id);
-    const std::string password(at_pos + 1);
-
-    bool is_self_hosted = runtime->config_center_->IsSelfHosted();
-
-    if (is_self_hosted) {
-      memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
-      strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
-      runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
-
-      memset(&runtime->password_saved_, 0, sizeof(runtime->password_saved_));
-      strncpy(runtime->password_saved_, password.c_str(),
-              sizeof(runtime->password_saved_) - 1);
-      runtime->password_saved_[sizeof(runtime->password_saved_) - 1] = '\0';
-
-      memset(&runtime->self_hosted_id_, 0, sizeof(runtime->self_hosted_id_));
-      strncpy(runtime->self_hosted_id_, client_id,
-              sizeof(runtime->self_hosted_id_) - 1);
-      runtime->self_hosted_id_[sizeof(runtime->self_hosted_id_) - 1] = '\0';
-
-      LOG_DEBUG("Use self-hosted client id [{}] and save to cache file", id);
-
-      runtime->settings_.PersistSelfHostedIdentity(client_id);
-    } else {
-      memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
-      strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
-      runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
-
-      memset(&runtime->password_saved_, 0, sizeof(runtime->password_saved_));
-      strncpy(runtime->password_saved_, password.c_str(),
-              sizeof(runtime->password_saved_) - 1);
-      runtime->password_saved_[sizeof(runtime->password_saved_) - 1] = '\0';
-
-      memset(&runtime->client_id_with_password_, 0,
-             sizeof(runtime->client_id_with_password_));
-      strncpy(runtime->client_id_with_password_, client_id,
-              sizeof(runtime->client_id_with_password_) - 1);
-      runtime
-          ->client_id_with_password_[sizeof(runtime->client_id_with_password_) -
-                                     1] = '\0';
-
-      LOG_DEBUG("Use client id [{}] and save id into cache file", id);
-      runtime->settings_.Save();
+  const std::string_view identity(client_id, client_id_size);
+  if (!handler->IsDirect() && credential_cache::ValidIdentity(identity) &&
+      std::string_view(user_id, user_id_size).find('-') == std::string_view::npos) {
+    bool recovering;
+    {
+      std::lock_guard lock(runtime->password_change_mutex_);
+      recovering = runtime->credential_recovery_in_progress_;
     }
+    // During recovery the signal status handler decides which password was
+    // authenticated. A login callback cannot replace the committed value yet.
+    if (!recovering) {
+      const std::string current(identity);
+      if (!runtime->settings_.ApplyHostIdentity(current, runtime->config_center_->IsSelfHosted()))
+        LOG_ERROR("Failed to persist the device identity");
 #if defined(__linux__) && !defined(__OHOS__)
-    HeadlessConsole::Instance().SetIdentity(id + "@" + password);
+      HeadlessConsole::Instance().SetIdentity(current);
 #endif
+    }
   }
 
   std::string remote_id = handler->ConnectionKey(user_id, user_id_size);
@@ -783,6 +760,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // protocol support only — actual forwarding still requires per-connection
   // admission and explicit destination consent.
   action.i.supports_port_forward = UserSessionFeaturesAvailable();
+  action.i.supports_settings_sync = SettingsSyncAvailable();
 #endif
   // Host speaker mute exists only where a platform backend implements it:
   // macOS through CoreAudio kAudioDevicePropertyMute today. The bit is a

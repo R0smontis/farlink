@@ -4,16 +4,15 @@
  * Copyright (c) 2026 by Farlink contributors.
  * SPDX-License-Identifier: GPL-3.0-only
  *
- * Reference-grade stream control chords. Pure, deterministic key-state tracker
- * recognizing exactly three controller-local chords while a stream window
- * owns input:
+ * Controller-local chords while a stream window owns input:
  *
  *   Ctrl+Alt+Right  -> next display     (wraps; dead with one display)
  *   Ctrl+Alt+Left   -> previous display (wraps; dead with one display)
  *   Ctrl+Alt+F      -> toggle fullscreen
+ *   Ctrl+Alt+G      -> release the Windows stream pointer when offered
  *
  * The tracker consumes VK-encoded key edges in the same encoding the wire
- * uses (0xA2/0xA3 control, 0xA4/0xA5 alt, 0x25 left, 0x27 right, 'F').
+ * uses (0xA2/0xA3 control, 0xA4/0xA5 alt, 0x25 left, 0x27 right, 'F', 'G').
  * Both capture backends feed identical VK edges: the native CGEventTap on
  * macOS, the low-level hook on Windows, and the Slint window-event fallback
  * through SlintKeyToWindowsVk — so one tracker covers every input path.
@@ -36,6 +35,7 @@ enum class StreamHotkey {
   kNextDisplay,
   kPrevDisplay,
   kToggleFullscreen,
+  kReleasePointer,
 };
 
 class StreamHotkeyMatcher {
@@ -48,12 +48,18 @@ class StreamHotkeyMatcher {
   static constexpr int kVkLeft = 0x25;
   static constexpr int kVkRight = 0x27;
   static constexpr int kVkF = 'F';
+  static constexpr int kVkG = 'G';
 
   // Consumes one key edge. Returns the hotkey the completing key-down
   // triggers, or kNone. Key-ups never trigger. Auto-repeat of the
   // completing key does not retrigger: the chord is primed once and must
   // be fully released before it can fire again.
-  StreamHotkey Update(int vk, bool is_down) {
+  StreamHotkey Update(int vk, bool is_down, bool can_release_pointer = false) {
+    const bool fresh_release_press = vk == kVkG && is_down && !release_key_down_;
+    if (vk == kVkG) {
+      release_key_down_ = is_down;
+      if (!is_down) swallow_release_key_ = false;
+    }
     switch (vk) {
       case kVkControlLeft:
       case kVkControlRight:
@@ -93,6 +99,14 @@ class StreamHotkeyMatcher {
         action = StreamHotkey::kToggleFullscreen;
         key = vk;
         break;
+      case kVkG:
+        if (!can_release_pointer || !fresh_release_press) {
+          primed_ = false;
+          return StreamHotkey::kNone;
+        }
+        action = StreamHotkey::kReleasePointer;
+        key = vk;
+        break;
       default:
         // An unrelated key inside the chord cancels priming exactly like
         // the game-mode escape: Ctrl+Alt+X must not arm a later bare F.
@@ -101,7 +115,8 @@ class StreamHotkeyMatcher {
     }
     if (primed_) return StreamHotkey::kNone;
     primed_ = true;
-    swallowed_key_ = key;
+    if (key == kVkG) swallow_release_key_ = true;
+    else swallowed_key_ = key;
     return action;
   }
 
@@ -109,17 +124,19 @@ class StreamHotkeyMatcher {
   // held: its auto-repeats and its matching key-up are local. The
   // completing key-down itself was already consumed by the Update return.
   bool SwallowsKey(int vk) const {
-    return swallowed_key_ != 0 && vk == swallowed_key_;
+    return vk == kVkG ? swallow_release_key_ : swallowed_key_ != 0 && vk == swallowed_key_;
   }
 
   // Modifier edges (Ctrl/Alt) are never swallowed: the peer expects them
   // as ordinary input and the chord is defined by the final key alone.
-  bool Swallowed() const { return swallowed_key_ != 0; }
+  bool Swallowed() const { return swallowed_key_ != 0 || swallow_release_key_; }
 
   void Reset() {
     ctrl_ = false;
     alt_ = false;
     primed_ = false;
+    release_key_down_ = false;
+    swallow_release_key_ = false;
     swallowed_key_ = 0;
   }
 
@@ -139,6 +156,8 @@ class StreamHotkeyMatcher {
   bool alt_ = false;
   bool primed_ = false;
   int swallowed_key_ = 0;
+  bool release_key_down_ = false;
+  bool swallow_release_key_ = false;
 };
 
 }  // namespace crossdesk

@@ -771,11 +771,12 @@ bool VerifyWorkbenchActions() {
   click(100, 344);
   if (!recent_connected) return false;
   bool password_submitted = false, cancelled = false;
+  const std::string long_password = " passphrase! " + std::string(51, 'Z');
   window->on_connection_submit_password([&](slint::SharedString value, bool) {
-    password_submitted = value == "654321";
+    password_submitted = std::string_view(value) == long_password;
   });
   window->on_connection_cancel([&] { cancelled = true; });
-  window->set_connection_password("654321");
+  window->set_connection_password(slint::SharedString(long_password));
   window->set_connection_password_required(true);
   window->set_connection_dialog_open(true);
   click(width / 2 + 62, 312);
@@ -826,9 +827,9 @@ bool VerifyWorkbenchActions() {
   bool same_credential = true;
   window->on_lan_connect([&](auto, auto, slint::SharedString password, bool remember, auto) {
     ++lan_attempts;
-    same_credential &= password == "654321" && !remember;
+    same_credential &= std::string_view(password) == long_password && !remember;
   });
-  window->invoke_request_lan_connection_credential("192.0.2.1:52888", "654321", "");
+  window->invoke_request_lan_connection_credential("192.0.2.1:52888", slint::SharedString(long_password), "");
   window->set_lan_message("AuthenticationRateLimited");
   window->set_lan_retry_after(1);
   click(width / 2 + 62, 278);

@@ -110,7 +110,6 @@ SessionManager::SessionManager(std::filesystem::path path, Hooks hooks)
     : identity_(std::move(path)), hooks_(std::move(hooks)) {
   identity_.Load();
   access_password_ = identity_.ReadPassword();
-  new_password_ = access_password_;
   if (!Identity::CurrentVerifier(identity_.verifier())) {
     if (!access_password_.empty()) {
       // Migrate the saved password, retaining its value, identity and settings.
@@ -144,7 +143,6 @@ SessionManager::~SessionManager() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   transport_.Shutdown();
-  Wipe(new_password_);
   Wipe(access_password_);
 }
 void SessionManager::Configure(const std::string& address, unsigned port) {
@@ -256,8 +254,7 @@ void SessionManager::ResetPassword() {
 void SessionManager::SetPassword(std::string password) {
   if (!ValidPassword(password)) {
     Wipe(password);
-    throw std::runtime_error(
-        "LAN password must contain exactly 6 ASCII letters or digits");
+    throw std::runtime_error("InvalidAccessPasswordFormat");
   }
   if (stopping_ || reset_job_.valid() ||
       (password == access_password_ &&
@@ -341,17 +338,15 @@ void SessionManager::RefreshListeners() {
     }
   }
 }
-std::string SessionManager::TakeNewPassword() {
-  return std::exchange(new_password_, {});
-}
 SessionManager::SessionPtr SessionManager::Connect(
     const std::string& address, unsigned port, std::string password,
     std::string_view saved_device_id) {
   if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
     throw std::runtime_error("LAN connection limit reached");
-  if (!ValidPassword(password))
-    throw std::runtime_error(
-        "LAN password must contain exactly 6 ASCII letters or digits");
+  if (!ValidPassword(password)) {
+    Wipe(password);
+    throw std::runtime_error("InvalidAccessPasswordFormat");
+  }
   if (RetryAfter(address, port) > 0) {
     Wipe(password);
     throw std::runtime_error("AuthenticationRateLimited");
@@ -842,10 +837,8 @@ void SessionManager::Tick() {
           throw;
         }
         if (changed) ++epoch_;
-        Wipe(new_password_);
         Wipe(access_password_);
-        access_password_ = password;
-        new_password_ = std::move(password);
+        access_password_ = std::move(password);
         for (auto& [_, s] : sessions_)
           if (s->incoming && !s->authorized && s->epoch != epoch_)
             Fail(s, "CredentialsChanged");

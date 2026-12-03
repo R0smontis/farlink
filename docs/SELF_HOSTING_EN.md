@@ -18,7 +18,7 @@ Follow the [server deployment guide](https://github.com/kunkundi/crossdesk-serve
 cp env.example .env
 ```
 
-Edit `.env` in a text editor and complete these values before starting the services. The repository also provides an [environment example](https://github.com/kunkundi/crossdesk-server/blob/admin-dashboard/.env.example).
+Edit `.env` and complete these values before starting the services. [v1.1.43 environment example](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/.env.example)
 
 | Variable | Value |
 | --- | --- |
@@ -31,7 +31,7 @@ Edit `.env` in a text editor and complete these values before starting the servi
 | `COTURN_STATELESS_NONCE_SECRET` | A separately generated, persistent nonce secret |
 | `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` | Persistent data, certificate, and log locations |
 
-Generate each secret separately with `openssl rand -hex 32`. Allow signaling TCP, relay TCP/UDP, and the selected media UDP range through the firewall and cloud security group. Mounts and networking are defined in the [official Compose file](https://github.com/kunkundi/crossdesk-server/blob/admin-dashboard/compose.yaml).
+Generate each secret separately with `openssl rand -hex 32`. Allow signaling TCP, relay TCP/UDP, and the selected media UDP range through the firewall and cloud security group. [v1.1.43 Compose file](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/compose.yaml)
 
 After saving the configuration, validate it and start the services:
 
@@ -41,6 +41,28 @@ sudo docker compose pull
 sudo docker compose up -d
 sudo docker compose ps
 ```
+
+<a id="long-id-passwords"></a>
+
+### Set longer ID passwords on a self-hosted server
+
+The CrossDesk Server v1.1.43 ID login and join handlers can verify a longer password already on record. The stock password-change handler accepts six characters only. This patch enables setting passwords of 6–64 printable ASCII characters. Spaces count, and `@` and all-space passwords are invalid. Device authentication, rate limits, and Argon2id password storage use the existing schema. [v1.1.43 source](https://github.com/kunkundi/crossdesk-server/tree/v1.1.43) · [Long password patch](crossdesk-server-v1.1.43-long-passwords.patch)
+
+Install the upstream build dependencies on Ubuntu 22.04 amd64. From the v1.1.43 source root, apply the patch, run the signaling test, and build a local image. [Upstream build guide](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/docs/DEPLOYMENT_EN.md#build)
+
+```bash
+git apply --check /path/to/crossdesk-server-v1.1.43-long-passwords.patch
+git apply /path/to/crossdesk-server-v1.1.43-long-passwords.patch
+xmake f -c -m release -y
+xmake b -y signal_negotiation_test
+xmake r signal_negotiation_test
+xmake b -y crossdesk_server
+install -Dm755 build/linux/x86_64/release/crossdesk_server dist/crossdesk_server
+sudo docker build -f docker/dockerfile -t crossdesk-server:v1.1.43-long-passwords .
+```
+
+Back up existing persistent data and keep the existing certificates and ports. In the deployment directory, set `CROSSDESK_IMAGE=crossdesk-server:v1.1.43-long-passwords` in `.env`, run `sudo docker compose config -q`, and run `sudo docker compose up -d --pull never`. Update both clients, then change the password in ID mode on the host. The client publishes the new password after server confirmation. For signaling services managed by someone else, the operator determines the supported password length.
+
 
 ## 2. Configure desktop clients
 

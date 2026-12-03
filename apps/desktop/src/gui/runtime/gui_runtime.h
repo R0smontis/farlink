@@ -32,7 +32,6 @@
 #include "features/input/keyboard_controller.h"
 #include "features/input/remote_input_dispatcher.h"
 #include "features/settings/settings_manager.h"
-#include "features/settings/remote_resolution_store.h"
 #include "network/lan/lan_session_manager.h"
 #include "network/lan/paired_contacts.h"
 #include "privacy_controller.h"
@@ -157,6 +156,35 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool TakeCursorPositionRefresh(const std::string& remote_id);
   void SyncPrivacyScreenSettings();
   bool IsAuthorizedController(const std::string& remote_id);
+  bool SettingsSyncAvailable() const;
+  bool CanRequestSettingsSync(const RemoteSession& session) const;
+  bool SendSettingsSyncFrame(RemoteSession& session, const settings_sync::Frame& frame);
+  void CancelSettingsSync(RemoteSession& session);
+  void HandleSettingsSyncFrame(const std::string& id, PeerEventHandler* source,
+                               std::string_view data);
+  void WithdrawSettingsSync(const std::string& id, PeerEventHandler* source);
+  static constexpr auto kSettingsConsentSettle = std::chrono::milliseconds(150);
+  static constexpr auto kSettingsOfferCooldown = std::chrono::seconds(5);
+  struct HostSettingsOffer {
+    std::string remote_id;
+    std::shared_ptr<PeerEventHandler> source;
+    settings_sync::Offer offer;
+    settings_sync::Clock::time_point deadline;
+    settings_sync::Clock::time_point input_drained_at{};
+    bool withdrawn = false;
+#ifdef _WIN32
+    uint64_t relay_epoch = 0;
+    uint64_t relay_until = 0;
+    bool relay_withdrawal_sent = false;
+#endif
+  };
+  bool SettingsSyncControllerLive(const HostSettingsOffer& pending);
+  bool SendSettingsSyncReply(const HostSettingsOffer& pending,
+                             settings_sync::Code code, std::string_view snapshot = {});
+#ifdef _WIN32
+  void PollSettingsSyncRelay();
+  void HandleSettingsSyncRelay(const nlohmann::json& message);
+#endif
   // Port forwarding (Wave 4B). Admission requires the advertised capability,
   // an interactive control grant, negotiated SRTP, and direction-specific
   // consent; see port_forward_runtime.cpp for the exact contract.
@@ -465,6 +493,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   int mirrored_drag_display_ = -1;
   shell_drag::DisplayBounds mirrored_drag_bounds_;
   std::atomic<bool> local_gui_ready_{false};
+  std::atomic<bool> local_gui_settings_sync_{false};
   std::mutex local_host_state_mutex_;
   std::map<std::string, nlohmann::json> local_controller_info_;
   std::map<std::string, uint64_t> mirrored_controllers_;
@@ -535,12 +564,16 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool privacy_settings_changed_ = false;
   uint32_t last_privacy_revision_ = 0;
   uint64_t last_privacy_status_tick_ = 0;
+  // Only one inbound snapshot/prompt can be staged at a time. The UI and
+  // transport share pending state, but only the local UI can decide it.
+  std::mutex host_settings_sync_mutex_;
+  std::optional<HostSettingsOffer> host_settings_sync_;
+  settings_sync::Clock::time_point next_settings_offer_{};
   PortForwardController port_forward_;
   ClipboardController clipboard_;
   SessionDeviceManager devices_;
   FileTransferManager transfers_;
   SettingsManager settings_;
-  RemoteResolutionStore remote_resolutions_;
   KeyboardController keyboard_;
   RemoteInputDispatcher remote_input_;
   std::shared_ptr<PeerEventHandler> peer_events_;

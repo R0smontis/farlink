@@ -573,6 +573,13 @@ function setup_targets()
         add_files("apps/desktop/tests/cursor_mode_host_test.cpp",
             "apps/desktop/src/gui/runtime/cursor_mode_host.cpp")
 
+    target("cursor_presentation_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_includedirs("apps/desktop/src/gui")
+        add_files("apps/desktop/tests/cursor_presentation_test.cpp")
+
     target("port_forward_tunnel_test")
         set_kind("binary")
         set_default(false)
@@ -627,6 +634,12 @@ function setup_targets()
         if is_os("windows") then
             add_syslinks("Advapi32", "Ws2_32", "Iphlpapi")
         end
+
+    target("access_password_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/access_password_test.cpp")
 
     -- Disposable LAN test-profile seeder. Drives ONLY the production
     -- identity path (Identity::Load/RegisterPassword/SetPassword/
@@ -762,6 +775,13 @@ function setup_targets()
         add_packages("nlohmann_json")
         add_deps("config_center")
         add_files("apps/desktop/tests/config_cursor_mode_roundtrip_test.cpp")
+
+    target("config_portable_preferences_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_deps("config_center", "crossdesk_wire")
+        add_files("apps/desktop/tests/config_portable_preferences_test.cpp")
 
     -- Pure style-helper checks always compile; the ConfigCenter INI
     -- round-trip section is enabled here through the define and stays
@@ -1181,12 +1201,30 @@ function setup_targets()
         end
         add_rules("crossdesk.slint_runtime")
 
+    target("bitrate_tier_drag_test")
+        set_kind("binary")
+        set_languages("c++20")
+        set_default(false)
+        if is_os("windows") then
+            add_cxxflags("/bigobj")
+        end
+        add_packages("slint", "nlohmann_json")
+        add_deps("crossdesk_ui", "config_center")
+        add_includedirs("apps/desktop/src/gui")
+        add_files("apps/desktop/tests/bitrate_tier_drag_test.cpp",
+            "apps/desktop/src/gui/features/settings/bitrate_tiers.cpp")
+        if is_os("macosx") then
+            add_rpathdirs("@executable_path")
+        end
+        add_rules("crossdesk.slint_runtime")
+
     target("slint_popup_render_test")
         set_kind("binary")
         set_languages("c++20")
         set_default(false)
         if is_os("windows") then
             add_cxxflags("/bigobj")
+            add_defines("NOMINMAX")
         end
         add_packages("slint")
         add_deps("crossdesk_ui")
@@ -1433,6 +1471,7 @@ function setup_targets()
         set_kind("object")
         add_packages("nlohmann_json")
         add_deps("rd_log", "autostart", "minirtc")
+        add_packages("openssl3", {public = true})
         if is_os("linux") then
             add_deps("linux_runtime_daemon")
         elseif is_os("windows") then

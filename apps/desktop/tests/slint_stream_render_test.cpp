@@ -19,6 +19,10 @@ class TestWindow : public slint::platform::WindowAdapter {
       slint::platform::SoftwareRenderer::RepaintBufferType::ReusedBuffer};
   std::vector<slint::Rgb8Pixel> pixels = std::vector<slint::Rgb8Pixel>(1280 * 720);
   bool dirty = true;
+  slint::SharedString title;
+  void update_window_properties(const WindowProperties& properties) override {
+    title = properties.title();
+  }
   slint::PhysicalSize size() override { return slint::PhysicalSize({1280, 720}); }
   slint::platform::AbstractRenderer& renderer() override { return software; }
   void request_redraw() override { dirty = true; }
@@ -103,6 +107,11 @@ int main() {
   stream->set_has_frame(true);
   stream->set_frame_aspect(2.0f);
   stream->set_stats_visible(true);
+  if (stream->get_overlay_area_x() + stream->get_overlay_area_width() != stream->get_video_area_width() - 4 ||
+      stream->get_overlay_area_y() + stream->get_overlay_area_height() != stream->get_video_area_height() - 4) {
+    std::cerr << "Default overlay must sit inside the bottom right of the video\n";
+    return 1;
+  }
   stream->set_overlay_x_ratio(0);
   stream->set_overlay_y_ratio(0);
   stream->set_overlay_width(136);
@@ -205,8 +214,10 @@ int main() {
   tick();
   const int presses_before_watch_button = presses;
   const int wheels_before_watch_button = wheels;
+  stream->set_session_title("Office");
   click_window(1135, 16);  // titlebar watch button, 86px left of 控制中心
-  if (watch_toggles != 1 || stream->get_mouse_control_enabled()) {
+  if (watch_toggles != 1 || stream->get_mouse_control_enabled() ||
+      adapter.title != "Watch mode — Office") {
     std::cerr << "Titlebar watch button did not enter watch mode: toggles="
               << watch_toggles << " control=" << stream->get_mouse_control_enabled() << '\n';
     return 1;
@@ -227,7 +238,7 @@ int main() {
   }
   click_window(1135, 16);
   if (watch_toggles != 2 || !stream->get_mouse_control_enabled() ||
-      stream->get_viewing_transform().zoom != 1) {
+      stream->get_viewing_transform().zoom != 1 || adapter.title != "Office") {
     std::cerr << "Titlebar watch button did not return to control\n";
     return 1;
   }

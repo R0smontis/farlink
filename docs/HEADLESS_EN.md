@@ -54,13 +54,15 @@ Enter commands in that terminal while CrossDesk is running:
 | `settings` | Open the numbered settings menu; `back` returns |
 | `settings show` | Show settings without entering the menu |
 | `settings set KEY VALUE` | Change a setting directly |
-| `password` | Prompt for a new password; six ASCII letters or digits, or `cancel` |
+| `password` | Prompt for a new password of 6–64 printable ASCII characters. Spaces count. Avoid `@` and all-space passwords. Type `cancel` to abort |
 | `password Ab12Cd` | Submit a password directly (example only) |
 | `random` | Generate and submit a random password |
 | `help` | Print command help |
 | `quit` | Exit CrossDesk, preserving a reused desktop |
 
 The menu shares the GUI's `config.ini`. Each valid change is saved immediately; `cancel` discards the value being edited. Console status, menus, password messages and help follow the saved Chinese, English or Russian language setting. Command names remain the same.
+
+The ID password changes after the signaling server confirms it. Stock CrossDesk Server accepts six characters when setting a password. [Self-hosted setup for longer ID passwords](SELF_HOSTING_EN.md#long-id-passwords)
 
 H.264 automatically prefers hardware codecs, with software fallback when unavailable or initialization fails; AV1 uses software codecs. There is no separate hardware acceleration switch, and the legacy `hardware_video_codec` setting is removed automatically.
 

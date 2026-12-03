@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/credential_cache.h"
 #include "common/task_queue_lock_free.h"
 #include "config_center.h"
 #include "path_manager.h"
@@ -147,11 +148,9 @@ struct PlatformIntegrationState {
 
 struct UserSettingsState {
   char client_id_[10] = "";
-  char client_id_with_password_[17] = "";
-  char password_saved_[7] = "";
-  char self_hosted_id_[17] = "";
-  char self_hosted_user_id_[17] = "";
-  char connection_login_identity_[17] = "";
+  char client_id_with_password_[credential_cache::kIdentityCapacity] = "";
+  char self_hosted_id_[credential_cache::kIdentityCapacity] = "";
+  char connection_login_identity_[credential_cache::kIdentityCapacity] = "";
   int language_button_value_ = 0;
   int video_encode_format_button_value_ = 0;
   char signal_server_ip_[256] = "";
@@ -185,8 +184,7 @@ struct PasswordChangeState {
   bool password_change_recovery_ = false;
   std::chrono::steady_clock::time_point password_change_requested_at_;
   std::string pending_password_change_request_id_;
-  std::string pending_local_password_;
-  std::string password_change_error_;
+  bool password_change_six_only_ = false;
   bool credential_recovery_in_progress_ = false;
   bool credential_recovery_attempt_pending_ = false;
   CredentialRecoveryAction credential_recovery_action_ = CredentialRecoveryAction::Idle;

@@ -75,10 +75,18 @@ async function verifyClipboardQueue() {
     send: value => replies.push(JSON.parse(value)) };
   const read = new Promise(resolve => { releaseRead = resolve; });
   let readWait = read;
+  let currentData;
+  const pasteData = text => {
+    const types = new Set(['text/plain']), property = {};
+    return { getPrimaryText: () => text, hasMimeType: type => types.has(type),
+      addRecord: type => types.add(type), getProperty: () => property,
+      setProperty: value => Object.assign(property, value) };
+  };
   const board = {
-    hasDataType: () => true,
-    getData: async () => { order.push('read'); const text = clipboardText; await readWait; return { getPrimaryText: () => text }; },
-    setData: async data => { order.push(data); if (data === 'fail') throw Error('denied'); }
+    hasDataType: type => currentData ? currentData.hasMimeType(type) : type === 'text/plain',
+    getData: async () => { order.push('read'); const data = currentData ?? pasteData(clipboardText); await readWait; return data; },
+    setData: async data => { const text = data.getPrimaryText(); order.push(text); if (text === 'fail') throw Error('denied');
+      if (data.hasMimeType('application/x-farlink-private-clipboard')) currentData = data; }
   };
   vm.runInNewContext(ts.transpileModule(fs.readFileSync(process.argv[5], 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -86,7 +94,8 @@ async function verifyClipboardQueue() {
     if (name === 'libslint_desktop.so') return { default: native };
     if (name === './DesktopAccess') return { DesktopAccess: { requestClipboard: () => {} } };
     if (name === '@kit.BasicServicesKit') return { pasteboard: {
-      getSystemPasteboard: () => board, MIMETYPE_TEXT_PLAIN: 'text/plain', createData: (_, text) => text
+      getSystemPasteboard: () => board, MIMETYPE_TEXT_PLAIN: 'text/plain',
+      createData: (_, text) => pasteData(text), ShareOption: { LOCALDEVICE: 1 }
     } };
     if (name === '@kit.AbilityKit') return { abilityAccessCtrl: {
       GrantStatus: { PERMISSION_GRANTED: 0 }, createAtManager: () => ({
@@ -150,6 +159,15 @@ async function verifyClipboardQueue() {
   const afterRevocation = order.length;
   assert.equal((await query(15)).ok, false); assert.equal(order.length, afterRevocation);
   assert.equal(host.clipboardCache, '');
+  clipboardPermission = true; readWait = Promise.resolve();
+  pending = [{ op: 'clipboardWritePrivate', request: 16, text: ' Example passphrase! ' },
+    { op: 'clipboardHasPrivate', request: 17 }, { op: 'clipboardRead', request: 18 },
+    { op: 'clipboardPaste', request: 19 }];
+  host.poll(); await host.clipboardQueue;
+  assert.equal(currentData.getProperty().shareOption, 1);
+  assert.equal(replies.find(r => r.request === 17).ok, true);
+  assert.equal(replies.find(r => r.request === 18).text, '');
+  assert.equal(replies.find(r => r.request === 19).text, ' Example passphrase! ');
   host.terminating = true;
   const notifications = replies.length; host.clipboardChanged();
   assert.equal(replies.length, notifications); // Late callbacks after shutdown are ignored.

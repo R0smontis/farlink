@@ -13,6 +13,8 @@ import { display, window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { certificateManager } from '@kit.DeviceCertificateKit';
 
+const PRIVATE_CLIPBOARD_TYPE = 'application/x-farlink-private-clipboard';
+
 export interface DesktopEvent {
   op: string;
   displays?: DesktopDisplay[];
@@ -405,6 +407,11 @@ export class DesktopHost {
     // A Ctrl+V gesture grants one read. Background synchronization must never
     // consume that grant before the editor does. It requires READ_PASTEBOARD;
     // the explicit paste uses the system's normal gesture authorization.
+    if (event.op === 'clipboardHasPrivate') {
+      response.ok = board.hasDataType(PRIVATE_CLIPBOARD_TYPE);
+      DesktopHost.send(response);
+      return;
+    }
     if ((event.op === 'clipboardRead' || event.op === 'clipboardHas') &&
       abilityAccessCtrl.createAtManager().checkAccessTokenSync(DesktopHost.context.applicationInfo.accessTokenId,
         'ohos.permission.READ_PASTEBOARD') !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
@@ -417,7 +424,9 @@ export class DesktopHost {
       const revision = DesktopHost.clipboardRevision;
       const explicitPaste = event.op === 'clipboardPaste';
       if (explicitPaste || !DesktopHost.clipboardObserved || DesktopHost.clipboardCacheRevision !== revision) {
-        const text = board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN) ? (await board.getData()).getPrimaryText() : '';
+        const data = board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN) ? await board.getData() : undefined;
+        const text = !explicitPaste && data?.hasMimeType(PRIVATE_CLIPBOARD_TYPE)
+          ? '' : (data?.getPrimaryText() ?? '');
         if (!explicitPaste && abilityAccessCtrl.createAtManager().checkAccessTokenSync(
           DesktopHost.context.applicationInfo.accessTokenId, 'ohos.permission.READ_PASTEBOARD') !==
           abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
@@ -433,8 +442,15 @@ export class DesktopHost {
         }
       } else response.text = DesktopHost.clipboardCache;
     } else if (event.op === 'clipboardHas') response.ok = board.hasDataType(pasteboard.MIMETYPE_TEXT_PLAIN);
-    else if (event.op === 'clipboardWrite') {
-      await board.setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, event.text ?? ''));
+    else if (event.op === 'clipboardWrite' || event.op === 'clipboardWritePrivate') {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, event.text ?? '');
+      if (event.op === 'clipboardWritePrivate') {
+        data.addRecord(PRIVATE_CLIPBOARD_TYPE, new ArrayBuffer(1));
+        const property = data.getProperty();
+        property.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+        data.setProperty(property);
+      }
+      await board.setData(data);
       DesktopHost.clipboardChanged();
     } else if (event.op === 'keepScreenOn') {
       await DesktopHost.stage.getMainWindowSync().setWindowKeepScreenOn(event.active === true);

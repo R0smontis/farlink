@@ -27,6 +27,9 @@ class Clipboard {
   static std::string GetText();
 
   static bool SetText(const std::string& text);
+  // A user-initiated copy that must stay out of Farlink clipboard sharing.
+  static bool SetPrivateText(const char* text, void* native_window);
+  static bool HasPrivateText();
 
   static bool HasText();
 

@@ -53,6 +53,11 @@ class RemoteInputDispatcher {
   Result Push(const std::string& id, const RemoteAction& action,
               Completion completion = {});
   void Disconnect(const std::string& id);
+  // Local consent pauses every controller. Queued edges are discarded and
+  // held keys/buttons released before the prompt becomes interactive.
+  void SetPaused(bool paused);
+  bool InputPaused();
+  bool PauseDrained();
 
   // Scheduled recovery is not idle work. Check HasPendingReleases() as well,
   // or Stop() before destroying the devices used by callbacks.
@@ -191,6 +196,7 @@ class RemoteInputDispatcher {
   std::unordered_map<std::string, LogState> logs_;
   bool last_was_retry_ = false;
   bool stopping_ = false;
+  bool paused_ = false;
   bool executing_ = false;
   std::once_flag stop_once_;
   std::thread worker_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <openssl/rand.h>
 #include <stdexcept>
@@ -92,61 +93,79 @@ std::string Unhex(const std::string& text) {
     bytes += static_cast<char>((nibble(text[i]) << 4) | nibble(text[i + 1]));
   return bytes;
 }
-credential_cache::CacheV3 ValidateCache(const std::string& bytes) {
-  Require(bytes.size() == sizeof(credential_cache::CacheV3), "Missing valid v3 identity cache");
-  credential_cache::CacheV3 cache{};
+credential_cache::CacheV4 DecodeCache(const std::string& bytes) {
+  if (bytes.size() == sizeof(credential_cache::CacheV3)) {
+    credential_cache::CacheV3 legacy{};
+    std::memcpy(&legacy, bytes.data(), sizeof(legacy));
+    Require(credential_cache::Valid(legacy), "Invalid legacy identity cache checksum");
+    auto cache = credential_cache::Upgrade(legacy);
+    credential_cache::Seal(cache);
+    return cache;
+  }
+  Require(bytes.size() == sizeof(credential_cache::CacheV4), "Missing valid identity cache");
+  credential_cache::CacheV4 cache{};
   std::memcpy(&cache, bytes.data(), sizeof(cache));
   Require(credential_cache::Valid(cache), "Invalid identity cache checksum");
-  const auto valid = [](const char* identity) {
-    if (!identity[0]) return true;
-    if (identity[16] || identity[9] != '@') return false;
-    for (int i = 0; i < 9; ++i) if (identity[i] < '0' || identity[i] > '9') return false;
-    for (int i = 10; i < 16; ++i) if (!identity[i]) return false;
-    return true;
+  return cache;
+}
+
+credential_cache::CacheV4 ValidateCache(const std::string& bytes) {
+  auto cache = DecodeCache(bytes);
+  const auto valid = [](const auto& identity) {
+    const auto* end = std::find(std::begin(identity), std::end(identity), '\0');
+    return end != std::end(identity) && (end == identity ||
+        credential_cache::ValidIdentity(std::string_view(identity, end - identity)));
   };
-  Require(valid(cache.base.client_id_with_password) && valid(cache.base.self_hosted_id) &&
+  Require(valid(cache.client_id_with_password) && valid(cache.self_hosted_id) &&
       valid(cache.pending_identity) &&
-      (cache.base.client_id_with_password[0] || cache.base.self_hosted_id[0]),
+      (cache.client_id_with_password[0] || cache.self_hosted_id[0]),
       "Connect once to obtain a device ID before enabling unattended startup");
   return cache;
 }
 void PreserveLocalCipher(const std::filesystem::path& directory,
-                         credential_cache::CacheV3& destination, bool gui) {
+                         credential_cache::CacheV4& destination, bool gui) {
   bool existing = false;
-  for (const char* name : {"secure_cache_v3.enc", "secure_cache_v2.enc", "secure_cache.enc"}) {
+  for (const char* name : {credential_cache::kCacheName,
+                          "secure_cache_v3.enc", "secure_cache_v2.enc", "secure_cache.enc"}) {
     const auto path = directory / name;
     if (!std::filesystem::exists(path)) continue;
     existing = true;
     const auto bytes = Read(path);
+    if (std::strcmp(name, credential_cache::kCacheName) == 0) {
+      const auto local = DecodeCache(bytes);
+      std::memcpy(destination.key, local.key, sizeof(local.key));
+      std::memcpy(destination.iv, local.iv, sizeof(local.iv));
+      return;
+    }
     if (std::strcmp(name, "secure_cache_v3.enc") == 0 &&
         bytes.size() == sizeof(credential_cache::CacheV3)) {
       credential_cache::CacheV3 local{};
       std::memcpy(&local, bytes.data(), sizeof(local));
       if (!credential_cache::Valid(local)) continue;
-      std::memcpy(destination.base.key, local.base.key, sizeof(local.base.key));
-      std::memcpy(destination.base.iv, local.base.iv, sizeof(local.base.iv));
+      std::memcpy(destination.key, local.base.key, sizeof(local.base.key));
+      std::memcpy(destination.iv, local.base.iv, sizeof(local.base.iv));
       return;
     }
     if (std::strcmp(name, "secure_cache_v2.enc") == 0 &&
         bytes.size() == sizeof(credential_cache::CacheV2)) {
       credential_cache::CacheV2 local{};
       std::memcpy(&local, bytes.data(), sizeof(local));
-      std::memcpy(destination.base.key, local.key, sizeof(local.key));
-      std::memcpy(destination.base.iv, local.iv, sizeof(local.iv));
+      std::memcpy(destination.key, local.key, sizeof(local.key));
+      std::memcpy(destination.iv, local.iv, sizeof(local.iv));
       return;
     }
     if (std::strcmp(name, "secure_cache.enc") == 0 &&
         bytes.size() == sizeof(credential_cache::CacheV1)) {
       credential_cache::CacheV1 local{};
       std::memcpy(&local, bytes.data(), sizeof(local));
-      std::memcpy(destination.base.key, local.key, sizeof(local.key));
-      std::memcpy(destination.base.iv, local.iv, sizeof(local.iv));
+      std::memcpy(destination.key, local.key, sizeof(local.key));
+      std::memcpy(destination.iv, local.iv, sizeof(local.iv));
       return;
     }
   }
   Require(!gui || !existing, "Cannot preserve this user's saved-connection encryption keys");
-  Require(RAND_bytes(destination.base.key, sizeof(destination.base.key)) == 1 &&
-          RAND_bytes(destination.base.iv, sizeof(destination.base.iv)) == 1,
+  Require(RAND_bytes(destination.key, sizeof(destination.key)) == 1 &&
+          RAND_bytes(destination.iv, sizeof(destination.iv)) == 1,
           "Cannot create local cache encryption keys");
 }
 void ValidateTrustedDevices(const Json& devices) {
@@ -166,12 +185,16 @@ void ValidateTrustedDevices(const Json& devices) {
     }
   }
 }
+const Json& SnapshotCache(const Json& data) {
+  return data.at(data.at("version") == 2 ? "cache_v4" : "cache_v3");
+}
+
 Json Snapshot() {
   Require(PrepareUnattendedDirectory(false), "Machine identity directory is not private");
   auto data = Document(UnattendedDataPath() / kSnapshot);
-  Require(data.at("version") == 1 && data.at("host_config").is_string(),
-          "Unsupported shared identity version");
-  ValidateCache(Unhex(data.at("cache_v3").get<std::string>()));
+  Require((data.at("version") == 1 || data.at("version") == 2) &&
+          data.at("host_config").is_string(), "Unsupported shared identity version");
+  ValidateCache(Unhex(SnapshotCache(data).get<std::string>()));
   Require(Unhex(data.at("trust_private_key").get<std::string>()).size() == 32,
           "Invalid shared device identity key");
   ValidateTrustedDevices(data.at("trusted_devices"));
@@ -277,21 +300,17 @@ void SharedHostIdentity::Import() {
   Require(identity.is_object() && identity.value("version", 0) == 1,
           "Invalid existing device identity store");
   identity["trust_private_key"] = data.at("trust_private_key");
-  const auto bytes = Unhex(data.at("cache_v3").get<std::string>());
-  credential_cache::CacheV3 cache{};
-  std::memcpy(&cache, bytes.data(), sizeof(cache));
+  auto cache = ValidateCache(Unhex(SnapshotCache(data).get<std::string>()));
   // These keys encrypt local thumbnails/recent credentials, not the device
   // identity. Sharing them would make another user's saved history unreadable.
   PreserveLocalCipher(cache_, cache, gui_);
-  cache.checksum = credential_cache::Checksum(&cache, offsetof(credential_cache::CacheV3, checksum));
+  credential_cache::Seal(cache);
   // Validate everything before replacing any user identity data. Both stores
   // stay private to this process's user; their DACLs are never relaxed.
   private_file::Write(trusted_ / "identity.json", identity.dump());
   private_file::Write(trusted_ / "devices.json", data.at("trusted_devices").dump());
-  private_file::Write(cache_ / "secure_cache_v3.enc",
+  private_file::Write(cache_ / credential_cache::kCacheName,
                       std::string(reinterpret_cast<const char*>(&cache), sizeof(cache)));
-  private_file::Write(cache_ / "secure_cache_v2.enc",
-                      std::string(reinterpret_cast<const char*>(&cache.base), sizeof(cache.base)));
   host_config_ = data.at("host_config").get<std::string>();
 }
 
@@ -300,10 +319,11 @@ bool SharedHostIdentity::Publish(const std::string& host_config, std::string& er
   error.clear();
   try {
     Require(!gui_ && lease_ != INVALID_HANDLE_VALUE, "Machine identity lease is unavailable");
-    auto cache = ValidateCache(Read(cache_ / "secure_cache_v3.enc"));
-    std::memset(cache.base.key, 0, sizeof(cache.base.key));
-    std::memset(cache.base.iv, 0, sizeof(cache.base.iv));
-    cache.checksum = credential_cache::Checksum(&cache, offsetof(credential_cache::CacheV3, checksum));
+    const auto path = cache_ / credential_cache::kCacheName;
+    auto cache = ValidateCache(Read(std::filesystem::exists(path) ? path : cache_ / "secure_cache_v3.enc"));
+    std::memset(cache.key, 0, sizeof(cache.key));
+    std::memset(cache.iv, 0, sizeof(cache.iv));
+    credential_cache::Seal(cache);
     const std::string identity_cache(reinterpret_cast<const char*>(&cache), sizeof(cache));
     // CLI setup can publish an installation that has not run GUI migration yet.
     const auto identity = PrivateDocument(
@@ -315,7 +335,7 @@ bool SharedHostIdentity::Publish(const std::string& host_config, std::string& er
     ValidateTrustedDevices(devices);
     const auto& configuration = host_config.empty() ? host_config_ : host_config;
     Require(!configuration.empty(), "Shared host configuration is missing");
-    Json snapshot{{"version", 1}, {"cache_v3", Hex(identity_cache)}, {"trust_private_key", key},
+    Json snapshot{{"version", 2}, {"cache_v4", Hex(identity_cache)}, {"trust_private_key", key},
                   {"trusted_devices", devices}, {"host_config", configuration}};
     const auto contents = snapshot.dump();
     Require(contents.size() <= 256 * 1024, "Shared identity is too large");

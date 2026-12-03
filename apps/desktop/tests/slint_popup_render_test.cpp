@@ -8,6 +8,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 using namespace std::chrono_literals;
 
@@ -157,6 +158,99 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   screen.Click(900, top + 300);
   return Check(remote_presses == 1 && remote_releases == 1,
                "Closing local menus must restore remote input");
+}
+
+bool VerifyPointerRelease(RenderTestPlatform& platform) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& screen = *platform.adapter;
+  auto& window = stream->window();
+  window.set_size(slint::LogicalSize({1280, 720}));
+  stream->set_cursor_mode_supported(false);
+  stream->set_pointer_release_available(true);
+  stream->on_release_pointer([&] { stream->set_pointer_released(true); });
+  int presses = 0, releases = 0, moves = 0, wheels = 0;
+  stream->on_pointer_input([&](auto, auto kind, float, float) {
+    if (kind == slint::PointerEventKind::Down) ++presses;
+    if (kind == slint::PointerEventKind::Up) ++releases;
+    if (kind == slint::PointerEventKind::Move) ++moves;
+  });
+  stream->on_scroll_input([&](float, float, float, float) { ++wheels; });
+  stream->show();
+  const float top = stream->get_video_area_top();
+  const slint::LogicalPosition video({650, top + 320});
+  const auto pointer_sample = [&] { return screen.Region(700, int(top) + 300, 18, 21); };
+  const auto show_adjusted_pointer = [&] {
+    window.dispatch_pointer_move_event(video);
+    auto& cursor = stream->global<crossdesk::ui::RemoteCursor>();
+    cursor.set_adjusted_x(700);
+    cursor.set_adjusted_y(300);
+    screen.Settle(2);
+  };
+  screen.Settle(2);
+  const auto clear_pixels = pointer_sample();
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    show_adjusted_pointer();
+    if (!Check(pointer_sample() != clear_pixels, "Controlled video must draw the adjusted cursor"))
+      return false;
+    stream->set_window_active(false);
+    screen.Settle(2);
+    stream->set_window_active(true);
+    screen.Settle(2);
+    if (!Check(pointer_sample() == clear_pixels, "Refocus must discard the previous cursor position"))
+      return false;
+  }
+
+  const auto click_release_row = [&] {
+    stream->invoke_toggle_control_center_at(1280);
+    window.dispatch_pointer_move_event(slint::LogicalPosition({1100, top + 203}));
+    screen.Settle(2);
+    screen.Click(730, top + 262);
+  };
+  click_release_row();
+  if (!Check(stream->get_pointer_released() && !stream->get_control_center_open(),
+             "Ordinary Windows control must offer release in the peripherals menu")) return false;
+  const int previous_moves = moves;
+  window.dispatch_pointer_move_event(video);
+  window.dispatch_pointer_scroll_event(video, 0, 120);
+  window.dispatch_pointer_release_event(video, slint::PointerEventButton::Left);
+  screen.Settle(2);
+  if (!Check(stream->get_pointer_released(), "The old button release must not resume control"))
+    return false;
+  screen.Click(video.x, video.y);
+  if (!Check(!stream->get_pointer_released(), "Clicking the video must resume pointer control"))
+    return false;
+  if (moves != previous_moves || presses != 0 || releases != 0 || wheels != 0) {
+    std::cerr << "Released pointer sent input. New moves=" << (moves - previous_moves)
+              << ", presses=" << presses << ", releases=" << releases << ", wheels=" << wheels << '\n';
+    return false;
+  }
+  stream->set_refreshing_pointer_cursor(true);
+  window.dispatch_pointer_move_event(video);
+  stream->set_refreshing_pointer_cursor(false);
+  if (!Check(moves == previous_moves, "Refreshing the cursor must not move the remote mouse")) return false;
+  screen.Click(video.x, video.y);
+  if (!Check(presses == 1 && releases == 1, "The next click must reach the peer")) return false;
+
+  stream->set_pointer_released(true);
+  window.dispatch_pointer_press_event(video, slint::PointerEventButton::Left);
+  stream->set_window_active(false);
+  screen.Settle(2);
+  stream->set_window_active(true);
+  window.dispatch_pointer_release_event(video, slint::PointerEventButton::Left);
+  screen.Settle(2);
+  if (!Check(stream->get_pointer_released(), "A click interrupted by focus loss must stay local"))
+    return false;
+  click_release_row();
+  if (!Check(!stream->get_pointer_released() && !stream->get_control_center_open() &&
+                 presses == 1 && releases == 1,
+             "The Control Mouse menu action must resume control without clicking the peer")) return false;
+
+  stream->set_pointer_released(true);
+  stream->set_mouse_control_enabled(false);
+  screen.Settle(2);
+  screen.Click(video.x, video.y);
+  return Check(presses == 1 && releases == 1 && !stream->get_pointer_released(),
+               "Watch mode clears the release state and rejects clicks");
 }
 
 bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
@@ -411,17 +505,53 @@ bool VerifyCompactStreamMenu(RenderTestPlatform& platform) {
   return Check(disconnects == 1 && !stream->get_control_center_open() && remote_scrolls == 0,
                "The final Control Center action must remain reachable at minimum window height");
 }
+
+bool VerifyPasswordCopy(RenderTestPlatform& platform) {
+  auto main = CreateMainWindow();
+  auto& screen = *platform.adapter;
+  const float width = main->get_minimum_window_width();
+  main->window().set_size(slint::LogicalSize({width, main->get_minimum_window_height()}));
+  main->show();
+  std::vector<bool> modes;
+  main->on_copy_local_password([&](bool lan) { modes.push_back(lan); return true; });
+  const float copy_x = width / 2 - 150;
+  screen.Click(copy_x, 216);
+  if (!Check(modes.empty(), "An unavailable password must not copy")) return false;
+
+  main->set_local_password("Long ID password!");
+  main->set_password_visible(false);
+  screen.Settle(2);
+  const auto before = screen.Region(int(width / 2) - 120, 238, 240, 42);
+  if (!Check(modes.empty(), "Changing password or visibility must not copy")) return false;
+  screen.Click(copy_x, 216);
+  if (!Check(modes == std::vector<bool>{false} &&
+                 before != screen.Region(int(width / 2) - 120, 238, 240, 42),
+             "Copy must work while masked and visibly acknowledge success")) return false;
+
+  main->set_lan_new_password("A distinct LAN password!");
+  main->set_lan_mode(true);
+  screen.Click(width / 2 - 114, 216);  // Hide the LAN password.
+  screen.Click(copy_x, 216);
+  return Check(modes == std::vector<bool>{false, true},
+               "Copy must select the active credential and ignore the visibility button");
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   auto platform = std::make_unique<RenderTestPlatform>();
   auto* backend = platform.get();
   slint::platform::set_platform(std::move(platform));
+  if (argc == 2 && std::string_view(argv[1]) == "--pointer-release")
+    return VerifyPointerRelease(*backend) ? 0 : 7;
+  if (argc == 2 && std::string_view(argv[1]) == "--password-copy")
+    return VerifyPasswordCopy(*backend) ? 0 : 8;
   if (!VerifyStreamPopups(*backend)) return 1;
   if (!VerifyWorkbenchPopups(*backend)) return 2;
   if (!VerifyGalleryPopups(*backend)) return 3;
   if (!VerifyServerPanel(*backend)) return 4;
   if (!VerifyAutostartSettings(*backend)) return 5;
   if (!VerifyCompactStreamMenu(*backend)) return 6;
+  if (!VerifyPointerRelease(*backend)) return 7;
+  if (!VerifyPasswordCopy(*backend)) return 8;
   std::cout << "Slint popup rendering and local input passed.\n";
 }

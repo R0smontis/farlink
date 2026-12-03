@@ -47,10 +47,10 @@ void ClipboardController::Initialize() {
   local_files_ = false;
   deferred_file_session_.reset();
 
-  char *clipboard_text = SDL_GetClipboardText();
-  if (clipboard_text) {
-    last_text_.assign(clipboard_text);
-    SDL_free(clipboard_text);
+  if (!Clipboard::HasPrivateText()) {
+    char* text = SDL_GetClipboardText();
+    if (text && !Clipboard::HasPrivateText()) last_text_.assign(text);
+    SDL_free(text);
   }
 
   events_enabled_.store(true, std::memory_order_release);
@@ -239,6 +239,17 @@ void ClipboardController::QueueRemoteText(const char* data, size_t size,
   }
 }
 
+bool ClipboardController::CopyPrivateText(const char* text, void* native_window) {
+  if (!*text) return false;
+  ClearFileOffer();
+  if (!Clipboard::SetPrivateText(text, native_window)) return false;
+  last_text_.clear();
+  deferred_local_session_.reset();
+  last_image_hash_ = 0;
+  ++clipboard_revision_;
+  return true;
+}
+
 bool ClipboardController::QueueRead(std::function<void(std::optional<std::string>)> complete) {
   {
     std::lock_guard lock(pending_mutex_);
@@ -264,8 +275,9 @@ void ClipboardController::ApplyPendingRemoteText() {
     reads.swap(pending_reads_);
   }
   if (!reads.empty()) {
-    char* value = SDL_GetClipboardText();
-    const std::optional<std::string> text = value ? std::optional<std::string>{value} : std::nullopt;
+    char* value = Clipboard::HasPrivateText() ? nullptr : SDL_GetClipboardText();
+    const std::optional<std::string> text = value && !Clipboard::HasPrivateText()
+        ? std::optional<std::string>{value} : std::nullopt;
     SDL_free(value);
     for (auto& complete : reads) complete(text);
   }
@@ -329,6 +341,7 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   if (!events_enabled_.load(std::memory_order_acquire)) {
     return;
   }
+  if (Clipboard::HasPrivateText()) return;
 #ifndef __OHOS__
   if (file_offer_) {
     if (Clipboard::OwnsFileOffer(file_offer_->offer)) return;
@@ -401,6 +414,10 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   char *clipboard_text = SDL_GetClipboardText();
   if (!clipboard_text) {
     LOG_WARN("Failed to read local clipboard text: {}", SDL_GetError());
+    return;
+  }
+  if (Clipboard::HasPrivateText()) {
+    SDL_free(clipboard_text);
     return;
   }
 

@@ -11,22 +11,13 @@
 #include <cstring>
 #include <iostream>
 
+#include "common/access_password.h"
 #include "rd_log.h"
 #include "config_center.h"
 #include "localization.h"
 #include "spdlog/sinks/rotating_file_sink.h"
 
 namespace crossdesk {
-namespace {
-bool ValidPassword(const std::string& password) {
-  if (password.size() != 6) return false;
-  for (unsigned char c : password) {
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9'))) return false;
-  }
-  return true;
-}
-}  // namespace
 
 HeadlessConsole& HeadlessConsole::Instance() {
   static HeadlessConsole console;
@@ -129,7 +120,7 @@ void HeadlessConsole::SetIdentity(const std::string& identity) {
   // Credentials are rendered to a terminal, never interpreted as terminal
   // escape sequences and never forwarded to the diagnostic log.
   if (id.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_") !=
-          std::string::npos || (!password.empty() && !ValidPassword(password))) return;
+          std::string::npos || (!password.empty() && !access_password::Valid(password))) return;
   std::lock_guard<std::mutex> lock(identity_mutex_);
   id_ = id;
   password_ = password;
@@ -273,7 +264,7 @@ void HeadlessConsole::Command(
     waiting_password_ = false;
     if (line.empty() || line == "cancel") {
       NotifyKey("console_cancelled");
-    } else if (!ValidPassword(line)) {
+    } else if (!access_password::Valid(line)) {
       NotifyKey("console_password_invalid");
     } else {
       password(line);
@@ -292,7 +283,7 @@ void HeadlessConsole::Command(
   } else if (line.compare(0, 9, "password ") == 0 ||
              line.compare(0, 7, "passwd ") == 0) {
     const std::string value = line.substr(line.find(' ') + 1);
-    if (!ValidPassword(value)) {
+    if (!access_password::Valid(value)) {
       NotifyKey("console_password_invalid");
     } else if (!connected) {
       NotifyKey("console_password_offline");

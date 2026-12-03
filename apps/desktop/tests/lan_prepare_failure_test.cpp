@@ -87,6 +87,7 @@ int main() {
   std::string host_error;
   std::string controller_error;
   std::atomic<bool> host_prepared{false};
+  const std::string password = " ABC123 " + std::string(55, '!') + " ";
   std::atomic<bool> controller_prepared{false};
 
   lan::SessionManager::Hooks host_hooks;
@@ -131,7 +132,7 @@ int main() {
       std::cerr << "host password reset did not finish\n";
       return 1;
     }
-    host.SetPassword("ABC123");
+    host.SetPassword(password);
     if (!WaitFor([&] { host.Tick(); return !host.password_pending(); }, 10s)) {
       std::cerr << "host password change did not finish\n";
       return 1;
@@ -143,7 +144,7 @@ int main() {
       return 1;
     }
 
-    controller.Connect(address, port, "ABC123", "");
+    controller.Connect(address, port, password, "");
     const auto deadline = std::chrono::steady_clock::now() + 12s;
     while (std::chrono::steady_clock::now() < deadline &&
            controller_error.empty()) {

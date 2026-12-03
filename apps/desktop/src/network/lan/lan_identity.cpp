@@ -1,4 +1,5 @@
 #include "lan_identity.h"
+#include "common/access_password.h"
 #include "private_file.h"
 
 #include <openssl/crypto.h>
@@ -97,7 +98,8 @@ nlohmann::json EncryptPassword(const std::string& password,
   const auto nonce = Unhex(RandomHex(12), 12);
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> cipher(
       EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-  std::array<unsigned char, 32> data{}, tag{};
+  std::array<unsigned char, access_password::kMaxLength + EVP_MAX_BLOCK_LENGTH> data{};
+  std::array<unsigned char, 16> tag{};
   int size = 0, tail = 0;
   Require(
       cipher &&
@@ -130,9 +132,14 @@ std::string DecryptPassword(const nlohmann::json& record,
   Require(record.at("version") == 1 && record.at("algorithm") == "aes-256-gcm",
           "Invalid saved LAN password");
   const auto nonce = Unhex(record.at("nonce"), 12);
-  const auto data = Unhex(record.at("data"), 6);
+  const auto& encoded = record.at("data").get_ref<const std::string&>();
+  Require(encoded.size() >= 2 * access_password::kMinLength &&
+              encoded.size() <= 2 * access_password::kMaxLength &&
+              encoded.size() % 2 == 0,
+          "Invalid saved LAN password");
+  const auto data = Unhex(encoded, encoded.size() / 2);
   auto tag = Unhex(record.at("tag"), 16);
-  Secret plain{std::string(32, '\0')};
+  Secret plain{std::string(data.size() + EVP_MAX_BLOCK_LENGTH, '\0')};
   std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> cipher(
       EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
   int size = 0, tail = 0;
@@ -156,11 +163,11 @@ std::string DecryptPassword(const nlohmann::json& record,
                   cipher.get(),
                   reinterpret_cast<unsigned char*>(plain.value.data()) + size,
                   &tail) == 1 &&
-              size + tail == 6,
+              static_cast<size_t>(size + tail) == data.size(),
           "Cannot read saved LAN password");
-  auto password = plain.value.substr(0, 6);
-  Require(ValidPassword(password), "Invalid saved LAN password");
-  return password;
+  plain.value.resize(data.size());
+  Require(ValidPassword(plain.value), "Invalid saved LAN password");
+  return std::move(plain.value);
 }
 void CreateCertificate(const std::filesystem::path& key_path,
                        const std::filesystem::path& cert_path) {
@@ -364,10 +371,7 @@ std::string RandomHex(size_t bytes) {
   return Hex(data.data(), bytes);
 }
 bool ValidPassword(const std::string& password) {
-  return password.size() == 6 &&
-         password.find_first_not_of(
-             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy"
-             "z") == std::string::npos;
+  return access_password::Valid(password);
 }
 bool VerifyLanCertificate(X509* cert) {
   if (!cert || !X509_get0_pubkey(cert)) return false;
@@ -484,7 +488,7 @@ std::pair<std::string, nlohmann::json> Identity::GeneratePassword() {
   // regenerating all-numeric results. Existing numeric passwords remain valid.
   do {
     password.clear();
-    while (password.size() < 6) {
+    while (password.size() < access_password::kGeneratedLength) {
       unsigned char byte = 0;
       Require(RAND_bytes(&byte, 1) == 1, "Cannot generate LAN password");
       if (byte < unbiased_limit) password += alphabet[byte % alphabet.size()];
@@ -494,8 +498,7 @@ std::pair<std::string, nlohmann::json> Identity::GeneratePassword() {
 }
 void Identity::SetPassword(const std::string& password,
                            const nlohmann::json& verifier) {
-  Require(ValidPassword(password),
-          "LAN password must contain exactly 6 ASCII letters or digits");
+  Require(ValidPassword(password), "InvalidAccessPasswordFormat");
   Require(CurrentVerifier(verifier), "Invalid LAN password verifier");
   Secret key{PasswordKey(directory_, !state_.contains("password"))};
   auto next = state_;
@@ -515,8 +518,7 @@ std::string Identity::ReadPassword() const {
       "crossdesk.lan.password.v1:" + id_ + ":" + verifier().dump());
 }
 nlohmann::json Identity::RegisterPassword(const std::string& password) {
-  Require(ValidPassword(password),
-          "LAN password must contain exactly 6 ASCII letters or digits");
+  Require(ValidPassword(password), "InvalidAccessPasswordFormat");
   const auto record = DevicePassword::Hash(password);
   Require(record.has_value(), "Cannot derive LAN password verifier");
   return {{"version", 3}, {"salt", record->salt}, {"hash", record->hash}};

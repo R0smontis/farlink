@@ -6,6 +6,7 @@
 #include <SDL3/SDL_clipboard.h>
 
 #include <chrono>
+#include <cstring>
 #include <climits>
 #include <memory>
 #include <string>
@@ -160,12 +161,34 @@ namespace {
 // the same conservative one Windows uses: an image is primary only when no
 // text representation is offered. Compile-checked, untested on macOS.
 constexpr char kImagePngMime[] = "image/png";
+constexpr char kPrivateTextMime[] = "application/x-farlink-private-clipboard";
 
 bool ClipboardHasImageMime() {
   return SDL_HasClipboardData(kImagePngMime);
 }
 
 }  // namespace
+
+bool Clipboard::SetPrivateText(const char* text, void*) {
+  static const char* const types[] = {
+      "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", kPrivateTextMime};
+  auto* value = SDL_strdup(text);
+  if (!value) return false;
+  return SDL_SetClipboardData(
+      [](void* data, const char* type, size_t* size) -> const void* {
+        if (!type) return nullptr;
+        if (std::strcmp(type, kPrivateTextMime) == 0) {
+          *size = 1;
+          return "1";
+        }
+        *size = std::strlen(static_cast<const char*>(data));
+        return data;
+      }, SDL_free, value, types, sizeof(types) / sizeof(types[0]));
+}
+
+bool Clipboard::HasPrivateText() {
+  return SDL_HasClipboardData(kPrivateTextMime);
+}
 
 bool Clipboard::HasImage() {
   if (!ClipboardHasImageMime()) return false;

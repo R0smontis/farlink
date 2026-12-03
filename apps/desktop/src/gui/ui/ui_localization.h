@@ -107,6 +107,8 @@ inline int ApplyMainWindowStrings(
   strings.set_refresh_password(Text(localization::refresh_password[language]));
   strings.set_copied(
       Text(localization::local_id_copied_to_clipboard[language]));
+  strings.set_copy_password(Text(localization::Literal("复制密码", language)));
+  strings.set_password_copied(Text(localization::Literal("密码已复制到剪贴板", language)));
   strings.set_connect(Text(localization::connect[language]));
   strings.set_settings(Text(localization::settings[language]));
   strings.set_about(Text(localization::about[language]));
@@ -144,6 +146,10 @@ inline int ApplyMainWindowStrings(
   };
   strings.set_advanced(label("高级设置"));
   strings.set_automatic_update_checks(label("启动时检查更新"));
+  strings.set_preferences_file(label("设置文件"));
+  strings.set_import_preferences(label("导入设置"));
+  strings.set_export_preferences(label("导出设置"));
+  strings.set_preferences_file_scope(label("导入会替换已保存的可迁移设置。设备身份、连接与系统设置保留在本机。"));
   strings.set_check_for_updates(label("检查更新"));
   strings.set_update_available(label("新版本可用"));
   strings.set_open_release_page(label("打开发布页面"));
@@ -253,6 +259,7 @@ inline int ApplyStreamWindowStrings(
   strings.set_window_maximize(Text(localization::window_maximize[language]));
   strings.set_window_restore(Text(localization::window_restore[language]));
   strings.set_window_close(Text(localization::window_close[language]));
+  strings.set_watch_mode(Text(localization::Literal("观看模式", language)));
   strings.set_select_display(Text(localization::select_display[language]));
   strings.set_send_shortcut(Text(localization::send_shortcut[language]));
   strings.set_privacy_unlocked_title(Text(localization::privacy_unlocked_title[language]));
@@ -289,6 +296,8 @@ inline int ApplyStreamWindowStrings(
   strings.set_bitrate(Text(localization::video_bitrate[language]));
   strings.set_host_mute(Text(localization::host_mute[language]));
   strings.set_bitrate_auto(Text(localization::Literal("自动", language)));
+  strings.set_bitrate_tier_reorder(Text(localization::Literal("拖动或按上下键排序", language)));
+  strings.set_bitrate_tier_save_failed(Text(localization::Literal("保存失败，请重试", language)));
   strings.set_audio(Text(localization::audio_capture[language]));
   strings.set_mute(Text(localization::mute[language]));
   strings.set_select_file(Text(localization::select_file[language]));
@@ -304,6 +313,14 @@ inline int ApplyStreamWindowStrings(
   strings.set_disconnect_description(
       Text(localization::stream_disconnect_description[language]));
   strings.set_cancel(Text(localization::cancel[language]));
+  strings.set_settings_sync(Text(localization::Literal("设置同步", language)));
+  strings.set_settings_sync_description(Text(localization::Literal(
+      "仅同步通用设置。每次操作都需要在对端确认。", language)));
+  strings.set_settings_sync_push(Text(localization::Literal("将本机设置发送到对端", language)));
+  strings.set_settings_sync_pull(Text(localization::Literal("从对端导入设置", language)));
+  strings.set_settings_sync_waiting(Text(localization::Literal("正在等待对端确认…", language)));
+  strings.set_settings_sync_unavailable(Text(localization::Literal("当前连接无法同步设置。", language)));
+  strings.set_settings_sync_close(Text(localization::Literal("关闭", language)));
   strings.set_file_transfer(
       Text(localization::file_transfer_progress[language]));
   strings.set_expand_control(Text(localization::expand_control_bar[language]));

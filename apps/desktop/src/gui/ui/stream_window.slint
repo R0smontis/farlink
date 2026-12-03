@@ -39,6 +39,7 @@ export global StreamStrings {
     in-out property <string> window-restore: "Restore window";
     in-out property <string> window-close: "Close window";
     in-out property <string> settings: "Settings";
+    in-out property <string> watch-mode: "Watch mode";
     in-out property <string> mouse-sensitivity: "Pointer sensitivity";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
     in-out property <string> remote-resolution: "Resolution";
@@ -55,6 +56,8 @@ export global StreamStrings {
     in-out property <string> priority-balanced: "Balanced";
     in-out property <string> bitrate: "Bitrate";
     in-out property <string> bitrate-auto: "Auto";
+    in-out property <string> bitrate-tier-reorder: "拖动或按上下键排序";
+    in-out property <string> bitrate-tier-save-failed: "保存失败，请重试";
     in-out property <string> host-mute: "Host mute";
 
     in-out property <string> select-display: "Select Display";
@@ -80,6 +83,13 @@ export global StreamStrings {
     in-out property <string> confirm-disconnect: "Disconnect this session?";
     in-out property <string> disconnect-description: "The current remote session will end.";
     in-out property <string> cancel: "Cancel";
+    in-out property <string> settings-sync: "Sync settings";
+    in-out property <string> settings-sync-description: "Copy general preferences. The other device must approve each request.";
+    in-out property <string> settings-sync-push: "Send settings to remote device";
+    in-out property <string> settings-sync-pull: "Import settings from remote device";
+    in-out property <string> settings-sync-waiting: "Waiting for confirmation on the remote device…";
+    in-out property <string> settings-sync-unavailable: "Settings sync is unavailable for this connection.";
+    in-out property <string> settings-sync-close: "Close";
     in-out property <string> file-transfer: "File Transfer Progress";
     in-out property <string> expand-control: "Expand Control Bar";
     in-out property <string> collapse-control: "Collapse Control Bar";
@@ -430,7 +440,8 @@ component CcPrimaryMenuContent inherits ScrollView {
 
 export component StreamWindow inherits Window {
     in property <string> session-title: "Farlink";
-    title: root.session-title;
+    title: root.mouse-control-enabled && !root.watch-mode-locked ? root.session-title
+        : StreamStrings.watch-mode + " — " + root.session-title;
     icon: @image-url("../../../resources/linux/farlink_256x256.png");
     preferred-width: 1280px;
     preferred-height: 720px + (root.custom-titlebar ? 32px : 0px);
@@ -485,8 +496,23 @@ export component StreamWindow inherits Window {
     }
     in property <bool> privacy-unlock-visible: false;
     in property <bool> privacy-can-lock: false;
+    in-out property <bool> settings-sync-open: false;
+    in property <bool> settings-sync-pending: false;
+    in property <bool> settings-sync-available: false;
+    in property <string> settings-sync-feedback: "";
+    in property <bool> settings-sync-connected: false;
+    changed settings-sync-feedback => {
+        sync-feedback-timer.running = root.settings-sync-feedback != "";
+        if sync-feedback-timer.running { sync-feedback-timer.restart(); }
+    }
+    sync-feedback-timer := Timer {
+        interval: 6s;
+        running: false;
+        triggered => { self.running = false; }
+    }
+    callback begin-settings-sync(bool);
     out property <bool> modal-visible: root.privacy-unlock-visible
-        || root.bitrate-editor-open || root.network-settings-open;
+        || root.bitrate-editor-open || root.network-settings-open || root.settings-sync-open;
     callback dismiss-privacy-unlock;
     callback lock-privacy;
 
@@ -498,7 +524,7 @@ export component StreamWindow inherits Window {
     in property <bool> watch-mode-locked: false;
     private property <string> watch-toggle-label:
         root.watch-mode-locked ? "只读"
-        : root.mouse-control-enabled ? "观看模式" : "返回控制";
+        : root.mouse-control-enabled ? StreamStrings.watch-mode : "返回控制";
     private property <string> watch-toggle-glyph:
         root.watch-mode-locked ? "\u{f023}"
         : root.mouse-control-enabled ? "\u{f06e}" : "\u{f8cc}";
@@ -534,6 +560,13 @@ export component StreamWindow inherits Window {
     in property <bool> game-mouse-active: false;
     callback toggle-game-mouse;
     callback release-pointer;
+    in property <bool> pointer-release-available: false;
+    in-out property <bool> pointer-released: false;
+    in property <bool> refreshing-pointer-cursor: false;
+    callback pointer-cursor-changed;
+    changed pointer-release-available => {
+        if !root.pointer-release-available { root.pointer-released = false; }
+    }
     // Cursor mode: 0 = smart, 1 = controller-side cursor, 2 = host-side cursor.
     // Game mouse is an independent toggle and never encoded here. Old peers
     // that cannot switch modes report cursor-mode-supported = false; the UI
@@ -604,8 +637,11 @@ export component StreamWindow inherits Window {
     callback add-bitrate-tier(string, int);
     callback update-bitrate-tier(int, string, int);
     callback remove-bitrate-tier(int);
+    callback move-bitrate-tier(int, int) -> bool;
     callback reset-bitrate-tiers;
     in-out property <bool> bitrate-editor-open: false;
+    // A refresh can replace row contents in place while a grip still owns the pointer.
+    in property <int> bitrate-tier-revision;
     private property <string> new-tier-name: "";
     private property <string> new-tier-mbps: "50";
     private property <string> tier-editor-error: "";
@@ -680,8 +716,8 @@ export component StreamWindow inherits Window {
     in property <string> stats-decode-ms: "—";
     in property <string> stats-render-ms: "—";
 
-    in-out property <float> overlay-x-ratio: 0.015;
-    in-out property <float> overlay-y-ratio: 0.03;
+    in-out property <float> overlay-x-ratio: 1;
+    in-out property <float> overlay-y-ratio: 1;
     // Negative coordinates mean this axis still follows a legacy ratio.
     in-out property <length> overlay-x-logical: -1px;
     in-out property <length> overlay-y-logical: -1px;
@@ -864,6 +900,37 @@ export component StreamWindow inherits Window {
 
     private property <bool> control-menu-open: root.control-center-open;
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
+    private property <bool> can-control-pointer: root.window-active
+        && root.mouse-control-enabled && !root.local-input-active;
+    private property <bool> remote-pointer-enabled: root.can-control-pointer && !root.pointer-released;
+    private property <bool> pointer-resume-pressed;
+    changed can-control-pointer => {
+        if !root.can-control-pointer {
+            root.pointer-resume-pressed = false;
+            pointer-resume-timer.running = false;
+        }
+    }
+    pointer-resume-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if root.pointer-released && root.can-control-pointer {
+                root.pointer-released = false;
+                input-focus.focus();
+            }
+        }
+    }
+    private property <MouseCursor> stream-pointer-cursor: !root.remote-pointer-enabled ? MouseCursor.default
+        : root.game-mouse-active || RemoteCursor.adjusted ? MouseCursor.none
+        : root.remote-cursor-active ? RemoteCursor.shape(root.remote-cursor-shape) : MouseCursor.default;
+    changed stream-pointer-cursor => { root.pointer-cursor-changed(); }
+    changed remote-pointer-enabled => {
+        if !root.remote-pointer-enabled {
+            root.cancel-remote-pointer();
+            root.reset-pointer-handoff();
+        }
+    }
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
     }
@@ -934,7 +1001,11 @@ export component StreamWindow inherits Window {
     public function reset-input-state() {
         root.close-control-menus();
         root.cancel-remote-pointer();
+        root.reset-pointer-handoff();
+    }
+    public function reset-pointer-handoff() {
         root.clear-control-handoff();
+        RemoteCursor.reset();
     }
     function set-remote-button(button: PointerEventButton, down: bool) {
         if button == PointerEventButton.left { root.remote-left-down = down; }
@@ -974,6 +1045,24 @@ export component StreamWindow inherits Window {
     }
     function route-remote-pointer(button: PointerEventButton, kind: PointerEventKind,
         x: length, y: length) {
+        if root.refreshing-pointer-cursor { return; }
+        if root.pointer-released {
+            if kind == PointerEventKind.cancel {
+                root.pointer-resume-pressed = false;
+            } else if button == PointerEventButton.left {
+                let on-video = root.can-control-pointer && x >= 0px && y >= 0px
+                    && x < video.width && y < video.height && !root.is-local-control-area(x, y);
+                if kind == PointerEventKind.down {
+                    root.pointer-resume-pressed = on-video;
+                } else if kind == PointerEventKind.up {
+                    // Slint recomputes hover after a grab ends. Keep the click
+                    // and that hover update local before resuming control.
+                    if root.pointer-resume-pressed && on-video { pointer-resume-timer.running = true; }
+                    root.pointer-resume-pressed = false;
+                }
+            }
+            return;
+        }
         if kind == PointerEventKind.cancel {
             root.cancel-remote-pointer();
         } else if kind == PointerEventKind.up {
@@ -982,7 +1071,7 @@ export component StreamWindow inherits Window {
                 root.pointer-input(button, kind, x, y);
                 if !root.remote-pointer-active { root.hand-off-control-pointer(x, y, true); }
             }
-        } else if root.window-active && root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open {
+        } else if root.remote-pointer-enabled {
             let remote-target = root.remote-pointer-active
                 || !root.is-local-control-area(x, y);
             if kind == PointerEventKind.down && remote-target
@@ -1004,8 +1093,7 @@ export component StreamWindow inherits Window {
         }
     }
     function route-remote-scroll(dx: length, dy: length, x: length, y: length) {
-        if root.window-active && root.mouse-control-enabled && !root.control-menu-open && !root.modal-visible
-            && !root.awaiting-control-hover && !root.is-local-control-area(x, y) {
+        if root.remote-pointer-enabled && !root.awaiting-control-hover && !root.is-local-control-area(x, y) {
             root.native-approach-distance = -1px;
             root.scroll-input(dx, dy, x, y);
             if !root.remote-pointer-active { root.hand-off-control-pointer(x, y, false); }
@@ -1022,13 +1110,7 @@ export component StreamWindow inherits Window {
         }
     }
     changed mouse-control-enabled => {
-        if !root.mouse-control-enabled {
-            root.cancel-remote-pointer();
-            // A handoff to a local/native cursor must not survive the switch:
-            // stale approach state would otherwise suppress the first move
-            // after returning to control.
-            root.clear-control-handoff();
-        }
+        if !root.mouse-control-enabled { root.pointer-released = false; }
         root.reset-view();
     }
     changed modal-visible => {
@@ -1129,7 +1211,7 @@ export component StreamWindow inherits Window {
                 x: 12px;
                 width: max(0px, topbar-watch-btn.x - 20px);
                 height: parent.height;
-                text: root.session-title;
+                text: root.title;
                 color: root.window-active ? CcTheme.text : CcTheme.muted;
                 font-size: 12px; font-weight: 600;
                 vertical-alignment: center; overflow: elide;
@@ -1276,11 +1358,11 @@ export component StreamWindow inherits Window {
 
                 drop-zone := DropArea {
                     can-drop(event) => {
-                        return root.mouse-control-enabled && !root.modal-visible && root.can-drop-file(event.data)
+                        return root.remote-pointer-enabled && root.can-drop-file(event.data)
                             ? DragAction.copy : DragAction.none;
                     }
                     dropped(event) => {
-                        if !root.mouse-control-enabled || root.modal-visible { return DragAction.none; }
+                        if !root.remote-pointer-enabled { return DragAction.none; }
                         root.file-dropped(event.data);
                         return DragAction.copy;
                     }
@@ -1301,6 +1383,7 @@ export component StreamWindow inherits Window {
                             if event.text == Key.Escape {
                                 if root.bitrate-editor-open { root.bitrate-editor-open = false; }
                                 else if root.network-settings-open { root.network-settings-open = false; }
+                                else if root.settings-sync-open { root.settings-sync-open = false; }
                                 else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); }
                             } else if event.text == Key.Return {
                                 if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); }
@@ -1316,14 +1399,11 @@ export component StreamWindow inherits Window {
                         private property <bool> over-local-control: root.is-local-control-area(self.mouse-x, self.mouse-y);
                         private property <bool> remote-hover-or-grab: root.remote-pointer-active
                             || (self.has-hover && !self.over-local-control);
-                        mouse-cursor: root.game-mouse-active ? MouseCursor.none
-                            : self.over-local-control && !root.remote-pointer-active ? MouseCursor.default
-                            : RemoteCursor.adjusted && root.mouse-control-enabled ? MouseCursor.none : root.remote-cursor-active
-                            ? RemoteCursor.shape(root.remote-cursor-shape) : MouseCursor.default;
+                        mouse-cursor: self.over-local-control && !root.remote-pointer-active && !root.game-mouse-active
+                            ? MouseCursor.default : root.stream-pointer-cursor;
                         changed remote-hover-or-grab => {
                             if !self.remote-hover-or-grab {
-                                root.clear-control-handoff();
-                                RemoteCursor.reset();
+                                root.reset-pointer-handoff();
                                 root.pointer-left-video();
                             }
                         }
@@ -1372,9 +1452,7 @@ export component StreamWindow inherits Window {
                 if root.remote-pointer-active || root.ball-drag-pending: TouchArea {
                     z: 15;
                     mouse-cursor: root.ball-drag-pending ? MouseCursor.pointer
-                        : RemoteCursor.adjusted ? MouseCursor.none
-                        : root.remote-cursor-active ? RemoteCursor.shape(root.remote-cursor-shape)
-                        : MouseCursor.default;
+                        : root.stream-pointer-cursor;
                     pointer-event(event) => {
                         if root.ball-drag-pending {
                             if event.kind == PointerEventKind.move {
@@ -1411,7 +1489,7 @@ export component StreamWindow inherits Window {
                     }
                 }
 
-                if pointer.remote-hover-or-grab && root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open: AdjustedPointer {
+                if pointer.remote-hover-or-grab && root.remote-pointer-enabled: AdjustedPointer {
                     z: 16; shape: root.remote-cursor-active ? root.remote-cursor-shape : 0;
                 }
 
@@ -2098,13 +2176,18 @@ export component StreamWindow inherits Window {
                                 hovered => { root.cc-sub3 = 3; }
                                 activated => { root.cc-sub3 = root.cc-sub3 == 3 ? 0 : 3; }
                             }
-                            // The exit action and shortcut use the local game mouse capturer.
-                            if root.game-mouse-available: CcSubItem {
-                                label: "鼠标脱离";
-                                hint: StreamStrings.escape-chord;
+                            if root.game-mouse-available || root.pointer-release-available: CcSubItem {
+                                label: root.game-mouse-available ? "鼠标脱离"
+                                    : root.pointer-released ? StreamStrings.control-mouse : StreamStrings.release-mouse;
+                                hint: root.game-mouse-available ? StreamStrings.escape-chord
+                                    : root.pointer-released ? "" : "Ctrl+Alt+G";
                                 left-glyph: "\u{f245}";
-                                enabled: root.mouse-control-enabled;
-                                activated => { root.release-pointer(); root.close-control-menus(); }
+                                enabled: root.mouse-control-enabled && root.window-active && !root.modal-visible;
+                                activated => {
+                                    if root.pointer-released { pointer-resume-timer.running = true; }
+                                    else { root.release-pointer(); }
+                                    root.close-control-menus();
+                                }
                             }
                             CcSliderRow {
                                 label: "指针速度";
@@ -2180,7 +2263,7 @@ export component StreamWindow inherits Window {
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 6: CcMenuSurface {
                     private property <length> sub-w: 224px;
-                    private property <length> sub-h: 146px;
+                    private property <length> sub-h: 174px;
                     x: root.flyout-x(self.sub-w);
                     y: root.flyout-y(205px, self.sub-h);
                     width: self.sub-w;
@@ -2212,6 +2295,12 @@ export component StreamWindow inherits Window {
                             label: "复制全部网络信息";
                             left-glyph: "\u{f0c5}";
                             activated => { root.copy-stats(); root.close-control-menus(); }
+                        }
+                        CcSubItem {
+                            label: StreamStrings.settings-sync + "…";
+                            left-glyph: "\u{f362}";
+                            enabled: root.settings-sync-connected && root.mouse-control-enabled && !root.watch-mode-locked;
+                            activated => { root.close-control-menus(); root.settings-sync-open = true; }
                         }
                     }
                 }
@@ -2257,9 +2346,9 @@ export component StreamWindow inherits Window {
                 }
 
                 // =============================================================
-                // Modal: 编辑码率档位 (add / edit Mbps / delete / reset defaults)
+                // Modal: 编辑码率档位 (reorder, add, edit, delete, reset)
                 // =============================================================
-                if root.bitrate-editor-open: DialogSurface {
+                if root.bitrate-editor-open: editor := DialogSurface {
                     x: (parent.width - self.width) / 2;
                     y: max(16px, (parent.height - self.height) / 2);
                     width: min(420px, parent.width - 32px);
@@ -2267,6 +2356,52 @@ export component StreamWindow inherits Window {
                     outline-color: UiSurface.edge;
                     border-radius: 12px;
                     z: 20;
+                    private property <length> row-height: 34px;
+                    private property <length> row-pitch: row-height + 6px;
+                    private property <int> drag-source: -1;
+                    private property <length> drag-y;
+                    private property <int> drag-target: self.target-at(self.drag-y);
+                    private property <int> keyboard-target: -1;
+                    private property <int> scroll-direction: self.drag-source < 0 ? 0
+                        : self.drag-y < 24px && tier-list.viewport-y < 0px ? 1
+                        : self.drag-y > tier-list.visible-height - 24px
+                            && tier-list.viewport-y > self.scroll-limit ? -1 : 0;
+                    private property <length> scroll-limit: min(0px, tier-list.visible-height - tier-list.viewport-height);
+                    changed scroll-limit => {
+                        if tier-list.viewport-y < self.scroll-limit {
+                            tier-list.viewport-y = self.scroll-limit;
+                        }
+                    }
+                    private property <bool> active: root.window-active;
+                    changed active => { if !self.active { self.drag-source = -1; } }
+                    private property <int> model-revision: root.bitrate-tier-revision;
+                    changed model-revision => { self.drag-source = -1; }
+
+                    pure function target-at(y: length) -> int {
+                        return clamp(floor((y - tier-list.viewport-y + 3px) / self.row-pitch),
+                            1, root.bitrate-tiers.length - 1);
+                    }
+                    function move-tier(from: int, to: int) -> bool {
+                        if from == to { return false; }
+                        let moved = root.move-bitrate-tier(from, to);
+                        root.tier-editor-error = moved ? "" : StreamStrings.bitrate-tier-save-failed;
+                        return moved;
+                    }
+                    function focus-tier(index: int) {
+                        let top = index * self.row-pitch;
+                        let scroll = clamp(tier-list.viewport-y,
+                            tier-list.visible-height - top - self.row-height, -top);
+                        tier-list.viewport-y = clamp(scroll, self.scroll-limit, 0px);
+                        self.keyboard-target = index;
+                    }
+                    Timer {
+                        interval: 32ms;
+                        running: parent.scroll-direction != 0;
+                        triggered => {
+                            tier-list.viewport-y = clamp(tier-list.viewport-y + parent.scroll-direction * 14px,
+                                parent.scroll-limit, 0px);
+                        }
+                    }
                     TouchArea { scroll-event(event) => { accept } }
 
                     Text {
@@ -2282,25 +2417,110 @@ export component StreamWindow inherits Window {
                         clicked => { root.bitrate-editor-open = false; }
                     }
 
-                    ScrollView {
+                    tier-list := ScrollView {
                         x: 16px; y: 48px;
                         width: parent.width - 32px;
                         height: parent.height - 172px;
                         horizontal-scrollbar-policy: always-off;
-                        VerticalLayout {
-                            padding-right: 12px; spacing: 6px;
+                        mouse-drag-pan-enabled: false;
+                        viewport-width: self.visible-width;
+                        viewport-height: max(0px, root.bitrate-tiers.length * editor.row-pitch - 6px);
+                        Rectangle {
+                            x: 0px; y: 0px;
+                            width: tier-list.viewport-width - 16px;
+                            height: tier-list.viewport-height;
                             for tier[tidx] in root.bitrate-tiers: Rectangle {
-                                height: 34px;
+                                y: tidx * editor.row-pitch;
+                                height: editor.row-height;
                                 border-radius: 6px;
-                                background: #f5f5f7;
+                                background: tidx == editor.drag-source ? ControlStyle.selected : #f5f5f7;
+                                if tier.mbps > 0 && root.bitrate-tiers.length > 2: grip := Rectangle {
+                                    x: 0px; width: 34px; height: parent.height;
+                                    border-radius: 6px;
+                                    border-color: UiSurface.focus;
+                                    border-width: grip-focus.has-focus ? 1px : 0px;
+                                    accessible-role: spinbox;
+                                    accessible-label: tier.name + " — " + StreamStrings.bitrate-tier-reorder;
+                                    accessible-value: tidx;
+                                    accessible-value-minimum: 1;
+                                    accessible-value-maximum: root.bitrate-tiers.length - 1;
+                                    accessible-action-increment => { self.move-one(1); }
+                                    accessible-action-decrement => { self.move-one(-1); }
+                                    forward-focus: grip-focus;
+
+                                    function move-one(direction: int) {
+                                        if editor.drag-source >= 0 { return; }
+                                        let target = clamp(tidx + direction, 1, root.bitrate-tiers.length - 1);
+                                        if editor.move-tier(tidx, target) { editor.focus-tier(target); }
+                                    }
+                                    grip-focus := FocusScope {
+                                        private property <bool> requested: editor.keyboard-target == tidx;
+                                        changed requested => {
+                                            if self.requested { self.focus(); }
+                                        }
+                                        focus-gained => { editor.keyboard-target = -1; }
+                                        key-pressed(event) => {
+                                            if event.text == Key.Escape && drag-touch.pressed {
+                                                editor.drag-source = -1;
+                                                drag-touch.armed = false;
+                                                return accept;
+                                            }
+                                            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                                                grip.move-one(event.text == Key.UpArrow ? -1 : 1);
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                        focus-lost => { editor.drag-source = -1; drag-touch.armed = false; }
+                                    }
+                                    Text {
+                                        text: "\u{f58e}";
+                                        font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 12px;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                        color: drag-touch.has-hover || grip-focus.has-focus ? CcTheme.text : ControlStyle.icon;
+                                        accessible-role: none;
+                                    }
+                                    drag-touch := TouchArea {
+                                        private property <bool> armed;
+                                        private property <int> armed-revision;
+                                        mouse-cursor: tidx == editor.drag-source ? MouseCursor.grabbing : MouseCursor.grab;
+                                        function y-in-list() -> length {
+                                            return self.absolute-position.y + self.mouse-y - tier-list.absolute-position.y;
+                                        }
+                                        pointer-event(event) => {
+                                            if event.kind == PointerEventKind.cancel {
+                                                self.armed = false;
+                                                editor.drag-source = -1;
+                                            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                                grip-focus.focus();
+                                                self.armed-revision = root.bitrate-tier-revision;
+                                                self.armed = true;
+                                            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                                                self.armed = false;
+                                                if editor.drag-source == tidx && editor.active && self.armed-revision == root.bitrate-tier-revision {
+                                                    let target = editor.target-at(self.y-in-list());
+                                                    editor.drag-source = -1;
+                                                    editor.move-tier(tidx, target);
+                                                }
+                                            }
+                                        }
+                                        moved => {
+                                            if self.armed && editor.active && self.armed-revision == root.bitrate-tier-revision &&
+                                                (editor.drag-source == tidx || abs(self.mouse-y - self.pressed-y) >= 5px) {
+                                                editor.drag-y = self.y-in-list();
+                                                editor.drag-source = tidx;
+                                            }
+                                        }
+                                    }
+                                }
                                 Text {
-                                    x: 10px; width: 120px; height: parent.height;
+                                    x: 38px; width: max(0px, parent.width - 255px); height: parent.height;
                                     text: tier.name; font-size: 13px; color: CcTheme.text;
                                     vertical-alignment: center; overflow: elide;
                                 }
                                 Text {
-                                    x: 136px; width: 72px; height: parent.height;
-                                    text: tier.mbps <= 0 ? "自动" : tier.mbps + " Mbps";
+                                    x: parent.width - 211px; width: 72px; height: parent.height;
+                                    text: tier.mbps == 0 ? StreamStrings.bitrate-auto : tier.mbps + " Mbps";
                                     font-size: 12px; font-weight: 600; color: CcTheme.accent;
                                     vertical-alignment: center;
                                 }
@@ -2319,6 +2539,14 @@ export component StreamWindow inherits Window {
                                     text: "删除";
                                     clicked => { root.remove-bitrate-tier(tidx); }
                                 }
+                            }
+                            if editor.drag-source >= 0 && editor.drag-target != editor.drag-source: Rectangle {
+                                x: 0px;
+                                y: editor.drag-target * editor.row-pitch + (editor.drag-target < editor.drag-source
+                                    ? -4px : editor.drag-target == root.bitrate-tiers.length - 1 ? editor.row-height - 2px
+                                    : editor.row-height + 2px);
+                                width: parent.width; height: 2px;
+                                background: CcTheme.accent;
                             }
                         }
                     }
@@ -2544,7 +2772,69 @@ export component StreamWindow inherits Window {
                     }
                 }
 
+                if root.settings-sync-open: DialogSurface {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: min(430px, parent.width - 32px);
+                    height: settings-sync-body.preferred-height;
+                    outline-color: UiSurface.edge;
+                    z: 21;
+                    settings-sync-focus := FocusScope {
+                        width: parent.width; height: parent.height;
+                        key-pressed(event) => {
+                            if event.text == Key.Escape { root.settings-sync-open = false; return accept; }
+                            return reject;
+                        }
+                        Timer {
+                            interval: 1ms;
+                            triggered => { self.running = false; settings-sync-focus.focus(); }
+                        }
+                        settings-sync-body := VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: StreamStrings.settings-sync; color: CcTheme.text; font-size: 18px; font-weight: 600; }
+                            Text {
+                                text: StreamStrings.settings-sync-description;
+                                color: CcTheme.muted; font-size: 13px; wrap: word-wrap;
+                            }
+                            PrimaryButton {
+                                height: 34px;
+                                text: StreamStrings.settings-sync-push;
+                                enabled: root.settings-sync-available && !root.settings-sync-pending;
+                                clicked => { root.begin-settings-sync(true); }
+                            }
+                            SecondaryButton {
+                                height: 34px;
+                                text: StreamStrings.settings-sync-pull;
+                                enabled: root.settings-sync-available && !root.settings-sync-pending;
+                                clicked => { root.begin-settings-sync(false); }
+                            }
+                            Text {
+                                text: root.settings-sync-pending ? StreamStrings.settings-sync-waiting
+                                    : root.settings-sync-feedback != "" ? root.settings-sync-feedback
+                                    : !root.settings-sync-available ? StreamStrings.settings-sync-unavailable : "";
+                                color: CcTheme.text; font-size: 13px; wrap: word-wrap;
+                            }
+                            SecondaryButton {
+                                height: 34px;
+                                text: StreamStrings.settings-sync-close;
+                                clicked => { root.settings-sync-open = false; }
+                            }
+                        }
+                    }
+                }
+
                 // Transient notices
+                if sync-feedback-timer.running && !root.modal-visible: FlatSurface {
+                    x: (parent.width - self.width) / 2; y: parent.height - self.height - 12px;
+                    width: min(420px, parent.width - 32px);
+                    height: sync-feedback-text.preferred-height + 20px;
+                    background: CcTheme.surface; outline-color: UiSurface.edge; border-radius: UiRadius.surface; z: 12;
+                    sync-feedback-text := Text {
+                        x: 12px; y: 10px; width: parent.width - 24px;
+                        text: root.settings-sync-feedback;
+                        color: CcTheme.text; font-size: 13px; wrap: word-wrap;
+                    }
+                }
                 if (root.shell-drop-error != "" || (root.service-warning != "" && !root.service-warning-expired)) && !root.modal-visible: FlatSurface {
                     x: (parent.width - self.width) / 2; y: 12px;
                     width: min(600px, parent.width - 32px);

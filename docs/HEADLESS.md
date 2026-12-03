@@ -55,13 +55,15 @@ xmake r crossdesk --headless
 | `settings` | 打开设置菜单，输入编号或名称修改；`back` 返回 |
 | `settings show` | 仅查看设置 |
 | `settings set 名称 值` | 直接修改一个设置 |
-| `password` | 提示输入新密码；6 位英文字母或数字，输入 `cancel` 取消 |
+| `password` | 提示输入新密码。允许 6–64 个可打印 ASCII 字符，空格计入长度，不能包含 `@` 或全为空格。输入 `cancel` 放弃修改 |
 | `password Ab12Cd` | 直接提交新密码（示例，请自行选择密码） |
 | `random` | 生成随机密码并提交修改 |
 | `help` | 显示帮助 |
 | `quit` | 关闭 CrossDesk；复用模式下不会关闭原桌面 |
 
 设置菜单与 GUI 共用 `config.ini`，每项修改校验通过后立即保存，无需另执行保存命令。输入 `cancel` 放弃正在编辑的值。控制台状态、菜单、密码提示和帮助跟随语言设置，支持中文、英文和俄文；命令名称保持不变。
+
+ID 密码修改在信令服务器确认后生效。原版 CrossDesk Server 只允许设置 6 位密码。[自托管 ID 长密码设置](SELF_HOSTING.md#long-id-passwords)
 
 H.264 自动优先使用硬件编解码，不可用或初始化失败时回退到软件；AV1 使用软件编解码。硬件加速不再提供独立开关，旧配置中的 `hardware_video_codec` 会自动清理。
 

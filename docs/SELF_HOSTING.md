@@ -18,7 +18,7 @@ Farlink 的设备 ID 模式需要你配置自己的信令服务。两端填写�
 cp env.example .env
 ```
 
-用文本编辑器修改 `.env`，至少核对以下内容，填写完成后再启动。完整参数以配套的环境文件为准，也可参考服务端仓库的 [环境变量示例](https://github.com/kunkundi/crossdesk-server/blob/admin-dashboard/.env.example)。
+用文本编辑器修改 `.env`，至少核对以下内容，填写完成后再启动。完整参数见配套环境文件。[v1.1.43 环境变量示例](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/.env.example)
 
 | 配置 | 填写内容 |
 | --- | --- |
@@ -31,7 +31,7 @@ cp env.example .env
 | `COTURN_STATELESS_NONCE_SECRET` | 独立生成、持久保存的 nonce 密钥 |
 | `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` | 数据、证书和日志的持久化位置 |
 
-两个密钥分别用 `openssl rand -hex 32` 生成。防火墙及云安全组需允许信令端口 TCP、中继端口 TCP/UDP，以及所选媒体端口范围 UDP。容器挂载和网络配置见 [官方 Compose 文件](https://github.com/kunkundi/crossdesk-server/blob/admin-dashboard/compose.yaml)。
+两个密钥分别用 `openssl rand -hex 32` 生成。防火墙及云安全组需允许信令端口 TCP、中继端口 TCP/UDP，以及所选媒体端口范围 UDP。[v1.1.43 Compose 文件](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/compose.yaml)
 
 保存配置后，校验并启动：
 
@@ -41,6 +41,28 @@ sudo docker compose pull
 sudo docker compose up -d
 sudo docker compose ps
 ```
+
+<a id="long-id-passwords"></a>
+
+### 在自托管服务上设置长 ID 密码
+
+CrossDesk Server v1.1.43 的 ID 登录和加入连接接口可以处理 6 位以上的已设置密码，但更改密码接口只接受 6 位。使用下方补丁可设置 6–64 个可打印 ASCII 字符的访问密码。空格计入长度，不能使用 `@`，也不能全为空格。补丁沿用设备认证、重试限制和 Argon2id 存储，无需修改数据库结构。[v1.1.43 源码](https://github.com/kunkundi/crossdesk-server/tree/v1.1.43) · [长密码补丁](crossdesk-server-v1.1.43-long-passwords.patch)
+
+在 Ubuntu 22.04 amd64 构建环境中安装服务端构建依赖。从 v1.1.43 源码根目录应用补丁并运行验收测试，再将编译产物打包到本地镜像。[服务端构建指南](https://github.com/kunkundi/crossdesk-server/blob/v1.1.43/docs/DEPLOYMENT.md#构建)
+
+```bash
+git apply --check /path/to/crossdesk-server-v1.1.43-long-passwords.patch
+git apply /path/to/crossdesk-server-v1.1.43-long-passwords.patch
+xmake f -c -m release -y
+xmake b -y signal_negotiation_test
+xmake r signal_negotiation_test
+xmake b -y crossdesk_server
+install -Dm755 build/linux/x86_64/release/crossdesk_server dist/crossdesk_server
+sudo docker build -f docker/dockerfile -t crossdesk-server:v1.1.43-long-passwords .
+```
+
+备份现有持久化数据，保留现有证书和端口。在部署目录的 `.env` 中将 `CROSSDESK_IMAGE` 改为 `crossdesk-server:v1.1.43-long-passwords`，运行 `sudo docker compose config -q` 和 `sudo docker compose up -d --pull never`。控制端和被控端均使用新版客户端。被控端可在 ID 模式修改密码，服务器确认后新密码生效。使用其他人管理的信令服务时，能否设置长密码由该服务决定。
+
 
 ## 2. 配置桌面客户端
 

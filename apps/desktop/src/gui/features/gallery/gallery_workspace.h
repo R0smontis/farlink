@@ -8,15 +8,13 @@
 #define _GALLERY_WORKSPACE_H_
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
-#include "gallery_storage.h"
+#include "config_center.h"
 #include "gallery_stream_settings.h"
 
 namespace crossdesk::gallery {
@@ -207,20 +205,16 @@ struct Workspace {
     else
       selected = std::move(targets);
   }
-  bool Load(const std::filesystem::path &path) {
+  bool Load(const std::string& snapshot) {
     try {
-      if (!std::filesystem::exists(path))
-        return true;
-      std::ifstream file(path);
-      const auto doc = nlohmann::json::parse(file);
+      const auto doc = nlohmann::json::parse(snapshot);
+      if (doc.is_null()) return true;
       const int version = doc.at("version").get<int>();
       if ((version != 1 && version != 2) || !doc.at("members").is_array())
         return false;
       if (version == 2 && !doc.at("wall_ids").is_array())
         return false;
       Workspace loaded;
-      if (doc.contains("stream_settings"))
-        loaded.stream_settings = StreamSettings::FromJson(doc["stream_settings"]);
       for (const auto &member : doc.at("members")) {
         const auto id = member.at("id").get<std::string>();
         loaded.AddAssignment(id, member.value("group", ""));
@@ -247,22 +241,20 @@ struct Workspace {
       groups = std::move(loaded.groups);
       wall_ids_ = std::move(loaded.wall_ids_);
       device_order_ = std::move(loaded.device_order_);
-      stream_settings = loaded.stream_settings;
       return true;
     } catch (...) {
       return false;
     }
   }
-  bool Save(const std::filesystem::path &path) const {
+  bool Save(ConfigCenter& config) const {
     try {
       nlohmann::json doc{{"version", 2},
                          {"members", nlohmann::json::array()},
                          {"wall_ids", wall_ids_},
-                         {"device_order", device_order_},
-                         {"stream_settings", stream_settings.ToJson()}};
+                         {"device_order", device_order_}};
       for (const auto &m : members)
         doc["members"].push_back({{"id", m.id}, {"group", m.group}});
-      return WriteAtomically(path, doc.dump(2));
+      return config.SetDeskHubWorkspace(doc.dump()) == 0;
     } catch (...) {
       return false;
     }

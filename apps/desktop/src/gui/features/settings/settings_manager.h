@@ -4,7 +4,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <optional>
+#include <string_view>
 
 #include "thumbnail.h"
 #include "common/credential_cache.h"
@@ -13,8 +14,7 @@ namespace crossdesk {
 
 class GuiRuntime;
 
-// Owns persistent GUI settings and recent-connection aliases. GuiRuntime keeps
-// only the runtime/UI state that consumes these values.
+// Owns the local credential cache used by the GUI runtime.
 class SettingsManager {
 public:
   explicit SettingsManager(GuiRuntime &owner);
@@ -22,15 +22,11 @@ public:
   int Save();
   int Load();
   std::string ActiveIdentity() const;
+  std::optional<std::string> ChangedActivePassword(std::string_view displayed) const;
   bool ApplyHostIdentity(const std::string& identity, bool self_hosted);
 
-  int LoadRecentConnectionAliases();
-  int SaveRecentConnectionAliases() const;
   std::string RecentConnectionDisplayName(
       const Thumbnail::RecentConnection &connection) const;
-  void SetRecentConnectionAlias(const std::string &remote_id,
-                                const std::string &alias);
-  void EraseRecentConnectionAlias(const std::string &remote_id);
 
   // Loads the cached self-hosted identity into the owner's active connection
   // fields. Returns true only when a non-empty identity was restored.
@@ -39,7 +35,6 @@ public:
   // This must run when switching away from a self-hosted server so signal
   // callbacks are matched against the identity used by the replacement peer.
   bool ActivateCachedPublicIdentity();
-  void PersistSelfHostedIdentity(const char *client_id);
 
   // Password rotation is deliberately persisted in two phases. The active
   // credential remains usable while the pending credential records the value
@@ -61,18 +56,17 @@ private:
   using CacheV1 = credential_cache::CacheV1;
   using CacheV2 = credential_cache::CacheV2;
   using CacheV3 = credential_cache::CacheV3;
+  using CacheV4 = credential_cache::CacheV4;
 
   int SaveLocked();
+  bool ReadV4Locked();
   bool ReadV3Locked();
   bool ReadV2Locked();
   void ActivateIdentity(const char *identity, bool self_hosted);
 
   GuiRuntime &owner_;
-  CacheV1 cache_v1_{};
-  CacheV2 cache_v2_{};
-  CacheV3 cache_v3_{};
+  CacheV4 cache_{};
   mutable std::mutex cache_mutex_;
-  std::unordered_map<std::string, std::string> recent_connection_aliases_;
 };
 
 } // namespace crossdesk

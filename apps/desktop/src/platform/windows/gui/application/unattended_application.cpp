@@ -57,6 +57,7 @@ int GuiApplication::RunUnattended(void* stop_event) {
     HandlePasswordChangeResult();
     HandleCredentialRecovery();
     TickLocalHost();
+    PollSettingsSyncRelay();
     const auto now = GetTickCount64();
     if (!peer_ && now >= next_peer_attempt) {
       next_peer_attempt = now + 3000;

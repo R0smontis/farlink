@@ -40,24 +40,28 @@ using crossdesk::feedback::RedactDiagnosticText;
 void PasswordKeyValuesAreMasked() {
   const std::string out = RedactDiagnosticText(
       "connect password=1234567890 abc\n"
-      "FARLINK_LAN_PASSWORD=hunter2 rest\n"
-      "{\"password\":\"s3cret-value\"}\n"
+      "FARLINK_LAN_PASSWORD= a spaced secret! \n"
+      "{\"password\":\"s3cret-\\\"with a quote\",\"status\":\"connected\"}\n"
       "password: abc123 end\n");
   Expect(!Contains(out, "1234567890"), "password= value must be masked");
-  Expect(!Contains(out, "hunter2"), "FARLINK_LAN_PASSWORD value must be masked");
-  Expect(!Contains(out, "s3cret-value"), "JSON password value must be masked");
+  Expect(!Contains(out, "a spaced secret!"), "unquoted LAN passphrases must be masked in full");
+  Expect(!Contains(out, "s3cret-") && !Contains(out, "with a quote"),
+         "an escaped quote must not stop JSON password redaction");
   Expect(!Contains(out, "abc123"), "password: value must be masked");
   Expect(Contains(out, "password="), "the key itself must survive");
   Expect(Contains(out, "FARLINK_LAN_PASSWORD="), "env key must survive");
-  Expect(Contains(out, "rest"), "text after the value must survive");
+  Expect(Contains(out, "\"status\":\"connected\""), "the next JSON property must survive");
   Expect(Contains(out, "\"password\""), "JSON key must survive");
 }
 
 void CompositeIdPasswordIsMaskedButIdSurvives() {
   const std::string out = RedactDiagnosticText(
       "Local user id: [123456789@pw123456]\n"
+      "{\"user_id\":\"123456789@ a long \\\"passphrase! \"}\n"
       "Use client id [987654321] and save\n");
   Expect(!Contains(out, "pw123456"), "composite password must be masked");
+  Expect(!Contains(out, "a long") && !Contains(out, "passphrase!"),
+         "an entire quoted ID passphrase must be masked");
   Expect(Contains(out, "123456789@***"), "device id must survive with mask");
   Expect(Contains(out, "987654321"), "bare ids without @ must pass through");
 }
@@ -141,7 +145,7 @@ void ZipContainsRedactedLogsAndSessionJson() {
   const std::string hex64 =
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   {
-    std::ofstream app(root / "logs" / "crossdesk.log");
+    std::ofstream app(root / "logs" / "farlink.log");
     app << "start password=topsecret99 x\n"
         << "id 123456789@pw99999999 y\n"
         << "token " << hex64 << "\n"
@@ -210,7 +214,7 @@ void ZipWithoutSessionSummaryOmitsEntry() {
   fs::remove_all(root, ec);
   fs::create_directories(root / "logs");
   {
-    std::ofstream app(root / "logs" / "crossdesk.log");
+    std::ofstream app(root / "logs" / "farlink.log");
     app << "ordinary\n";
   }
   const fs::path zip_path = root / "out.zip";

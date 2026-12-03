@@ -113,6 +113,8 @@ class NetTrafficStatsCache {
     return stats;
   }
 
+  bool SrtpActive() const { return srtp_active_.load(std::memory_order_relaxed); }
+
   int InteractiveVideoLongEdge(int source_edge) const {
     const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
     if (level == 0) return 0;

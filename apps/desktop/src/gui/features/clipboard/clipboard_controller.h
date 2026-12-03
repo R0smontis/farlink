@@ -47,6 +47,7 @@ public:
                        std::function<void(bool)> complete = {},
                        std::function<bool()> allowed = {});
   void ApplyPendingRemoteText();
+  bool CopyPrivateText(const char* text, void* native_window);
   bool QueueRead(std::function<void(std::optional<std::string>)> complete);
   void HandleLocalUpdate(bool external_event = false);
   void ReceiveWeb(const char* data, size_t size, const std::string& remote_id,

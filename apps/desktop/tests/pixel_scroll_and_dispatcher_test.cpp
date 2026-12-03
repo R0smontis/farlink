@@ -6,7 +6,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <iostream>
+#include <vector>
 
 #include <remote_action.h>
 
@@ -262,12 +264,59 @@ void TestDiagonalTrackpadGesture() {
 }
 #endif
 
+void TestLocalConsentPausesAllControllers() {
+  using namespace crossdesk;
+  using namespace std::chrono_literals;
+  using Result = RemoteInputDispatcher::Result;
+  std::promise<void> input_started;
+  std::promise<void> finish_input;
+  auto started = input_started.get_future();
+  auto finish = finish_input.get_future();
+  std::vector<std::string> applied, released;
+  RemoteInputDispatcher dispatcher(
+      [&](const auto& id, const RemoteAction&) {
+        applied.push_back(id);
+        if (applied.size() == 1) {
+          input_started.set_value();
+          finish.wait();
+        }
+        return InputOutcome::applied;
+      },
+      [&](const auto& id) {
+        released.push_back(id);
+        return InputOutcome::applied;
+      });
+  dispatcher.Connect("requester");
+  dispatcher.Connect("other");
+  const auto press = MakeRelativeMove(2, 3);
+  Check(dispatcher.Push("requester", press) == Result::queued, "initial input queued");
+  Check(started.wait_for(1s) == std::future_status::ready, "initial input entered worker");
+  Check(dispatcher.Push("other", press) == Result::queued, "another controller's edge queued");
+  dispatcher.SetPaused(true);
+  Check(!dispatcher.PauseDrained(), "consent cannot open while remote input is still executing");
+  Check(dispatcher.Push("requester", press) == Result::rejected &&
+            dispatcher.Push("other", press) == Result::rejected,
+        "no controller, including the requester, can queue input during local consent");
+  finish_input.set_value();
+  dispatcher.WaitIdle();
+  std::sort(released.begin(), released.end());
+  Check(dispatcher.PauseDrained() && applied == std::vector<std::string>{"requester"} &&
+            released == std::vector<std::string>{"other", "requester"},
+        "queued edges are dropped and held input is released before consent");
+  dispatcher.SetPaused(false);
+  Check(dispatcher.Push("other", press) == Result::queued, "same connection resumes after consent");
+  dispatcher.WaitIdle();
+  Check(applied == std::vector<std::string>{"requester", "other"},
+        "only new input executes after consent closes");
+}
+
 }  // namespace
 
 int main() {
   TestDispatcherPixelScrollCoalescing();
   TestDispatcherMoveRelativeCoalescing();
   TestDispatcherLegacyWheelNotCoalesced();
+  TestLocalConsentPausesAllControllers();
   TestSubNotchAccumulation();
 #if defined(__APPLE__) || defined(_WIN32)
   TestDiagonalTrackpadGesture();

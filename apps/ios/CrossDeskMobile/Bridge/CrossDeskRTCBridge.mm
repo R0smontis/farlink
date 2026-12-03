@@ -849,10 +849,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   }
   NSString *cleanID = [remoteID
       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-  NSString *cleanPassword = [password
-      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
   const char *identifier_c_string = cleanID.UTF8String;
-  const char *password_c_string = cleanPassword.UTF8String;
+  const char *password_c_string = password.UTF8String;
   const std::string identifier =
       identifier_c_string ? identifier_c_string : "";
   const std::string password_value =

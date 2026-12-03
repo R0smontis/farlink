@@ -439,7 +439,12 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         remember.setChecked(rememberDefault);
         ui.gap(sheet,18);TextView connect=ui.primary(L10n.tr("连接"),()->{
             if (!dialog.isShowing() || session != null) return;
-            String secret=password.getText().toString();if(secret.isEmpty()||secret.length()>128||secret.contains("@")||(id.contains(":")&&!secret.matches("[a-zA-Z0-9]{6}"))){password.setError(L10n.tr("请输入有效访问密码"));return;}
+            String secret=password.getText().toString();
+            boolean invalidDirect = id.contains(":") && (!secret.matches("[ -?A-~]{6,64}") || secret.trim().isEmpty());
+            if (secret.isEmpty() || secret.length()>128 || secret.contains("@") || invalidDirect) {
+                password.setError(L10n.tr("请输入有效访问密码"));
+                return;
+            }
             rememberPassword=remember.isChecked();password.setText("");dialog.dismiss();begin(id,secret);
         });connect.setContentDescription(L10n.tr("确认连接"));sheet.addView(connect,ui.size(-1,48));
         ScrollView scroll=new ScrollView(this);scroll.addView(sheet);

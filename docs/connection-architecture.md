@@ -137,7 +137,7 @@ sequenceDiagram
     participant CP as 控制端 MiniRTC
     participant HP as 被控端 MiniRTC
     C->>H: 连接 IP:端口，建立 TLS 1.3 / WSS
-    C->>H: auth（request_id、六位密码、capabilities）
+    C->>H: auth（request_id、访问密码、capabilities）
     H->>H: 限流，异步执行 Argon2id 密码验证
     alt 密码错误或限流
         H-->>C: error（InvalidCredentials / AuthenticationRateLimited）

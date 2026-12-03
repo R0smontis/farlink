@@ -152,6 +152,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
 
   std::string source_id = std::string(src_id, src_id_size);
   const auto remote_id = handler->ConnectionKey(user_id, user_id_size);
+  if (source_id == kSettingsSyncStream) {
+    runtime->HandleSettingsSyncFrame(remote_id, handler, {data, size});
+    return;
+  }
   if (source_id == runtime->control_data_label_ &&
       runtime->HandlePairedContactsMessage(remote_id, handler, data, size))
     return;
@@ -366,7 +370,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       std::lock_guard lock(props->display_resolution_mutex_);
       if (props->display_resolution_.Complete(remote_action.resolution_change,
               std::move(remote_action.display_resolutions)) &&
-          !runtime->remote_resolutions_.Remember(props->device_preference_key_,
+          !runtime->config_center_->RememberRemoteDisplayPreference(props->device_preference_key_,
               {remote_action.resolution_change.display_key,
                remote_action.resolution_change.resolution}))
         LOG_WARN("Could not save remote display resolution");
@@ -588,9 +592,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (!props->remote_cursor_state_received_) merged.seq = seq;
       props->remote_cursor_state_ = merged;
       props->remote_cursor_state_received_ = true;
-      if (shape_newer) props->cursor_shape_seq_ = seq;
+      if (shape_newer) {
+        props->cursor_shape_seq_ = seq;
+        props->cursor_presentation_.Observe(merged, SDL_GetTicks());
+      }
       if (apply_position) props->cursor_position_seq_ = seq;
-      props->cursor_presentation_.Observe(merged, SDL_GetTicks());
       if (changed) {
         LOG_DEBUG("Received cursor state: seq={}, visible={}, shape={}, "
                  "mode={}, reason={}",
@@ -665,6 +671,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->high_fps_supported_ = remote_action.i.supports_high_fps;
         props->clipboard_image_supported_ =
             remote_action.i.supports_clipboard_image;
+        props->supports_settings_sync_ = remote_action.i.supports_settings_sync;
         // A reconnecting capable host re-advertises; a stale mute intent
         // re-applies against the fresh session, while a stock host simply
         // never receives a command.

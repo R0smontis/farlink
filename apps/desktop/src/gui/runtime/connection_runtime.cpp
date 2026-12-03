@@ -726,6 +726,7 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
 int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                           bool remember_password, bool bypass_presence_check,
                           bool background) {
+  if (password && std::strlen(password) > access_password::kMaxLength) return -1;
   // Do not recreate a failed peer or send another probe during a server cooldown.
   if (const auto current = FindRemoteSession(remote_id);
       current && current->connection_auth_.Get().retry_after > 0) {
@@ -829,12 +830,17 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           props->requested_video_frame_rate_ = preferred;
         }
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
+        props->params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
+        props->params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
+        props->params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
+        props->params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
+        props->params_.disable_receiver_padding_probing = config_center_->IsReceiverPaddingProbingDisabled();
         ApplyTrueColorToSession(*props, config_center_->IsVideoTrueColor444());
         props->params_.user_id = props->local_id_.c_str();
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();
         props->peer_ = MiniRtcCreatePeerWithVideoCodec(
-            &props->params_, dll_log_path_.c_str(), preferred_video_codec_);
+            &props->params_, dll_log_path_.c_str(), config_center_->GetVideoEncodeFormat());
 
         props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
         if (!background) show_connection_status_window_ = true;
@@ -859,6 +865,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         MiniRtcAddDataStream(props->peer_, props->clipboard_label_.c_str(), true);
         MiniRtcAddDataStream(props->peer_, kClipboardFilesStream, true);
         MiniRtcAddDataStream(props->peer_, kPortForwardStream, true);
+        MiniRtcAddDataStream(props->peer_, kSettingsSyncStream, true);
 
         props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
 

@@ -22,7 +22,9 @@
 #include <remote_action.h>
 #include <input_wire.h>
 #include <preview_subscription.h>
+#include <settings_sync_wire.h>
 #include <stream_names.h>
+#include "common/access_password.h"
 #include "display_info.h"
 #include "features/gallery/preview_resolution.h"
 #include "features/input/scroll_accumulator.h"
@@ -114,6 +116,9 @@ struct RemoteSession {
   // Advertised by peers implementing the chunked PNG clipboard protocol.
   // Image frames must never be sent to a session where this is false.
   std::atomic<bool> clipboard_image_supported_{false};
+  std::atomic<bool> supports_settings_sync_{false};
+  std::mutex settings_sync_mutex_;
+  settings_sync::Request settings_sync_;
   // Advertised by peers with a host-side speaker mute backend. The Host
   // mute control must never send host_mute commands without it.
   std::atomic<bool> host_mute_supported_{false};
@@ -197,7 +202,7 @@ struct RemoteSession {
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;
-  char remote_password_[7] = "";
+  char remote_password_[access_password::kMaxLength + 1] = "";
   ConnectionAuthState connection_auth_;
   // Reused across frames by the decode callback thread when a CPU NV12
   // native frame has to be materialized for a renderer that rejects it.

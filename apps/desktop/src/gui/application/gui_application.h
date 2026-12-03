@@ -66,6 +66,11 @@ private:
   void BindMainCallbacks(bool gallery_window = false);
   void BindTrustedDeviceCallbacks(bool gallery_window = false);
   void BindStreamCallbacks(StreamView& view);
+  void BeginStreamSettingsSync(StreamView& view, bool push);
+  void SyncStreamSettingsSync(StreamView& view);
+  void TickSettingsSync();
+  void DecideSettingsSync(bool allow);
+  void FinishSettingsSync(HostSettingsOffer pending, settings_sync::Code code);
   void Tick();
 #ifdef _WIN32
   void TickLocalHost();
@@ -105,6 +110,7 @@ private:
   void SyncStreamWindows();
   void InitializeStreamWindow(StreamView& view);
   void SyncStreamWindow(StreamView& view);
+  void SyncBitrateTierModels();
 #if defined(__APPLE__) || defined(_WIN32)
   void SyncShellDropTarget(StreamView& view);
   void BeginShellExport(StreamView& view);
@@ -138,6 +144,8 @@ private:
 #endif
   void UpdateLocalization();
   void ResetSettingsUi(bool gallery_window = false);
+  void RefreshPortablePreferences();
+  void TransferPortablePreferences(bool importing, bool gallery_window);
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
   bool SaveSettingsFromUi(bool gallery_window = false);
   // Overlay presets are isolated from the rest of the settings draft: these
@@ -165,16 +173,18 @@ private:
   void ResetPointerMotion();
   std::optional<VideoPoint> MapRemotePointer(RemoteSession& session, float x, float y,
                                             VideoPoint* relative_delta = nullptr);
-  void SyncCursorMode(StreamView& view, bool connected, int64_t connection_epoch);
+  void SyncCursorMode(StreamView& view, int64_t connection_epoch);
+  void ReleasePressedPointerInput(bool preserve_local_ui);
+#if defined(_WIN32)
+  void ReleaseWindowsPointer(StreamView& view);
+#endif
   void SendPointerInput(int button, int kind, float x, float y);
   void SendScrollInput(float delta_x, float delta_y, float x, float y);
   void SendKeyInput(const std::string &text, bool pressed, bool control,
                     bool alt, bool shift, bool meta);
-  // Stream control chords (Ctrl+Alt+←/→ display cycling, Ctrl+Alt+F
-  // fullscreen) are local actions: consumed ahead of the wire in
-  // SendRemoteInput, active only while a stream window holds input focus
-  // with control enabled. Swallowing mirrors the game-mode escape chord:
-  // the completing key-down, its auto-repeats and its key-up never cross.
+  // Stream control chords are consumed before the wire and key tracking,
+  // while a stream window owns input with control enabled. The completing
+  // key-down, its auto-repeats and its key-up stay local.
   bool ConsumeLocalKeyChord(const RemoteAction& action) override;
   void FireStreamHotkey(StreamHotkey hotkey);
   StreamHotkeyMatcher stream_hotkey_matcher_;

@@ -44,7 +44,7 @@ RemoteInputDispatcher::Result RemoteInputDispatcher::Push(
   // HostInfo owns raw arrays; it must never enter this value-copy queue.
   if (!Accepts(action)) return Result::rejected;
   std::unique_lock lock(mutex_);
-  if (stopping_ || !connected_.count(id)) return Result::rejected;
+  if (stopping_ || paused_ || !connected_.count(id)) return Result::rejected;
   if (!completion && (IsMove(action) || IsPixelScroll(action)) &&
       !pending_.empty()) {
     auto& last = pending_.back();
@@ -101,6 +101,24 @@ void RemoteInputDispatcher::Disconnect(const std::string& id) {
   }
   lock.unlock();
   ready_.notify_one();
+}
+
+void RemoteInputDispatcher::SetPaused(bool paused) {
+  std::lock_guard lock(mutex_);
+  if (stopping_ || paused_ == paused) return;
+  paused_ = paused;
+  if (paused)
+    for (const auto& id : connected_) QueueReleaseLocked(id);
+}
+
+bool RemoteInputDispatcher::InputPaused() {
+  std::lock_guard lock(mutex_);
+  return paused_;
+}
+
+bool RemoteInputDispatcher::PauseDrained() {
+  std::lock_guard lock(mutex_);
+  return paused_ && pending_.empty() && !executing_ && blocked_.empty();
 }
 
 void RemoteInputDispatcher::WaitIdle() {

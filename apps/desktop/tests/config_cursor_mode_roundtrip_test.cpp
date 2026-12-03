@@ -23,7 +23,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
 #ifdef _WIN32
 #include <process.h>
@@ -50,12 +49,6 @@ void SeedIni(const std::string& path, const std::string& body) {
   out << body;
 }
 
-std::string ReadFile(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  std::ostringstream contents;
-  contents << in.rdbuf();
-  return contents.str();
-}
 
 }  // namespace
 
@@ -113,13 +106,17 @@ int main() {
     ConfigCenter writer(config);
     Expect(writer.SetDeviceCursorMode("device-a", 0) == 0,
            "selecting smart must succeed");
-    Expect(ReadFile(config).find("\"device-a\":0") != std::string::npos,
-           "explicit smart pick must be written, not treated as 'no entry'");
+    auto defaults = writer.GetDesktopPreferences();
+    defaults.default_cursor_mode = 2;
+    Expect(writer.SetDesktopPreferences(defaults) == 0,
+           "changing the global cursor must succeed");
   }
   {
     ConfigCenter reader(config);
     Expect(reader.GetDeviceCursorMode("device-a") == 0,
            "explicit smart pick must survive reload");
+    Expect(reader.GetDeviceCursorMode("new device") == 2,
+           "unknown devices must see the changed global default");
     Expect(reader.GetDeviceCursorMode("device-b") == 2,
            "writing one device must not disturb another");
   }

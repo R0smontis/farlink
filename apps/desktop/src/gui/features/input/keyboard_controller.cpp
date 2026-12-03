@@ -200,6 +200,8 @@ int KeyboardController::SendKeyCommand(int key_code, bool is_down,
   action.k.scan_code = scan_code;
   action.k.extended = extended;
 
+  // Consume local chords before either the wire or the pressed-key heartbeat.
+  if (owner_.ConsumeLocalKeyChord(action)) return 0;
   owner_.SendRemoteInput(action);
 
   TrackPressedKey(key_code, is_down, scan_code, extended);

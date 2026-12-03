@@ -5,6 +5,7 @@
 #include "platform/path_backend.h"
 #include "platform/autostart_backend.h"
 #include "platform/harmony/harmony_autostart.h"
+#include "clipboard.h"
 #include "platform.h"
 #include <multimodalinput/oh_input_manager.h>
 #include <chrono>
@@ -68,6 +69,14 @@ bool SDL_SetClipboardText(const char* text) {
   return false;
 }
 bool SDL_HasClipboardText() { return Request({{"op", "clipboardHas"}}).value("ok", false); }
+
+bool crossdesk::Clipboard::SetPrivateText(const char* text, void*) {
+  return Request({{"op", "clipboardWritePrivate"}, {"text", text}}).value("ok", false);
+}
+
+bool crossdesk::Clipboard::HasPrivateText() {
+  return Request({{"op", "clipboardHasPrivate"}}).value("ok", false);
+}
 const char* SDL_GetCurrentVideoDriver() { return "harmony"; }
 const SDL_DisplayMode* SDL_GetCurrentDisplayMode(SDL_DisplayID id) {
   static thread_local SDL_DisplayMode mode;

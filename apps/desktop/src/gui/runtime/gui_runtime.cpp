@@ -97,11 +97,6 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
   if (!mouse && action.type != ControlType::keyboard &&
       action.type != ControlType::keyboard_state)
     return;
-  // Local stream chords are consumed before anything reaches the wire. The
-  // completing edge of a chord never crosses, and neither do its swallowed
-  // auto-repeats or key-up — the peer sees no phantom keys at all.
-  if (action.type == ControlType::keyboard && ConsumeLocalKeyChord(action))
-    return;
   const std::string& target_id = controlled_remote_id_;
   if (target_id.empty()) return;
   const bool group = gallery_group_control_id_ == target_id;
@@ -354,42 +349,12 @@ int GuiRuntime::CreateConnectionPeer() {
     signal_server_ip = config_center_->GetSignalServerHost();
     signal_server_port = config_center_->GetSignalServerPort();
 
-    std::string current_self_hosted_ip = config_center_->GetSignalServerHost();
-    bool use_cached_id = false;
-#if defined(__linux__) && !defined(__OHOS__)
-    try {
-      use_cached_id = settings_.LoadCachedSelfHostedIdentity();
-    } catch (const std::system_error&) {
-      // Keep the cached identity and avoid requesting a replacement identity
-      // when its file is temporarily inaccessible. SettingsManager logs why.
-      return -1;
-    }
-#else
-    use_cached_id = settings_.LoadCachedSelfHostedIdentity();
-#endif
-    if (!use_cached_id) {
-      LOG_INFO(
-          "secure_cache_v2.enc not found, will use empty id to get new id from "
-          "server");
-    }
-
-    if (use_cached_id && strlen(self_hosted_id_) > 0) {
-      memset(&self_hosted_user_id_, 0, sizeof(self_hosted_user_id_));
-      strncpy(self_hosted_user_id_, self_hosted_id_,
-              sizeof(self_hosted_user_id_) - 1);
-      self_hosted_user_id_[sizeof(self_hosted_user_id_) - 1] = '\0';
-      params_.user_id = self_hosted_user_id_;
-    } else {
-      memset(&self_hosted_user_id_, 0, sizeof(self_hosted_user_id_));
-      params_.user_id = self_hosted_user_id_;
-      LOG_INFO(
-          "Using empty id for self-hosted server, server will assign new id");
-    }
+    const bool use_cached_id = settings_.LoadCachedSelfHostedIdentity();
+    if (!use_cached_id) LOG_INFO("No cached self-hosted ID; server will assign one");
   } else {
     signal_server_ip = config_center_->GetDefaultServerHost();
     signal_server_port = config_center_->GetDefaultSignalServerPort();
     settings_.ActivateCachedPublicIdentity();
-    params_.user_id = client_id_with_password_;
   }
 
   const bool self_hosted = config_center_->IsSelfHosted();
@@ -414,17 +379,14 @@ int GuiRuntime::CreateConnectionPeer() {
   }
 
   const char *active_identity =
-      self_hosted ? self_hosted_user_id_ : client_id_with_password_;
+      self_hosted ? self_hosted_id_ : client_id_with_password_;
 #if defined(__linux__) && !defined(__OHOS__)
   // Publish the committed identity; an unconfirmed recovery credential must
   // not be advertised as the current connection password.
   HeadlessConsole::Instance().SetIdentity(active_identity);
 #endif
-  const std::string login_identity =
-      try_pending_identity ? pending_identity : std::string(active_identity);
-  std::memset(connection_login_identity_, 0,
-              sizeof(connection_login_identity_));
-  std::strncpy(connection_login_identity_, login_identity.c_str(),
+  const auto login_identity = try_pending_identity ? pending_identity.c_str() : active_identity;
+  std::strncpy(connection_login_identity_, login_identity,
                sizeof(connection_login_identity_) - 1);
   params_.user_id = connection_login_identity_;
 

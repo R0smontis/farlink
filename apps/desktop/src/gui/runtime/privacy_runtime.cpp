@@ -90,6 +90,7 @@ void GuiRuntime::HandlePrivacy() {
     std::lock_guard lock(privacy_commands_mutex_);
     commands.swap(privacy_commands_);
   }
+  if (remote_input_.InputPaused()) commands.clear();
   for (const auto& [remote_id, command] : commands) {
     if (!TrustedControllerAllowed(remote_id)) continue;
     // Keep admission and activation under the connection lock so an unknown

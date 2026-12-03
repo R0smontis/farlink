@@ -46,7 +46,9 @@ Both contain the same complete application, replace each other and preserve user
 
 If an ID or direct IP connection fails, choose **Retry** to try the same device again, or **Cancel**. Enter a password only when the host requires one or rejects the password you supplied.
 
-The eye button shows or hides the local password, the refresh button generates a new random password, and the pencil button lets you edit it. Passwords use **6 ASCII letters or digits**. Stay connected to the server when editing or refreshing a password. Wait for the change to succeed and the client to reconnect, then copy the current password. Controllers that saved the old password must enter it again.
+Use **Copy password** to copy the current local password, even when it is hidden. The eye button shows or hides the password, Refresh generates a random six-character password, and the pencil opens the editor. Custom passwords accept **6–64 printable ASCII characters** and are case-sensitive. Spaces count. The `@` character and all-space passwords are invalid.
+
+An ID password changes after the signaling server confirms it. Stock CrossDesk Server accepts only six characters when setting a password. Installing the patch on a compatible self-hosted server enables longer ID passwords. Updated clients can connect by ID with a longer password set by the compatible server. Controllers that saved the old password need to enter the new one. [Self-hosted setup for longer ID passwords](SELF_HOSTING_EN.md#long-id-passwords)
 
 <a id="lan-direct"></a>
 
@@ -58,7 +60,7 @@ The regular Windows, macOS, and Linux desktop clients can initiate and accept di
 
 1. **Enable and switch.** On each desktop client, select **Enable direct IP** under **Settings → General → Network** and save (enabled by default). Use the top-left button to switch to **Direct IP mode**.
 2. **Get the host address.** Read **Local IP / Port** on the host. The copy button copies the full `IP:port`. If several addresses are available, choose one reachable from the controller.
-3. **Connect and verify.** Enter an address such as `192.168.1.20:52888` or `[2001:db8::20]:52888` under **Remote IP / Port**, click **Connect**, and enter the host's six-character password for this mode. Omitting the port uses **52888**. Numeric IPv4 and IPv6 addresses are supported; hostnames are not.
+3. **Connect and verify.** Enter an address such as `192.168.1.20:52888` or `[2001:db8::20]:52888` under **Remote IP / Port**, click **Connect**, and enter the host’s direct IP password. Omitting the port uses **52888**. Use a numeric IPv4 or IPv6 address.
 4. **Save and reconnect.** Select **Remember password** in the password dialog if needed. Desktop clients show separate recent connections for ID and IP modes. Device records are kept even without a saved password; you will be prompted next time. Cards let you reconnect, rename devices, or remove records.
 
 A recent card shows **Online** only after a fresh response from the peer. IP cards use the saved endpoint and verify the host certificate. Reconnect once to verify an older record without a certificate. In ID mode, a server's login status alone does not confirm that the peer is responding. Unconfirmed cards remain clickable.
@@ -73,7 +75,7 @@ A recent card shows **Online** only after a fresh response from the peer. IP car
 
 **IPv6 addresses:** use `2001:db8::20` with the default port, or `[2001:db8::20]:52888` with an explicit port. Link-local addresses need the controller’s interface zone, for example `[fe80::1234%14]:52888` or a supported name such as `%en0`. Replace a copied host zone with the controller’s interface index or name for that network.
 
-**Passwords:** direct IP has its own **six-character, case-sensitive ASCII letter/digit password**. A missing password is generated automatically. Use the eye, refresh, and pencil buttons to show/hide, randomly generate, or customize it. A successful change applies immediately without restarting or connecting to a server. Controllers that saved the old password must enter the new one.
+**Passwords.** Direct IP uses its own password of **6–64 printable ASCII characters** with the same character rules as ID mode. Automatic passwords are six characters. Use **Copy password** in the IP panel to copy the current password. A successful change takes effect immediately and works without a signaling server. Controllers that saved the old password need to enter the new one. Update both clients before using a longer password.
 
 **Mode and availability:** the selected mode is remembered at the next launch. Switching back to ID mode changes the connection controls and recent list while IP listeners keep running. To stop direct IP, clear **Enable direct IP** in Settings and save. This disconnects IP sessions, releases listening ports, returns to ID mode, and hides the mode button. Existing ID sessions continue; IP passwords, ports, and recent records are retained for re-enabling.
 
@@ -121,7 +123,7 @@ Each connection opens its own control window. The first connection uses the defa
 | Display | Switch the remote monitor |
 | Peripherals → Keyboard | Choose shortcut handling or swap Ctrl and Command when controlling Windows from macOS or macOS from Windows. Sending `Ctrl+Alt+Del` to Windows requires the host service |
 | Peripherals → Mouse mode | Choose Smart, Controller or Host per device. Game Mouse has a separate switch |
-| Window → Watch mode | Scroll to zoom from 1× to 4×, drag to pan, or double-click to fit. Keyboard, pointer and scroll input stay local |
+| Watch mode / Return to control | Switch with the title bar button or the button beside the fullscreen control. When the title starts with “Watch mode”, scroll to zoom, drag to pan, or double-click to fit. Keyboard and pointer input stay local |
 | Speaker | Play / mute remote audio |
 | Folder | Open the dual-pane file browser and transfer files or folders between local and remote directories |
 | Video settings | Adjust video quality, capture frame rate, supported remote display resolution, and video preference |
@@ -131,6 +133,8 @@ Each connection opens its own control window. The first connection uses the defa
 | Disconnect | End the session. Updated hosts do not lock on disconnect. The operating system's own lock policy still applies |
 
 Controller Mouse uses absolute coordinates and draws the remote cursor shape locally. Host Mouse sends relative motion and shows the cursor in the video. Smart Mouse switches between them based on the host’s foreground fullscreen state. A controller remembers the choice per device. Older hosts retain their original behavior. When multiple viewers share a capture that includes the cursor, the controller hides its local copy.
+
+The network overlay starts in the bottom-right corner of the remote picture. Moving it saves its position for future sessions.
 
 Choose **Tools → Network overlay settings → Edit**, then close settings. Drag the inside of the card to move it, any edge to change one dimension, or a corner to change both. The opposite edge stays put and the card stops at the video boundary. Choose **Lock** to pass pointer input through the card to the video.
 

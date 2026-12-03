@@ -112,7 +112,7 @@ class SessionManager {
   };
   std::string ListenerError(const std::string& address) const;
   std::optional<ListenerIssue> TakeListenerWarning();
-  std::string TakeNewPassword();
+  const std::string& access_password() const { return access_password_; }
   int RetryAfter(const std::string& address, unsigned port) const;
   // A full 32-hex saved_device_id marks an ordinary saved-device reconnect:
   // discovery may then offer a fresh physical path for that same host. The
@@ -212,7 +212,7 @@ class SessionManager {
   bool stopping_ = false, network_drained_ = false;
   std::chrono::steady_clock::time_point interface_check_{};
   std::future<std::pair<std::string, nlohmann::json>> reset_job_;
-  std::string new_password_, access_password_;
+  std::string access_password_;
   // Null in controller-only mode: the embedded controller has no listener and
   // must never announce presence.
   std::unique_ptr<Discovery> discovery_;

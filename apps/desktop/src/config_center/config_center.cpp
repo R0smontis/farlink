@@ -1,5 +1,6 @@
 #include "config_center.h"
 
+#include <display_resolution_preferences.h>
 #include <video_frame_rate.h>
 #include <algorithm>
 #include <charconv>
@@ -15,6 +16,9 @@
 
 #include "SimpleIni.h"
 #include "autostart.h"
+#include "gui/features/gallery/gallery_stream_settings.h"
+#include "portable_preferences.h"
+#include "preference_files.h"
 #include "privacy/privacy_cover_style.h"
 #include "platform/autostart_backend.h"
 #include "platform/machine_identity.h"
@@ -38,9 +42,86 @@ namespace crossdesk {
 
 struct ConfigCenter::IniStorage : CSimpleIniA {
   nlohmann::json stream_window_sizes = nlohmann::json::object();
+  nlohmann::json recent_aliases = nlohmann::json::object();
 };
 
 namespace {
+
+using portable_preferences::DeviceSelector;
+using portable_preferences::Json;
+using portable_preferences::ReadPreferencesFile;
+using portable_preferences::ValidDeviceSelector;
+using portable_preferences::WritePreferencesAtomically;
+constexpr std::size_t kMaxLegacyPreferencesBytes = 8 * 1024 * 1024;
+
+Json ReadLegacyObject(const std::filesystem::path& path) {
+  std::string contents, error;
+  if (!ReadPreferencesFile(path, kMaxLegacyPreferencesBytes, contents, error)) return {};
+  auto saved = Json::parse(contents, nullptr, false);
+  return saved.is_object() ? std::move(saved) : Json{};
+}
+
+template <typename ParseValue>
+auto ReadDeviceMap(const Json& saved, ParseValue parse, bool strict,
+                   const char* field) {
+  using MapValue = typename decltype(parse(saved))::value_type;
+  std::map<std::string, MapValue> result;
+  if (!saved.is_object()) {
+    portable_preferences::Require(!strict, field);
+    return result;
+  }
+  for (const auto& [device, entry] : saved.items()) {
+    auto value = parse(entry);
+    if (device.empty() || !value || (strict && !ValidDeviceSelector(device))) {
+      portable_preferences::Require(!strict, field);
+      continue;
+    }
+    if (ValidDeviceSelector(device)) result.insert_or_assign(device, std::move(*value));
+    else result.try_emplace(DeviceSelector(device), std::move(*value));
+  }
+  return result;
+}
+
+auto ParseDeviceNumber(int lower, int upper, int multiple = 1) {
+  return [=](const Json& value) -> std::optional<int> {
+    if (!value.is_number_integer() ||
+        (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(upper)))
+      return std::nullopt;
+    const auto number = value.get<std::int64_t>();
+    if (number < lower || number > upper || number % multiple != 0) return std::nullopt;
+    return static_cast<int>(number);
+  };
+}
+
+std::optional<std::vector<DisplayResolutionPreference>> ParseDisplayResolutions(const Json& value) {
+  std::vector<DisplayResolutionPreference> result;
+  if (!ReadDisplayResolutionPreferences(value, result)) return std::nullopt;
+  return result;
+}
+
+auto DisplayResolutionsJson(const std::map<std::string, std::vector<DisplayResolutionPreference>>& devices) {
+  auto result = Json::object();
+  for (const auto& [device, displays] : devices)
+    result[device] = DisplayResolutionPreferencesJson(displays);
+  return result;
+}
+
+auto PortableDisplayResolutionsJson(
+    const std::map<std::string, std::vector<DisplayResolutionPreference>>& devices) {
+  auto result = DisplayResolutionsJson(devices);
+  for (auto& [_, displays] : result.items()) {
+    for (auto& display : displays)
+      display["display_key"] = DeviceSelector(display["display_key"].get_ref<const std::string&>());
+  }
+  return result;
+}
+
+std::optional<Json> ParseWindowSize(const Json& size) {
+  if (!size.is_array() || size.size() != 2 ||
+      !ParseDeviceNumber(640, 32768)(size[0]) || !ParseDeviceNumber(360, 32768)(size[1]))
+    return std::nullopt;
+  return size;
+}
 
 bool IsValidTurnModeValue(long value) {
   return value >= static_cast<long>(ConfigCenter::TURN_MODE::DISABLED) &&
@@ -86,8 +167,8 @@ std::string TrimAsciiWhitespace(std::string value) {
 
 ConfigCenter::NetworkOverlayConfig ClampNetworkOverlayConfig(
     ConfigCenter::NetworkOverlayConfig config) {
-  config.x_ratio = std::clamp(config.x_ratio, 0.0f, 1.0f);
-  config.y_ratio = std::clamp(config.y_ratio, 0.0f, 1.0f);
+  config.x_ratio = std::isfinite(config.x_ratio) ? std::clamp(config.x_ratio, 0.0f, 1.0f) : 1.0f;
+  config.y_ratio = std::isfinite(config.y_ratio) ? std::clamp(config.y_ratio, 0.0f, 1.0f) : 1.0f;
   if (config.x_logical && (!std::isfinite(*config.x_logical) || *config.x_logical < 0))
     config.x_logical.reset();
   if (config.y_logical && (!std::isfinite(*config.y_logical) || *config.y_logical < 0))
@@ -195,6 +276,64 @@ bool HasNetworkOverlayPresetName(
                      [&name](const auto& preset) { return preset.name == name; });
 }
 
+ConfigCenter::NetworkOverlayConfig ReadPortableOverlay(const Json& saved) {
+  namespace prefs = portable_preferences;
+  constexpr char field[] = "Invalid network overlay layout";
+  constexpr const char* booleans[] = {"show_clock", "show_transport", "show_fps",
+      "show_bitrate", "show_rtt", "show_frame_latency", "show_loss",
+      "show_resolution_tier", "show_codec", "show_endpoints", "editable"};
+  prefs::Require(saved.is_object() && saved.size() ==
+      7 + std::size(booleans) + saved.contains("x_logical") + saved.contains("y_logical"), field);
+  for (const auto* key : {"x_ratio", "y_ratio"}) prefs::Number(saved.at(key), 0, 1, field);
+  for (const auto* key : {"x_logical", "y_logical"}) {
+    if (saved.contains(key)) prefs::Number(saved.at(key), 0, std::numeric_limits<float>::max(), field);
+  }
+  prefs::Integer(saved.at("width"), 88, 460, field);
+  prefs::Integer(saved.at("height"), 36, 460, field);
+  prefs::Integer(saved.at("font_size"), 8, 24, field);
+  prefs::Integer(saved.at("opacity_percent"), 20, 100, field);
+  prefs::Integer(saved.at("layout_mode"), 0, 1, field);
+  for (const auto* key : booleans) prefs::Boolean(saved.at(key), field);
+  return NetworkOverlayConfigFromJson(saved);
+}
+
+std::vector<ConfigCenter::NetworkOverlayPreset> ReadPortableOverlayPresets(const Json& saved) {
+  namespace prefs = portable_preferences;
+  constexpr char field[] = "Invalid network overlay presets";
+  prefs::Require(saved.is_array() && !saved.empty() &&
+                 saved.size() <= ConfigCenter::kMaxNetworkOverlayPresets, field);
+  std::vector<ConfigCenter::NetworkOverlayPreset> presets;
+  presets.reserve(saved.size());
+  for (const auto& entry : saved) {
+    prefs::Require(entry.is_object() && entry.size() == 2, field);
+    auto name = entry.at("name").get<std::string>();
+    prefs::Require(!name.empty() && ConfigCenter::NormalizeNetworkOverlayPresetName(name) == name &&
+                   !HasNetworkOverlayPresetName(presets, name), field);
+    presets.push_back({std::move(name), ReadPortableOverlay(entry.at("config"))});
+  }
+  return presets;
+}
+
+constexpr std::size_t kMaxBitrateTiers = 12;
+
+void NormalizeBitrateTiers(std::vector<ConfigCenter::BitrateTierConfig>& tiers) {
+  const auto automatic = std::find_if(tiers.begin(), tiers.end(),
+      [](const auto& tier) { return tier.mbps == 0; });
+  if (automatic == tiers.end()) {
+    tiers.insert(tiers.begin(), {"自动（原画）", 0});
+  } else {
+    std::rotate(tiers.begin(), automatic, automatic + 1);
+    tiers.erase(std::remove_if(tiers.begin() + 1, tiers.end(),
+                    [](const auto& tier) { return tier.mbps == 0; }),
+                tiers.end());
+    if (tiers.front().name.empty()) tiers.front().name = "自动（原画）";
+  }
+  if (tiers.size() > kMaxBitrateTiers) tiers.resize(kMaxBitrateTiers);
+  for (auto& tier : tiers) {
+    if (tier.name.empty()) tier.name = "自定义";
+  }
+}
+
 }  // namespace
 
 ConfigCenter::ConfigCenter(const std::string& config_path)
@@ -206,23 +345,27 @@ ConfigCenter::ConfigCenter(const std::string& config_path)
 ConfigCenter::~ConfigCenter() {}
 
 int ConfigCenter::Load() {
-  SI_Error rc = ini_->LoadFile(config_path_.c_str());
+  std::lock_guard lock(preferences_mutex_);
+  std::error_code status_error;
+  const std::filesystem::path path(config_path_);
+  const auto status = std::filesystem::symlink_status(path, status_error);
+  const bool missing = status.type() == std::filesystem::file_type::not_found;
+  auto loaded = std::make_unique<IniStorage>();
+  loaded->SetUnicode(true);
+  if (!missing && (status_error || !std::filesystem::is_regular_file(status) ||
+                  loaded->LoadFile(config_path_.c_str()) < 0 || !loaded->GetSection(section_))) {
+    // Refuse to overwrite an existing profile that could not be read.
+    writable_ = false;
+    trusted_devices_only_.store(true);
+    discover_paired_shortcuts_.store(false);
+    LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
+    return -1;
+  }
+  writable_ = true;
+  ini_ = std::move(loaded);
   const char* gap_override = std::getenv("MINIRTC_GAP_RESERVE");
   video_gap_compensation_ = ini_->GetBoolValue(section_, "video_gap_compensation",
       !gap_override || std::strcmp(gap_override, "0") != 0);
-  if (rc < 0) {
-    std::error_code error;
-    if (std::filesystem::exists(config_path_, error) || error) {
-      // An unreadable existing configuration must not silently disable access
-      // restrictions or overwrite the user's settings with default values.
-      trusted_devices_only_.store(true);
-      discover_paired_shortcuts_.store(false);
-      LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
-      return -1;
-    }
-    Save();
-    return -1;
-  }
 
   bool persist_config_migration = false;
   // Hardware codecs are always preferred, with software fallback in MiniRTC.
@@ -405,76 +548,41 @@ int ConfigCenter::Load() {
   }
   video_true_color_444_ = ini_->GetLongValue(section_, "video_true_color_444", 0) == 1;
   legacy_wheel_sensitivity_percent_ = read_sensitivity("wheel_sensitivity_percent");
-  const auto devices = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_wheel_sensitivity", "{}"), nullptr, false);
-  device_wheel_sensitivity_.clear();
-  if (devices.is_object()) {
-    for (const auto& [device, value] : devices.items()) {
-      if (!device.empty() && value.is_number_integer() &&
-          IsValidInputSensitivity(value.get<std::int64_t>()))
-        device_wheel_sensitivity_.emplace(device, value.get<int>());
+  const auto read_device_numbers = [&](const char* key, int min, int max, int multiple = 1) {
+    const char* text = ini_->GetValue(section_, key, nullptr);
+    if (!text) return std::map<std::string, int>{};
+    const auto saved = Json::parse(text, nullptr, false);
+    auto numbers = ReadDeviceMap(saved, ParseDeviceNumber(min, max, multiple), false, key);
+    const Json canonical = numbers;
+    if (canonical != saved) {
+      ini_->SetValue(section_, key, canonical.dump().c_str());
+      persist_config_migration = true;
     }
-  }
-  const auto shortcut_modes = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_keyboard_shortcut_mode", "{}"), nullptr, false);
-  device_keyboard_shortcut_mode_.clear();
-  if (shortcut_modes.is_object()) {
-    for (const auto& [device, value] : shortcut_modes.items()) {
-      if (!device.empty() && value.is_number_integer()) {
-        const auto mode = value.get<std::int64_t>();
-        if (mode >= 0 && mode <= 1) device_keyboard_shortcut_mode_.emplace(device, static_cast<int>(mode));
-      }
-    }
-  }
-  const auto ctrl_cmd_swaps = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_ctrl_cmd_swap", "{}"), nullptr, false);
-  device_ctrl_cmd_swap_.clear();
-  if (ctrl_cmd_swaps.is_object()) {
-    for (const auto& [device, value] : ctrl_cmd_swaps.items()) {
-      if (!device.empty() && value.is_number_integer()) {
-        const auto enabled = value.get<std::int64_t>();
-        if (enabled >= 0 && enabled <= 1)
-          device_ctrl_cmd_swap_.emplace(device, static_cast<int>(enabled));
-      }
-    }
-  }
-  const auto bitrate_caps = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_video_bitrate_cap_bps", "{}"), nullptr, false);
-  device_video_bitrate_cap_bps_.clear();
-  if (bitrate_caps.is_object()) {
-    for (const auto& [device, value] : bitrate_caps.items()) {
-      if (!device.empty() && value.is_number_integer()) {
-        const auto bps = value.get<std::int64_t>();
-        if (bps >= 0 && bps <= 100'000'000 && (bps % 1'000'000) == 0)
-          device_video_bitrate_cap_bps_.emplace(device, static_cast<int>(bps));
-      }
-    }
-  }
-  const auto cursor_modes = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_cursor_mode", "{}"), nullptr, false);
-  device_cursor_mode_.clear();
-  if (cursor_modes.is_object()) {
-    for (const auto& [device, value] : cursor_modes.items()) {
-      if (!device.empty() && value.is_number_integer()) {
-        const auto mode = value.get<std::int64_t>();
-        if (mode >= 0 && mode <= 2)
-          device_cursor_mode_.emplace(device, static_cast<int>(mode));
-      }
-    }
-  }
+    return numbers;
+  };
+  device_wheel_sensitivity_ = read_device_numbers("device_wheel_sensitivity", 10, 500);
+  device_keyboard_shortcut_mode_ = read_device_numbers("device_keyboard_shortcut_mode", 0, 1);
+  device_ctrl_cmd_swap_ = read_device_numbers("device_ctrl_cmd_swap", 0, 1);
+  device_video_bitrate_cap_bps_ = read_device_numbers("device_video_bitrate_cap_bps", 0, 100'000'000, 1'000'000);
+  device_cursor_mode_ = read_device_numbers("device_cursor_mode", 0, 2);
   bitrate_tiers_.clear();
   const auto saved_tiers = nlohmann::json::parse(
       ini_->GetValue(section_, "video_bitrate_tiers", "[]"), nullptr, false);
   if (saved_tiers.is_array()) {
     for (const auto& entry : saved_tiers) {
       if (!entry.is_object()) continue;
-      const auto name = entry.value("name", std::string{});
-      const auto mbps = entry.value("mbps", -1);
+      const auto mbps_entry = entry.find("mbps");
+      if (mbps_entry == entry.end() || !mbps_entry->is_number_integer()) continue;
+      const auto mbps = mbps_entry->get<std::int64_t>();
       if (mbps < 0 || mbps > 100) continue;
-      if (bitrate_tiers_.size() >= 12) break;
-      bitrate_tiers_.push_back({name, mbps});
+      const auto name = entry.find("name");
+      bitrate_tiers_.push_back({name != entry.end() && name->is_string()
+                                   ? name->get<std::string>() : std::string{},
+                               static_cast<int>(mbps)});
+      if (bitrate_tiers_.size() == kMaxBitrateTiers) break;
     }
   }
+  if (!bitrate_tiers_.empty()) NormalizeBitrateTiers(bitrate_tiers_);
   network_overlay_config_ = NetworkOverlayConfig{};
   const auto saved_overlay = nlohmann::json::parse(
       ini_->GetValue(section_, "network_overlay_config", "{}"), nullptr, false);
@@ -583,9 +691,62 @@ int ConfigCenter::Load() {
         device_port_forward_rules_.emplace(device, std::move(rules));
     }
   }
-  auto sizes = nlohmann::json::parse(
-      ini_->GetValue(section_, "device_stream_window_sizes", "{}"), nullptr, false);
-  ini_->stream_window_sizes = sizes.is_object() ? std::move(sizes) : nlohmann::json::object();
+  const auto sizes = Json::parse(ini_->GetValue(section_, "device_stream_window_sizes", "{}"), nullptr, false);
+  ini_->stream_window_sizes = ReadDeviceMap(sizes, ParseWindowSize, false, "device_stream_window_sizes");
+  if (ini_->stream_window_sizes != sizes) {
+    ini_->SetValue(section_, "device_stream_window_sizes", ini_->stream_window_sizes.dump().c_str());
+    persist_config_migration = true;
+  }
+
+  // An explicit empty collection prevents a later import from reviving legacy data.
+  const auto read_or_migrate = [&](const char* key, const auto& legacy) {
+    if (const char* saved = ini_->GetValue(section_, key, nullptr))
+      return Json::parse(saved, nullptr, false);
+    auto value = legacy();
+    ini_->SetValue(section_, key, value.dump().c_str());
+    persist_config_migration = true;
+    return value;
+  };
+  const auto parent = path.parent_path();
+  const auto resolutions = read_or_migrate("device_display_resolutions", [&] {
+    auto previous = ReadLegacyObject(parent / "remote_display_resolutions.json");
+    if (previous.is_object() && previous.value("version", Json{}) == 1 && previous.contains("devices"))
+      return DisplayResolutionsJson(ReadDeviceMap(previous["devices"], ParseDisplayResolutions, false,
+                                                   "device_display_resolutions"));
+    return Json::object();
+  });
+  remote_display_preferences_ = ReadDeviceMap(resolutions, ParseDisplayResolutions, false,
+                                              "device_display_resolutions");
+  Json legacy_workspace;
+  if (!ini_->GetValue(section_, "deskhub_workspace", nullptr) ||
+      !ini_->GetValue(section_, "deskhub_stream_settings", nullptr))
+    legacy_workspace = ReadLegacyObject(parent / "deskhub.json");
+  const auto stream_settings = gallery::StreamSettings::FromJson(
+      read_or_migrate("deskhub_stream_settings", [&] {
+        const auto settings = legacy_workspace.find("stream_settings");
+        return settings == legacy_workspace.end() ? gallery::StreamSettings{}.ToJson()
+            : gallery::StreamSettings::FromJson(*settings).ToJson();
+      }));
+  deskhub_resolution_ = stream_settings.resolution;
+  deskhub_frame_rate_ = stream_settings.frame_rate;
+  deskhub_bandwidth_mbps_ = stream_settings.bandwidth_mbps;
+  read_or_migrate("deskhub_workspace", [&] {
+    if (legacy_workspace.is_object()) legacy_workspace.erase("stream_settings");
+    return std::move(legacy_workspace);
+  });
+  read_or_migrate("window_layout", [&] { return ReadLegacyObject(parent / "deskhub.json.window"); });
+  const auto aliases = read_or_migrate("recent_connection_aliases", [&] {
+    auto legacy = ReadLegacyObject(parent / "recent_connection_aliases.json");
+    const auto wrapped = legacy.find("aliases");
+    if (wrapped != legacy.end() && wrapped->is_object()) return Json(*wrapped);
+    return legacy.is_object() ? std::move(legacy) : Json::object();
+  });
+  if (aliases.is_object()) {
+    for (const auto& [id, alias] : aliases.items()) {
+      if (!id.empty() && alias.is_string() && !alias.get_ref<const std::string&>().empty())
+        ini_->recent_aliases[id] = alias;
+    }
+  }
   portable_service_prompt_suppressed_ =
       ini_->GetBoolValue(section_, "portable_service_prompt_suppressed",
                         portable_service_prompt_suppressed_);
@@ -599,55 +760,42 @@ int ConfigCenter::Load() {
     file_transfer_save_path_ = "";
   }
 
-  if (persist_config_migration && CommitIni() < 0) {
-    return -1;
-  }
-
-  return 0;
+  if ((missing || persist_config_migration) && CommitIni() < 0) return -1;
+  return missing ? -1 : 0;
 }
 
 int ConfigCenter::CommitIni(bool warn_only) {
-  // Write beside the destination and rename only after a complete save. A
-  // failed write must not truncate the last usable configuration.
-  const auto log_failure = [warn_only](const std::string& message) {
-    if (warn_only) LOG_WARN("{}", message);
-    else LOG_ERROR("{}", message);
-  };
-  static std::atomic<unsigned long> sequence{0};
-  const std::string temporary = config_path_ + ".tmp-" +
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-      "-" + std::to_string(sequence++);
-  std::error_code error;
-  if (ini_->SaveFile(temporary.c_str()) < 0) {
-    log_failure("Failed to write configuration: " + config_path_);
-    std::filesystem::remove(temporary, error);
-    return -1;
-  }
-  const auto previous = std::filesystem::status(config_path_, error);
-  if (!error && std::filesystem::is_regular_file(previous)) {
-    std::filesystem::permissions(temporary, previous.permissions(), error);
-    if (error) {
-      log_failure("Failed to preserve configuration permissions: " + error.message());
-      std::filesystem::remove(temporary, error);
-      return -1;
-    }
-  }
-  std::filesystem::rename(temporary, config_path_, error);
-  if (!error) return 0;
-  log_failure("Failed to replace configuration " + config_path_ + ": " + error.message());
-  std::filesystem::remove(temporary, error);
+  if (!writable_) return -1;
+  std::string contents;
+  if (ini_->Save(contents, true) >= 0 && WritePreferencesAtomically(config_path_, contents))
+    return 0;
+  if (warn_only) LOG_WARN("Failed to save configuration: {}", config_path_);
+  else LOG_ERROR("Failed to save configuration: {}", config_path_);
   return -1;
 }
 
-int ConfigCenter::StoreValues(
-    std::initializer_list<std::pair<const char*, std::string>> values) {
+int ConfigCenter::StoreValues(std::initializer_list<SettingValue> values) {
+  std::lock_guard lock(preferences_mutex_);
+  return StoreValuesLocked(values.begin(), values.size());
+}
+
+int ConfigCenter::StoreValuesLocked(const SettingValue* values, std::size_t size) {
+  if (!writable_) return -1;
   std::vector<std::pair<const char*, std::optional<std::string>>> previous;
-  for (const auto& value : values) {
-    const char* old = ini_->GetValue(section_, value.first, nullptr);
-    previous.emplace_back(value.first, old ? std::optional<std::string>(old) : std::nullopt);
-    ini_->SetValue(section_, value.first, value.second.c_str());
+  previous.reserve(size);
+  bool stored = true;
+  for (std::size_t i = 0; i < size; ++i) {
+    const auto& [key, value] = values[i];
+    if (const char* old = ini_->GetValue(section_, key, nullptr))
+      previous.emplace_back(key, std::string(old));
+    else
+      previous.emplace_back(key, std::nullopt);
+    if (ini_->SetValue(section_, key, value.c_str()) < 0) {
+      stored = false;
+      break;
+    }
   }
-  if (CommitIni() == 0) return 0;
+  if (stored && CommitIni() == 0) return 0;
   for (const auto& value : previous) {
     if (value.second) ini_->SetValue(section_, value.first, value.second->c_str());
     else ini_->Delete(section_, value.first);
@@ -656,6 +804,8 @@ int ConfigCenter::StoreValues(
 }
 
 int ConfigCenter::Save() {
+  std::lock_guard lock(preferences_mutex_);
+  if (!writable_) return -1;
   ini_->SetLongValue(section_, "language", static_cast<long>(language_));
   ini_->SetValue(section_, "connection_mode",
                 connection_mode_ == CONNECTION_MODE::DIRECT_IP ? "ip" : "id");
@@ -748,6 +898,7 @@ int ConfigCenter::Save() {
 }
 
 std::string ConfigCenter::ExportSharedHostConfig() const {
+  std::lock_guard lock(preferences_mutex_);
   CSimpleIniA host;
   host.SetUnicode(true);
   host.SetLongValue(section_, "shared_identity_config_version", 1);
@@ -774,6 +925,7 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
 }
 
 int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
+  std::lock_guard lock(preferences_mutex_);
   CSimpleIniA host;
   host.SetUnicode(true);
   if (host.LoadData(contents.c_str(), contents.size()) < 0 ||
@@ -822,6 +974,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
 // setters
 
 int ConfigCenter::SetLanguage(LANGUAGE language) {
+  std::lock_guard lock(preferences_mutex_);
   const int value = static_cast<int>(language);
   if (value < 0 || value > static_cast<int>(LANGUAGE::SYSTEM) || StoreValues({{"language", std::to_string(value)}}) != 0) return -1;
   language_ = language;
@@ -829,6 +982,7 @@ int ConfigCenter::SetLanguage(LANGUAGE language) {
 }
 
 int ConfigCenter::SetAutomaticUpdateChecks(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (enabled == automatic_update_checks_) return 0;
   if (StoreValues({{"automatic_update_checks", enabled ? "true" : "false"}}) != 0)
     return -1;
@@ -871,6 +1025,7 @@ int ConfigCenter::SetIpDirectEnabled(bool enabled) {
 }
 
 int ConfigCenter::SetDesktopRealtimeRateControl(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (desktop_realtime_rate_control_.load() == enabled) return 0;
   if (StoreValues({{"desktop_realtime_rate_control", enabled ? "true" : "false"}}) != 0) return -1;
   desktop_realtime_rate_control_.store(enabled);
@@ -878,12 +1033,14 @@ int ConfigCenter::SetDesktopRealtimeRateControl(bool enabled) {
 }
 
 ConfigCenter::DesktopPreferences ConfigCenter::GetDesktopPreferences() const {
+  std::lock_guard lock(preferences_mutex_);
   return {prefer_fast_lan_route_, DiscoverPairedShortcuts(), show_network_overlay_,
           silent_autostart_, video_gap_compensation_, turn_mode_,
           default_bitrate_mbps_, default_cursor_mode_};
 }
 
 int ConfigCenter::SetDesktopPreferences(const DesktopPreferences& p) {
+  std::lock_guard lock(preferences_mutex_);
   if (!IsValidTurnModeValue(static_cast<long>(p.turn_mode)) || p.default_cursor_mode < 0 ||
       p.default_cursor_mode > 2 || p.default_bitrate_mbps < 0 || p.default_bitrate_mbps > 100)
     return -1;
@@ -915,6 +1072,7 @@ int ConfigCenter::SetDesktopPreferences(const DesktopPreferences& p) {
 }
 
 int ConfigCenter::SetShowNetworkOverlay(bool visible) {
+  std::lock_guard lock(preferences_mutex_);
   if (show_network_overlay_ == visible) return 0;
   if (StoreValues({{"show_network_overlay", visible ? "true" : "false"}}) != 0)
     return -1;
@@ -923,6 +1081,7 @@ int ConfigCenter::SetShowNetworkOverlay(bool visible) {
 }
 
 int ConfigCenter::SetVideoGapCompensation(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (video_gap_compensation_ == enabled) return 0;
   if (StoreValues({{"video_gap_compensation", enabled ? "true" : "false"}}) != 0) return -1;
   video_gap_compensation_ = enabled;
@@ -930,6 +1089,7 @@ int ConfigCenter::SetVideoGapCompensation(bool enabled) {
 }
 
 int ConfigCenter::SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT format) {
+  std::lock_guard lock(preferences_mutex_);
   if (format > VIDEO_ENCODE_FORMAT::H265) return -1;
   if (StoreValues({{"video_encode_format", std::to_string(static_cast<int>(format))}}) != 0) return -1;
   video_encode_format_ = format;
@@ -937,6 +1097,7 @@ int ConfigCenter::SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT format) {
 }
 
 int ConfigCenter::SetVideoFrameRatePreference(int frame_rate) {
+  std::lock_guard lock(preferences_mutex_);
   if (!IsValidVideoFrameRate(frame_rate)) return -1;
   if (StoreValues({{"video_frame_rate_preference", std::to_string(frame_rate)}}) != 0) return -1;
   video_frame_rate_preference_ = frame_rate;
@@ -944,6 +1105,7 @@ int ConfigCenter::SetVideoFrameRatePreference(int frame_rate) {
 }
 
 int ConfigCenter::SetVideoTrueColor444(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   const int value = enabled ? 1 : 0;
   if (video_true_color_444_.load() == value) return 0;
   if (StoreValues({{"video_true_color_444", std::to_string(value)}}) != 0) return -1;
@@ -952,6 +1114,7 @@ int ConfigCenter::SetVideoTrueColor444(bool enabled) {
 }
 
 int ConfigCenter::SetTurnMode(TURN_MODE mode) {
+  std::lock_guard lock(preferences_mutex_);
   if (!IsValidTurnModeValue(static_cast<long>(mode))) return -1;
   if (StoreValues({{"turn_mode", std::to_string(static_cast<int>(mode))},
                    {"enable_turn", mode == TURN_MODE::DISABLED ? "false" : "true"}}) != 0) return -1;
@@ -960,6 +1123,7 @@ int ConfigCenter::SetTurnMode(TURN_MODE mode) {
 }
 
 int ConfigCenter::SetForceRelay(bool force_relay) {
+  std::lock_guard lock(preferences_mutex_);
   if (force_relay == IsForceRelay()) return 0;
   if (!force_relay) {
     return SetTurnMode(TURN_MODE::AUTO_UDP_TCP);
@@ -1063,6 +1227,7 @@ int ConfigCenter::SetAutostart(bool enabled) {
       return -1;
     }
   }
+  std::lock_guard lock(preferences_mutex_);
   enable_autostart_ = enabled;
   ini_->SetBoolValue(section_, "enable_autostart", enabled);
   // Keep both in-memory copies even if the file is temporarily unwritable,
@@ -1126,6 +1291,7 @@ int ConfigCenter::SetDaemon(bool enabled) {
 }
 
 int ConfigCenter::SetPrivacyScreen(bool enable_privacy_screen) {
+  std::lock_guard lock(preferences_mutex_);
   const bool previous = enable_privacy_screen_.load();
   if (previous == enable_privacy_screen) return 0;
   ini_->SetBoolValue(section_, "enable_privacy_screen", enable_privacy_screen);
@@ -1153,6 +1319,7 @@ bool ConfigCenter::IsPrivacyLocalUnlockAllowed() const {
 }
 
 int ConfigCenter::SetPrivacyBlackScreen(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (privacy_black_screen_.load() == enabled) return 0;
   const PrivacyCoverStyle style = enabled ? PrivacyCoverStyle::kBlack
                                           : PrivacyCoverStyle::kBranded;
@@ -1167,6 +1334,7 @@ int ConfigCenter::SetPrivacyBlackScreen(bool enabled) {
 }
 
 int ConfigCenter::SetPrivacyCoverStyle(int style) {
+  std::lock_guard lock(preferences_mutex_);
   if (!PrivacyCoverStyleValid(style)) return -1;
   if (privacy_cover_style_.load() == style) return 0;
   const auto value = static_cast<PrivacyCoverStyle>(style);
@@ -1188,6 +1356,7 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
 
 int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (StoreValues({{"save_remote_previews", enabled ? "true" : "false"}}) != 0) {
     return -1;
   }
@@ -1200,6 +1369,7 @@ bool ConfigCenter::IsSaveRemotePreviews() const {
 }
 
 int ConfigCenter::SetPauseVideoWhenMinimized(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (StoreValues({{"pause_video_when_minimized", enabled ? "true" : "false"}}) != 0) {
     return -1;
   }
@@ -1212,7 +1382,8 @@ bool ConfigCenter::IsPauseVideoWhenMinimized() const {
 }
 
 int ConfigCenter::GetWheelSensitivityPercent(const std::string& device) const {
-  const auto found = device_wheel_sensitivity_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_wheel_sensitivity_.find(DeviceSelector(device));
   return found == device_wheel_sensitivity_.end() ? legacy_wheel_sensitivity_percent_
                                                  : found->second;
 }
@@ -1221,11 +1392,12 @@ int ConfigCenter::SetInputSensitivity(const std::string& device,
                                      int mouse_percent, int wheel_percent) {
   if (device.empty() || !IsValidInputSensitivity(mouse_percent) ||
       !IsValidInputSensitivity(wheel_percent)) return -1;
+  std::lock_guard lock(preferences_mutex_);
 
   const auto mouse = std::make_pair("mouse_sensitivity_percent", std::to_string(mouse_percent));
   if (wheel_percent != GetWheelSensitivityPercent(device)) {
     auto devices = device_wheel_sensitivity_;
-    devices[device] = wheel_percent;
+    devices[DeviceSelector(device)] = wheel_percent;
     if (StoreValues({mouse, {"device_wheel_sensitivity", nlohmann::json(devices).dump()}}) != 0)
       return -1;
     device_wheel_sensitivity_ = std::move(devices);
@@ -1237,21 +1409,24 @@ int ConfigCenter::SetInputSensitivity(const std::string& device,
 }
 
 int ConfigCenter::GetKeyboardShortcutMode(const std::string& device) const {
-  const auto found = device_keyboard_shortcut_mode_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_keyboard_shortcut_mode_.find(DeviceSelector(device));
   return found == device_keyboard_shortcut_mode_.end() ? 0 : found->second;
 }
 
 bool ConfigCenter::IsCtrlCommandSwapEnabled(const std::string& device) const {
-  const auto found = device_ctrl_cmd_swap_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_ctrl_cmd_swap_.find(DeviceSelector(device));
   return found != device_ctrl_cmd_swap_.end() && found->second == 1;
 }
 
 int ConfigCenter::SetCtrlCommandSwapEnabled(const std::string& device,
                                             bool enabled) {
   if (device.empty()) return -1;
+  std::lock_guard lock(preferences_mutex_);
   if (enabled == IsCtrlCommandSwapEnabled(device)) return 0;
   auto devices = device_ctrl_cmd_swap_;
-  devices[device] = enabled ? 1 : 0;
+  devices[DeviceSelector(device)] = enabled ? 1 : 0;
   if (StoreValues({{"device_ctrl_cmd_swap", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_ctrl_cmd_swap_ = std::move(devices);
@@ -1260,9 +1435,10 @@ int ConfigCenter::SetCtrlCommandSwapEnabled(const std::string& device,
 
 int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
   if (device.empty() || mode < 0 || mode > 1) return -1;
+  std::lock_guard lock(preferences_mutex_);
   if (mode == GetKeyboardShortcutMode(device)) return 0;
   auto devices = device_keyboard_shortcut_mode_;
-  devices[device] = mode;
+  devices[DeviceSelector(device)] = mode;
   if (StoreValues({{"device_keyboard_shortcut_mode", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_keyboard_shortcut_mode_ = std::move(devices);
@@ -1270,21 +1446,25 @@ int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
 }
 
 int ConfigCenter::GetVideoBitrateCapBps(const std::string& device) const {
-  const auto found = device_video_bitrate_cap_bps_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_video_bitrate_cap_bps_.find(DeviceSelector(device));
   return found == device_video_bitrate_cap_bps_.end() ? default_bitrate_mbps_ * 1'000'000 : found->second;
 }
 
 int ConfigCenter::GetDeviceCursorMode(const std::string& device) const {
-  const auto found = device_cursor_mode_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_cursor_mode_.find(DeviceSelector(device));
   return found == device_cursor_mode_.end() ? default_cursor_mode_ : found->second;
 }
 
 int ConfigCenter::SetDeviceCursorMode(const std::string& device, int mode) {
   if (device.empty() || mode < 0 || mode > 2) return -1;
-  const auto existing = device_cursor_mode_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_cursor_mode_.find(selector);
   if (existing != device_cursor_mode_.end() && existing->second == mode) return 0;
   auto modes = device_cursor_mode_;
-  modes[device] = mode;
+  modes[selector] = mode;
   if (StoreValues({{"device_cursor_mode", nlohmann::json(modes).dump()}}) != 0)
     return -1;
   device_cursor_mode_ = std::move(modes);
@@ -1296,10 +1476,12 @@ int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
   // tiers persist cleanly alongside the built-in defaults.
   if (device.empty() || bps < 0 || bps > 100'000'000) return -1;
   if (bps != 0 && (bps < 1'000'000 || (bps % 1'000'000) != 0)) return -1;
-  const auto existing = device_video_bitrate_cap_bps_.find(device);
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_video_bitrate_cap_bps_.find(selector);
   if (existing != device_video_bitrate_cap_bps_.end() && existing->second == bps) return 0;
   auto devices = device_video_bitrate_cap_bps_;
-  devices[device] = bps;
+  devices[selector] = bps;
   if (StoreValues({{"device_video_bitrate_cap_bps", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_video_bitrate_cap_bps_ = std::move(devices);
@@ -1307,6 +1489,7 @@ int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
 }
 
 std::vector<ConfigCenter::BitrateTierConfig> ConfigCenter::GetBitrateTiers() const {
+  std::lock_guard lock(preferences_mutex_);
   if (!bitrate_tiers_.empty()) return bitrate_tiers_;
   return {
       {"自动（原画）", 0},
@@ -1317,23 +1500,39 @@ std::vector<ConfigCenter::BitrateTierConfig> ConfigCenter::GetBitrateTiers() con
 }
 
 int ConfigCenter::SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers) {
-  if (tiers.empty() || tiers.size() > 12) return -1;
-  std::vector<BitrateTierConfig> normalized;
-  normalized.reserve(tiers.size());
-  bool has_auto = false;
-  for (const auto& t : tiers) {
-    if (t.mbps < 0 || t.mbps > 100) return -1;
-    if (t.mbps == 0) {
-      if (has_auto) continue;
-      has_auto = true;
-      normalized.push_back({t.name.empty() ? "自动（原画）" : t.name, 0});
-    } else {
-      normalized.push_back({t.name.empty() ? "自定义" : t.name, t.mbps});
-    }
+  std::lock_guard lock(preferences_mutex_);
+  if (tiers.empty() || tiers.size() > kMaxBitrateTiers ||
+      std::any_of(tiers.begin(), tiers.end(),
+                  [](const auto& tier) { return tier.mbps < 0 || tier.mbps > 100; }) ||
+      (tiers.size() == kMaxBitrateTiers &&
+       std::none_of(tiers.begin(), tiers.end(),
+                    [](const auto& tier) { return tier.mbps == 0; }))) {
+    return -1;
   }
-  if (!has_auto) {
-    normalized.insert(normalized.begin(), {"自动（原画）", 0});
+  auto normalized = tiers;
+  NormalizeBitrateTiers(normalized);
+  return CommitBitrateTiers(std::move(normalized));
+}
+
+int ConfigCenter::MoveBitrateTier(int from, int to) {
+  if (from <= 0 || to <= 0) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  auto tiers = GetBitrateTiers();
+  if (from >= static_cast<int>(tiers.size()) || to >= static_cast<int>(tiers.size()))
+    return -1;
+  if (from == to) return 0;
+  const auto begin = tiers.begin();
+  if (from < to) {
+    std::rotate(begin + from, begin + from + 1, begin + to + 1);
+  } else {
+    std::rotate(begin + to, begin + from, begin + from + 1);
   }
+  return CommitBitrateTiers(std::move(tiers));
+}
+
+int ConfigCenter::CommitBitrateTiers(std::vector<BitrateTierConfig> normalized) {
+  std::lock_guard lock(preferences_mutex_);
+  if (normalized == bitrate_tiers_) return 0;
   nlohmann::json payload = nlohmann::json::array();
   for (const auto& t : normalized) {
     payload.push_back({{"name", t.name}, {"mbps", t.mbps}});
@@ -1371,6 +1570,7 @@ std::string ConfigCenter::GetActiveNetworkOverlayPreset() const {
 }
 
 int ConfigCenter::SetNetworkOverlayConfig(const NetworkOverlayConfig& config) {
+  std::lock_guard lock(preferences_mutex_);
   const NetworkOverlayConfig clamped = ClampNetworkOverlayConfig(config);
   bool clear_active = false;
   if (!active_network_overlay_preset_.empty()) {
@@ -1445,36 +1645,117 @@ int ConfigCenter::SetNetworkOverlayPresetState(
 
 std::optional<ConfigCenter::StreamWindowSize> ConfigCenter::GetStreamWindowSize(
     const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
   const auto& sizes = ini_->stream_window_sizes;
-  const auto it = sizes.find(device);
-  if (it == sizes.end() || !it->is_array() || it->size() != 2 ||
-      !(*it)[0].is_number_integer() || !(*it)[1].is_number_integer())
-    return std::nullopt;
-  const auto width = (*it)[0].get<std::int64_t>();
-  const auto height = (*it)[1].get<std::int64_t>();
-  if (!ValidStreamWindowSize(width, height)) return std::nullopt;
-  return StreamWindowSize{static_cast<int>(width), static_cast<int>(height)};
+  const auto it = sizes.find(DeviceSelector(device));
+  if (it == sizes.end()) return std::nullopt;
+  return StreamWindowSize{(*it)[0].get<int>(), (*it)[1].get<int>()};
 }
 
 int ConfigCenter::SetStreamWindowSize(const std::string& device, StreamWindowSize size) {
   if (device.empty() || !ValidStreamWindowSize(size.width, size.height)) return -1;
+  std::lock_guard lock(preferences_mutex_);
   if (GetStreamWindowSize(device) == size) return 0;
   auto sizes = ini_->stream_window_sizes;
-  sizes[device] = {size.width, size.height};
+  sizes[DeviceSelector(device)] = {size.width, size.height};
   if (StoreValues({{"device_stream_window_sizes", sizes.dump()}}) != 0) return -1;
   ini_->stream_window_sizes = std::move(sizes);
   return 0;
 }
 
-int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
-  portable_service_prompt_suppressed_ = suppressed;
-  ini_->SetBoolValue(section_, "portable_service_prompt_suppressed",
-                    portable_service_prompt_suppressed_);
-  SI_Error rc = CommitIni();
-  if (rc < 0) {
-    return -1;
-  }
+bool ConfigCenter::MatchesDisplayPreferenceKey(std::string_view native, std::string_view saved) {
+  return native == saved || (ValidDeviceSelector(saved) && DeviceSelector(native) == saved);
+}
 
+std::vector<DisplayResolutionPreference> ConfigCenter::GetRemoteDisplayPreferences(
+    const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = remote_display_preferences_.find(DeviceSelector(device));
+  return found == remote_display_preferences_.end()
+      ? std::vector<DisplayResolutionPreference>{} : found->second;
+}
+
+bool ConfigCenter::RememberRemoteDisplayPreference(
+    const std::string& device, const DisplayResolutionPreference& preference) {
+  if (device.empty() || !ValidDisplayResolutionPreference(preference)) return false;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  auto updated = GetRemoteDisplayPreferences(selector);
+  const auto found = std::find_if(updated.begin(), updated.end(), [&](const auto& saved) {
+    return MatchesDisplayPreferenceKey(preference.display_key, saved.display_key);
+  });
+  if (found != updated.end()) {
+    if (found->resolution == preference.resolution && found->display_key == preference.display_key)
+      return true;
+    *found = preference;
+  } else {
+    if (updated.size() == kMaxResolutionDisplays) updated.erase(updated.begin());
+    updated.push_back(preference);
+  }
+  auto devices = DisplayResolutionsJson(remote_display_preferences_);
+  devices[selector] = DisplayResolutionPreferencesJson(updated);
+  if (StoreValues({{"device_display_resolutions", devices.dump()}}) != 0) return false;
+  remote_display_preferences_.insert_or_assign(selector, std::move(updated));
+  return true;
+}
+
+gallery::StreamSettings ConfigCenter::GetDeskHubStreamSettings() const {
+  std::lock_guard lock(preferences_mutex_);
+  return {deskhub_resolution_, deskhub_frame_rate_, deskhub_bandwidth_mbps_};
+}
+
+int ConfigCenter::SetDeskHubStreamSettings(const gallery::StreamSettings& settings) {
+  if (!settings.Valid()) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  if (settings.resolution == deskhub_resolution_ && settings.frame_rate == deskhub_frame_rate_ &&
+      settings.bandwidth_mbps == deskhub_bandwidth_mbps_) return 0;
+  if (StoreValues({{"deskhub_stream_settings", settings.ToJson().dump()}}) != 0) return -1;
+  deskhub_resolution_ = settings.resolution;
+  deskhub_frame_rate_ = settings.frame_rate;
+  deskhub_bandwidth_mbps_ = settings.bandwidth_mbps;
+  return 0;
+}
+
+std::string ConfigCenter::GetDeskHubWorkspace() const {
+  std::lock_guard lock(preferences_mutex_);
+  return ini_->GetValue(section_, "deskhub_workspace", "null");
+}
+
+int ConfigCenter::SetDeskHubWorkspace(const std::string& workspace) {
+  return StoreValues({{"deskhub_workspace", workspace}});
+}
+
+std::string ConfigCenter::GetWindowLayout() const {
+  std::lock_guard lock(preferences_mutex_);
+  return ini_->GetValue(section_, "window_layout", "null");
+}
+
+int ConfigCenter::SetWindowLayout(const std::string& layout) {
+  return StoreValues({{"window_layout", layout}});
+}
+
+std::string ConfigCenter::GetRecentConnectionAlias(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  return ini_->recent_aliases.value(device, std::string{});
+}
+
+int ConfigCenter::SetRecentConnectionAlias(const std::string& device, const std::string& alias) {
+  std::lock_guard lock(preferences_mutex_);
+  if (device.empty()) return -1;
+  if (ini_->recent_aliases.value(device, std::string{}) == alias) return 0;
+  auto updated = ini_->recent_aliases;
+  if (alias.empty()) updated.erase(device);
+  else updated[device] = alias;
+  if (StoreValues({{"recent_connection_aliases", updated.dump()}}) != 0) return -1;
+  ini_->recent_aliases = std::move(updated);
+  return 0;
+}
+
+int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
+  std::lock_guard lock(preferences_mutex_);
+  if (StoreValues({{"portable_service_prompt_suppressed", suppressed ? "true" : "false"}}) != 0)
+    return -1;
+  portable_service_prompt_suppressed_ = suppressed;
   return 0;
 }
 
@@ -1559,14 +1840,14 @@ bool ConfigCenter::IsPortableServicePromptSuppressed() const {
 
 int ConfigCenter::SetFileTransferSavePath(const std::string& path) {
   if (path.size() >= 512 || std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32 || c == 127; })) return -1;
-  std::lock_guard<std::mutex> lock(file_path_mutex_);
+  std::lock_guard lock(preferences_mutex_);
   if (StoreValues({{"file_transfer_save_path", path}}) != 0) return -1;
   file_transfer_save_path_ = path;
   return 0;
 }
 
 std::string ConfigCenter::GetFileTransferSavePath() const {
-  std::lock_guard<std::mutex> lock(file_path_mutex_);
+  std::lock_guard lock(preferences_mutex_);
   return file_transfer_save_path_;
 }
 std::set<std::uint16_t> ConfigCenter::GetPortForwardAllowlist(
@@ -1625,6 +1906,226 @@ int ConfigCenter::SetPortForwardRules(
     return -1;
   device_port_forward_rules_ = std::move(updated);
   return 0;
+}
+
+bool ConfigCenter::ExportPortablePreferences(std::string& payload, std::string& error) {
+  return TransferPortablePreferences({}, &payload, error);
+}
+
+bool ConfigCenter::ImportPortablePreferences(std::string_view payload, std::string& error) {
+  return TransferPortablePreferences(payload, nullptr, error);
+}
+
+bool ConfigCenter::ExportPortablePreferencesFile(const std::filesystem::path& path,
+                                                 std::string& error) {
+  std::error_code ec;
+  for (const auto* name : {"remote_display_resolutions.json", "deskhub.json",
+                           "deskhub.json.window", "recent_connection_aliases.json"}) {
+    if (std::filesystem::equivalent(path, std::filesystem::path(config_path_).parent_path() / name, ec)) {
+      error = "Choose a separate file for exported settings";
+      return false;
+    }
+  }
+  auto extension = path.extension().native();
+  std::transform(extension.begin(), extension.end(), extension.begin(), [](auto c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<decltype(c)>(c + 'a' - 'A') : c;
+  });
+  if (extension != std::filesystem::path(".json").native() ||
+      std::filesystem::equivalent(path, config_path_, ec)) {
+    error = "Choose a separate .json file for exported settings";
+    return false;
+  }
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (status.type() != std::filesystem::file_type::not_found) {
+    // A chosen destination may be a LAN identity, recent record or other
+    // JSON state. Overwrite only an existing Farlink preference snapshot.
+    std::string previous;
+    if (ec || !std::filesystem::is_regular_file(status) ||
+        !ReadPreferencesFile(path, kMaxPortablePreferencesBytes, previous, error)) {
+      error = "Cannot replace selected settings file";
+      return false;
+    }
+    const auto existing = Json::parse(previous, nullptr, false);
+    if (!existing.is_object() || !existing.contains("format") ||
+        existing["format"] != portable_preferences::kFormat) {
+      error = "Choose a separate file for exported settings";
+      return false;
+    }
+  }
+  std::string payload;
+  if (!ExportPortablePreferences(payload, error)) return false;
+  if (WritePreferencesAtomically(path, payload)) return true;
+  error = "Cannot write settings file";
+  return false;
+}
+
+bool ConfigCenter::ImportPortablePreferencesFile(const std::filesystem::path& path,
+                                                 std::string& error) {
+  std::string payload;
+  return ReadPreferencesFile(path, kMaxPortablePreferencesBytes, payload, error) &&
+         ImportPortablePreferences(payload, error);
+}
+
+bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
+                                               std::string* output, std::string& error) {
+  namespace prefs = portable_preferences;
+  error.clear();
+  try {
+    Json document;
+    const Json* settings = nullptr;
+    if (!output) {
+      prefs::Require(!payload.empty() && payload.size() <= kMaxPortablePreferencesBytes,
+                     "Settings payload is empty or too large");
+      document = prefs::Parse(payload);
+      prefs::Require(document.is_object() && document.size() == 3 &&
+                         document.contains("format") && document["format"] == prefs::kFormat &&
+                         document.contains("version") && document.contains("preferences"),
+                     "Invalid settings document");
+      prefs::Integer(document["version"], prefs::kVersion, prefs::kVersion,
+                     "Unsupported settings version");
+      settings = &document["preferences"];
+    }
+
+    std::lock_guard lock(preferences_mutex_);
+    prefs::Require(writable_, "Cannot use unreadable local settings");
+    prefs::Codec codec(settings);
+    codec.IntegerField("language", language_, 0, static_cast<int>(LANGUAGE::SYSTEM));
+    codec.BooleanField("automatic_update_checks", automatic_update_checks_);
+    codec.BooleanField("prefer_fast_lan_route", prefer_fast_lan_route_);
+    codec.BooleanField("show_network_overlay", show_network_overlay_);
+    codec.BooleanField("silent_autostart", silent_autostart_);
+    codec.BooleanField("video_gap_compensation", video_gap_compensation_);
+    codec.BooleanField("desktop_realtime_rate_control", desktop_realtime_rate_control_);
+    codec.BooleanField("save_remote_previews", save_remote_previews_);
+    codec.BooleanField("pause_video_when_minimized", pause_video_when_minimized_);
+    if (codec.Importing()) {
+      const auto cover = prefs::Integer(codec.Member("privacy_cover_style"), 0, 2,
+                                        "Invalid privacy cover style");
+      codec.Write("privacy_cover_style", PrivacyCoverStyleToString(static_cast<PrivacyCoverStyle>(cover)));
+      const bool black = cover == static_cast<int>(PrivacyCoverStyle::kBlack);
+      codec.Write("privacy_black_screen", black ? "true" : "false");
+      codec.Publish(privacy_cover_style_, cover);
+      codec.Publish(privacy_black_screen_, black);
+    } else {
+      codec.Output()["privacy_cover_style"] = GetPrivacyCoverStyle();
+    }
+    codec.IntegerField("video_encode_format", video_encode_format_, 0,
+                       static_cast<int>(VIDEO_ENCODE_FORMAT::H265));
+    codec.IntegerField("turn_mode", turn_mode_, 0, static_cast<int>(TURN_MODE::FORCE_TCP));
+    codec.IntegerField("direct_start_bitrate_bps", direct_start_bitrate_bps_, 300'000, 80'000'000);
+    codec.IntegerField("relay_start_bitrate_bps", relay_start_bitrate_bps_, 300'000, 80'000'000);
+    codec.BooleanField("disable_receiver_padding_probing", disable_receiver_padding_probing_);
+    codec.IntegerField("default_bitrate_mbps", default_bitrate_mbps_, 0, 100);
+    codec.IntegerField("default_cursor_mode", default_cursor_mode_, 0, 2);
+    codec.IntegerField("mouse_sensitivity_percent", mouse_sensitivity_percent_, 10, 500);
+    codec.IntegerField("wheel_sensitivity_percent", legacy_wheel_sensitivity_percent_, 10, 500);
+    codec.IntegerField("video_true_color_444", video_true_color_444_, 0, 1);
+    codec.Scalar("video_frame_rate_preference", video_frame_rate_preference_, [](const Json& value) {
+      const auto fps = prefs::Integer(value, 30, 144, "Invalid preferred frame rate");
+      prefs::Require(IsValidVideoFrameRate(fps), "Invalid preferred frame rate");
+      return fps;
+    });
+
+    const auto device_numbers = [&](const char* key, auto& values, int min, int max, int multiple = 1) {
+      codec.Object(key, key, values, [](const auto& v) { return Json(v); },
+          [&](const Json& v) { return ReadDeviceMap(v, ParseDeviceNumber(min, max, multiple), true, key); });
+    };
+    device_numbers("device_wheel_sensitivity", device_wheel_sensitivity_, 10, 500);
+    device_numbers("device_keyboard_shortcut_mode", device_keyboard_shortcut_mode_, 0, 1);
+    device_numbers("device_ctrl_cmd_swap", device_ctrl_cmd_swap_, 0, 1);
+    device_numbers("device_video_bitrate_cap_bps", device_video_bitrate_cap_bps_, 0, 100'000'000, 1'000'000);
+    device_numbers("device_cursor_mode", device_cursor_mode_, 0, 2);
+    codec.Object("device_stream_window_sizes", "device_stream_window_sizes", ini_->stream_window_sizes,
+        [](const Json& sizes) -> const Json& { return sizes; }, [](const Json& values) {
+          return Json(ReadDeviceMap(values, ParseWindowSize, true, "Invalid stream window size"));
+        });
+    codec.Object("device_display_resolutions", "device_display_resolutions", remote_display_preferences_,
+        PortableDisplayResolutionsJson, [](const Json& values) {
+          return ReadDeviceMap(values, [](const Json& entries) {
+            if (entries.is_array()) {
+              for (const auto& entry : entries)
+                prefs::Require(entry.is_object() && entry.size() == 3 &&
+                               entry.contains("display_key") && entry["display_key"].is_string() &&
+                               ValidDeviceSelector(entry["display_key"].get_ref<const std::string&>()),
+                               "Invalid display resolution settings");
+            }
+            return ParseDisplayResolutions(entries);
+          }, true, "Invalid display resolution settings");
+        });
+    codec.Object("bitrate_tiers", "video_bitrate_tiers", bitrate_tiers_,
+        [&](const auto& tiers) {
+          auto encoded = Json::array();
+          const auto write = [&](const auto& entries) {
+            for (const auto& tier : entries) encoded.push_back({{"name", tier.name}, {"mbps", tier.mbps}});
+          };
+          if (tiers.empty()) write(GetBitrateTiers());
+          else write(tiers);
+          return encoded;
+        }, [](const Json& values) {
+          prefs::Require(values.is_array() && !values.empty() && values.size() <= kMaxBitrateTiers,
+                         "Invalid bitrate tiers");
+          std::vector<BitrateTierConfig> tiers;
+          tiers.reserve(values.size());
+          for (const auto& row : values) {
+            prefs::Require(row.is_object() && row.size() == 2, "Invalid bitrate tier");
+            const auto name = row.at("name").get<std::string>();
+            prefs::Require(!name.empty(), "Invalid bitrate tier name");
+            const auto mbps = prefs::Integer(row.at("mbps"), 0, 100, "Invalid bitrate cap");
+            prefs::Require(tiers.empty() ? mbps == 0 : mbps != 0, "Auto bitrate tier must be first");
+            tiers.push_back({name, mbps});
+          }
+          return tiers;
+        });
+
+    codec.Object("network_overlay_config", "network_overlay_config", network_overlay_config_,
+                 NetworkOverlayConfigJson, ReadPortableOverlay);
+    codec.Object("network_overlay_presets", "network_overlay_presets", network_overlay_presets_,
+                 NetworkOverlayPresetsJson, ReadPortableOverlayPresets);
+    if (codec.Importing()) {
+      const auto active = codec.Member("network_overlay_active_preset").get<std::string>();
+      if (!active.empty()) {
+        const auto& presets = settings->at("network_overlay_presets");
+        const auto preset = std::find_if(presets.begin(), presets.end(), [&](const auto& entry) {
+          return entry.at("name") == active;
+        });
+        prefs::Require(preset != presets.end() &&
+            ReadPortableOverlay(preset->at("config")) == ReadPortableOverlay(settings->at("network_overlay_config")),
+            "Active overlay preset must match the overlay layout");
+      }
+      const auto& wall = codec.Member("deskhub_stream_settings");
+      prefs::Require(wall.is_object() && wall.size() == 3, "Invalid DeskHub stream settings");
+      gallery::StreamSettings stream{
+          prefs::Integer(wall.at("resolution"), 0, 7, "Invalid DeskHub resolution"),
+          prefs::Integer(wall.at("frame_rate"), 0, 60, "Invalid DeskHub frame rate"),
+          prefs::Integer(wall.at("bandwidth_mbps"), 2, 100, "Invalid DeskHub bandwidth")};
+      prefs::Require(stream.Valid(), "Invalid DeskHub stream settings");
+      codec.Write("deskhub_stream_settings", stream.ToJson().dump());
+      codec.Publish(deskhub_resolution_, stream.resolution);
+      codec.Publish(deskhub_frame_rate_, stream.frame_rate);
+      codec.Publish(deskhub_bandwidth_mbps_, stream.bandwidth_mbps);
+      codec.Write("network_overlay_active_preset", active);
+      codec.Publish(active_network_overlay_preset_, active);
+      codec.Write("enable_turn", settings->at("turn_mode") == 0 ? "false" : "true");
+      codec.CheckComplete();
+      prefs::Require(StoreValuesLocked(codec.Settings().data(), codec.Settings().size()) == 0,
+                     "Cannot save local settings");
+      codec.Commit();
+    } else {
+      auto& encoded = codec.Output();
+      encoded["network_overlay_active_preset"] = active_network_overlay_preset_;
+      encoded["deskhub_stream_settings"] = GetDeskHubStreamSettings().ToJson();
+      auto bytes = Json{{"format", prefs::kFormat}, {"version", prefs::kVersion},
+                        {"preferences", std::move(encoded)}}.dump();
+      prefs::Require(bytes.size() <= kMaxPortablePreferencesBytes, "Settings payload is too large");
+      *output = std::move(bytes);
+    }
+    return true;
+  } catch (const prefs::Invalid& invalid) {
+    error = invalid.what();
+  } catch (const Json::exception&) {
+    error = "Invalid settings document";
+  }
+  return false;
 }
 
 }  // namespace crossdesk

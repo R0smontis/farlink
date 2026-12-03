@@ -929,7 +929,9 @@ private struct PasswordPromptView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
             }
-            .disabled(remoteID.contains(":") && password.range(of: "^[A-Za-z0-9]{6}$", options: .regularExpression) == nil)
+            .disabled(remoteID.contains(":") &&
+                      (password.range(of: #"\A[ -?A-~]{6,64}\z"#, options: .regularExpression) == nil ||
+                       password.trimmingCharacters(in: .whitespaces).isEmpty))
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: 10))
         }

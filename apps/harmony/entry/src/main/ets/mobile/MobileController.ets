@@ -279,8 +279,12 @@ export class MobileController {
   }
   private startConnection(password: string): void {
     if (this.state.connecting || this.state.ready) return;
-    if (!this.state.consent || (!/^[0-9]{9}$/.test(this.state.remote) &&
-        (!bridge.mobileDirectEndpoint(this.state.remote) || !/^[A-Za-z0-9]{6}$/.test(password))) || !password || password.length > 128 || password.includes('@')) { this.toast(tr("请输入有效的访问密码")); return; }
+    const direct = !/^[0-9]{9}$/.test(this.state.remote);
+    if (!this.state.consent || !password || password.length > 128 || password.includes('@') ||
+        (direct && (!bridge.mobileDirectEndpoint(this.state.remote) || password.length < 6 ||
+          password.length > 64 || /[^ -?A-~]/.test(password) || !password.trim()))) {
+      this.toast(tr("请输入有效的访问密码")); return;
+    }
     this.joinSent = false; this.connection++; this.connectingId = this.state.remote; this.pendingPassword = password;
     this.resolutionScope = this.scope();
     this.state.connecting = true; this.state.ready = false; this.state.modal = 'connecting'; this.state.notice = '';

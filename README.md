@@ -91,7 +91,7 @@ CrossDesk connects your computers from desktop, browser, mobile, and terminal cl
 ## Features
 
 - **Cross-platform access:** control Windows, macOS, and Linux desktops from computers, browsers, or native iOS / Android clients. HarmonyOS PC and mobile clients are in development.
-- **Direct IP over LAN:** connect to a desktop from Android, iOS, HarmonyOS, or another desktop using an IP address, port, and six-character password without a cloud signaling service. You can change the port, remember passwords, and view recent devices separately by mode.
+- **Direct IP over LAN:** connect to a desktop from Android, iOS, HarmonyOS, or another desktop using an IP address, port, and access password. Direct IP works without a signaling service. You can change the port, remember passwords, and view recent devices separately by mode.
 - **Terminal controller:** view and control remote desktops by device ID, with ANSI / Kitty / Sixel rendering, zoom and pan, persistent local command mode, a Pi extension, and a build independent of the desktop GUI.
 - **DeskHub:** live multi-device previews, groups, enlarged control, group input, and batch file distribution.
 - **Video and audio:** H.264 and AV1 video, hardware codecs, remote audio, and in-session quality, frame-rate, and remote display resolution controls. Native sessions can use H.265 when both peers support hardware HEVC encoding and decoding through Media Foundation or NVIDIA codecs on Windows, VideoToolbox on macOS, or NVIDIA codecs on Linux. Confirmed resolution choices are remembered; the original display mode is restored when the last controller disconnects. Capabilities depend on the platform and device.
@@ -160,7 +160,7 @@ On a phone or tablet, paste the address shown by the host into **Device ID or IP
 
 1. **Switch modes.** Open the desktop client on both computers. Click the top-left mode button to select **Direct IP mode**. If the button is hidden, select **Enable direct IP** under **Settings → General → Network** and save.
 2. **Enter the address.** On the controller, enter the host's displayed `IP:port`, for example `192.168.1.20:52888` or `[2001:db8::20]:52888`, and click **Connect**. Omitting the port uses **52888**; use the actual port shown on the host.
-3. **Enter the password.** Use the host's **six-character ASCII letter/digit password** shown in Direct IP mode. You can select **Remember password**. Switching modes also switches the recent device list.
+3. **Enter the password.** Use the host’s password shown in Direct IP mode. The password row has a **Copy password** button. You can select **Remember password** on the controller. Switching modes also switches the recent device list.
 
 The controller and host must be mutually reachable over a LAN or VPN. Internet access may be available or absent; direct sessions do not depend on a cloud signaling service. The main window lets you select the local IP, edit its port, and change the password. **Listen on all IP interfaces** is enabled by default for IPv4, IPv6, VPN, and other local interfaces on a shared port; change it under **Settings → General → Network**. Disabling **Enable direct IP** stops listeners, disconnects direct IP sessions, and hides the mode button. See the [direct IP guide](docs/USER_GUIDE_EN.md#lan-direct).
 
@@ -199,7 +199,7 @@ Local credentials, remote connections, and recent devices share the main window.
 Select the local IP, edit its port and password, and connect using the other desktop's address. Recent LAN devices have their own list below.
 
 <p align="center">
-  <img src="docs/images/desktop-lan-en.png" width="800" alt="CrossDesk Direct IP mode with local IP and port editing, a six-character password, remote address input, and recent LAN devices" />
+  <img src="docs/images/desktop-lan-en.png" width="800" alt="CrossDesk Direct IP mode with local IP and port editing, an access password, remote address input, and recent LAN devices" />
 </p>
 
 <a id="deskhub"></a>

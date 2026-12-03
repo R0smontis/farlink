@@ -20,8 +20,7 @@ namespace crossdesk::feedback {
 //
 // Secret shapes covered (verified against actual log formats):
 //   - id@password composites: device login ids carry the password after '@'
-//     in signaling-derived identifiers. Only the part after '@' is masked,
-//     and only when the composite looks like an identifier (no spaces).
+//     in signaling-derived identifiers. The device ID remains visible.
 //   - password key-values: password=..., "password":"...", 'password': '...',
 //     PASSWORD=..., FARLINK_LAN_PASSWORD=... (any casing of the key).
 //   - bearer/authorization tokens: "Bearer <token>", authorization headers.
@@ -42,6 +41,18 @@ inline std::string RedactDiagnosticText(std::string_view input) {
   };
   const auto is_ident = [](char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+  };
+  // Quoted values can contain escaped quotes. For unquoted values the only
+  // unambiguous delimiter is the end of the line, since spaces count.
+  const auto secret_end = [input](size_t start, char quote) {
+    size_t end = start;
+    while (end < input.size() && input[end] != '\n' && input[end] != '\r') {
+      if (quote && input[end] == quote) break;
+      if (quote && input[end] == '\\' && end + 1 < input.size() &&
+          input[end + 1] != '\n' && input[end + 1] != '\r') ++end;
+      ++end;
+    }
+    return end;
   };
 
   size_t pos = 0;
@@ -78,12 +89,13 @@ inline std::string RedactDiagnosticText(std::string_view input) {
     // identifier part is kept: it is the device id, which diagnostics need.
     if (c == '@' && !out.empty() && is_ident(out.back())) {
       size_t end = pos + 1;
-      // The secret never contains whitespace, quotes, commas or braces; stop
-      // at the first structural delimiter. Legitimate email-like text in logs
-      // is not expected in this application's own log output, and the cost of
-      // over-masking is zero for diagnostics.
-      while (end < n && (is_ident(input[end]) || input[end] == '.'))
-        ++end;
+      if (pos >= 9 && input.substr(pos - 9, 9).find_first_not_of("0123456789") == std::string_view::npos &&
+          (pos == 9 || !is_ident(input[pos - 10]))) {
+        const char opener = pos > 9 ? input[pos - 10] : '\0';
+        end = secret_end(end, opener == '"' || opener == '\'' ? opener : '\0');
+      } else {
+        while (end < n && (is_ident(input[end]) || input[end] == '.')) ++end;
+      }
       if (end > pos + 1) {
         out += "@***";
         pos = end;
@@ -112,7 +124,7 @@ inline std::string RedactDiagnosticText(std::string_view input) {
           return 0;
         // Must be followed by = or : or quote-then-colon.
         size_t after = key.size();
-        if (after < rest.size() && rest[after] == '"') ++after;
+        if (after < rest.size() && (rest[after] == '"' || rest[after] == '\'')) ++after;
         if (after < rest.size() && (rest[after] == '=' || rest[after] == ':'))
           return after + 1;
         return 0;
@@ -132,16 +144,7 @@ inline std::string RedactDiagnosticText(std::string_view input) {
           out += input[vpos];
           ++vpos;
         }
-        size_t vend = vpos;
-        if (quote) {
-          while (vend < n && input[vend] != quote) ++vend;
-        } else {
-          while (vend < n && input[vend] != ' ' && input[vend] != '\t' &&
-                 input[vend] != '\n' && input[vend] != '\r' &&
-                 input[vend] != ',' && input[vend] != '}' &&
-                 input[vend] != ')' && input[vend] != ']')
-            ++vend;
-        }
+        const size_t vend = secret_end(vpos, quote);
         if (vend > vpos) out += "***";
         pos = vend;
         continue;

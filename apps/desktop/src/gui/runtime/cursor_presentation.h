@@ -23,13 +23,12 @@ class CursorPresentation {
 
   void Observe(const CursorState& state, uint64_t now) {
     if (state.render_mode == CursorRenderMode::unknown) {
-      // Repeated unavailable samples must not extend the recovery deadline.
-      if (!sample_unavailable_) stale_at_ = now + kStateTimeoutMs;
-      sample_unavailable_ = true;
+      // Keep the first unavailable time for the existing locator policy.
+      if (!unavailable_since_) unavailable_since_ = now;
       return;
     }
-    sample_unavailable_ = false;
-    stale_at_ = now + kStateTimeoutMs;
+    unavailable_since_.reset();
+    sampled_at_ = now;
     const bool separate =
         state.render_mode == CursorRenderMode::separate ||
         (state.render_mode == CursorRenderMode::legacy && state.visible);
@@ -57,7 +56,7 @@ class CursorPresentation {
   void NoteInput(uint64_t now) { last_input_ = now; }
 
   RemoteCursorShape Resolve(uint64_t now, HostPlatform remote_platform) {
-    if (!stale_at_) return RemoteCursorShape::default_cursor;
+    if (!sampled_at_ && !unavailable_since_) return RemoteCursorShape::default_cursor;
 
     // macOS can keep its system cursor hidden after typing even while remote
     // mouse events move it. Keep a previously separate desktop locator across
@@ -73,8 +72,8 @@ class CursorPresentation {
 
     const bool recent_input =
         last_input_ && now - *last_input_ < kInputActivityMs;
-    const bool can_recover =
-        now >= *stale_at_ || (!sample_unavailable_ && no_device_);
+    const auto last = unavailable_since_ ? *unavailable_since_ : *sampled_at_;
+    const bool can_recover = now - last >= kStateTimeoutMs || (!unavailable_since_ && no_device_);
     if (can_recover && recent_input) {
       fallback_engaged_ = true;
     }
@@ -83,13 +82,26 @@ class CursorPresentation {
     return fallback_engaged_ ? last_visible_shape_ : held_shape_;
   }
 
+  bool HasFreshSample(uint64_t now) const {
+    return sampled_at_ && now - *sampled_at_ < kStateTimeoutMs;
+  }
+
+  // Windows capture reports whether the sampled frame actually contains
+  // the cursor. An embedding-mode ACK configures input, but is not proof
+  // that the current picture has a cursor. Use an arrow until frame cursor
+  // state is known, and again when that information stops arriving.
+  RemoteCursorShape ResolveForWindowsStream(uint64_t now, HostPlatform remote_platform) {
+    return HasFreshSample(now) ? Resolve(now, remote_platform)
+                               : RemoteCursorShape::default_cursor;
+  }
+
  private:
-  bool sample_unavailable_ = false;
   bool system_hidden_ = false;
   bool mac_locator_allowed_ = true;
   bool no_device_ = false;
   bool fallback_engaged_ = false;
-  std::optional<uint64_t> stale_at_;
+  std::optional<uint64_t> sampled_at_;
+  std::optional<uint64_t> unavailable_since_;
   std::optional<uint64_t> last_input_;
   RemoteCursorShape held_shape_ = RemoteCursorShape::default_cursor;
   RemoteCursorShape last_visible_shape_ = RemoteCursorShape::default_cursor;

@@ -2,6 +2,7 @@ import { SurfaceSeparator, FlatSurface, UiSurface } from "ui_surface.slint";
 import { TrustedDevicesDialog, TrustedDeviceEntry, TrustStrings } from "trusted_devices.slint";
 import { ControllerEntry, ServerPanel, ServerStrings } from "server_window.slint";
 import { LanStrings } from "lan_strings.slint";
+import { StreamStrings } from "stream_window.slint";
 import { AboutPanel, AboutPage, AboutComponent, AboutStrings, AboutNavigationRow, AboutNavigationGroup, AboutRowSeparator } from "about_panel.slint";
 import { FeedbackPanel, FeedbackStrings } from "feedback_panel.slint";
 import { UiRadius } from "ui_radius.slint";
@@ -55,6 +56,8 @@ export global UiStrings {
     in-out property <string> password: "Password";
     in-out property <string> refresh-password: "Refresh random password";
     in-out property <string> copied: "Local ID copied to clipboard";
+    in-out property <string> copy-password: "Copy password";
+    in-out property <string> password-copied: "Password copied to clipboard";
     in-out property <string> connect: "Connect";
     in-out property <string> settings: "Settings";
     in-out property <string> about: "About";
@@ -63,8 +66,8 @@ export global UiStrings {
     in-out property <string> retry: "Retry";
     in-out property <string> close: "Close";
     in-out property <string> save: "Save";
-    in-out property <string> new-password: "New password (6 characters)";
-    in-out property <string> invalid-password: "Use exactly 6 letters (A–Z, a–z) or digits (0–9).";
+    in-out property <string> new-password: "New password";
+    in-out property <string> invalid-password: "Use 6–64 printable ASCII characters. Spaces count. Avoid @ and all-space passwords.";
     in-out property <string> edit-alias: "Connection alias";
     in-out property <string> delete-connection: "Delete connection";
     in-out property <string> confirm-delete: "Delete this recent connection?";
@@ -103,6 +106,10 @@ export global UiStrings {
     in-out property <string> server-port: "Signal port";
     in-out property <string> version: "Version";
     in-out property <string> automatic-update-checks: "Check for updates on startup";
+    in-out property <string> preferences-file: "Settings file";
+    in-out property <string> import-preferences: "Import settings";
+    in-out property <string> export-preferences: "Export settings";
+    in-out property <string> preferences-file-scope: "Import replaces saved portable preferences. Device identity, connection and system settings stay local.";
     in-out property <string> check-for-updates: "Check for updates";
     in-out property <string> update-available: "New version available";
     in-out property <string> open-release-page: "Open release page";
@@ -265,7 +272,7 @@ component ServicePromptDialog inherits DialogSurface {
     }
 }
 
-// Use the same plain-text field for connection and password changes.
+// Share the password editor between connection and password changes.
 component PasswordInput inherits FlatSurface {
     in-out property <string> text;
     in property <int> max-length: 0;
@@ -288,7 +295,7 @@ component PasswordInput inherits FlatSurface {
     editor := TextInput {
         x: 12px; y: 1px; width: parent.width - 24px; height: parent.height - 2px;
         text <=> root.text;
-        input-type: InputType.text;
+        input-type: InputType.password;
         single-line: true;
         color: #202124;
         font-size: root.text-size;
@@ -448,6 +455,8 @@ export component MainWindow inherits Window {
     }
     in property <string> local-id: "";
     in property <string> local-password: "";
+    in property <int> access-password-min-length: 6;
+    in property <int> access-password-max-length: 64;
     in property <bool> ip-direct-enabled: true;
     changed ip-direct-enabled => {
         if !root.ip-direct-enabled {
@@ -495,6 +504,16 @@ export component MainWindow inherits Window {
     private property <bool> lan-password-visible: true;
     private property <bool> active-password-visible: root.lan-mode ? root.lan-password-visible : root.password-visible;
     private property <string> active-password: root.lan-mode ? root.lan-new-password : root.local-password;
+    changed active-password => {
+        if root.password-copy-feedback { root.copy-feedback = CopyFeedback.idle; }
+    }
+    function valid-lan-password-length(password: string) -> bool {
+        return password.character-count >= root.access-password-min-length
+            && password.character-count <= root.access-password-max-length;
+    }
+    function valid-id-password-length(password: string) -> bool {
+        return password.character-count > 0 && password.character-count <= root.access-password-max-length;
+    }
     function set-connection-mode(lan: bool) {
         recent-group-filter.close-menu();
         if root.lan-mode { root.ip-connection-draft = root.remote-id-input; }
@@ -543,7 +562,7 @@ export component MainWindow inherits Window {
     public function request-lan-connection-credential(address: string, password: string, saved-device-id: string) {
         if root.lan-open { return; }
         root.request-lan-connection(address, saved-device-id, false);
-        if root.lan-open && !root.lan-connecting && password.character-count == 6 {
+        if root.lan-open && !root.lan-connecting && root.valid-lan-password-length(password) {
             root.lan-access-password = password;
             root.lan-remember-password = false;
             root.submit-connection-password();
@@ -618,7 +637,7 @@ export component MainWindow inherits Window {
     private property <bool> lan-awaiting-auth: true;
     private property <bool> lan-auth-error: root.lan-message == "InvalidCredentials"
         || root.lan-message == "CredentialsChanged"
-        || root.lan-message == "LAN password must contain exactly 6 ASCII letters or digits";
+        || root.lan-message == "InvalidAccessPasswordFormat";
     out property <bool> lan-failed: root.lan-open && !root.lan-connecting
         && !root.lan-awaiting-auth && root.lan-message != ""
         && !root.lan-auth-error;
@@ -641,14 +660,16 @@ export component MainWindow inherits Window {
         : LanStrings.error-message(root.lan-message);
     function submit-connection-password() {
         if root.lan-open {
-            if root.lan-connecting || root.lan-retry-after > 0 || root.lan-access-password.character-count != 6 { return; }
+            if root.lan-connecting || root.lan-retry-after > 0 || !root.valid-lan-password-length(root.lan-access-password) { return; }
             root.lan-pending-password = root.lan-access-password;
             root.lan-pending-remember = root.lan-remember-password;
             root.lan-awaiting-auth = false;
             root.lan-message = "";
             root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password, root.lan-remember-password, root.lan-saved-device-id);
             root.lan-access-password = "";
-        } else { root.connection-submit-password(root.connection-password, root.connection-remember-password); }
+        } else if root.connection-retry-after == 0 && root.valid-id-password-length(root.connection-password) {
+            root.connection-submit-password(root.connection-password, root.connection-remember-password);
+        }
     }
     public function reset-lan-retry() {
         root.lan-access-password = "";
@@ -659,7 +680,7 @@ export component MainWindow inherits Window {
     }
     function retry-connection() {
         if root.lan-open {
-            if root.lan-pending-password.character-count == 6 && root.lan-retry-after == 0 {
+            if root.valid-lan-password-length(root.lan-pending-password) && root.lan-retry-after == 0 {
                 root.lan-message = "";
                 root.lan-connect(root.lan-remote-address, root.lan-remote-port,
                     root.lan-pending-password, root.lan-pending-remember,
@@ -732,6 +753,9 @@ export component MainWindow inherits Window {
     in-out property <bool> ip-direct-enabled-draft: true;
     in-out property <bool> lan-listen-all-draft: true;
     in property <string> settings-save-error;
+    in property <string> preferences-file-status;
+    in property <bool> preferences-file-error: false;
+    in property <bool> preferences-file-busy: false;
     in-out property <bool> prefer-fast-lan: true;
     in-out property <bool> discover-paired-shortcuts: true;
     in-out property <bool> show-network-overlay: false;
@@ -788,6 +812,7 @@ export component MainWindow inherits Window {
     in property <bool> settings-session-active: false;
 
     callback copy-local-id() -> bool;
+    callback copy-local-password(bool) -> bool;
     callback toggle-password-visibility;
     callback refresh-password;
     callback reset-password(string) -> bool;
@@ -806,6 +831,8 @@ export component MainWindow inherits Window {
     callback save-self-hosted-settings() -> bool;
     callback cancel-self-hosted-settings;
     callback browse-save-path;
+    callback import-preferences;
+    callback export-preferences;
     callback signal-reconnect-requested;
     callback connection-cancel;
     callback connection-retry;
@@ -875,12 +902,27 @@ export component MainWindow inherits Window {
         else if root.about-page == AboutPage.component && root.about-component-index != 0 { root.about-page = AboutPage.components; }
         else { root.about-page = AboutPage.overview; }
     }
+    in property <bool> settings-sync-offer-open: false;
+    in property <string> settings-sync-offer-text;
+    private property <string> settings-sync-result;
+    callback decide-settings-sync(bool);
+    public function report-settings-sync(message: string) {
+        root.settings-sync-result = message;
+        settings-sync-result-timer.running = true;
+        settings-sync-result-timer.restart();
+    }
+    settings-sync-result-timer := Timer {
+        interval: 6s;
+        running: false;
+        triggered => { root.settings-sync-result = ""; self.running = false; }
+    }
+
     // Automatic prompts must not interrupt another dialog or menu.
     out property <bool> unobstructed: !root.gallery-mode
         && !root.controller-panel-open && !root.menu-open && !root.settings-open
         && !root.self-host-settings-open && !root.about-open && !root.feedback-open
         && !root.reset-password-open && !root.alias-open && !root.delete-open
-        && !root.disconnect-open
+        && !root.disconnect-open && !root.settings-sync-offer-open
         && !root.device-group-open && !root.connection-dialog-open && !root.lan-open
         && !root.permission-dialog-open && !root.wayland-notice-open
         && !root.portable-service-dialog-open
@@ -909,6 +951,7 @@ export component MainWindow inherits Window {
         focus-sink.focus();
     }
     private property <CopyFeedback> copy-feedback: idle;
+    private property <bool> password-copy-feedback: false;
     private property <bool> compact-language: GalleryStrings.language == 0 || GalleryStrings.language == 3 || GalleryStrings.language == 4 || GalleryStrings.language == 5;
     private property <bool> recent-tooltip-visible: false;
     private property <int> recent-tooltip-index: -1;
@@ -1510,11 +1553,11 @@ export component MainWindow inherits Window {
                     }
                     copy-button := WorkbenchButton {
                         x: parent.width - 42px; y: 2px; width: 36px; quiet: true;
-                        icon: root.copy-feedback == CopyFeedback.success ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
-                        icon-color: root.copy-feedback == CopyFeedback.success ? WorkbenchStyle.success : WorkbenchStyle.muted;
+                        icon: !root.password-copy-feedback && root.copy-feedback == CopyFeedback.success ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
+                        icon-color: !root.password-copy-feedback && root.copy-feedback == CopyFeedback.success ? WorkbenchStyle.success : WorkbenchStyle.muted;
                         tooltip: root.lan-mode ? GalleryStrings.texts[76] : GalleryStrings.texts[77];
                         enabled: !root.lan-mode || root.lan-listener-address != "";
-                        tooltip-suppressed: root.copy-feedback != CopyFeedback.idle;
+                        tooltip-suppressed: !root.password-copy-feedback && root.copy-feedback != CopyFeedback.idle;
                         // Let other controls receive the original click; moving
                         // focus away from Copy dismisses its transient feedback.
                         changed has-focus => {
@@ -1523,6 +1566,7 @@ export component MainWindow inherits Window {
                         clicked => {
                             if root.lan-mode && root.lan-port-dirty && !root.apply-lan-endpoint() { return; }
                             let copied = root.lan-mode ? root.lan-copy-text(root.lan-listener-address) : root.copy-local-id();
+                            root.password-copy-feedback = false;
                             root.copy-feedback = copied ? CopyFeedback.success : CopyFeedback.failed;
                             copy-timer.restart();
                         }
@@ -1557,16 +1601,41 @@ export component MainWindow inherits Window {
                     x: 16px; y: 158px; width: parent.width - 32px; height: 36px;
                     background: ControlStyle.input-surface; border-radius: UiRadius.control;
                     outline-color: UiSurface.edge;
-                    Text { x: 12px; width: parent.width - 132px; height: parent.height; text: root.active-password == "" ? "—" : root.active-password-visible ? root.active-password : "••••••"; font-size: 20px; font-weight: 500; letter-spacing: 2px; color: WorkbenchStyle.text; vertical-alignment: center; }
-                    SurfaceSeparator { x: parent.width - 118px; y: 8px; width: 1px; height: parent.height - 16px; vertical: true; outline-color: UiSurface.separator; }
+                    Text {
+                        x: 12px; width: parent.width - 160px; height: parent.height;
+                        text: root.active-password == "" ? "—" : root.active-password-visible ? root.active-password : "••••••";
+                        font-size: root.active-password.character-count > root.access-password-min-length ? 16px : 20px;
+                        overflow: elide; font-weight: 500;
+                        color: WorkbenchStyle.text; vertical-alignment: center;
+                    }
+                    SurfaceSeparator { x: parent.width - 146px; y: 8px; width: 1px; height: parent.height - 16px; vertical: true; outline-color: UiSurface.separator; }
                     WorkbenchButton {
-                        x: parent.width - 112px; y: 0px; width: 36px; quiet: true;
+                        x: parent.width - 144px; y: 0px; width: 36px; quiet: true;
+                        accessible-label: UiStrings.copy-password;
+                        tooltip: UiStrings.copy-password;
+                        enabled: root.active-password != ""
+                            && (root.lan-mode ? !root.lan-password-pending : !root.password-change-pending);
+                        icon: root.password-copy-feedback && root.copy-feedback == CopyFeedback.success ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
+                        icon-color: root.password-copy-feedback && root.copy-feedback == CopyFeedback.success ? WorkbenchStyle.success : WorkbenchStyle.muted;
+                        tooltip-suppressed: root.password-copy-feedback && root.copy-feedback != CopyFeedback.idle;
+                        changed has-focus => {
+                            if !self.has-focus && root.password-copy-feedback { root.copy-feedback = CopyFeedback.idle; }
+                        }
+                        clicked => {
+                            let copied = root.copy-local-password(root.lan-mode);
+                            root.password-copy-feedback = true;
+                            root.copy-feedback = copied ? CopyFeedback.success : CopyFeedback.failed;
+                            copy-timer.restart();
+                        }
+                    }
+                    WorkbenchButton {
+                        x: parent.width - 108px; y: 0px; width: 36px; quiet: true;
                         icon: root.active-password-visible ? FontAwesomeIcons.eye : FontAwesomeIcons.eye-slash;
                         tooltip: root.active-password-visible ? GalleryStrings.texts[80] : GalleryStrings.texts[81];
                         clicked => { if root.lan-mode { root.lan-password-visible = !root.lan-password-visible; } else { root.toggle-password-visibility(); } }
                     }
                     WorkbenchButton {
-                        x: parent.width - 74px; y: 0px; width: 36px; quiet: true;
+                        x: parent.width - 72px; y: 0px; width: 36px; quiet: true;
                         icon: FontAwesomeIcons.rotate; tooltip: UiStrings.refresh-password;
                         enabled: root.lan-mode ? !root.lan-password-pending : !root.password-change-pending;
                         clicked => { if root.lan-mode { root.lan-reset-password(); } else { root.refresh-password(); } }
@@ -2330,6 +2399,7 @@ export component MainWindow inherits Window {
         icon: self.error ? FontAwesomeIcons.xmark : FontAwesomeIcons.check;
         text: self.error
             ? GalleryStrings.texts[102]
+            : root.password-copy-feedback ? UiStrings.password-copied
             : root.lan-mode ? GalleryStrings.texts[103] : UiStrings.copied;
         z: 30;
     }
@@ -2372,11 +2442,13 @@ export component MainWindow inherits Window {
                 PasswordInput {
                     width: parent.width - 48px; height: 38px; text-size: 16px;
                     text <=> root.new-password-input;
-                    max-length: 6;
+                    max-length: root.access-password-max-length;
                     error: root.reset-password-invalid;
                 }
-                if root.reset-password-invalid: Text {
-                    text: UiStrings.invalid-password; color: #b42318; font-size: 12px; wrap: word-wrap;
+                Text {
+                    text: UiStrings.invalid-password;
+                    color: root.reset-password-invalid ? #b42318 : WorkbenchStyle.muted;
+                    font-size: 12px; wrap: word-wrap;
                 }
                 HorizontalLayout {
                     spacing: 12px; height: 34px;
@@ -2594,14 +2666,14 @@ export component MainWindow inherits Window {
             }
             if !root.lan-open && root.connection-password-required && !root.connection-validating: PasswordInput {
                 x: (parent.width - self.width) / 2; y: connection-prompt-text.y + connection-prompt-text.height + 16px;
-                width: 164px; height: 36px; text-size: 16px;
+                width: 232px; height: 36px; text-size: 16px; max-length: root.access-password-max-length;
                 border-radius: UiRadius.control;
                 text <=> root.connection-password;
                 accepted => { root.submit-connection-password(); }
             }
             if root.lan-open && root.prompt-password-required && !root.lan-connecting: PasswordInput {
                 x: (parent.width - self.width) / 2; y: connection-prompt-text.y + connection-prompt-text.height + 16px;
-                width: 164px; height: 36px; text-size: 16px; max-length: 6;
+                width: 232px; height: 36px; text-size: 16px; max-length: root.access-password-max-length;
                 border-radius: UiRadius.control;
                 text <=> root.lan-access-password;
                 accepted => { root.submit-connection-password(); }
@@ -2634,15 +2706,15 @@ export component MainWindow inherits Window {
                 if root.prompt-password-required && !root.prompt-validating: WorkbenchButton {
                     primary: true; text: UiStrings.ok;
                     enabled: root.lan-open
-                        ? (root.lan-retry-after == 0 && root.lan-access-password.character-count == 6)
-                        : root.connection-retry-after == 0;
+                        ? (root.lan-retry-after == 0 && root.valid-lan-password-length(root.lan-access-password))
+                        : (root.connection-retry-after == 0 && root.valid-id-password-length(root.connection-password));
                     clicked => { root.submit-connection-password(); }
                 }
                 if root.prompt-failed: WorkbenchButton {
                     primary: true; text: UiStrings.retry;
                     enabled: !root.connection-retrying
                         && (root.lan-open
-                            ? (root.lan-retry-after == 0 && root.lan-pending-password.character-count == 6)
+                            ? (root.lan-retry-after == 0 && root.valid-lan-password-length(root.lan-pending-password))
                             : root.connection-retry-after == 0);
                     clicked => { root.retry-connection(); }
                 }
@@ -2851,6 +2923,33 @@ export component MainWindow inherits Window {
                         padding: 0px;
                         padding-right: settings-dialog.scrollbar-gutter; padding-bottom: 4px;
                         spacing: 14px;
+                        SettingsGroup {
+                            title: UiStrings.preferences-file;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                alignment: start; height: 36px;
+                                SettingsButton {
+                                    width: max(96px, self.label-width); height: 28px;
+                                    text: UiStrings.import-preferences;
+                                    enabled: !root.preferences-file-busy;
+                                    clicked => { root.import-preferences(); }
+                                }
+                                SettingsButton {
+                                    width: max(96px, self.label-width); height: 28px;
+                                    text: UiStrings.export-preferences;
+                                    enabled: !root.preferences-file-busy;
+                                    clicked => { root.export-preferences(); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: UiStrings.preferences-file-scope; wrap: word-wrap;
+                            font-size: 12px; color: WorkbenchStyle.muted;
+                        }
+                        if root.preferences-file-status != "": Text {
+                            text: root.preferences-file-status; wrap: word-wrap;
+                            font-size: 12px; color: root.preferences-file-error ? #c53e3e : WorkbenchStyle.text;
+                        }
                         SettingsGroup {
                             title: GalleryStrings.texts[114]; rows: 1;
                             SettingsRow {
@@ -3493,6 +3592,45 @@ export component MainWindow inherits Window {
         z: 200;
     }
     }
+    if root.settings-sync-offer-open: Rectangle {
+        width: parent.width; height: parent.height;
+        background: #00000055; z: 301;
+        TouchArea { scroll-event(event) => { accept } }
+        consent-focus := FocusScope {
+            width: parent.width; height: parent.height;
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.decide-settings-sync(false); return accept; }
+                return reject;
+            }
+            Timer {
+                interval: 1ms;
+                triggered => { self.running = false; consent-focus.focus(); }
+            }
+            ServicePromptDialog {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(440px, parent.width - 32px);
+                available-height: parent.height - 32px;
+                title: StreamStrings.settings-sync;
+                message: root.settings-sync-offer-text;
+                primary-text: UiStrings.ok;
+                secondary-text: UiStrings.cancel;
+                primary-action => { root.decide-settings-sync(true); }
+                secondary-action => { root.decide-settings-sync(false); }
+            }
+        }
+    }
+    if root.settings-sync-result != "" && !root.settings-sync-offer-open: WorkbenchCard {
+        x: (parent.width - self.width) / 2; y: parent.height - self.height - 14px;
+        width: min(360px, parent.width - 28px);
+        height: sync-result-text.preferred-height + 20px; z: 301;
+        sync-result-text := Text {
+            x: 10px; y: 10px; width: parent.width - 20px;
+            text: root.settings-sync-result;
+            color: WorkbenchStyle.text; font-size: 13px; wrap: word-wrap;
+        }
+    }
+
     // Each explicit validation failure opens one modal, without a focus loop.
     if root.lan-access-warning != "": Rectangle {
         width: parent.width; height: parent.height;

@@ -12,6 +12,210 @@
     "pt-BR"
   ],
   "strings": {
+    "设置文件": {
+      "zh-Hans": "设置文件", "en": "Settings file", "ru": "Файл настроек", "zh-Hant": "設定檔", "ja": "設定ファイル", "ko": "설정 파일", "de": "Einstellungsdatei", "fr": "Fichier de réglages", "es": "Archivo de ajustes", "pt-BR": "Arquivo de configurações"
+    },
+    "导入设置": {
+      "zh-Hans": "导入设置", "en": "Import settings", "ru": "Импорт настроек", "zh-Hant": "匯入設定", "ja": "設定をインポート", "ko": "설정 가져오기", "de": "Einstellungen importieren", "fr": "Importer les réglages", "es": "Importar ajustes", "pt-BR": "Importar configurações"
+    },
+    "导出设置": {
+      "zh-Hans": "导出设置", "en": "Export settings", "ru": "Экспорт настроек", "zh-Hant": "匯出設定", "ja": "設定をエクスポート", "ko": "설정 내보내기", "de": "Einstellungen exportieren", "fr": "Exporter les réglages", "es": "Exportar ajustes", "pt-BR": "Exportar configurações"
+    },
+    "导入会替换已保存的可迁移设置。设备身份、连接与系统设置保留在本机。": {
+      "zh-Hans": "导入会替换已保存的可迁移设置。设备身份、连接与系统设置保留在本机。", "en": "Import replaces saved portable preferences. Device identity, connection addresses and system settings stay local.", "ru": "Импорт заменяет сохранённые переносимые настройки. Идентификатор устройства, адреса подключения и системные настройки остаются на этом устройстве.", "zh-Hant": "匯入會取代已儲存的可移轉設定。裝置身分、連線位址與系統設定保留在本機。", "ja": "インポートすると、保存済みの移行可能な設定が上書きされます。デバイスの識別情報、接続先、システム設定はこの端末に残ります。", "ko": "가져오면 저장된 이전 가능 설정이 교체됩니다. 기기 ID, 연결 주소, 시스템 설정은 이 기기에 남습니다.", "de": "Der Import ersetzt die gespeicherten übertragbaren Einstellungen. Geräteidentität, Verbindungsadressen und Systemeinstellungen bleiben lokal.", "fr": "L’import remplace les préférences transférables enregistrées. L’identité de l’appareil, les adresses de connexion et les réglages système restent sur cet appareil.", "es": "La importación reemplaza los ajustes transferibles guardados. La identidad del dispositivo, las direcciones de conexión y los ajustes del sistema permanecen en este equipo.", "pt-BR": "A importação substitui as preferências transferíveis salvas. A identidade do dispositivo, os endereços de conexão e as configurações do sistema ficam neste dispositivo."
+    },
+    "设置已导入。": {
+      "zh-Hans": "设置已导入。", "en": "Settings imported.", "ru": "Настройки импортированы.", "zh-Hant": "設定已匯入。", "ja": "設定をインポートしました。", "ko": "설정을 가져왔습니다.", "de": "Einstellungen importiert.", "fr": "Réglages importés.", "es": "Ajustes importados.", "pt-BR": "Configurações importadas."
+    },
+    "设置已导出。": {
+      "zh-Hans": "设置已导出。", "en": "Settings exported.", "ru": "Настройки экспортированы.", "zh-Hant": "設定已匯出。", "ja": "設定をエクスポートしました。", "ko": "설정을 내보냈습니다.", "de": "Einstellungen exportiert.", "fr": "Réglages exportés.", "es": "Ajustes exportados.", "pt-BR": "Configurações exportadas."
+    },
+    "导入失败。请检查设置文件，或确认本机配置可写。": {
+      "zh-Hans": "导入失败。请检查设置文件，或确认本机配置可写。", "en": "Import failed. Check the settings file and make sure local settings are writable.", "ru": "Импорт не удался. Проверьте файл настроек и права на запись локальных настроек.", "zh-Hant": "匯入失敗。請檢查設定檔，並確認本機設定可寫入。", "ja": "インポートできませんでした。設定ファイルを確認し、ローカル設定に書き込めることを確認してください。", "ko": "가져오지 못했습니다. 설정 파일을 확인하고 로컬 설정에 쓸 수 있는지 확인하세요.", "de": "Import fehlgeschlagen. Prüfen Sie die Einstellungsdatei und die Schreibrechte für lokale Einstellungen.", "fr": "Échec de l’import. Vérifiez le fichier et les droits d’écriture des réglages locaux.", "es": "No se pudieron importar los ajustes. Comprueba el archivo y los permisos de escritura de los ajustes locales.", "pt-BR": "Falha na importação. Verifique o arquivo e as permissões de gravação das configurações locais."
+    },
+    "导出失败。请选择可写入的位置。": {
+      "zh-Hans": "导出失败。请选择可写入的位置。", "en": "Export failed. Choose a writable location.", "ru": "Экспорт не удался. Выберите папку с правом записи.", "zh-Hant": "匯出失敗。請選擇可寫入的位置。", "ja": "エクスポートできませんでした。書き込み可能な場所を選んでください。", "ko": "내보내지 못했습니다. 쓰기 가능한 위치를 선택하세요.", "de": "Export fehlgeschlagen. Wählen Sie einen beschreibbaren Speicherort.", "fr": "Échec de l’export. Choisissez un emplacement accessible en écriture.", "es": "No se pudieron exportar los ajustes. Elige una ubicación con permisos de escritura.", "pt-BR": "Falha na exportação. Escolha um local com permissão de gravação."
+    },
+    "设置同步": {
+      "zh-Hans": "设置同步",
+      "en": "Sync settings",
+      "ru": "Синхронизация настроек",
+      "zh-Hant": "設定同步",
+      "ja": "設定を同期",
+      "ko": "설정 동기화",
+      "de": "Einstellungen synchronisieren",
+      "fr": "Synchroniser les paramètres",
+      "es": "Sincronizar ajustes",
+      "pt-BR": "Sincronizar configurações"
+    },
+    "仅同步通用设置。每次操作都需要在对端确认。": {
+      "zh-Hans": "仅同步通用设置。每次操作都需要在对端确认。",
+      "en": "Only general preferences are copied. Each request must be approved on the remote device.",
+      "ru": "Копируются только общие настройки. Каждый запрос нужно подтвердить на удалённом устройстве.",
+      "zh-Hant": "只同步通用設定。每次操作都需要在對端確認。",
+      "ja": "一般設定のみコピーします。操作のたびに接続先での承認が必要です。",
+      "ko": "일반 설정만 복사합니다. 요청마다 원격 기기에서 승인해야 합니다.",
+      "de": "Nur allgemeine Einstellungen werden kopiert. Jede Anfrage muss auf dem anderen Gerät bestätigt werden.",
+      "fr": "Seuls les paramètres généraux sont copiés. Chaque demande doit être approuvée sur l’appareil distant.",
+      "es": "Solo se copian los ajustes generales. Cada solicitud debe aprobarse en el dispositivo remoto.",
+      "pt-BR": "Somente configurações gerais são copiadas. Cada solicitação precisa ser aprovada no dispositivo remoto."
+    },
+    "将本机设置发送到对端": {
+      "zh-Hans": "将本机设置发送到对端",
+      "en": "Send settings to remote device",
+      "ru": "Отправить настройки на удалённое устройство",
+      "zh-Hant": "將本機設定傳送到對端",
+      "ja": "接続先に設定を送信",
+      "ko": "원격 기기에 설정 보내기",
+      "de": "Einstellungen an das andere Gerät senden",
+      "fr": "Envoyer les paramètres à l’appareil distant",
+      "es": "Enviar ajustes al dispositivo remoto",
+      "pt-BR": "Enviar configurações ao dispositivo remoto"
+    },
+    "从对端导入设置": {
+      "zh-Hans": "从对端导入设置",
+      "en": "Import settings from remote device",
+      "ru": "Импортировать настройки с удалённого устройства",
+      "zh-Hant": "從對端匯入設定",
+      "ja": "接続先から設定をインポート",
+      "ko": "원격 기기에서 설정 가져오기",
+      "de": "Einstellungen vom anderen Gerät importieren",
+      "fr": "Importer les paramètres de l’appareil distant",
+      "es": "Importar ajustes del dispositivo remoto",
+      "pt-BR": "Importar configurações do dispositivo remoto"
+    },
+    "正在等待对端确认…": {
+      "zh-Hans": "正在等待对端确认…",
+      "en": "Waiting for confirmation on the remote device…",
+      "ru": "Ожидание подтверждения на удалённом устройстве…",
+      "zh-Hant": "正在等待對端確認…",
+      "ja": "接続先での承認を待っています…",
+      "ko": "원격 기기의 승인을 기다리는 중…",
+      "de": "Warte auf Bestätigung am anderen Gerät…",
+      "fr": "En attente de confirmation sur l’appareil distant…",
+      "es": "Esperando confirmación en el dispositivo remoto…",
+      "pt-BR": "Aguardando a confirmação no dispositivo remoto…"
+    },
+    "当前连接无法同步设置。": {
+      "zh-Hans": "当前连接无法同步设置。",
+      "en": "Settings sync is unavailable for this connection.",
+      "ru": "Синхронизация настроек недоступна в этом соединении.",
+      "zh-Hant": "目前的連線無法同步設定。",
+      "ja": "この接続では設定を同期できません。",
+      "ko": "현재 연결에서는 설정을 동기화할 수 없습니다.",
+      "de": "Für diese Verbindung ist die Synchronisierung nicht verfügbar.",
+      "fr": "La synchronisation des paramètres est indisponible pour cette connexion.",
+      "es": "La sincronización de ajustes no está disponible en esta conexión.",
+      "pt-BR": "A sincronização de configurações não está disponível nesta conexão."
+    },
+    "允许这台设备用它的通用设置替换本机设置吗？远程输入已暂停。": {
+      "zh-Hans": "允许这台设备用它的通用设置替换本机设置吗？远程输入已暂停。",
+      "en": "Replace this device’s general preferences with those from the other device? Remote input is paused.",
+      "ru": "Заменить общие настройки этого устройства настройками другого устройства? Удалённый ввод приостановлен.",
+      "zh-Hant": "允許這台裝置用它的通用設定取代本機設定嗎？遠端輸入已暫停。",
+      "ja": "この端末の一般設定を接続元の設定で置き換えますか？リモート入力は一時停止しています。",
+      "ko": "이 기기의 일반 설정을 상대 기기의 설정으로 바꾸시겠습니까? 원격 입력이 일시 중지되었습니다.",
+      "de": "Allgemeine Einstellungen dieses Geräts durch die Einstellungen des anderen Geräts ersetzen? Die Ferneingabe ist pausiert.",
+      "fr": "Remplacer les paramètres généraux de cet appareil par ceux de l’autre appareil ? La saisie à distance est suspendue.",
+      "es": "¿Sustituir los ajustes generales de este dispositivo por los del otro dispositivo? La entrada remota está en pausa.",
+      "pt-BR": "Substituir as configurações gerais deste dispositivo pelas do outro dispositivo? A entrada remota está pausada."
+    },
+    "允许将本机通用设置发送到这台设备吗？远程输入已暂停。": {
+      "zh-Hans": "允许将本机通用设置发送到这台设备吗？远程输入已暂停。",
+      "en": "Send this device’s general preferences to the other device? Remote input is paused.",
+      "ru": "Отправить общие настройки этого устройства на другое устройство? Удалённый ввод приостановлен.",
+      "zh-Hant": "允許將本機通用設定傳送到這台裝置嗎？遠端輸入已暫停。",
+      "ja": "この端末の一般設定を接続元に送信しますか？リモート入力は一時停止しています。",
+      "ko": "이 기기의 일반 설정을 상대 기기에 보내시겠습니까? 원격 입력이 일시 중지되었습니다.",
+      "de": "Allgemeine Einstellungen dieses Geräts an das andere Gerät senden? Die Ferneingabe ist pausiert.",
+      "fr": "Envoyer les paramètres généraux de cet appareil à l’autre appareil ? La saisie à distance est suspendue.",
+      "es": "¿Enviar los ajustes generales de este dispositivo al otro dispositivo? La entrada remota está en pausa.",
+      "pt-BR": "Enviar as configurações gerais deste dispositivo ao outro dispositivo? A entrada remota está pausada."
+    },
+    "设置已同步。": {
+      "zh-Hans": "设置已同步。",
+      "en": "Settings synced.",
+      "ru": "Настройки синхронизированы.",
+      "zh-Hant": "設定已同步。",
+      "ja": "設定を同期しました。",
+      "ko": "설정이 동기화되었습니다.",
+      "de": "Einstellungen synchronisiert.",
+      "fr": "Paramètres synchronisés.",
+      "es": "Ajustes sincronizados.",
+      "pt-BR": "Configurações sincronizadas."
+    },
+    "对端拒绝了同步请求。": {
+      "zh-Hans": "对端拒绝了同步请求。",
+      "en": "The remote device declined the sync request.",
+      "ru": "Удалённое устройство отклонило запрос синхронизации.",
+      "zh-Hant": "對端已拒絕同步請求。",
+      "ja": "接続先が同期の要求を拒否しました。",
+      "ko": "원격 기기가 동기화 요청을 거절했습니다.",
+      "de": "Das andere Gerät hat die Synchronisierungsanfrage abgelehnt.",
+      "fr": "L’appareil distant a refusé la demande de synchronisation.",
+      "es": "El dispositivo remoto rechazó la solicitud de sincronización.",
+      "pt-BR": "O dispositivo remoto recusou a solicitação de sincronização."
+    },
+    "对端正忙，请稍后重试。": {
+      "zh-Hans": "对端正忙，请稍后重试。",
+      "en": "The remote device is busy. Try again shortly.",
+      "ru": "Удалённое устройство занято. Повторите попытку позже.",
+      "zh-Hant": "對端忙碌中，請稍後再試。",
+      "ja": "接続先は処理中です。しばらくしてから再試行してください。",
+      "ko": "원격 기기가 사용 중입니다. 잠시 후 다시 시도하세요.",
+      "de": "Das andere Gerät ist beschäftigt. Versuchen Sie es in Kürze erneut.",
+      "fr": "L’appareil distant est occupé. Réessayez dans un instant.",
+      "es": "El dispositivo remoto está ocupado. Inténtalo de nuevo en breve.",
+      "pt-BR": "O dispositivo remoto está ocupado. Tente novamente em instantes."
+    },
+    "无法读取或保存设置。": {
+      "zh-Hans": "无法读取或保存设置。",
+      "en": "Could not read or save the settings.",
+      "ru": "Не удалось прочитать или сохранить настройки.",
+      "zh-Hant": "無法讀取或儲存設定。",
+      "ja": "設定を読み込みまたは保存できませんでした。",
+      "ko": "설정을 읽거나 저장할 수 없습니다.",
+      "de": "Die Einstellungen konnten nicht gelesen oder gespeichert werden.",
+      "fr": "Impossible de lire ou d’enregistrer les paramètres.",
+      "es": "No se pudieron leer o guardar los ajustes.",
+      "pt-BR": "Não foi possível ler ou salvar as configurações."
+    },
+    "设置同步请求已超时。": {
+      "zh-Hans": "设置同步请求已超时。",
+      "en": "The settings sync request timed out.",
+      "ru": "Время ожидания синхронизации настроек истекло.",
+      "zh-Hant": "設定同步請求已逾時。",
+      "ja": "設定同期の要求がタイムアウトしました。",
+      "ko": "설정 동기화 요청 시간이 초과되었습니다.",
+      "de": "Zeitüberschreitung bei der Synchronisierungsanfrage.",
+      "fr": "La demande de synchronisation a expiré.",
+      "es": "Se agotó el tiempo de espera de la sincronización.",
+      "pt-BR": "A solicitação de sincronização expirou."
+    },
+    "通用设置已发送。": {
+      "zh-Hans": "通用设置已发送。",
+      "en": "General preferences sent.",
+      "ru": "Общие настройки отправлены.",
+      "zh-Hant": "通用設定已傳送。",
+      "ja": "一般設定を送信しました。",
+      "ko": "일반 설정을 보냈습니다.",
+      "de": "Allgemeine Einstellungen gesendet.",
+      "fr": "Paramètres généraux envoyés.",
+      "es": "Ajustes generales enviados.",
+      "pt-BR": "Configurações gerais enviadas."
+    },
+    "观看模式": {
+      "zh-Hans": "观看模式",
+      "en": "Watch mode",
+      "ru": "Режим просмотра",
+      "zh-Hant": "觀看模式",
+      "ja": "閲覧モード",
+      "ko": "보기 모드",
+      "de": "Ansichtsmodus",
+      "fr": "Mode observation",
+      "es": "Modo de visualización",
+      "pt-BR": "Modo de visualização"
+    },
     "请将文件放到访达或资源管理器中的文件夹。": {
       "zh-Hans": "请将文件放到访达或资源管理器中的文件夹。",
       "en": "Drop the files into a folder in Finder or File Explorer.",
@@ -3144,29 +3348,53 @@
       "pt-BR": "As senhas serão armazenadas com segurança no chaveiro local",
       "ru": "Пароли будут безопасно храниться в локальной связке ключей."
     },
-    "密码必须为 6 位英文字母或数字。": {
-      "zh-Hans": "密码必须为 6 位英文字母或数字。",
-      "en": "Use exactly 6 letters (A–Z, a–z) or digits (0–9).",
-      "ru": "Пароль должен содержать ровно 6 латинских букв или цифр.",
-      "zh-Hant": "密碼必須為 6 位英文字母或數字。",
-      "ja": "正確に 6 つの文字 (A ～ Z、a ～ z) または数字 (0 ～ 9) を使用します。",
-      "ko": "정확히 6개의 문자(A~Z, a~z) 또는 숫자(0~9)를 사용하세요.",
-      "de": "Verwenden Sie genau 6 Buchstaben (A–Z, a–z) oder Ziffern (0–9).",
-      "fr": "Utilisez exactement 6 lettres (A–Z, a–z) ou chiffres (0–9).",
-      "es": "Utilice exactamente 6 letras (A–Z, a–z) o dígitos (0–9).",
-      "pt-BR": "Use exatamente 6 letras (A–Z, a–z) ou dígitos (0–9)."
+    "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。": {
+      "zh-Hans": "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。",
+      "en": "Use 6–64 printable ASCII characters. Spaces count. Avoid @ and all-space passwords.",
+      "ru": "Используйте 6–64 печатных символа ASCII. Пробелы учитываются. Нельзя использовать @ или только пробелы.",
+      "zh-Hant": "密碼限 6–64 個可列印 ASCII 字元，可含空格，不可全為空格或包含 @。",
+      "ja": "印刷可能な ASCII 文字を 6～64 文字使用してください。空白は数に含まれます。@ と空白のみのパスワードは使えません。",
+      "ko": "인쇄 가능한 ASCII 문자 6~64개를 사용하세요. 공백도 포함되며, @ 또는 공백만으로 된 비밀번호는 사용할 수 없습니다.",
+      "de": "Verwenden Sie 6–64 druckbare ASCII-Zeichen. Leerzeichen zählen. Kein @ und nicht nur Leerzeichen.",
+      "fr": "Utilisez 6 à 64 caractères ASCII imprimables. Les espaces comptent. Évitez @ et les mots de passe composés uniquement d’espaces.",
+      "es": "Use entre 6 y 64 caracteres ASCII imprimibles. Los espacios cuentan. Evite @ y las contraseñas formadas solo por espacios.",
+      "pt-BR": "Use de 6 a 64 caracteres ASCII imprimíveis. Espaços contam. Evite @ e senhas compostas apenas por espaços."
     },
-    "密码必须是6位英文字母或数字，未提交修改。": {
-      "zh-Hans": "密码必须是6位英文字母或数字，未提交修改。",
-      "en": "Password must be 6 ASCII letters or digits; no change submitted.",
-      "ru": "Пароль должен содержать 6 латинских букв или цифр. Изменение не отправлено.",
-      "zh-Hant": "密碼必須是6位英文字母或數字，未提交修改。",
-      "ja": "パスワードは 6 文字の ASCII 文字または数字でなければなりません。変更は送信されませんでした。",
-      "ko": "비밀번호는 6자리 ASCII 문자 또는 숫자여야 합니다. 변경사항이 제출되지 않았습니다.",
-      "de": "Das Passwort muss aus 6 ASCII-Buchstaben oder -Ziffern bestehen. Keine Änderung eingereicht.",
-      "fr": "Le mot de passe doit contenir 6 lettres ou chiffres ASCII ; aucun changement soumis.",
-      "es": "La contraseña debe tener 6 letras o dígitos ASCII; no se envió ningún cambio.",
-      "pt-BR": "A senha deve ter 6 letras ou dígitos ASCII; nenhuma alteração enviada."
+    "复制密码": {
+      "zh-Hans": "复制密码",
+      "en": "Copy password",
+      "ru": "Копировать пароль",
+      "zh-Hant": "複製密碼",
+      "ja": "パスワードをコピー",
+      "ko": "비밀번호 복사",
+      "de": "Passwort kopieren",
+      "fr": "Copier le mot de passe",
+      "es": "Copiar contraseña",
+      "pt-BR": "Copiar senha"
+    },
+    "密码已复制到剪贴板": {
+      "zh-Hans": "密码已复制到剪贴板",
+      "en": "Password copied to clipboard",
+      "ru": "Пароль скопирован в буфер обмена",
+      "zh-Hant": "密碼已複製到剪貼簿",
+      "ja": "パスワードをクリップボードにコピーしました",
+      "ko": "비밀번호를 클립보드에 복사했습니다",
+      "de": "Passwort in die Zwischenablage kopiert",
+      "fr": "Mot de passe copié dans le presse-papiers",
+      "es": "Contraseña copiada al portapapeles",
+      "pt-BR": "Senha copiada para a área de transferência"
+    },
+    "当前信令服务器只允许设置 6 位访问密码。": {
+      "zh-Hans": "当前信令服务器只允许设置 6 位访问密码。",
+      "en": "This signaling server only allows setting a 6-character access password.",
+      "ru": "Этот сервер сигнализации разрешает установить пароль только из 6 символов.",
+      "zh-Hant": "目前的信令伺服器只允許設定 6 位存取密碼。",
+      "ja": "このシグナリングサーバーで設定できるアクセスパスワードは 6 文字のみです。",
+      "ko": "이 시그널링 서버에서는 6자리 접속 비밀번호만 설정할 수 있습니다.",
+      "de": "Auf diesem Signalisierungsserver lässt sich nur ein 6-stelliges Zugangspasswort festlegen.",
+      "fr": "Ce serveur de signalisation permet de définir un mot de passe d’accès de 6 caractères uniquement.",
+      "es": "Este servidor de señalización solo permite configurar una contraseña de acceso de 6 caracteres.",
+      "pt-BR": "Este servidor de sinalização só permite definir uma senha de acesso de 6 caracteres."
     },
     "对方密码已更新，请使用新密码重试。": {
       "zh-Hans": "对方密码已更新，请使用新密码重试。",
@@ -8256,18 +8484,6 @@
       "pt-BR": "Senha de acesso",
       "ru": "Пароль доступа"
     },
-    "访问密码必须为 6 位英文字母或数字，区分大小写。": {
-      "zh-Hans": "访问密码必须为 6 位英文字母或数字，区分大小写。",
-      "en": "Use exactly 6 letters (A–Z, a–z) or digits (0–9). Case-sensitive.",
-      "ru": "Пароль: ровно 6 латинских букв или цифр. Регистр учитывается.",
-      "zh-Hant": "訪問密碼必須為 6 位英文字母或數字，區分大小寫。",
-      "ja": "正確に 6 つの文字 (A ～ Z、a ～ z) または数字 (0 ～ 9) を使用してください。大文字と小文字を区別。",
-      "ko": "정확히 6개의 문자(A–Z, a–z) 또는 숫자(0–9)를 사용하세요. 대소문자를 구분합니다.",
-      "de": "Verwenden Sie genau 6 Buchstaben (A–Z, a–z) oder Ziffern (0–9). Groß- und Kleinschreibung beachten.",
-      "fr": "Utilisez exactement 6 lettres (A–Z, a–z) ou chiffres (0–9). Sensible aux majuscules et minuscules.",
-      "es": "Utilice exactamente 6 letras (A–Z, a–z) o dígitos (0–9). Distingue mayúsculas y minúsculas.",
-      "pt-BR": "Use exatamente 6 letras (A–Z, a–z) ou dígitos (0–9). Maiúsculas e minúsculas."
-    },
     "访问密码错误": {
       "zh-Hans": "访问密码错误",
       "en": "Wrong access password",
@@ -8508,17 +8724,17 @@
       "pt-BR": "Aguarde o envio do arquivo atual.",
       "ru": "Пожалуйста, дождитесь отправки текущего файла."
     },
-    "请输入 1–6 位英文字母或数字密码": {
-      "zh-Hans": "请输入 1–6 位英文字母或数字密码",
-      "en": "Use 1–6 letters (A–Z, a–z) or digits (0–9)",
-      "ru": "Пароль: 1–6 латинских букв или цифр",
-      "zh-Hant": "請輸入 1–6 位英文字母或數字密碼",
-      "ja": "1 ～ 6 個の文字 (A ～ Z、a ～ z) または数字 (0 ～ 9) を使用します。",
-      "ko": "1~6자의 문자(A~Z, a~z) 또는 숫자(0~9)를 사용하세요.",
-      "de": "Verwenden Sie 1–6 Buchstaben (A–Z, a–z) oder Ziffern (0–9)",
-      "fr": "Utilisez 1 à 6 lettres (A à Z, a à z) ou chiffres (0 à 9)",
-      "es": "Utilice de 1 a 6 letras (A–Z, a–z) o dígitos (0–9)",
-      "pt-BR": "Use 1–6 letras (A–Z, a–z) ou dígitos (0–9)"
+    "请输入 1–64 位可打印 ASCII 字符作为访问密码": {
+      "zh-Hans": "请输入 1–64 位可打印 ASCII 字符作为访问密码",
+      "en": "Enter an access password of 1–64 printable ASCII characters",
+      "ru": "Введите пароль доступа из 1–64 печатных символов ASCII",
+      "zh-Hant": "請輸入 1–64 位可列印 ASCII 字元作為存取密碼",
+      "ja": "アクセスパスワードを印刷可能な ASCII 文字 1～64 文字で入力してください",
+      "ko": "인쇄 가능한 ASCII 문자 1~64개의 접속 비밀번호를 입력하세요",
+      "de": "Geben Sie ein Zugangspasswort mit 1–64 druckbaren ASCII-Zeichen ein",
+      "fr": "Saisissez un mot de passe d’accès de 1 à 64 caractères ASCII imprimables",
+      "es": "Introduzca una contraseña de acceso de 1 a 64 caracteres ASCII imprimibles",
+      "pt-BR": "Digite uma senha de acesso de 1 a 64 caracteres ASCII imprimíveis"
     },
     "请输入 1–65535 之间的整数端口。": {
       "zh-Hans": "请输入 1–65535 之间的整数端口。",
@@ -8580,17 +8796,17 @@
       "es": "Ingrese una ID de dispositivo de 9 dígitos",
       "pt-BR": "Insira um ID de dispositivo de 9 dígitos"
     },
-    "请输入六位密码:": {
-      "zh-Hans": "请输入六位密码:",
-      "en": "Enter a six-character password:",
-      "ru": "Введите пароль из 6 символов:",
-      "zh-Hant": "請輸入六位密碼:",
-      "ja": "6 文字のパスワードを入力します。",
-      "ko": "6자리 비밀번호를 입력하세요.",
-      "de": "Geben Sie ein sechsstelliges Passwort ein:",
-      "fr": "Saisissez un mot de passe à six caractères :",
-      "es": "Ingrese una contraseña de seis caracteres:",
-      "pt-BR": "Digite uma senha de seis caracteres:"
+    "新密码": {
+      "zh-Hans": "新密码",
+      "en": "New password",
+      "ru": "Новый пароль",
+      "zh-Hant": "新密碼",
+      "ja": "新しいパスワード",
+      "ko": "새 비밀번호",
+      "de": "Neues Passwort",
+      "fr": "Nouveau mot de passe",
+      "es": "Nueva contraseña",
+      "pt-BR": "Nova senha"
     },
     "请输入密码:": {
       "zh-Hans": "请输入密码:",
@@ -8904,17 +9120,17 @@
       "es": "Ingrese un nuevo valor (cancelar para cancelar)",
       "pt-BR": "Insira um novo valor (cancelar para abortar)"
     },
-    "输入新密码（6位英文字母或数字；输入 cancel 取消）:": {
-      "zh-Hans": "输入新密码（6位英文字母或数字；输入 cancel 取消）:",
-      "en": "New password (6 ASCII letters or digits; cancel to abort):",
-      "ru": "Новый пароль (6 латинских букв или цифр; cancel — отмена):",
-      "zh-Hant": "輸入新密碼（6位英文字母或數字；輸入 cancel 取消）:",
-      "ja": "新しいパスワード (6 つの ASCII 文字または数字、中止するにはキャンセル):",
-      "ko": "새 비밀번호(ASCII 문자 또는 숫자 6개, 중단하려면 취소):",
-      "de": "Neues Passwort (6 ASCII-Buchstaben oder Ziffern; Abbrechen zum Abbrechen):",
-      "fr": "Nouveau mot de passe (6 lettres ou chiffres ASCII ; annuler pour abandonner) :",
-      "es": "Nueva contraseña (6 letras o dígitos ASCII; cancelar para cancelar):",
-      "pt-BR": "Nova senha (6 letras ou dígitos ASCII; cancelar para abortar):"
+    "输入新密码（6–64 位可打印 ASCII 字符，输入 cancel 取消）:": {
+      "zh-Hans": "输入新密码（6–64 位可打印 ASCII 字符，输入 cancel 取消）:",
+      "en": "New password (6–64 printable ASCII characters, or type cancel):",
+      "ru": "Новый пароль (6–64 печатных символа ASCII, для отмены введите cancel):",
+      "zh-Hant": "輸入新密碼（6–64 位可列印 ASCII 字元，輸入 cancel 取消）:",
+      "ja": "新しいパスワード（印刷可能な ASCII 文字 6～64 文字、取り消すには cancel と入力）:",
+      "ko": "새 비밀번호(인쇄 가능한 ASCII 문자 6~64개, 취소하려면 cancel 입력):",
+      "de": "Neues Passwort (6–64 druckbare ASCII-Zeichen, oder cancel eingeben):",
+      "fr": "Nouveau mot de passe (6 à 64 caractères ASCII imprimables, ou saisissez cancel) :",
+      "es": "Nueva contraseña (de 6 a 64 caracteres ASCII imprimibles, o escriba cancel):",
+      "pt-BR": "Nova senha (6 a 64 caracteres ASCII imprimíveis, ou digite cancel):"
     },
     "输入编号或选项名称修改；back 返回。也可使用 settings set 名称 值。": {
       "zh-Hans": "输入编号或选项名称修改；back 返回。也可使用 settings set 名称 值。",
@@ -12623,9 +12839,9 @@
     "console_waiting": "等待分配",
     "console_password_hidden": "（仅在交互终端显示）",
     "console_cancelled": "已取消修改。",
-    "console_password_invalid": "密码必须是6位英文字母或数字，未提交修改。",
+    "console_password_invalid": "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。",
     "console_password_offline": "尚未连接服务器，暂时无法修改密码。",
-    "console_password_prompt": "输入新密码（6位英文字母或数字；输入 cancel 取消）:",
+    "console_password_prompt": "输入新密码（6–64 位可打印 ASCII 字符，输入 cancel 取消）:",
     "console_quitting": "正在退出 Farlink……",
     "console_unknown_command": "未知命令，输入 help 查看帮助。",
     "console_line_too_long": "命令过长，已忽略。",
@@ -12681,7 +12897,7 @@
     "local_id_copied_to_clipboard": "已复制到剪贴板",
     "password": "密码",
     "refresh_password": "刷新随机密码",
-    "password_format_invalid": "密码必须为 6 位英文字母或数字。",
+    "password_format_invalid": "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。",
     "remote_desktop": "远程桌面",
     "device_name": "设备名称",
     "remote_id": "对端 ID",
@@ -12760,7 +12976,7 @@
     "self_hosted_save_failed": "配置保存失败，请检查配置目录是否可写后重试。",
     "ok": "确认",
     "cancel": "取消",
-    "new_password": "请输入六位密码:",
+    "new_password": "新密码",
     "input_password": "请输入密码:",
     "validate_password": "验证密码中...",
     "reinput_password": "请重新输入密码",
@@ -12910,7 +13126,7 @@
     "尝试次数过多，请等待倒计时结束后重试。",
     "对方密码已更新，请使用新密码重试。",
     "设备正忙，请稍后重试。",
-    "访问密码必须为 6 位英文字母或数字，区分大小写。",
+    "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。",
     "无法连接，请检查对方 IP、程序是否运行，以及防火墙是否放行。",
     "请输入 IPv4 或 IPv6 地址；指定端口请用 IPv4:端口或 [IPv6]:端口，端口范围 1–65535。链路本地 IPv6 需带本机网卡作用域，如 fe80::1%14。",
     "请输入 1–65535 之间的整数端口。",
@@ -13120,6 +13336,29 @@
   ],
   "platforms": {
     "desktop": [
+      "设置文件",
+      "导入设置",
+      "导出设置",
+      "导入会替换已保存的可迁移设置。设备身份、连接与系统设置保留在本机。",
+      "设置已导入。",
+      "设置已导出。",
+      "导入失败。请检查设置文件，或确认本机配置可写。",
+      "导出失败。请选择可写入的位置。",
+      "设置同步",
+      "仅同步通用设置。每次操作都需要在对端确认。",
+      "将本机设置发送到对端",
+      "从对端导入设置",
+      "正在等待对端确认…",
+      "当前连接无法同步设置。",
+      "允许这台设备用它的通用设置替换本机设置吗？远程输入已暂停。",
+      "允许将本机通用设置发送到这台设备吗？远程输入已暂停。",
+      "设置已同步。",
+      "对端拒绝了同步请求。",
+      "对端正忙，请稍后重试。",
+      "无法读取或保存设置。",
+      "设置同步请求已超时。",
+      "通用设置已发送。",
+      "观看模式",
       "请将文件放到访达或资源管理器中的文件夹。",
       "文件已复制，源文件仍在原处。",
       "文件传输未完成。",
@@ -13281,8 +13520,10 @@
       "密码不正确，或对方密码已更新。请查看对方的局域网访问密码后重试。",
       "密码修改正在处理中，请等待服务器确认。",
       "密码修改结果尚未确认，正在重新连接服务器核实。",
-      "密码必须为 6 位英文字母或数字。",
-      "密码必须是6位英文字母或数字，未提交修改。",
+      "密码限 6–64 个可打印 ASCII 字符，可含空格，不可全为空格或包含 @。",
+      "复制密码",
+      "密码已复制到剪贴板",
+      "当前信令服务器只允许设置 6 位访问密码。",
       "对方密码已更新，请使用新密码重试。",
       "对端 ID",
       "对等连接失败",
@@ -13521,7 +13762,6 @@
       "设置未改变。",
       "设置（修改后立即保存）",
       "访问官网: ",
-      "访问密码必须为 6 位英文字母或数字，区分大小写。",
       "服务器证书无效或已过期，正在自动重试",
       "该分组暂无近期连接",
       "该应用需要授权以下权限:",
@@ -13535,11 +13775,11 @@
       "请在系统设置中添加或移除本应用，返回后会自动刷新状态。",
       "请更换端口。",
       "请点击主界面密码旁的修改按钮设置密码。",
-      "请输入 1–6 位英文字母或数字密码",
+      "请输入 1–64 位可打印 ASCII 字符作为访问密码",
       "请输入 1–65535 之间的整数端口。",
       "请输入 1–65535 范围内的信令端口。",
       "请输入 9 位设备 ID",
-      "请输入六位密码:",
+      "新密码",
       "请输入密码:",
       "请输入有效的 9 位设备 ID",
       "请输入有效的 IPv4 或 IPv6 地址",
@@ -13561,7 +13801,7 @@
       "输入",
       "输入 IP:端口，通过局域网连接",
       "输入新值（cancel 取消）",
-      "输入新密码（6位英文字母或数字；输入 cancel 取消）:",
+      "输入新密码（6–64 位可打印 ASCII 字符，输入 cancel 取消）:",
       "输入编号或选项名称修改；back 返回。也可使用 settings set 名称 值。",
       "输入设备 ID，连接远程桌面",
       "输出",

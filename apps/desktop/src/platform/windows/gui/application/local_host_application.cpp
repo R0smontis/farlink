@@ -176,6 +176,7 @@ void GuiApplication::TickLocalHost() {
       if (unattended_host_) {
         if (op == "attached" || op == "hello" || op == "detached") {
           local_gui_ready_ = op != "detached";
+          local_gui_settings_sync_ = op == "hello" && message.value("settings_sync", false);
           if (op == "detached") {
             SharedDxgiCursorState().SetExternalCursorHidden(false);
             devices_.SetNativeCursorPolicy(true, true);
@@ -191,6 +192,10 @@ void GuiApplication::TickLocalHost() {
           continue;
         }
         if (!local_gui_ready_) continue;
+        if (op == "settings_sync_result") {
+          HandleSettingsSyncRelay(message);
+          continue;
+        }
         if (op == "privacy_cursor") {
           if (message.contains("requested"))
             devices_.SetNativeCursorPolicy(host_cursor_default_, message.at("requested").get<bool>());
@@ -312,6 +317,7 @@ void GuiApplication::TickLocalHost() {
       }
       if (op == "attached") {
         local_host_->Send({{"op", "hello"},
+            {"settings_sync", true},
             {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
             {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
       } else if (op == "detached") {
@@ -415,6 +421,11 @@ void GuiApplication::TickLocalHost() {
           privacy_.CaptureChanged(status.at("capture"));
           privacy_.ResumeAfterDesktopRecovery();
         } else privacy_.SuspendForDesktop();
+      } else if (op == "settings_sync_offer") {
+        const auto id = message.at("id").get<std::string>();
+        if (ensure_mirror(id, message.at("epoch"))) HandleSettingsSyncRelay(message);
+      } else if (op == "settings_sync_withdraw") {
+        HandleSettingsSyncRelay(message);
       } else if (op == "data") {
         const auto id = message.at("id").get<std::string>();
         if (!ensure_mirror(id, message.at("epoch"))) continue;
@@ -429,6 +440,11 @@ void GuiApplication::TickLocalHost() {
           pending_local_config_ = Json{};
           local_host_status_.config_dirty = local_host_status_.identity_dirty = true;
         }
+      } else if (op == "password_change_failed") {
+        const char* reason = message.value("six_only", false) ? "当前信令服务器只允许设置 6 位访问密码。"
+            : message.value("uncertain", false) ? "密码修改结果尚未确认，正在重新连接服务器核实。"
+                                               : "服务器未接受密码修改，原密码保持不变。详情见日志。";
+        error(localization::Literal(reason, localization_language_index_));
       } else if (op == "error") {
         error(message.at("message"));
       }

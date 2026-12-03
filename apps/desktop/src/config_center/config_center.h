@@ -7,10 +7,12 @@
 #ifndef _CONFIG_CENTER_H_
 #define _CONFIG_CENTER_H_
 
+#include <display_resolution.h>
 #include <minirtc.h>
 
 #include <atomic>
 #include <cstddef>
+#include <filesystem>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -19,10 +21,13 @@
 #include <set>
 #include <utility>
 #include <string>
+#include <string_view>
 #include <vector>
 
 
 namespace crossdesk {
+
+namespace gallery { struct StreamSettings; }
 
 class ConfigCenter {
  public:
@@ -84,8 +89,8 @@ class ConfigCenter {
 
   struct NetworkOverlayConfig {
     // Older profiles store only ratios. Edited axes use exact logical pixels.
-    float x_ratio = 0.015f;
-    float y_ratio = 0.03f;
+    float x_ratio = 1.0f;
+    float y_ratio = 1.0f;
     std::optional<float> x_logical;
     std::optional<float> y_logical;
     int width = 136;            // logical px (88..460)
@@ -192,6 +197,8 @@ class ConfigCenter {
   // selection takes precedence over the desktop default, including smart.
   int SetDeviceCursorMode(const std::string& device, int mode);
   int SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers);
+  // Move between final positions in the tier list. Auto stays at index zero.
+  int MoveBitrateTier(int from, int to);
   int SetNetworkOverlayConfig(const NetworkOverlayConfig& config);
   // Replaces the whole preset set and the active selection as one persisted
   // transaction. A non-empty active_name must name one of the presets; its
@@ -278,6 +285,19 @@ class ConfigCenter {
   // Empty when the effective layout is a custom, non-preset layout.
   std::string GetActiveNetworkOverlayPreset() const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
+  static bool MatchesDisplayPreferenceKey(std::string_view native, std::string_view saved);
+  std::vector<DisplayResolutionPreference> GetRemoteDisplayPreferences(
+      const std::string& device) const;
+  bool RememberRemoteDisplayPreference(
+      const std::string& device, const DisplayResolutionPreference& preference);
+  gallery::StreamSettings GetDeskHubStreamSettings() const;
+  int SetDeskHubStreamSettings(const gallery::StreamSettings& settings);
+  std::string GetDeskHubWorkspace() const;
+  int SetDeskHubWorkspace(const std::string& workspace);
+  std::string GetWindowLayout() const;
+  int SetWindowLayout(const std::string& layout);
+  std::string GetRecentConnectionAlias(const std::string& device) const;
+  int SetRecentConnectionAlias(const std::string& device, const std::string& alias);
   bool IsPortableServicePromptSuppressed() const;
   std::string GetFileTransferSavePath() const;
   std::set<std::uint16_t> GetPortForwardAllowlist(const std::string& device) const;
@@ -286,14 +306,30 @@ class ConfigCenter {
 
   int Load();
   int Save();
+
+  // Versioned UTF-8 preferences shared by file export/import and sessions.
+  // Import validates the entire payload and publishes only after it is saved.
+  static constexpr std::size_t kMaxPortablePreferencesBytes = 256 * 1024;
+  bool ExportPortablePreferences(std::string& payload, std::string& error);
+  bool ImportPortablePreferences(std::string_view payload, std::string& error);
+  bool ExportPortablePreferencesFile(const std::filesystem::path& path,
+                                     std::string& error);
+  bool ImportPortablePreferencesFile(const std::filesystem::path& path,
+                                     std::string& error);
   // Only connection/admission preferences cross into the SYSTEM host profile.
   std::string ExportSharedHostConfig() const;
   int ApplySharedHostConfig(const std::string& contents);
 
  private:
   int CommitIni(bool warn_only = false);
-  int StoreValues(std::initializer_list<std::pair<const char*, std::string>> values);
-  mutable std::mutex file_path_mutex_;
+  using SettingValue = std::pair<const char*, std::string>;
+  int StoreValues(std::initializer_list<SettingValue> values);
+  int CommitBitrateTiers(std::vector<BitrateTierConfig> normalized);
+  int StoreValuesLocked(const SettingValue* values, std::size_t size);
+  bool TransferPortablePreferences(std::string_view payload,
+                                   std::string* output, std::string& error);
+  mutable std::recursive_mutex preferences_mutex_;
+  bool writable_ = true;
   std::string config_path_;
   struct IniStorage;
   std::unique_ptr<IniStorage> ini_;
@@ -354,6 +390,10 @@ class ConfigCenter {
   std::map<std::string, int> device_ctrl_cmd_swap_;
   std::map<std::string, int> device_video_bitrate_cap_bps_;
   std::map<std::string, int> device_cursor_mode_;
+  std::map<std::string, std::vector<DisplayResolutionPreference>> remote_display_preferences_;
+  int deskhub_resolution_ = 0;
+  int deskhub_frame_rate_ = 0;
+  int deskhub_bandwidth_mbps_ = 20;
   std::vector<BitrateTierConfig> bitrate_tiers_;
   NetworkOverlayConfig network_overlay_config_;
   // In-class defaults also serve the fresh-profile path: Load() returns early

@@ -44,6 +44,23 @@ bool Clipboard::SetText(const std::string& text) {
   }
 }
 
+bool Clipboard::SetPrivateText(const char* text, void*) {
+  @autoreleasepool {
+    NSString* value = [NSString stringWithUTF8String:text];
+    if (!value) return false;
+    NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
+    [pasteboard prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+    return [pasteboard setString:@"" forType:@"org.nspasteboard.ConcealedType"] &&
+           [pasteboard setString:value forType:NSPasteboardTypeString];
+  }
+}
+
+bool Clipboard::HasPrivateText() {
+  @autoreleasepool {
+    return [[[NSPasteboard generalPasteboard] types] containsObject:@"org.nspasteboard.ConcealedType"];
+  }
+}
+
 bool Clipboard::HasText() {
   @autoreleasepool {
     NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];

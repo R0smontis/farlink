@@ -110,6 +110,7 @@ void ResetHostInfo(HostInfo& info) {
   info.mac_address[0] = '\0';
   info.supports_host_mute = false;
   info.supports_port_forward = false;
+  info.supports_settings_sync = false;
   info.supports_binary_input = false;
   info.supports_cursor_modes = false;
 }
@@ -389,6 +390,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_clipboard_image", action.i.supports_clipboard_image},
           {"supports_host_mute", action.i.supports_host_mute},
           {"supports_port_forward", action.i.supports_port_forward},
+          {"supports_settings_sync", action.i.supports_settings_sync},
           {"supports_binary_input", action.i.supports_binary_input},
           {"supports_cursor_modes", action.i.supports_cursor_modes}};
       // Optional wake target: omitted rather than empty so legacy peers and
@@ -712,6 +714,9 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_host_mute", false);
         output.i.supports_port_forward =
             host_info_object.value("supports_port_forward", false);
+        if (const auto sync = host_info_object.find("supports_settings_sync");
+            sync != host_info_object.end())
+          output.i.supports_settings_sync = *sync == true;
         output.i.supports_binary_input =
             host_info_object.value("supports_binary_input", false);
         output.i.supports_cursor_modes =
