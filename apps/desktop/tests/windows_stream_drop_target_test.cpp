@@ -3,9 +3,9 @@
 #include <shlobj.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <filesystem>
 #include <iostream>
-#include <string_view>
 
 #include "crossdesk_ui.h"
 #include "platform/shell_file_drag.h"
@@ -19,10 +19,7 @@ bool Fail(const char* message) {
   return false;
 }
 
-bool OpenAndDrop(const std::filesystem::path& file) {
-  auto stream = crossdesk::ui::StreamWindow::create();
-  stream->show();
-  const HWND window = static_cast<HWND>(stream->window().win32_hwnd());
+bool DropAndRestore(HWND window, const std::filesystem::path& file) {
   const auto registered = [window] {
     return reinterpret_cast<IDropTarget*>(GetPropW(window, L"OleDropTargetInterface"));
   };
@@ -35,16 +32,15 @@ bool OpenAndDrop(const std::filesystem::path& file) {
       FAILED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&files))))
     return Fail("Could not create a shell file data object");
 
-  const auto utf8 = file.u8string();
-  const std::string_view expected(reinterpret_cast<const char*>(utf8.data()), utf8.size());
-
   // Hiding/re-entering control mode also reinstalls on the same live HWND.
   for (int pass = 0; pass < 2; ++pass) {
     int copies = 0;
     auto bridge = InstallDropTarget(window, {
         [](float, float) { return true; },
         [&](std::vector<std::string> paths, float, float, Operation op) {
-          if (op == Operation::Copy && paths.size() == 1 && paths.front() == expected) ++copies;
+          if (op != Operation::Copy || paths.size() != 1) return;
+          const auto& path = paths.front();
+          if (std::filesystem::equivalent(std::u8string(path.begin(), path.end()), file)) ++copies;
         }, false, [] { return false; }});
     auto* target = registered();
     if (!bridge || !target || target == original) return Fail("Bridge did not take over the stream target");
@@ -56,7 +52,6 @@ bool OpenAndDrop(const std::filesystem::path& file) {
     bridge.reset();
     if (registered() != original) return Fail("Native Winit drop target was not restored");
   }
-  stream->hide();
   return true;
 }
 }  // namespace
@@ -66,7 +61,32 @@ int main() {
   wchar_t exe[MAX_PATH];
   const DWORD size = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (!size || size == MAX_PATH) return 1;
-  if (!OpenAndDrop(exe) || !OpenAndDrop(exe)) return 1;
+  auto stream = crossdesk::ui::StreamWindow::create();
+  stream->show();
+  using namespace std::chrono_literals;
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  int verified = 0;
+  slint::Timer tick;
+  tick.start(slint::TimerMode::Repeated, 16ms, [&] {
+    // show() can queue native window creation until Winit resumes its event loop.
+    const HWND window = stream->window().win32_hwnd();
+    if (!window) {
+      if (std::chrono::steady_clock::now() < deadline) return;
+      Fail("Winit did not create the native stream window");
+    } else if (DropAndRestore(window, exe)) {
+      stream->hide();
+      if (++verified == 1) {
+        stream = crossdesk::ui::StreamWindow::create();
+        stream->show();
+        deadline = std::chrono::steady_clock::now() + 5s;
+        return;
+      }
+    }
+    tick.stop();
+    slint::quit_event_loop();
+  });
+  slint::run_event_loop(slint::EventLoopMode::RunUntilQuit);
+  if (verified != 2) return 1;
   std::cout << "Two native StreamWindows reopened; four file drops delivered and Winit targets restored\n";
   return 0;
 }
