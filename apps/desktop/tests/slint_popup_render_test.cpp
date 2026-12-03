@@ -528,11 +528,20 @@ bool VerifyPasswordCopy(RenderTestPlatform& platform) {
                  before != screen.Region(int(width / 2) - 120, 238, 240, 42),
              "Copy must work while masked and visibly acknowledge success")) return false;
 
+  main->set_password_change_pending(true);
+  screen.Click(copy_x, 216);
+  if (!Check(modes == std::vector<bool>{false}, "Password rotation must block stale copies")) return false;
+  main->set_local_password("The newly applied ID password!");
+  main->set_password_change_pending(false);
+  main->set_password_visible(true);
+  screen.Click(copy_x, 216);
+  if (!Check(modes == std::vector<bool>{false, false}, "The visible password remains copyable")) return false;
+
   main->set_lan_new_password("A distinct LAN password!");
   main->set_lan_mode(true);
   screen.Click(width / 2 - 114, 216);  // Hide the LAN password.
   screen.Click(copy_x, 216);
-  return Check(modes == std::vector<bool>{false, true},
+  return Check(modes == std::vector<bool>{false, false, true},
                "Copy must select the active credential and ignore the visibility button");
 }
 }  // namespace

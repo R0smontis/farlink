@@ -1,6 +1,6 @@
 function setup_options_and_dependencies(enable_dependencies)
     option("CROSSDESK_VERSION")
-        set_default("1.7.7-beta.6")
+        set_default("1.7.7-beta.7")
         set_showmenu(true)
         set_description("Set CROSSDESK_VERSION for build")
     option_end()

@@ -123,10 +123,13 @@ Each connection opens its own control window. The first connection uses the defa
 | Display | Switch the remote monitor |
 | Peripherals → Keyboard | Choose shortcut handling or swap Ctrl and Command when controlling Windows from macOS or macOS from Windows. Sending `Ctrl+Alt+Del` to Windows requires the host service |
 | Peripherals → Mouse mode | Choose Smart, Controller or Host per device. Game Mouse has a separate switch |
+| Peripherals → Release Mouse (Windows) | You can also press `Ctrl+Alt+G` while the session has focus. Click the remote picture or choose Control Mouse to resume. The first click to resume stays local |
 | Watch mode / Return to control | Switch with the title bar button or the button beside the fullscreen control. When the title starts with “Watch mode”, scroll to zoom, drag to pan, or double-click to fit. Keyboard and pointer input stay local |
 | Speaker | Play / mute remote audio |
 | Folder | Open the dual-pane file browser and transfer files or folders between local and remote directories |
 | Video settings | Adjust video quality, capture frame rate, supported remote display resolution, and video preference |
+| Quality → Edit bitrate tiers | Drag a row by its handle to reorder it. Auto stays at the top. Reordering does not change any device’s selected bitrate cap |
+| Tools → Sync settings | Send local preferences to the remote device, or import its preferences. Both devices must support sync, the session must be authenticated and encrypted, and the host must approve each request locally |
 | Network statistics | Inspect traffic, packet loss, frame rate, resolution, direct / relay mode, encryption status, the remote encoder, and the local decoder |
 | Privacy screen | Enable or disable the host's privacy screen; hover to see its status and available actions |
 | Fullscreen | Enter / exit fullscreen |
@@ -203,6 +206,8 @@ Desktop and native mobile controllers remember confirmed resolutions per remote 
 ## Client settings and updates
 
 Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save** applies your choices and **Cancel** discards them.
+
+**Settings file.** Desktop preferences are stored in `config.ini`, including migrated window layouts, DeskHub settings, preferred remote resolutions, and device aliases. Open **Settings → General → Settings file** to export a JSON file or import it on another device. Import replaces portable preferences without changing device identity, passwords, trust, server addresses, connection history, or system services. Active sessions keep their negotiated connection parameters.
 
 <p align="center">
   <img src="images/desktop-settings-en.png" width="720" alt="Updated General settings with General and DeskHub tabs, language, video codec, and networking options" />
