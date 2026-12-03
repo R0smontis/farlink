@@ -487,9 +487,11 @@ export component FileBrowserWindow inherits Window {
     title: root.chinese ? "文件传输" : "File transfer";
     icon: @image-url("../../../resources/linux/farlink_256x256.png");
     preferred-width: 900px; preferred-height: 620px;
-    min-width: 760px; min-height: 500px;
+    min-width: root.minimum-window-width; min-height: root.minimum-window-height;
     background: WorkbenchStyle.canvas;
     default-font-size: ImGuiFontStyle.base;
+    out property <length> minimum-window-width: 760px;
+    out property <length> minimum-window-height: 500px;
     in property <bool> chinese: true;
     in property <string> send-local-text: root.chinese ? "发送到本机" : "Send to local";
     in property <string> send-remote-text: root.chinese ? "发送到远端" : "Send to remote";

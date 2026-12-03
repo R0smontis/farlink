@@ -28,6 +28,26 @@ struct PhysicalPosition {
   int y = 0;
 };
 
+constexpr PhysicalSize FitSize(const PhysicalSize& available,
+                               const PhysicalSize& requested,
+                               const PhysicalSize& minimum) {
+  return {
+      std::max(minimum.width, std::min(available.width, requested.width)),
+      std::max(minimum.height, std::min(available.height, requested.height)),
+  };
+}
+
+constexpr PhysicalPosition ClampPosition(const PhysicalRect& bounds,
+                                         const PhysicalSize& size,
+                                         const PhysicalPosition& position) {
+  return {
+      std::clamp(position.x, bounds.x,
+                 bounds.x + std::max(0, bounds.width - size.width)),
+      std::clamp(position.y, bounds.y,
+                 bounds.y + std::max(0, bounds.height - size.height)),
+  };
+}
+
 constexpr PhysicalPosition CenteredPosition(const PhysicalRect& bounds,
                                             const PhysicalSize& size) {
   return {

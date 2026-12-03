@@ -31,7 +31,9 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   auto& screen = *platform.adapter;
   stream->window().set_size(slint::LogicalSize({1280, 720}));
   stream->set_video_settings_enabled(true);
-  // Exercise the Windows toolbar, including shortcuts and privacy controls.
+  stream->set_frame_rate_tiers(std::make_shared<slint::VectorModel<int>>(
+      std::vector<int>{144, 120, 90, 60, 30}));
+  // Exercise the Windows-host keyboard and privacy controls from a Mac controller.
   stream->set_secure_attention_supported(true);
   stream->set_keyboard_shortcut_row_visible(true);
   stream->set_privacy_visible(true);
@@ -97,11 +99,29 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     if (!Check(shortcut == "Win+L" && !stream->get_control_center_open(),
                "Shortcut selection must close the menu immediately")) return false;
     open_menu(91);
-    screen.Click(770, top + 184 + 28 * stream->get_bitrate_tiers()->row_count(), 4);
+    // 60 fps follows the three high-refresh tiers, which this peer did not advertise.
+    screen.Click(770, top + 212 + 28 * stream->get_bitrate_tiers()->row_count(), 4);
     screen.Click(340, top + 300);
     if (!Check(!stream->get_control_center_open() && video_changes == repeat + 1,
                "Video selection and outside dismissal must respond immediately")) return false;
   }
+  stream->set_secure_attention_supported(false);
+  stream->set_keyboard_shortcut_row_visible(false);
+  screen.Settle();  // Capability loss closes the previous menu on the next tick.
+  int game_mouse_releases = 0;
+  stream->on_release_pointer([&] { ++game_mouse_releases; });
+  open_menu(203);
+  screen.Click(730, top + 262);
+  if (!Check(game_mouse_releases == 0 && stream->get_control_center_open(),
+             "A controller without game mouse must not offer a release action")) return false;
+  screen.Click(730, top + 375);
+  if (!Check(!stream->get_control_center_open(),
+             "Hiding the keyboard and game mouse rows must shrink the flyout")) return false;
+  stream->set_game_mouse_available(true);
+  open_menu(203);
+  screen.Click(730, top + 262);
+  if (!Check(game_mouse_releases == 1 && !stream->get_control_center_open(),
+             "A controller with game mouse must offer its release action")) return false;
   if (!Check(remote_presses == 0 && remote_releases == 0 && remote_scrolls == 0,
              "Menu gestures must not be forwarded to the peer")) return false;
   open_files();
@@ -371,6 +391,26 @@ bool VerifyServerPanel(RenderTestPlatform& platform) {
   return Check(picked == 1 && screen.extent.height == normal_height + 58,
                "Controlled-side file progress must resize the panel immediately");
 }
+
+bool VerifyCompactStreamMenu(RenderTestPlatform& platform) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& screen = *platform.adapter;
+  const float width = stream->get_minimum_window_width();
+  stream->window().set_size(slint::LogicalSize({width, stream->get_minimum_window_height()}));
+  stream->show();
+  int disconnects = 0, remote_scrolls = 0;
+  stream->on_disconnect([&] { ++disconnects; });
+  stream->on_scroll_input([&](float, float, float, float) { ++remote_scrolls; });
+  stream->invoke_toggle_control_center_at(width);
+  const float y = stream->get_video_area_top() + 300;
+  const slint::LogicalPosition point({width - 140, y});
+  stream->window().dispatch_pointer_move_event(point);
+  stream->window().dispatch_pointer_scroll_event(point, 0, -120);
+  screen.Settle();
+  screen.Click(point.x, point.y);
+  return Check(disconnects == 1 && !stream->get_control_center_open() && remote_scrolls == 0,
+               "The final Control Center action must remain reachable at minimum window height");
+}
 }  // namespace
 
 int main() {
@@ -382,5 +422,6 @@ int main() {
   if (!VerifyGalleryPopups(*backend)) return 3;
   if (!VerifyServerPanel(*backend)) return 4;
   if (!VerifyAutostartSettings(*backend)) return 5;
+  if (!VerifyCompactStreamMenu(*backend)) return 6;
   std::cout << "Slint popup rendering and local input passed.\n";
 }

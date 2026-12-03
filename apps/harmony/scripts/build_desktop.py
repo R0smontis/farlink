@@ -296,8 +296,7 @@ target_compile_definitions(slint_desktop PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
 target_include_directories(slint_desktop PRIVATE
   {quote(SOURCE / 'api/cpp/include')} {quote(CACHE / 'include')} {quote(generated)}
   {quote(ROOT / 'apps/desktop/src/gui/ui')}
-  {quote(ROOT / 'apps/desktop/src/gui/assets/localization')}
-  {quote(ROOT / 'apps/desktop/src/gui/assets/fonts')})
+  {quote(ROOT / 'apps/desktop/src/gui/assets/localization')})
 target_link_libraries(slint_desktop PRIVATE slint_cpp ace_napi.z hilog_ndk.z EGL GLESv3 native_window)
 '''
     cmake += f'set(CROSSDESK_ROOT {quote(ROOT)})\nset(SLINT_DESKTOP_DEPS {quote(deps)})\nset(CROSSDESK_VERSION "{args.version}")\ninclude({quote(PORT / "CMakeLists.txt")})\n'

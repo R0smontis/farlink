@@ -82,9 +82,47 @@ std::string ProbeSlintRenderer(DWORD timeout_ms) {
              : "Slint renderer probe exited with " + ErrorCode(exit_code);
 }
 
+void ConfigureWindowsSlintFonts() {
+  constexpr wchar_t kFontPathVariable[] = L"SLINT_FONT_PATH";
+  if (GetEnvironmentVariableW(kFontPathVariable, nullptr, 0) > 1) return;
+
+  wchar_t windows_directory[MAX_PATH];
+  const UINT length = GetSystemWindowsDirectoryW(windows_directory, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) return;
+
+  // Slint's Windows font backend chooses a single fallback family per script
+  // sample. Add the installed symbol and CJK families to the generic chain.
+  // Keep its existing Arial and Segoe UI choices first for Latin text metrics.
+  constexpr const wchar_t* kFontFiles[] = {
+      L"arial.ttf", L"arialbd.ttf", L"segoeui.ttf", L"seguisym.ttf",
+      L"msyh.ttc", L"msjh.ttc", L"YuGothM.ttc", L"malgun.ttf",
+  };
+  std::wstring file(windows_directory, length);
+  file += L"\\Fonts\\";
+  const auto directory_length = file.size();
+  std::wstring font_path;
+  for (const wchar_t* name : kFontFiles) {
+    file.resize(directory_length);
+    file += name;
+    const DWORD attributes = GetFileAttributesW(file.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      continue;
+    }
+    if (!font_path.empty()) font_path += L';';
+    font_path += file;
+  }
+  if (!font_path.empty()) {
+    SetEnvironmentVariableW(kFontPathVariable, font_path.c_str());
+  }
+}
+
 }  // namespace
 
 SlintBackendSelection ConfigureWindowsSlintBackend(uint32_t probe_timeout_ms) {
+  // Both the renderer probe and the GUI must inherit the font configuration
+  // before creating their first Slint component.
+  ConfigureWindowsSlintFonts();
   if (const char* requested = std::getenv("SLINT_BACKEND");
       requested && requested[0] != '\0') {
     return {true, requested, "Using explicitly requested Slint backend"};

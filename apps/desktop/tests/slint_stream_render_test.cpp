@@ -180,6 +180,19 @@ int main() {
     std::cerr << "Leaving watch mode must restore fit and normal scroll routing\n"; return 1;
   }
 
+  // AppKit delivers a two-finger secondary tap as adjacent right-button
+  // events, even when there was no pointer motion between them.
+  std::vector<slint::PointerEventKind> right_edges;
+  stream->on_pointer_input([&](auto button, auto kind, float, float) {
+    if (kind == slint::PointerEventKind::Down) ++presses;
+    if (button == slint::PointerEventButton::Right) right_edges.push_back(kind);
+  });
+  window.dispatch_pointer_press_event(point(640, 340), slint::PointerEventButton::Right);
+  window.dispatch_pointer_release_event(point(640, 340), slint::PointerEventButton::Right);
+  if (right_edges != std::vector{slint::PointerEventKind::Down, slint::PointerEventKind::Up}) {
+    std::cerr << "Secondary tap must deliver exactly one right-click\n"; return 1;
+  }
+
   // --- Direct watch toggle: windowed titlebar and fullscreen pill ---
   // The nested 窗口 → 观看模式 row is easy to miss; the visible toggle must
   // drive the same callback through real pointer events and close remote

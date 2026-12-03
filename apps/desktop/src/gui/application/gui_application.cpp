@@ -22,6 +22,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,7 +42,6 @@
 #include <vector>
 
 #include "crossdesk_ui.h"
-#include "fa_solid_900.h"
 #include "features/about/about_catalog.h"
 #ifndef __OHOS__
 #include "features/update/update_check_ui.h"
@@ -403,14 +403,6 @@ ui::TrustedDeviceEntry TrustRow(const TrustedDevices::Device& device,
   if (id.rfind("C-", 0) == 0) id.erase(0, 2);
   return {UiText(remote), UiText(device.public_key),
       UiText(device.name.empty() ? id : device.name), UiText(id), {}};
-}
-
-void RegisterFontAwesome(slint::Window& window) {
-  if (const auto error = window.window_handle().register_font_from_data(
-          fa_solid_900_ttf, fa_solid_900_ttf_len)) {
-    LOG_ERROR("Failed to register Font Awesome for Slint window: {}",
-              error->data());
-  }
 }
 
 std::string FormatPeerId(const char* id) {
@@ -879,7 +871,7 @@ double RefreshRateForSlintWindow(const slint::Window& window) {
   return mode->refresh_rate > 0.0f ? static_cast<double>(mode->refresh_rate) : 0.0;
 }
 
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_WIN32)
 window_geometry::PhysicalSize PhysicalWindowSize(const slint::Window& window,
                                                  float logical_width,
                                                  float logical_height) {
@@ -892,14 +884,60 @@ window_geometry::PhysicalSize PhysicalWindowSize(const slint::Window& window,
   return {std::max(1, static_cast<int>(std::lround(logical_width * scale))),
           std::max(1, static_cast<int>(std::lround(logical_height * scale)))};
 }
+#endif
 
+#if !defined(__APPLE__)
 window_geometry::PhysicalRect PhysicalDisplayBounds(const SDL_Rect& bounds) {
   return {bounds.x, bounds.y, bounds.w, bounds.h};
 }
 #endif
 
+#if defined(_WIN32)
+std::optional<slint::PhysicalPosition> LoadWindowsWindowPosition(
+    const nlohmann::json& saved, const char* x_key, const char* y_key) {
+  if (!saved.contains(x_key) || !saved.contains(y_key)) return std::nullopt;
+  if (saved.value("version", 1) >= 3)
+    return slint::PhysicalPosition({saved.at(x_key).get<int32_t>(),
+                                    saved.at(y_key).get<int32_t>()});
+
+  // Older Windows layouts divided absolute desktop offsets by the window's
+  // scale and did not record its monitor. Prefer the primary if ambiguous.
+  const auto x = saved.at(x_key).get<double>();
+  const auto y = saved.at(y_key).get<double>();
+  const auto coordinate = [](double value) {
+    return static_cast<int32_t>(std::clamp(std::round(value),
+        double(std::numeric_limits<int32_t>::min()),
+        double(std::numeric_limits<int32_t>::max())));
+  };
+  const auto on_display = [&](SDL_DisplayID id) {
+    const float scale = std::max(1.0f, SDL_GetDisplayContentScale(id));
+    return slint::PhysicalPosition({coordinate(x * scale), coordinate(y * scale)});
+  };
+  const auto contains = [](SDL_DisplayID id, slint::PhysicalPosition p) {
+    SDL_Rect bounds{};
+    const SDL_Point point{p.x, p.y};
+    return SDL_GetDisplayBounds(id, &bounds) && SDL_PointInRect(&point, &bounds);
+  };
+  const auto primary = SDL_GetPrimaryDisplay();
+  auto position = on_display(primary);
+  if (contains(primary, position)) return position;
+  int count = 0;
+  SDL_DisplayID* displays = SDL_GetDisplays(&count);
+  for (int i = 0; displays && i < count; ++i) {
+    const auto candidate = on_display(displays[i]);
+    if (contains(displays[i], candidate)) {
+      position = candidate;
+      break;
+    }
+  }
+  SDL_free(displays);
+  return position;
+}
+#endif
+
 bool PositionWindowAtCenter(slint::Window& window, const slint::Window& anchor,
-                            float logical_width, float logical_height) {
+                            float logical_width, float logical_height,
+                            [[maybe_unused]] slint::LogicalSize minimum) {
   if (!CanUseGlobalPointerPosition()) {
     return false;
   }
@@ -921,6 +959,10 @@ bool PositionWindowAtCenter(slint::Window& window, const slint::Window& anchor,
       std::max(0.0f, (usable_bounds.h - logical_height) / 2.0f);
   window.set_position(
       slint::LogicalPosition(slint::Point<float>{target_x, target_y}));
+#elif defined(_WIN32)
+  return FitAndCenterWindowsWindow(window, PhysicalDisplayBounds(usable_bounds),
+      std::max(1.0f, SDL_GetDisplayContentScale(display)), minimum,
+      slint::LogicalSize({logical_width, logical_height}));
 #else
   const auto target = window_geometry::CenteredPosition(
       PhysicalDisplayBounds(usable_bounds),
@@ -1183,7 +1225,9 @@ struct GuiApplication::SlintUi {
   gallery::WindowState connection_window, gallery_window;
   gallery::FullscreenTransition gallery_transition;
   int restore_ticks[2] = {};
+#if !defined(_WIN32)
   float loaded_window_scale[2] = {};
+#endif
   bool gallery_shown = false;
   std::optional<slint::PhysicalSize> observed_gallery_size;
   struct Preview {
@@ -1614,7 +1658,6 @@ void GuiApplication::InitializeUi() {
   // Set this only at startup so dismissing the notice lasts until exit.
   ui_->main->set_wayland_notice_open(is_wayland_session);
 #endif
-  RegisterFontAwesome(ui_->main->window());
   ui_->main->set_recent_connections(ui_->recent_model);
   ui_->gallery_path = std::filesystem::path(cache_path_) / "deskhub.json";
   if (!ui_->gallery.Load(ui_->gallery_path))
@@ -1625,7 +1668,6 @@ void GuiApplication::InitializeUi() {
   ui_->wall->set_gallery_mode(true);
   ui_->wall->set_custom_titlebar(ui_->main->get_custom_titlebar());
   ui_->wall->set_wayland_titlebar(ui_->main->get_wayland_titlebar());
-  RegisterFontAwesome(ui_->wall->window());
   // The first DeskHub window is 960 x 720 logical pixels including its titlebar.
   // Custom titlebars are part of the Slint client; AppKit's titlebar is not.
   auto default_gallery_size =
@@ -1638,12 +1680,16 @@ void GuiApplication::InitializeUi() {
     std::ifstream file(ui_->gallery_path.string() + ".window");
     if (file) {
       const auto saved = nlohmann::json::parse(file);
+#if !defined(_WIN32)
       const float scale = std::max(ui_->main->window().scale_factor(), 1.0f);
       ui_->loaded_window_scale[0] = ui_->loaded_window_scale[1] = scale;
+#endif
       const int width = std::clamp(
-          saved.value("width", int(default_gallery_size.width)), 640, 7680);
+          saved.value("width", int(default_gallery_size.width)),
+          int(ui_->wall->get_minimum_window_width()), 7680);
       const int height = std::clamp(
-          saved.value("height", int(default_gallery_size.height)), 486, 4320);
+          saved.value("height", int(default_gallery_size.height)),
+          int(ui_->wall->get_minimum_window_height()), 4320);
       ui_->gallery_window.wall_size =
           slint::LogicalSize(slint::Size<float>{float(width), float(height)});
       ui_->gallery_window.wall_fullscreen = saved.value("fullscreen", false);
@@ -1655,6 +1701,12 @@ void GuiApplication::InitializeUi() {
       if (saved.value("version", 1) < 2)
         ui_->gallery_window.wall_maximized = false;
 #endif
+#if defined(_WIN32)
+      ui_->gallery_window.wall_position =
+          LoadWindowsWindowPosition(saved, "wall_x", "wall_y");
+      ui_->connection_window.connection_position =
+          LoadWindowsWindowPosition(saved, "connection_x", "connection_y");
+#else
       if (saved.contains("wall_x"))
         ui_->gallery_window.wall_position =
             slint::PhysicalPosition(slint::Point<int32_t>{
@@ -1665,6 +1717,7 @@ void GuiApplication::InitializeUi() {
             slint::PhysicalPosition(slint::Point<int32_t>{
                 int(saved.at("connection_x").get<float>() * scale),
                 int(saved.at("connection_y").get<float>() * scale)});
+#endif
       const float tile_width = saved.value("tile_width", 216.0f);
       if (std::isfinite(tile_width))
         // The rendered grid constrains the restored width to available space.
@@ -4473,7 +4526,9 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_native_titlebar_control(true);
 #endif
   stream->set_control_hand_cursor_supported(SupportsControlHandCursor(ui_->main->window()));
-  RegisterFontAwesome(stream->window());
+#if defined(_WIN32)
+  stream->set_overlay_font_family("Consolas");
+#endif
   ui_localization::ApplyStreamWindowStrings(stream, localization_language_index_);
   stream->set_watch_mode_locked(view.session->view_only_locked_);
   stream->set_displays(view.display_model);
@@ -4773,7 +4828,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
 #endif
   if (view.position_attempts > 0 && NativeWindowReady(stream->window())) {
     if (PositionWindowAtCenter(stream->window(), ui_->main->window(),
-            view.normal_size.width, view.normal_size.height))
+            view.normal_size.width, view.normal_size.height,
+            slint::LogicalSize({stream->get_minimum_window_width(),
+                                stream->get_minimum_window_height()})))
       --view.position_attempts;
     else
       view.position_attempts = 0;
@@ -5709,7 +5766,6 @@ void GuiApplication::SyncClipboardFileNotification() {
     ui_->clipboard_notification.emplace(ui::ClipboardFileNotification::create());
     ui_->clipboard_notification_id = snapshot->id;
     auto& component = *ui_->clipboard_notification;
-    RegisterFontAwesome(component->window());
     const auto action = [this, id = snapshot->id] {
       const auto current = clipboard_.FileReceiveSnapshot();
       if (!current || current->id != id) return;
@@ -5904,7 +5960,6 @@ void GuiApplication::SyncFileTransferNotifications() {
     const bool created = !notification.window;
     if (created) {
       notification.window.emplace(ui::FileTransferNotification::create());
-      RegisterFontAwesome((*notification.window)->window());
       const auto dismiss = [this, id] {
         const auto found = ui_->transfer_notifications.find(id);
         if (found == ui_->transfer_notifications.end()) return;
@@ -6626,8 +6681,16 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
 #endif
   if (kind == 2 && !ui_->pressed_mouse_buttons.count(button)) {
 #if defined(__APPLE__) || defined(_WIN32)
-    // Native mouse-up completes the click. Its callback can follow Slint's on Windows.
-    if (button == 2 && view && view->shell_export && view->shell_export->deferred == Press::AwaitingSource) {
+    if (button == 2 && view && view->shell_export && view->shell_export->deferred != Press::None) {
+#ifdef __APPLE__
+      // A quick secondary tap can reach Slint before the native drag monitor
+      // observes the release. Whichever callback arrives first owns the click.
+      if (x >= 0 && x < view->window->get_video_area_width() &&
+          y >= 0 && y < view->window->get_video_area_height()) {
+        ForwardSecondaryPress(*view, true);
+        return;
+      }
+#endif
       view->shell_export->deferred = Press::AwaitingRelease;
     }
 #endif
@@ -6728,13 +6791,13 @@ void GuiApplication::SendScrollInput(float delta_x, float delta_y, float x,
   action.type = ControlType::mouse;
   action.m.x = point->x;
   action.m.y = point->y;
-  const bool vertical = std::abs(delta_y) >= std::abs(delta_x);
-  const float delta = vertical ? delta_y : delta_x;
-  action.m.flag =
-      vertical ? MouseFlag::wheel_vertical : MouseFlag::wheel_horizontal;
+  // Hosts process each wheel action on its declared axis.
   ui_->pointer_x = point->x;
   ui_->pointer_y = point->y;
-  SendRemoteInput(action, delta);
+  ScrollAccumulator::ForEachAxis(delta_x, delta_y, [&](bool vertical, float delta) {
+    action.m.flag = vertical ? MouseFlag::wheel_vertical : MouseFlag::wheel_horizontal;
+    SendRemoteInput(action, delta);
+  });
 }
 
 void GuiApplication::SwitchStreamDisplay(StreamView& view, int index) {
@@ -7374,33 +7437,18 @@ void GuiApplication::SendGameModeWheelInput(double line_dx, double line_dy,
     if (!game_mode_active_ || game_mode_target_.empty()) return;
     target = game_mode_target_;
   }
-  // Slint's winit backend counts one notch as 60 logical pixels while Core
-  // Graphics reports point deltas of 10 per notch, so the continuous values
-  // scale by 6. Line counts are the fallback for devices that post notches
-  // without point precision. The units here match what the Slint scroll
-  // handler feeds the accumulator, so sensitivity and notch snapping behave
-  // identically inside and outside game mode.
-  float delta_x = 0;
-  float delta_y = 0;
-  constexpr double kSlintPixelsPerNotch = 60.0;
-  constexpr double kCgPointsPerNotch = 10.0;
-  constexpr double kPointToSlint = kSlintPixelsPerNotch / kCgPointsPerNotch;
-  if (point_dx != 0 || point_dy != 0) {
-    delta_x = static_cast<float>(point_dx * kPointToSlint);
-    delta_y = static_cast<float>(point_dy * kPointToSlint);
-  } else {
-    delta_x = static_cast<float>(line_dx * kSlintPixelsPerNotch);
-    delta_y = static_cast<float>(line_dy * kSlintPixelsPerNotch);
-  }
-  if (delta_x == 0 && delta_y == 0) return;
-  const bool vertical = std::abs(delta_y) >= std::abs(delta_x);
+  // The capture tap separates continuous points from discrete wheel lines.
+  // Its queue may combine both before this batch reaches the sender.
+  const float delta_x = static_cast<float>(point_dx + line_dx * ScrollAccumulator::kPixelsPerNotch);
+  const float delta_y = static_cast<float>(point_dy + line_dy * ScrollAccumulator::kPixelsPerNotch);
   RemoteAction action{};
   action.type = ControlType::mouse;
   action.m.x = 0;
   action.m.y = 0;
-  action.m.flag =
-      vertical ? MouseFlag::wheel_vertical : MouseFlag::wheel_horizontal;
-  SendGameModeActionDirect(target, action, vertical ? delta_y : delta_x);
+  ScrollAccumulator::ForEachAxis(delta_x, delta_y, [&](bool vertical, float delta) {
+    action.m.flag = vertical ? MouseFlag::wheel_vertical : MouseFlag::wheel_horizontal;
+    SendGameModeActionDirect(target, action, delta);
+  });
 }
 
 void GuiApplication::RequestGameModeExit() { ExitGameMode(); }
@@ -7630,19 +7678,34 @@ void GuiApplication::SaveGalleryWindowState() {
       ui_->gallery_transition.Active()) return;
   const auto now = std::chrono::steady_clock::now();
   if (now - ui_->window_saved > 1s || exit_) {
+#if !defined(_WIN32)
     const float scale = ui_->loaded_window_scale[1] > 0
         ? ui_->loaded_window_scale[1]
         : std::max(ui_->wall->window().scale_factor(), 1.0f);
     const float connection_scale = std::max(ui_->main->window().scale_factor(), 1.0f);
+#endif
     nlohmann::json state{{"version", 2},
                          {"tile_width", ui_->wall->get_gallery_tile_width()},
                          {"focus_rail_height", ui_->wall->get_gallery_focus_rail_height()},
                          {"fullscreen", ui_->gallery_window.wall_fullscreen},
                          {"maximized", ui_->gallery_window.wall_maximized}};
+#if defined(_WIN32)
+    state["version"] = 3;  // Client size is logical, desktop position is physical.
+#endif
     if (ui_->gallery_window.wall_size) {
       state["width"] = int(std::lround(ui_->gallery_window.wall_size->width));
       state["height"] = int(std::lround(ui_->gallery_window.wall_size->height));
     }
+#if defined(_WIN32)
+    if (const auto& position = ui_->gallery_window.wall_position) {
+      state["wall_x"] = position->x;
+      state["wall_y"] = position->y;
+    }
+    if (const auto& position = ui_->connection_window.connection_position) {
+      state["connection_x"] = position->x;
+      state["connection_y"] = position->y;
+    }
+#else
     if (ui_->gallery_window.wall_position) {
       state["wall_x"] = ui_->gallery_window.wall_position->x / scale;
       state["wall_y"] = ui_->gallery_window.wall_position->y / scale;
@@ -7653,6 +7716,7 @@ void GuiApplication::SaveGalleryWindowState() {
       state["connection_y"] =
           ui_->connection_window.connection_position->y / connection_scale;
     }
+#endif
     const auto text = state.dump();
     if (text != ui_->saved_window_signature &&
         gallery::WriteAtomically(ui_->gallery_path.string() + ".window", text))
@@ -8092,6 +8156,8 @@ void GuiApplication::RestoreWindowGeometry(bool before_show,
   const bool wall_mode = gallery_window;
   const float compact_width = component->get_minimum_window_width();
   const float compact_height = component->get_minimum_window_height();
+  float geometry_scale = std::max(1.0f, window.scale_factor());
+#if !defined(_WIN32)
   if (!before_show && ui_->loaded_window_scale[gallery_window] > 0) {
     const float ratio = window.scale_factor() / ui_->loaded_window_scale[gallery_window];
     if (placement.wall_position) {
@@ -8104,12 +8170,42 @@ void GuiApplication::RestoreWindowGeometry(bool before_show,
     }
     ui_->loaded_window_scale[gallery_window] = 0;
   }
-  auto target_size = placement.RestoreSize(wall_mode, window.scale_factor(),
-                                         compact_height, compact_width);
+#endif
   const auto& position = gallery_window
                              ? placement.wall_position
                              : placement.connection_position;
   auto restore_position = position;
+#if defined(_WIN32)
+  auto display = DisplayForSlintWindow(before_show ? ui_->main->window() : window);
+  if (before_show && position) {
+    const SDL_Point point{position->x, position->y};
+    if (const auto saved_display = SDL_GetDisplayForPoint(&point))
+      display = saved_display;
+  }
+  if (before_show)
+    geometry_scale = std::max(1.0f, SDL_GetDisplayContentScale(display));
+#endif
+  auto target_size = placement.RestoreSize(wall_mode, geometry_scale,
+                                           compact_height, compact_width);
+#if defined(_WIN32)
+  SDL_Rect usable{};
+  if (SDL_GetDisplayUsableBounds(display, &usable)) {
+    const auto bounds = PhysicalDisplayBounds(usable);
+    const auto minimum = placement.RestoreSize(false, geometry_scale,
+                                              compact_height, compact_width);
+    const auto fitted = window_geometry::FitSize({bounds.width, bounds.height},
+        {static_cast<int>(target_size.width), static_cast<int>(target_size.height)},
+        {static_cast<int>(minimum.width), static_cast<int>(minimum.height)});
+    target_size = slint::PhysicalSize({static_cast<uint32_t>(fitted.width),
+                                       static_cast<uint32_t>(fitted.height)});
+    if (before_show && (position || wall_mode)) {
+      const auto safe_position = position
+          ? window_geometry::ClampPosition(bounds, fitted, {position->x, position->y})
+          : window_geometry::CenteredPosition(bounds, fitted);
+      restore_position = slint::PhysicalPosition({safe_position.x, safe_position.y});
+    }
+  }
+#else
   if (position) {
     auto safe_position = *position;
     // Clamp the requested geometry, never a stale size read immediately
@@ -8160,18 +8256,25 @@ void GuiApplication::RestoreWindowGeometry(bool before_show,
     }
     restore_position = safe_position;
   }
+#endif
   if (before_show) {
     float initial_y_offset = 0;
 #if defined(__APPLE__)
     initial_y_offset = MainWindowInitialPositionYOffset();
 #endif
-    placement.PrepareForShow(window, wall_mode, target_size, restore_position,
-                            initial_y_offset);
+    placement.PrepareForShow(window, wall_mode,
+        slint::LogicalSize({target_size.width / geometry_scale,
+                            target_size.height / geometry_scale}),
+        restore_position, initial_y_offset);
     return;
   }
   const bool normal_restored = placement.NormalSizeRestored(current_size, target_size);
-  if (!normal_restored) window.set_size(target_size);
+  if (!normal_restored && (current_size.width != target_size.width ||
+                           current_size.height != target_size.height))
+    window.set_size(target_size);
+#if !defined(_WIN32)
   if (restore_position) window.set_position(*restore_position);
+#endif
   if (normal_restored && wall_mode) {
     if (placement.wall_maximized &&
         !placement.wall_fullscreen) {
@@ -8197,6 +8300,15 @@ void GuiApplication::SyncWindowGeometry(bool gallery_window) {
   auto& window = component->window();
   if (!window.is_visible() || window.is_minimized()) return;
   const auto current_size = window.size();
+#if defined(_WIN32)
+  // WM_DPICHANGED can precede Slint's resized event. Keep the last stable
+  // logical dimensions until the native and cached client sizes agree.
+  RECT client{};
+  if (const HWND hwnd = window.win32_hwnd(); hwnd && GetClientRect(hwnd, &client) &&
+      (current_size.width != static_cast<uint32_t>(client.right) ||
+       current_size.height != static_cast<uint32_t>(client.bottom)))
+    return;
+#endif
   auto& placement = gallery_window ? ui_->gallery_window : ui_->connection_window;
   const bool wall_mode = gallery_window;
   const bool transitioning = gallery_window && ui_->gallery_transition.Active();

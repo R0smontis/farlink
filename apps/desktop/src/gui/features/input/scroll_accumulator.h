@@ -22,6 +22,14 @@ class ScrollAccumulator {
   // same gesture in continuous pixels instead of quantized notches.
   static constexpr float kPixelsPerNotch = 60;
 
+  // Wheel actions on older hosts carry one axis each. Preserve both parts
+  // of a diagonal gesture, including sub-notch motion on either axis.
+  template <class Send>
+  static void ForEachAxis(float dx, float dy, Send send) {
+    if (dx != 0) send(false, dx);
+    if (dy != 0) send(true, dy);
+  }
+
   int Consume(bool vertical, float delta, int percent, Clock::time_point now = Clock::now()) {
     if (!std::isfinite(delta) || delta == 0) return 0;
 
@@ -40,9 +48,6 @@ class ScrollAccumulator {
 #if defined(_WIN32) || defined(__APPLE__)
     const bool whole_notch = std::abs(delta) >= kPixelsPerNotch;
     delta = std::clamp(delta, -kPixelsPerNotch, kPixelsPerNotch);
-#if defined(__APPLE__)
-    if (new_gesture) delta = std::copysign(kPixelsPerNotch, delta);
-#endif
 #else
     // These controllers historically send one notch per scroll event.
     const bool whole_notch = true;

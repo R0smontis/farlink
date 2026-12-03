@@ -184,6 +184,8 @@ When a Mac host’s encoder falls behind the selected frame rate, Farlink tries 
 
 Adjust horizontal and vertical scrolling under **Video settings → Scroll sensitivity**. The controller remembers the value for each host and restores it on reconnect. DeskHub group control uses each host’s own scroll sensitivity.
 
+On a Mac controller, choose the two-finger option under **System Settings → Trackpad → Secondary click**. Click or tap the remote picture with two fingers to right-click. Slide two fingers vertically or horizontally to scroll the remote content. In watch mode, scrolling zooms the local view.
+
 For Windows, macOS, and Linux X11 hosts, **Video settings → Resolution** also lists supported desktop resolutions for the selected monitor. Changes take effect without reconnecting; when the last controller disconnects, the display mode from before the first change is restored. Linux requires X11 capture and a RandR-capable display server. Wayland, XWayland, and custom scaling or panning configurations are not supported. Choices come from the monitor or virtual display server; no additional modes are created for virtual screens that expose only one mode.
 
 <p align="center">

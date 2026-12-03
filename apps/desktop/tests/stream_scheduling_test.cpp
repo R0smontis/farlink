@@ -114,12 +114,16 @@ void TestInteractiveVideoLimit() {
          "isolated loss must keep the source resolution");
   Expect(report(3, 0.11f) == 1920 && report(3, 0.11f) == 1280,
          "continuous loss on a high-RTT path must lower the live video bound");
-  Expect(report(20, 0, 0) == 1280 && report(20, 0, 2) == 1280,
-         "paused and sparse video cannot establish recovery");
-  Expect(report(14, 0) == 1280 && report(1, 0.03f) == 1280 &&
-             report(15, 0) == 1920 && report(15, 0) == 0,
-         "only sustained good delivery restores the original size in steps");
+  Expect(report(30, 0, 0) == 1280,
+         "empty video reports must not lift the resolution bound");
+  Expect(report(14, 0, 2) == 1280 && report(1, 0.03f, 2) == 1280 &&
+             report(14, 0, 2) == 1280,
+         "a lossy sample must interrupt recovery even on a sparse stream");
+  Expect(report(1, 0, 2) == 1920 && report(15, 0, 2) == 0,
+         "healthy low-rate video must restore the original size in steps");
   sample.rtt_ms = 8;
+  Expect(report(4, 0.10f, 2) == 0,
+         "a few missing packets on an idle desktop cannot justify a downgrade");
   Expect(report(4, 0.03f) == 0 && report(3, 0.10f) == 1920,
          "a short RTT tolerates modest loss but still reacts to heavy loss");
   Expect(link.InteractiveVideoLongEdge(3840) == 2560 &&
@@ -158,10 +162,11 @@ void TestRecentPeerTraffic() {
   Expect(!link.HasRecentPeerTraffic(t0 + 1s),
          "reports, RTT and outbound counters are not inbound peer traffic");
 
+  sample.data_inbound_stats.rtp_packet_count = 1;
   sample.total_inbound_stats.rtp_packet_count = 1;
   link.Store(sample, t0 + 2s);
   Expect(link.HasRecentPeerTraffic(t0 + 2s),
-         "the first inbound packet must confirm the peer");
+         "control traffic confirms the peer while video is idle");
   Expect(link.HasRecentPeerTraffic(t0 + 2s + 11s),
          "inbound traffic stays fresh inside the window");
   Expect(!link.HasRecentPeerTraffic(t0 + 2s + 12s),
@@ -171,10 +176,11 @@ void TestRecentPeerTraffic() {
   Expect(!link.HasRecentPeerTraffic(t0 + 20s),
          "a repeated report must not refresh inbound peer traffic");
 
+  sample.data_inbound_stats.rtp_packet_count = 2;
   sample.total_inbound_stats.rtp_packet_count = 2;
   link.Store(sample, t0 + 21s);
   Expect(link.HasRecentPeerTraffic(t0 + 21s),
-         "new inbound packets renew freshness");
+         "control-only traffic renews freshness after a pause");
 
   // A new transport restarts cumulative counters at zero. The drop only
   // rebases the baseline; growth after it is what proves fresh traffic.

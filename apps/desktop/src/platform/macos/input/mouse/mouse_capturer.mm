@@ -114,17 +114,15 @@ static CGEventRef MouseCaptureCallback(CGEventTapProxy proxy, CGEventType type,
     case kCGEventScrollWheel: {
       // The wheel cannot rely on hit-testing under a frozen, hidden cursor;
       // deliver it explicitly and never let it reach the local desktop.
-      const int64_t vertical = CGEventGetIntegerValueField(
-          event, kCGScrollWheelEventDeltaAxis1);
-      const int64_t horizontal = CGEventGetIntegerValueField(
-          event, kCGScrollWheelEventDeltaAxis2);
-      const double pt_vertical = CGEventGetDoubleValueField(
-          event, kCGScrollWheelEventPointDeltaAxis1);
-      const double pt_horizontal = CGEventGetDoubleValueField(
-          event, kCGScrollWheelEventPointDeltaAxis2);
-      capturer->DeliverWheel(static_cast<double>(horizontal),
-                             static_cast<double>(vertical), pt_horizontal,
-                             pt_vertical);
+      if (CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous)) {
+        capturer->DeliverWheel(0, 0,
+            CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2),
+            CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1));
+      } else {
+        capturer->DeliverWheel(
+            CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2),
+            CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1), 0, 0);
+      }
       return nullptr;
     }
     case kCGEventKeyDown:

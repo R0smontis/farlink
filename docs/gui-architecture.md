@@ -100,7 +100,7 @@ Render
 
 它不应实现连接协议、文件传输、剪贴板或设备控制细节。
 
-SDL 仍用于音频、显示器信息、剪贴板等平台能力。旧 ImGui 视图、窗口事件处理和专用资源已移除；`ui/common.slint` 中的 `ImGuiLineStyle`、`ImGuiFontStyle` 和 `ImGuiCheckBox` 是当前界面使用的 Slint 组件，名称表示沿用的视觉风格，不依赖 ImGui 库。`assets/fonts/fa_solid_900.h` 仍为 Slint 窗口提供 Font Awesome 图标字体。
+SDL 仍用于音频、显示器信息、剪贴板等平台能力。旧 ImGui 视图、窗口事件处理和专用资源已移除；`ui/common.slint` 中的 `ImGuiLineStyle`、`ImGuiFontStyle` 和 `ImGuiCheckBox` 是当前界面使用的 Slint 组件，名称表示沿用的视觉风格，不依赖 ImGui 库。Slint 界面共享 `assets/fonts/fa_solid_900.ttf` 提供的 Font Awesome 图标。
 
 ### GuiRuntime
 

@@ -5,20 +5,13 @@
 #include <cctype>
 #include <climits>
 #include <cstdio>
-extern unsigned char fa_solid_900_ttf[];
-extern unsigned int fa_solid_900_ttf_len;
 #include "ui/model_update.h"
 #include "localization.h"
 #include "application/window_geometry.h"
 #include "application/window_presentation.h"
 #if defined(__APPLE__)
 #include "platform/window_drag.h"
-#elif defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
+#elif !defined(_WIN32)
 #include <SDL3/SDL.h>
 #endif
 
@@ -53,8 +46,6 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
       connection_generation_(transfers_.browser().Generation(remote_)),
       chinese_(language == 0 || language == 3) {
   transfers_.browser().TakeEvents(remote_);
-  window_->window().window_handle().register_font_from_data(
-      fa_solid_900_ttf, fa_solid_900_ttf_len);
   // Resolve the native frame at its final size while it is still hidden.
   // Otherwise show() applies the preferred size after we have centered it.
   window_->window().set_size(slint::LogicalSize({900, 620}));
@@ -216,18 +207,15 @@ bool FileBrowserWindow::CenterOnScreen() {
   const HWND hwnd = window.win32_hwnd();
   if (!hwnd) return false;
   MONITORINFO monitor{sizeof(MONITORINFO)};
-  RECT frame{};
-  if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor) ||
-      !GetWindowRect(hwnd, &frame)) return false;
+  if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+    return false;
   const auto& bounds = monitor.rcWork;
-  const auto target = window_geometry::CenteredPosition(
+  return FitAndCenterWindowsWindow(window,
       {static_cast<int>(bounds.left), static_cast<int>(bounds.top),
        static_cast<int>(bounds.right - bounds.left),
        static_cast<int>(bounds.bottom - bounds.top)},
-      {static_cast<int>(frame.right - frame.left),
-       static_cast<int>(frame.bottom - frame.top)});
-  return SetWindowPos(hwnd, nullptr, target.x, target.y, 0, 0,
-      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0;
+      window.scale_factor(), slint::LogicalSize({window_->get_minimum_window_width(),
+                                                 window_->get_minimum_window_height()}));
 #else
 #if defined(__linux__) && !defined(__OHOS__)
   // Native Wayland placement belongs to the compositor.

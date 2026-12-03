@@ -99,18 +99,21 @@ struct WindowState {
   }
 
   void PrepareForShow(slint::Window &window, bool wall,
-                      slint::PhysicalSize size,
+                      slint::LogicalSize size,
                       std::optional<slint::PhysicalPosition> position,
-                      float initial_y_offset = 0) {
-    const float scale = std::max(window.scale_factor(), 1.0f);
+                      [[maybe_unused]] float initial_y_offset = 0) {
     // The actual display scale is resolved when the native window is created.
-    // Give the backend logical geometry so its first visible frame is correct.
-    window.set_size(slint::LogicalSize(
-        slint::Size<float>{size.width / scale, size.height / scale}));
+    window.set_size(size);
     if (position) {
       (wall ? wall_position : connection_position) = position;
+#if defined(_WIN32)
+      // Win32 virtual-desktop offsets are physical across all monitors.
+      window.set_position(*position);
+#else
+      const float scale = std::max(window.scale_factor(), 1.0f);
       window.set_position(slint::LogicalPosition(slint::Point<float>{
           position->x / scale, position->y / scale + initial_y_offset}));
+#endif
     }
   }
   bool Restoring() const { return phase_ != Phase::Idle; }

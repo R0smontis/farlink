@@ -194,17 +194,20 @@ class NetTrafficStatsCache {
   // Reports arrive about once per second; allow several missed reports
   // before declaring that the peer is no longer responding.
   static constexpr int64_t kRecentPeerTrafficMaxAgeMs = 12'000;
-  // One observation per transport report (~1 s). Require enough video packets
-  // to distinguish sustained loss from one missing packet on an idle desktop.
+  // A downgrade needs a substantial sample so a single missing packet
+  // cannot punish an idle desktop. Recovery still requires new video packets,
+  // but those reports can be sparse after the stream is bounded or still.
   // A square wire bound caps the long edge on landscape and portrait hosts.
   void UpdateInteractiveVideoLimit(const MiniRtcInboundStats& video, double rtt_ms) {
     const uint32_t packets = video.rtp_packet_count - previous_video_packets_;
     previous_video_packets_ = video.rtp_packet_count;
     const float loss = video.loss_rate;
-    const bool active = video.bitrate > 0 && packets >= 16 && loss >= 0 && loss <= 1;
-    const bool lossy = active && (loss >= 0.05f || (loss >= 0.02f && rtt_ms >= 150));
+    const bool delivered = video.bitrate > 0 && packets > 0;
+    const bool lossy = delivered && packets >= 16 && loss >= 0 && loss <= 1 &&
+                       (loss >= 0.05f || (loss >= 0.02f && rtt_ms >= 150));
     lossy_reports_ = lossy ? lossy_reports_ + 1 : 0;
-    healthy_reports_ = active && loss < 0.01f ? healthy_reports_ + 1 : 0;
+    healthy_reports_ = delivered && loss >= 0 && loss < 0.01f
+                           ? healthy_reports_ + 1 : 0;
     if (lossy_reports_ == 3) {
       const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
       interactive_video_reduction_.store(std::min(level + 1, 2), std::memory_order_relaxed);

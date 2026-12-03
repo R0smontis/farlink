@@ -11,6 +11,7 @@
 #include <remote_action.h>
 
 #include "features/input/remote_input_dispatcher.h"
+#include "features/input/scroll_accumulator.h"
 
 #if defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
@@ -245,6 +246,22 @@ void TestMacOsPixelScrollEventFields() {
 }
 #endif
 
+#if defined(__APPLE__) || defined(_WIN32)
+void TestDiagonalTrackpadGesture() {
+  crossdesk::ScrollAccumulator wheel;
+  int horizontal = 0, vertical = 0;
+  auto now = crossdesk::ScrollAccumulator::Clock::time_point{};
+  for (int i = 0; i < 40; ++i) {
+    crossdesk::ScrollAccumulator::ForEachAxis(-1.5f, 3.0f, [&](bool y, float delta) {
+      (y ? vertical : horizontal) += wheel.Consume(y, delta, 100, now);
+    });
+    if (i == 0) Check(vertical == 0 && horizontal == 0, "small first delta does not jump");
+    now += std::chrono::milliseconds(8);
+  }
+  Check(vertical == 2 && horizontal == -1, "diagonal scroll preserves signed distances on both axes");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -252,6 +269,9 @@ int main() {
   TestDispatcherMoveRelativeCoalescing();
   TestDispatcherLegacyWheelNotCoalesced();
   TestSubNotchAccumulation();
+#if defined(__APPLE__) || defined(_WIN32)
+  TestDiagonalTrackpadGesture();
+#endif
 #if defined(__APPLE__)
   TestMacOsPixelScrollEventFields();
 #endif

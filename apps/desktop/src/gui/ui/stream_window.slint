@@ -223,7 +223,6 @@ component CcMenuRow inherits Rectangle {
         moved => { if root.enabled { root.hovered(); } }
         changed has-hover => { if self.has-hover && root.enabled { root.hovered(); } }
         clicked => { if root.enabled { root.activated(); } }
-        scroll-event(event) => { accept }
     }
 }
 
@@ -415,18 +414,35 @@ component CcMenuSurface inherits Rectangle {
     }
 }
 
+component CcPrimaryMenuContent inherits ScrollView {
+    in property <bool> scrollable;
+    viewport-width: self.visible-width;
+    viewport-height: content.preferred-height;
+    horizontal-scrollbar-policy: always-off;
+    content := VerticalLayout {
+        width: root.viewport-width; height: self.preferred-height;
+        padding: 6px; spacing: 0px;
+        // Fluent's vertical scrollbar overlays the viewport.
+        padding-right: root.scrollable ? 22px : 6px;
+        @children
+    }
+}
+
 export component StreamWindow inherits Window {
     in property <string> session-title: "Farlink";
     title: root.session-title;
     icon: @image-url("../../../resources/linux/farlink_256x256.png");
     preferred-width: 1280px;
     preferred-height: 720px + (root.custom-titlebar ? 32px : 0px);
-    min-width: 640px;
-    min-height: 360px + (root.custom-titlebar ? 32px : 0px);
+    min-width: root.minimum-window-width;
+    min-height: root.minimum-window-height;
     no-frame: root.custom-titlebar;
     background: root.native-video-enabled
         ? transparent : root.custom-titlebar ? transparent : black;
     default-font-size: ImGuiFontStyle.base;
+
+    out property <length> minimum-window-width: 640px;
+    out property <length> minimum-window-height: 360px + (root.custom-titlebar ? 32px : 0px);
 
     in property <bool> custom-titlebar: false;
     // True when the host platform embeds the window-mode "控制中心" button inside
@@ -672,6 +688,7 @@ export component StreamWindow inherits Window {
     in-out property <length> overlay-width: 136px;
     in-out property <length> overlay-height: 186px;
     in-out property <int> overlay-font-size: 11;
+    in property <string> overlay-font-family: "Menlo";
     in-out property <int> overlay-opacity-percent: 78;
     in-out property <int> overlay-layout-mode: 0; // 0 vertical, 1 compact horizontal
     in-out property <bool> overlay-show-clock: true;
@@ -1025,7 +1042,11 @@ export component StreamWindow inherits Window {
     // Windowed: right-aligned under the titlebar "控制中心" button.
     // Fullscreen: anchored beside the floating ball.
     private property <length> cc-menu-width: 286px;
-    private property <length> cc-menu-height: 344px;
+    // Eleven rows, three dividers and vertical padding.
+    private property <length> cc-menu-full-height: 347px;
+    private property <length> cc-menu-height: min(root.cc-menu-full-height, max(0px, video.height - 2 * root.cc-menu-margin));
+    private property <length> cc-menu-margin: root.fullscreen-enabled ? 8px : 6px;
+    private property <length> cc-menu-viewport-y;
     private property <length> cc-menu-x: root.fullscreen-enabled
         ? (root.ball-docked-right
             ? max(8px, root.ball-x - root.cc-menu-width - 8px)
@@ -1037,14 +1058,21 @@ export component StreamWindow inherits Window {
         ? clamp(root.ball-y, 8px, max(8px, video.height - root.cc-menu-height - 8px))
         : 6px;
 
-    // Flyout placement: prefer right of cc-menu; flip left when squeezed by screen edge.
-    pure function flyout-x(w: length) -> length {
-        return root.cc-menu-x + root.cc-menu-width + 4px + w <= video.width - 6px
-            ? root.cc-menu-x + root.cc-menu-width + 4px
-            : max(6px, root.cc-menu-x - w - 4px);
+    pure function adjacent-menu-x(from-x: length, from-width: length, width: length) -> length {
+        let right = from-x + from-width + 4px;
+        let left = from-x - width - 4px;
+        let last-x = video.width - width - 6px;
+        if right <= last-x { return right; }
+        if left >= 6px { return left; }
+        // Use the side with more room when neither side fits the entire flyout.
+        return video.width - right > from-x - 4px ? max(6px, last-x) : 6px;
     }
-    pure function flyout-y(preferred-y: length, h: length) -> length {
-        return clamp(preferred-y, 6px, max(6px, video.height - h - 6px));
+    pure function flyout-x(w: length) -> length {
+        return root.adjacent-menu-x(root.cc-menu-x, root.cc-menu-width, w);
+    }
+    pure function flyout-y(row-offset: length, h: length) -> length {
+        return clamp(root.cc-menu-y + root.cc-menu-viewport-y + row-offset,
+            6px, max(6px, video.height - h - 6px));
     }
 
     is-local-control-area(pointer-x, pointer-y) => {
@@ -1409,7 +1437,7 @@ export component StreamWindow inherits Window {
                         width: max(0px, parent.width - 20px);
                         height: max(0px, parent.height - 16px);
                         text: root.network-overlay-text;
-                        font-family: "Menlo";
+                        font-family: root.overlay-font-family;
                         font-size: root.overlay-font-size * 1px;
                         color: #f4f4f6;
                         wrap: root.overlay-layout-mode == 1 ? word-wrap : no-wrap;
@@ -1642,11 +1670,13 @@ export component StreamWindow inherits Window {
                     y: root.cc-menu-y;
                     width: root.cc-menu-width;
                     height: root.cc-menu-height;
-                    z: 13;
+                    z: 13; clip: true;
 
-                    VerticalLayout {
-                        padding: 6px;
-                        spacing: 0px;
+                    CcPrimaryMenuContent {
+                        width: parent.width; height: parent.height;
+                        scrollable: root.cc-menu-height < root.cc-menu-full-height;
+                        viewport-y <=> root.cc-menu-viewport-y;
+                        init => { root.cc-menu-viewport-y = 0px; }
                         CcMenuRow {
                             glyph: "\u{f108}";
                             label: root.current-display-label;
@@ -1744,12 +1774,12 @@ export component StreamWindow inherits Window {
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 0: CcMenuSurface {
                     private property <length> sub-w: 224px;
-                    private property <length> sub-h: min(320px,
+                    private property <length> sub-h: min(min(320px, video.height - 12px),
                         max(1, root.remote-resolutions.length) * 28px
                         + (root.displays.length > 1 ? root.displays.length * 28px + 33px : 0px)
                         + 42px);
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y, self.sub-h);
+                    y: root.flyout-y(0px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14; clip: true;
@@ -1799,7 +1829,7 @@ export component StreamWindow inherits Window {
                         + 28px + 9px
                         + 56px + 16px);
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 65px, self.sub-h);
+                    y: root.flyout-y(65px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14; clip: true;
@@ -1863,7 +1893,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 220px;
                     private property <length> sub-h: root.mouse-control-enabled ? 160px : 216px;
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 93px, self.sub-h);
+                    y: root.flyout-y(93px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14;
@@ -1916,7 +1946,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 268px;
                     private property <length> sub-h: 84px;
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 121px, self.sub-h);
+                    y: root.flyout-y(121px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14;
@@ -1947,7 +1977,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 276px;
                     private property <length> sub-h: 148px;
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 149px, self.sub-h);
+                    y: root.flyout-y(149px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14;
@@ -1983,10 +2013,8 @@ export component StreamWindow inherits Window {
                     private property <length> sub2-x: root.flyout-x(276px);
                     private property <length> sub3-w: 176px;
                     private property <length> sub3-h: 96px;
-                    x: self.sub2-x + 276px + 4px + self.sub3-w <= video.width - 6px
-                        ? self.sub2-x + 276px + 4px
-                        : max(6px, self.sub2-x - self.sub3-w - 4px);
-                    y: root.flyout-y(root.cc-menu-y + 232px, self.sub3-h);
+                    x: root.adjacent-menu-x(self.sub2-x, 276px, self.sub3-w);
+                    y: root.flyout-y(232px, self.sub3-h);
                     width: self.sub3-w;
                     height: self.sub3-h;
                     z: 15;
@@ -2016,16 +2044,20 @@ export component StreamWindow inherits Window {
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 5: CcMenuSurface {
                     private property <length> sub-w: 288px;
-                    private property <length> sub-h: min(video.height - 16px, 316px);
+                    private property <length> sub-h: min(video.height - 16px, peripherals-content.preferred-height);
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 177px, self.sub-h);
+                    y: root.flyout-y(177px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14; clip: true;
                     ScrollView {
                         width: parent.width; height: parent.height;
+                        viewport-width: self.visible-width;
+                        viewport-height: peripherals-content.preferred-height;
                         horizontal-scrollbar-policy: always-off;
-                        VerticalLayout {
+                        vertical-scrollbar-policy: as-needed;
+                        peripherals-content := VerticalLayout {
+                            width: parent.width; height: self.preferred-height;
                             padding: 6px; spacing: 0px;
                             if root.keyboard-shortcut-row-visible || root.secure-attention-supported: CcSectionTitle { label: "键盘"; }
                             if root.keyboard-shortcut-row-visible: CcSubItem {
@@ -2066,7 +2098,8 @@ export component StreamWindow inherits Window {
                                 hovered => { root.cc-sub3 = 3; }
                                 activated => { root.cc-sub3 = root.cc-sub3 == 3 ? 0 : 3; }
                             }
-                            CcSubItem {
+                            // The exit action and shortcut use the local game mouse capturer.
+                            if root.game-mouse-available: CcSubItem {
                                 label: "鼠标脱离";
                                 hint: StreamStrings.escape-chord;
                                 left-glyph: "\u{f245}";
@@ -2101,10 +2134,8 @@ export component StreamWindow inherits Window {
                         + (root.cursor-mode-supported ? 84px : 46px)
                         + (root.game-mouse-available ? 37px : 0px)
                         + (root.cursor-mode-status != "" ? 28px : 0px);
-                    x: self.sub2-x + 288px + 4px + self.sub3-w <= video.width - 6px
-                        ? self.sub2-x + 288px + 4px
-                        : max(6px, self.sub2-x - self.sub3-w - 4px);
-                    y: root.flyout-y(root.cc-menu-y + 275px, self.sub3-h);
+                    x: root.adjacent-menu-x(self.sub2-x, 288px, self.sub3-w);
+                    y: root.flyout-y(275px, self.sub3-h);
                     width: self.sub3-w;
                     height: self.sub3-h;
                     z: 15;
@@ -2151,7 +2182,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 224px;
                     private property <length> sub-h: 146px;
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 205px, self.sub-h);
+                    y: root.flyout-y(205px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14;
@@ -2192,7 +2223,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 210px;
                     private property <length> sub-h: 100px;
                     x: root.flyout-x(self.sub-w);
-                    y: root.flyout-y(root.cc-menu-y + 233px, self.sub-h);
+                    y: root.flyout-y(233px, self.sub-h);
                     width: self.sub-w;
                     height: self.sub-h;
                     z: 14;

@@ -229,7 +229,6 @@ OBJC
 slint_prefix=$(xmake lua -c 'import("core.project.config"); config.load(); import("core.project.project"); print(project.target("slint_ui_smoke_test"):pkg("slint"):installdir())')
 xcrun clang++ -std=c++20 \
   -Iapps/desktop/src/gui \
-  -Iapps/desktop/src/gui/assets/fonts \
   -Iapps/desktop/src/gui/assets/localization \
   -Ibuild/.gens/crossdesk_ui/macosx/arm64/debug/rules/slint \
   -isystem "$slint_prefix/include/slint" \

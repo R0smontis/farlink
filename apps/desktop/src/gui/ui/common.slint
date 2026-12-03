@@ -1,5 +1,6 @@
 import { FlatSurface, UiSurface } from "ui_surface.slint";
 import { UiRadius } from "ui_radius.slint";
+import "../assets/fonts/fa_solid_900.ttf";
 
 // Keep codec names readable in narrow status panels without changing row height.
 export component ScrollingText inherits Rectangle {
@@ -99,8 +100,7 @@ export global ImGuiFontStyle {
     out property <length> small: 10px;
 }
 
-// Font Awesome 6 Free Solid glyphs used by the legacy ImGui client. The font
-// data is registered for every Slint window by GuiApplication before show().
+// Font Awesome 6 Free Solid glyphs shared by the Slint UI components.
 export global FontAwesomeIcons {
     out property <string> angle-down: "\u{f107}";
     out property <string> angle-left: "\u{f104}";

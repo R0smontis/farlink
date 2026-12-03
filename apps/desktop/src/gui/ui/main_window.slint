@@ -2023,7 +2023,8 @@ export component MainWindow inherits Window {
                     x: 34px;
                     y: 0px;
                     height: parent.height;
-                    width: parent.width - 160px;
+                    width: (signal-reconnect-button.visible ? signal-reconnect-button.x
+                        : version-text.visible ? version-text.x : parent.width - 20px) - self.x - 8px;
                     overflow: elide;
                     text: root.lan-mode ? (root.lan-message != "" ? LanStrings.error-message(root.lan-message) : root.lan-listener-error != "" ? (root.lan-listener-address == "" ? "" : root.lan-listener-address + " · ") + LanStrings.error-message(root.lan-listener-error) : root.lan-listening ? GalleryStrings.texts[97] : root.lan-password-pending ? GalleryStrings.texts[98] : GalleryStrings.texts[99])
                           : root.signal-tls-error ? UiStrings.tls-error
@@ -2034,12 +2035,14 @@ export component MainWindow inherits Window {
                     font-size: 11px;
                     vertical-alignment: center;
             }
-            if root.lan-mode || (root.signal-connected && !root.signal-tls-error): Text {
+            version-text := Text {
+                visible: root.lan-mode || (root.signal-connected && !root.signal-tls-error);
                 x: parent.width - self.preferred-width - 20px; height: parent.height;
                 text: root.current-version;
                 font-size: 11px; color: WorkbenchStyle.muted; vertical-alignment: center;
             }
-            if !root.lan-mode && !root.signal-connected: WorkbenchButton {
+            signal-reconnect-button := WorkbenchButton {
+                visible: !root.lan-mode && !root.signal-connected;
                 x: parent.width - self.width - 20px;
                 y: (parent.height - self.height) / 2;
                 width: max(64px, reconnect-label-metrics.preferred-width + 22px);
@@ -2782,6 +2785,10 @@ export component MainWindow inherits Window {
             // Center every content section; the scrollbar sits in the right margin.
             private property <length> content-inset: 26px;
             private property <length> scrollbar-gutter: 22px;
+            private property <length> body-top: 108px;
+            private property <length> body-bottom: save-error.visible
+                ? save-error.y - 6px : settings-divider.y - 2px;
+            private property <length> body-height: max(0px, self.body-bottom - self.body-top);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(400px, parent.width - 40px);
@@ -2825,10 +2832,10 @@ export component MainWindow inherits Window {
                 }
             }
             if root.settings-tab == 0: settings-scroll := ScrollView {
-                x: settings-dialog.content-inset; y: 108px;
+                x: settings-dialog.content-inset; y: settings-dialog.body-top;
                 width: parent.width - 2 * settings-dialog.content-inset
                     + settings-dialog.scrollbar-gutter;
-                height: parent.height - 174px - (root.settings-save-error == "" ? 0px : 28px);
+                height: settings-dialog.body-height;
                 viewport-width: self.visible-width;
                 viewport-height: settings-content.preferred-height;
                 viewport-y <=> root.settings-scroll-y;
@@ -2848,7 +2855,8 @@ export component MainWindow inherits Window {
                             title: GalleryStrings.texts[114]; rows: 1;
                             SettingsRow {
                                 label: UiStrings.language; divider: false;
-                                SettingsSelect { x: parent.width - 192px; y: 4px; width: 180px; model: root.language-options; current-index <=> root.language-index; }
+                                label-reserve: language-select.width + 32px;
+                                language-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 180px; model: root.language-options; current-index <=> root.language-index; }
                             }
                         }
                         SettingsGroup {
@@ -2909,13 +2917,15 @@ export component MainWindow inherits Window {
                             SettingsToggleRow { label: UiStrings.privacy-on-connect; checked <=> root.privacy-on-connect-enabled; enabled: root.privacy-setting-available; }
                             if root.privacy-black-screen-available: SettingsRow {
                                 label: UiStrings.privacy-cover-style; enabled: root.privacy-setting-available;
-                                SettingsSelect { x: parent.width - 132px; y: 4px; width: 120px; enabled: root.privacy-setting-available; model: [UiStrings.privacy-cover-branded, UiStrings.privacy-cover-black, UiStrings.privacy-cover-wallpaper]; current-index <=> root.privacy-cover-index; }
+                                label-reserve: privacy-cover-select.width + 32px;
+                                privacy-cover-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 120px; enabled: root.privacy-setting-available; model: [UiStrings.privacy-cover-branded, UiStrings.privacy-cover-black, UiStrings.privacy-cover-wallpaper]; current-index <=> root.privacy-cover-index; }
                             }
                             SettingsToggleRow { label: UiStrings.privacy-local-unlock; checked <=> root.privacy-local-unlock-allowed; enabled: root.privacy-setting-available; }
                             SettingsToggleRow { label: TrustStrings.only; checked <=> root.trusted-devices-only; }
                             SettingsRow {
                                 label: TrustStrings.title; divider: root.mac-permission-settings-visible || root.portable-service-settings-visible;
-                                SettingsButton {
+                                label-reserve: trust-manage.width + 32px;
+                                trust-manage := SettingsButton {
                                     x: parent.width - self.width - 12px; y: 4px;
                                     width: max(104px, self.label-width); height: 28px;
                                     text: TrustStrings.manage;
@@ -2924,7 +2934,8 @@ export component MainWindow inherits Window {
                             }
                             if root.mac-permission-settings-visible: SettingsRow {
                                 label: UiStrings.system-permissions; divider: false;
-                                SettingsButton {
+                                label-reserve: permissions-manage.width + 32px;
+                                permissions-manage := SettingsButton {
                                     x: parent.width - self.width - 12px; y: 4px;
                                     width: max(104px, self.label-width); height: 28px;
                                     text: TrustStrings.manage;
@@ -2985,18 +2996,18 @@ export component MainWindow inherits Window {
                 }
             }
             if root.settings-tab == 1: GallerySettings {
-                x: settings-dialog.content-inset; y: 108px;
+                x: settings-dialog.content-inset; y: settings-dialog.body-top;
                 width: parent.width - 2 * settings-dialog.content-inset;
-                height: parent.height - 174px - (root.settings-save-error == "" ? 0px : 28px);
+                height: settings-dialog.body-height;
                 resolution-index <=> root.gallery-resolution-draft;
                 frame-rate-index <=> root.gallery-frame-rate-draft;
                 bandwidth-index <=> root.gallery-bandwidth-draft;
                 error: root.gallery-settings-error;
             }
             if root.settings-tab == 2: advanced-scroll := ScrollView {
-                x: settings-dialog.content-inset; y: 108px;
+                x: settings-dialog.content-inset; y: settings-dialog.body-top;
                 width: parent.width - 2 * settings-dialog.content-inset + settings-dialog.scrollbar-gutter;
-                height: parent.height - 174px - (root.settings-save-error == "" ? 0px : 28px);
+                height: settings-dialog.body-height;
                 viewport-width: self.visible-width; viewport-height: advanced-content.preferred-height;
                 horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: as-needed;
                 advanced-content := VerticalLayout {
@@ -3017,22 +3028,25 @@ export component MainWindow inherits Window {
                         SettingsToggleRow { label: UiStrings.auto-gap; checked <=> root.auto-gap; }
                         SettingsRow {
                             label: UiStrings.default-bitrate;
-                            SettingsSelect { x: parent.width - 125px; y: 4px; width: 113px; model: root.default-bitrate-options; current-index <=> root.default-bitrate-index; }
+                            label-reserve: bitrate-select.width + 32px;
+                            bitrate-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 113px; model: root.default-bitrate-options; current-index <=> root.default-bitrate-index; }
                         }
                         SettingsRow {
                             label: UiStrings.default-cursor; divider: false;
-                            SettingsSelect { x: parent.width - 125px; y: 4px; width: 113px; model: UiStrings.cursor-options; current-index <=> root.default-cursor-index; }
+                            label-reserve: cursor-select.width + 32px;
+                            cursor-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 113px; model: UiStrings.cursor-options; current-index <=> root.default-cursor-index; }
                         }
                     }
                     NetworkOverlayPresetsSection { }
                 }
             }
-            if root.settings-save-error != "": Text {
-                x: settings-dialog.content-inset; y: parent.height - 92px;
-                width: parent.width - 2 * settings-dialog.content-inset; height: 24px;
+            save-error := Text {
+                visible: root.settings-save-error != "";
+                x: settings-dialog.content-inset; y: settings-divider.y - self.height - 4px;
+                width: parent.width - 2 * settings-dialog.content-inset; height: self.preferred-height;
                 text: root.settings-save-error; font-size: 11px; color: #c53e3e; wrap: word-wrap;
             }
-            SurfaceSeparator {
+            settings-divider := SurfaceSeparator {
                 x: settings-dialog.content-inset; y: parent.height - 64px;
                 width: parent.width - 2 * settings-dialog.content-inset; height: 1px; outline-color: UiSurface.separator;
             }

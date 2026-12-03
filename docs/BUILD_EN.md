@@ -20,11 +20,11 @@ The HarmonyOS Slint desktop port compiles the shared desktop UI and application 
 Install Visual Studio 2022 with the **Desktop development with C++** workload, Windows SDK, and **C++ Clang Compiler for Windows** component, plus Xmake. Windows x64 builds use clang-cl for libyuv to enable SIMD conversion and scaling; the application still uses MSVC. In a developer PowerShell, run:
 
 ```powershell
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
+git clone --recurse-submodules https://github.com/R0smontis/farlink.git
+cd farlink
 xmake f -c -p windows -a x64 -m release --CROSSDESK_VERSION=1.4.3 --USE_CUDA=false -y
 xmake b -vy farlink
-xmake r crossdesk
+xmake r farlink
 ```
 
 Use `release` for performance measurements; `debug` keeps symbols and disables application compiler optimizations.
@@ -45,11 +45,11 @@ The script validates exactly 7 runtime binaries and 9 `usbmmidd_v2` files, write
 Install Xcode and its command-line tools, plus Xmake, then run:
 
 ```bash
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
+git clone --recurse-submodules https://github.com/R0smontis/farlink.git
+cd farlink
 xmake f -c -m release --target_minver=14.0 --CROSSDESK_VERSION=1.4.3 --USE_CUDA=false -y
 xmake b -vy farlink
-xmake r crossdesk
+xmake r farlink
 ```
 
 The current CI sets macOS 14.0 as the minimum target for both Intel and Apple Silicon. Check the [workflow](../.github/workflows/build.yml) for its Xcode/SDK versions. Package with the script matching your architecture:
@@ -159,8 +159,8 @@ below selects it explicitly.
 Clone the submodules and build a release binary:
 
 ```bash
-git clone --recurse-submodules https://github.com/kunkundi/crossdesk.git
-cd crossdesk
+git clone --recurse-submodules https://github.com/R0smontis/farlink.git
+cd farlink
 
 # Run this when the repository has already been cloned
 git submodule update --init --recursive

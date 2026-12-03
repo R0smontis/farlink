@@ -1,5 +1,4 @@
 #include "crossdesk_ui.h"
-#include "fa_solid_900.h"
 #include "features/gallery/gallery_window_state.h"
 #include "ui/ui_localization.h"
 
@@ -73,13 +72,6 @@ bool RecentBadgeShowsOnline(slint::Window &window) {
     }
   }
   return false;
-}
-
-bool RegisterFontAwesome(slint::Window &window) {
-  return !window.window_handle()
-              .register_font_from_data(fa_solid_900_ttf,
-                                       fa_solid_900_ttf_len)
-              .has_value();
 }
 
 struct CaptureOptions {
@@ -663,10 +655,8 @@ bool VerifyMainWindowGeometry() {
     if (width != 640.0f || height != 472.0f) return false;
     if (restore) {
       placement.BeginRestore();
-      placement.PrepareForShow(
-          window, false,
-          placement.RestoreSize(false, window.scale_factor(), height, width),
-          std::nullopt);
+      placement.PrepareForShow(window, false, slint::LogicalSize({width, height}),
+                               std::nullopt);
     }
     window.show();
     bool stable = true;
@@ -1082,11 +1072,9 @@ int main() {
   auto window = crossdesk::ui::MainWindow::create();
   auto stream = crossdesk::ui::StreamWindow::create();
   auto server = crossdesk::ui::ServerWindow::create();
-  if (!RegisterFontAwesome(window->window()) ||
-      !RegisterFontAwesome(stream->window()) ||
-      !RegisterFontAwesome(server->window())) {
-    return 1;
-  }
+#if defined(_WIN32)
+  stream->set_overlay_font_family("Consolas");
+#endif
   window->set_local_id("123 456 789");
   window->set_local_password("123456");
   window->set_connection_dialog_open(true);

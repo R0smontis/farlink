@@ -1114,8 +1114,7 @@ function setup_targets()
         end
         add_packages("slint")
         add_deps("crossdesk_ui")
-        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/fonts",
-            "apps/desktop/src/gui/assets/localization")
+        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/localization")
         add_files("apps/desktop/tests/slint_ui_smoke_test.cpp")
         -- The Slint runtime is copied next to the binary and referenced via
         -- @rpath; without an rpath entry dyld cannot resolve it at launch.
@@ -1472,8 +1471,7 @@ function setup_targets()
 
     target("assets")
         set_kind("headeronly")
-        add_includedirs("apps/desktop/src/gui/assets/localization",
-            "apps/desktop/src/gui/assets/fonts", {public = true})
+        add_includedirs("apps/desktop/src/gui/assets/localization", {public = true})
 
     target("tools")
         set_kind("object")
