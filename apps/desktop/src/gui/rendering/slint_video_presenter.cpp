@@ -72,8 +72,23 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
   DirtyCallback dirty_callback;
   uint64_t displayed_frame_sequence = 0;
   uint64_t seeded_frame_sequence = 0;
+  bool ui_has_frame = false;
   std::vector<uint8_t> scaled_video_frame;
   std::vector<uint8_t> scaled_video_frame_scratch;
+
+  void UpdateHasFrame(bool has_frame) {
+    if (!stream) return;
+    if (has_frame) {
+      if (!ui_has_frame) {
+        (*stream)->set_has_frame(true);
+        (*stream)->set_receiving_text("");
+        ui_has_frame = true;
+      }
+    } else if (ui_has_frame) {
+      (*stream)->set_has_frame(false);
+      ui_has_frame = false;
+    }
+  }
 
 #if defined(__APPLE__)
   int attachment_attempts = 0;
@@ -411,14 +426,13 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
     const double top_inset = (*impl_->stream)->get_video_area_top();
     const auto outcome = metal_renderer->RenderLatest(impl_->remote_id, top_inset);
     if (outcome.result == VideoRenderer::RenderResult::rendered) {
-      (*impl_->stream)->set_has_frame(true);
-      (*impl_->stream)->set_receiving_text("");
+      impl_->UpdateHasFrame(true);
       result.width = outcome.width;
       result.height = outcome.height;
       result.new_frame =
           impl_->MarkPresented(outcome.sequence);
     } else if (outcome.result == VideoRenderer::RenderResult::empty) {
-      (*impl_->stream)->set_has_frame(false);
+      impl_->UpdateHasFrame(false);
     }
     return result;
   }
@@ -439,9 +453,8 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
     }
     const bool has_frame =
         outcome.result == VideoRenderer::RenderResult::rendered;
-    (*impl_->stream)->set_has_frame(has_frame);
+    impl_->UpdateHasFrame(has_frame);
     if (has_frame) {
-      (*impl_->stream)->set_receiving_text("");
       result.width = outcome.width;
       result.height = outcome.height;
       result.new_frame = impl_->MarkPresented(outcome.sequence);
@@ -456,7 +469,7 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
   }
   if ((*impl_->stream)->get_native_video_enabled()) {
     (*impl_->stream)->set_native_video_enabled(false);
-    (*impl_->stream)->set_has_frame(false);
+    impl_->UpdateHasFrame(false);
     (*impl_->stream)->set_frame(slint::Image{});
     impl_->displayed_frame_sequence = 0;
     impl_->seeded_frame_sequence = 0;
@@ -477,7 +490,7 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
       static_cast<size_t>(frame.width) * frame.height * 3 / 2;
   if (!frame.nv12 || frame.width <= 0 || frame.height <= 0 ||
       frame.nv12->size() < nv12_size) {
-    (*impl_->stream)->set_has_frame(false);
+    impl_->UpdateHasFrame(false);
     return result;
   }
   if (impl_->displayed_frame_sequence == frame.sequence) {
@@ -549,8 +562,7 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
                                     static_cast<uint32_t>(output_height)}));
       impl_->gl_image_size = output_size;
     }
-    (*impl_->stream)->set_has_frame(true);
-    (*impl_->stream)->set_receiving_text("");
+    impl_->UpdateHasFrame(true);
     (*impl_->stream)->window().request_redraw();
     result.width = frame.width;
     result.height = frame.height;
@@ -569,8 +581,7 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
 
   (*impl_->stream)->set_frame(slint::Image(std::move(pixels)));
   frame.timing.MarkSubmitted();
-  (*impl_->stream)->set_has_frame(true);
-  (*impl_->stream)->set_receiving_text("");
+  impl_->UpdateHasFrame(true);
   result.width = frame.width;
   result.height = frame.height;
   result.new_frame = impl_->MarkPresented(frame.sequence);
@@ -587,6 +598,7 @@ void SlintVideoPresenter::Detach() {
   impl_->attachment_attempts = 0;
   impl_->skip_attachment_once = false;
 #endif
+  impl_->ui_has_frame = false;
   impl_->stream = nullptr;
   impl_->dirty_callback = {};
 }
