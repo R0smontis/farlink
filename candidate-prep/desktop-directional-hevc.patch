@@ -1,0 +1,34 @@
+--- a/apps/desktop/src/gui/runtime/lan_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/lan_runtime.cpp
+@@ -71,7 +71,8 @@
+     params.video_degradation_preference =
+         static_cast<MiniRtcVideoDegradationPreference>(
+             crossdesk::DegradationPreferenceForFrameRate(params.video_frame_rate));
+-    params.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
++    if (!session->incoming)
++      params.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
+     params.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
+     params.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
+     params.on_connection_status = PeerEventHandler::OnConnectionStatus;
+--- a/apps/desktop/src/network/lan/lan_media_plan.h
++++ b/apps/desktop/src/network/lan/lan_media_plan.h
+@@ -12,16 +12,11 @@
+ 
+ namespace crossdesk::lan {
+ 
+-// A host (incoming controller) captures and sends its displays, so its stream
+-// count follows the local display list after capture initialization. A
+-// controller (outgoing session) only receives media: it must never require
+-// local capture, and a captureless controller still registers the host's
+-// first display stream so the offer contains a video m-line. Controllers that
+-// can capture keep their existing per-local-display stream count.
++// Only hosts publish local display tracks. MiniRTC creates the video m-line
++// independently of sender SSRCs, including for captureless controllers.
+ inline std::size_t VideoStreamCountForSession(bool host,
+                                               std::size_t local_displays) {
+-  if (host) return local_displays;
+-  return local_displays == 0 ? 1 : local_displays;
++  return host ? local_displays : 0;
+ }
+ 
+ }  // namespace crossdesk::lan

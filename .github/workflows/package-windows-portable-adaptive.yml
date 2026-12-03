@@ -17,6 +17,8 @@ env:
   DESKTOP_SHA: d80fa59dd7450ae582ff3bbcfcf14f6eb46da9803b46e83e22206a00bfeada6d
   NVENC_CPP_SHA: cadc9908de402bf7e2d2057d363e6fc15b581174d20c1e34411822f0c697ce56
   NVENC_H_SHA: b4f5ca3b297b2e64562e84f9ad09d5030906e8d0477933770a6617f728fc387a
+  MINIRTC_DIRECTIONAL_HEVC_SHA: 3d75113c396453b3bc0869d9458833409d315061fcb5b47c2c3895749b4bc0bf
+  DESKTOP_DIRECTIONAL_HEVC_SHA: da749b7de3868f80c0539c5c3432eb8154f84e1713463119330a92ed2419f9dd
 jobs:
   windows:
     runs-on: windows-2022
@@ -56,6 +58,8 @@ jobs:
           Apply 'windows-clock' $mini 'windows-clock.patch' $env:CLOCK_SHA
           Apply 'gpu-cursor' $source 'gpu-cursor.patch' $env:GPU_CURSOR_SHA
           Apply 'desktop-adaptive-session' $source 'desktop-adaptive-session.patch' $env:DESKTOP_SHA
+          Apply 'minirtc-directional-hevc' $mini 'minirtc-directional-hevc.patch' $env:MINIRTC_DIRECTIONAL_HEVC_SHA
+          Apply 'desktop-directional-hevc' $source 'desktop-directional-hevc.patch' $env:DESKTOP_DIRECTIONAL_HEVC_SHA
           $nsCpp = Join-Path $mini 'src/media/video/encode/nvcodec/nvidia_video_encoder.cpp'
           $nsH = Join-Path $mini 'src/media/video/encode/nvcodec/nvidia_video_encoder.h'
           $cppHash = (Get-FileHash -LiteralPath $nsCpp -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -102,6 +106,7 @@ jobs:
           if ($header) { $text = Get-Content -LiteralPath $header.FullName -Raw; foreach ($n in @('CROSSDESK_BUILD_REVISION','CROSSDESK_BUILD_STATE','MINIRTC_BUILD_REVISION','MINIRTC_BUILD_STATE')) { if ($text -match "#define $n `"([^`"]*)`"") { $ids[$n] = $Matches[1] } } }
           @(
             'candidate=windows-x64-portable-adaptive',
+            "packaging_commit=$env:GITHUB_SHA",
             "farlink_base=$env:FARLINK_BASE",
             "minirtc_base=$env:FARLINK_MINIRTC",
             "sendcore_patch_sha256=$env:SENDCORE_SHA",
@@ -112,6 +117,8 @@ jobs:
             "windows_clock_patch_sha256=$env:CLOCK_SHA",
             "gpu_cursor_patch_sha256=$env:GPU_CURSOR_SHA",
             "desktop_adaptive_patch_sha256=$env:DESKTOP_SHA",
+            "minirtc_directional_hevc_patch_sha256=$env:MINIRTC_DIRECTIONAL_HEVC_SHA",
+            "desktop_directional_hevc_patch_sha256=$env:DESKTOP_DIRECTIONAL_HEVC_SHA",
             "nvidia_video_encoder_cpp_sha256=$env:NVENC_CPP_SHA",
             "nvidia_video_encoder_h_sha256=$env:NVENC_H_SHA",
             'hot_probe_evidence=run 46898622144',

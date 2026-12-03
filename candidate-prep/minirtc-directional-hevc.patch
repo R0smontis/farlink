@@ -1,0 +1,87 @@
+diff --git a/src/pc/minirtc_connection.cpp b/src/pc/minirtc_connection.cpp
+index d0ff84f..1fcf137 100644
+--- a/src/pc/minirtc_connection.cpp
++++ b/src/pc/minirtc_connection.cpp
+@@ -22,9 +22,15 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
+       media_stream_ids_(media_stream_ids),
+       callbacks_(callbacks) {
+   // The encoded-frame callback promises H.264 Annex B to its consumer.
++  // Direct peers register local send tracks and decoded-frame sinks separately.
++  // Managed sessions can acquire either role after this connection is created.
++  const bool managed = !info_.direct_policy.enabled();
++  const bool sends = managed || !media_stream_ids_.video.empty();
++  const bool receives = managed || callbacks_.on_receive_video_frame;
+   if (!callbacks_.on_receive_encoded_video && info_.hardware_acceleration &&
+-      VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265) &&
+-      VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) {
++      (sends || receives) &&
++      (!sends || VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) &&
++      (!receives || VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))) {
+     video_payload_types_.push_back(rtp::H265);
+     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
+   }
+diff --git a/src/transport/ice_transport.cpp b/src/transport/ice_transport.cpp
+index 9d3f663..97b4969 100644
+--- a/src/transport/ice_transport.cpp
++++ b/src/transport/ice_transport.cpp
+@@ -1234,7 +1234,15 @@ int IceTransport::AddDataStream(const std::string& stream_id, bool reliable) {
+ void IceTransport::AppendLocalSenderSsrcAttributes(
+     bool include_video_rtx, std::string& video_attributes,
+     std::string& audio_attributes, std::string& data_attributes) {
++  const bool remote_accepts = remote_accepts_video_.load(std::memory_order_relaxed);
++  if (direct_policy_.enabled()) {
++    const bool sends = remote_accepts && !video_stream_ids_.empty();
++    const bool receives = remote_sends_video_ && (on_receive_video_ || on_receive_encoded_video_);
++    if (!sends) video_attributes += receives ? "a=recvonly\n" : "a=inactive\n";
++    else if (!receives) video_attributes += "a=sendonly\n";
++  }
+   for (const auto& stream_id : video_stream_ids_) {
++    if (!remote_accepts) break;
+     const uint32_t ssrc =
+         ice_transport_controller_->AddVideoSendChannel(stream_id);
+     video_senders_ssrc_[stream_id] = ssrc;
+@@ -1571,10 +1579,21 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
+          candidate_start != std::string::npos ? candidate_start : end_of_sdp});
+     std::string video_sdp =
+         remote_sdp.substr(video_start, video_end - video_start);
++    if (direct_policy_.enabled()) {
++      const auto direction = GetMediaDirection(video_sdp);
++      remote_accepts_video_.store(direction == RtpExtensionDirection::kSendRecv ||
++                                  direction == RtpExtensionDirection::kRecvOnly,
++                                  std::memory_order_relaxed);
++      remote_sends_video_ = direction == RtpExtensionDirection::kSendRecv ||
++                            direction == RtpExtensionDirection::kSendOnly;
++    }
+     ParseSsrcFromSdpAndRemove(video_sdp, video_ssrc_map, "video",
+                               &video_rtx_ssrc_map);
+-    video_receivers_ssrc_ = video_ssrc_map;
+-    video_receivers_rtx_ssrc_ = video_rtx_ssrc_map;
++    if (!direct_policy_.enabled() ||
++        (remote_sends_video_ && (on_receive_video_ || on_receive_encoded_video_))) {
++      video_receivers_ssrc_ = std::move(video_ssrc_map);
++      video_receivers_rtx_ssrc_ = std::move(video_rtx_ssrc_map);
++    }
+     media_stream_sdp += video_sdp;
+   }
+ 
+@@ -1897,6 +1916,7 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
+ 
+ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
+                                  const std::string& stream_name) {
++  if (!remote_accepts_video_.load(std::memory_order_relaxed)) return -1;
+   if (!component_state_tracker_.IsUsable()) {
+     const NiceComponentState state = state_.load();
+     LOG_ERROR("Ice is not connected, state = [{}]",
+diff --git a/src/transport/ice_transport.h b/src/transport/ice_transport.h
+index c906d75..7ea112a 100644
+--- a/src/transport/ice_transport.h
++++ b/src/transport/ice_transport.h
+@@ -279,6 +279,8 @@ class IceTransport {
+   std::map<std::string, bool> remote_data_stream_reliable_;
+ 
+   std::vector<int> support_video_payload_types_;
++  std::atomic<bool> remote_accepts_video_{true};
++  bool remote_sends_video_ = true;
+   std::vector<int> support_audio_payload_types_;
+   std::vector<int> support_data_payload_types_;
+ 
