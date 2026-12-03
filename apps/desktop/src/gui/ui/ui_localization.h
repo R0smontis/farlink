@@ -143,6 +143,10 @@ inline int ApplyMainWindowStrings(
     return std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(options));
   };
   strings.set_advanced(label("高级设置"));
+  strings.set_automatic_update_checks(label("启动时检查更新"));
+  strings.set_check_for_updates(label("检查更新"));
+  strings.set_update_available(label("新版本可用"));
+  strings.set_open_release_page(label("打开发布页面"));
   strings.set_prefer_fast_lan(label("重连时自动选择较快路径"));
   strings.set_paired_shortcuts(label("自动发现已配对设备的快捷连接"));
   strings.set_id_route(label("设备 ID 连接策略"));

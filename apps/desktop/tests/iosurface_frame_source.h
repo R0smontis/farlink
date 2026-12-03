@@ -3,12 +3,9 @@
 // Production macOS capture hands VideoToolbox a zero-copy CVPixelBuffer
 // reference; the harness's CPU NV12 path instead memcpy's every frame into a
 // fresh pixel buffer, which inflates the measured capture+copy cost. This
-// source reproduces the production path: it pre-allocates a small pool of
-// IOSurface-backed CVPixelBuffers, copies the harness noise template into each
-// once, and per frame only rewrites the tiny sequence barcode before submitting
-// the buffer by reference — exactly what ScreenCaptureKit does. Comparing a run
-// in this mode against the CPU mode isolates how much of the harness ceiling is
-// the copy artifact versus real encoder/pipeline cost.
+// source pre-allocates IOSurface-backed CVPixelBuffers and seeds each slot
+// with its corresponding CPU frame. Both modes then cycle through the same
+// moving scene and stamp the same sequence barcode.
 //
 // macOS-only; the harness falls back to the CPU path elsewhere.
 
@@ -17,6 +14,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 
 #include "minirtc.h"
 
@@ -27,11 +25,9 @@ namespace crossdesk {
 // handed to the library are safe on the library's worker threads.
 class IoSurfaceFrameSource {
  public:
-  // Creates count buffers of width x height NV12, seeding each with the packed
-  // NV12 noise template (width*height*3/2 bytes) so encode cost matches CPU
-  // mode. Returns null on failure or when count exceeds the slot capacity.
-  static IoSurfaceFrameSource* Create(int width, int height, int count,
-                                      const uint8_t* noise_template);
+  // Each slot starts with one packed width x height NV12 frame.
+  static IoSurfaceFrameSource* Create(
+      int width, int height, const std::vector<std::vector<uint8_t>>& frames);
 
   // Fills `frame` with a native CVPixelBuffer descriptor for slot `slot` after
   // stamping `sequence` into its luma barcode. width/height/captured_timestamp

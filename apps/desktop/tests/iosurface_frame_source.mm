@@ -104,15 +104,15 @@ void StampSequenceIntoBuffer(CVPixelBufferRef pixel_buffer, int width,
 }  // namespace
 
 IoSurfaceFrameSource* IoSurfaceFrameSource::Create(
-    int width, int height, int count, const uint8_t* noise_template) {
+    int width, int height, const std::vector<std::vector<uint8_t>>& frames) {
   if (width <= 0 || height <= 0 || (width % 2) != 0 || (height % 2) != 0 ||
-      count <= 0 || static_cast<size_t>(count) > kMaxSlots || !noise_template) {
+      frames.empty() || frames.size() > kMaxSlots) {
     return nullptr;
   }
   auto* source = new IoSurfaceFrameSource();
   source->width_ = width;
   source->height_ = height;
-  source->count_ = count;
+  source->count_ = static_cast<int>(frames.size());
   source->frame_bytes_ = static_cast<size_t>(width) * height * 3U / 2U;
 
   // IOSurface backing makes the buffer represent production exactly: an empty
@@ -120,7 +120,12 @@ IoSurfaceFrameSource* IoSurfaceFrameSource::Create(
   NSDictionary* pixel_attributes =
       @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
   const size_t y_size = static_cast<size_t>(width) * height;
-  for (int i = 0; i < count; ++i) {
+  for (int i = 0; i < source->count_; ++i) {
+    const auto& pixels = frames[i];
+    if (pixels.size() != source->frame_bytes_) {
+      source->Destroy();
+      return nullptr;
+    }
     CVPixelBufferRef buffer = nullptr;
     const CVReturn status = CVPixelBufferCreate(
         kCFAllocatorDefault, width, height,
@@ -130,27 +135,27 @@ IoSurfaceFrameSource* IoSurfaceFrameSource::Create(
       source->Destroy();
       return nullptr;
     }
-    // Seed the noise template once. Encode cost then matches CPU mode; only the
-    // barcode is rewritten per frame.
-    if (CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess) {
-      auto* y_plane = static_cast<uint8_t*>(
-          CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
-      auto* uv_plane = static_cast<uint8_t*>(
-          CVPixelBufferGetBaseAddressOfPlane(buffer, 1));
-      const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
-      const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
-      for (int row = 0; row < height; ++row) {
-        std::memcpy(y_plane + static_cast<size_t>(row) * y_stride,
-                    noise_template + static_cast<size_t>(row) * width, width);
-      }
-      const uint8_t* uv_template = noise_template + y_size;
-      for (int row = 0; row < height / 2; ++row) {
-        std::memcpy(uv_plane + static_cast<size_t>(row) * uv_stride,
-                    uv_template + static_cast<size_t>(row) * width, width);
-      }
-      CVPixelBufferUnlockBaseAddress(buffer, 0);
-    }
     source->buffers_[i] = buffer;
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+      source->Destroy();
+      return nullptr;
+    }
+    auto* y_plane = static_cast<uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
+    auto* uv_plane = static_cast<uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(buffer, 1));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+    for (int row = 0; row < height; ++row) {
+      std::memcpy(y_plane + row * y_stride,
+                  pixels.data() + static_cast<size_t>(row) * width, width);
+    }
+    const uint8_t* uv = pixels.data() + y_size;
+    for (int row = 0; row < height / 2; ++row) {
+      std::memcpy(uv_plane + row * uv_stride,
+                  uv + static_cast<size_t>(row) * width, width);
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
 
     // Static descriptor fields never change for a slot; width/height/owner are
     // refreshed per frame in FillFrame.

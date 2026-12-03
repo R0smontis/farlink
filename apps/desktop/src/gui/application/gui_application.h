@@ -146,6 +146,7 @@ private:
   bool SaveNetworkOverlayPresetsFromUi(bool gallery_window = false);
   void ApplyNetworkOverlayLayoutToStreams(
       const ConfigCenter::NetworkOverlayConfig& config);
+  void ApplyNetworkOverlayVisibility(bool visible);
   NetworkOverlayPresetAdapter& OverlayPresetAdapterFor(bool gallery_window);
   void ApplySettingsFromConfig(bool reconnect);
 #if _WIN32 && CROSSDESK_PORTABLE
@@ -154,6 +155,9 @@ private:
   void JoinPortableWindowsServiceInstallThread();
 #endif
   void ConnectFromUi(const std::string &remote_id);
+  // Sample the UI-thread display refresh for the window this connection will
+  // open on. Called once per foreground connection attempt; never per tick.
+  void SampleSessionDisplayRefresh(const std::string &remote_id);
   void ProcessLanConnectLaunchOption();
   void InstallTerminationSignalHandlers();
   void DisconnectSession(const std::string &remote_id);

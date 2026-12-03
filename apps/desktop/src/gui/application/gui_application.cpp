@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,6 +43,9 @@
 #include "crossdesk_ui.h"
 #include "fa_solid_900.h"
 #include "features/about/about_catalog.h"
+#ifndef __OHOS__
+#include "features/update/update_check_ui.h"
+#endif
 #include "features/feedback/diagnostic_export.h"
 #include "features/file_transfer/transfer_notification_layout.h"
 #include "features/file_transfer/transfer_notification_state.h"
@@ -58,6 +62,7 @@
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "features/settings/bitrate_cap_preset.h"
+#include "features/settings/network_overlay.h"
 #include "features/settings/network_overlay_presets.h"
 #include "filesystem_utf8.h"
 #include "app/launch_options.h"
@@ -1045,7 +1050,6 @@ struct GuiApplication::StreamView {
       std::make_shared<slint::VectorModel<ui::NetworkStatsRow>>();
   std::shared_ptr<slint::VectorModel<ui::BitrateTierEntry>> bitrate_tier_model =
       std::make_shared<slint::VectorModel<ui::BitrateTierEntry>>();
-  bool overlay_config_loaded = false;
   std::optional<bool> requested_gap_compensation;
   int64_t gap_connection_epoch_ns = -1;
   int cursor_preference = 0;
@@ -1222,6 +1226,9 @@ struct GuiApplication::SlintUi {
   // native window independent. Only the wall instance ever uses gallery mode.
   slint::ComponentHandle<ui::MainWindow> main = ui::MainWindow::create();
   slint::ComponentHandle<ui::MainWindow> wall = ui::MainWindow::create();
+#ifndef __OHOS__
+  std::optional<updates::UpdateCheckUi> update_check;
+#endif
   auto& Window(bool gallery) { return gallery ? wall : main; }
   std::map<std::string, StreamView> streams;
   bool releasing_input = false;
@@ -1451,6 +1458,13 @@ int GuiApplication::Run(bool login_launch) {
   // The first history refresh makes remembered credentials available to the
   // ordinary LAN connection dialog for a command-line launch as well.
   ui_->lan_launch_pending = GetLaunchOptions().lan_connect;
+#ifndef __OHOS__
+  if (!login_launch && !ui_->lan_launch_pending
+#if defined(__linux__)
+      && !HeadlessConsole::Instance().active() && !std::getenv("CROSSDESK_HEADLESS_ACTIVE")
+#endif
+  ) ui_->update_check->StartAutomatic();
+#endif
   slint::run_event_loop(slint::EventLoopMode::RunUntilQuit);
   Cleanup();
   return 0;
@@ -1682,6 +1696,10 @@ void GuiApplication::InitializeUi() {
   });
   BindMainCallbacks();
   BindMainCallbacks(true);
+#ifndef __OHOS__
+  ui_->update_check.emplace(CROSSDESK_VERSION, *config_center_, ui_->main, ui_->wall,
+      [this](const std::string& url) { return OpenUrl(url); });
+#endif
   InitializeSystemTray();
   UpdateLocalization();
   SyncMainWindow();
@@ -1802,6 +1820,7 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_discover_paired_shortcuts(preferences.discover_paired_shortcuts);
   main->set_show_network_overlay(preferences.show_network_overlay);
   main->set_silent_autostart(preferences.silent_autostart);
+  main->set_automatic_update_checks(config_center_->AutomaticUpdateChecks());
 #if defined(__OHOS__)
   main->set_silent_autostart_available(false);
 #endif
@@ -2152,6 +2171,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     } catch (const std::exception& error) {
       lan_error_ = error.what();
     }
+    if (lan_connecting_) SampleSessionDisplayRefresh(lan_connecting_->key);
     main->set_lan_connecting(lan_connecting_ != nullptr);
     main->set_lan_message(UiText(lan_error_));
   });
@@ -2344,6 +2364,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     show_connection_status_window_ = true;
     ConnectTo(props->remote_id_, password.c_str(), remember,
               bypass_presence_check, background);
+    if (!background) SampleSessionDisplayRefresh(props->remote_id_);
   });
   main->on_connection_submit_password([this](slint::SharedString value,
                                              bool remember) {
@@ -2478,37 +2499,13 @@ bool SendVideoSettingsRequest(gui_detail::RemoteSession& props, int quality,
   props.video_settings_request_tick_ = SDL_GetTicks();
   return true;
 }
-
-// One source for the overlay fields that follow an activated preset. Stats
-// visibility is deliberately absent: showing/hiding the card is session-local
-// and must never be rewritten by a global settings change.
-void ApplyNetworkOverlayLayout(
-    const slint::ComponentHandle<ui::StreamWindow>& stream,
-    const ConfigCenter::NetworkOverlayConfig& ov) {
-  stream->set_overlay_x_ratio(ov.x_ratio);
-  stream->set_overlay_y_ratio(ov.y_ratio);
-  stream->set_overlay_width(static_cast<float>(ov.width));
-  stream->set_overlay_height(static_cast<float>(ov.height));
-  stream->set_overlay_font_size(ov.font_size);
-  stream->set_overlay_opacity_percent(ov.opacity_percent);
-  stream->set_overlay_layout_mode(ov.layout_mode);
-  stream->set_overlay_show_clock(ov.show_clock);
-  stream->set_overlay_show_transport(ov.show_transport);
-  stream->set_overlay_show_fps(ov.show_fps);
-  stream->set_overlay_show_bitrate(ov.show_bitrate);
-  stream->set_overlay_show_rtt(ov.show_rtt);
-  stream->set_overlay_show_frame_latency(ov.show_frame_latency);
-  stream->set_overlay_show_loss(ov.show_loss);
-  stream->set_overlay_show_resolution_tier(ov.show_resolution_tier);
-  stream->set_overlay_show_codec(ov.show_codec);
-  stream->set_overlay_show_endpoints(ov.show_endpoints);
-  stream->set_overlay_editable(ov.editable);
-}
-
 }  // namespace
 
 void GuiApplication::BindStreamCallbacks(StreamView& view) {
   auto& stream = view.window;
+  static const auto frame_rate_tiers = std::make_shared<slint::VectorModel<int>>(
+      std::vector<int>(std::rbegin(kVideoFrameRateTiers), std::rend(kVideoFrameRateTiers)));
+  stream->set_frame_rate_tiers(frame_rate_tiers);
 #if defined(__APPLE__)
   stream->on_fullscreen_video_inset([&view](float width, float height) {
     return StreamWindowVideoTransitionInset(view.window->window().appkit_view(), width, height);
@@ -2935,52 +2932,6 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_control_center_state_changed([&view](bool open) {
     view.presenter.SetTitlebarControlCenterActive(open);
   });
-  stream->on_save_network_overlay_config([this, &view] {
-    const auto& w = view.window;
-    ConfigCenter::NetworkOverlayConfig cfg{};
-    cfg.x_ratio = w->get_overlay_x_ratio();
-    cfg.y_ratio = w->get_overlay_y_ratio();
-    cfg.width = static_cast<int>(std::lround(w->get_overlay_width()));
-    cfg.height = static_cast<int>(std::lround(w->get_overlay_height()));
-    cfg.font_size = w->get_overlay_font_size();
-    cfg.opacity_percent = w->get_overlay_opacity_percent();
-    cfg.layout_mode = w->get_overlay_layout_mode();
-    cfg.show_clock = w->get_overlay_show_clock();
-    cfg.show_transport = w->get_overlay_show_transport();
-    cfg.show_fps = w->get_overlay_show_fps();
-    cfg.show_bitrate = w->get_overlay_show_bitrate();
-    cfg.show_rtt = w->get_overlay_show_rtt();
-    cfg.show_frame_latency = w->get_overlay_show_frame_latency();
-    cfg.show_loss = w->get_overlay_show_loss();
-    cfg.show_resolution_tier = w->get_overlay_show_resolution_tier();
-    cfg.show_codec = w->get_overlay_show_codec();
-    cfg.show_endpoints = w->get_overlay_show_endpoints();
-    cfg.editable = w->get_overlay_editable();
-    config_center_->SetNetworkOverlayConfig(cfg);
-  });
-  stream->on_reset_network_overlay_config([this, &view] {
-    const ConfigCenter::NetworkOverlayConfig def{};
-    config_center_->SetNetworkOverlayConfig(def);
-    const auto& w = view.window;
-    w->set_overlay_x_ratio(def.x_ratio);
-    w->set_overlay_y_ratio(def.y_ratio);
-    w->set_overlay_width(static_cast<float>(def.width));
-    w->set_overlay_height(static_cast<float>(def.height));
-    w->set_overlay_font_size(def.font_size);
-    w->set_overlay_opacity_percent(def.opacity_percent);
-    w->set_overlay_layout_mode(def.layout_mode);
-    w->set_overlay_show_clock(def.show_clock);
-    w->set_overlay_show_transport(def.show_transport);
-    w->set_overlay_show_fps(def.show_fps);
-    w->set_overlay_show_bitrate(def.show_bitrate);
-    w->set_overlay_show_rtt(def.show_rtt);
-    w->set_overlay_show_frame_latency(def.show_frame_latency);
-    w->set_overlay_show_loss(def.show_loss);
-    w->set_overlay_show_resolution_tier(def.show_resolution_tier);
-    w->set_overlay_show_codec(def.show_codec);
-    w->set_overlay_show_endpoints(def.show_endpoints);
-    w->set_overlay_editable(def.editable);
-  });
   stream->on_toggle_host_mute([this, &view](bool enabled) {
     const auto& props = view.session;
     if (!props->peer_ || !props->control_mouse_ ||
@@ -3072,10 +3023,6 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
   });
 #endif
-  stream->on_toggle_stats([&view] {
-    view.session->net_traffic_stats_button_pressed_ =
-        !view.session->net_traffic_stats_button_pressed_;
-  });
   stream->on_export_diagnostics([this] { ExportDiagnosticLogs(); });
   stream->on_toggle_fullscreen([this, &view] {
     ToggleStreamFullscreen(view);
@@ -3914,6 +3861,9 @@ void GuiApplication::UpdateLocalization() {
   ui_localization::ApplyStreamWindowStrings(ui_->main, language);
   ui_localization::ApplyMainWindowStrings(ui_->wall, language);
   ui_localization::ApplyStreamWindowStrings(ui_->wall, language);
+#ifndef __OHOS__
+  ui_->update_check->SetLanguage(language);
+#endif
   for (auto& [_, view] : ui_->streams)
     ui_localization::ApplyStreamWindowStrings(view.window, language);
   for (auto& [_, browser] : ui_->file_browsers)
@@ -4540,19 +4490,12 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
     }
     ui::UpdateModelRows(*view.bitrate_tier_model, std::move(rows));
   }
-  {
-    const auto ov = config_center_->GetNetworkOverlayConfig();
-    ApplyNetworkOverlayLayout(stream, ov);
-    view.overlay_config_loaded = true;
-  }
-  // The global default seeds visibility exactly once per session. Later
-  // toggles only update the session object and never write the preference.
-  if (!view.session->net_traffic_stats_seeded_) {
-    view.session->net_traffic_stats_seeded_ = true;
-    view.session->net_traffic_stats_button_pressed_ =
-        config_center_->ShowNetworkOverlayByDefault();
-  }
-  stream->set_stats_visible(view.session->net_traffic_stats_button_pressed_);
+  BindNetworkOverlay(
+      stream, *config_center_,
+      [this](bool visible) { ApplyNetworkOverlayVisibility(visible); },
+      [this](const ConfigCenter::NetworkOverlayConfig& layout) {
+        ApplyNetworkOverlayLayoutToStreams(layout);
+      });
   stream->set_force_relay_enabled(config_center_->IsForceRelay());
   BindStreamCallbacks(view);
   view.presenter.PrepareWindow(stream, [this, &view] {
@@ -4578,6 +4521,18 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
     view.normal_size = *saved;
   stream->window().set_size(slint::LogicalSize({
       static_cast<float>(view.normal_size.width), static_cast<float>(view.normal_size.height)}));
+  // Publish the panel refresh before the host's first advertisement is
+  // processed so the initial video-settings request is already clamped to a
+  // tier this display can present. The transport thread only reads the atomic;
+  // SDL and AppKit stay on this UI thread.
+  const double refresh_hz = RefreshRateForSlintWindow(stream->window());
+  if (refresh_hz > 0.0) {
+    view.stream_display = DisplayForSlintWindow(stream->window());
+    view.stream_refresh_hz = refresh_hz;
+    view.stream_display_max_frame_rate = MaxVideoFrameRateForRefresh(refresh_hz);
+    view.session->display_refresh_hz_.store(refresh_hz,
+                                           std::memory_order_relaxed);
+  }
 }
 
 NetworkOverlayPresetAdapter& GuiApplication::OverlayPresetAdapterFor(
@@ -4622,6 +4577,14 @@ void GuiApplication::ApplyNetworkOverlayLayoutToStreams(
   for (auto& [_, view] : ui_->streams) {
     ApplyNetworkOverlayLayout(view.window, config);
   }
+}
+
+void GuiApplication::ApplyNetworkOverlayVisibility(bool visible) {
+  // Refresh the settings draft too, so saving unrelated settings cannot
+  // undo a visibility change already made from a stream.
+  ui_->main->set_show_network_overlay(visible);
+  ui_->wall->set_show_network_overlay(visible);
+  for (auto& [_, view] : ui_->streams) view.window->set_stats_visible(visible);
 }
 
 #if defined(__APPLE__) || defined(_WIN32)
@@ -4972,6 +4935,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         view.stream_refresh_hz = RefreshRateForSlintWindow(stream->window());
         view.stream_display_max_frame_rate =
             MaxVideoFrameRateForRefresh(view.stream_refresh_hz);
+        props->display_refresh_hz_.store(view.stream_refresh_hz,
+                                         std::memory_order_relaxed);
       }
       stream->set_display_max_frame_rate(view.stream_display_max_frame_rate);
       // Re-evaluate the capture tier whenever a constraint it depends on
@@ -5054,7 +5019,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                              retier_preference);
   }
   view.ObserveWindowState();
-  stream->set_stats_visible(props->net_traffic_stats_button_pressed_);
 
   std::vector<slint::SharedString> displays;
   {
@@ -5141,9 +5105,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   stream->set_stats_local_endpoint(UiText(direct ? net.local_endpoint : ""));
   stream->set_stats_remote_endpoint(UiText(direct ? net.remote_endpoint : ""));
 
+  const bool stats_visible = stream->get_stats_visible();
   const auto fps_now = std::chrono::steady_clock::now();
   bool refresh_stats = false;
-  if (!props->net_traffic_stats_button_pressed_) {
+  if (!stats_visible) {
     props->fps_ = 0;
     props->frame_count_ = 0;
     props->last_time_ = {};
@@ -5162,7 +5127,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     }
   }
   stream->set_stats_fps(UiText(std::to_string(props->fps_)));
-  if (!props->net_traffic_stats_button_pressed_ ||
+  if (!stats_visible ||
       status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
     props->video_latency_snapshot_.reset();
     props->inter_present_snapshot_.reset();
@@ -5181,7 +5146,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                         " ms"
                   : "—"));
   const auto display_rtt = props->net_traffic_stats_.SmoothedRttMs(fps_now);
-  const bool rtt_available = props->net_traffic_stats_button_pressed_ &&
+  const bool rtt_available = stats_visible &&
                             status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
                             display_rtt.has_value();
   std::string connection_latency = "—";
@@ -5335,7 +5300,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   };
   std::string decode_text = "—";
   std::string render_text = "—";
-  if (stats_live && props->net_traffic_stats_button_pressed_) {
+  if (stats_live && stats_visible) {
     decode_text = format_stage(stage.decode.mean_ms);
     render_text = format_stage(stage.render.mean_ms);
     const auto bottleneck = ClassifyLatencyBottleneck(
@@ -6186,6 +6151,7 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
       static_cast<ConfigCenter::VIDEO_ENCODE_FORMAT>(
           video_encode_format_button_value_));
   const auto bitrate = main->get_default_bitrate_values()->row_data(main->get_default_bitrate_index());
+  const bool was_overlay_visible = config_center_->ShowNetworkOverlay();
   if (!bitrate || config_center_->SetDesktopPreferences({main->get_prefer_fast_lan(),
           main->get_discover_paired_shortcuts(), main->get_show_network_overlay(),
           main->get_silent_autostart(), main->get_auto_gap(),
@@ -6196,6 +6162,8 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
     main->set_settings_save_error(UiText(localization::Literal("保存失败，请重试", localization_language_index_)));
     return false;
   }
+  if (const bool visible = config_center_->ShowNetworkOverlay(); visible != was_overlay_visible)
+    ApplyNetworkOverlayVisibility(visible);
 #if !defined(__OHOS__)
   bool identity_ready = true;
 #ifdef _WIN32
@@ -6267,6 +6235,14 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
     return false;
   }
   if (!SaveNetworkOverlayPresetsFromUi(gallery_window)) return false;
+#ifndef __OHOS__
+  if (config_center_->SetAutomaticUpdateChecks(main->get_automatic_update_checks()) != 0) {
+    main->set_settings_tab(0);
+    main->set_settings_save_error(UiText(localization::Literal(
+        "保存失败，请重试", localization_language_index_)));
+    return false;
+  }
+#endif
   ApplySettingsFromConfig(previous_server !=
                           GetSignalServerSettings(*config_center_));
   ResetSettingsUi(gallery_window);
@@ -6367,10 +6343,20 @@ void GuiApplication::ConnectFromUi(const std::string& input) {
     if (connection.remote_id == remote_id) {
       ConnectTo(remote_id, connection.password.c_str(),
                 connection.remember_password);
+      SampleSessionDisplayRefresh(remote_id);
       return;
     }
   }
   ConnectTo(remote_id, "", false);
+  SampleSessionDisplayRefresh(remote_id);
+}
+
+void GuiApplication::SampleSessionDisplayRefresh(const std::string& remote_id) {
+  auto props = FindRemoteSession(remote_id);
+  if (!props) return;
+  const double refresh_hz = RefreshRateForSlintWindow(ui_->main->window());
+  props->display_refresh_hz_.store(refresh_hz > 0.0 ? refresh_hz : 0.0,
+                                   std::memory_order_relaxed);
 }
 
 void GuiApplication::ProcessLanConnectLaunchOption() {
@@ -8819,7 +8805,10 @@ void GuiApplication::SyncGallery() {
                     view->window->get_video_area_width(), view->window->get_video_area_height(),
                     view->window->window().scale_factor()) : gallery::PreviewResolution{});
           } else if (stream_needs_video && config_center_->VideoGapCompensationEnabled()) {
-            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge();
+            const auto& display = view->resolution_choices;
+            const int source_edge = display.display_id == props->selected_display_
+                ? std::max(display.current.width, display.current.height) : 0;
+            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge(source_edge);
             desired = {limit, limit};
           }
           const auto resolution = props->preview_resolution_.Update(desired, now, needs_sync);

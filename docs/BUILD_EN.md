@@ -215,8 +215,7 @@ enabled at build time) when it is unavailable.
 --USE_WAYLAND=true/false: Enable Wayland/PipeWire capture on Linux, disabled by default
 --USE_DRM=true/false: Enable DRM capture on Linux, disabled by default
 --CROSSDESK_PORTABLE=true/false: Build the portable variant, disabled by default
---CROSSDESK_VERSION=xxx: Set the CrossDesk version
---CROSSDESK_UPDATE_PUBLIC_KEY=xxx: Optional Ed25519 update verification key, 64 lowercase hex characters; empty by default, disabling in-app update installation
+--CROSSDESK_VERSION=xxx: Set the full Farlink version, including the prerelease suffix for desktop test builds
 
 # Example
 xmake f --CROSSDESK_VERSION=1.4.3 --USE_CUDA=true
@@ -228,22 +227,9 @@ Run:
 xmake r crossdesk
 ```
 
-<a id="update-public-key"></a>
+### Desktop update checks
 
-### Update public key (optional)
-
-`CROSSDESK_UPDATE_PUBLIC_KEY` is embedded in the desktop client at build time to verify Ed25519 signatures on update manifests. Your own builds can omit it: the app still builds, runs, and checks for new versions, but only offers manual downloads without in-app update installation.
-
-For in-app update installation, add this option to your platform's `xmake f` configuration command before building. For example, after configuring the platform, run the following with the placeholder replaced by your actual public key:
-
-```sh
-xmake f --CROSSDESK_UPDATE_PUBLIC_KEY="<64 lowercase hex characters>"
-xmake b farlink
-```
-
-You can also set the environment variable with the same name before building; the Xmake configuration value takes precedence. The value must encode a 32-byte Ed25519 public key as 64 lowercase hexadecimal characters. A nonempty value with an invalid format fails build configuration. Update manifests must be signed with the matching private key, and the installation must meet the other updater requirements, including a supported installation location. Portable builds always use manual downloads.
-
-~~GitHub Actions reads `CROSSDESK_UPDATE_PUBLIC_KEY` from repository variables~~: the upstream update-signing pipeline is removed in this fork along with the updater itself; the variable is no longer used anywhere.
+Set `CROSSDESK_VERSION` to the tag’s full version when building a release, for example `1.7.7-beta.6`. The desktop app compares it with published versions on [Farlink Releases](https://github.com/R0smontis/farlink/releases).
 
 ## Build without CUDA
 

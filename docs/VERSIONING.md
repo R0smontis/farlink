@@ -8,7 +8,7 @@
 
 下载页面的版本、应用显示的版本和仓库当前源码不一定相同。需要复现某个安装包时，优先使用关于页或开源信息中记录的源码标签、提交，而不是直接下载最新分支。
 
-本 fork 已移除自动更新通道；版本号仅用于关于页展示、发布包命名与排障对照。上游曾用数字版本和补丁号触发升级提示——该机制在 fork 中不存在。
+桌面端在「关于」中检查 [Farlink 发布页](https://github.com/R0smontis/farlink/releases) 的版本。测试版也能发现后续测试版，正式版只提示正式发布。下载和安装由用户决定。
 
 ## 源码版本管理
 
@@ -61,7 +61,7 @@ python3 scripts/version.py set pi 0.1.1
 python3 scripts/version.py set mcp 0.3.0 --dry-run
 ```
 
-版本参数填写 `X.Y.Z`，不包含标签前缀 `v`、日期或构建元数据。CLI、MCP、Pi 另支持 `X.Y.Z-rc.N` 等预发布版本。客户端共用版本各段限制在 `0–65535`，以适配 Windows 版本资源。
+客户端共用 `X.Y.Z` 基础版本，各段范围为 `0–65535`。桌面端可单独带预发布号，例如 `python3 scripts/version.py set desktop 1.7.7-beta.6`。`show desktop --field version` 输出完整版本号，`show client --field version` 输出基础版本号。CLI、MCP、Pi 也支持 `X.Y.Z-rc.N` 等预发布版本。
 
 `set client` 可分别传入 `--android-build`、`--ios-build`、`--harmony-build`，不接受含义不明确的 `--build`。`set android 1.7.7 --build 5` 同样会将全部客户端发布版本设为 `1.7.7`，但 `--build 5` 只指定 Android 构建号，其余移动端按各自的构建号递增。`set ios`、`set harmony` 对称处理；`set desktop` 同样同步全部客户端，但不接受 `--build`。
 

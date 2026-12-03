@@ -58,6 +58,8 @@ normalize_app_version() {
 }
 
 APP_VERSION="$(normalize_app_version "$1")"
+APPLE_VERSION="${APP_VERSION#v}"
+APPLE_VERSION="${APPLE_VERSION%%[-+]*}"
 
 APP_BUNDLE="${APP_NAME_UPPER}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -98,8 +100,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>CFBundleIdentifier</key>
     <string>${IDENTIFIER}</string>
     <key>CFBundleVersion</key>
-    <string>${APP_VERSION}</string>
+    <string>${APPLE_VERSION}</string>
     <key>CFBundleShortVersionString</key>
+    <string>${APPLE_VERSION}</string>
+    <key>FarlinkReleaseVersion</key>
     <string>${APP_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME_UPPER}</string>
@@ -174,7 +178,7 @@ EOF
 echo "building pkg..."
 pkgbuild \
   --identifier "${IDENTIFIER}" \
-  --version "${APP_VERSION}" \
+  --version "${APPLE_VERSION}" \
   --install-location "/Applications" \
   --component "${APP_BUNDLE}" \
   --scripts build_pkg_scripts \
@@ -200,7 +204,7 @@ cat > build_pkg_temp/Distribution <<EOF
     <choice id="${IDENTIFIER}" title="${INSTALLER_TITLE}" visible="false">
         <pkg-ref id="${IDENTIFIER}"/>
     </choice>
-    <pkg-ref id="${IDENTIFIER}" version="${APP_VERSION}" onConclusion="none">farlink-component.pkg</pkg-ref>
+    <pkg-ref id="${IDENTIFIER}" version="${APPLE_VERSION}" onConclusion="none">farlink-component.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 

@@ -150,10 +150,11 @@ class Snapshot:
     def state(self, component, check=True):
         if component in CLIENT_GROUPS:
             clients = {platform: self.state(platform, check=check) for platform in CLIENTS}
-            if len({data["version"] for data in clients.values()}) != 1:
+            base_versions = {data["version"].partition("-")[0] for data in clients.values()}
+            if len(base_versions) != 1:
                 versions = ", ".join(f"{platform}={data['version']}" for platform, data in clients.items())
                 raise ValueError(f"Client versions differ: {versions}; use set client X.Y.Z to synchronize them")
-            return {"version": clients["desktop"]["version"],
+            return {"version": clients["android"]["version"],
                     **{f"{platform}_build": clients[platform]["build"] for platform in MOBILE}}
         result = {}
         for key, group in fields(self, component).items():
@@ -164,8 +165,8 @@ class Snapshot:
             if key == "build":
                 validate_build(component, value)
             else:
-                validate_version(value, component in ("cli", "mcp", "pi"))
-                if component == "desktop" and any(int(part) > 65535 for part in value.split(".")):
+                match = validate_version(value, component in ("desktop", "cli", "mcp", "pi"))
+                if component == "desktop" and any(int(part) > 65535 for part in match.groups()[:3]):
                     raise ValueError("Desktop version components must fit Windows version resources (0–65535)")
             result[key] = value
         return result
@@ -220,7 +221,7 @@ def check_tools(snapshot):
 
 def update_component(snapshot, component, version, build=None):
     previous = snapshot.state(component, check=False)
-    validate_version(version, component in ("cli", "mcp", "pi"))
+    validate_version(version, component in ("desktop", "cli", "mcp", "pi"))
     if build is not None and component not in MOBILE:
         raise ValueError("--build is only available for android, ios and harmony")
     values = {"version": version}
@@ -248,8 +249,15 @@ def update(snapshot, component, version, build=None,
         builds = {"android": android_build, "ios": ios_build, "harmony": harmony_build}
         if component in MOBILE:
             builds[component] = build
+        validate_version(version, prerelease=component == "desktop")
+        base = version.partition("-")[0]
+        desktop = version
+        if component in MOBILE:
+            previous_desktop = snapshot.state("desktop", check=False)["version"]
+            if previous_desktop.partition("-")[0] == base:
+                desktop = previous_desktop
         for platform in CLIENTS:
-            update_component(snapshot, platform, version, builds.get(platform))
+            update_component(snapshot, platform, desktop if platform == "desktop" else base, builds.get(platform))
         snapshot.state("client")
     else:
         if any(value is not None for value in (android_build, ios_build, harmony_build)):

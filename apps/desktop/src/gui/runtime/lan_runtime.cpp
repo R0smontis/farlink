@@ -1,6 +1,7 @@
 #include <display_stream_id.h>
 #include <video_frame_rate.h>
 
+#include "network/lan/lan_media_plan.h"
 #include "platform.h"
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
@@ -35,9 +36,14 @@ void GuiRuntime::InitializeLan() {
     if (!lan_stopping_ && !stopping_) lan_error_ = error;
   };
   hooks.prepare = [this](const std::shared_ptr<lan::Session>& session) {
-    if (stopping_ || lan_stopping_ || devices_.EnsureCaptureReady() != 0)
+    // Only the host side captures. An outgoing controller must negotiate and
+    // receive media without local screen-capture permission; requiring
+    // capture here aborted every controller start before SDP exchange.
+    if (stopping_ || lan_stopping_ ||
+        (session->incoming && devices_.EnsureCaptureReady() != 0))
       throw std::runtime_error("Capture initialization failed");
-    const size_t displays = devices_.display_info_list().size();
+    const size_t displays = lan::VideoStreamCountForSession(
+        session->incoming, devices_.display_info_list().size());
     auto events = std::make_shared<PeerEventHandler>(*this);
     events->BindDirect(session);
     // Direct initialization must not depend on cloud login/configuration having
@@ -65,7 +71,8 @@ void GuiRuntime::InitializeLan() {
     params.video_degradation_preference =
         static_cast<MiniRtcVideoDegradationPreference>(
             crossdesk::DegradationPreferenceForFrameRate(params.video_frame_rate));
-    params.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
+    if (!session->incoming)
+      params.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
     params.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
     params.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
     params.on_connection_status = PeerEventHandler::OnConnectionStatus;

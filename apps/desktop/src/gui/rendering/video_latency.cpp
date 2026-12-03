@@ -120,16 +120,22 @@ std::string SerializeInterPresentGap(
     over_50_ms -= gap.buckets[i];
   }
   out += " over_50_ms=" + std::to_string(over_50_ms);
-  out += " mapped_capture_samples=" + std::to_string(gap.mapped_capture_samples);
-  out += " mapped_capture_to_present_mean_ms=";
-  if (gap.mapped_capture_samples) {
-    std::snprintf(buf, sizeof(buf), "%.2f",
-                  gap.mapped_capture_to_present_total_ms / gap.mapped_capture_samples);
-    out += buf;
-  } else {
-    out += "none";
-  }
   return out;
+}
+
+std::string SerializeMappedCapture(const VideoLatencyStats::InterPresentGapStats& gap) {
+  if (gap.mapped_capture_samples == 0) {
+    return "mapped_capture_samples=0 mapped_capture_to_present_mean_ms=none "
+           "mapped_capture_to_present_p95_upper_ms=none mapped_capture_to_present_max_ms=none";
+  }
+  char buffer[256];
+  std::snprintf(buffer, sizeof(buffer),
+                "mapped_capture_samples=%llu mapped_capture_to_present_mean_ms=%.2f "
+                "mapped_capture_to_present_p95_upper_ms=%.2f mapped_capture_to_present_max_ms=%.2f",
+                static_cast<unsigned long long>(gap.mapped_capture_samples),
+                gap.mapped_capture_to_present_total_ms / gap.mapped_capture_samples,
+                gap.MappedCaptureP95UpperMs(), gap.mapped_capture_to_present_max_ms);
+  return buffer;
 }
 
 
@@ -255,8 +261,8 @@ void LogVideoSessionSummary(const VideoLatencyStats& stats,
   // resolves sub-second freezes and measures real freeze durations. It covers
   // only intervals between two presentations: silence after the final frame is
   // outside its window and stays unmeasured, exactly like the histogram.
-  const std::string inter_present = SerializeInterPresentGap(
-      stats.TakeInterPresentGapStats(), stats.TakeInterPresentWindow());
+  const auto gap = stats.TakeInterPresentGapStats();
+  const std::string inter_present = SerializeInterPresentGap(gap, stats.TakeInterPresentWindow());
   // Per-stage attribution (D8): the decode/render rolling windows identify
   // whether the trailing second of the session was bound on decode or
   // render. Emitted on the same line so one teardown record carries every
@@ -264,12 +270,12 @@ void LogVideoSessionSummary(const VideoLatencyStats& stats,
   // transport side of the same log stream.
   const std::string stage = SerializeStageBreakdown(stats.TakeStageSnapshot());
   LOG_INFO(
-      "Session metrics (controller): remote={} {} resolutions={} {} {}",
+      "Session metrics (controller): remote={} {} resolutions={} {} {} {}",
       context->remote_id,
       fps_series.empty() ? "fps_seconds=none" : "fps_seconds " + fps_series,
       resolutions.empty() ? "none" : resolutions,
       inter_present.empty() ? "inter_present=none" : inter_present,
-      stage);
+      SerializeMappedCapture(gap), stage);
   // Render-stage funnel counters, emitted as a separate companion line so the
   // machine-readable metrics line above stays byte-compatible with every
   // existing parser. Each counter is monotonic per session and zero means the

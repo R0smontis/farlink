@@ -1,0 +1,125 @@
+name: Package Windows release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Use LF checkouts
+        run: git config --global core.autocrlf false
+
+      - name: Check out release sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify the release checkout and version
+        id: release
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $source = git rev-parse HEAD
+          $eventCommit = git rev-parse "$($env:GITHUB_SHA)^{commit}"
+          if ($source -cne $eventCommit) { throw 'Checkout does not match the triggering commit' }
+          $submodules = @(git submodule status --recursive)
+          if (!$submodules -or ($submodules -cnotmatch '^ [0-9a-f]{40} ')) {
+            throw 'Submodules do not match the commits pinned by the checkout'
+          }
+          if (git status --porcelain --ignore-submodules=none) { throw 'Source checkout is not clean' }
+          $minirtc = git -C deps/submodules/minirtc rev-parse HEAD
+          $version = (python scripts/version.py show desktop --field version).Trim()
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Release tag '$env:GITHUB_REF_NAME' does not match desktop version '$version'"
+          }
+          @("FARLINK_SOURCE=$source", "FARLINK_MINIRTC=$minirtc", "FARLINK_VERSION=$version") |
+            Out-File -Append $env:GITHUB_ENV
+          "version=$version" | Out-File -Append $env:GITHUB_OUTPUT
+
+      - name: Install pinned xmake and Inno Setup
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Get-Installer($url, $output, $digest) {
+            curl.exe --fail --silent --show-error --location --retry 2 --output $output $url
+            if ((Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash -ne $digest) {
+              throw "Unverified installer: $output"
+            }
+          }
+          $xmake = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          Get-Installer 'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe' $xmake 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639'
+          $install = Start-Process $xmake -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) { throw 'xmake installation failed' }
+          $bin | Out-File -Append $env:GITHUB_PATH
+
+          # xmake uses Visual Studio's MSVC toolchain and LLVM for dependencies that need clang-cl.
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path "$llvm/clang-cl.exe")) { throw 'The runner is missing clang-cl' }
+          $llvm | Out-File -Append $env:GITHUB_PATH
+
+          $inno = Join-Path $env:RUNNER_TEMP 'inno-installer.exe'
+          $dest = Join-Path $env:RUNNER_TEMP 'inno'
+          Get-Installer 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' $inno '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          $install = Start-Process $inno -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', '/NOICONS', "/DIR=$dest" -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or !(Test-Path "$dest/ISCC.exe")) { throw 'Inno Setup installation failed' }
+          "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Build the Windows x64 portable app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          xmake f -y -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:FARLINK_VERSION" --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          xmake b -y farlink
+
+      - name: Verify build provenance and package the release
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $build = Join-Path $PWD 'build/windows/x64/release'
+          $app = Join-Path $build 'farlink.exe'
+          @'
+          import mmap
+          import sys
+
+          filename, *revisions = sys.argv[1:]
+          with open(filename, 'rb') as app, mmap.mmap(app.fileno(), 0, access=mmap.ACCESS_READ) as image:
+              for revision in revisions:
+                  if image.find(revision.encode('ascii')) < 0:
+                      raise SystemExit(f'{filename} is missing the embedded revision {revision}')
+          '@ | python - $app $env:FARLINK_SOURCE $env:FARLINK_MINIRTC
+
+          $version = $env:FARLINK_VERSION
+          $out = Join-Path $env:RUNNER_TEMP 'windows-release'
+          ./apps/desktop/scripts/windows/build_setup.ps1 -Version $version -BuildDir $build -CreatePortableZip -Iscc $env:FARLINK_ISCC -OutputDir $out
+          $name = "farlink-windows-x64-$version"
+          $checksums = foreach ($file in @("$name-portable.zip", "$name-setup.exe")) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $out $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.windows.txt'), ($checksums -join "`n") + "`n")
+          @(
+            "version=$version",
+            "farlink_commit=$env:FARLINK_SOURCE",
+            "minirtc_commit=$env:FARLINK_MINIRTC",
+            "farlink_exe_sha256=$((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant())",
+            'runtime_pe_machine=0x8664'
+          ) | Set-Content -LiteralPath (Join-Path $out 'windows-verification.txt')
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-windows-x64-${{ steps.release.outputs.version }}
+          path: ${{ runner.temp }}/windows-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

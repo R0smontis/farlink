@@ -7,6 +7,7 @@
 #ifndef _NET_TRAFFIC_STATS_CACHE_H_
 #define _NET_TRAFFIC_STATS_CACHE_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -112,8 +113,15 @@ class NetTrafficStatsCache {
     return stats;
   }
 
-  int InteractiveVideoLongEdge() const {
-    return interactive_video_long_edge_.load(std::memory_order_relaxed);
+  int InteractiveVideoLongEdge(int source_edge) const {
+    const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
+    if (level == 0) return 0;
+    if (source_edge <= 0) return level == 1 ? 1920 : 1280;
+    if (source_edge <= 320) return 0;
+    // Anchor both limits to the native screen. Reusing decoded dimensions
+    // here would shrink the stream again each time a bound takes effect.
+    const int edge = level == 1 ? (source_edge / 3) * 2 : (source_edge / 2) & ~1;
+    return std::clamp(edge, 320, 16384);
   }
 
   uint32_t DataOutboundBitrate() const {
@@ -167,7 +175,7 @@ class NetTrafficStatsCache {
       std::lock_guard lock(text_mutex_);
       previous_video_packets_ = 0;
       lossy_reports_ = healthy_reports_ = 0;
-      interactive_video_long_edge_.store(0, std::memory_order_relaxed);
+      interactive_video_reduction_.store(0, std::memory_order_relaxed);
       codecs_ = {};
     }
     ResetLatency();
@@ -198,12 +206,12 @@ class NetTrafficStatsCache {
     lossy_reports_ = lossy ? lossy_reports_ + 1 : 0;
     healthy_reports_ = active && loss < 0.01f ? healthy_reports_ + 1 : 0;
     if (lossy_reports_ == 3) {
-      const int limit = InteractiveVideoLongEdge() == 0 ? 1920 : 1280;
-      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
+      const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
+      interactive_video_reduction_.store(std::min(level + 1, 2), std::memory_order_relaxed);
       lossy_reports_ = 0;
     } else if (healthy_reports_ == 15) {
-      const int limit = InteractiveVideoLongEdge() == 1280 ? 1920 : 0;
-      interactive_video_long_edge_.store(limit, std::memory_order_relaxed);
+      const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
+      interactive_video_reduction_.store(std::max(level - 1, 0), std::memory_order_relaxed);
       healthy_reports_ = 0;
     }
   }
@@ -211,7 +219,7 @@ class NetTrafficStatsCache {
   uint32_t previous_video_packets_ = 0;  // report state under text_mutex_
   int lossy_reports_ = 0;
   int healthy_reports_ = 0;
-  std::atomic<int> interactive_video_long_edge_{0};
+  std::atomic<int> interactive_video_reduction_{0};
 
   struct InboundStats {
     void Store(const MiniRtcInboundStats& stats) {

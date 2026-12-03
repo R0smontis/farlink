@@ -119,6 +119,9 @@ bool ProbeResolution(int width, int height, int fps, int frames, bool hevc,
   // mirrors the production transport admission cap (kMaxEncodeFramesInFlight),
   // so the measurement reproduces the pipeline depth the real stream sees.
   constexpr int kGate = 2;
+  // Feed saturated, but give the encoder the media timeline of the source.
+  // Rate control uses these timestamps even when submissions are back to back.
+  const int64_t first_pts_us = clock->CurrentTimeUs();
   for (int seq = 0; seq < frames; ++seq) {
     // Block until a slot is free. Spin with a short yield: completion gaps are
     // 1-12ms, so sleeping longer than a fraction of that would leave the
@@ -129,6 +132,7 @@ bool ProbeResolution(int width, int height, int fps, int frames, bool hevc,
     }
     std::vector<uint8_t>& nv12 = ring[seq % kFrameRing];
     minirtc::RawFrame frame(nv12.data(), frame_size, width, height);
+    frame.SetCapturedTimestamp(first_pts_us + int64_t(seq) * 1000000 / fps);
     int in_flight = encoder.FramesInFlight();
     int cur_max = result->max_in_flight.load();
     while (in_flight > cur_max &&
@@ -191,6 +195,10 @@ int main(int argc, char** argv) {
       int w = 0, h = 0;
       if (std::sscanf(argv[++i], "%dx%d", &w, &h) == 2) resolutions.push_back({w, h});
     }
+  }
+  if (fps <= 0) {
+    std::fprintf(stderr, "fps must be positive\n");
+    return 2;
   }
   if (resolutions.empty()) resolutions = {{1920, 1080}, {1512, 982}};
 

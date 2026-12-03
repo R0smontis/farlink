@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -87,6 +88,10 @@ ConfigCenter::NetworkOverlayConfig ClampNetworkOverlayConfig(
     ConfigCenter::NetworkOverlayConfig config) {
   config.x_ratio = std::clamp(config.x_ratio, 0.0f, 1.0f);
   config.y_ratio = std::clamp(config.y_ratio, 0.0f, 1.0f);
+  if (config.x_logical && (!std::isfinite(*config.x_logical) || *config.x_logical < 0))
+    config.x_logical.reset();
+  if (config.y_logical && (!std::isfinite(*config.y_logical) || *config.y_logical < 0))
+    config.y_logical.reset();
   config.width = std::clamp(config.width, 88, 460);
   config.height = std::clamp(config.height, 36, 460);
   config.font_size = std::clamp(config.font_size, 8, 24);
@@ -97,7 +102,7 @@ ConfigCenter::NetworkOverlayConfig ClampNetworkOverlayConfig(
 
 nlohmann::json NetworkOverlayConfigJson(
     const ConfigCenter::NetworkOverlayConfig& config) {
-  return {
+  nlohmann::json saved = {
       {"x_ratio", config.x_ratio},
       {"y_ratio", config.y_ratio},
       {"width", config.width},
@@ -117,6 +122,9 @@ nlohmann::json NetworkOverlayConfigJson(
       {"show_endpoints", config.show_endpoints},
       {"editable", config.editable},
   };
+  if (config.x_logical) saved["x_logical"] = *config.x_logical;
+  if (config.y_logical) saved["y_logical"] = *config.y_logical;
+  return saved;
 }
 
 ConfigCenter::NetworkOverlayConfig NetworkOverlayConfigFromJson(
@@ -131,6 +139,15 @@ ConfigCenter::NetworkOverlayConfig NetworkOverlayConfigFromJson(
     config.x_ratio = clamp_f(saved["x_ratio"].get<double>(), 0.0f, 1.0f);
   if (saved.contains("y_ratio") && saved["y_ratio"].is_number())
     config.y_ratio = clamp_f(saved["y_ratio"].get<double>(), 0.0f, 1.0f);
+  const auto read_position = [&saved](const char* key) -> std::optional<float> {
+    const auto entry = saved.find(key);
+    if (entry == saved.end() || !entry->is_number()) return std::nullopt;
+    const float value = entry->get<float>();
+    if (!std::isfinite(value) || value < 0) return std::nullopt;
+    return value;
+  };
+  config.x_logical = read_position("x_logical");
+  config.y_logical = read_position("y_logical");
   if (saved.contains("width") && saved["width"].is_number_integer())
     config.width = std::clamp(saved["width"].get<int>(), 88, 460);
   if (saved.contains("height") && saved["height"].is_number_integer())
@@ -226,6 +243,8 @@ int ConfigCenter::Load() {
   persist_config_migration |=
       ini_->Delete(section_, "lock_on_disconnect");
   silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
+  automatic_update_checks_ = ini_->GetBoolValue(section_, "automatic_update_checks", true);
+  last_update_check_minute_ = ini_->GetLongValue(section_, "last_update_check_minute", 0);
   prefer_fast_lan_route_ = ini_->GetBoolValue(section_, "prefer_fast_lan_route", true);
   discover_paired_shortcuts_.store(ini_->GetBoolValue(section_, "discover_paired_shortcuts", true));
   show_network_overlay_ = ini_->GetBoolValue(section_, "show_network_overlay", false);
@@ -644,7 +663,14 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "prefer_fast_lan_route", prefer_fast_lan_route_);
   ini_->SetBoolValue(section_, "discover_paired_shortcuts", DiscoverPairedShortcuts());
   ini_->SetBoolValue(section_, "show_network_overlay", show_network_overlay_);
+  if (!ini_->GetValue(section_, "network_overlay_presets", nullptr)) {
+    const auto presets = NetworkOverlayPresetsJson(network_overlay_presets_).dump();
+    ini_->SetValue(section_, "network_overlay_presets", presets.c_str());
+    ini_->SetValue(section_, "network_overlay_active_preset",
+                   active_network_overlay_preset_.c_str());
+  }
   ini_->SetBoolValue(section_, "silent_autostart", silent_autostart_);
+  ini_->SetBoolValue(section_, "automatic_update_checks", automatic_update_checks_);
   ini_->SetLongValue(section_, "default_bitrate_mbps", default_bitrate_mbps_);
   ini_->SetLongValue(section_, "default_cursor_mode", default_cursor_mode_);
   ini_->SetBoolValue(section_, "desktop_realtime_rate_control", desktop_realtime_rate_control_.load());
@@ -802,6 +828,20 @@ int ConfigCenter::SetLanguage(LANGUAGE language) {
   return 0;
 }
 
+int ConfigCenter::SetAutomaticUpdateChecks(bool enabled) {
+  if (enabled == automatic_update_checks_) return 0;
+  if (StoreValues({{"automatic_update_checks", enabled ? "true" : "false"}}) != 0)
+    return -1;
+  automatic_update_checks_ = enabled;
+  return 0;
+}
+
+void ConfigCenter::RecordUpdateCheckMinute(long minute) {
+  if (last_update_check_minute_ != minute &&
+      StoreValues({{"last_update_check_minute", std::to_string(minute)}}) == 0)
+    last_update_check_minute_ = minute;
+}
+
 int ConfigCenter::SetConnectionMode(CONNECTION_MODE mode) {
   if (mode != CONNECTION_MODE::DEVICE_ID && mode != CONNECTION_MODE::DIRECT_IP) {
     return -1;
@@ -871,6 +911,14 @@ int ConfigCenter::SetDesktopPreferences(const DesktopPreferences& p) {
   turn_mode_ = p.turn_mode;
   default_bitrate_mbps_ = p.default_bitrate_mbps;
   default_cursor_mode_ = p.default_cursor_mode;
+  return 0;
+}
+
+int ConfigCenter::SetShowNetworkOverlay(bool visible) {
+  if (show_network_overlay_ == visible) return 0;
+  if (StoreValues({{"show_network_overlay", visible ? "true" : "false"}}) != 0)
+    return -1;
+  show_network_overlay_ = visible;
   return 0;
 }
 

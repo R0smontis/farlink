@@ -102,6 +102,10 @@ export global UiStrings {
     in-out property <string> server-host: "Server host";
     in-out property <string> server-port: "Signal port";
     in-out property <string> version: "Version";
+    in-out property <string> automatic-update-checks: "Check for updates on startup";
+    in-out property <string> check-for-updates: "Check for updates";
+    in-out property <string> update-available: "New version available";
+    in-out property <string> open-release-page: "Open release page";
     in-out property <string> copyright: "© 2026 by JUNKUN DI. All rights reserved.";
     in-out property <string> license: "Licensed under GNU GPL v3.";
     in-out property <string> signal-connected: "Signal server connected";
@@ -853,6 +857,13 @@ export component MainWindow inherits Window {
     in property <string> about-source-url;
     in property <string> about-build-url;
     callback open-about-link(string);
+    in property <bool> update-check-supported: false;
+    in-out property <bool> automatic-update-checks: true;
+    in property <bool> update-checking: false;
+    in property <string> update-check-status;
+    in property <string> available-update-tag;
+    callback check-for-updates();
+    callback open-update-release();
     callback export-diagnostic-logs;
     in-out property <bool> feedback-open: false;
     in property <bool> feedback-exporting: false;
@@ -1321,9 +1332,16 @@ export component MainWindow inherits Window {
             width: 36px; height: 28px;
             normal-background: white;
             icon: FontAwesomeIcons.bars;
-            tooltip: GalleryStrings.texts[68];
+            tooltip: GalleryStrings.texts[68] + (root.available-update-tag == ""
+                ? "" : " · " + UiStrings.update-available);
             z: 8;
             clicked => { root.gallery-action("release", ""); root.menu-open = !root.menu-open; }
+        }
+        if !root.gallery-mode && root.available-update-tag != "": Rectangle {
+            x: menu-button.x + menu-button.width - 9px; y: menu-button.y + 4px;
+            width: 6px; height: 6px; border-radius: 3px;
+            background: WorkbenchStyle.accent; z: 8;
+            accessible-role: none;
         }
 
         Rectangle {
@@ -2229,12 +2247,13 @@ export component MainWindow inherits Window {
                 border-radius: UiRadius.control;
                 animate background { duration: 120ms; }
                 accessible-role: button;
-                accessible-label: UiStrings.about;
+                accessible-label: menu-about-label.text;
                 accessible-action-default => { about-touch.clicked(); }
                 menu-about-label := Text {
                     x: 8px;
                     height: parent.height;
-                    text: UiStrings.about;
+                    text: UiStrings.about + (root.available-update-tag == ""
+                        ? "" : " · " + UiStrings.update-available);
                     color: WorkbenchStyle.text; font-size: 12px;
                     vertical-alignment: center;
                     accessible-role: none;
@@ -2934,7 +2953,9 @@ export component MainWindow inherits Window {
                             }
                         }
                         SettingsGroup {
-                            title: GalleryStrings.texts[123]; rows: root.silent-autostart-available ? 3 : 2;
+                            title: GalleryStrings.texts[123]; rows: 2
+                                + (root.silent-autostart-available ? 1 : 0)
+                                + (root.update-check-supported ? 1 : 0);
                             if !root.autostart-system-managed: SettingsToggleRow { label: UiStrings.autostart; checked <=> root.autostart-enabled; enabled: root.autostart-available && !root.settings-session-active; }
                             if root.autostart-system-managed: SettingsToggleRow {
                                 label: UiStrings.autostart;
@@ -2946,7 +2967,14 @@ export component MainWindow inherits Window {
                                 label: UiStrings.silent-login; checked <=> root.silent-autostart;
                                 enabled: root.autostart-enabled && root.autostart-available;
                             }
-                            SettingsToggleRow { label: UiStrings.daemon; checked <=> root.daemon-enabled; enabled: !root.settings-session-active; divider: false; }
+                            SettingsToggleRow {
+                                label: UiStrings.daemon; checked <=> root.daemon-enabled;
+                                enabled: !root.settings-session-active; divider: root.update-check-supported;
+                            }
+                            if root.update-check-supported: SettingsToggleRow {
+                                label: UiStrings.automatic-update-checks;
+                                checked <=> root.automatic-update-checks; divider: false;
+                            }
                         }
                         if root.service-autostart-platform: Text {
                             text: root.service-autostart-hint; wrap: word-wrap;
@@ -3217,6 +3245,28 @@ export component MainWindow inherits Window {
                                 color: WorkbenchStyle.muted; font-size: 12px; wrap: word-wrap;
                                 horizontal-stretch: 1; vertical-alignment: center;
                             }
+                        }
+                    }
+                    if root.update-check-supported: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: start;
+                            SettingsButton {
+                                text: UiStrings.check-for-updates;
+                                width: self.label-width;
+                                enabled: !root.update-checking;
+                                clicked => { root.check-for-updates(); }
+                            }
+                        }
+                        if root.update-check-status != "": Text {
+                            text: root.update-check-status;
+                            color: WorkbenchStyle.muted; font-size: 12px; wrap: word-wrap;
+                        }
+                        if root.available-update-tag != "": AboutNavigationRow {
+                            title: UiStrings.open-release-page;
+                            subtitle: UiStrings.update-available + " · " + root.available-update-tag;
+                            external: true;
+                            clicked => { root.open-update-release(); }
                         }
                     }
                     VerticalLayout {

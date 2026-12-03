@@ -133,7 +133,9 @@ int main() {
          "freeze_count == 1, got " + Field(line, "freeze_count"));
   Expect(Field(line, "over_50_ms") == "2", "only two presentation intervals exceeded 50 ms");
   Expect(Field(line, "mapped_capture_samples") == "1" &&
-             Field(line, "mapped_capture_to_present_mean_ms") == "37.50",
+             Field(line, "mapped_capture_to_present_mean_ms") == "37.50" &&
+             Field(line, "mapped_capture_to_present_p95_upper_ms") == "40.00" &&
+             Field(line, "mapped_capture_to_present_max_ms") == "37.50",
          "only calibrated, distinct actual presentations contribute latency");
   Expect(Field(line, "freeze_max_ms") == "400.00",
          "freeze_max_ms == 400.00, got " + Field(line, "freeze_max_ms"));
@@ -171,7 +173,10 @@ int main() {
     ctx2->remote_id = "single";
     ctx2->connect_time = At(1.0);
     single->SetSessionObservability(ctx2);
-    Present(single, 1, 500.0);
+    auto only = Frame(single, 1);
+    only.capture_valid = true;
+    only.capture_time = At(450);
+    single->Record(only, At(500), false);
     crossdesk::LogVideoSessionSummary(*single, At(500.0), "H265", 60);
   }
   std::ifstream in3((log_dir / "emit_test.log").string());
@@ -180,6 +185,10 @@ int main() {
   const std::string log3 = buffer3.str();
   Expect(log3.find("inter_present=none") != std::string::npos,
          "single-presentation session emits inter_present=none");
+  const auto single_metrics = log3.substr(log3.find("inter_present=none"));
+  Expect(Field(single_metrics, "mapped_capture_samples") == "1" &&
+             Field(single_metrics, "mapped_capture_to_present_p95_upper_ms") == "52.00",
+         "one confirmed presentation reports latency before an interval exists");
 
   fs::remove_all(log_dir, ec);
   if (failures == 0) {

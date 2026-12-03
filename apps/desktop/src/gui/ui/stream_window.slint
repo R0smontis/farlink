@@ -186,6 +186,10 @@ component CcMenuRow inherits Rectangle {
     in property <bool> enabled: true;
     callback activated;
     callback hovered;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.activated(); } }
 
     height: 28px;
     border-radius: CcTheme.row-radius;
@@ -237,6 +241,10 @@ component CcSubItem inherits Rectangle {
     in property <bool> enabled: true;
     callback activated;
     callback hovered;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.activated(); } }
 
     private property <bool> has-detail: root.detail != "";
     height: root.has-detail ? max(46px, detail-text.preferred-height + 30px) : 28px;
@@ -563,6 +571,7 @@ export component StreamWindow inherits Window {
     in property <int> display-max-frame-rate: 144;
     in property <string> video-settings-feedback: "";
     in-out property <int> video-quality-index: 2;
+    in property <[int]> frame-rate-tiers;
     in-out property <int> frame-rate-index: 1;
     in-out property <int> adaptation-policy-index: 1;
     callback change-video-settings(int, int, int);
@@ -657,6 +666,9 @@ export component StreamWindow inherits Window {
 
     in-out property <float> overlay-x-ratio: 0.015;
     in-out property <float> overlay-y-ratio: 0.03;
+    // Negative coordinates mean this axis still follows a legacy ratio.
+    in-out property <length> overlay-x-logical: -1px;
+    in-out property <length> overlay-y-logical: -1px;
     in-out property <length> overlay-width: 136px;
     in-out property <length> overlay-height: 186px;
     in-out property <int> overlay-font-size: 11;
@@ -753,61 +765,52 @@ export component StreamWindow inherits Window {
               12px, max(12px, video.height - root.watch-pill-height - 12px));
 
     private property <bool> overlay-grabbed: false;
+    private property <bool> overlay-interactive: root.stats-visible && root.overlay-editable
+        && !root.modal-visible && !root.control-center-open;
     private property <length> overlay-min-width: 88px;
     private property <length> overlay-min-height: 36px;
     private property <length> overlay-max-size: 460px;
-    // The persisted size is the user's choice; the rendered size additionally
-    // fits the live video area so shrinking the window can never leave the
-    // card hanging off-screen. Position and drag/resize math all use the
-    // rendered size, so the two never disagree.
+    private property <length> overlay-preview-x;
+    private property <length> overlay-preview-y;
+    private property <length> overlay-preview-width;
+    private property <length> overlay-preview-height;
+
+    // Fit the live card without changing the saved layout. Logical pixels
+    // survive a backing-scale change, and the inset shrinks with tiny views.
+    private property <length> overlay-inset-x: min(4px, video.width / 4);
+    private property <length> overlay-inset-y: min(4px, video.height / 4);
     private property <length> overlay-render-width:
-        max(24px, min(root.overlay-width, video.width - 8px));
+        min(root.overlay-grabbed ? root.overlay-preview-width : root.overlay-width,
+            video.width - 2 * root.overlay-inset-x);
     private property <length> overlay-render-height:
-        max(24px, min(root.overlay-height, video.height - 8px));
-    private property <length> overlay-max-x: max(4px, video.width - root.overlay-render-width - 4px);
-    private property <length> overlay-max-y: max(4px, video.height - root.overlay-render-height - 4px);
-    private property <length> overlay-x:
-        clamp(root.overlay-x-ratio * max(1px, video.width - root.overlay-render-width),
-              4px, root.overlay-max-x);
-    private property <length> overlay-y:
-        clamp(root.overlay-y-ratio * max(1px, video.height - root.overlay-render-height),
-              4px, root.overlay-max-y);
-    pure function overlay-ratio-x(x: length) -> float {
-        return x / max(1px, video.width - root.overlay-render-width);
-    }
-    pure function overlay-ratio-y(y: length) -> float {
-        return y / max(1px, video.height - root.overlay-render-height);
-    }
-    function move-overlay-to(x: length, y: length) {
-        // Skip writes when clamping leaves the card in place: a drag inside a
-        // viewport too small to move the card must not rewrite (and skew) the
-        // persisted ratio that applies once the window grows again.
-        let nx = clamp(x, 4px, root.overlay-max-x);
-        let ny = clamp(y, 4px, root.overlay-max-y);
-        if nx != root.overlay-x {
-            root.overlay-x-ratio = root.overlay-ratio-x(nx);
-        }
-        if ny != root.overlay-y {
-            root.overlay-y-ratio = root.overlay-ratio-y(ny);
-        }
-    }
-    // Resize around the current top-left anchor, then clamp that anchor into
-    // the post-resize viewport. Without the second step a width increase at the
-    // right edge would push the card past the video area.
+        min(root.overlay-grabbed ? root.overlay-preview-height : root.overlay-height,
+            video.height - 2 * root.overlay-inset-y);
+    private property <length> overlay-x: clamp(
+        root.overlay-grabbed ? root.overlay-preview-x
+            : root.overlay-x-logical >= 0px ? root.overlay-x-logical
+            : root.overlay-x-ratio * (video.width - root.overlay-render-width),
+        root.overlay-inset-x, video.width - root.overlay-render-width - root.overlay-inset-x);
+    private property <length> overlay-y: clamp(
+        root.overlay-grabbed ? root.overlay-preview-y
+            : root.overlay-y-logical >= 0px ? root.overlay-y-logical
+            : root.overlay-y-ratio * (video.height - root.overlay-render-height),
+        root.overlay-inset-y, video.height - root.overlay-render-height - root.overlay-inset-y);
+
     function set-overlay-size(w: length, h: length) {
-        let old-x = root.overlay-x;
-        let old-y = root.overlay-y;
-        root.overlay-width = w;
-        root.overlay-height = h;
-        root.overlay-x-ratio = root.overlay-ratio-x(clamp(old-x, 4px, root.overlay-max-x));
-        root.overlay-y-ratio = root.overlay-ratio-y(clamp(old-y, 4px, root.overlay-max-y));
+        if w != root.overlay-width {
+            if root.overlay-x-logical < 0px { root.overlay-x-logical = root.overlay-x; }
+            root.overlay-width = w;
+        }
+        if h != root.overlay-height {
+            if root.overlay-y-logical < 0px { root.overlay-y-logical = root.overlay-y; }
+            root.overlay-height = h;
+        }
     }
-    changed overlay-editable => {
-        if !root.overlay-editable { root.overlay-grabbed = false; }
+    changed overlay-interactive => {
+        if !root.overlay-interactive { root.overlay-grabbed = false; }
     }
-    changed stats-visible => {
-        if !root.stats-visible { root.overlay-grabbed = false; }
-    }
+    changed video-area-width => { root.overlay-grabbed = false; }
+    changed video-area-height => { root.overlay-grabbed = false; }
 
     in property <bool> file-transfer-visible: false;
     in property <[FileTransferEntry]> file-transfers;
@@ -1403,8 +1406,8 @@ export component StreamWindow inherits Window {
 
                     Text {
                         x: 10px; y: 8px;
-                        width: parent.width - 20px;
-                        height: parent.height - 16px;
+                        width: max(0px, parent.width - 20px);
+                        height: max(0px, parent.height - 16px);
                         text: root.network-overlay-text;
                         font-family: "Menlo";
                         font-size: root.overlay-font-size * 1px;
@@ -1420,72 +1423,103 @@ export component StreamWindow inherits Window {
                         commands: "M 3 11 L 11 3 M 7 11 L 11 7";
                         stroke: #ffffffbb; stroke-width: 1.2px;
                     }
-                    TouchArea {
-                        enabled: root.overlay-editable;
-                        // A wider corner target is easier to catch than the thin edges.
-                        private property <bool> near-corner:
-                            min(self.mouse-x, self.width - self.mouse-x) <= 14px
-                            && min(self.mouse-y, self.height - self.mouse-y) <= 14px;
-                        private property <length> grip: self.near-corner ? 14px : 6px;
-                        private property <int> edge-x: self.mouse-x <= self.grip ? -1
-                            : self.mouse-x >= self.width - self.grip ? 1 : 0;
-                        private property <int> edge-y: self.mouse-y <= self.grip ? -1
-                            : self.mouse-y >= self.height - self.grip ? 1 : 0;
-                        private property <int> drag-x;
-                        private property <int> drag-y;
-                        private property <int> cursor-x: root.overlay-grabbed ? self.drag-x : self.edge-x;
-                        private property <int> cursor-y: root.overlay-grabbed ? self.drag-y : self.edge-y;
-                        private property <length> start-x;
-                        private property <length> start-y;
-                        private property <length> start-w;
-                        private property <length> start-h;
-                        private property <length> press-video-x;
-                        private property <length> press-video-y;
-                        mouse-cursor: self.cursor-x != 0 && self.cursor-y != 0
-                            ? (self.cursor-x == self.cursor-y ? MouseCursor.nwse-resize : MouseCursor.nesw-resize)
-                            : self.cursor-x != 0 ? MouseCursor.ew-resize : self.cursor-y != 0 ? MouseCursor.ns-resize
-                            : root.overlay-grabbed ? MouseCursor.grabbing : MouseCursor.grab;
+                }
+                TouchArea {
+                    enabled: root.overlay-interactive;
+                    z: 9;
+                    // Keep input coordinates fixed for the entire grab while the
+                    // card previews elsewhere. Every event uses the original press.
+                    x: root.overlay-grabbed ? self.start-x : root.overlay-x;
+                    y: root.overlay-grabbed ? self.start-y : root.overlay-y;
+                    width: root.overlay-grabbed ? self.start-width : root.overlay-render-width;
+                    height: root.overlay-grabbed ? self.start-height : root.overlay-render-height;
+                    private property <bool> near-corner:
+                        min(self.mouse-x, self.width - self.mouse-x) <= 14px
+                        && min(self.mouse-y, self.height - self.mouse-y) <= 14px;
+                    private property <length> grip: self.near-corner ? 14px : 6px;
+                    private property <int> hover-x: self.mouse-x <= self.grip ? -1
+                        : self.mouse-x >= self.width - self.grip ? 1 : 0;
+                    private property <int> hover-y: self.mouse-y <= self.grip ? -1
+                        : self.mouse-y >= self.height - self.grip ? 1 : 0;
+                    private property <int> edge-x;
+                    private property <int> edge-y;
+                    private property <int> cursor-x: root.overlay-grabbed ? self.edge-x : self.hover-x;
+                    private property <int> cursor-y: root.overlay-grabbed ? self.edge-y : self.hover-y;
+                    private property <length> start-x;
+                    private property <length> start-y;
+                    private property <length> start-width;
+                    private property <length> start-height;
+                    private property <length> press-x;
+                    private property <length> press-y;
+                    mouse-cursor: self.cursor-x != 0 && self.cursor-y != 0
+                        ? (self.cursor-x == self.cursor-y ? MouseCursor.nwse-resize : MouseCursor.nesw-resize)
+                        : self.cursor-x != 0 ? MouseCursor.ew-resize : self.cursor-y != 0 ? MouseCursor.ns-resize
+                        : root.overlay-grabbed ? MouseCursor.grabbing : MouseCursor.grab;
 
-                        pure function extent(edge: int, start: length, size: length, delta: length,
-                                             viewport: length, minimum: length) -> length {
-                            let room = edge < 0 ? start + size - 4px : viewport - start - 4px;
-                            if edge == 0 || room < minimum { return size; }
-                            return clamp(size + edge * delta, minimum, min(root.overlay-max-size, room));
-                        }
-                        function drag-to-pointer() {
-                            // The TouchArea moves with the card. Compute the displacement
-                            // in video coordinates, always relative to the original press.
-                            let dx = network-card.x + self.mouse-x - self.press-video-x;
-                            let dy = network-card.y + self.mouse-y - self.press-video-y;
-                            if self.drag-x == 0 && self.drag-y == 0 {
-                                root.move-overlay-to(self.start-x + dx, self.start-y + dy);
-                                return;
-                            }
-                            let w = self.extent(self.drag-x, self.start-x, self.start-w, dx, video.width, root.overlay-min-width);
-                            let h = self.extent(self.drag-y, self.start-y, self.start-h, dy, video.height, root.overlay-min-height);
-                            if self.drag-x != 0 && w != network-card.width { root.overlay-width = w; }
-                            if self.drag-y != 0 && h != network-card.height { root.overlay-height = h; }
-                            root.move-overlay-to(self.start-x + (self.drag-x < 0 ? self.start-w - w : 0px),
-                                                 self.start-y + (self.drag-y < 0 ? self.start-h - h : 0px));
-                        }
-                        pointer-event(event) => {
-                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                self.drag-x = self.edge-x; self.drag-y = self.edge-y;
-                                self.start-x = network-card.x; self.start-y = network-card.y;
-                                self.start-w = network-card.width; self.start-h = network-card.height;
-                                self.press-video-x = self.start-x + self.mouse-x;
-                                self.press-video-y = self.start-y + self.mouse-y;
-                                root.overlay-grabbed = true;
-                            } else if root.overlay-grabbed && (event.kind == PointerEventKind.cancel
-                                || (event.kind == PointerEventKind.up && event.button == PointerEventButton.left)) {
-                                if event.kind == PointerEventKind.up { self.drag-to-pointer(); }
-                                root.overlay-grabbed = false;
-                                root.save-network-overlay-config();
-                            }
-                        }
-                        moved => { if root.overlay-grabbed { self.drag-to-pointer(); } }
-                        scroll-event(event) => { accept }
+                    pure function resize-extent(edge: int, start: length, size: length,
+                                                delta: length, inset: length,
+                                                viewport: length, minimum: length) -> length {
+                        let room = edge < 0 ? start + size - inset : viewport - start - inset;
+                        if edge == 0 || delta == 0px || room < minimum { return size; }
+                        return clamp(round((size + edge * delta) / 1px) * 1px,
+                                     minimum, min(root.overlay-max-size, floor(room / 1px) * 1px));
                     }
+                    function preview-at-pointer() {
+                        let dx = self.mouse-x - self.press-x;
+                        let dy = self.mouse-y - self.press-y;
+                        if self.edge-x == 0 && self.edge-y == 0 {
+                            root.overlay-preview-x = self.start-x + dx;
+                            root.overlay-preview-y = self.start-y + dy;
+                        } else {
+                            let w = self.resize-extent(self.edge-x, self.start-x, self.start-width,
+                                dx, root.overlay-inset-x, video.width, root.overlay-min-width);
+                            let h = self.resize-extent(self.edge-y, self.start-y, self.start-height,
+                                dy, root.overlay-inset-y, video.height, root.overlay-min-height);
+                            root.overlay-preview-width = w;
+                            root.overlay-preview-height = h;
+                            root.overlay-preview-x = self.start-x + (self.edge-x < 0 ? self.start-width - w : 0px);
+                            root.overlay-preview-y = self.start-y + (self.edge-y < 0 ? self.start-height - h : 0px);
+                        }
+                    }
+                    function finish-drag() {
+                        self.preview-at-pointer();
+                        let x = root.overlay-x;
+                        let y = root.overlay-y;
+                        let w = root.overlay-render-width;
+                        let h = root.overlay-render-height;
+                        root.overlay-grabbed = false;
+                        if w != self.start-width { root.overlay-width = w; }
+                        if h != self.start-height { root.overlay-height = h; }
+                        let changed-x = x != self.start-x || w != self.start-width;
+                        let changed-y = y != self.start-y || h != self.start-height;
+                        if changed-x { root.overlay-x-logical = x; }
+                        if changed-y { root.overlay-y-logical = y; }
+                        if changed-x || changed-y { root.save-network-overlay-config(); }
+                    }
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            self.edge-x = self.hover-x;
+                            self.edge-y = self.hover-y;
+                            self.start-x = root.overlay-x;
+                            self.start-y = root.overlay-y;
+                            self.start-width = root.overlay-render-width;
+                            self.start-height = root.overlay-render-height;
+                            self.press-x = self.mouse-x;
+                            self.press-y = self.mouse-y;
+                            root.overlay-preview-x = self.start-x;
+                            root.overlay-preview-y = self.start-y;
+                            root.overlay-preview-width = self.start-width;
+                            root.overlay-preview-height = self.start-height;
+                            root.overlay-grabbed = true;
+                        } else if root.overlay-grabbed && event.kind == PointerEventKind.cancel {
+                            root.overlay-grabbed = false;
+                        } else if root.overlay-grabbed && event.kind == PointerEventKind.up
+                                  && event.button == PointerEventButton.left {
+                            self.finish-drag();
+                        }
+                    }
+                    moved => { if root.overlay-grabbed { self.preview-at-pointer(); } }
+                    scroll-event(event) => { accept }
                 }
 
                 // =============================================================
@@ -1761,7 +1795,7 @@ export component StreamWindow inherits Window {
                     private property <length> sub-w: 272px;
                     private property <length> sub-h: min(video.height - 16px,
                         root.bitrate-tiers.length * 28px + 28px + 9px
-                        + 4 * 28px + 9px
+                        + root.frame-rate-tiers.length * 28px + 9px
                         + 28px + 9px
                         + 56px + 16px);
                     x: root.flyout-x(self.sub-w);
@@ -1792,30 +1826,13 @@ export component StreamWindow inherits Window {
                                 }
                             }
                             CcDivider {}
-                            // Frame-rate tiers (exact reference order: 144 / 90 / 60 / 30 帧)
-                            CcSubItem {
-                                label: "144 帧";
-                                radio-dot: root.frame-rate-index == 4;
-                                enabled: root.video-settings-enabled && root.high-fps-supported && root.display-max-frame-rate >= 144;
-                                activated => { root.change-video-settings(2, 4, 2); }
-                            }
-                            CcSubItem {
-                                label: "90 帧";
-                                radio-dot: root.frame-rate-index == 2;
-                                enabled: root.video-settings-enabled && root.high-fps-supported && root.display-max-frame-rate >= 90;
-                                activated => { root.change-video-settings(2, 2, 2); }
-                            }
-                            CcSubItem {
-                                label: "60 帧";
-                                radio-dot: root.frame-rate-index == 1;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.change-video-settings(2, 1, 2); }
-                            }
-                            CcSubItem {
-                                label: "30 帧";
-                                radio-dot: root.frame-rate-index == 0;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.change-video-settings(2, 0, 2); }
+                            for rate[index] in root.frame-rate-tiers: CcSubItem {
+                                private property <int> tier-index: root.frame-rate-tiers.length - 1 - index;
+                                label: "\{rate} 帧";
+                                radio-dot: root.frame-rate-index == self.tier-index;
+                                enabled: root.video-settings-enabled && (rate <= 60 ||
+                                    (root.high-fps-supported && root.display-max-frame-rate >= rate));
+                                activated => { root.change-video-settings(2, self.tier-index, 2); }
                             }
                             CcDivider {}
                             CcSubItem {
@@ -2492,7 +2509,7 @@ export component StreamWindow inherits Window {
                     PrimaryButton {
                         x: parent.width - 96px; y: parent.height - 46px; width: 80px; height: 32px;
                         text: "完成";
-                        clicked => { root.save-network-overlay-config(); root.network-settings-open = false; }
+                        clicked => { root.network-settings-open = false; }
                     }
                 }
 

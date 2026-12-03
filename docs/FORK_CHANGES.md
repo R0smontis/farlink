@@ -56,6 +56,7 @@ A dedicated wave on 2026-11-28 removed all upstream operational wiring:
   unattended-upgrade path were deleted. No configuration reaches
   `version.crossdesk.cn` or `downloads.crossdesk.cn`.
   Mobile update checks (Android/iOS/HarmonyOS) no longer perform network requests.
+  Starting in `v1.7.7-beta.6`, desktop clients check this fork’s GitHub Releases and open the matching release page on request.
 - **Default signalling server emptied** — fresh profiles no longer register with
   upstream's `api.crossdesk.cn:9099`. The fork operates no infrastructure; users
   configure a self-hosted server in Settings or use serverless LAN direct connect.

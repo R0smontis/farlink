@@ -690,6 +690,32 @@ function setup_targets()
             add_syslinks("Ws2_32", "Iphlpapi")
         end
 
+    target("lan_media_plan_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/lan_media_plan_test.cpp")
+
+    target("lan_prepare_failure_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("ASIO_STANDALONE", "FMT_CONSTEVAL=")
+        add_deps("rd_log", "private_file", "minirtc")
+        add_packages("asio", "websocketpp", "openssl3", "nlohmann_json")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/common",
+            "deps/submodules/minirtc/src/api")
+        add_files("apps/desktop/tests/lan_prepare_failure_test.cpp",
+            "apps/desktop/src/network/lan/lan_session_manager.cpp",
+            "apps/desktop/src/network/lan/lan_transport.cpp",
+            "apps/desktop/src/network/lan/lan_identity.cpp",
+            "apps/desktop/src/network/lan/lan_password.cpp",
+            "apps/desktop/src/network/lan/lan_auth_limiter.cpp",
+            "apps/desktop/src/network/lan/lan_discovery.cpp")
+        if is_os("windows") then
+            add_syslinks("Ws2_32", "Iphlpapi")
+        end
+
     target("wake_on_lan_test")
         set_kind("binary")
         set_default(false)
@@ -1016,6 +1042,20 @@ function setup_targets()
             add_syslinks("d3d11")
         end
 
+    -- Headless WARP pixel test for the GPU pointer overlay used by the DXGI
+    -- capture path. The clipping vectors run on every desktop host; Windows
+    -- additionally compares device readbacks with the production CPU
+    -- compositor. It creates no window and never touches the real desktop.
+    target("windows_dxgi_cursor_compositor_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src/platform/windows/screen_capturer")
+        add_files("apps/desktop/tests/windows_dxgi_cursor_compositor_test.cpp")
+        if is_os("windows") then
+            add_files("apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp")
+            add_syslinks("d3d11", "gdi32", "user32")
+        end
+
     target("windows_mouse_controller_safety_test")
         set_kind("binary")
         set_default(false)
@@ -1124,6 +1164,24 @@ function setup_targets()
         end
         add_rules("crossdesk.slint_runtime")
 
+    target("network_overlay_persistence_test")
+        set_kind("binary")
+        set_languages("c++20")
+        set_default(false)
+        if is_os("windows") then
+            add_cxxflags("/bigobj")
+        end
+        add_packages("slint")
+        add_deps("crossdesk_ui", "config_center")
+        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/localization")
+        add_files("apps/desktop/tests/network_overlay_persistence_test.cpp",
+            "apps/desktop/src/gui/features/settings/network_overlay.cpp",
+            "apps/desktop/src/gui/features/settings/network_overlay_presets.cpp")
+        if is_os("macosx") then
+            add_rpathdirs("@executable_path")
+        end
+        add_rules("crossdesk.slint_runtime")
+
     target("slint_popup_render_test")
         set_kind("binary")
         set_languages("c++20")
@@ -1186,6 +1244,7 @@ function setup_targets()
             add_files("apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
             add_files("apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/dxgi_nv12_frames.cpp",
+                "apps/desktop/src/platform/windows/screen_capturer/dxgi_cursor_compositor.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_gdi.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_factory.cpp")
@@ -1443,6 +1502,34 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/tools", {public = true})
         add_includedirs("libs/controller/include", {public = true})
 
+    target("farlink_update_check")
+        set_kind("static")
+        set_languages("c++20")
+        add_packages("nlohmann_json")
+        add_includedirs("apps/desktop/src/gui/features/update", {public = true})
+        add_files("apps/desktop/src/gui/features/update/release_check.cpp",
+            "apps/desktop/src/gui/features/update/github_release_client.cpp")
+        if is_os("macosx") then
+            add_syslinks("curl", {public = true})
+        else
+            add_packages("cpp-httplib")
+            if is_os("windows") then
+                add_syslinks("Crypt32", "Ws2_32", {public = true})
+            elseif is_os("linux") then
+                add_syslinks("resolv", {public = true})
+            end
+        end
+    target_end()
+
+    target("farlink_update_check_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_deps("farlink_update_check")
+        add_packages("nlohmann_json")
+        add_files("apps/desktop/tests/farlink_update_check_test.cpp")
+    target_end()
+
     target("gui")
         set_kind("object")
         add_rules("crossdesk.about_resources")
@@ -1465,10 +1552,12 @@ function setup_targets()
             "path_manager", "screen_capturer", "speaker_capturer",
             "device_controller", "thumbnail", "tools",
             "crossdesk_wire", "crossdesk_file_browser", "privacy", "crossdesk_ui")
+        add_deps("farlink_update_check")
         add_files("apps/desktop/src/gui/render.cpp", "apps/desktop/src/gui/application/gui_application.cpp",
             "apps/desktop/src/gui/rendering/*.cpp",
             "apps/desktop/src/gui/runtime/*.cpp",
             "apps/desktop/src/gui/features/about/*.cpp",
+            "apps/desktop/src/gui/features/update/update_check_ui.cpp",
             "apps/desktop/src/gui/features/feedback/*.cpp",
             "apps/desktop/src/platform/common/gui/service_status_runtime.cpp",
             "apps/desktop/src/gui/features/devices/*.cpp", "apps/desktop/src/gui/features/input/*.cpp",

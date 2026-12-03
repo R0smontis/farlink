@@ -361,7 +361,14 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
         "DXGI: HDR output captured as 8-bit BGRA; the FP16 desktop is "
         "unavailable and highlights will clip");
   }
-#if USE_CUDA
+  // MiniRTC's encoder factory now builds NvidiaVideoEncoder on every Windows
+  // x64 target, including USE_CUDA=0, because that backend consumes shared
+  // D3D11 NV12 textures without CUDA. Keep the capture-side texture path on
+  // the same platform capability. The NVIDIA vendor check and
+  // DxgiNv12Frame::Init's keyed-mutex shared-handle check still decide
+  // whether a frame actually stays on the GPU; otherwise Convert() returns
+  // null and the CPU compositor remains in use.
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)
   if (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED) {
     DXGI_ADAPTER_DESC adapter{};
     if (SUCCEEDED(output_adapter->GetDesc(&adapter)) && adapter.VendorId == 0x10DE)
@@ -556,6 +563,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
   bool cached_cursor_embedded = false;
   FrameCursor cached_cursor;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> cached_gpu;
+  bool cached_gpu_has_cursor = false;
+  // True while staging_ holds the latest desktop present, which happens after
+  // a CPU conversion. A GPU-only present leaves only source_ current.
+  bool staging_current = false;
   const auto deliver = [&](const std::string& stream_id, bool embedded) {
     CapturedCursorFrameScope cursor_scope(embedded);
     if (cached_gpu) {
@@ -576,6 +587,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
   while (running_) {
     if (paused_) {
       cached_gpu.Reset();
+      cached_gpu_has_cursor = false;
+      staging_current = false;
       cached_frame_valid = false;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
@@ -588,6 +601,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (cached_generation != duplication_generation_) {
       // A switched or lost output may never deliver another present.
       cached_gpu.Reset();
+      cached_gpu_has_cursor = false;
+      staging_current = false;
       cached_frame_valid = false;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -603,6 +618,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const bool changed = EnumerateDisplays();
       if (changed || refresh || !duplication_) {
         cached_frame_valid = false;
+        staging_current = false;
         ReleaseDuplication();
         CreateDuplicationForMonitor(monitor_index_.load());
         capture_lock.unlock();
@@ -614,6 +630,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
     if (!duplication_) {
       cached_frame_valid = false;
+      staging_current = false;
       capture_lock.unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
@@ -634,19 +651,70 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const auto delivery_time = std::chrono::steady_clock::now();
       if (!redraw && delivery_time - last_delivery < kStaticRefreshInterval)
         return;
-      if (cached_gpu && redraw && cursor.draw) {
-        // Cursor composition must start from the clean BGRA desktop, even on
-        // a pointer-only acquire. The next desktop present can use NV12 again.
-        if (!StageTexture(gpu_frames_->CleanDesktop())) return;
+      // A failed GDI cursor draw is retried on the next refresh.
+      const bool needs_conversion =
+          redraw || (cursor.draw && !cached_cursor_embedded);
+      const auto convert_cpu = [&]() {
+        // A GPU-only present leaves source_ current but staging_ stale.
+        if (!staging_current) {
+          if (!gpu_frames_ || !gpu_frames_->CleanDesktop() ||
+              !StageTexture(gpu_frames_->CleanDesktop())) {
+            return false;
+          }
+          staging_current = true;
+        }
         cached_gpu.Reset();
-      }
-      if (cached_gpu) cached_cursor_embedded = cursor.already_embedded;
-      // Retry a failed GDI cursor draw on the next refresh.
-      if (!cached_gpu && (redraw || (cursor.draw && !cached_cursor_embedded)) &&
-          !ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
-                        cursor_compositor)) {
-        cached_frame_valid = false;
-        return;
+        cached_gpu_has_cursor = false;
+        return ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
+                            cursor_compositor) != 0;
+      };
+      if (needs_conversion) {
+        bool have_frame = false;
+        if (cursor.draw) {
+          // Pointer-only updates reuse the clean desktop already on the
+          // device. No new acquire and no full-screen readback is involved.
+          if (gpu_frames_) {
+            const auto& display = display_info_list_[cached_monitor];
+            bool drawn = false;
+            auto gpu = gpu_frames_->RecaptureWithCursor(
+                cursor.info, display.left, display.top, &drawn);
+            if (gpu) {
+              cached_gpu = gpu;
+              cached_gpu_has_cursor = drawn;
+              cached_cursor_embedded = cursor.already_embedded || drawn;
+              have_frame = true;
+            }
+          }
+          if (!have_frame) {
+            if (!convert_cpu()) {
+              cached_frame_valid = false;
+              return;
+            }
+            have_frame = true;
+          }
+        } else {
+          if (cached_gpu && !cached_gpu_has_cursor) {
+            // The cached frame already matches the hidden/embedded pointer.
+            cached_cursor_embedded = cursor.already_embedded;
+            have_frame = true;
+          } else if (gpu_frames_) {
+            auto gpu = gpu_frames_->Recapture();
+            if (gpu) {
+              cached_gpu = gpu;
+              cached_gpu_has_cursor = false;
+              cached_cursor_embedded = cursor.already_embedded;
+              have_frame = true;
+            }
+          }
+          if (!have_frame) {
+            if (!convert_cpu()) {
+              cached_frame_valid = false;
+              return;
+            }
+            have_frame = true;
+          }
+        }
+        if (!have_frame) return;
       }
       cached_cursor = cursor;
       last_delivery = delivery_time;
@@ -668,6 +736,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     // a backend rebuild. Display recovery retains the session privacy state.
     if (FAILED(hr)) {
       cached_frame_valid = false;
+      staging_current = false;
       LOG_ERROR("DXGI: AcquireNextFrame failed, hr={}", (int)hr);
       ReleaseDuplication();
       // A single ACCESS_LOST (mode switch, fullscreen toggle, UAC return) is
@@ -696,6 +765,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (frame_info.LastPresentTime.QuadPart == 0) {
       if (FAILED(ReleaseAcquiredFrame())) {
         cached_frame_valid = false;
+        staging_current = false;
         ReleaseDuplication();
         next_topology_check = std::chrono::steady_clock::now();
       } else {
@@ -734,6 +804,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
         // fallback and keeps the session alive with valid 8-bit frames.
         fp16_duplication_disabled_ = true;
         cached_frame_valid = false;
+        staging_current = false;
         ReleaseAcquiredFrame();
         ReleaseDuplication();
         next_topology_check = std::chrono::steady_clock::now();
@@ -749,6 +820,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
         logged_unexpected_format_ = true;
       }
       cached_frame_valid = false;
+      staging_current = false;
       ReleaseAcquiredFrame();
       ReleaseDuplication();
       next_topology_check = std::chrono::steady_clock::now();
@@ -757,13 +829,38 @@ void ScreenCapturerDxgi::CaptureLoop() {
 
     const auto cursor = read_cursor();
     cached_gpu.Reset();
-    if (!cursor.draw && gpu_frames_)
-      cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
+    cached_gpu_has_cursor = false;
     bool cursor_embedded = cursor.already_embedded;
-    const bool converted = cached_gpu ||
-        (StageTexture(desktop_bgra.Get()) &&
-         ConvertFrame(frame_monitor, cursor, &cursor_embedded,
-                      cursor_compositor));
+    bool converted = false;
+    if (gpu_frames_) {
+      if (cursor.draw) {
+        const auto& display = display_info_list_[frame_monitor];
+        bool drawn = false;
+        cached_gpu = gpu_frames_->ConvertWithCursor(
+            desktop_bgra.Get(), cursor.info, display.left, display.top,
+            &drawn);
+        if (cached_gpu) {
+          cached_gpu_has_cursor = drawn;
+          cursor_embedded = cursor.already_embedded || drawn;
+          converted = true;
+          staging_current = false;
+        }
+      } else {
+        cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
+        if (cached_gpu) {
+          cursor_embedded = cursor.already_embedded;
+          converted = true;
+          staging_current = false;
+        }
+      }
+    }
+    if (!converted) {
+      converted = StageTexture(desktop_bgra.Get()) &&
+                  ConvertFrame(frame_monitor, cursor, &cursor_embedded,
+                               cursor_compositor);
+      staging_current = converted;
+    }
+    if (!converted) cached_frame_valid = false;
 
     const std::string stream_id = MakeDisplayStreamId(frame_monitor);
     cached_generation = duplication_generation_;
@@ -785,6 +882,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     // A mode/desktop transition can invalidate the acquire during readback.
     // Do not publish that frame if releasing it reports the lost capture.
     if (FAILED(ReleaseAcquiredFrame())) {
+      staging_current = false;
       ReleaseDuplication();
       next_topology_check = std::chrono::steady_clock::now();
       continue;

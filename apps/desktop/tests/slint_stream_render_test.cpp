@@ -82,6 +82,8 @@ int main() {
     tick();
   };
   int presses = 0, wheels = 0, keys = 0;
+  int overlay_commits = 0;
+  stream->on_save_network_overlay_config([&] { ++overlay_commits; });
   stream->on_pointer_input([&](auto, auto kind, float, float) {
     if (kind == slint::PointerEventKind::Down) ++presses;
   });
@@ -109,18 +111,18 @@ int main() {
   const int sample = (static_cast<int>(top) + 340) * 1280 + 610;
   if (adapter.pixels[sample].r < 200) { std::cerr << "Missing fitted red image half\n"; return 1; }
   drag(32, 32, 12, 6);
-  if (presses != 1 || stream->get_overlay_x_ratio() != 0) {
+  if (presses != 1 || stream->get_overlay_x_logical() >= 0 || overlay_commits != 0) {
     std::cerr << "Locked overlay consumed a video click or moved\n"; return 1;
   }
   stream->set_overlay_editable(true);
   drag(32, 32, 120, 80);
   if (presses != 1 || !stream->invoke_is_local_control_area(144, 100) ||
-      stream->invoke_is_local_control_area(32, 32)) {
+      stream->invoke_is_local_control_area(32, 32) || overlay_commits != 1) {
     std::cerr << "Edited overlay did not move with its hit area\n"; return 1;
   }
   drag(256, 266, 60, 32);
   if (presses != 1 || std::abs(stream->get_overlay_width() - 196) > 1 ||
-      std::abs(stream->get_overlay_height() - 218) > 1) {
+      std::abs(stream->get_overlay_height() - 218) > 1 || overlay_commits != 2) {
     std::cerr << "Overlay resize did not retain the dragged size\n"; return 1;
   }
   // Dragging any border/corner changes only its selected edges. A diagonal
@@ -131,26 +133,30 @@ int main() {
       if (ex == 0 && ey == 0) continue;
       stream->set_overlay_width(160);
       stream->set_overlay_height(120);
-      stream->set_overlay_x_ratio(0.25f);
-      stream->set_overlay_y_ratio(0.25f);
-      const float x = stream->get_overlay_area_x(), y = stream->get_overlay_area_y();
+      constexpr float x = 280.25f, y = 142.5f;
+      stream->set_overlay_x_logical(x);
+      stream->set_overlay_y_logical(y);
+      const int before = overlay_commits;
       drag(x + 80 + 78 * ex, y + 60 + 58 * ey, 24, 18);
       if (!near(stream->get_overlay_area_x(), x + (ex < 0 ? 24 : 0)) ||
           !near(stream->get_overlay_area_y(), y + (ey < 0 ? 18 : 0)) ||
           !near(stream->get_overlay_area_width(), 160 + 24 * ex) ||
-          !near(stream->get_overlay_area_height(), 120 + 18 * ey) || presses != 1) {
+          !near(stream->get_overlay_area_height(), 120 + 18 * ey) || presses != 1 ||
+          overlay_commits != before + 1) {
         std::cerr << "Overlay drag did not hold the opposite edge: " << ex << ',' << ey << '\n';
         return 1;
       }
     }
   }
-  stream->set_overlay_x_ratio(1);
-  stream->set_overlay_y_ratio(1);
+  stream->set_overlay_x_logical(2000);
+  stream->set_overlay_y_logical(1000);
   const float right_x = stream->get_overlay_area_x(), bottom_y = stream->get_overlay_area_y();
   const float w = stream->get_overlay_area_width(), h = stream->get_overlay_area_height();
+  const int commits_at_bounds = overlay_commits;
   drag(right_x + w - 3, bottom_y + h - 3, 80, 60);
   if (!near(stream->get_overlay_area_x(), right_x) || !near(stream->get_overlay_area_y(), bottom_y) ||
-      !near(stream->get_overlay_area_width(), w) || !near(stream->get_overlay_area_height(), h)) {
+      !near(stream->get_overlay_area_width(), w) || !near(stream->get_overlay_area_height(), h) ||
+      overlay_commits != commits_at_bounds) {
     std::cerr << "Resizing past the viewport must stop without moving the opposite corner\n"; return 1;
   }
   stream->set_overlay_editable(false);

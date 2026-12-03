@@ -122,6 +122,9 @@ void NetworkOverlayPresetAdapter::Reset(int language_index) {
     active_ = ConfigCenter::kDefaultNetworkOverlayPresetName;
   }
   if (!active_.empty() && !HasDraftName(active_)) active_.clear();
+  original_active_ = active_;
+  dirty_ = false;
+  apply_requested_ = false;
   error_.clear();
   if (!bound_) return;
   if (const auto window = window_.lock(); window.has_value()) {
@@ -151,6 +154,7 @@ void NetworkOverlayPresetAdapter::Reset(int language_index) {
 
 bool NetworkOverlayPresetAdapter::Commit(int language_index) {
   SetLanguage(language_index);
+  if (!dirty_) return true;
   if (draft_.empty()) {
     // Never persist an empty picker. The current layout becomes the default.
     draft_.push_back({ConfigCenter::kDefaultNetworkOverlayPresetName,
@@ -175,12 +179,17 @@ bool NetworkOverlayPresetAdapter::Commit(int language_index) {
     preset.name = std::move(name);
     normalized.push_back(std::move(preset));
   }
-  std::string active = ConfigCenter::NormalizeNetworkOverlayPresetName(active_);
-  if (!active.empty() &&
-      std::none_of(normalized.begin(), normalized.end(),
-                   [&active](const auto& entry) { return entry.name == active; }))
-    active.clear();
   const auto before = config_.GetNetworkOverlayConfig();
+  const auto current_active = config_.GetActiveNetworkOverlayPreset();
+  // Another window can edit the live layout while this draft is open. Only
+  // an explicit selection may replace that layout when these settings save.
+  auto active = apply_requested_ || current_active == original_active_
+                    ? active_ : current_active;
+  const auto selected = std::find_if(normalized.begin(), normalized.end(),
+      [&active](const auto& preset) { return preset.name == active; });
+  if (selected == normalized.end() ||
+      (!apply_requested_ && (current_active.empty() || !(selected->config == before))))
+    active.clear();
   if (config_.SetNetworkOverlayPresetState(normalized, active) != 0) {
     SetError(Tr("保存失败，请重试"));
     return false;
@@ -189,6 +198,9 @@ bool NetworkOverlayPresetAdapter::Commit(int language_index) {
   if (!(before == after) && apply_layout_) apply_layout_(after);
   draft_ = config_.GetNetworkOverlayPresets();
   active_ = config_.GetActiveNetworkOverlayPreset();
+  original_active_ = active_;
+  dirty_ = false;
+  apply_requested_ = false;
   error_.clear();
   Publish();
   return true;
@@ -210,6 +222,8 @@ void NetworkOverlayPresetAdapter::CreatePreset(const std::string& name) {
   }
   draft_.push_back({normalized, config_.GetNetworkOverlayConfig()});
   active_ = normalized;
+  dirty_ = true;
+  apply_requested_ = true;
   error_.clear();
   Publish();
 }
@@ -236,6 +250,7 @@ void NetworkOverlayPresetAdapter::RenamePreset(int index,
   const std::string previous = draft_[index].name;
   draft_[index].name = normalized;
   if (active_ == previous) active_ = normalized;
+  dirty_ = true;
   error_.clear();
   Publish();
 }
@@ -243,6 +258,7 @@ void NetworkOverlayPresetAdapter::RenamePreset(int index,
 void NetworkOverlayPresetAdapter::ReplacePreset(int index) {
   if (index < 0 || index >= static_cast<int>(draft_.size())) return;
   draft_[index].config = config_.GetNetworkOverlayConfig();
+  dirty_ = true;
   error_.clear();
   Publish();
 }
@@ -250,6 +266,8 @@ void NetworkOverlayPresetAdapter::ReplacePreset(int index) {
 void NetworkOverlayPresetAdapter::ActivatePreset(int index) {
   if (index < 0 || index >= static_cast<int>(draft_.size())) return;
   active_ = draft_[index].name;
+  dirty_ = true;
+  apply_requested_ = true;
   error_.clear();
   Publish();
 }
@@ -258,7 +276,11 @@ void NetworkOverlayPresetAdapter::RemovePreset(int index) {
   if (index < 0 || index >= static_cast<int>(draft_.size())) return;
   const std::string removed = draft_[index].name;
   draft_.erase(draft_.begin() + index);
-  if (active_ == removed) active_.clear();
+  if (active_ == removed) {
+    active_.clear();
+    apply_requested_ = false;
+  }
+  dirty_ = true;
   if (draft_.empty()) {
     // Keep one meaningful default instead of an unusable empty picker.
     draft_.push_back({ConfigCenter::kDefaultNetworkOverlayPresetName,

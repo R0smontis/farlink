@@ -183,11 +183,6 @@ struct RemoteSession {
   // Transport callbacks publish changes; the UI thread persists history.
   std::atomic<bool> recent_connection_dirty_{false};
   bool rejoin_ = false;
-  bool net_traffic_stats_button_pressed_ = false;
-  // One-shot seed for the global "show overlay by default" preference. Set
-  // when the stream window is first created; later in-session toggles stay
-  // session-local and survive window reopen without re-reading the setting.
-  bool net_traffic_stats_seeded_ = false;
   bool enable_mouse_control_ = true;
   bool mouse_controller_is_started_ = false;
   bool audio_capture_button_pressed_ = true;
@@ -272,6 +267,13 @@ struct RemoteSession {
   // Being per-session, a fresh session re-seeds it from the preference rather
   // than inheriting whatever tier a prior session happened to end on.
   int requested_video_frame_rate_ = 60;
+  // Refresh rate of the display the stream window is on, published by the UI
+  // thread before/while the session negotiates. The transport callback thread
+  // reads this atomic so the very first video-settings request can obey the
+  // panel without touching SDL or AppKit off the UI thread. Zero means the
+  // display is not known yet; callers then apply only the peer capability and
+  // let the UI re-evaluation converge once a display is known.
+  std::atomic<double> display_refresh_hz_{0.0};
   bool video_settings_supported_ = false;
   VideoSettings applied_video_settings_{2, 60, 1, 0, false};
   bool video_settings_pending_ = false;

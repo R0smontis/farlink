@@ -101,7 +101,7 @@ int main() {
     Expect(writer.SetDesktopPreferences(prefs) != 0, "an invalid advanced draft is rejected as a whole");
     ConfigCenter reader(path);
     Expect(!reader.PreferFastLanRoute() && !reader.DiscoverPairedShortcuts() &&
-               reader.ShowNetworkOverlayByDefault() && !reader.SilentAutostart() &&
+               reader.ShowNetworkOverlay() && !reader.SilentAutostart() &&
                !reader.VideoGapCompensationEnabled() && reader.GetTurnMode() == ConfigCenter::TURN_MODE::DISABLED,
            "advanced routing, opt-out, overlay, and login preferences survive restart");
     Expect(reader.GetVideoBitrateCapBps("new") == 8'000'000 && reader.GetDeviceCursorMode("new") == 2 &&
@@ -251,6 +251,7 @@ int main() {
   {
     ConfigCenter fresh(config);
     const auto ov = fresh.GetNetworkOverlayConfig();
+    Expect(!fresh.ShowNetworkOverlay(), "fresh profiles must start with the overlay hidden");
     Expect(!ov.editable, "fresh network overlay must default to locked");
     Expect(ov.width == 136 && ov.height == 186,
            "fresh network overlay must keep the default geometry");
@@ -263,21 +264,26 @@ int main() {
     ov.editable = true;
     ov.x_ratio = 0.42f;
     ov.y_ratio = 0.11f;
+    ov.x_logical = 134.25f;
+    ov.y_logical = 67.5f;
     ov.width = 220;
     ov.height = 240;
     ov.show_codec = true;
     ov.show_clock = false;
     Expect(writer.SetNetworkOverlayConfig(ov) == 0,
            "persisting an editable overlay config must succeed");
+    Expect(writer.SetShowNetworkOverlay(true) == 0,
+           "turning on the overlay must persist");
   }
   {
     ConfigCenter reader(config);
     const auto ov = reader.GetNetworkOverlayConfig();
     Expect(ov.editable, "overlay edit state must survive reload");
+    Expect(reader.ShowNetworkOverlay(), "visible overlay must survive reload");
     Expect(ov.width == 220 && ov.height == 240,
            "overlay geometry must survive reload");
-    Expect(ov.x_ratio == 0.42f && ov.y_ratio == 0.11f,
-           "overlay position ratios must survive reload");
+    Expect(ov.x_logical == 134.25f && ov.y_logical == 67.5f,
+           "fractional logical overlay position must survive reload exactly");
     Expect(ov.show_codec && !ov.show_clock,
            "unrelated overlay field toggles must survive reload");
   }
@@ -289,11 +295,17 @@ int main() {
     ov.editable = false;
     Expect(writer.SetNetworkOverlayConfig(ov) == 0,
            "persisting a locked overlay config must succeed");
+    Expect(writer.SetShowNetworkOverlay(false) == 0,
+           "turning off the overlay must persist");
   }
   {
     ConfigCenter reader(config);
     Expect(!reader.GetNetworkOverlayConfig().editable,
            "explicit lock must survive reload");
+    const auto ov = reader.GetNetworkOverlayConfig();
+    Expect(!reader.ShowNetworkOverlay() && ov.width == 220 && ov.height == 240 &&
+               ov.x_logical == 134.25f && ov.y_logical == 67.5f,
+           "hiding the overlay must survive reload and retain its geometry");
   }
 
   // 11. Legacy JSON without the "editable" key stays locked while its stored
@@ -307,6 +319,8 @@ int main() {
     ConfigCenter legacy(config);
     const auto ov = legacy.GetNetworkOverlayConfig();
     Expect(!ov.editable, "legacy overlay config without editable must load locked");
+    Expect(!ov.x_logical && !ov.y_logical && ov.x_ratio == 0.25f && ov.y_ratio == 0.4f,
+           "legacy overlay positions must retain both fallback ratios");
     Expect(ov.width == 200 && ov.height == 220,
            "legacy overlay geometry must still load");
     Expect(ov.layout_mode == 1 && ov.font_size == 13 && ov.opacity_percent == 90,
@@ -364,6 +378,8 @@ int main() {
   demo.name = "演示";
   demo.config.width = 300;
   demo.config.height = 200;
+  demo.config.x_logical = 182.75f;
+  demo.config.y_logical = 49.5f;
   demo.config.opacity_percent = 60;
   demo.config.layout_mode = 1;
   {
@@ -374,6 +390,11 @@ int main() {
            "activating a preset must apply its layout immediately");
     Expect(writer.GetActiveNetworkOverlayPreset() == "演示",
            "activating a preset must persist its name");
+    Expect(!writer.ShowNetworkOverlay(), "applying a preset must not show a hidden overlay");
+    Expect(writer.SetShowNetworkOverlay(true) == 0 &&
+               writer.GetActiveNetworkOverlayPreset() == "演示" &&
+               writer.GetNetworkOverlayConfig() == demo.config,
+           "visibility changes must leave the active preset and geometry intact");
     Expect(writer.SetNetworkOverlayConfig(writer.GetNetworkOverlayConfig()) == 0,
            "saving an unchanged layout must succeed");
     Expect(writer.GetActiveNetworkOverlayPreset() == "演示",

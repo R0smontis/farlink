@@ -83,8 +83,11 @@ class ConfigCenter {
   };
 
   struct NetworkOverlayConfig {
-    float x_ratio = 0.015f;     // normalized position inside video area [0..1]
+    // Older profiles store only ratios. Edited axes use exact logical pixels.
+    float x_ratio = 0.015f;
     float y_ratio = 0.03f;
+    std::optional<float> x_logical;
+    std::optional<float> y_logical;
     int width = 136;            // logical px (88..460)
     int height = 186;           // logical px (36..460)
     int font_size = 11;         // logical px (8..24)
@@ -105,6 +108,7 @@ class ConfigCenter {
     bool editable = false;
     bool operator==(const NetworkOverlayConfig& other) const {
       return x_ratio == other.x_ratio && y_ratio == other.y_ratio &&
+             x_logical == other.x_logical && y_logical == other.y_logical &&
              width == other.width && height == other.height &&
              font_size == other.font_size &&
              opacity_percent == other.opacity_percent &&
@@ -143,10 +147,13 @@ class ConfigCenter {
 
   // write config
   int SetLanguage(LANGUAGE language);
+  int SetAutomaticUpdateChecks(bool enabled);
+  void RecordUpdateCheckMinute(long minute);
   int SetConnectionMode(CONNECTION_MODE mode);
   int SetIpDirectEnabled(bool enabled);
   int SetDesktopRealtimeRateControl(bool enabled);
   int SetDesktopPreferences(const DesktopPreferences& preferences);
+  int SetShowNetworkOverlay(bool visible);
   int SetVideoGapCompensation(bool enabled);
   int SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT video_encode_format);
   int SetVideoFrameRatePreference(int frame_rate);
@@ -215,8 +222,10 @@ class ConfigCenter {
   DesktopPreferences GetDesktopPreferences() const;
   bool PreferFastLanRoute() const { return prefer_fast_lan_route_; }
   bool DiscoverPairedShortcuts() const { return discover_paired_shortcuts_.load(); }
-  bool ShowNetworkOverlayByDefault() const { return show_network_overlay_; }
+  bool ShowNetworkOverlay() const { return show_network_overlay_; }
   bool SilentAutostart() const { return silent_autostart_; }
+  bool AutomaticUpdateChecks() const { return automatic_update_checks_; }
+  long LastUpdateCheckMinute() const { return last_update_check_minute_; }
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
   bool VideoGapCompensationEnabled() const { return video_gap_compensation_; }
@@ -297,6 +306,8 @@ class ConfigCenter {
   std::atomic<bool> discover_paired_shortcuts_{true};
   bool show_network_overlay_ = false;
   bool silent_autostart_ = true;
+  bool automatic_update_checks_ = true;
+  long last_update_check_minute_ = 0;
   int default_bitrate_mbps_ = 0;
   int default_cursor_mode_ = 0;
   std::atomic<bool> desktop_realtime_rate_control_{true};

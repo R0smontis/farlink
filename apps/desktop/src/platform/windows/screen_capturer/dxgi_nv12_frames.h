@@ -7,6 +7,7 @@
 #ifndef _DXGI_NV12_FRAMES_H_
 #define _DXGI_NV12_FRAMES_H_
 
+#include <Windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 
+#include "dxgi_cursor_compositor.h"
 #include "minirtc.h"
 
 namespace crossdesk {
@@ -49,6 +51,19 @@ class DxgiNv12Frames {
  public:
   explicit DxgiNv12Frames(ID3D11Device* device) : device_(device) {}
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* desktop);
+  // Draws the live pointer into a private device-side copy of the desktop,
+  // then converts that copy. The clean desktop returned by CleanDesktop() is
+  // never modified, so later cursor-only updates can reuse it. |cursor_drawn|
+  // is false when GDI could not draw the pointer; the frame is then clean.
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertWithCursor(
+      ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
+      int display_top, bool* cursor_drawn);
+  // Re-emit the last clean desktop without a new present. These are the
+  // pointer-only update paths: no desktop readback and no duplicate acquire.
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> Recapture();
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> RecaptureWithCursor(
+      const CURSORINFO& cursor, int display_left, int display_top,
+      bool* cursor_drawn);
   ID3D11Texture2D* CleanDesktop() const { return source_.Get(); }
 
  private:
@@ -56,7 +71,13 @@ class DxgiNv12Frames {
   friend struct DxgiNv12Scaler;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* texture,
                                                 UINT width, UINT height);
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertFrom(
+      ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
+      int display_top, bool* cursor_drawn);
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> Blit(
+      ID3D11VideoProcessorInputView* view, UINT width, UINT height);
   bool Init(const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height);
+  bool EnsureComposed();
   std::shared_ptr<DxgiNv12Scaler> scaler_;
   UINT source_width_ = 0, source_height_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -67,6 +88,16 @@ class DxgiNv12Frames {
   Microsoft::WRL::ComPtr<ID3D11VideoProcessor> processor_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> source_;
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> input_;
+  // Private copy used only when the pointer must be embedded. It is kept
+  // between frames so a cursor move can restore the previous rectangle and
+  // redraw a small region instead of copying the whole desktop.
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> composed_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> composed_input_;
+  std::unique_ptr<DxgiCursorCompositor> cursor_compositor_;
+  bool composed_valid_ = false;
+  // A device/driver that rejects the composed input view keeps using the CPU
+  // compositor until the duplication (and this object) is rebuilt.
+  bool cursor_overlay_unavailable_ = false;
   std::array<Microsoft::WRL::ComPtr<DxgiNv12Frame>, 3> slots_;
   bool disabled_ = false;
 };

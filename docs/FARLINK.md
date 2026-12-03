@@ -290,8 +290,7 @@ xmake b -y -j4 farlink
 xmake 选项（`apps/desktop/xmake/options.lua`）：
 
 - `CROSSDESK_PORTABLE`（默认 `false`，`options.lua:31-35`）：便携包，数据存到可执行文件旁。
-- ~~`CROSSDESK_ENABLE_UPDATER`~~：已删除——自动更新功能整体移除（2026-11-28），
-  任何配置下都不会访问上游更新端点。
+- 桌面端从本项目的 GitHub Releases 检查更新，使用 `CROSSDESK_VERSION` 比较版本。安装包由用户从发布页下载。
 
 ### 4.1 测试
 

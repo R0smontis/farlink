@@ -17,6 +17,7 @@
 # With no payload argument, the script assembles the known release outputs from
 # build\windows\x64\release. The output name is always
 # farlink-windows-x64-<version>-setup.exe.
+# Use -CreatePortableZip to also archive the exact installer payload.
 
 [CmdletBinding()]
 param(
@@ -35,7 +36,9 @@ param(
 
     [string]$Iscc,
 
-    [string]$PortableZipSha256
+    [string]$PortableZipSha256,
+
+    [switch]$CreatePortableZip
 )
 
 Set-StrictMode -Version Latest
@@ -197,6 +200,26 @@ function Copy-ExpectedFile {
     Copy-Item -LiteralPath $source -Destination $destination -Force
 }
 
+function Get-PeMachine {
+    param([string]$Path)
+
+    $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($Path))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5A4D) {
+            throw "Invalid DOS header in $Path"
+        }
+        $reader.BaseStream.Position = 0x3C
+        $peOffset = $reader.ReadUInt32()
+        $reader.BaseStream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550) {
+            throw "Invalid PE header in $Path"
+        }
+        return $reader.ReadUInt16()
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 function Copy-BuildPayload {
     param(
         [Parameter(Mandatory = $true)]
@@ -297,7 +320,8 @@ foreach ($part in @($major, $minor, $patch, $build)) {
     }
 }
 $numericVersion = "$major.$minor.$patch.$build"
-$baseName = "farlink-windows-x64-$label-setup"
+$artifactName = "farlink-windows-x64-$label"
+$baseName = "$artifactName-setup"
 
 $sourceCount = 0
 foreach ($source in @($PayloadDir, $PortableZip, $BuildDir)) {
@@ -307,6 +331,9 @@ foreach ($source in @($PayloadDir, $PortableZip, $BuildDir)) {
 }
 if ($sourceCount -gt 1) {
     throw "Use only one of -PayloadDir, -PortableZip, or -BuildDir."
+}
+if ($CreatePortableZip -and $PortableZip) {
+    throw "-CreatePortableZip takes a build or payload directory as its input."
 }
 
 if (-not (Test-Path -LiteralPath $script:IssPath -PathType Leaf)) {
@@ -372,6 +399,20 @@ try {
         $payloadRoot = Assert-Payload -Root $payloadRoot
     }
 
+    if ($CreatePortableZip) {
+        foreach ($relative in $script:RootBinaries) {
+            $binary = Join-Path $payloadRoot $relative
+            if ((Get-PeMachine -Path $binary) -ne 0x8664) {
+                throw "Expected an x64 PE binary: $relative"
+            }
+        }
+        $productVersion = (Get-Item -LiteralPath (Join-Path $payloadRoot "farlink.exe")).VersionInfo.ProductVersion
+        if ($productVersion -cne $label) {
+            throw "Expected farlink.exe ProductVersion '$label', found '$productVersion'."
+        }
+        Write-Host "Verified x64 runtime binaries and Farlink ProductVersion $productVersion."
+    }
+
     if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
         Remove-Item -LiteralPath $outputPath -Force
     }
@@ -402,6 +443,28 @@ try {
     $outputItem = Get-Item -LiteralPath $outputPath
     if ($outputItem.Length -le 0) {
         throw "Installer output is empty: $outputPath"
+    }
+
+    if ($CreatePortableZip) {
+        # Inno pads its textual version resource with trailing spaces.
+        $setupVersion = ([string]$outputItem.VersionInfo.ProductVersion).TrimEnd()
+        if ($setupVersion -cne $label) {
+            throw "Expected setup ProductVersion '$label', found '$setupVersion'."
+        }
+        # The Inno launcher is x86 by default and can install the x64 payload.
+        $setupMachine = Get-PeMachine -Path $outputPath
+        if ($setupMachine -notin @(0x014C, 0x8664)) {
+            throw ("Unexpected setup PE machine 0x{0:X4}." -f $setupMachine)
+        }
+        Write-Host ("Verified setup ProductVersion {0}, PE machine 0x{1:X4}." -f $setupVersion, $setupMachine)
+
+        $zipPath = Join-Path $OutputDir "$artifactName-portable.zip"
+        if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadRoot, $zipPath)
+        Write-Host "Portable ZIP: $zipPath"
     }
 
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $outputPath).Hash.ToLowerInvariant()

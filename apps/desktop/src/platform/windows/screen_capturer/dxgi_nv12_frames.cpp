@@ -3,6 +3,7 @@
 #include <d3d10.h>
 #include <libyuv.h>
 
+#include "dxgi_cursor_compositor.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -185,29 +186,118 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* desktop) {
-  D3D11_TEXTURE2D_DESC desc{};
-  desktop->GetDesc(&desc);
-  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
-      ((desc.Width | desc.Height) & 1))
-    return {};
-  return Convert(desktop, desc.Width, desc.Height);
+  return ConvertFrom(desktop, nullptr, 0, 0, nullptr);
 }
 
-ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
-                                              UINT width, UINT height) {
-  if (disabled_) return {};
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertWithCursor(
+    ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
+    int display_top, bool* cursor_drawn) {
+  return ConvertFrom(desktop, &cursor, display_left, display_top, cursor_drawn);
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::Recapture() {
+  return ConvertFrom(nullptr, nullptr, 0, 0, nullptr);
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::RecaptureWithCursor(
+    const CURSORINFO& cursor, int display_left, int display_top,
+    bool* cursor_drawn) {
+  return ConvertFrom(nullptr, &cursor, display_left, display_top, cursor_drawn);
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
+    ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
+    int display_top, bool* cursor_drawn) {
+  if (cursor_drawn) *cursor_drawn = false;
+  if (disabled_ || !device_) return {};
   D3D11_TEXTURE2D_DESC desc{};
-  texture->GetDesc(&desc);
+  if (desktop) {
+    desktop->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+        ((desc.Width | desc.Height) & 1)) {
+      return {};
+    }
+  } else {
+    if (!source_) return {};
+    source_->GetDesc(&desc);
+  }
   if (processor_ &&
-      (source_width_ != desc.Width || source_height_ != desc.Height))
+      (source_width_ != desc.Width || source_height_ != desc.Height)) {
+    // A pointer-only update has no desktop to seed rebuilt resources.
+    if (!desktop) return {};
     *this = DxgiNv12Frames(device_.Get());
-  if (!processor_ && !Init(desc, width, height)) {
+  }
+  if (!processor_ && !Init(desc, desc.Width, desc.Height)) {
     disabled_ = true;
     LOG_WARN(
         "DXGI: BGRA to NV12 video processing unavailable; using CPU "
         "conversion");
     return {};
   }
+  if (desktop) {
+    if (!source_) return {};
+    context_->CopyResource(source_.Get(), desktop);
+    // Any present invalidates the private composed copy, even when the pointer
+    // is hidden, because desktop pixels outside the cursor rectangle changed.
+    composed_valid_ = false;
+  }
+  ID3D11VideoProcessorInputView* view = input_.Get();
+  if (cursor) {
+    if (cursor_overlay_unavailable_) return {};
+    if (!EnsureComposed()) {
+      cursor_overlay_unavailable_ = true;
+      return {};
+    }
+    bool drew = false;
+    if (!cursor_compositor_->Compose(source_.Get(), composed_.Get(), *cursor,
+                                     display_left, display_top,
+                                     !composed_valid_, &drew)) {
+      composed_valid_ = false;
+      cursor_overlay_unavailable_ = true;
+      return {};
+    }
+    composed_valid_ = true;
+    if (drew) {
+      view = composed_input_.Get();
+      if (cursor_drawn) *cursor_drawn = true;
+    }
+  }
+  return Blit(view, desc.Width, desc.Height);
+}
+
+bool DxgiNv12Frames::EnsureComposed() {
+  if (composed_) {
+    if (cursor_compositor_) return true;
+    composed_.Reset();
+    composed_input_.Reset();
+  }
+  if (!source_ || !video_ || !enumerator_ || !device_) return false;
+  D3D11_TEXTURE2D_DESC desc{};
+  source_->GetDesc(&desc);
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+  desc.CPUAccessFlags = 0;
+  desc.MiscFlags = 0;
+  if (FAILED(device_->CreateTexture2D(&desc, nullptr,
+                                      composed_.GetAddressOf()))) {
+    return false;
+  }
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
+  view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  if (FAILED(video_->CreateVideoProcessorInputView(
+          composed_.Get(), enumerator_.Get(), &view,
+          composed_input_.GetAddressOf()))) {
+    composed_.Reset();
+    return false;
+  }
+  cursor_compositor_ = std::make_unique<DxgiCursorCompositor>(device_.Get());
+  composed_valid_ = false;
+  return true;
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::Blit(
+    ID3D11VideoProcessorInputView* view, UINT width, UINT height) {
+  if (!view || !processor_ || !video_context_) return {};
   for (auto& slot : slots_) {
     if (!slot) {
       slot.Attach(new DxgiNv12Frame);
@@ -225,22 +315,9 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
     // done.
     if (slot->refs_.load() != 1 || slot->key_->AcquireSync(0, 0) != S_OK)
       continue;
-    ComPtr<ID3D11VideoProcessorInputView> view = input_;
-    if (source_) {
-      context_->CopyResource(source_.Get(), texture);
-    } else {
-      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
-      input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-      if (FAILED(video_->CreateVideoProcessorInputView(
-              texture, enumerator_.Get(), &input_desc, &view))) {
-        slot->key_->ReleaseSync(0);
-        disabled_ = true;
-        return {};
-      }
-    }
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
-    stream.pInputSurface = view.Get();
+    stream.pInputSurface = view;
     const HRESULT blt = video_context_->VideoProcessorBlt(
         processor_.Get(), slot->output_.Get(), 0, 1, &stream);
     const HRESULT released = slot->key_->ReleaseSync(0);
@@ -255,6 +332,37 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
     return slot;
   }
   return {};
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
+                                              UINT width, UINT height) {
+  if (disabled_) return {};
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  if (processor_ &&
+      (source_width_ != desc.Width || source_height_ != desc.Height))
+    *this = DxgiNv12Frames(device_.Get());
+  if (!processor_ && !Init(desc, width, height)) {
+    disabled_ = true;
+    LOG_WARN(
+        "DXGI: BGRA to NV12 video processing unavailable; using CPU "
+        "conversion");
+    return {};
+  }
+  ComPtr<ID3D11VideoProcessorInputView> view = input_;
+  if (source_) {
+    context_->CopyResource(source_.Get(), texture);
+  } else {
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
+    input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    if (FAILED(video_->CreateVideoProcessorInputView(
+            texture, enumerator_.Get(), &input_desc,
+            view.ReleaseAndGetAddressOf()))) {
+      disabled_ = true;
+      return {};
+    }
+  }
+  return Blit(view.Get(), width, height);
 }
 
 }  // namespace crossdesk

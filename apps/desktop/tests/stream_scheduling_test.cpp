@@ -108,7 +108,7 @@ void TestInteractiveVideoLimit() {
       sample.video_inbound_stats.rtp_packet_count += packets;
       link.Store(sample);
     }
-    return link.InteractiveVideoLongEdge();
+    return link.InteractiveVideoLongEdge(0);
   };
   Expect(report(2, 0.11f) == 0 && report(1, 0) == 0,
          "isolated loss must keep the source resolution");
@@ -122,8 +122,19 @@ void TestInteractiveVideoLimit() {
   sample.rtt_ms = 8;
   Expect(report(4, 0.03f) == 0 && report(3, 0.10f) == 1920,
          "a short RTT tolerates modest loss but still reacts to heavy loss");
+  Expect(link.InteractiveVideoLongEdge(3840) == 2560 &&
+             link.InteractiveVideoLongEdge(1920) == 1280 &&
+             link.InteractiveVideoLongEdge(1280) == 852 &&
+             link.InteractiveVideoLongEdge(3440) == 2292,
+         "the first loss ceiling must follow the native long edge");
+  Expect(report(3, 0.10f) == 1280 && link.InteractiveVideoLongEdge(1280) == 640 &&
+             link.InteractiveVideoLongEdge(640) == 320 && link.InteractiveVideoLongEdge(320) == 0,
+         "persistent loss must reduce small displays without upscaling a source");
+  Expect(report(15, 0) == 1920 && link.InteractiveVideoLongEdge(1280) == 852 &&
+             report(15, 0) == 0 && link.InteractiveVideoLongEdge(1280) == 0,
+         "each recovery step must use native rather than decoded dimensions");
   link.Reset();
-  Expect(link.InteractiveVideoLongEdge() == 0 && report(1, 0.10f) == 0,
+  Expect(link.InteractiveVideoLongEdge(1920) == 0 && report(1, 0.10f) == 0,
          "a reconnected peer must start at its own source resolution");
 }
 

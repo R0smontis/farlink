@@ -569,12 +569,8 @@ MiniRtcParams MakeParams(const char* user_id, void* user_data, bool hardware, in
   return params;
 }
 
-// Pre-rendered set of distinct noise frames. Consecutive frames differ
-// completely, so the screen-content encoder is genuinely exercised at the
-// requested rate instead of collapsing onto a static desktop; pre-rendering
-// once keeps the per-frame cost low. On top of the noise each frame carries a
-// machine-readable sequence barcode that survives the lossy codec, giving every
-// decoded frame a exact identity immune to drops and reordering.
+// Pre-render the moving desktop scene once for both input modes. The barcode
+// added at submission identifies the decoded frame across drops and reordering.
 constexpr int kFrameSetCount = 8;
 constexpr int kSequenceBits = 32;
 
@@ -705,6 +701,7 @@ int RunHarness(const Config& config) {
 
   // Sender: hardware acceleration to use the real VideoToolbox encoder.
   MiniRtcParams sender_params = MakeParams(sender_local.c_str(), nullptr, true, config.fps, config.preference, config.start_bitrate_bps);
+  sender_params.on_receive_video_frame = nullptr;
   // Receiver: decode side does not need hardware encoding.
   MiniRtcParams receiver_params = MakeParams(receiver_local.c_str(), nullptr, true, config.fps, config.preference, config.start_bitrate_bps);
   // The D4 adaptive playout buffer is a receive-side mechanism: it re-times
@@ -725,7 +722,6 @@ int RunHarness(const Config& config) {
   g_state.receiver.peer = receiver;
 
   MiniRtcAddVideoStream(sender, "Display1");
-  MiniRtcAddVideoStream(receiver, "Display1");
 
   // Wire the signal channels: each peer's outgoing signal is queued for the
   // other. local/remote ids are mirrored across the pair.
@@ -822,15 +818,11 @@ int RunHarness(const Config& config) {
   const size_t frame_bytes = frameset[0].size();
 
 #if defined(__APPLE__)
-  // In native mode each pool slot is seeded with the noise of the matching
-  // frame-set slot so encode cost is identical to CPU mode; only the barcode
-  // differs per submission. The pool reproduces production's zero-copy path.
+  // Retain the same scene in GPU-backed buffers for native submissions.
   crossdesk::IoSurfaceFrameSource* native_source = nullptr;
   if (config.native_source) {
-    // Frame-set slots share one noise field (they differ only by the baked
-    // shift), so a single template seeds every pool slot.
     native_source = crossdesk::IoSurfaceFrameSource::Create(
-        config.width, config.height, kFrameSetCount, frameset[0].data());
+        config.width, config.height, frameset);
     if (!native_source) {
       std::fprintf(stderr, "failed to create IOSurface frame source\n");
       return 2;

@@ -242,6 +242,30 @@ class VideoLatencyStats
     double interval_max_ms = 0;
     uint64_t mapped_capture_samples = 0;
     double mapped_capture_to_present_total_ms = 0;
+    double mapped_capture_to_present_max_ms = 0;
+    // Four-millisecond upper bounds through 512 ms. For the overflow bin,
+    // report the observed maximum so the percentile never understates a stall.
+    static constexpr size_t kCaptureBinMs = 4;
+    static constexpr size_t kCaptureOverflow = 512 / kCaptureBinMs + 1;
+    std::array<uint64_t, kCaptureOverflow + 1> mapped_capture_buckets{};
+
+    void AddMappedCapture(double ms) {
+      if (!(ms >= 0 && ms <= 5000)) return;
+      ++mapped_capture_samples;
+      mapped_capture_to_present_total_ms += ms;
+      mapped_capture_to_present_max_ms = std::max(mapped_capture_to_present_max_ms, ms);
+      const auto bin = static_cast<size_t>(std::ceil(ms / kCaptureBinMs));
+      ++mapped_capture_buckets[std::min(bin, kCaptureOverflow)];
+    }
+
+    double MappedCaptureP95UpperMs() const {
+      uint64_t rank = mapped_capture_samples - mapped_capture_samples / 20;
+      for (size_t bin = 0; bin < kCaptureOverflow; ++bin) {
+        if (mapped_capture_buckets[bin] >= rank) return bin * kCaptureBinMs;
+        rank -= mapped_capture_buckets[bin];
+      }
+      return mapped_capture_to_present_max_ms;
+    }
     // Freeze events: intervals strictly greater than the threshold. Exactly
     // 200 ms is not a freeze. gap_total_ms/gap_max_ms cover freeze intervals
     // only, so mean freeze duration is gap_total_ms / gap_count.
@@ -765,10 +789,7 @@ class VideoLatencyStats
       // redraws and out-of-order delivery must not count twice.
       if (frame.id > last_presented_id_) {
         last_presented_id_ = frame.id;
-        if (frame.capture_valid && ms >= 0 && ms <= 5000) {
-          ++inter_present_.mapped_capture_samples;
-          inter_present_.mapped_capture_to_present_total_ms += ms;
-        }
+        if (frame.capture_valid) inter_present_.AddMappedCapture(ms);
         // Inter-presentation gap: the actual elapsed monotonic time since the
         // previous counted fresh presentation of this stream. Out-of-order
         // callback delivery can move `now` backwards across frames; like the

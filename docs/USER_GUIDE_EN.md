@@ -29,7 +29,7 @@ For the virtual desktop package, install this file instead:
 sudo apt install "./crossdesk-virtual-desktop-xfce-linux-amd64-<version>.deb"
 ```
 
-Both contain the same complete application, replace each other and preserve user settings. The standard package can also create virtual desktops after you install the optional dependencies. Installing the virtual desktop package does not start a session or change the default desktop; see [Linux headless operation](HEADLESS_EN.md) to start one. The app's update download button selects the installed package type. Upgrading an existing installation does not automatically remove previously installed Xfce components.
+Both contain the same complete application, replace each other and preserve user settings. The standard package can also create virtual desktops after you install the optional dependencies. Installing the virtual desktop package does not start a session or change the default desktop. See [Linux headless operation](HEADLESS_EN.md) to start one. On the Farlink release page, choose the package that matches your current installation type and architecture. Upgrading an existing installation does not automatically remove previously installed Xfce components.
 
 **First launch on macOS:** follow the app prompts to grant **Screen Recording** (called **Screen & System Audio Recording** on newer systems) and **Accessibility** under **System Settings → Privacy & Security**. Reopen the app if prompted. These permissions allow desktop capture and remote keyboard/mouse input respectively.
 
@@ -136,6 +136,8 @@ Choose **Tools → Network overlay settings → Edit**, then close settings. Dra
 
 **Quality → Automatic stall compensation** controls the extra playback buffer. Two distinct gaps within 1.5 seconds of continuous motion must each exceed the source frame interval by at least 48 ms before the buffer grows. After 1.5 seconds without another gap, the extra delay drains over subsequent frames. Turning the switch off removes the extra delay immediately and preserves the base jitter buffer.
 
+In an individual session, three consecutive seconds of significant video loss limit the encoded long edge to two thirds of the host display’s native long edge. Three more seconds of loss lower it to half. Each 15 seconds of healthy video restores one step. A 4K landscape display goes from 3840 to 2560 to 1920 pixels. Portrait displays use their height. Turning compensation off restores the original size request. The host must support resolution subscriptions.
+
 When a controller connects, the host shows **Controlled** and the number of connected devices to the left of the **☰** menu in the upper-right corner of the main window. Select **Controlled** to open a dropdown listing the controllers. From there you can send a file or disconnect a session. Click outside the dropdown or press Esc to close it.
 
 Desktop clients synchronize text clipboard contents. Configure the receiving directory under **Settings → General → File Save Path**. Closing the main window hides it and keeps the app running; use the system tray or menu-bar exit command to quit completely.
@@ -176,7 +178,9 @@ The task list shows transfer status and progress, with controls to cancel unfini
 
 ### Adjust video during a session
 
-After connecting, open **Video settings** (the sliders icon) in the toolbar. Choose low / medium / high quality, **30 / 60 fps**, and frame-rate priority / quality priority / balanced adaptation. Changes are sent to the current host without reconnecting; actual results depend on the network, device, and encoder. For older hosts that do not support live video settings, the menu explains the limitation and disables the options.
+Open **Quality** in the session window to switch between 30, 60, 90, 120 and 144 fps without reconnecting. Rates above 60 require a host with high-frame-rate support and a display that can present the selected rate. The source’s refresh rate, encoder capacity and network determine the frame rate you see.
+
+When a Mac host’s encoder falls behind the selected frame rate, Farlink tries a faster hardware mode at the same resolution. Open **Network status** to see the frame rate and resolution you receive.
 
 Adjust horizontal and vertical scrolling under **Video settings → Scroll sensitivity**. The controller remembers the value for each host and restores it on reconnect. DeskHub group control uses each host’s own scroll sensitivity.
 
@@ -244,6 +248,12 @@ With a Windows background host configured, the INI string in `host_config` insid
 The desktop default for `disable_receiver_padding_probing` is `true`, suppressing padding probes on connections that have not yet sent local video. Set it to `false` to restore receiver-side padding probes. After local video starts, normal probing and bandwidth recovery during static content remain available. Missing or invalid values use the default; existing explicit settings are preserved. It applies to native direct and relay connections, uses the configuration locations and restart procedure above, and is included in the Windows background host's shared configuration.
 
 </details>
+
+### Check for updates
+
+From the desktop main window, open **☰ → About → Check for updates**. If Farlink finds a newer version, click **Open release page** to review its release notes and choose an installer in your browser. Beta builds check both prereleases and stable releases. Stable builds check stable releases only.
+
+By default, Farlink checks GitHub Releases at most once every 24 hours when you launch the desktop app yourself. The main menu shows when a new version is available. To check only on demand, turn off **Check for updates on startup** in **☰ → Settings → General** and save.
 
 ### DeskHub video transmission
 

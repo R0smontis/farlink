@@ -6,6 +6,7 @@
 #include <input_wire.h>
 #include <clipboard_image_wire.h>
 #include <stream_names.h>
+#include <video_frame_rate.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -687,6 +688,23 @@ void PeerEventHandler::OnReceiveDataBuffer(
         if (first_advertisement && props->video_settings_supported_) {
           RemoteAction settings{};
           settings.type = ControlType::video_settings;
+          // The first request must already be a tier this display can present:
+          // asking for 144 on a 120 Hz panel and then re-requesting 120 would
+          // rebuild the host encoder for a tier that can never be shown. The
+          // requested tier itself stays untouched (it is the user's intent and
+          // lets a later display/capability change raise the wire tier), so
+          // only the wire value is clamped. With no known display, preserve
+          // the legacy capability-only clamp and converge on the UI tick.
+          const double display_refresh_hz =
+              props->display_refresh_hz_.load(std::memory_order_relaxed);
+          props->video_settings_.frame_rate =
+              display_refresh_hz > 0.0
+                  ? EffectiveVideoFrameRate(
+                        props->requested_video_frame_rate_,
+                        remote_action.i.supports_high_fps, display_refresh_hz)
+                  : NegotiatedVideoFrameRate(
+                        props->requested_video_frame_rate_,
+                        remote_action.i.supports_high_fps);
           ++props->video_settings_.request_id;
           props->video_settings_pending_ = true;
           props->video_settings_request_tick_ = SDL_GetTicks();

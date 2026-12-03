@@ -530,7 +530,16 @@ void SessionManager::Prepare(const SessionPtr& s) {
     s->local_id = identity_.id();
     s->remote_id = RandomHex(16);
   }
-  auto work = hooks_.prepare(s);
+  // A prepare hook may reject synchronously (for example when host capture
+  // cannot start). Keep that a distinct failure instead of letting the
+  // exception escape into Message(), where it is reported as InvalidSignal.
+  std::function<Prepared()> work;
+  try {
+    work = hooks_.prepare(s);
+  } catch (...) {
+    Fail(s, "PeerPreparationFailed");
+    return;
+  }
   prepare_jobs_.push_back(
       {s, std::async(std::launch::async, [s, work = std::move(work)] {
          if (s->closing) return Prepared{};

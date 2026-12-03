@@ -4,6 +4,7 @@ set(DESKTOP "${CROSSDESK_ROOT}/apps/desktop/src")
 set(HARMONY "${CROSSDESK_ROOT}/apps/harmony")
 file(GLOB RUNTIME CONFIGURE_DEPENDS "${DESKTOP}/gui/runtime/*.cpp")
 file(GLOB_RECURSE FEATURES CONFIGURE_DEPENDS "${DESKTOP}/gui/features/*.cpp")
+list(FILTER FEATURES EXCLUDE REGEX "/update/")
 file(GLOB LAN CONFIGURE_DEPENDS "${DESKTOP}/network/lan/*.cpp")
 file(GLOB COMMON CONFIGURE_DEPENDS "${DESKTOP}/common/*.cpp" "${DESKTOP}/thumbnail/*.cpp"
     "${CROSSDESK_ROOT}/libs/wire/src/*.cpp")

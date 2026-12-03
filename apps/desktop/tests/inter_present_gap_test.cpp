@@ -158,6 +158,31 @@ int main() {
                "p95 is the 17ms bucket upper edge, never an under-estimate");
   }
 
+  {
+    auto stats = std::make_shared<VideoLatencyStats>();
+    for (uint64_t id = 1; id <= 20; ++id) {
+      auto frame = Frame(stats, id);
+      frame.capture_valid = true;
+      frame.capture_time = At(id * 2000.0);
+      stats->Record(frame, At(id * 2000.0 + 1), true);
+      stats->Record(frame, At(id * 2000.0 + (id == 20 ? 1047.5 : 36)), false);
+      stats->Record(frame, At(id * 2000.0 + 1100), false);
+    }
+    const auto gap = stats->TakeInterPresentGapStats();
+    Expect(gap.mapped_capture_samples == 20, "count each mapped presentation once");
+    ExpectNear(gap.MappedCaptureP95UpperMs(), 36, 1e-6, "p95 excludes a 1-in-20 stall");
+    ExpectNear(gap.mapped_capture_to_present_max_ms, 1047.5, 1e-6, "exact tail maximum");
+    auto next = Frame(stats, 21);
+    next.capture_valid = true;
+    next.capture_time = At(42000);
+    stats->Record(next, At(43500), false);
+    ExpectNear(stats->TakeInterPresentGapStats().MappedCaptureP95UpperMs(), 1500, 1e-6,
+               "overflow p95 reports the observed upper bound");
+    stats->Reset(At(44000));
+    Expect(stats->TakeInterPresentGapStats().mapped_capture_samples == 0,
+           "reset clears the mapped latency distribution");
+  }
+
   // ---- reset clears state and restarts the measurement --------------------
   {
     auto stats = std::make_shared<VideoLatencyStats>();

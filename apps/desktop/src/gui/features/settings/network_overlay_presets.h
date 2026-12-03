@@ -7,8 +7,8 @@
  * Transactional draft of the named network-overlay presets shown in global
  * Settings. The effective overlay config stays in ConfigCenter untouched until
  * Commit(); Reset() discards the draft and re-reads the persisted state. Both
- * paths leave the session-local stats visibility and every live stream layout
- * alone unless Commit() actually changed the effective layout.
+ * paths leave stats visibility alone. Only a change to the effective layout
+ * is published to the open stream windows.
  */
 
 #ifndef FARLINK_GUI_FEATURES_SETTINGS_NETWORK_OVERLAY_PRESETS_H_
@@ -66,6 +66,9 @@ class NetworkOverlayPresetAdapter {
   std::shared_ptr<slint::VectorModel<ui::NetworkOverlayPresetRow>> rows_;
   std::vector<ConfigCenter::NetworkOverlayPreset> draft_;
   std::string active_;
+  std::string original_active_;
+  bool dirty_ = false;
+  bool apply_requested_ = false;
   std::string error_;
   int language_index_ = 0;
   bool bound_ = false;
