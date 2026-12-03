@@ -1,0 +1,124 @@
+name: Package macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Optional release source ref (tag or full commit SHA)'
+        type: string
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 80
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify the release checkout and version
+        id: release
+        env:
+          SOURCE_REF: ${{ inputs.source || github.sha }}
+        run: |
+          source=$(git rev-parse HEAD)
+          [[ "$source" == "$(git rev-parse --verify --end-of-options "$SOURCE_REF^{commit}")" ]]
+          submodules=$(git submodule status --recursive)
+          [[ -n "$submodules" ]]
+          if grep -qvE '^ [0-9a-f]{40} ' <<< "$submodules"; then
+            echo 'Submodules do not match the release checkout' >&2
+            exit 1
+          fi
+          [[ -z "$(git status --porcelain --ignore-submodules=none)" ]]
+          [[ "$(uname -m)" == arm64 ]]
+          version=$(python3 scripts/version.py show desktop --field version)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          minirtc=$(git -C deps/submodules/minirtc rev-parse HEAD)
+          {
+            echo "FARLINK_SOURCE=$source"
+            echo "FARLINK_MINIRTC=$minirtc"
+            echo "FARLINK_VERSION=$version"
+          } >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned xmake
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          bin="$RUNNER_TEMP/bin/xmake"
+          curl --fail --silent --show-error --location --retry 2 --output "$bin" \
+            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.macos.arm64
+          echo "e719121c56cd34f5f0c0731954a154c1df1b0915f303e5c82dfb6c6cb9e3ef9e  $bin" | shasum -a 256 -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+
+      - name: Build Farlink for Apple Silicon
+        run: |
+          xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 \
+            "--CROSSDESK_VERSION=$FARLINK_VERSION" --USE_CUDA=n
+          xmake b -y -j 3 farlink
+
+      - name: Package and verify the disk image
+        run: |
+          version="$FARLINK_VERSION"
+          pkg="farlink-macos-arm64-$version.pkg"
+          dmg="farlink-macos-arm64-$version.dmg"
+          expanded="$RUNNER_TEMP/expanded"
+          staging="$RUNNER_TEMP/dmg-source"
+          mount="$RUNNER_TEMP/dmg-mounted"
+          out="$RUNNER_TEMP/macos-release"
+
+          # Reuse the installer recipe's verified app bundle, not its install scripts.
+          bash apps/desktop/scripts/macos/pkg_arm64.sh "$version"
+          pkgutil --expand-full "$pkg" "$expanded"
+          mkdir -p "$staging" "$mount" "$out"
+          ditto "$expanded/farlink-component.pkg/Payload/Farlink.app" "$staging/Farlink.app"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create -ov -format UDZO -fs HFS+ -volname 'Farlink' \
+            -srcfolder "$staging" "$out/$dmg"
+          hdiutil verify "$out/$dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$out/$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+
+          app="$mount/Farlink.app"
+          bash apps/desktop/scripts/macos/verify_app.sh "$app" arm64
+          [[ "$(readlink "$mount/Applications")" == /Applications ]]
+          [[ "$(plutil -extract FarlinkReleaseVersion raw -o - "$app/Contents/Info.plist")" == "$version" ]]
+          python3 - "$app/Contents/MacOS/Farlink" "$FARLINK_SOURCE" "$FARLINK_MINIRTC" <<'PY'
+          import mmap
+          import sys
+
+          filename, *revisions = sys.argv[1:]
+          with open(filename, 'rb') as app, mmap.mmap(app.fileno(), 0, access=mmap.ACCESS_READ) as image:
+              for revision in revisions:
+                  if image.find(revision.encode('ascii')) < 0:
+                      raise SystemExit(f'{filename} is missing the embedded revision {revision}')
+          PY
+          printf '%s\n' "farlink_commit=$FARLINK_SOURCE" "minirtc_commit=$FARLINK_MINIRTC" > "$out/macos-verification.txt"
+          (cd "$out" && shasum -a 256 "$dmg" > SHA256SUMS.macos.txt)
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: farlink-macos-arm64-${{ steps.release.outputs.version }}
+          path: ${{ runner.temp }}/macos-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
