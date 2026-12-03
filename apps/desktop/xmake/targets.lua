@@ -1090,6 +1090,21 @@ function setup_targets()
             "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp")
         if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid") end
 
+    if is_os("windows") then
+        target("windows_stream_drop_target_test")
+            set_kind("binary")
+            set_languages("c++20")
+            set_default(false)
+            add_cxxflags("/bigobj")
+            add_packages("slint")
+            add_deps("crossdesk_ui", "rd_log")
+            add_includedirs("apps/desktop/src")
+            add_files("apps/desktop/tests/windows_stream_drop_target_test.cpp",
+                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp")
+            add_syslinks("Ole32", "OleAut32", "Shell32", "Shlwapi", "Uuid", "UIAutomationCore")
+            add_rules("crossdesk.slint_runtime")
+    end
+
     target("crossdesk_ui")
         set_kind("static")
         set_languages("c++20")
