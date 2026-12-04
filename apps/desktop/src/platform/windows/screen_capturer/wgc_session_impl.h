@@ -6,6 +6,9 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -58,6 +61,9 @@ class WgcSessionImpl : public WgcSession {
 
   int Pause() override;
   int Resume() override;
+  void SetMaxFrameRate(int fps) override {
+    max_fps_.store(fps > 0 ? fps : 0, std::memory_order_relaxed);
+  }
 
  private:
   auto CreateD3D11Device();
@@ -65,7 +71,15 @@ class WgcSessionImpl : public WgcSession {
   auto CreateCaptureItemForMonitor(HMONITOR hmonitor);
 
   HRESULT CreateMappedTexture(ID3D11Texture2D* src_texture, DXGI_FORMAT format,
+                              winrt::com_ptr<ID3D11Texture2D>& out_texture,
                               unsigned int width = 0, unsigned int height = 0);
+  void ResetMappedTexturesLocked() {
+    for (auto& tex : d3d11_texture_mapped_) {
+      tex = nullptr;
+    }
+    staging_slot_index_ = 0;
+    has_delivered_frame_ = false;
+  }
   HMONITOR TargetMonitor() const {
     return target_.is_window
                ? MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST)
@@ -113,7 +127,13 @@ class WgcSessionImpl : public WgcSession {
       d3d11_direct_device_{nullptr};
   winrt::com_ptr<ID3D11Device> d3d11_device_{nullptr};
   winrt::com_ptr<ID3D11DeviceContext> d3d11_device_context_{nullptr};
-  winrt::com_ptr<ID3D11Texture2D> d3d11_texture_mapped_{nullptr};
+  static constexpr size_t kStagingSlotCount = 2;
+  std::array<winrt::com_ptr<ID3D11Texture2D>, kStagingSlotCount>
+      d3d11_texture_mapped_{};
+  size_t staging_slot_index_ = 0;
+  std::atomic<int> max_fps_{0};
+  bool has_delivered_frame_ = false;
+  std::chrono::steady_clock::time_point last_delivered_frame_at_{};
   std::unique_ptr<ScRgbNormalizer> scrgb_normalizer_;
 
   // WGC delivers the frame-pool format requested at creation. HDR monitors

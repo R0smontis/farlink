@@ -191,6 +191,9 @@ void ClipboardController::ApplyPendingImage() {
   const uint64_t hash = clipboard_image::HashPng(*png);
   Clipboard::NoteRemoteImageApplied(hash);
   last_image_hash_ = hash;
+  const uint64_t change = Clipboard::ChangeCount();
+  last_image_change_ = change;
+  has_last_image_change_ = (change != 0);
   ++clipboard_revision_;
   last_text_.clear();
   last_files_.clear();

@@ -155,6 +155,8 @@ private:
   // Hash of the local clipboard image most recently sent or suppressed; UI
   // thread only. Breaks A->B->A loops when both ends copy the same pixels.
   uint64_t last_image_hash_ = 0;
+  uint64_t last_image_change_ = 0;
+  bool has_last_image_change_ = false;
 
 };
 

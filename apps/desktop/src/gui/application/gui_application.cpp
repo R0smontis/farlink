@@ -8334,7 +8334,7 @@ void GuiApplication::GalleryAction(const std::string& action,
       return;
     {
       std::lock_guard lock(props->gallery_frame_mutex_);
-      if (!props->gallery_rgba_ ||
+      if (props->gallery_rgba_.empty() ||
           std::chrono::steady_clock::now() - props->gallery_frame_at_ > 5s)
         return;
     }
@@ -9105,17 +9105,18 @@ void GuiApplication::SyncGallery() {
       preview_ids.insert(id);
       const auto viewport = ui_->gallery_focus == id
           ? gallery_viewport : gallery_preview_viewport;
-      props->gallery_preview_width_ =
-          std::max({320, viewport.width, viewport.height});
+      props->gallery_preview_width_.store(
+          std::max({320, viewport.width, viewport.height}),
+          std::memory_order_release);
       std::lock_guard lock(props->gallery_frame_mutex_);
-      if (props->gallery_rgba_) {
+      if (!props->gallery_rgba_.empty()) {
         auto& cached = ui_->gallery_previews[id];
         if (cached.sequence != props->gallery_sequence_ ||
             cached.session.lock() != props) {
           slint::SharedPixelBuffer<slint::Rgba8Pixel> pixels(
               props->gallery_width_, props->gallery_height_);
-          std::memcpy(pixels.begin(), props->gallery_rgba_->data(),
-                      props->gallery_rgba_->size());
+          std::memcpy(pixels.begin(), props->gallery_rgba_.data(),
+                      props->gallery_rgba_.size());
           cached.image = slint::Image(std::move(pixels));
           cached.sequence = props->gallery_sequence_;
           cached.session = props;
@@ -9200,16 +9201,18 @@ void GuiApplication::SyncGallery() {
     for (const auto& [id, props] : remote_sessions_) {
       if (!props || props->closing_) continue;
       if (!preview_ids.count(id)) {
-        props->gallery_preview_width_ = 0;
+        props->gallery_preview_width_.store(0, std::memory_order_release);
         std::unique_lock conversion_lock(props->gallery_conversion_mutex_,
                                          std::try_to_lock);
         if (conversion_lock.owns_lock()) {
           std::vector<unsigned char>().swap(props->gallery_nv12_);
           std::vector<unsigned char>().swap(props->gallery_scaled_);
-          std::vector<unsigned char>().swap(props->gallery_scratch_);
+          std::vector<unsigned char>().swap(props->gallery_rgba_back_);
         }
         std::lock_guard frame_lock(props->gallery_frame_mutex_);
-        props->gallery_rgba_.reset();
+        std::vector<unsigned char>().swap(props->gallery_rgba_);
+        props->gallery_width_ = 0;
+        props->gallery_height_ = 0;
       }
       if (props->preview_subscription_supported_ &&
           props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {

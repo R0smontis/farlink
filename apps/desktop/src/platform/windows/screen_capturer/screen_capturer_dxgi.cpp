@@ -262,6 +262,35 @@ bool ScreenCapturerDxgi::EnumerateDisplays() {
   return changed;
 }
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)
+namespace {
+bool SupportsD3D11VideoProcessorNv12(ID3D11Device* device, UINT width,
+                                     UINT height) {
+  if (!device) return false;
+  Microsoft::WRL::ComPtr<ID3D11VideoDevice> video;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&video)))) return false;
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+  content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  content.InputWidth = width > 0 ? width : 1920;
+  content.InputHeight = height > 0 ? height : 1080;
+  content.OutputWidth = content.InputWidth;
+  content.OutputHeight = content.InputHeight;
+  content.InputFrameRate = content.OutputFrameRate = {60, 1};
+  content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
+  UINT input_flags = 0, output_flags = 0;
+  return SUCCEEDED(
+             video->CreateVideoProcessorEnumerator(&content, &enumerator)) &&
+         SUCCEEDED(enumerator->CheckVideoProcessorFormat(
+             DXGI_FORMAT_B8G8R8A8_UNORM, &input_flags)) &&
+         (input_flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) != 0 &&
+         SUCCEEDED(enumerator->CheckVideoProcessorFormat(DXGI_FORMAT_NV12,
+                                                         &output_flags)) &&
+         (output_flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT) != 0;
+}
+}  // namespace
+#endif
+
 bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   SharedDxgiCursorState().Reset();
   if (monitor_index < 0 || monitor_index >= (int)outputs_.size() ||
@@ -361,18 +390,23 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
         "DXGI: HDR output captured as 8-bit BGRA; the FP16 desktop is "
         "unavailable and highlights will clip");
   }
-  // MiniRTC's encoder factory now builds NvidiaVideoEncoder on every Windows
-  // x64 target, including USE_CUDA=0, because that backend consumes shared
-  // D3D11 NV12 textures without CUDA. Keep the capture-side texture path on
-  // the same platform capability. The NVIDIA vendor check and
-  // DxgiNv12Frame::Init's keyed-mutex shared-handle check still decide
-  // whether a frame actually stays on the GPU; otherwise Convert() returns
-  // null and the CPU compositor remains in use.
+  // Enable GPU BGRA->NV12 conversion (and GPU scaling / 1.5 Bpp NV12 readback)
+  // on every hardware D3D11 adapter whose VideoProcessor supports BGRA->NV12
+  // (NVIDIA, AMD, Intel; skip Microsoft WARP software adapter 0x1414).
+  // DxgiNv12Frames::Init and DxgiNv12Frame::Init still verify keyed-mutex
+  // shared handles at runtime and fall back cleanly to CPU composition if
+  // unsupported by the driver.
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)
-  if (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED) {
+  if (!fp16_desktop &&
+      (rotation_ == DXGI_MODE_ROTATION_IDENTITY ||
+       rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED)) {
     DXGI_ADAPTER_DESC adapter{};
-    if (SUCCEEDED(output_adapter->GetDesc(&adapter)) && adapter.VendorId == 0x10DE)
+    if (SUCCEEDED(output_adapter->GetDesc(&adapter)) &&
+        adapter.VendorId != 0x1414 &&
+        SupportsD3D11VideoProcessorNv12(d3d_device_.Get(), desc.ModeDesc.Width,
+                                        desc.ModeDesc.Height)) {
       gpu_frames_ = std::make_unique<DxgiNv12Frames>(d3d_device_.Get());
+    }
   }
 #endif
   DXGI_ADAPTER_DESC adapter_desc{};

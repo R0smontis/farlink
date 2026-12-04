@@ -62,6 +62,7 @@ int WgcSessionImpl::Pause() {
   std::lock_guard locker(lock_);
 
   is_paused_ = true;
+  has_delivered_frame_ = false;
 
   if (!is_initialized_) {
     LOG_ERROR("AE_NEED_INIT");
@@ -74,6 +75,7 @@ int WgcSessionImpl::Resume() {
   std::lock_guard locker(lock_);
 
   is_paused_ = false;
+  has_delivered_frame_ = false;
 
   if (!is_initialized_) {
     LOG_ERROR("AE_NEED_INIT");
@@ -134,10 +136,10 @@ auto WgcSessionImpl::CreateCaptureItemForMonitor(HMONITOR hmonitor) {
   return item;
 }
 
-HRESULT WgcSessionImpl::CreateMappedTexture(ID3D11Texture2D* src_texture,
-                                            DXGI_FORMAT format,
-                                            unsigned int width,
-                                            unsigned int height) {
+HRESULT WgcSessionImpl::CreateMappedTexture(
+    ID3D11Texture2D* src_texture, DXGI_FORMAT format,
+    winrt::com_ptr<ID3D11Texture2D>& out_texture, unsigned int width,
+    unsigned int height) {
   if (!src_texture || !d3d11_device_) return E_INVALIDARG;
   D3D11_TEXTURE2D_DESC src_desc{};
   src_texture->GetDesc(&src_desc);
@@ -152,8 +154,7 @@ HRESULT WgcSessionImpl::CreateMappedTexture(ID3D11Texture2D* src_texture,
   map_desc.BindFlags = 0;
   map_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   map_desc.MiscFlags = 0;
-  return d3d11_device_->CreateTexture2D(&map_desc, nullptr,
-                                        d3d11_texture_mapped_.put());
+  return d3d11_device_->CreateTexture2D(&map_desc, nullptr, out_texture.put());
 }
 
 bool WgcSessionImpl::EnsureHdrNormalizerLocked() {
@@ -335,7 +336,7 @@ void WgcSessionImpl::StopLocked() {
     capture_framepool_ = nullptr;
   }
 
-  d3d11_texture_mapped_ = nullptr;
+  ResetMappedTexturesLocked();
 }
 
 void WgcSessionImpl::OnFrame(
@@ -354,7 +355,7 @@ void WgcSessionImpl::OnFrame(
     if (RefreshFrameColorLocked()) {
       // The current surface belongs to the retired pool format.
       frame.Close();
-      d3d11_texture_mapped_ = nullptr;
+      ResetMappedTexturesLocked();
       capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_, 2,
                                   frame_size);
       capture_frame_size_ = frame_size;
@@ -366,7 +367,7 @@ void WgcSessionImpl::OnFrame(
       // ContentSize already describes the new content, while this surface
       // still belongs to the old pool. Retire it before mapping any pixels.
       frame.Close();
-      d3d11_texture_mapped_ = nullptr;
+      ResetMappedTexturesLocked();
       capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_, 2,
                                   frame_size);
       capture_frame_size_ = frame_size;
@@ -384,6 +385,20 @@ void WgcSessionImpl::OnFrame(
       return;
     }
 
+    // Drop excess high-refresh-rate frames (e.g. 144/240Hz -> 30/60fps) BEFORE
+    // HDR shader normalization, CopyResource, Map, and CPU ARGB->NV12. Allow
+    // 15% cadence jitter so a 60Hz monitor at target 60fps never halves to 30.
+    const int max_fps = max_fps_.load(std::memory_order_relaxed);
+    const auto now = std::chrono::steady_clock::now();
+    if (max_fps > 0 && has_delivered_frame_) {
+      const auto min_interval =
+          std::chrono::nanoseconds(850'000'000LL / max_fps);
+      if (now - last_delivered_frame_at_ < min_interval) {
+        frame.Close();
+        return;
+      }
+    }
+
     ID3D11Texture2D* content = frame_captured.get();
     if (fp16_frame) {
       if (!EnsureHdrNormalizerLocked()) {
@@ -395,7 +410,7 @@ void WgcSessionImpl::OnFrame(
         frame_pixel_format_ =
             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
                 B8G8R8A8UIntNormalized;
-        d3d11_texture_mapped_ = nullptr;
+        ResetMappedTexturesLocked();
         frame.Close();
         capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_,
                                     2, frame_size);
@@ -413,7 +428,7 @@ void WgcSessionImpl::OnFrame(
         frame_pixel_format_ =
             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
                 B8G8R8A8UIntNormalized;
-        d3d11_texture_mapped_ = nullptr;
+        ResetMappedTexturesLocked();
         frame.Close();
         capture_framepool_.Recreate(d3d11_direct_device_, frame_pixel_format_,
                                     2, frame_size);
@@ -422,9 +437,11 @@ void WgcSessionImpl::OnFrame(
       }
     }
 
-    if (!d3d11_texture_mapped_) {
+    auto& staging = d3d11_texture_mapped_[staging_slot_index_];
+    staging_slot_index_ = (staging_slot_index_ + 1) % kStagingSlotCount;
+    if (!staging) {
       HRESULT tex_hr = CreateMappedTexture(
-          content, DXGI_FORMAT_B8G8R8A8_UNORM,
+          content, DXGI_FORMAT_B8G8R8A8_UNORM, staging,
           static_cast<unsigned int>(frame_size.Width),
           static_cast<unsigned int>(frame_size.Height));
       if (FAILED(tex_hr)) {
@@ -433,11 +450,11 @@ void WgcSessionImpl::OnFrame(
       }
     }
 
-    d3d11_device_context_->CopyResource(d3d11_texture_mapped_.get(), content);
+    d3d11_device_context_->CopyResource(staging.get(), content);
 
     D3D11_MAPPED_SUBRESOURCE map_result;
     HRESULT hr = d3d11_device_context_->Map(
-        d3d11_texture_mapped_.get(), 0, D3D11_MAP_READ,
+        staging.get(), 0, D3D11_MAP_READ,
         0 /*coz we use CreateFreeThreaded, so we cant use flags
              D3D11_MAP_FLAG_DO_NOT_WAIT*/
         ,
@@ -446,13 +463,15 @@ void WgcSessionImpl::OnFrame(
       ReportFrameFailure(hr);
       return;
     }
+    last_delivered_frame_at_ = now;
+    has_delivered_frame_ = true;
 
     {
       struct UnmapOnExit {
         ID3D11DeviceContext* context;
         ID3D11Texture2D* texture;
         ~UnmapOnExit() { context->Unmap(texture, 0); }
-      } unmap{d3d11_device_context_.get(), d3d11_texture_mapped_.get()};
+      } unmap{d3d11_device_context_.get(), staging.get()};
       // copy data from map_result.pData
       if (map_result.pData && observer_) {
         CURSORINFO cursor{};
@@ -519,7 +538,7 @@ void WgcSessionImpl::OnClosed(
 int WgcSessionImpl::InitializeLocked() {
   if (is_initialized_) return 0;
 
-  d3d11_texture_mapped_ = nullptr;
+  ResetMappedTexturesLocked();
   d3d11_device_context_ = nullptr;
   d3d11_direct_device_ = nullptr;
   capture_frame_size_ = {};
@@ -568,7 +587,7 @@ void WgcSessionImpl::CleanUpLocked() {
 
   scrgb_normalizer_.reset();
   capture_item_ = nullptr;
-  d3d11_texture_mapped_ = nullptr;
+  ResetMappedTexturesLocked();
   d3d11_device_context_ = nullptr;
   d3d11_device_ = nullptr;
   d3d11_direct_device_ = nullptr;

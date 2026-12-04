@@ -352,6 +352,13 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   int initial_monitor_index_ = 0;
   int current_monitor_index_ = 0;
   std::string current_stream_id_;
+  // Stream identity committed to the live SCStream; updated only when a new
+  // stream starts or an async reconfigure/switch finishes so frames still
+  // arriving from the previous display are never tagged with the new stream id.
+  int active_monitor_index_ = 0;
+  std::string active_stream_id_;
+  int pending_monitor_index_ = 0;
+  std::string pending_stream_id_;
 };
 
 static std::string NSStringToUtf8(NSString *value) {
@@ -564,6 +571,10 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   current_monitor_index_ = initial_monitor_index_;
   current_display_ = display_id_map_[current_monitor_index_];
   current_stream_id_ = MakeDisplayStreamId(current_monitor_index_);
+  active_monitor_index_ = current_monitor_index_;
+  active_stream_id_ = current_stream_id_;
+  pending_monitor_index_ = current_monitor_index_;
+  pending_stream_id_ = current_stream_id_;
   return 0;
 }
 
@@ -630,6 +641,10 @@ int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
     current_monitor_index_ = monitor_index;
     current_display_ = display_it->second;
     current_stream_id_ = MakeDisplayStreamId(monitor_index);
+    if (!capture_requested_ || stream_ == nil) {
+      active_monitor_index_ = current_monitor_index_;
+      active_stream_id_ = current_stream_id_;
+    }
     should_reconfigure = capture_requested_;
   }
   if (should_reconfigure) {
@@ -657,6 +672,10 @@ int ScreenCapturerSckImpl::ResetToInitialMonitor() {
     current_monitor_index_ = target;
     current_display_ = target_display;
     current_stream_id_ = MakeDisplayStreamId(target);
+    if (!capture_requested_ || stream_ == nil) {
+      active_monitor_index_ = current_monitor_index_;
+      active_stream_id_ = current_stream_id_;
+    }
     should_reconfigure = capture_requested_ && stream_ != nil;
   }
 
@@ -685,6 +704,8 @@ int ScreenCapturerSckImpl::Destroy() {
     std::lock_guard<std::mutex> lock(lock_);
     current_display_ = 0;
     current_stream_id_.clear();
+    active_stream_id_.clear();
+    pending_stream_id_.clear();
     _on_data = nullptr;
     helper_to_release = helper_;
     helper_ = nil;
@@ -801,8 +822,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       current_monitor_index_ = logical_index;
       current_display_ = new_display;
       current_stream_id_ = stable_stream_id;
+      pending_monitor_index_ = logical_index;
+      pending_stream_id_ = stable_stream_id;
       display_id_map_[logical_index] = new_display;
-
       CGRect bounds = CGDisplayBounds(new_display);
       auto& info = display_info_list_[logical_index];
       info.handle = (void *)(uintptr_t)new_display;
@@ -977,6 +999,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
                             complete:privacy_filter_complete configuration:config error:error];
     };
 
+    active_monitor_index_ = pending_monitor_index_;
+    active_stream_id_ = pending_stream_id_;
     [stream_ startCaptureWithCompletionHandler:handler];
   }
 }
@@ -1010,6 +1034,8 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       stream_running_ = true;
       if (!received_frame_) stream_started_at_ = Clock::now();
       applied_configuration_ = configuration;
+      active_monitor_index_ = pending_monitor_index_;
+      active_stream_id_ = pending_stream_id_;
       if (privacy_) privacy_->CaptureChanged(true);
       if (complete && !refresh && generation == configuration_generation_)
         AcknowledgeMacPrivacyCapture(revision);
@@ -1176,9 +1202,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     if (!_on_data || !capture_requested_ || source != stream_) {
       return;
     }
-    stream_id = ResolveDisplayStreamId(current_stream_id_.c_str(),
+    stream_id = ResolveDisplayStreamId(active_stream_id_.c_str(),
                                        display_info_list_.size(),
-                                       current_monitor_index_);
+                                       active_monitor_index_);
     if (stream_id.empty()) {
       if (!invalid_stream_id_logged_) {
         LOG_ERROR("Dropping macOS frames without a registered stream id, "

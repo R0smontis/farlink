@@ -3,6 +3,10 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <atomic>
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <vector>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -74,56 +78,175 @@ struct StreamReply {
 };
 struct AudioCallbackState {
   std::mutex mutex;
+  std::condition_variable callback_done_cv;
   crossdesk::SpeakerCapturer::speaker_data_cb callback;
   std::atomic<bool> running{false};
-  // ScreenCaptureKit callbacks do not align to the encoder's fixed 10 ms
-  // stereo grid (1920 bytes), so PCM carries over between callbacks here
-  // instead of dropping the unaligned tail of every callback.
-  std::vector<uint8_t> frame_carry;
+  size_t active_callbacks = 0;
+  // ScreenCaptureKit delivers audio callbacks on a single serial dispatch
+  // queue, so this preallocated stereo s16 carry buffer is owned by that queue
+  // whenever active_callbacks > 0 (no mutex held during conversion/fan-out).
+  std::vector<short> frame_carry;
+  AudioCallbackState() { frame_carry.reserve(4096); }
 };
 
-// Normalize interleaved s16 of any channel count to stereo interleaved:
-// stereo passes through unchanged, mono duplicates into both channels, and
-// wider layouts fold the extra channels into the first two at reduced gain
-// so nothing clips. Output frame count equals input frames per channel.
-inline std::vector<short> NormalizeToStereo(const short* input, int samples,
-                                            int channels) {
-  std::vector<short> out;
-  if (!input || samples <= 0 || channels <= 0) return out;
-  const int frames = samples / channels;
-  if (channels == 2) {
-    out.assign(input, input + samples);
-    return out;
-  }
-  out.resize(frames * 2);
-  if (channels == 1) {
-    for (int i = 0; i < frames; ++i) {
-      out[2 * i] = input[i];
-      out[2 * i + 1] = input[i];
+inline short FloatToS16(float v) {
+  if (v > 1.0f) v = 1.0f;
+  if (v < -1.0f) v = -1.0f;
+  return static_cast<short>(v * 32767.0f);
+}
+
+inline short ClampS16(int32_t v) {
+  if (v > 32767) return 32767;
+  if (v < -32768) return -32768;
+  return static_cast<short>(v);
+}
+
+// Append audio frames from an AudioBufferList (planar or interleaved, float32
+// or s16, arbitrary channel count) directly into stereo-interleaved s16 PCM in
+// a single pass with zero intermediate heap allocations.
+inline void AppendStereoPcm16(const AudioBufferList* abl,
+                              const AudioStreamBasicDescription& asbd,
+                              std::vector<short>& out) {
+  if (!abl || abl->mNumberBuffers == 0 || asbd.mChannelsPerFrame == 0) return;
+  const bool is_float = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+  if (!is_float && asbd.mBitsPerChannel != 16) return;
+  const size_t sample_bytes = is_float ? sizeof(float) : sizeof(short);
+  const int channels = static_cast<int>(asbd.mChannelsPerFrame);
+  const bool is_planar =
+      (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 ||
+      abl->mNumberBuffers > 1;
+
+  if (is_planar) {
+    const int num_ch =
+        std::min<int>(channels, static_cast<int>(abl->mNumberBuffers));
+    if (num_ch <= 0) return;
+    size_t frames = abl->mBuffers[0].mDataByteSize / sample_bytes;
+    for (int c = 0; c < num_ch; ++c) {
+      if (!abl->mBuffers[c].mData) return;
+      frames = std::min(frames,
+                        abl->mBuffers[c].mDataByteSize / sample_bytes);
     }
-    return out;
-  }
-  // >2 channels: fold extra channels into L/R at 1/4 gain each so the sum
-  // cannot clip beyond the original peak.
-  for (int i = 0; i < frames; ++i) {
-    int32_t left = input[i * channels];
-    int32_t right = input[i * channels + 1];
-    for (int c = 2; c < channels; ++c) {
-      const int32_t extra = input[i * channels + c] / 4;
-      if (c % 2 == 0) {
-        left += extra;
+    if (frames == 0) return;
+    const size_t base = out.size();
+    out.resize(base + frames * 2);
+    short* dst = out.data() + base;
+    if (is_float) {
+      const auto* ch0 = static_cast<const float*>(abl->mBuffers[0].mData);
+      if (num_ch == 1) {
+        for (size_t i = 0; i < frames; ++i) {
+          const short s = FloatToS16(ch0[i]);
+          dst[2 * i] = s;
+          dst[2 * i + 1] = s;
+        }
+      } else if (num_ch == 2) {
+        const auto* ch1 = static_cast<const float*>(abl->mBuffers[1].mData);
+        for (size_t i = 0; i < frames; ++i) {
+          dst[2 * i] = FloatToS16(ch0[i]);
+          dst[2 * i + 1] = FloatToS16(ch1[i]);
+        }
       } else {
-        right += extra;
+        const auto* ch1 = static_cast<const float*>(abl->mBuffers[1].mData);
+        for (size_t i = 0; i < frames; ++i) {
+          int32_t left = FloatToS16(ch0[i]);
+          int32_t right = FloatToS16(ch1[i]);
+          for (int c = 2; c < num_ch; ++c) {
+            const auto* chc = static_cast<const float*>(abl->mBuffers[c].mData);
+            const int32_t extra = static_cast<int32_t>(FloatToS16(chc[i])) / 4;
+            if (c % 2 == 0) left += extra;
+            else right += extra;
+          }
+          dst[2 * i] = ClampS16(left);
+          dst[2 * i + 1] = ClampS16(right);
+        }
+      }
+    } else {
+      const auto* ch0 = static_cast<const short*>(abl->mBuffers[0].mData);
+      if (num_ch == 1) {
+        for (size_t i = 0; i < frames; ++i) {
+          dst[2 * i] = ch0[i];
+          dst[2 * i + 1] = ch0[i];
+        }
+      } else if (num_ch == 2) {
+        const auto* ch1 = static_cast<const short*>(abl->mBuffers[1].mData);
+        for (size_t i = 0; i < frames; ++i) {
+          dst[2 * i] = ch0[i];
+          dst[2 * i + 1] = ch1[i];
+        }
+      } else {
+        const auto* ch1 = static_cast<const short*>(abl->mBuffers[1].mData);
+        for (size_t i = 0; i < frames; ++i) {
+          int32_t left = ch0[i];
+          int32_t right = ch1[i];
+          for (int c = 2; c < num_ch; ++c) {
+            const auto* chc = static_cast<const short*>(abl->mBuffers[c].mData);
+            const int32_t extra = static_cast<int32_t>(chc[i]) / 4;
+            if (c % 2 == 0) left += extra;
+            else right += extra;
+          }
+          dst[2 * i] = ClampS16(left);
+          dst[2 * i + 1] = ClampS16(right);
+        }
       }
     }
-    if (left > 32767) left = 32767;
-    if (left < -32768) left = -32768;
-    if (right > 32767) right = 32767;
-    if (right < -32768) right = -32768;
-    out[2 * i] = (short)left;
-    out[2 * i + 1] = (short)right;
+    return;
   }
-  return out;
+
+  // Interleaved single AudioBuffer.
+  if (!abl->mBuffers[0].mData) return;
+  const size_t frame_bytes = sample_bytes * static_cast<size_t>(channels);
+  const size_t frames = abl->mBuffers[0].mDataByteSize / frame_bytes;
+  if (frames == 0) return;
+  const size_t base = out.size();
+  out.resize(base + frames * 2);
+  short* dst = out.data() + base;
+  if (is_float) {
+    const auto* src = static_cast<const float*>(abl->mBuffers[0].mData);
+    if (channels == 2) {
+      const size_t total = frames * 2;
+      for (size_t i = 0; i < total; ++i) dst[i] = FloatToS16(src[i]);
+    } else if (channels == 1) {
+      for (size_t i = 0; i < frames; ++i) {
+        const short s = FloatToS16(src[i]);
+        dst[2 * i] = s;
+        dst[2 * i + 1] = s;
+      }
+    } else {
+      for (size_t i = 0; i < frames; ++i) {
+        int32_t left = FloatToS16(src[i * channels]);
+        int32_t right = FloatToS16(src[i * channels + 1]);
+        for (int c = 2; c < channels; ++c) {
+          const int32_t extra =
+              static_cast<int32_t>(FloatToS16(src[i * channels + c])) / 4;
+          if (c % 2 == 0) left += extra;
+          else right += extra;
+        }
+        dst[2 * i] = ClampS16(left);
+        dst[2 * i + 1] = ClampS16(right);
+      }
+    }
+  } else {
+    const auto* src = static_cast<const short*>(abl->mBuffers[0].mData);
+    if (channels == 2) {
+      std::memcpy(dst, src, frames * 2 * sizeof(short));
+    } else if (channels == 1) {
+      for (size_t i = 0; i < frames; ++i) {
+        dst[2 * i] = src[i];
+        dst[2 * i + 1] = src[i];
+      }
+    } else {
+      for (size_t i = 0; i < frames; ++i) {
+        int32_t left = src[i * channels];
+        int32_t right = src[i * channels + 1];
+        for (int c = 2; c < channels; ++c) {
+          const int32_t extra = static_cast<int32_t>(src[i * channels + c]) / 4;
+          if (c % 2 == 0) left += extra;
+          else right += extra;
+        }
+        dst[2 * i] = ClampS16(left);
+        dst[2 * i + 1] = ClampS16(right);
+      }
+    }
+  }
 }
 }  // namespace
 
@@ -151,73 +274,87 @@ inline std::vector<short> NormalizeToStereo(const short* input, int samples,
                    ofType:(SCStreamOutputType)type {
   if (type != SCStreamOutputTypeAudio) return;
   const auto state = state_;
-  std::lock_guard<std::mutex> lock(state->mutex);
-  if (!state->callback || !state->running) return;
-
-  CMBlockBufferRef blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer);
-  if (!blockBuffer) {
-    return;
+  crossdesk::SpeakerCapturer::speaker_data_cb callback;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->callback || !state->running.load(std::memory_order_acquire)) {
+      return;
+    }
+    callback = state->callback;
+    ++state->active_callbacks;
   }
+  struct ActiveGuard {
+    std::shared_ptr<AudioCallbackState> s;
+    ~ActiveGuard() {
+      std::lock_guard<std::mutex> lock(s->mutex);
+      if (s->active_callbacks > 0 && --s->active_callbacks == 0) {
+        s->callback_done_cv.notify_all();
+      }
+    }
+  } active_guard{state};
 
-  size_t length = CMBlockBufferGetDataLength(blockBuffer);
-  char* dataPtr = NULL;
-  OSStatus dataStatus = CMBlockBufferGetDataPointer(blockBuffer, 0, NULL, NULL, &dataPtr);
-  if (dataStatus != noErr || dataPtr == nullptr || length == 0) {
-    return;
-  }
-
-  CMAudioFormatDescriptionRef formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
-  if (!formatDesc) {
-    return;
-  }
-
+  CMAudioFormatDescriptionRef formatDesc =
+      CMSampleBufferGetFormatDescription(sampleBuffer);
+  if (!formatDesc) return;
   const AudioStreamBasicDescription* asbd =
       CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc);
-  if (!asbd || asbd->mChannelsPerFrame == 0) {
+  if (!asbd || asbd->mChannelsPerFrame == 0) return;
+
+  constexpr size_t kStackBuffers = 8;
+  constexpr size_t kStackAblBytes =
+      offsetof(AudioBufferList, mBuffers) + kStackBuffers * sizeof(AudioBuffer);
+  alignas(AudioBufferList) uint8_t stack_abl[kStackAblBytes];
+  std::vector<uint8_t> heap_abl;
+  AudioBufferList* abl = reinterpret_cast<AudioBufferList*>(stack_abl);
+  size_t abl_size_needed = 0;
+  CMBlockBufferRef retained_block = nullptr;
+  OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer, &abl_size_needed, abl, kStackAblBytes, kCFAllocatorDefault,
+      kCFAllocatorDefault,
+      kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained_block);
+  if (status == kCMSampleBufferError_ArrayTooSmall &&
+      abl_size_needed > kStackAblBytes) {
+    heap_abl.resize(abl_size_needed);
+    abl = reinterpret_cast<AudioBufferList*>(heap_abl.data());
+    status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, &abl_size_needed, abl, heap_abl.size(),
+        kCFAllocatorDefault, kCFAllocatorDefault,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &retained_block);
+  }
+  if (status != noErr) {
+    if (retained_block) CFRelease(retained_block);
     return;
   }
-
-  if (state->callback) {
-    // Convert whatever the system delivers into stereo-interleaved s16.
-    // ScreenCaptureKit is asked for 2 channels, so channelCount is 2 in the
-    // common case; a mono or >2ch source is normalized to stereo here
-    // (mono duplicated, extra channels folded into the first two) so the
-    // downstream contract never depends on the source device.
-    std::vector<short> out_pcm16;
-    const int channels = asbd->mChannelsPerFrame;
-    if (asbd->mFormatFlags & kAudioFormatFlagIsFloat) {
-      const int samples = (int)(length / sizeof(float));
-      const float* floatData = (const float*)dataPtr;
-      std::vector<short> pcm16(samples);
-      for (int i = 0; i < samples; ++i) {
-        float v = floatData[i];
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
-        pcm16[i] = (short)(v * 32767.0f);
-      }
-      out_pcm16 = NormalizeToStereo(pcm16.data(), samples, channels);
-    } else if (asbd->mBitsPerChannel == 16) {
-      const int samples = (int)(length / 2);
-      out_pcm16 = NormalizeToStereo((const short*)dataPtr, samples, channels);
+  struct BlockReleaseGuard {
+    CMBlockBufferRef ref;
+    ~BlockReleaseGuard() {
+      if (ref) CFRelease(ref);
     }
+  } block_guard{retained_block};
 
-    // 10 ms stereo frames: 480 samples x 2 channels x 2 bytes = 1920 bytes.
-    // PCM carries across callbacks so every captured sample is emitted
-    // exactly once even when the delivery sizes do not align to the grid.
-    const size_t frame_bytes = 1920;
-    auto& carry = state->frame_carry;
-    const uint8_t* pcm_bytes = reinterpret_cast<const uint8_t*>(out_pcm16.data());
-    carry.insert(carry.end(), pcm_bytes,
-                 pcm_bytes + out_pcm16.size() * sizeof(short));
-    size_t consumed = 0;
-    while (carry.size() - consumed >= frame_bytes) {
-      if (!state->callback) {
-        return;
-      }
-      state->callback(carry.data() + consumed, frame_bytes, "audio");
-      consumed += frame_bytes;
+  auto& carry = state->frame_carry;
+  AppendStereoPcm16(abl, *asbd, carry);
+
+  // 10 ms stereo frames: 480 frames x 2 channels = 960 shorts = 1920 bytes.
+  // Fan-out executes outside state->mutex so Stop() never blocks behind
+  // capture locking while still draining active_callbacks before returning.
+  constexpr size_t kFrameSamples = 480 * 2;
+  constexpr size_t kFrameBytes = kFrameSamples * sizeof(short);
+  size_t read_pos = 0;
+  while (carry.size() - read_pos >= kFrameSamples) {
+    if (!state->running.load(std::memory_order_acquire)) break;
+    callback(reinterpret_cast<unsigned char*>(carry.data() + read_pos),
+             kFrameBytes, "audio");
+    read_pos += kFrameSamples;
+  }
+  if (read_pos > 0) {
+    const size_t remaining = carry.size() - read_pos;
+    if (remaining > 0) {
+      std::memmove(carry.data(), carry.data() + read_pos,
+                   remaining * sizeof(short));
     }
-    carry.erase(carry.begin(), carry.begin() + consumed);
+    carry.resize(remaining);
   }
 }
 @end
@@ -341,9 +478,11 @@ int SpeakerCapturerMacosx::Start() {
 int SpeakerCapturerMacosx::Stop() {
   @autoreleasepool {
     if (auto state = std::exchange(impl_->state, {})) {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->running = false;
+      std::unique_lock<std::mutex> lock(state->mutex);
+      state->running.store(false, std::memory_order_release);
       state->callback = nullptr;
+      state->callback_done_cv.wait(
+          lock, [&] { return state->active_callbacks == 0; });
     }
     SCStream* stream = impl_->stream;
     impl_->stream = nil;

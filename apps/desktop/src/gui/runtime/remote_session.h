@@ -141,7 +141,7 @@ struct RemoteSession {
   std::atomic<bool> audio_allowed_{false};
   std::atomic<int> gallery_preview_width_{0};
   std::mutex gallery_frame_mutex_;
-  std::shared_ptr<std::vector<unsigned char>> gallery_rgba_;
+  std::vector<unsigned char> gallery_rgba_;
   int gallery_width_ = 0, gallery_height_ = 0;
   uint64_t gallery_sequence_ = 0;
   std::chrono::steady_clock::time_point gallery_frame_at_{};
@@ -151,8 +151,8 @@ struct RemoteSession {
       std::make_shared<VideoLatencyStats>();
   // Decoder-thread scratch memory, never shared with the UI.
   std::mutex gallery_conversion_mutex_;
-  std::vector<unsigned char> gallery_nv12_, gallery_scaled_, gallery_scratch_;
-  std::shared_ptr<std::vector<unsigned char>> gallery_rgba_back_;
+  std::vector<unsigned char> gallery_nv12_, gallery_scaled_;
+  std::vector<unsigned char> gallery_rgba_back_;
   std::shared_ptr<lan::Session> lan_session_;
   MiniRtcParams params_;
   bool true_color_444_ = false;  // UI-thread intent, not the negotiated wire format.

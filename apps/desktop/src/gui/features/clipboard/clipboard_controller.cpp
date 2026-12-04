@@ -44,6 +44,9 @@ void ClipboardController::Initialize() {
   last_files_ = Clipboard::GetFiles().value_or(std::vector<std::string>{});
   last_files_change_ = Clipboard::ChangeCount();
 #endif
+  last_image_hash_ = 0;
+  last_image_change_ = 0;
+  has_last_image_change_ = false;
   local_files_ = false;
   deferred_file_session_.reset();
 
@@ -246,6 +249,8 @@ bool ClipboardController::CopyPrivateText(const char* text, void* native_window)
   last_text_.clear();
   deferred_local_session_.reset();
   last_image_hash_ = 0;
+  last_image_change_ = 0;
+  has_last_image_change_ = false;
   ++clipboard_revision_;
   return true;
 }
@@ -330,6 +335,8 @@ void ClipboardController::ApplyPendingWrite() {
   ++clipboard_revision_;
   // Remote text displaces the image baseline exactly like a local text copy.
   last_image_hash_ = 0;
+  last_image_change_ = 0;
+  has_last_image_change_ = false;
   last_files_.clear(); local_files_ = false;
   deferred_file_session_.reset();
   SendLocalFiles(true);
@@ -361,6 +368,8 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
       last_files_ = std::move(files); last_text_.clear(); local_files_ = true;
       // A file copy displaces the image baseline exactly like a text copy.
       last_image_hash_ = 0;
+      last_image_change_ = 0;
+      has_last_image_change_ = false;
     }
     SendLocalFiles(changed);
     return;
@@ -371,8 +380,16 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   // only when the platform backend says so (macOS type ordering; Windows /
   // Linux require the absence of text). Text falls through below.
   if (Clipboard::HasImage()) {
+    const uint64_t change = Clipboard::ChangeCount();
+    if (change != 0 && has_last_image_change_ && change == last_image_change_) {
+      return;
+    }
     const auto image = Clipboard::GetImagePng();
     if (!image) return;
+    if (change != 0) {
+      last_image_change_ = change;
+      has_last_image_change_ = true;
+    }
     const uint64_t hash = clipboard_image::HashPng(*image);
     const bool changed = hash != last_image_hash_;
     if (changed && Clipboard::IsEchoOfRemoteImage(hash)) {
@@ -397,7 +414,11 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   }
   // The clipboard no longer holds an image; reset the dedupe baseline so
   // copying the same image again later re-sends it.
-  if (last_image_hash_) last_image_hash_ = 0;
+  if (last_image_hash_ || has_last_image_change_) {
+    last_image_hash_ = 0;
+    last_image_change_ = 0;
+    has_last_image_change_ = false;
+  }
 #endif
   if (!last_files_.empty()) {
     ++clipboard_revision_;
@@ -435,6 +456,8 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   // A text copy displaces the image baseline: re-copying the same image
   // afterwards is a fresh user action and must re-send.
   last_image_hash_ = 0;
+  last_image_change_ = 0;
+  has_last_image_change_ = false;
   deferred_local_session_.reset();
   if (text.empty()) {
     return;

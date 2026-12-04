@@ -331,6 +331,7 @@ struct OpenGlVideoRenderer::Impl {
   bool pixel_unpack_buffer_available = false;
   bool unpack_subimage_available = false;
   bool cpu_upload_verified = false;
+  bool draw_verified = false;
   std::vector<unsigned char> cpu_fallback;
   std::string uploaded_stream;
   uint64_t uploaded_sequence = 0;
@@ -683,6 +684,7 @@ struct OpenGlVideoRenderer::Impl {
     cpu_texture_width = 0;
     cpu_texture_height = 0;
     cpu_upload_verified = false;
+    draw_verified = false;
     uploaded_stream.clear();
     uploaded_sequence = 0;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
@@ -1461,6 +1463,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
           uploaded_texture_width != source_width ||
           uploaded_texture_height != source_height;
       if (needs_upload_error_check) {
+        impl_->draw_verified = false;
         while (glGetError() != GL_NO_ERROR) {
         }
       }
@@ -1574,7 +1577,14 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     }
   }
 
-  while (glGetError() != GL_NO_ERROR) {
+  const std::array<int, 4> render_size{
+      source_width, source_height, video_width, video_height};
+  const bool check_draw_errors =
+      !impl_->draw_verified || !upload_succeeded ||
+      (has_video && impl_->logged_render_size != render_size);
+  if (check_draw_errors) {
+    while (glGetError() != GL_NO_ERROR) {
+    }
   }
   GLuint displayed_y_texture = impl_->y_texture;
   GLuint displayed_uv_texture = impl_->uv_texture;
@@ -1616,8 +1626,6 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       video_x, video_y, video_width, video_height,
       std::clamp(corner_radius_pixels, 0, std::min(target_width, target_height) / 2),
       has_video, downscaled);
-  const std::array<int, 4> render_size{
-      source_width, source_height, video_width, video_height};
   if (has_video && impl_->logged_render_size != render_size) {
     LOG_INFO("OpenGL video presentation: source={}x{}, display={}x{} physical "
              "pixels, filter={}", source_width, source_height, video_width,
@@ -1639,7 +1647,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     }
   }
 #endif
-  const GLenum draw_error = glGetError();
+  const GLenum draw_error = check_draw_errors ? glGetError() : GL_NO_ERROR;
   if (has_video && draw_error == GL_NO_ERROR)
     impl_->uploaded_timing.MarkSubmitted();
   RenderOutcome outcome{
@@ -1697,10 +1705,13 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   RestoreCapability(GL_DEPTH_TEST, depth_enabled);
   RestoreCapability(GL_SCISSOR_TEST, scissor_enabled);
   RestoreCapability(GL_STENCIL_TEST, stencil_enabled);
-  const GLenum restore_error = glGetError();
+  const GLenum restore_error = check_draw_errors ? glGetError() : GL_NO_ERROR;
   if (restore_error != GL_NO_ERROR) {
     LOG_WARN("OpenGL NV12 state restoration failed, error={}", restore_error);
     outcome.result = RenderResult::failed;
+  } else if (check_draw_errors && upload_succeeded && has_video &&
+             draw_error == GL_NO_ERROR) {
+    impl_->draw_verified = true;
   }
   if (outcome.result == RenderResult::failed) {
     // Keep the last decoded frame available for a CPU snapshot. GL resources

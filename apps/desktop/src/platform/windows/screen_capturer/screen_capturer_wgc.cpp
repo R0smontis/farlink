@@ -147,6 +147,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     sessions_.push_back(
         {std::make_unique<WgcSessionImpl>(i), false, false, false});
     sessions_.back().session_->RegisterObserver(this);
+    sessions_.back().session_->SetMaxFrameRate(fps_);
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
     if (error != 0) {
       LOG_ERROR("WGC: initialize session {} failed, ret={}", i, error);
