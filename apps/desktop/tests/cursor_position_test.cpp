@@ -40,10 +40,14 @@ int main() {
       crossdesk::VideoContentRect::Fit(1024, 768, 1600, 900).value(), 100);
   relative.Reset();
   const auto reentry = relative.Update({600, 300}, rect, 100);
+  local.Reset();
+  const auto after_reset = local.Update({320, 180}, {800, 600}, 100);
   return ok && Expect(normalized && normalized->x == 0.75f && normalized->y == 0.25f &&
                       !rect.Normalize(400, 20), "hotspot round-trip through letterboxing") &&
          Expect(next.x == hotspot.x + 5 && next.y == hotspot.y - 6,
                 "first absolute movement resumes at the host hotspot") &&
+         Expect(after_reset.x == 320 && after_reset.y == 180,
+                "PointerMotion::Reset clears stale offset so absolute input matches local cursor") &&
          Expect(entry.x == 0 && entry.y == 0 && drag.x == 0.1f && drag.y == 0.2f &&
                 resize.x == 0 && resize.y == 0 && reentry.x == 0 && reentry.y == 0,
                 "relative motion must not jump after entry, resize or leave") ? 0 : 1;

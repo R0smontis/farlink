@@ -100,6 +100,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_deskhub_resolution = false;
   info.supports_deskhub_fps15 = false;
   info.supports_deskhub_bandwidth = false;
+  info.supports_high_bitrate = false;
   info.supports_high_fps = false;
   info.supports_file_browser = false;
   info.supports_shell_file_drag = false;
@@ -307,6 +308,13 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
                                   {"preference", action.vs.preference},
                                   {"request_id", action.vs.request_id},
                                   {"accepted", action.vs.accepted}};
+      if (action.vs.adaptive_resolution ==
+          static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled)) {
+        object["video_settings"]["adaptive_resolution"] = false;
+      } else if (action.vs.adaptive_resolution ==
+                 static_cast<uint8_t>(VideoAdaptiveResolutionMode::kEnabled)) {
+        object["video_settings"]["adaptive_resolution"] = true;
+      }
       break;
     case ControlType::audio_capture:
       object["audio_capture"] = action.a;
@@ -381,6 +389,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_deskhub_resolution", action.i.supports_deskhub_resolution},
           {"supports_deskhub_fps15", action.i.supports_deskhub_fps15},
           {"supports_deskhub_bandwidth", action.i.supports_deskhub_bandwidth},
+          {"supports_high_bitrate", action.i.supports_high_bitrate},
           {"supports_high_fps", action.i.supports_high_fps},
           {"supports_file_browser", action.i.supports_file_browser},
           {"supports_shell_file_drag", action.i.supports_shell_file_drag},
@@ -552,7 +561,14 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         output.vs = {settings.at("quality").get<int>(),
                      settings.at("frame_rate").get<int>(),
-                     settings.at("preference").get<int>()};
+                     settings.at("preference").get<int>(), 0, false, 0};
+        if (const auto adaptive = settings.find("adaptive_resolution");
+            adaptive != settings.end()) {
+          if (!adaptive->is_boolean()) return false;
+          output.vs.adaptive_resolution = static_cast<uint8_t>(
+              adaptive->get<bool>() ? VideoAdaptiveResolutionMode::kEnabled
+                                    : VideoAdaptiveResolutionMode::kDisabled);
+        }
         if (!ValidVideoSettings(output.vs)) return false;
         const auto& request_id = settings.at("request_id");
         if (!request_id.is_number_integer() || request_id.get<int64_t>() < 0 ||
@@ -687,6 +703,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_deskhub_fps15", false);
         output.i.supports_deskhub_bandwidth =
             host_info_object.value("supports_deskhub_bandwidth", false);
+        output.i.supports_high_bitrate =
+            host_info_object.value("supports_high_bitrate", false);
         output.i.supports_high_fps =
             host_info_object.value("supports_high_fps", false);
         output.i.supports_file_browser =

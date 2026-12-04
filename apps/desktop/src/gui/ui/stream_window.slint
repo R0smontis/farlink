@@ -4,7 +4,7 @@ import { ScrollView, Slider, LineEdit } from "std-widgets.slint";
 import { SettingsSelect, SettingsToggleRow } from "settings_controls.slint";
 import { RemoteCursor, AdjustedPointer } from "remote_cursor.slint";
 import { EndpointPopup } from "detail_popup.slint";
-import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip } from "common.slint";
+import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ToggleSwitch, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip } from "common.slint";
 
 export struct FileTransferEntry {
     name: string,
@@ -512,7 +512,8 @@ export component StreamWindow inherits Window {
     }
     callback begin-settings-sync(bool);
     out property <bool> modal-visible: root.privacy-unlock-visible
-        || root.bitrate-editor-open || root.network-settings-open || root.settings-sync-open;
+        || root.bitrate-editor-open || root.custom-bitrate-open
+        || root.network-settings-open || root.settings-sync-open;
     callback dismiss-privacy-unlock;
     callback lock-privacy;
 
@@ -612,19 +613,22 @@ export component StreamWindow inherits Window {
     in-out property <float> audio-volume-percent: 100;
     callback change-audio-volume(int);
 
-    // Video settings: reference logic — Bitrate Tiers + Frame Rate + True Color.
-    // Legacy quality (Low/Med/High) and preference (fps/quality/balanced) UI are
-    // removed; the wire still carries High + Balanced while bitrate tiers govern bandwidth.
+    // Video settings: anchored quality presets + adaptive-resolution toggle +
+    // frame rate + bitrate cap + true color.
     in property <bool> video-settings-enabled: false;
     in property <bool> high-fps-supported: false;
     in property <int> display-max-frame-rate: 144;
     in property <string> video-settings-feedback: "";
     in-out property <int> video-quality-index: 2;
+    in-out property <int> video-quality-preset-index: 0;
+    in property <string> original-quality-label: "原画";
+    in-out property <bool> adaptive-resolution-enabled: false;
     in property <[int]> frame-rate-tiers;
     in-out property <int> frame-rate-index: 1;
     in-out property <int> adaptation-policy-index: 1;
     callback change-video-settings(int, int, int);
-
+    callback choose-video-quality-preset(int);
+    callback toggle-adaptive-resolution(bool);
     in property <bool> bitrate-cap-enabled: false;
     in property <[BitrateTierEntry]> bitrate-tiers: [
         { name: "自动（原画）", mbps: 0, label: "自动（原画）" },
@@ -645,7 +649,13 @@ export component StreamWindow inherits Window {
     private property <string> new-tier-name: "";
     private property <string> new-tier-mbps: "50";
     private property <string> tier-editor-error: "";
-
+    in-out property <bool> custom-bitrate-open: false;
+    in-out property <bool> custom-bitrate-enabled: false;
+    in-out property <int> custom-bitrate-mbps: 50;
+    in property <bool> high-bitrate-supported: true;
+    private property <string> custom-bitrate-draft-text: "50";
+    private property <string> custom-bitrate-error: "";
+    callback apply-custom-bitrate(bool, int);
     in property <bool> host-mute-supported: false;
     in-out property <bool> host-mute-enabled: false;
     callback toggle-host-mute(bool);
@@ -1004,6 +1014,9 @@ export component StreamWindow inherits Window {
         root.close-control-menus();
         root.cancel-remote-pointer();
         root.reset-pointer-handoff();
+        root.ball-dragging = false;
+        root.ball-drag-pending = false;
+        root.pointer-resume-pressed = false;
     }
     public function reset-pointer-handoff() {
         root.clear-control-handoff();
@@ -1077,7 +1090,8 @@ export component StreamWindow inherits Window {
             let remote-target = root.remote-pointer-active
                 || !root.is-local-control-area(x, y);
             if kind == PointerEventKind.down && remote-target
-                && button != PointerEventButton.other && !root.awaiting-control-hover {
+                && button != PointerEventButton.other {
+                root.awaiting-control-hover = false;
                 root.native-approach-distance = -1px;
                 let already-grabbed = root.remote-pointer-active;
                 input-focus.focus();
@@ -1376,7 +1390,13 @@ export component StreamWindow inherits Window {
                 input-focus := FocusScope {
                     focus-on-click: true;
                     focus-gained => { root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible); }
-                    focus-lost => { root.keyboard-focus-changed(false); }
+                    focus-lost => {
+                        root.clear-control-handoff();
+                        root.cancel-remote-pointer();
+                        root.ball-dragging = false;
+                        root.ball-drag-pending = false;
+                        root.keyboard-focus-changed(false);
+                    }
                     key-pressed(event) => {
                         if root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open {
                             root.key-input(event.text, true, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
@@ -1387,6 +1407,7 @@ export component StreamWindow inherits Window {
                         if root.modal-visible {
                             if event.text == Key.Escape {
                                 if root.bitrate-editor-open { root.bitrate-editor-open = false; }
+                                else if root.custom-bitrate-open { root.custom-bitrate-open = false; }
                                 else if root.network-settings-open { root.network-settings-open = false; }
                                 else if root.settings-sync-open { root.settings-sync-open = false; }
                                 else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); }
@@ -1901,14 +1922,14 @@ export component StreamWindow inherits Window {
                 }
 
                 // =============================================================
-                // Submenu 1: 画质 (Reference Image #2 — NO CrossDesk Low/Med/High
-                // or FPS/Quality priority; pure bitrate tiers + FPS + true color + relay)
+                // Submenu 1: 画质 (锚定分辨率档位 + 自适应分辨率开关 + 帧率 + 码率上限)
                 // =============================================================
                 if root.control-center-open && root.cc-submenu == 1: CcMenuSurface {
                     private property <length> sub-w: 272px;
                     private property <length> sub-h: min(video.height - 16px,
-                        root.bitrate-tiers.length * 28px + 28px + 9px
+                        5 * 28px + 28px + 9px
                         + root.frame-rate-tiers.length * 28px + 9px
+                        + root.bitrate-tiers.length * 28px + 28px + 28px + 9px
                         + 28px + 9px
                         + 56px + 16px);
                     x: root.flyout-x(self.sub-w);
@@ -1922,12 +1943,69 @@ export component StreamWindow inherits Window {
                         horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
                             padding: 6px; spacing: 0px;
-                            // Editable bitrate tiers (default: 自动（原画）, 原画 30M, 超清 14M, 高清 8M)
+                            CcSubItem {
+                                label: root.original-quality-label;
+                                radio-dot: root.video-quality-preset-index == 0;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.choose-video-quality-preset(0); }
+                            }
+                            CcSubItem {
+                                label: "超清 (2K)";
+                                radio-dot: root.video-quality-preset-index == 1;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.choose-video-quality-preset(1); }
+                            }
+                            CcSubItem {
+                                label: "高清 (1080P)";
+                                radio-dot: root.video-quality-preset-index == 2;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.choose-video-quality-preset(2); }
+                            }
+                            CcSubItem {
+                                label: "标清 (720P)";
+                                radio-dot: root.video-quality-preset-index == 3;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.choose-video-quality-preset(3); }
+                            }
+                            CcSubItem {
+                                label: "流畅 (480P)";
+                                radio-dot: root.video-quality-preset-index == 4;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.choose-video-quality-preset(4); }
+                            }
+                            CcSubItem {
+                                label: "自适应分辨率";
+                                checked: root.adaptive-resolution-enabled;
+                                enabled: root.video-settings-enabled;
+                                activated => { root.toggle-adaptive-resolution(!root.adaptive-resolution-enabled); }
+                            }
+                            CcDivider {}
+                            for rate[index] in root.frame-rate-tiers: CcSubItem {
+                                private property <int> tier-index: root.frame-rate-tiers.length - 1 - index;
+                                label: "\{rate} 帧";
+                                radio-dot: root.frame-rate-index == self.tier-index;
+                                enabled: root.video-settings-enabled && (rate <= 60 ||
+                                    (root.high-fps-supported && root.display-max-frame-rate >= rate));
+                                activated => { root.change-video-settings(root.video-quality-index, self.tier-index, root.adaptation-policy-index); }
+                            }
+                            CcDivider {}
+                            // Bitrate cap tiers (optional bandwidth ceiling; never downscales anchored resolution while adaptive is off)
                             for tier[tidx] in root.bitrate-tiers: CcSubItem {
                                 label: tier.label;
                                 radio-dot: tidx == root.bitrate-cap-index;
                                 enabled: root.bitrate-cap-enabled;
                                 activated => { root.choose-bitrate-cap(tidx); }
+                            }
+                            CcSubItem {
+                                label: root.custom-bitrate-enabled ? "自定义码率 · \{root.custom-bitrate-mbps}M" : "自定义码率…";
+                                radio-dot: root.custom-bitrate-enabled;
+                                enabled: root.bitrate-cap-enabled;
+                                activated => {
+                                    root.custom-bitrate-draft-text = "\{root.custom-bitrate-mbps}";
+                                    root.custom-bitrate-error = "";
+                                    root.close-control-menus();
+                                    root.custom-bitrate-open = true;
+                                }
                             }
                             CcSubItem {
                                 label: "编辑码率档位…";
@@ -1937,15 +2015,6 @@ export component StreamWindow inherits Window {
                                     root.close-control-menus();
                                     root.bitrate-editor-open = true;
                                 }
-                            }
-                            CcDivider {}
-                            for rate[index] in root.frame-rate-tiers: CcSubItem {
-                                private property <int> tier-index: root.frame-rate-tiers.length - 1 - index;
-                                label: "\{rate} 帧";
-                                radio-dot: root.frame-rate-index == self.tier-index;
-                                enabled: root.video-settings-enabled && (rate <= 60 ||
-                                    (root.high-fps-supported && root.display-max-frame-rate >= rate));
-                                activated => { root.change-video-settings(2, self.tier-index, 2); }
                             }
                             CcDivider {}
                             CcSubItem {
@@ -2537,7 +2606,7 @@ export component StreamWindow inherits Window {
                                 if tier.mbps > 0: SecondaryButton {
                                     x: parent.width - 96px; y: 4px; width: 32px; height: 26px;
                                     text: "+2";
-                                    clicked => { root.update-bitrate-tier(tidx, tier.name, min(100, tier.mbps + 2)); }
+                                    clicked => { root.update-bitrate-tier(tidx, tier.name, min(500, tier.mbps + 2)); }
                                 }
                                 if tier.mbps > 0: SecondaryButton {
                                     x: parent.width - 56px; y: 4px; width: 48px; height: 26px;
@@ -2569,7 +2638,7 @@ export component StreamWindow inherits Window {
                             }
                             LineEdit {
                                 horizontal-stretch: 1;
-                                placeholder-text: "Mbps(1-100)";
+                                placeholder-text: "Mbps(1-500)";
                                 text <=> root.new-tier-mbps;
                             }
                             PrimaryButton {
@@ -2577,14 +2646,14 @@ export component StreamWindow inherits Window {
                                 text: "添加";
                                 clicked => {
                                     let mbps = root.new-tier-mbps.to-float();
-                                    if mbps >= 1 && mbps <= 100 {
+                                    if mbps >= 1 && mbps <= 500 {
                                         root.tier-editor-error = "";
                                         root.add-bitrate-tier(
                                             root.new-tier-name == "" ? "自定义" : root.new-tier-name,
                                             round(mbps));
                                         root.new-tier-name = "";
                                     } else {
-                                        root.tier-editor-error = "码率需在 1–100 Mbps 之间";
+                                        root.tier-editor-error = "码率需在 1–500 Mbps 之间";
                                     }
                                 }
                             }
@@ -2603,6 +2672,269 @@ export component StreamWindow inherits Window {
                         x: parent.width - 96px; y: parent.height - 48px; width: 80px; height: 32px;
                         text: "完成";
                         clicked => { root.bitrate-editor-open = false; }
+                    }
+                }
+
+                // =============================================================
+                // Modal: 自定义码率 (1–500 Mbps，推荐区 1–100 Mbps + 流量预估)
+                // =============================================================
+                if root.custom-bitrate-open: custom-br := DialogSurface {
+                    private property <int> step-mbps:
+                        root.custom-bitrate-mbps <= 20 ? 1 : root.custom-bitrate-mbps <= 100 ? 5 : 10;
+                    private property <float> split-ratio: 0.55;
+                    private property <float> slider-ratio:
+                        root.custom-bitrate-mbps <= 100
+                            ? clamp((root.custom-bitrate-mbps - 1) / 99.0, 0, 1) * self.split-ratio
+                            : self.split-ratio + clamp((root.custom-bitrate-mbps - 100) / 400.0, 0, 1) * (1.0 - self.split-ratio);
+                    private property <int> est-centi-gb: root.custom-bitrate-mbps * 45;
+                    function commit-value(mbps: int, enable: bool) {
+                        let clamped = clamp(mbps, 1, 500);
+                        root.custom-bitrate-mbps = clamped;
+                        root.custom-bitrate-draft-text = "\{clamped}";
+                        root.custom-bitrate-error = "";
+                        root.custom-bitrate-enabled = enable;
+                        root.apply-custom-bitrate(enable, clamped);
+                    }
+                    function commit-draft() {
+                        let parsed = root.custom-bitrate-draft-text.to-float();
+                        if parsed >= 1 && parsed <= 500 {
+                            self.commit-value(round(parsed), true);
+                        } else {
+                            root.custom-bitrate-error = "码率需在 1–500 Mbps 之间";
+                        }
+                    }
+
+                    x: (parent.width - self.width) / 2;
+                    y: max(16px, (parent.height - self.height) / 2);
+                    width: min(416px, parent.width - 32px);
+                    height: 316px;
+                    z: 21;
+                    custom-br-focus := FocusScope {
+                        width: parent.width; height: parent.height;
+                        key-pressed(event) => {
+                            if event.text == Key.Escape { root.custom-bitrate-open = false; return accept; }
+                            return reject;
+                        }
+                        Timer {
+                            interval: 1ms;
+                            triggered => { self.running = false; custom-br-focus.focus(); }
+                        }
+                    Text {
+                        x: 18px; y: 14px; width: parent.width - 64px; height: 24px;
+                        text: "自定义码率";
+                        font-size: 15px; font-weight: 600; color: CcTheme.text;
+                        vertical-alignment: center;
+                    }
+                    IconButton {
+                        x: parent.width - 40px; y: 12px; width: 28px; height: 28px;
+                        icon: "\u{f00d}";
+                        clicked => { root.custom-bitrate-open = false; }
+                    }
+
+                    // Enable switch
+                    Rectangle {
+                        x: 18px; y: 50px; width: parent.width - 36px; height: 34px;
+                        Text {
+                            x: 0px; y: 0px; width: parent.width - 48px; height: parent.height;
+                            text: "启用自定义码率";
+                            font-size: 13px; color: CcTheme.text;
+                            vertical-alignment: center;
+                        }
+                        ToggleSwitch {
+                            x: parent.width - self.width; y: (parent.height - self.height) / 2;
+                            checked: root.custom-bitrate-enabled;
+                            toggled(on) => {
+                                root.custom-bitrate-enabled = on;
+                                root.custom-bitrate-error = "";
+                                root.apply-custom-bitrate(on, root.custom-bitrate-mbps);
+                            }
+                        }
+                    }
+
+                    // Direct numeric input + steppers
+                    Rectangle {
+                        x: 18px; y: 92px; width: parent.width - 36px; height: 34px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SecondaryButton {
+                                width: 34px; height: 32px;
+                                text: "-";
+                                clicked => {
+                                    custom-br.commit-value(
+                                        max(1, root.custom-bitrate-mbps - custom-br.step-mbps), true);
+                                }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "1–500";
+                                text <=> root.custom-bitrate-draft-text;
+                                accepted => { custom-br.commit-draft(); }
+                            }
+                            Text {
+                                width: 38px;
+                                text: "Mbps";
+                                font-size: 12px; font-weight: 600; color: CcTheme.muted;
+                                vertical-alignment: center;
+                            }
+                            SecondaryButton {
+                                width: 34px; height: 32px;
+                                text: "+";
+                                clicked => {
+                                    custom-br.commit-value(
+                                        min(500, root.custom-bitrate-mbps + custom-br.step-mbps), true);
+                                }
+                            }
+                            PrimaryButton {
+                                width: 58px; height: 32px;
+                                text: "应用";
+                                clicked => { custom-br.commit-draft(); }
+                            }
+                        }
+                    }
+
+                    // Segmented precision slider: 1–100 Mbps (0..55%, blue) + 100–500 Mbps (55..100%, amber)
+                    cb-slider := Rectangle {
+                        x: 18px; y: 136px; width: parent.width - 36px; height: 38px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 0px; y: 10px; width: parent.width; height: 5px;
+                            border-radius: 2.5px;
+                            background: #d1d1d6;
+                        }
+                        Rectangle {
+                            x: 0px; y: 10px;
+                            width: parent.width * min(custom-br.slider-ratio, custom-br.split-ratio);
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: CcTheme.accent;
+                        }
+                        if custom-br.slider-ratio > custom-br.split-ratio: Rectangle {
+                            x: parent.width * custom-br.split-ratio; y: 10px;
+                            width: parent.width * (custom-br.slider-ratio - custom-br.split-ratio);
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: #d97706;
+                        }
+                        // 100 Mbps recommended-zone tick
+                        Rectangle {
+                            x: parent.width * custom-br.split-ratio - 1px; y: 7px;
+                            width: 2px; height: 11px;
+                            border-radius: 1px;
+                            background: #98a2b3;
+                        }
+                        Rectangle {
+                            x: (parent.width - 16px) * custom-br.slider-ratio;
+                            y: 4.5px; width: 16px; height: 16px;
+                            border-radius: 8px;
+                            background: white;
+                            border-width: 1.5px;
+                            border-color: root.custom-bitrate-mbps > 100 ? #d97706 : CcTheme.accent;
+                        }
+                        Text {
+                            x: 0px; y: 23px; width: 32px; height: 14px;
+                            text: "1M"; font-size: 10px; color: CcTheme.muted;
+                        }
+                        Text {
+                            x: parent.width * custom-br.split-ratio - 20px; y: 23px; width: 40px; height: 14px;
+                            text: "100M"; font-size: 10px; color: CcTheme.muted;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            x: parent.width - 36px; y: 23px; width: 36px; height: 14px;
+                            text: "500M"; font-size: 10px; color: CcTheme.muted;
+                            horizontal-alignment: right;
+                        }
+                        cb-touch := TouchArea {
+                            x: 0px; y: 0px; width: parent.width; height: 24px;
+                            mouse-cursor: MouseCursor.pointer;
+                            function mbps-at(mx: length) -> int {
+                                let r = clamp(mx / max(1px, parent.width), 0, 1);
+                                if r <= custom-br.split-ratio {
+                                    return clamp(round(1 + (r / custom-br.split-ratio) * 99), 1, 100);
+                                }
+                                return clamp(
+                                    round(100 + ((r - custom-br.split-ratio) / (1.0 - custom-br.split-ratio)) * 400),
+                                    100, 500);
+                            }
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    let v = self.mbps-at(self.mouse-x);
+                                    root.custom-bitrate-mbps = v;
+                                    root.custom-bitrate-draft-text = "\{v}";
+                                    root.custom-bitrate-error = "";
+                                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                    custom-br.commit-value(self.mbps-at(self.mouse-x), true);
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    let v = self.mbps-at(self.mouse-x);
+                                    root.custom-bitrate-mbps = v;
+                                    root.custom-bitrate-draft-text = "\{v}";
+                                }
+                            }
+                            scroll-event(event) => { accept }
+                        }
+                    }
+
+                    // Quick presets
+                    Rectangle {
+                        x: 18px; y: 184px; width: parent.width - 36px; height: 28px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for preset-mbps in [8, 20, 50, 100, 200, 500]: Rectangle {
+                                horizontal-stretch: 1; height: 26px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.custom-bitrate-enabled && root.custom-bitrate-mbps == preset-mbps
+                                    ? (preset-mbps > 100 ? #d97706 : CcTheme.accent)
+                                    : CcTheme.border;
+                                background: root.custom-bitrate-enabled && root.custom-bitrate-mbps == preset-mbps
+                                    ? (preset-mbps > 100 ? #d97706 : CcTheme.accent)
+                                    : chip-touch.has-hover ? CcTheme.hover : CcTheme.surface;
+                                Text {
+                                    text: "\{preset-mbps}M";
+                                    font-size: 11px; font-weight: 600;
+                                    color: root.custom-bitrate-enabled && root.custom-bitrate-mbps == preset-mbps
+                                        ? white : CcTheme.text;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                chip-touch := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { custom-br.commit-value(preset-mbps, true); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Estimated bandwidth & stability / peer-limit notice
+                    Text {
+                        x: 18px; y: 222px; width: parent.width - 36px; height: 18px;
+                        text: "预估流量约 \{floor(custom-br.est-centi-gb / 100)}.\{mod(floor(custom-br.est-centi-gb / 10), 10)}\{mod(custom-br.est-centi-gb, 10)} GB/小时";
+                        font-size: 11px; color: CcTheme.muted;
+                        vertical-alignment: center;
+                    }
+                    if root.custom-bitrate-error != "": Text {
+                        x: 18px; y: 242px; width: parent.width - 36px; height: 18px;
+                        text: root.custom-bitrate-error;
+                        font-size: 11px; color: CcTheme.danger;
+                        vertical-alignment: center;
+                    }
+                    if root.custom-bitrate-error == "" && root.custom-bitrate-mbps > 100: Text {
+                        x: 18px; y: 242px; width: parent.width - 36px; height: 18px;
+                        text: !root.high-bitrate-supported
+                            ? "对端版本最高支持 100 Mbps，当前将按 100 Mbps 生效"
+                            : "超过 100 Mbps 易受网络波动影响";
+                        font-size: 11px; color: #b45309;
+                        vertical-alignment: center;
+                    }
+
+                    PrimaryButton {
+                        x: parent.width - 98px; y: parent.height - 46px; width: 80px; height: 32px;
+                        text: "完成";
+                        clicked => { root.custom-bitrate-open = false; }
+                    }
                     }
                 }
 

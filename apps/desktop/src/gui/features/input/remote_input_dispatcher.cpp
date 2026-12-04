@@ -32,8 +32,13 @@ void RemoteInputDispatcher::Connect(const std::string& id) {
   std::unique_lock lock(mutex_);
   if (stopping_ || !connected_.insert(id).second) return;
   logs_.erase(id);  // A new session must get its first diagnostic.
+  // A reconnecting controller must never inherit a stuck cleanup block from a
+  // previous disconnected session whose button release failed.
+  retries_.erase(id);
+  blocked_.erase(id);
+  RemoveQueuedCleanupLocked(id);
   // In-flight resets finish before this session's input; queued old resets
-  // must not change the new session's display. Failed releases are retained.
+  // must not change the new session's display.
   RemoveResetsLocked();
   lock.unlock();
   ready_.notify_one();
@@ -304,6 +309,12 @@ void RemoteInputDispatcher::ScheduleRetryLocked(const std::string& id,
                                                 Clock::time_point finished) {
   auto [retry, inserted] = retries_.try_emplace(id);
   retry->second.mouse_mask = mouse_mask;
+  ++retry->second.attempts;
+  if (retry->second.attempts >= kMaxCleanupRetries) {
+    retries_.erase(retry);
+    blocked_.erase(id);
+    return;
+  }
   if (!inserted)
     retry->second.delay =
         std::min(retry->second.delay * 2, std::chrono::milliseconds(1000));

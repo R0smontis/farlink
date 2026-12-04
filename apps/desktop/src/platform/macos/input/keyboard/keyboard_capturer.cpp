@@ -174,15 +174,25 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
 }
 
 PlatformKeyboardCapturer::PlatformKeyboardCapturer()
-    : event_tap_(nullptr), run_loop_source_(nullptr) {}
+    : event_tap_(nullptr), run_loop_source_(nullptr), hooked_run_loop_(nullptr) {}
 
 PlatformKeyboardCapturer::~PlatformKeyboardCapturer() { Unhook(); }
 
+bool PlatformKeyboardCapturer::IsHookActive() const {
+  return event_tap_ != nullptr && CFMachPortIsValid(event_tap_) &&
+         CGEventTapIsEnabled(event_tap_);
+}
+
 int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
   if (event_tap_) {
-    return 0;
+    if (IsHookActive()) {
+      g_on_key_action = on_key_action;
+      g_user_ptr = user_ptr;
+      return 0;
+    }
+    LOG_WARN("Keyboard CGEventTap became stale/disabled; recreating");
+    Unhook();
   }
-
   g_unmapped_keycode_to_vk.clear();
   g_on_key_action = on_key_action;
   g_user_ptr = user_ptr;
@@ -215,10 +225,10 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
     return -1;
   }
 
-  CFRunLoopAddSource(CFRunLoopGetCurrent(), run_loop_source_,
+  hooked_run_loop_ = CFRunLoopGetCurrent();
+  if (hooked_run_loop_) CFRetain(hooked_run_loop_);
+  CFRunLoopAddSource(hooked_run_loop_, run_loop_source_,
                      kCFRunLoopCommonModes);
-
-  // Only caps lock can be seeded: its bit is a latch that mirrors the
   // keyboard state exactly. The hold-modifier bits say nothing about which
   // side is down, and seeding both sides would fabricate presses the peer
   // never sees releases for; a modifier already held at hook time simply
@@ -233,7 +243,15 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
 }
 
 void PlatformKeyboardCapturer::ReenableTap() {
-  if (event_tap_) CGEventTapEnable(event_tap_, true);
+  if (!event_tap_) return;
+  if (!CFMachPortIsValid(event_tap_)) {
+    LOG_WARN("Keyboard CGEventTap mach port invalidated");
+    return;
+  }
+  CGEventTapEnable(event_tap_, true);
+  if (!CGEventTapIsEnabled(event_tap_)) {
+    LOG_WARN("Keyboard CGEventTap failed to re-enable");
+  }
 }
 
 int PlatformKeyboardCapturer::Unhook() {
@@ -251,13 +269,22 @@ int PlatformKeyboardCapturer::Unhook() {
 
   if (event_tap_) {
     CGEventTapEnable(event_tap_, false);
+    CFMachPortInvalidate(event_tap_);
   }
 
   if (run_loop_source_) {
-    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), run_loop_source_,
-                          kCFRunLoopCommonModes);
+    CFRunLoopRef target_loop = hooked_run_loop_ ? hooked_run_loop_ : CFRunLoopGetCurrent();
+    if (target_loop) {
+      CFRunLoopRemoveSource(target_loop, run_loop_source_,
+                            kCFRunLoopCommonModes);
+    }
     CFRelease(run_loop_source_);
     run_loop_source_ = nullptr;
+  }
+
+  if (hooked_run_loop_) {
+    CFRelease(hooked_run_loop_);
+    hooked_run_loop_ = nullptr;
   }
 
   if (event_tap_) {

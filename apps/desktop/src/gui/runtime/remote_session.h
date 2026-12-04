@@ -113,6 +113,7 @@ struct RemoteSession {
   std::atomic<bool> preview_resolution_supported_{false};
   std::atomic<bool> preview_fps15_supported_{false};
   std::atomic<bool> preview_bandwidth_supported_{false};
+  std::atomic<bool> high_bitrate_supported_{false};
   std::atomic<bool> high_fps_supported_{false};
   // Advertised by peers implementing the chunked PNG clipboard protocol.
   // Image frames must never be sent to a session where this is false.
@@ -130,6 +131,13 @@ struct RemoteSession {
   // per-device cap loads once the device preference key is final, never
   // overwriting a cap the user picked in-session.
   std::atomic<bool> bitrate_cap_seeded_{false};
+  std::atomic<bool> quality_preset_seeded_{false};
+  std::atomic<bool> host_restarting_{false};
+  std::atomic<int64_t> host_restart_retry_after_ms_{3000};
+  std::atomic<int64_t> host_restart_window_ms_{120000};
+  std::string lan_endpoint_address_;
+  unsigned lan_endpoint_port_ = 0;
+  std::string lan_device_id_;
   std::atomic<bool> preview_needs_sync_{true};
   std::atomic<uint32_t> preview_ack_{0};
   std::atomic<bool> preview_accepted_{false};
@@ -291,6 +299,12 @@ struct RemoteSession {
   // is the negotiated runtime wire path. Not under video_settings_mutex_: it
   // feeds the subscription merge, not the video_settings handshake.
   std::atomic<int> video_bitrate_cap_bps_{0};
+  std::atomic<bool> custom_bitrate_enabled_{false};
+  std::atomic<int> custom_bitrate_mbps_{50};
+  // Anchored quality preset (VideoQualityPreset: 0=Original..4=480p) and
+  // explicit adaptive-resolution toggle (default false = locked resolution).
+  std::atomic<int> video_quality_preset_{0};
+  std::atomic<bool> adaptive_resolution_{false};
   std::mutex privacy_status_mutex_;
   PrivacyStatus privacy_status_{};
   bool privacy_status_received_ = false;

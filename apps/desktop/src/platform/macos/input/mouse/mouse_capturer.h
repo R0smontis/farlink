@@ -62,6 +62,7 @@ class PlatformMouseCapturer {
   int Unhook();
 
   bool active() const { return active_.load(std::memory_order_acquire); }
+  bool IsTapHealthy() const;
   void SetScale(double scale_x, double scale_y);
 
   // Called from the event tap thread. Deliver* forward to the registered
@@ -93,7 +94,7 @@ class PlatformMouseCapturer {
   void FreezeCursor();
   void RestoreCursor();
 
-  std::mutex state_mutex_;
+  mutable std::mutex state_mutex_;
   CFMachPortRef event_tap_ = nullptr;
   CFRunLoopSourceRef run_loop_source_ = nullptr;
   CFRunLoopRef run_loop_ = nullptr;

@@ -286,5 +286,102 @@ int main() {
                "a request already in flight must defer the decision");
   ok &= Expect(!Decide(144, 60, false, false, true, 120.0).has_value(),
                "a peer that cannot accept settings must not be re-requested");
+
+  // Feature 4: explicit adaptive_resolution toggle overrides legacy degradation preference.
+  ok &= Expect(
+      crossdesk::EffectiveDegradationPreference(60, std::optional<bool>(false)) == 1,
+      "adaptive_resolution=false must lock MaintainResolution (1) at 60 fps");
+  ok &= Expect(
+      crossdesk::EffectiveDegradationPreference(144, std::optional<bool>(false)) == 1,
+      "adaptive_resolution=false must lock MaintainResolution (1) even at 144 fps");
+  ok &= Expect(
+      crossdesk::EffectiveDegradationPreference(30, std::optional<bool>(true)) == 2,
+      "adaptive_resolution=true at <=60 fps selects Balanced (2)");
+  ok &= Expect(
+      crossdesk::EffectiveDegradationPreference(120, std::optional<bool>(true)) == 0,
+      "adaptive_resolution=true at >60 fps selects MaintainFrameRate (0)");
+  ok &= Expect(
+      crossdesk::EffectiveDegradationPreference(60, std::nullopt) ==
+          crossdesk::DegradationPreferenceForFrameRate(60),
+      "unset adaptive_resolution must preserve legacy peer default");
+
+  // VideoSettings adaptive_resolution wire round-trip and backward compatibility.
+  {
+    auto action = VideoSettingsJson(60);
+    action.vs.adaptive_resolution =
+        static_cast<uint8_t>(crossdesk::VideoAdaptiveResolutionMode::kDisabled);
+    const std::string wire = action.to_json();
+    crossdesk::RemoteAction parsed{};
+    ok &= Expect(parsed.from_json(wire) &&
+                     parsed.vs.adaptive_resolution ==
+                         static_cast<uint8_t>(
+                             crossdesk::VideoAdaptiveResolutionMode::kDisabled),
+                 "VideoSettings adaptive_resolution=false must round-trip on wire");
+    action.vs.adaptive_resolution =
+        static_cast<uint8_t>(crossdesk::VideoAdaptiveResolutionMode::kEnabled);
+    crossdesk::RemoteAction parsed_on{};
+    ok &= Expect(parsed_on.from_json(action.to_json()) &&
+                     parsed_on.vs.adaptive_resolution ==
+                         static_cast<uint8_t>(
+                             crossdesk::VideoAdaptiveResolutionMode::kEnabled),
+                 "VideoSettings adaptive_resolution=true must round-trip on wire");
+    // Legacy peer JSON omitting adaptive_resolution stays unset (0).
+    auto legacy = nlohmann::json::parse(wire);
+    legacy["video_settings"].erase("adaptive_resolution");
+    crossdesk::RemoteAction parsed_legacy{};
+    ok &= Expect(parsed_legacy.from_json(legacy.dump()) &&
+                     parsed_legacy.vs.adaptive_resolution ==
+                         static_cast<uint8_t>(
+                             crossdesk::VideoAdaptiveResolutionMode::kUnset),
+                 "Legacy VideoSettings without adaptive_resolution must deserialize as unset");
+  }
+
+  // PreviewSubscription adaptive_resolution wire round-trip.
+  {
+    auto sub = SubscriptionJson(60);
+    sub["adaptive_resolution"] = false;
+    const auto parsed_off = crossdesk::PreviewSubscription::Parse(sub);
+    ok &= Expect(parsed_off && parsed_off->adaptive_resolution == std::optional<bool>(false),
+                 "PreviewSubscription adaptive_resolution=false must round-trip");
+    const auto reserialized = parsed_off->ToJson();
+    ok &= Expect(reserialized.contains("adaptive_resolution") &&
+                     !reserialized.at("adaptive_resolution").get<bool>(),
+                 "PreviewSubscription ToJson must emit adaptive_resolution when set");
+    sub["adaptive_resolution"] = true;
+    const auto parsed_on = crossdesk::PreviewSubscription::Parse(sub);
+    ok &= Expect(parsed_on && parsed_on->adaptive_resolution == std::optional<bool>(true),
+                 "PreviewSubscription adaptive_resolution=true must round-trip");
+  }
+
+  // Custom high bitrate (1-500 Mbps) wire parsing & HostInfo capability negotiation.
+  {
+    auto sub = SubscriptionJson(60);
+    sub["max_bitrate_bps"] = 250'000'000;
+    const auto parsed_250 = crossdesk::PreviewSubscription::Parse(sub);
+    ok &= Expect(parsed_250 && parsed_250->max_bitrate_bps == std::optional<int>(250'000'000),
+                 "PreviewSubscription max_bitrate_bps=250M must parse");
+    sub["max_bitrate_bps"] = 500'000'000;
+    const auto parsed_500 = crossdesk::PreviewSubscription::Parse(sub);
+    ok &= Expect(parsed_500 && parsed_500->max_bitrate_bps == std::optional<int>(500'000'000),
+                 "PreviewSubscription max_bitrate_bps=500M must parse");
+    sub["max_bitrate_bps"] = 500'000'001;
+    ok &= Expect(!crossdesk::PreviewSubscription::Parse(sub).has_value(),
+                 "PreviewSubscription max_bitrate_bps > 500M must be rejected");
+
+    crossdesk::RemoteAction host_info{};
+    host_info.type = crossdesk::ControlType::host_infomation;
+    host_info.i.supports_deskhub_bandwidth = true;
+    host_info.i.supports_high_bitrate = true;
+    const std::string wire = host_info.to_json();
+    crossdesk::RemoteAction parsed_info{};
+    ok &= Expect(parsed_info.from_json(wire) && parsed_info.i.supports_high_bitrate,
+                 "HostInfo supports_high_bitrate=true must round-trip");
+    auto legacy_info = nlohmann::json::parse(wire);
+    legacy_info["host_info"].erase("supports_high_bitrate");
+    crossdesk::RemoteAction parsed_legacy{};
+    ok &= Expect(parsed_legacy.from_json(legacy_info.dump()) &&
+                     !parsed_legacy.i.supports_high_bitrate,
+                 "Legacy HostInfo omitting supports_high_bitrate must default to false");
+  }
   return ok ? 0 : 1;
 }

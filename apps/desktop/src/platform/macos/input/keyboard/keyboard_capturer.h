@@ -34,6 +34,7 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
  public:
   int Hook(OnKeyAction on_key_action, void* user_ptr) override;
   int Unhook() override;
+  bool IsHookActive() const override;
   bool SupportsTextInput() const override { return true; }
   int SendTextCommand(const std::string& text) override;
   int SendKeyboardCommand(int key_code, bool is_down,
@@ -62,8 +63,8 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
  private:
   CFMachPortRef event_tap_ = nullptr;
   CFRunLoopSourceRef run_loop_source_ = nullptr;
+  CFRunLoopRef hooked_run_loop_ = nullptr;
   ShortcutMode shortcut_mode_ = ShortcutMode::kSendToRemote;
-
  public:
   // Written only on the tap thread and at hook/unhook time; the tracker is
   // the side-aware replacement for the type-collapsed flag booleans this

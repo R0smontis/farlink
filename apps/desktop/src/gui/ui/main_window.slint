@@ -113,6 +113,8 @@ export global UiStrings {
     in-out property <string> check-for-updates: "Check for updates";
     in-out property <string> update-available: "New version available";
     in-out property <string> open-release-page: "Open release page";
+    in-out property <string> download-and-update: "Download & update";
+    in-out property <string> cancel-update-download: "Cancel";
     in-out property <string> copyright: "© 2026 by JUNKUN DI. All rights reserved.";
     in-out property <string> license: "Licensed under GNU GPL v3.";
     in-out property <string> signal-connected: "Signal server connected";
@@ -887,10 +889,16 @@ export component MainWindow inherits Window {
     in property <bool> update-check-supported: false;
     in-out property <bool> automatic-update-checks: true;
     in property <bool> update-checking: false;
+    in property <bool> update-install-supported: false;
+    in property <bool> update-downloading: false;
+    in property <bool> update-installing: false;
+    in property <float> update-download-progress: 0;
     in property <string> update-check-status;
     in property <string> available-update-tag;
     callback check-for-updates();
     callback open-update-release();
+    callback start-update-download();
+    callback cancel-update-download();
     callback export-diagnostic-logs;
     in-out property <bool> feedback-open: false;
     in property <bool> feedback-exporting: false;
@@ -3364,11 +3372,35 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         HorizontalLayout {
                             alignment: start;
+                            spacing: 8px;
                             SettingsButton {
                                 text: UiStrings.check-for-updates;
                                 width: self.label-width;
-                                enabled: !root.update-checking;
+                                enabled: !root.update-checking && !root.update-downloading && !root.update-installing;
                                 clicked => { root.check-for-updates(); }
+                            }
+                            if root.available-update-tag != "" && root.update-install-supported && !root.update-downloading: SettingsButton {
+                                text: UiStrings.download-and-update;
+                                width: self.label-width;
+                                enabled: !root.update-installing;
+                                clicked => { root.start-update-download(); }
+                            }
+                            if root.update-downloading: SettingsButton {
+                                text: UiStrings.cancel-update-download;
+                                width: self.label-width;
+                                clicked => { root.cancel-update-download(); }
+                            }
+                        }
+                        if root.update-downloading: Rectangle {
+                            height: 4px;
+                            border-radius: 2px;
+                            background: WorkbenchStyle.separator;
+                            Rectangle {
+                                x: 0px; y: 0px;
+                                height: parent.height;
+                                width: parent.width * max(0.0, min(1.0, root.update-download-progress));
+                                border-radius: 2px;
+                                background: WorkbenchStyle.accent;
                             }
                         }
                         if root.update-check-status != "": Text {

@@ -393,7 +393,7 @@ int ConfigCenter::Load() {
   show_network_overlay_ = ini_->GetBoolValue(section_, "show_network_overlay", false);
   const long default_bitrate = ini_->GetLongValue(section_, "default_bitrate_mbps", 0);
   const long default_cursor = ini_->GetLongValue(section_, "default_cursor_mode", 0);
-  default_bitrate_mbps_ = default_bitrate >= 0 && default_bitrate <= 100 ? static_cast<int>(default_bitrate) : 0;
+  default_bitrate_mbps_ = default_bitrate >= 0 && default_bitrate <= 500 ? static_cast<int>(default_bitrate) : 0;
   default_cursor_mode_ = default_cursor >= 0 && default_cursor <= 2 ? static_cast<int>(default_cursor) : 0;
   // The legacy global flag carries no release identity.
   persist_config_migration |=
@@ -563,7 +563,11 @@ int ConfigCenter::Load() {
   device_wheel_sensitivity_ = read_device_numbers("device_wheel_sensitivity", 10, 500);
   device_keyboard_shortcut_mode_ = read_device_numbers("device_keyboard_shortcut_mode", 0, 1);
   device_ctrl_cmd_swap_ = read_device_numbers("device_ctrl_cmd_swap", 0, 1);
-  device_video_bitrate_cap_bps_ = read_device_numbers("device_video_bitrate_cap_bps", 0, 100'000'000, 1'000'000);
+  device_video_bitrate_cap_bps_ = read_device_numbers("device_video_bitrate_cap_bps", 0, 500'000'000, 1'000'000);
+  device_custom_bitrate_enabled_ = read_device_numbers("device_custom_bitrate_enabled", 0, 1);
+  device_custom_bitrate_mbps_ = read_device_numbers("device_custom_bitrate_mbps", 1, 500);
+  device_video_quality_preset_ = read_device_numbers("device_video_quality_preset", 0, 4);
+  device_adaptive_resolution_ = read_device_numbers("device_adaptive_resolution", 0, 1);
   device_cursor_mode_ = read_device_numbers("device_cursor_mode", 0, 2);
   bitrate_tiers_.clear();
   const auto saved_tiers = nlohmann::json::parse(
@@ -574,7 +578,7 @@ int ConfigCenter::Load() {
       const auto mbps_entry = entry.find("mbps");
       if (mbps_entry == entry.end() || !mbps_entry->is_number_integer()) continue;
       const auto mbps = mbps_entry->get<std::int64_t>();
-      if (mbps < 0 || mbps > 100) continue;
+      if (mbps < 0 || mbps > 500) continue;
       const auto name = entry.find("name");
       bitrate_tiers_.push_back({name != entry.end() && name->is_string()
                                    ? name->get<std::string>() : std::string{},
@@ -1042,7 +1046,7 @@ ConfigCenter::DesktopPreferences ConfigCenter::GetDesktopPreferences() const {
 int ConfigCenter::SetDesktopPreferences(const DesktopPreferences& p) {
   std::lock_guard lock(preferences_mutex_);
   if (!IsValidTurnModeValue(static_cast<long>(p.turn_mode)) || p.default_cursor_mode < 0 ||
-      p.default_cursor_mode > 2 || p.default_bitrate_mbps < 0 || p.default_bitrate_mbps > 100)
+      p.default_cursor_mode > 2 || p.default_bitrate_mbps < 0 || p.default_bitrate_mbps > 500)
     return -1;
   if (p.prefer_fast_lan_route == prefer_fast_lan_route_ &&
       p.discover_paired_shortcuts == DiscoverPairedShortcuts() &&
@@ -1472,9 +1476,9 @@ int ConfigCenter::SetDeviceCursorMode(const std::string& device, int mode) {
 }
 
 int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
-  // Allow 0 (Auto) or any integer Mbps ceiling in [1, 100] Mbps so user-edited
-  // tiers persist cleanly alongside the built-in defaults.
-  if (device.empty() || bps < 0 || bps > 100'000'000) return -1;
+  // Allow 0 (Auto) or any integer Mbps ceiling in [1, 500] Mbps so user-edited
+  // tiers and custom bitrates persist cleanly alongside the built-in defaults.
+  if (device.empty() || bps < 0 || bps > 500'000'000) return -1;
   if (bps != 0 && (bps < 1'000'000 || (bps % 1'000'000) != 0)) return -1;
   std::lock_guard lock(preferences_mutex_);
   const auto selector = DeviceSelector(device);
@@ -1485,6 +1489,88 @@ int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
   if (StoreValues({{"device_video_bitrate_cap_bps", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_video_bitrate_cap_bps_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsCustomBitrateEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_custom_bitrate_enabled_.find(DeviceSelector(device));
+  return found != device_custom_bitrate_enabled_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetCustomBitrateEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_custom_bitrate_enabled_.find(selector);
+  if (existing != device_custom_bitrate_enabled_.end() && existing->second == value) return 0;
+  auto devices = device_custom_bitrate_enabled_;
+  devices[selector] = value;
+  if (StoreValues({{"device_custom_bitrate_enabled", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_custom_bitrate_enabled_ = std::move(devices);
+  return 0;
+}
+
+int ConfigCenter::GetCustomBitrateMbps(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_custom_bitrate_mbps_.find(DeviceSelector(device));
+  return found == device_custom_bitrate_mbps_.end() ? 50 : found->second;
+}
+
+int ConfigCenter::SetCustomBitrateMbps(const std::string& device, int mbps) {
+  if (device.empty() || mbps < 1 || mbps > 500) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_custom_bitrate_mbps_.find(selector);
+  if (existing != device_custom_bitrate_mbps_.end() && existing->second == mbps) return 0;
+  auto devices = device_custom_bitrate_mbps_;
+  devices[selector] = mbps;
+  if (StoreValues({{"device_custom_bitrate_mbps", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_custom_bitrate_mbps_ = std::move(devices);
+  return 0;
+}
+
+int ConfigCenter::GetVideoQualityPreset(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_video_quality_preset_.find(DeviceSelector(device));
+  return found == device_video_quality_preset_.end() ? 0 : found->second;
+}
+
+int ConfigCenter::SetVideoQualityPreset(const std::string& device, int preset) {
+  if (device.empty() || preset < 0 || preset > 4) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_video_quality_preset_.find(selector);
+  if (existing != device_video_quality_preset_.end() && existing->second == preset) return 0;
+  auto devices = device_video_quality_preset_;
+  devices[selector] = preset;
+  if (StoreValues({{"device_video_quality_preset", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_video_quality_preset_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsAdaptiveResolutionEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_adaptive_resolution_.find(DeviceSelector(device));
+  return found != device_adaptive_resolution_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetAdaptiveResolutionEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_adaptive_resolution_.find(selector);
+  if (existing != device_adaptive_resolution_.end() && existing->second == value) return 0;
+  auto devices = device_adaptive_resolution_;
+  devices[selector] = value;
+  if (StoreValues({{"device_adaptive_resolution", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_adaptive_resolution_ = std::move(devices);
   return 0;
 }
 
@@ -1503,7 +1589,7 @@ int ConfigCenter::SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers) {
   std::lock_guard lock(preferences_mutex_);
   if (tiers.empty() || tiers.size() > kMaxBitrateTiers ||
       std::any_of(tiers.begin(), tiers.end(),
-                  [](const auto& tier) { return tier.mbps < 0 || tier.mbps > 100; }) ||
+                  [](const auto& tier) { return tier.mbps < 0 || tier.mbps > 500; }) ||
       (tiers.size() == kMaxBitrateTiers &&
        std::none_of(tiers.begin(), tiers.end(),
                     [](const auto& tier) { return tier.mbps == 0; }))) {
@@ -2015,7 +2101,7 @@ bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
     codec.IntegerField("direct_start_bitrate_bps", direct_start_bitrate_bps_, 300'000, 80'000'000);
     codec.IntegerField("relay_start_bitrate_bps", relay_start_bitrate_bps_, 300'000, 80'000'000);
     codec.BooleanField("disable_receiver_padding_probing", disable_receiver_padding_probing_);
-    codec.IntegerField("default_bitrate_mbps", default_bitrate_mbps_, 0, 100);
+    codec.IntegerField("default_bitrate_mbps", default_bitrate_mbps_, 0, 500);
     codec.IntegerField("default_cursor_mode", default_cursor_mode_, 0, 2);
     codec.IntegerField("mouse_sensitivity_percent", mouse_sensitivity_percent_, 10, 500);
     codec.IntegerField("wheel_sensitivity_percent", legacy_wheel_sensitivity_percent_, 10, 500);
@@ -2034,6 +2120,8 @@ bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
     device_numbers("device_keyboard_shortcut_mode", device_keyboard_shortcut_mode_, 0, 1);
     device_numbers("device_ctrl_cmd_swap", device_ctrl_cmd_swap_, 0, 1);
     device_numbers("device_video_bitrate_cap_bps", device_video_bitrate_cap_bps_, 0, 100'000'000, 1'000'000);
+    device_numbers("device_video_quality_preset", device_video_quality_preset_, 0, 4);
+    device_numbers("device_adaptive_resolution", device_adaptive_resolution_, 0, 1);
     device_numbers("device_cursor_mode", device_cursor_mode_, 0, 2);
     codec.Object("device_stream_window_sizes", "device_stream_window_sizes", ini_->stream_window_sizes,
         [](const Json& sizes) -> const Json& { return sizes; }, [](const Json& values) {
@@ -2070,7 +2158,7 @@ bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
             prefs::Require(row.is_object() && row.size() == 2, "Invalid bitrate tier");
             const auto name = row.at("name").get<std::string>();
             prefs::Require(!name.empty(), "Invalid bitrate tier name");
-            const auto mbps = prefs::Integer(row.at("mbps"), 0, 100, "Invalid bitrate cap");
+            const auto mbps = prefs::Integer(row.at("mbps"), 0, 500, "Invalid bitrate cap");
             prefs::Require(tiers.empty() ? mbps == 0 : mbps != 0, "Auto bitrate tier must be first");
             tiers.push_back({name, mbps});
           }

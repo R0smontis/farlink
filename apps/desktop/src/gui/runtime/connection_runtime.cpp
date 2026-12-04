@@ -825,8 +825,25 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           // min(preference, capability, display) as required.
           std::lock_guard settings_lock(props->video_settings_mutex_);
           const int preferred = config_center_->GetVideoFrameRatePreference();
+          const int preset = config_center_->GetVideoQualityPreset(props->device_preference_key_);
+          const bool adaptive =
+              config_center_->IsAdaptiveResolutionEnabled(props->device_preference_key_);
+          props->video_quality_preset_.store(preset);
+          props->adaptive_resolution_.store(adaptive);
+          props->quality_preset_seeded_.store(true);
+          const int quality = preset <= 1 ? 2 : (preset == 2 ? 1 : 0);
+          const uint8_t adaptive_wire = static_cast<uint8_t>(
+              adaptive ? VideoAdaptiveResolutionMode::kEnabled
+                       : VideoAdaptiveResolutionMode::kDisabled);
+          const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
+          props->video_settings_.quality = quality;
           props->video_settings_.frame_rate = preferred;
+          props->video_settings_.preference = preference;
+          props->video_settings_.adaptive_resolution = adaptive_wire;
+          props->applied_video_settings_.quality = quality;
           props->applied_video_settings_.frame_rate = preferred;
+          props->applied_video_settings_.preference = preference;
+          props->applied_video_settings_.adaptive_resolution = adaptive_wire;
           props->requested_video_frame_rate_ = preferred;
         }
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));

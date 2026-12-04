@@ -1564,10 +1564,16 @@ function setup_targets()
     target("farlink_update_check")
         set_kind("static")
         set_languages("c++20")
-        add_packages("nlohmann_json")
+        if is_config("CROSSDESK_PORTABLE", true) then
+            add_defines("CROSSDESK_PORTABLE=1")
+        end
+        add_deps("private_file")
+        add_packages("nlohmann_json", "openssl3")
         add_includedirs("apps/desktop/src/gui/features/update", {public = true})
         add_files("apps/desktop/src/gui/features/update/release_check.cpp",
-            "apps/desktop/src/gui/features/update/github_release_client.cpp")
+            "apps/desktop/src/gui/features/update/github_release_client.cpp",
+            "apps/desktop/src/gui/features/update/update_session_recovery.cpp",
+            "apps/desktop/src/gui/features/update/update_installer.cpp")
         if is_os("macosx") then
             add_syslinks("curl", {public = true})
         else

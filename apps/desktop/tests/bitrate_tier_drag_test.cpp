@@ -110,7 +110,9 @@ int main() {
   };
   const auto open_editor = [&] {
     open_picker();
-    click(800, picker_origin + 6 + 65 + 6 + model->row_count() * 28 + 14);
+    // Submenu 1: 5 anchored presets + adaptive toggle (168) + divider (9) +
+    // 0 frame-rate rows + divider (9) + bitrate tiers + "自定义码率…" (28) + "编辑码率档位…".
+    click(800, picker_origin + 6 + 65 + 6 + 168 + 9 + 9 + model->row_count() * 28 + 28 + 14);
     return stream->get_bitrate_editor_open();
   };
   const auto drag = [&](int source, slint::LogicalPosition target) {
@@ -222,5 +224,48 @@ int main() {
   std::rotate(scroll_tiers.begin() + 1, scroll_tiers.begin() + 2, scroll_tiers.end());
   if (config.GetBitrateTiers() != scroll_tiers)
     return Fail("Dragging at the bottom edge must scroll to tiers outside the initial viewport");
-  std::cout << "Bitrate editor drag, bounds, cancellation and reload passed\n";
+
+  // Custom bitrate modal (1-500 Mbps) + per-device ConfigCenter persistence.
+  stream->set_bitrate_editor_open(false);
+  config.SetBitrateTiers(original);
+  apply(config);
+  stream->set_bitrate_cap_enabled(true);
+  bool custom_cb_enabled = false;
+  int custom_cb_mbps = 0;
+  stream->on_apply_custom_bitrate([&](bool enabled, int mbps) {
+    custom_cb_enabled = enabled;
+    custom_cb_mbps = mbps;
+  });
+  open_picker();
+  click(800, picker_origin + 6 + 65 + 6 + 168 + 9 + 9 + model->row_count() * 28 + 14);
+  if (!stream->get_custom_bitrate_open())
+    return Fail("Quality flyout did not open the custom bitrate modal");
+  adapter.Settle(5);
+  // Click the 200M quick-preset chip (5th of 6 equal chips inside the centered 416x316 modal).
+  const float cb_left = (stream->get_video_area_width() - 416.0f) * 0.5f;
+  const float cb_y = picker_origin + (stream->get_video_area_height() - 316.0f) * 0.5f;
+  click(cb_left + 18.0f + 4.5f * ((416.0f - 36.0f) / 6.0f), cb_y + 184.0f + 13.0f);
+  if (!custom_cb_enabled || custom_cb_mbps != 200 ||
+      !stream->get_custom_bitrate_enabled() || stream->get_custom_bitrate_mbps() != 200) {
+    return Fail("Clicking 200M quick preset in custom bitrate modal must commit 200 Mbps");
+  }
+  key(slint::platform::key_codes::Escape);
+  if (stream->get_custom_bitrate_open())
+    return Fail("Escape must close the custom bitrate modal");
+  if (config.SetCustomBitrateEnabled("dev-1", true) != 0 ||
+      config.SetCustomBitrateMbps("dev-1", 250) != 0 ||
+      config.SetVideoBitrateCapBps("dev-1", 250'000'000) != 0) {
+    return Fail("ConfigCenter must persist custom bitrate >100 Mbps up to 500 Mbps");
+  }
+  if (config.SetCustomBitrateMbps("dev-1", 501) == 0 ||
+      config.SetVideoBitrateCapBps("dev-1", 501'000'000) == 0) {
+    return Fail("ConfigCenter must reject custom bitrates > 500 Mbps");
+  }
+  crossdesk::ConfigCenter reloaded_custom(ini);
+  if (!reloaded_custom.IsCustomBitrateEnabled("dev-1") ||
+      reloaded_custom.GetCustomBitrateMbps("dev-1") != 250 ||
+      reloaded_custom.GetVideoBitrateCapBps("dev-1") != 250'000'000) {
+    return Fail("Reloaded ConfigCenter must restore custom bitrate enabled and 250 Mbps");
+  }
+  std::cout << "Bitrate editor drag, bounds, custom bitrate modal and reload passed\n";
 }

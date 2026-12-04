@@ -310,6 +310,42 @@ void TestLocalConsentPausesAllControllers() {
         "only new input executes after consent closes");
 }
 
+void TestReconnectClearsBlockedCleanupAndCapsRetries() {
+  using namespace crossdesk;
+  int cleanup_calls = 0;
+  int applied_calls = 0;
+  RemoteInputDispatcher dispatcher(
+      [&](const std::string&, const RemoteAction&) {
+        ++applied_calls;
+        return InputOutcome::applied;
+      },
+      [&](const std::string&) {
+        ++cleanup_calls;
+        return InputOutcome::failed;  // Simulate persistently failing cleanup.
+      });
+
+  dispatcher.Connect("peerA");
+  dispatcher.Disconnect("peerA");
+  dispatcher.WaitIdle();
+  Check(dispatcher.HasPendingReleases(),
+        "failed disconnect cleanup schedules a pending release retry");
+  // Reconnecting the same peer ID must clear any stuck blocked/retry state
+  // immediately so peripheral input never stays permanently dead after reconnect.
+  dispatcher.Connect("peerA");
+  Check(!dispatcher.HasPendingReleases(),
+        "reconnect must clear stale pending cleanup retries for the peer");
+  RemoteAction move{};
+  move.type = ControlType::mouse;
+  move.m.flag = MouseFlag::move;
+  move.m.x = 0.5f;
+  move.m.y = 0.5f;
+  const auto push_res = dispatcher.Push("peerA", move);
+  dispatcher.WaitIdle();
+  Check(push_res == RemoteInputDispatcher::Result::queued &&
+            applied_calls == 1 && cleanup_calls >= 1,
+        "reconnect must unblock peer input even when previous disconnect cleanup failed");
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +353,7 @@ int main() {
   TestDispatcherMoveRelativeCoalescing();
   TestDispatcherLegacyWheelNotCoalesced();
   TestLocalConsentPausesAllControllers();
+  TestReconnectClearsBlockedCleanupAndCapsRetries();
   TestSubNotchAccumulation();
 #if defined(__APPLE__) || defined(_WIN32)
   TestDiagonalTrackpadGesture();

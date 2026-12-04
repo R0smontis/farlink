@@ -1665,19 +1665,36 @@ void ScreenCapturerWin::SecureDesktopCaptureLoop() {
       last_shared_error_tick = now;
     }
   };
+  bool cached_desktop_available = false;
+  bool cached_privacy_available = false;
+  std::string cached_desktop_probe_reason;
+  ULONGLONG last_desktop_probe_tick = 0;
+  constexpr ULONGLONG kDesktopProbeCacheMs = 250;
 
   while (running_.load(std::memory_order_relaxed)) {
     // Capture follows this process's session, including an active RDP session.
     // Privacy additionally requires the console desktop and must not gate video.
-    std::string desktop_probe_reason;
-    const bool desktop_available = IsCurrentSessionUserDesktopActive(&desktop_probe_reason);
+    // Cache healthy desktop probes briefly to avoid per-frame WTS/OpenInputDesktop
+    // kernel transitions; always re-probe immediately while unavailable so unlock
+    // and UAC transitions recover without delay.
+    const ULONGLONG probe_now = GetTickCount64();
+    if (!cached_desktop_available || last_desktop_probe_tick == 0 ||
+        probe_now - last_desktop_probe_tick >= kDesktopProbeCacheMs) {
+      cached_desktop_probe_reason.clear();
+      cached_desktop_available =
+          IsCurrentSessionUserDesktopActive(&cached_desktop_probe_reason);
+      cached_privacy_available =
+          cached_desktop_available && IsWindowsPrivacyDesktopAvailable();
+      last_desktop_probe_tick = probe_now;
+    }
+    const bool desktop_available = cached_desktop_available;
+    const std::string& desktop_probe_reason = cached_desktop_probe_reason;
     if (desktop_probe_reason != last_desktop_probe_reason) {
       LOG_INFO("Windows capturer: user desktop probe: {}",
                desktop_available ? "available" : desktop_probe_reason);
       last_desktop_probe_reason = desktop_probe_reason;
     }
-    const bool privacy_available =
-        desktop_available && IsWindowsPrivacyDesktopAvailable();
+    const bool privacy_available = cached_privacy_available;
     if (!desktop_available) desktop_was_unavailable = true;
     // Remember automatic privacy even if the connection started while locked
     // and its first enable attempt has already failed.

@@ -1050,7 +1050,30 @@ void TestOneRungClimbConvergesToSustainableRung() {
   }
 }
 
+void TestEncoderColdStartGraceAndAnchoredResolutionLock() {
+  using Policy = minirtc::VideoAdaptationPolicy;
+  Expect(!Policy::InEncoderColdStartGrace(0, 0),
+         "uninitialized timestamp (0) is not in cold-start grace");
+  Expect(Policy::InEncoderColdStartGrace(1000, 1000),
+         "t=0 after encoder init is inside cold-start grace");
+  Expect(Policy::InEncoderColdStartGrace(2999, 1000),
+         "1999 ms after encoder init stays inside 2000 ms cold-start grace");
+  Expect(!Policy::InEncoderColdStartGrace(3000, 1000),
+         "2000 ms after encoder init exits cold-start grace");
+  Expect(!Policy::InEncoderColdStartGrace(5000, 0),
+         "missing init timestamp must not stay permanently in grace");
 
+  Expect(!Policy::ShouldLatchEncoderThroughputCeiling(true, false, false, false),
+         "uncalibrated startup spike (!encoded_frame_rate_ready) must not latch ceiling");
+  Expect(!Policy::ShouldLatchEncoderThroughputCeiling(true, true, true, true),
+         "capture-limited stalls must not latch an encoder throughput ceiling");
+  Expect(Policy::ShouldLatchEncoderThroughputCeiling(true, false, true, false),
+         "sustained calibrated encode backlog may latch ceiling");
+  Expect(Policy::ShouldLatchEncoderThroughputCeiling(false, true, true, false),
+         "sustained calibrated encode queue drop may latch ceiling");
+  Expect(!Policy::ShouldLatchEncoderThroughputCeiling(false, false, true, false),
+         "healthy encoder must never latch ceiling");
+}
 
 }  // namespace
 
@@ -1066,6 +1089,7 @@ int main() {
   TestBoundedProbeRateForPermanentEncoder();
   TestMultiRungJumpDoesNotPinSkippedRungs();
   TestOneRungClimbConvergesToSustainableRung();
+  TestEncoderColdStartGraceAndAnchoredResolutionLock();
   if (g_failures == 0) {
     std::fprintf(stderr, "PASS: all encoder-ceiling reprobe scenarios\n");
     return 0;

@@ -168,8 +168,11 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   // invalidates the tracked anchor: it repositions through the physical
   // cursor, so the next relative burst must resync from it — same rule as
   // the macOS host (mouse_controller.cpp:194-203).
-  if (remote_action.m.flag == MouseFlag::move) {
+  if (remote_action.m.flag == MouseFlag::move ||
+      remote_action.m.position == MousePosition::absolute) {
     relative_anchor_valid_ = false;
+    relative_carry_x_ = 0;
+    relative_carry_y_ = 0;
   }
 
   ip.type = INPUT_MOUSE;
@@ -241,10 +244,14 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     }
     const auto to_absolute = [](float normalized, int extent, int origin,
                                 int virtual_origin, int virtual_extent) {
-      const auto pixel = static_cast<LONG>(std::clamp(normalized, 0.0f, 1.0f) * (extent - 1));
+      const auto pixel = static_cast<LONG>(std::lround(
+          static_cast<double>(std::clamp(normalized, 0.0f, 1.0f)) *
+          (extent - 1)));
       const auto range = (std::max)(1, virtual_extent - 1);
       return static_cast<LONG>(std::clamp<int64_t>(
-          ((static_cast<int64_t>(pixel) + origin - virtual_origin) * 65535 + range / 2) / range,
+          ((static_cast<int64_t>(pixel) + origin - virtual_origin) * 65535 +
+           range / 2) /
+              range,
           0, 65535));
     };
     ip.mi.dx = to_absolute(remote_action.m.x, display.width, display.left, virtual_left, virtual_width);

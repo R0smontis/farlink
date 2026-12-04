@@ -22,7 +22,7 @@ namespace crossdesk {
 
 struct BitrateTier {
   std::string name;
-  int mbps = 0;  // 0 = Auto (no cap); 1..100 = explicit Mbps ceiling
+  int mbps = 0;  // 0 = Auto (no cap); 1..500 = explicit Mbps ceiling
 };
 
 struct BitrateCapPreset {
@@ -31,10 +31,12 @@ struct BitrateCapPreset {
   static constexpr int kAutoIndex = 0;
   static constexpr int kNoCapBps = 0;
   static constexpr int kMinExplicitMbps = 1;
-  static constexpr int kMaxExplicitMbps = 100;
+  static constexpr int kRecommendedMaxMbps = 100;
+  static constexpr int kDefaultCustomMbps = 50;
+  static constexpr int kMaxExplicitMbps = 500;
+  static constexpr int kLegacyWireMaxBps = kRecommendedMaxMbps * 1'000'000;
   static constexpr int kWireMaxBps = kMaxExplicitMbps * 1'000'000;
   static constexpr int kMaxCustomTiers = 12;
-
   static std::vector<BitrateTier> DefaultTiers() {
     return {
         {"自动（原画）", 0},
@@ -82,10 +84,26 @@ struct BitrateCapPreset {
   static int BpsForIndex(int index) { return BpsForIndex(DefaultTiers(), index); }
   static int IndexForBps(int bps) { return IndexForBps(DefaultTiers(), bps); }
 
+  static int ClampCustomMbps(int mbps) {
+    return std::clamp(mbps, kMinExplicitMbps, kMaxExplicitMbps);
+  }
+
   static int ClampWireBps(int bps) {
     if (bps < 0) return kNoCapBps;
     if (bps > kWireMaxBps) return kWireMaxBps;
     return bps;
+  }
+
+  // Legacy peers (v1.7.7 and earlier) reject max_bitrate_bps > 100 Mbps.
+  static int WireCapBpsForPeer(int requested_bps, bool peer_supports_high_bitrate) {
+    if (requested_bps <= 0) return kNoCapBps;
+    const int max_bps = peer_supports_high_bitrate ? kWireMaxBps : kLegacyWireMaxBps;
+    return std::min(requested_bps, max_bps);
+  }
+
+  // Mbps * 1e6 bits/s / 8 * 3600 s / 1e9 = Mbps * 0.45 GB/hour.
+  static constexpr double EstimatedGbPerHour(int mbps) {
+    return mbps <= 0 ? 0.0 : static_cast<double>(mbps) * 0.45;
   }
 };
 

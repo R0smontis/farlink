@@ -195,6 +195,9 @@ struct HostInfo {
   bool supports_deskhub_resolution;
   bool supports_deskhub_fps15;
   bool supports_deskhub_bandwidth;
+  // Optional capability; absent or false means the peer caps
+  // PreviewSubscription.max_bitrate_bps at 100 Mbps (v1.7.7 and earlier).
+  bool supports_high_bitrate;
   // Optional capability; absent or false means the peer only understands the
   // legacy 30/60 frame rates. High-rate senders must clamp to 60 without it.
   bool supports_high_fps;
@@ -269,6 +272,8 @@ struct VideoSettings {
   int preference;  // 0: frame rate, 1: quality, 2: balanced
   uint32_t request_id;
   bool accepted;  // Only meaningful in video_settings_status.
+  // VideoAdaptiveResolutionMode: 0 = unset/legacy, 1 = disabled (locked), 2 = enabled.
+  uint8_t adaptive_resolution;
 };
 
 struct VideoCodecStatus {
@@ -278,7 +283,9 @@ struct VideoCodecStatus {
 inline bool ValidVideoSettings(const VideoSettings& settings) {
   return settings.quality >= 0 && settings.quality <= 2 &&
          IsValidVideoFrameRate(settings.frame_rate) &&
-         settings.preference >= 0 && settings.preference <= 2;
+         settings.preference >= 0 && settings.preference <= 2 &&
+         settings.adaptive_resolution <=
+             static_cast<uint8_t>(VideoAdaptiveResolutionMode::kEnabled);
 }
 
 inline constexpr std::size_t kMaxTextInputBytes = 16 * 1024;

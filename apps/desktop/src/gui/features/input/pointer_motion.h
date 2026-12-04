@@ -37,6 +37,8 @@ class PointerMotion {
     return {static_cast<float>(x_), static_cast<float>(y_)};
   }
 
+  void Reset() { previous_.reset(); }
+
  private:
   std::optional<VideoPoint> previous_;
   VideoPoint size_{};

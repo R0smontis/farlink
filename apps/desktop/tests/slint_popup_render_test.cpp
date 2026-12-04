@@ -100,10 +100,10 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     if (!Check(shortcut == "Win+L" && !stream->get_control_center_open(),
                "Shortcut selection must close the menu immediately")) return false;
     open_menu(91);
-    // 60 fps follows the three high-refresh tiers, which this peer did not advertise.
-    screen.Click(770, top + 212 + 28 * stream->get_bitrate_tiers()->row_count(), 4);
+    // 60 fps follows the 5 anchored presets + adaptive toggle + divider + 3 high-refresh tiers.
+    screen.Click(770, top + 6 + 65 + 6 + 168 + 9 + 3 * 28 + 14, 4);
     screen.Click(340, top + 300);
-    if (!Check(!stream->get_control_center_open() && video_changes == repeat + 1,
+    if (!Check(video_changes == repeat + 1 && !stream->get_control_center_open(),
                "Video selection and outside dismissal must respond immediately")) return false;
   }
   stream->set_secure_attention_supported(false);

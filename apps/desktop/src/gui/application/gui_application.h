@@ -238,11 +238,17 @@ private:
 #endif
 
   void Cleanup();
+#ifndef __OHOS__
+  bool BeginUpdateInstallRestart(const std::filesystem::path& asset_path,
+                                 int asset_kind, const std::string& target_tag,
+                                 std::string* error_out);
+  void LoadStartupUpdateRecovery();
+  void TickUpdateRecovery();
+#endif
 
   void OpenFileDialog(const std::string& title,
                       std::function<void(std::string)> completion);
   bool OpenUrl(const std::string &url);
-
   std::unique_ptr<SlintUi> ui_;
   // Index 0 = connection window, 1 = DeskHub window. Created lazily when the
   // settings dialog first opens for that window.

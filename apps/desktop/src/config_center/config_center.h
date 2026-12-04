@@ -190,9 +190,15 @@ class ConfigCenter {
   // Anything outside [0, 1] is rejected; unknown devices default to 0.
   int SetKeyboardShortcutMode(const std::string& device, int mode);
   // Zero leaves the congestion controller uncapped. An explicit per-device
-  // ceiling is a whole number of Mbps in [1, 100]; other devices inherit
+  // ceiling is a whole number of Mbps in [1, 500]; other devices inherit
   // the desktop preference.
   int SetVideoBitrateCapBps(const std::string& device, int bps);
+  // Per-device custom bitrate mode (1..500 Mbps) and saved custom Mbps value.
+  int SetCustomBitrateEnabled(const std::string& device, bool enabled);
+  int SetCustomBitrateMbps(const std::string& device, int mbps);
+  int SetVideoQualityPreset(const std::string& device, int preset);
+  // Adaptive resolution toggle: false (default) locks anchored resolution.
+  int SetAdaptiveResolutionEnabled(const std::string& device, bool enabled);
   // Cursor mode: 0 = smart, 1 = controller, 2 = host. A device's explicit
   // selection takes precedence over the desktop default, including smart.
   int SetDeviceCursorMode(const std::string& device, int mode);
@@ -276,6 +282,10 @@ class ConfigCenter {
   bool IsCtrlCommandSwapEnabled(const std::string& device) const;
   int SetCtrlCommandSwapEnabled(const std::string& device, bool enabled);
   int GetVideoBitrateCapBps(const std::string& device) const;
+  bool IsCustomBitrateEnabled(const std::string& device) const;
+  int GetCustomBitrateMbps(const std::string& device) const;
+  int GetVideoQualityPreset(const std::string& device) const;
+  bool IsAdaptiveResolutionEnabled(const std::string& device) const;
   int GetDeviceCursorMode(const std::string& device) const;
   std::vector<BitrateTierConfig> GetBitrateTiers() const;
   NetworkOverlayConfig GetNetworkOverlayConfig() const;
@@ -389,6 +399,10 @@ class ConfigCenter {
   std::map<std::string, int> device_keyboard_shortcut_mode_;
   std::map<std::string, int> device_ctrl_cmd_swap_;
   std::map<std::string, int> device_video_bitrate_cap_bps_;
+  std::map<std::string, int> device_custom_bitrate_enabled_;
+  std::map<std::string, int> device_custom_bitrate_mbps_;
+  std::map<std::string, int> device_video_quality_preset_;
+  std::map<std::string, int> device_adaptive_resolution_;
   std::map<std::string, int> device_cursor_mode_;
   std::map<std::string, std::vector<DisplayResolutionPreference>> remote_display_preferences_;
   int deskhub_resolution_ = 0;

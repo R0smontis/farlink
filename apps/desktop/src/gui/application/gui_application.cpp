@@ -47,6 +47,8 @@
 #include "features/about/about_catalog.h"
 #ifndef __OHOS__
 #include "features/update/update_check_ui.h"
+#include "features/update/update_installer.h"
+#include "features/update/update_session_recovery.h"
 #endif
 #include "features/feedback/diagnostic_export.h"
 #include "features/file_transfer/transfer_notification_layout.h"
@@ -63,6 +65,7 @@
 #include "features/input/keyboard_platform_support.h"
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
+#include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/bitrate_tiers.h"
 #include "features/settings/network_overlay.h"
 #include "features/settings/network_overlay_presets.h"
@@ -81,6 +84,7 @@
 #include "rendering/video_frame_diagnostics.h"
 #include "privacy/privacy_cover_style.h"
 #include "runtime/privacy_control_state.h"
+#include "features/settings/video_quality_preset.h"
 #if _WIN32
 #include <windows.h>
 
@@ -1107,7 +1111,10 @@ struct GuiApplication::StreamView {
   bool cursor_embedded = false;
   bool relative_input = false;
   bool align_next_absolute = false;
+  PointerMotion pointer_motion;
   RelativePointerMotion relative_pointer;
+  uint64_t last_relative_move_tick = 0;
+  uint64_t last_relative_resync_tick = 0;
 #if defined(_WIN32)
   bool cursor_refresh_pending = false;
 #endif
@@ -1121,8 +1128,13 @@ struct GuiApplication::StreamView {
   int chrome_attempts = 30;
 #endif
   bool was_visible = false;
+  std::chrono::steady_clock::time_point last_stats_ui_sync{};
+  bool last_stats_visible = false;
+  bool last_overlay_enabled = false;
+  int last_stats_language = -1;
+  MiniRtcConnectionStatus last_stats_status =
+      MiniRtcConnectionStatus::MiniRtcConnectionDisconnected;
   // Cached refresh-rate constraint for the display this window is on. The
-  // display id is recomputed each sync tick (cheap); the refresh rate and the
   // resulting max tier are only re-derived when the window moves to a different
   // display, since SDL cannot deliver a display-change event for a winit window.
   SDL_DisplayID stream_display = 0;
@@ -1170,7 +1182,10 @@ struct GuiApplication::StreamView {
   }
 
   void ResetPointerMotion() {
+    pointer_motion.Reset();
     relative_pointer.Reset();
+    last_relative_move_tick = 0;
+    last_relative_resync_tick = 0;
     align_next_absolute = false;
     window->invoke_reset_pointer_handoff();
   }
@@ -1336,6 +1351,15 @@ struct GuiApplication::SlintUi {
   slint::ComponentHandle<ui::MainWindow> wall = ui::MainWindow::create();
 #ifndef __OHOS__
   std::optional<updates::UpdateCheckUi> update_check;
+  struct PendingUpdateInstall {
+    std::filesystem::path asset_path;
+    updates::UpdateAssetKind kind = updates::UpdateAssetKind::none;
+    std::chrono::steady_clock::time_point launch_at{};
+  };
+  std::optional<PendingUpdateInstall> pending_update_install;
+  updates::HostReconnectScheduler host_reconnects;
+  std::vector<updates::RecoverableSession> startup_recovery_sessions;
+  std::chrono::steady_clock::time_point startup_recovery_deadline{};
 #endif
   auto& Window(bool gallery) { return gallery ? wall : main; }
   std::map<std::string, StreamView> streams;
@@ -1383,6 +1407,9 @@ struct GuiApplication::SlintUi {
   int gallery_native_titlebar_attempts = 0;
   int localized_language = -1;
   std::chrono::steady_clock::time_point last_clipboard_poll{};
+  std::chrono::steady_clock::time_point last_main_window_sync{};
+  std::chrono::steady_clock::time_point last_recent_list_sync{};
+  std::chrono::milliseconds ui_timer_interval{16};
   slint::Timer video_timer;
 #if defined(__APPLE__)
   MacVideoFrameScheduler video_scheduler;
@@ -1568,6 +1595,7 @@ int GuiApplication::Run(bool login_launch) {
   // ordinary LAN connection dialog for a command-line launch as well.
   ui_->lan_launch_pending = GetLaunchOptions().lan_connect;
 #ifndef __OHOS__
+  LoadStartupUpdateRecovery();
   if (!login_launch && !ui_->lan_launch_pending
 #if defined(__linux__)
       && !HeadlessConsole::Instance().active() && !std::getenv("CROSSDESK_HEADLESS_ACTIVE")
@@ -1811,8 +1839,16 @@ void GuiApplication::InitializeUi() {
   BindMainCallbacks();
   BindMainCallbacks(true);
 #ifndef __OHOS__
-  ui_->update_check.emplace(CROSSDESK_VERSION, *config_center_, ui_->main, ui_->wall,
-      [this](const std::string& url) { return OpenUrl(url); });
+  ui_->update_check.emplace(
+      CROSSDESK_VERSION, *config_center_, path_manager_->GetCachePath(),
+      ui_->main, ui_->wall,
+      [this](const std::string& url) { return OpenUrl(url); },
+      [this](const std::filesystem::path& asset_path,
+             updates::UpdateAssetKind kind, const std::string& target_tag,
+             std::string* error_out) {
+        return BeginUpdateInstallRestart(asset_path, static_cast<int>(kind),
+                                         target_tag, error_out);
+      });
 #endif
   InitializeSystemTray();
   UpdateLocalization();
@@ -2611,13 +2647,19 @@ namespace {
 // the user-initiated settings callback and the display-driven re-evaluation that
 // drops an unavailable tier.
 bool SendVideoSettingsRequest(gui_detail::RemoteSession& props, int quality,
-                              int frame_rate, int preference) {
+                              int frame_rate, int preference,
+                              bool adaptive_resolution) {
   if (!props.peer_ ||
       props.connection_status_.load() != MiniRtcConnectionStatus::MiniRtcConnectionConnected)
     return false;
+  const uint8_t adaptive_wire = static_cast<uint8_t>(
+      adaptive_resolution ? VideoAdaptiveResolutionMode::kEnabled
+                          : VideoAdaptiveResolutionMode::kDisabled);
+  const int effective_preference =
+      EffectiveDegradationPreference(frame_rate, adaptive_wire);
   RemoteAction action{};
   action.type = ControlType::video_settings;
-  action.vs = {quality, frame_rate, preference};
+  action.vs = {quality, frame_rate, effective_preference, 0, false, adaptive_wire};
   if (!ValidVideoSettings(action.vs)) return false;
   std::lock_guard lock(props.video_settings_mutex_);
   if (!props.video_settings_supported_) return false;
@@ -2951,30 +2993,67 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       if (!props->closing_) ApplyTrueColorToSession(*props, enabled);
     }
   });
-  stream->on_change_video_settings([this, &view](int quality, int frame_rate_index,
-                                          int preference) {
+  stream->on_change_video_settings([this, &view](int /*quality*/, int frame_rate_index,
+                                          int /*preference*/) {
     const auto& props = view.session;
     const int requested = VideoFrameRateForIndex(frame_rate_index);
-    // Remember the tier the user actually asked for — not the clamped value —
-    // so the preference survives a temporary capability/display limitation and
-    // is applied at the next session start. A failed write does not block the
-    // in-session change.
     if (IsValidVideoFrameRate(requested))
       config_center_->SetVideoFrameRatePreference(requested);
-    // Record the per-session intent too: this is the tier the display and
-    // capability re-evaluation converges toward, so a later improvement (a
-    // faster panel, a capable peer arriving) can raise the wire tier back
-    // toward what the user actually wants. Only a chip choice rewrites it.
     if (IsValidVideoFrameRate(requested)) {
       std::lock_guard settings_lock(props->video_settings_mutex_);
       props->requested_video_frame_rate_ = requested;
     }
-    // The requested tier is clamped by both the peer capability and the display
-    // this window is on: a tier above either cannot be presented, so the wire
-    // request drops to the highest tier that is actually available.
     const int frame_rate = EffectiveVideoFrameRate(
         requested, props->high_fps_supported_.load(), view.stream_refresh_hz);
-    SendVideoSettingsRequest(*props, quality, frame_rate, preference);
+    const auto preset = ClampVideoQualityPreset(props->video_quality_preset_.load());
+    const int quality = VideoQualityPresetWireQuality(preset);
+    const bool adaptive = props->adaptive_resolution_.load();
+    const int preference = EffectiveDegradationPreference(
+        frame_rate, std::optional<bool>(adaptive));
+    SendVideoSettingsRequest(*props, quality, frame_rate, preference, adaptive);
+    props->preview_needs_sync_ = true;
+  });
+  stream->on_choose_video_quality_preset([this, &view](int index) {
+    const auto& props = view.session;
+    const auto preset = ClampVideoQualityPreset(index);
+    const int preset_value = static_cast<int>(preset);
+    if (!props->device_preference_key_.empty()) {
+      config_center_->SetVideoQualityPreset(props->device_preference_key_,
+                                            preset_value);
+    }
+    props->video_quality_preset_.store(preset_value);
+    view.window->set_video_quality_preset_index(preset_value);
+    const int quality = VideoQualityPresetWireQuality(preset);
+    const bool adaptive = props->adaptive_resolution_.load();
+    int frame_rate = 60;
+    {
+      std::lock_guard settings_lock(props->video_settings_mutex_);
+      frame_rate = props->video_settings_.frame_rate;
+    }
+    const int preference = EffectiveDegradationPreference(
+        frame_rate, std::optional<bool>(adaptive));
+    SendVideoSettingsRequest(*props, quality, frame_rate, preference, adaptive);
+    props->preview_needs_sync_ = true;
+  });
+  stream->on_toggle_adaptive_resolution([this, &view](bool enabled) {
+    const auto& props = view.session;
+    if (!props->device_preference_key_.empty()) {
+      config_center_->SetAdaptiveResolutionEnabled(props->device_preference_key_,
+                                                   enabled);
+    }
+    props->adaptive_resolution_.store(enabled);
+    view.window->set_adaptive_resolution_enabled(enabled);
+    const auto preset = ClampVideoQualityPreset(props->video_quality_preset_.load());
+    const int quality = VideoQualityPresetWireQuality(preset);
+    int frame_rate = 60;
+    {
+      std::lock_guard settings_lock(props->video_settings_mutex_);
+      frame_rate = props->video_settings_.frame_rate;
+    }
+    const int preference = EffectiveDegradationPreference(
+        frame_rate, std::optional<bool>(enabled));
+    SendVideoSettingsRequest(*props, quality, frame_rate, preference, enabled);
+    props->preview_needs_sync_ = true;
   });
   stream->on_choose_bitrate_cap([this, &view](int index) {
     const auto& props = view.session;
@@ -2984,12 +3063,45 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     const int bps = tier->mbps * 1'000'000;
     if (config_center_->SetVideoBitrateCapBps(
             props->device_preference_key_, bps) != 0) {
-      view.window->set_bitrate_cap_index(BitrateTierIndex(
-          *view.bitrate_tier_model, props->video_bitrate_cap_bps_.load()));
+      view.window->set_bitrate_cap_index(
+          props->custom_bitrate_enabled_.load()
+              ? -1
+              : BitrateTierIndex(*view.bitrate_tier_model,
+                                 props->video_bitrate_cap_bps_.load()));
       return;
     }
+    if (!props->device_preference_key_.empty()) {
+      config_center_->SetCustomBitrateEnabled(props->device_preference_key_, false);
+    }
+    props->custom_bitrate_enabled_.store(false);
     props->video_bitrate_cap_bps_.store(bps);
+    view.window->set_custom_bitrate_enabled(false);
     view.window->set_bitrate_cap_index(index);
+    props->preview_needs_sync_ = true;
+  });
+  stream->on_apply_custom_bitrate([this, &view](bool enabled, int mbps) {
+    const auto& props = view.session;
+    const int clamped_mbps = BitrateCapPreset::ClampCustomMbps(mbps);
+    const int bps = enabled ? clamped_mbps * 1'000'000 : BitrateCapPreset::kNoCapBps;
+    if (!props->device_preference_key_.empty()) {
+      if (config_center_->SetCustomBitrateMbps(
+              props->device_preference_key_, clamped_mbps) != 0 ||
+          config_center_->SetCustomBitrateEnabled(
+              props->device_preference_key_, enabled) != 0 ||
+          config_center_->SetVideoBitrateCapBps(
+              props->device_preference_key_, bps) != 0) {
+        view.window->set_custom_bitrate_enabled(props->custom_bitrate_enabled_.load());
+        view.window->set_custom_bitrate_mbps(props->custom_bitrate_mbps_.load());
+        return;
+      }
+    }
+    props->custom_bitrate_enabled_.store(enabled);
+    props->custom_bitrate_mbps_.store(clamped_mbps);
+    props->video_bitrate_cap_bps_.store(bps);
+    view.window->set_custom_bitrate_enabled(enabled);
+    view.window->set_custom_bitrate_mbps(clamped_mbps);
+    view.window->set_bitrate_cap_index(
+        enabled ? -1 : BitrateTierIndex(*view.bitrate_tier_model, bps));
     props->preview_needs_sync_ = true;
   });
   BindBitrateTierEditor(stream, *config_center_, [this] { SyncBitrateTierModels(); });
@@ -3166,11 +3278,29 @@ void GuiApplication::Tick() {
     exit_ = true;
   }
 #endif
+#ifndef __OHOS__
+  if (ui_ && ui_->pending_update_install &&
+      std::chrono::steady_clock::now() >= ui_->pending_update_install->launch_at) {
+    auto pending = std::move(*ui_->pending_update_install);
+    ui_->pending_update_install.reset();
+    const auto launch =
+        updates::LaunchStagedInstall(pending.asset_path, pending.kind);
+    if (launch.launched) {
+      LOG_INFO("Staged update installer launched; shutting down to apply update");
+      exit_ = true;
+    } else {
+      LOG_ERROR("Failed to launch staged update installer: {}", launch.error);
+    }
+  }
+#endif
   if (exit_) {
     BeginShutdown();
     if (ShutdownDrained()) slint::quit_event_loop();
     return;
   }
+#ifndef __OHOS__
+  TickUpdateRecovery();
+#endif
   if (ui_->portable_media_refresh_pending && !HasActiveSession()) {
     ui_->portable_media_refresh_pending = false;
     ui_->gallery.stream_settings = config_center_->GetDeskHubStreamSettings();
@@ -3460,8 +3590,28 @@ void GuiApplication::Tick() {
   // session windows have been synchronized, including the last session close.
   if (ui_->tray) ui_->tray->SyncDockVisibility();
 #endif
+  // Adapt UI tick cadence so idle windows/tray do not spin at 62.5 Hz.
+  const bool needs_fast_tick =
+      exit_ || !ui_->streams.empty() || HasActiveSession() ||
+      screen_capturer_is_started_ ||
+      (ui_->wall->window().is_visible() && !ui_->wall->window().is_minimized()) ||
+      (lan_connecting_ && !lan_connecting_->closing) ||
+      !ui_->batch_operations.empty()
+#ifndef __OHOS__
+      || ui_->pending_update_install.has_value() ||
+      !ui_->startup_recovery_sessions.empty()
+#endif
+      ;
+  const bool main_visible =
+      ui_->main->window().is_visible() && !ui_->main->window().is_minimized();
+  const auto target_interval =
+      needs_fast_tick ? 16ms : (main_visible ? 100ms : 250ms);
+  if (target_interval != ui_->ui_timer_interval) {
+    ui_->ui_timer_interval = target_interval;
+    ui_->timer.start(slint::TimerMode::Repeated, target_interval,
+                     [this] { Tick(); });
+  }
 }
-
 void GuiApplication::ShareLocalCursorState() {
   constexpr auto kCursorEchoSuppressionInterval = 300ms;
   constexpr auto kCursorStateHeartbeatInterval = 500ms;
@@ -3976,6 +4126,23 @@ void GuiApplication::SyncMainWindow() {
   if (!ui_) {
     return;
   }
+  const auto sync_now = std::chrono::steady_clock::now();
+  const bool main_visible =
+      ui_->main->window().is_visible() && !ui_->main->window().is_minimized();
+  const bool has_urgent_main_update =
+      re_enter_remote_id_ || show_offline_warning_window_ ||
+      reload_recent_connections_
+#if defined(__APPLE__)
+      || ui_->main_native_titlebar_attempts > 0 ||
+      ui_->gallery_native_titlebar_attempts > 0
+#endif
+      ;
+  if (!main_visible && !has_urgent_main_update &&
+      ui_->last_main_window_sync != std::chrono::steady_clock::time_point{} &&
+      sync_now - ui_->last_main_window_sync < 500ms) {
+    return;
+  }
+  ui_->last_main_window_sync = sync_now;
 #if _WIN32
   ConfigureWindowsWindowIcons(ui_->main->window().win32_hwnd());
 #endif
@@ -4033,6 +4200,12 @@ void GuiApplication::SyncMainWindow() {
     ui_->main->set_offline_warning(UiText(offline_warning_text_));
     show_offline_warning_window_ = false;
   }
+  if (!ui_->recent_model_signature.empty() && !reload_recent_connections_ &&
+      ui_->last_recent_list_sync != std::chrono::steady_clock::time_point{} &&
+      sync_now - ui_->last_recent_list_sync < 150ms) {
+    return;
+  }
+  ui_->last_recent_list_sync = sync_now;
 
   // Keep this filter separate from DeskHub's current group, keyed by name so
   // adding/removing groups does not silently select a different one by index.
@@ -4518,8 +4691,11 @@ void GuiApplication::SyncBitrateTierModels() {
   for (auto& [_, view] : ui_->streams) {
     view.window->set_bitrate_tier_revision(view.window->get_bitrate_tier_revision() + 1);
     ui::UpdateModelRows(*view.bitrate_tier_model, rows);
-    view.window->set_bitrate_cap_index(BitrateTierIndex(
-        *view.bitrate_tier_model, view.session->video_bitrate_cap_bps_.load()));
+    view.window->set_bitrate_cap_index(
+        view.session->custom_bitrate_enabled_.load()
+            ? -1
+            : BitrateTierIndex(*view.bitrate_tier_model,
+                               view.session->video_bitrate_cap_bps_.load()));
   }
 }
 
@@ -4690,6 +4866,13 @@ void GuiApplication::SyncShellDropTarget(StreamView& view) {
     view.shell_drop.reset();
     view.shell_install_attempted = false;
     return;
+  }
+  if (view.shell_export && view.shell_export->outside &&
+      controlled_remote_id_ != remote) {
+    if (view.shell_export->id)
+      transfers_.FinishShellDrag(remote, view.shell_export->id, {}, false);
+    if (view.shell_drop) view.shell_drop->CancelExport();
+    view.shell_export.reset();
   }
   using Press = StreamView::ExportGesture::SecondaryPress;
   if (view.shell_export && view.shell_export->deferred == Press::AwaitingSource &&
@@ -5085,27 +5268,55 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         props->applied_video_settings_.frame_rate > 0
             ? props->applied_video_settings_.frame_rate
             : props->video_settings_.frame_rate;
-    // The bitrate cap rides the negotiated subscription bandwidth field, so
-    // it is selectable exactly when the peer speaks that extension. The cap
-    // itself applies live without the video_settings handshake.
     stream->set_bitrate_cap_enabled(
         status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
         props->preview_subscription_supported_.load() &&
         props->preview_bandwidth_supported_.load());
-    // The persisted per-device cap seeds exactly once, on the UI thread and
-    // before the subscription merge could publish a session default the user
-    // never confirmed for this device. Seeding needs no re-send: the first
-    // subscription after seeding already carries the cap. It must run ahead
-    // of the index read below or the first frame would flash Auto. The flag
-    // latches only once the device key exists: a sync that ran before the
-    // connection assigned it must not consume the one-shot seed.
     if (!props->device_preference_key_.empty() &&
         !props->bitrate_cap_seeded_.exchange(true)) {
-      props->video_bitrate_cap_bps_.store(
-          config_center_->GetVideoBitrateCapBps(props->device_preference_key_));
+      const bool custom_enabled =
+          config_center_->IsCustomBitrateEnabled(props->device_preference_key_);
+      const int custom_mbps = BitrateCapPreset::ClampCustomMbps(
+          config_center_->GetCustomBitrateMbps(props->device_preference_key_));
+      const int cap_bps = custom_enabled
+                              ? custom_mbps * 1'000'000
+                              : config_center_->GetVideoBitrateCapBps(
+                                    props->device_preference_key_);
+      props->custom_bitrate_enabled_.store(custom_enabled);
+      props->custom_bitrate_mbps_.store(custom_mbps);
+      props->video_bitrate_cap_bps_.store(cap_bps);
+      if (cap_bps > 0) props->preview_needs_sync_ = true;
     }
-    stream->set_bitrate_cap_index(BitrateTierIndex(
-        *view.bitrate_tier_model, props->video_bitrate_cap_bps_.load()));
+    if (!props->device_preference_key_.empty() &&
+        !props->quality_preset_seeded_.exchange(true)) {
+      const int saved_preset =
+          config_center_->GetVideoQualityPreset(props->device_preference_key_);
+      const bool saved_adaptive =
+          config_center_->IsAdaptiveResolutionEnabled(props->device_preference_key_);
+      props->video_quality_preset_.store(saved_preset);
+      props->adaptive_resolution_.store(saved_adaptive);
+      const int quality =
+          VideoQualityPresetWireQuality(ClampVideoQualityPreset(saved_preset));
+      const int preference = EffectiveDegradationPreference(
+          props->video_settings_.frame_rate, std::optional<bool>(saved_adaptive));
+      if (saved_preset != 0 || saved_adaptive) {
+        retier_quality = quality;
+        retier_frame_rate = props->video_settings_.frame_rate;
+        retier_preference = preference;
+        props->preview_needs_sync_ = true;
+      }
+    }
+    stream->set_video_quality_preset_index(props->video_quality_preset_.load());
+    stream->set_adaptive_resolution_enabled(props->adaptive_resolution_.load());
+    const bool custom_bitrate_active = props->custom_bitrate_enabled_.load();
+    stream->set_custom_bitrate_enabled(custom_bitrate_active);
+    stream->set_custom_bitrate_mbps(props->custom_bitrate_mbps_.load());
+    stream->set_high_bitrate_supported(props->high_bitrate_supported_.load());
+    stream->set_bitrate_cap_index(
+        custom_bitrate_active
+            ? -1
+            : BitrateTierIndex(*view.bitrate_tier_model,
+                               props->video_bitrate_cap_bps_.load()));
     stream->set_force_relay_enabled(config_center_->IsForceRelay());
     stream->set_host_mute_supported(
         props->control_mouse_ && status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
@@ -5116,7 +5327,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   // SendVideoSettingsRequest re-acquires it, so it must not run under the lock.
   if (retier_frame_rate != 0) {
     SendVideoSettingsRequest(*props, retier_quality, retier_frame_rate,
-                             retier_preference);
+                             retier_preference, props->adaptive_resolution_.load());
   }
   view.ObserveWindowState();
 
@@ -5157,7 +5368,39 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_remote_resolution_index(selected);
     stream->set_remote_resolution_feedback(UiText(
         state.failed ? localization::video_settings_failed[localization_language_index_] : ""));
+    int current_video_w = 0;
+    int current_video_h = 0;
+    {
+      std::lock_guard frame_lock(props->video_frame_mutex_);
+      current_video_w = props->video_width_;
+      current_video_h = props->video_height_;
+    }
+    stream->set_original_quality_label(UiText(FormatOriginalQualityPresetLabel(
+        view.resolution_choices, current_video_w, current_video_h)));
   }
+  const auto stats_now = std::chrono::steady_clock::now();
+  const bool stats_visible_now = stream->get_stats_visible();
+  const bool overlay_enabled_now = stats_visible_now;
+  const auto stats_ui_interval =
+      stats_visible_now ? 250ms : 500ms;
+  const bool stats_ui_due =
+      view.last_stats_ui_sync == std::chrono::steady_clock::time_point{} ||
+      status != view.last_stats_status ||
+      stats_visible_now != view.last_stats_visible ||
+      overlay_enabled_now != view.last_overlay_enabled ||
+      localization_language_index_ != view.last_stats_language ||
+      stats_now - view.last_stats_ui_sync >= stats_ui_interval;
+  if (!stats_ui_due) {
+#if defined(_WIN32)
+    view.RefreshPointerCursor();
+#endif
+    return;
+  }
+  view.last_stats_ui_sync = stats_now;
+  view.last_stats_status = status;
+  view.last_stats_visible = stats_visible_now;
+  view.last_overlay_enabled = overlay_enabled_now;
+  view.last_stats_language = localization_language_index_;
 
   const auto net = props->net_traffic_stats_.Load();
   const auto codecs = props->net_traffic_stats_.LoadVideoCodecs();
@@ -5289,17 +5532,19 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   // Customizable monospace network overlay. Composes only the fields enabled
   // by the user, in either vertical multi-line or compact horizontal format.
-  {
+  if (overlay_enabled_now) {
     char clock_text[16] = "--:--:--";
-    const std::time_t now_wall = std::time(nullptr);
-    std::tm local_tm{};
+    if (stream->get_overlay_show_clock()) {
+      const std::time_t now_wall = std::time(nullptr);
+      std::tm local_tm{};
 #ifdef _WIN32
-    const bool have_local_time = localtime_s(&local_tm, &now_wall) == 0;
+      const bool have_local_time = localtime_s(&local_tm, &now_wall) == 0;
 #else
-    const bool have_local_time = localtime_r(&now_wall, &local_tm) != nullptr;
+      const bool have_local_time = localtime_r(&now_wall, &local_tm) != nullptr;
 #endif
-    if (have_local_time) {
-      std::strftime(clock_text, sizeof(clock_text), "%H:%M:%S", &local_tm);
+      if (have_local_time) {
+        std::strftime(clock_text, sizeof(clock_text), "%H:%M:%S", &local_tm);
+      }
     }
     std::string resolution_short;
     {
@@ -5512,9 +5757,11 @@ void GuiApplication::RequestVideoPresent() {
         view.session->video_latency_->RecordFrameWake(queued_ms);
     }
     PresentPendingVideoFrame();
+    if (!ui_->video_timer.running()) {
+      ScheduleNextVideoFrame();
+    }
   });
 }
-
 #if defined(__APPLE__)
 void GuiApplication::UpdateVideoFrameScheduler() {
   if (!ui_->video_scheduler.IsRunning()) return;
@@ -5541,6 +5788,19 @@ void GuiApplication::ScheduleNextVideoFrame() {
     return;
   }
 #endif
+
+  bool any_visible_stream = false;
+  for (const auto& [_, view] : ui_->streams) {
+    if (view.Visible()) {
+      any_visible_stream = true;
+      break;
+    }
+  }
+  if (!any_visible_stream) {
+    ui_->video_timer.stop();
+    next_video_frame_time_ = {};
+    return;
+  }
 
   constexpr auto frame_interval = std::chrono::nanoseconds(1'000'000'000 / 60);
   const auto now = std::chrono::steady_clock::now();
@@ -6724,21 +6984,85 @@ void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& sess
 }
 
 void GuiApplication::CloseDisconnectedSessions() {
+  struct RestartSchedule {
+    updates::RecoverableSession session;
+    std::string saved_password;
+    updates::HostRestartNotice notice;
+  };
   std::vector<std::string> closed;
+  std::vector<RestartSchedule> restart_schedules;
   {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [id, props] : remote_sessions_) {
       if (props && props->remote_close_pending_.exchange(false)) {
         closed.push_back(id);
+#ifndef __OHOS__
+        if (props->host_restarting_.load(std::memory_order_acquire)) {
+          RestartSchedule sched;
+          sched.session.is_lan = (props->lan_session_ != nullptr);
+          sched.session.remote_id = id;
+          sched.session.lan_address = props->lan_endpoint_address_;
+          sched.session.lan_port = props->lan_endpoint_port_;
+          sched.session.lan_device_id = props->lan_device_id_;
+          sched.session.remember_password = props->remember_password_;
+          sched.session.watch_only = props->watch_only_;
+          if (props->remember_password_ && props->remote_password_[0] != '\0') {
+            sched.saved_password = props->remote_password_;
+          }
+          sched.notice.reason = "update";
+          sched.notice.retry_after_ms =
+              props->host_restart_retry_after_ms_.load(std::memory_order_relaxed);
+          sched.notice.window_ms =
+              props->host_restart_window_ms_.load(std::memory_order_relaxed);
+          restart_schedules.push_back(std::move(sched));
+        }
+#endif
       }
     }
   }
   // CloseRemoteSession drains transport callbacks and takes the session map
   // lock. Do this on the UI thread, outside both the callback and map lock.
   for (const auto& id : closed) DisconnectSession(id);
+#ifndef __OHOS__
+  if (!restart_schedules.empty() && ui_) {
+    const auto now = updates::HostReconnectScheduler::Clock::now();
+    for (auto& sched : restart_schedules) {
+      if (sched.session.is_lan &&
+          (sched.session.lan_address.empty() || sched.session.lan_port == 0)) {
+        for (const auto& [_, recent] : recent_connections_) {
+          if (recent.remote_id == sched.session.remote_id) {
+            sched.session.lan_address = recent.lan.address;
+            sched.session.lan_port = recent.lan.port;
+            if (sched.session.lan_device_id.empty())
+              sched.session.lan_device_id = recent.lan.device_id;
+            if (sched.saved_password.empty() && recent.remember_password)
+              sched.saved_password = recent.password;
+            break;
+          }
+        }
+      } else if (!sched.session.is_lan && sched.saved_password.empty()) {
+        for (const auto& [_, recent] : recent_connections_) {
+          if (recent.remote_id == sched.session.remote_id && recent.remember_password) {
+            sched.saved_password = recent.password;
+            sched.session.remember_password = true;
+            break;
+          }
+        }
+      }
+      LOG_INFO("Scheduling auto-reconnect after host update restart: id={}, lan={}",
+               sched.session.remote_id, sched.session.is_lan);
+      ui_->host_reconnects.Schedule(std::move(sched.session),
+                                    std::move(sched.saved_password),
+                                    sched.notice, now);
+    }
+  }
+#endif
 }
 
 void GuiApplication::DisconnectSession(const std::string& remote_id) {
+#ifndef __OHOS__
+  if (ui_) ui_->host_reconnects.Cancel(remote_id);
+#endif
   // A user disconnect also cancels work that could reconnect this device.
   // Mark in place: this can run while SyncGallery is iterating the queue.
   for (auto& operation : ui_->batch_operations) {
@@ -6765,9 +7089,10 @@ void GuiApplication::DisconnectSession(const std::string& remote_id) {
   if (!props) {
     return;
   }
-  if (controlled_remote_id_ == remote_id)
+  if (controlled_remote_id_ == remote_id) {
     ReleaseControl();
-  else if (!gallery_group_control_id_.empty())
+    devices_.ForceResetInputCapture();
+  }
     ReleasePressedInput();
   keyboard_.ReleaseRemotePressedKeys(remote_id, "stream_window_closed");
   CloseRemoteSession(props);
@@ -6786,9 +7111,13 @@ void GuiApplication::SyncCursorMode(StreamView& view, int64_t connection_epoch) 
   stream->set_cursor_mode_supported(supported);
   stream->set_cursor_mode_index(supported ? view.cursor_preference : 0);
   const bool new_connection = connection_epoch != view.cursor_connection_epoch;
+  if (new_connection) {
 #if defined(_WIN32)
-  if (new_connection) stream->set_pointer_released(false);
+    stream->set_pointer_released(false);
 #endif
+    stream->invoke_reset_input_state();
+    view.ResetPointerMotion();
+  }
   if (!supported || new_connection) {
     view.cursor_request = -1;
     view.cursor_connection_epoch = connection_epoch;
@@ -6841,8 +7170,9 @@ void GuiApplication::SyncCursorMode(StreamView& view, int64_t connection_epoch) 
 }
 
 void GuiApplication::ResetPointerMotion() {
-  ui_->pointer_motion = {};
+  ui_->pointer_motion.Reset();
   ui_->wall->global<ui::RemoteCursor>().invoke_reset();
+  for (auto& [_, stream] : ui_->streams) stream.pointer_motion.Reset();
   if (auto* view = FindStreamView(controlled_remote_id_); view && ui_->gallery_control_id.empty())
     view->ResetPointerMotion();
 }
@@ -6879,25 +7209,30 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
     else if (relative_delta) *relative_delta = view->relative_pointer.Update({x, y}, *rect, percent);
     return point;
   }
-  if (!cursor.get_adjusted()) ui_->pointer_motion = {};
-  if (view && view->align_next_absolute && rect->Normalize(x, y)) {
-    view->align_next_absolute = false;
-    std::lock_guard lock(session.remote_cursor_state_mutex_);
-    const auto& state = session.remote_cursor_state_;
-    if (session.remote_cursor_state_received_ && state.position_valid &&
-        state.display_id == session.selected_display_
+  PointerMotion& motion = gallery ? ui_->pointer_motion : view->pointer_motion;
+  if (percent == 100) {
+    if (view) view->align_next_absolute = false;
+    motion.Reset();
+    if (cursor.get_adjusted()) cursor.set_adjusted_x(-1);
+  } else {
+    if (!cursor.get_adjusted()) motion.Reset();
+    if (view && view->align_next_absolute && rect->Normalize(x, y)) {
+      view->align_next_absolute = false;
+      std::lock_guard lock(session.remote_cursor_state_mutex_);
+      const auto& state = session.remote_cursor_state_;
+      if (session.remote_cursor_state_received_ && state.position_valid &&
+          state.display_id == session.selected_display_
 #if defined(_WIN32)
-        && state.render_mode == CursorRenderMode::separate &&
-        session.cursor_presentation_.HasFreshSample(SDL_GetTicks())
+          && state.render_mode == CursorRenderMode::separate &&
+          session.cursor_presentation_.HasFreshSample(SDL_GetTicks())
 #endif
-        ) {
-      const auto hotspot = rect->Local({state.x, state.y});
-      ui_->pointer_motion.Align({x, y}, {width, height}, hotspot);
-      cursor.set_adjusted_x(hotspot.x);
+          ) {
+        const auto hotspot = rect->Local({state.x, state.y});
+        motion.Align({x, y}, {width, height}, hotspot);
+        cursor.set_adjusted_x(hotspot.x);
+      }
     }
-  }
-  if (percent != 100 || cursor.get_adjusted()) {
-    const auto adjusted = ui_->pointer_motion.Update({x, y}, {width, height}, percent);
+    const auto adjusted = motion.Update({x, y}, {width, height}, percent);
     x = adjusted.x;
     y = adjusted.y;
     cursor.set_adjusted_x(x);
@@ -6926,7 +7261,18 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
   auto* view = ui_->gallery_control_id.empty() ? FindStreamView(props->remote_id_) : nullptr;
 #if defined(__APPLE__) || defined(_WIN32)
   using Press = StreamView::ExportGesture::SecondaryPress;
-  if (view && view->shell_export && view->shell_export->outside) return;
+  if (view && view->shell_export && view->shell_export->outside) {
+    // A fresh pointer press inside the stream window proves any prior edge drag
+    // has already terminated (e.g. missed OS release callback at a hot corner).
+    if (kind == 1) {
+      if (view->shell_export->id)
+        transfers_.FinishShellDrag(props->remote_id_, view->shell_export->id, {}, false);
+      if (view->shell_drop) view->shell_drop->CancelExport();
+      view->shell_export.reset();
+    } else {
+      return;
+    }
+  }
   if (view && view->shell_export && view->shell_export->deferred != Press::None) {
     if (kind == 3) {
       if (view->shell_export->deferred == Press::AwaitingSource) {
@@ -6979,11 +7325,43 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
   }
 #endif
 
+  const uint64_t now_tick = SDL_GetTicks();
+  bool resync_both_cursors = false;
+  if (relative && view &&
+      view->cursor_preference == static_cast<int>(CursorMode::smart) &&
+      !view->window->get_game_mouse_active() &&
+      config_center_->GetMouseSensitivityPercent() == 100 &&
+      ui_->pressed_mouse_buttons.empty() && (kind == 1 || kind == 3)) {
+    std::optional<VideoPoint> host_cursor;
+    {
+      std::lock_guard lock(props->remote_cursor_state_mutex_);
+      const auto& cs = props->remote_cursor_state_;
+      if (props->remote_cursor_state_received_ && cs.position_valid &&
+          cs.display_id == props->selected_display_) {
+        host_cursor = VideoPoint{cs.x, cs.y};
+      }
+    }
+    if (host_cursor) {
+      const float drift =
+          std::hypot(host_cursor->x - point->x, host_cursor->y - point->y);
+      if (kind == 1 && drift > 0.008f) {
+        resync_both_cursors = true;
+      } else if (kind == 3 && (delta.x != 0 || delta.y != 0) &&
+                 drift > 0.012f &&
+                 now_tick - view->last_relative_move_tick >= 120 &&
+                 now_tick - view->last_relative_resync_tick >= 250) {
+        resync_both_cursors = true;
+      }
+    }
+  }
+
+  const bool send_relative = relative && !resync_both_cursors;
   RemoteAction action{};
   action.type = ControlType::mouse;
   action.m.x = point->x;
   action.m.y = point->y;
-  action.m.position = relative ? MousePosition::current : MousePosition::absolute;
+  action.m.position =
+      send_relative ? MousePosition::current : MousePosition::absolute;
   // Slint enum order: Cancel=0, Down=1, Up=2, Move=3 and
   // Other=0, Left=1, Right=2, Middle=3.
   if (kind == 3) {
@@ -6992,10 +7370,14 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
     // saturates at window edges and must never compete with raw deltas.
     if (game_mode_active_) return;
 #endif
-    if (relative && delta.x == 0 && delta.y == 0) return;
-    action.m.flag = relative ? MouseFlag::move_relative : MouseFlag::move;
-    action.m.dx = delta.x;
-    action.m.dy = delta.y;
+    if (send_relative && delta.x == 0 && delta.y == 0) return;
+    action.m.flag =
+        send_relative ? MouseFlag::move_relative : MouseFlag::move;
+    action.m.dx = send_relative ? delta.x : 0.0f;
+    action.m.dy = send_relative ? delta.y : 0.0f;
+    if (relative && view) {
+      view->last_relative_move_tick = now_tick;
+    }
   } else if (kind == 1) {
     if (button == 1)
       action.m.flag = MouseFlag::left_down;
@@ -7017,13 +7399,16 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
   } else {
     return;
   }
+  if (resync_both_cursors && view) {
+    view->relative_pointer.Reset();
+    view->last_relative_resync_tick = now_tick;
+  }
   // The click's reliable cumulative counters include movement since the last
   // hover event, even if that last unreliable packet never reaches the host.
-  if (kind != 3 && relative && (delta.x != 0 || delta.y != 0)) {
+  if (kind != 3 && send_relative && (delta.x != 0 || delta.y != 0)) {
     std::lock_guard lock(props->input_encoder_mutex_);
     props->input_encoder_.AddRelative(delta.x, delta.y);
   }
-
 #if defined(__APPLE__) || defined(_WIN32)
   if (kind == 1 && button == 2 && view && view->shell_export && view->shell_export->deferred != Press::None)
     return;
@@ -7073,7 +7458,6 @@ void GuiApplication::SwitchStreamDisplay(StreamView& view, int index) {
     ExitGameMode();
 #endif
   view.ResetPointerMotion();
-  if (controlled_remote_id_ == props->remote_id_) ui_->pointer_motion = {};
   {
     std::lock_guard lock(props->remote_cursor_state_mutex_);
     props->cursor_presentation_ = {};
@@ -7865,7 +8249,18 @@ void GuiApplication::ReleasePressedPointerInput(bool preserve_local_ui) {
   ui_->pressed_mouse_buttons.clear();
   if (stream) {
 #if defined(__APPLE__) || defined(_WIN32)
-    if (stream->shell_export) stream->shell_export->deferred = StreamView::ExportGesture::SecondaryPress::None;
+    if (stream->shell_export) {
+      if (!preserve_local_ui) {
+        if (stream->shell_export->id) {
+          transfers_.FinishShellDrag(stream->session->remote_id_,
+                                     stream->shell_export->id, {}, false);
+        }
+        if (stream->shell_drop) stream->shell_drop->CancelExport();
+        stream->shell_export.reset();
+      } else {
+        stream->shell_export->deferred = StreamView::ExportGesture::SecondaryPress::None;
+      }
+    }
 #endif
     if (preserve_local_ui) stream->window->invoke_reset_pressed_input();
     else stream->window->invoke_reset_input_state();
@@ -7875,6 +8270,10 @@ void GuiApplication::ReleasePressedPointerInput(bool preserve_local_ui) {
 void GuiApplication::ReleaseControl(bool preserve_local_ui) {
   if (ui_->releasing_input) return;
   ui_->releasing_input = true;
+  struct ReleaseGuard {
+    bool& flag;
+    ~ReleaseGuard() { flag = false; }
+  } release_guard{ui_->releasing_input};
   focus_on_stream_window_ = false;
   // Edges stop flowing while unfocused, so the chord tracker would otherwise
   // keep a stale picture of physically released modifiers across the focus
@@ -7907,7 +8306,6 @@ void GuiApplication::ReleaseControl(bool preserve_local_ui) {
   }
   controlled_remote_id_.clear();
   start_keyboard_capturer_ = false;
-  ui_->releasing_input = false;
 }
 
 void GuiApplication::ShowGalleryWindow() {
@@ -9241,12 +9639,21 @@ void GuiApplication::SyncGallery() {
           props->wall_managed_ = true;
         // Keep session quality and audio; wall bandwidth, resolution and
         // cadence requests never overwrite session preferences.
+        const auto preset = ClampVideoQualityPreset(props->video_quality_preset_.load());
+        const bool adaptive_resolution = props->adaptive_resolution_.load();
         PreviewSubscription demand;
         {
           std::lock_guard settings_lock(props->video_settings_mutex_);
+          const int quality = props->wall_managed_
+              ? props->video_settings_.quality
+              : VideoQualityPresetWireQuality(preset);
+          const int preference = EffectiveDegradationPreference(
+              props->video_settings_.frame_rate,
+              std::optional<bool>(adaptive_resolution));
           demand = PreviewSubscription::Interactive(
-              props->video_settings_.quality, props->video_settings_.frame_rate,
-              props->video_settings_.preference, props->audio_allowed_.load());
+              quality, props->video_settings_.frame_rate,
+              preference, props->audio_allowed_.load());
+          demand.adaptive_resolution = adaptive_resolution;
         }
         if (props->wall_managed_)
           wall.stream_settings.ApplyFrameRate(demand, props->preview_fps15_supported_);
@@ -9266,12 +9673,27 @@ void GuiApplication::SyncGallery() {
                 stream_visible ? gallery::PreviewResolution::Viewport(
                     view->window->get_video_area_width(), view->window->get_video_area_height(),
                     view->window->window().scale_factor()) : gallery::PreviewResolution{});
-          } else if (stream_needs_video && config_center_->VideoGapCompensationEnabled()) {
+          } else if (stream_needs_video) {
             const auto& display = view->resolution_choices;
-            const int source_edge = display.display_id == props->selected_display_
-                ? std::max(display.current.width, display.current.height) : 0;
-            const int limit = props->net_traffic_stats_.InteractiveVideoLongEdge(source_edge);
-            desired = {limit, limit};
+            const bool have_display = display.display_id == props->selected_display_ &&
+                                      display.current.width > 0 &&
+                                      display.current.height > 0;
+            const int source_width = have_display ? display.current.width : 0;
+            const int source_height = have_display ? display.current.height : 0;
+            int interactive_limit = 0;
+            const bool past_startup_grace =
+                props->session_observability_ &&
+                now - props->session_observability_->connect_time >= 5s;
+            if (adaptive_resolution && past_startup_grace &&
+                config_center_->VideoGapCompensationEnabled()) {
+              const int source_edge = std::max(source_width, source_height);
+              interactive_limit =
+                  props->net_traffic_stats_.InteractiveVideoLongEdge(source_edge);
+            }
+            const auto bound = ResolveStreamResolutionBound(
+                preset, source_width, source_height,
+                adaptive_resolution, interactive_limit);
+            desired = {bound.first, bound.second};
           }
           const auto resolution = props->preview_resolution_.Update(desired, now, needs_sync);
           demand.version = 2;
@@ -9319,7 +9741,9 @@ void GuiApplication::SyncGallery() {
     auto& props = pending.props;
     auto& demand = pending.demand;
     if (!props->preview_bandwidth_supported_) continue;
-    const int cap = props->video_bitrate_cap_bps_.load();
+    const int cap = BitrateCapPreset::WireCapBpsForPeer(
+        props->video_bitrate_cap_bps_.load(),
+        props->high_bitrate_supported_.load());
     if (cap <= 0) continue;
     const int current = demand.max_bitrate_bps.value_or(0);
     demand.max_bitrate_bps = current <= 0 ? cap : std::min(current, cap);
@@ -9419,5 +9843,190 @@ void GuiApplication::Cleanup() {
   ui_.reset();
   SDL_Quit();
 }
+
+#ifndef __OHOS__
+bool GuiApplication::BeginUpdateInstallRestart(
+    const std::filesystem::path& asset_path, int asset_kind,
+    const std::string& target_tag, std::string* error_out) {
+  const auto kind = static_cast<updates::UpdateAssetKind>(asset_kind);
+  if (!updates::CanAutoInstall(kind)) {
+    if (error_out) *error_out = "当前安装方式不支持自动更新";
+    return false;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(asset_path, ec)) {
+    if (error_out) *error_out = "更新文件不存在";
+    return false;
+  }
+
+  updates::RecoveryManifest manifest;
+  manifest.created_epoch_sec = static_cast<int64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  manifest.target_version = target_tag;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    for (const auto& [id, props] : remote_sessions_) {
+      if (!props || props->closing_) continue;
+      if (!props->connection_established_ && !props->was_connected_) continue;
+      updates::RecoverableSession entry;
+      entry.is_lan = (props->lan_session_ != nullptr);
+      entry.remote_id = id;
+      entry.lan_address = props->lan_endpoint_address_;
+      entry.lan_port = props->lan_endpoint_port_;
+      entry.lan_device_id = props->lan_device_id_;
+      entry.remember_password = props->remember_password_;
+      entry.watch_only = props->watch_only_;
+      if (entry.is_lan && (entry.lan_address.empty() || entry.lan_port == 0)) {
+        for (const auto& [_, recent] : recent_connections_) {
+          if (recent.remote_id == id) {
+            entry.lan_address = recent.lan.address;
+            entry.lan_port = recent.lan.port;
+            if (entry.lan_device_id.empty())
+              entry.lan_device_id = recent.lan.device_id;
+            break;
+          }
+        }
+      }
+      manifest.sessions.push_back(std::move(entry));
+    }
+  }
+  if (!manifest.sessions.empty()) {
+    const auto manifest_path = path_manager_->GetConfigPath() / "update_resume.json";
+    if (updates::SaveRecoveryManifest(manifest_path, manifest)) {
+      LOG_INFO("Saved {} active session(s) for post-update recovery",
+               manifest.sessions.size());
+    }
+  }
+
+  const auto controllers = ConnectedControllers();
+  if (!controllers.empty()) {
+    const std::string notice = updates::BuildHostRestartingMessage();
+    for (const auto& ctrl_id : controllers) {
+      SendControllerData(ctrl_id, notice.data(), notice.size(),
+                         control_data_label_.c_str());
+    }
+    LOG_INFO("Notified {} connected controller(s) of host update restart",
+             controllers.size());
+  }
+
+  ui_->pending_update_install = SlintUi::PendingUpdateInstall{
+      .asset_path = asset_path,
+      .kind = kind,
+      .launch_at = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(controllers.empty() ? 50 : 350),
+  };
+  return true;
+}
+
+void GuiApplication::LoadStartupUpdateRecovery() {
+  if (!ui_ || !path_manager_) return;
+  const auto now_epoch = static_cast<int64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  const auto manifest_path = path_manager_->GetConfigPath() / "update_resume.json";
+  auto manifest = updates::ConsumeRecoveryManifest(manifest_path, now_epoch);
+  if (!manifest || manifest->sessions.empty()) return;
+  LOG_INFO("Loaded {} session(s) from post-update recovery manifest (target={})",
+           manifest->sessions.size(), manifest->target_version);
+  ui_->startup_recovery_sessions = std::move(manifest->sessions);
+  ui_->startup_recovery_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(20);
+}
+
+void GuiApplication::TickUpdateRecovery() {
+  if (!ui_) return;
+  const auto now = std::chrono::steady_clock::now();
+
+  // 1. Restore controller sessions saved right before local update restart.
+  if (!ui_->startup_recovery_sessions.empty()) {
+    if (now >= ui_->startup_recovery_deadline) {
+      ui_->startup_recovery_sessions.clear();
+    } else if (!reload_recent_connections_) {
+      for (auto it = ui_->startup_recovery_sessions.begin();
+           it != ui_->startup_recovery_sessions.end();) {
+        if (FindRemoteSession(it->remote_id)) {
+          it = ui_->startup_recovery_sessions.erase(it);
+          continue;
+        }
+        if (!it->is_lan) {
+          if (!signal_connected_) {
+            ++it;
+            continue;
+          }
+          ConnectFromUi(it->remote_id);
+          it = ui_->startup_recovery_sessions.erase(it);
+        } else {
+          if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing)) {
+            ++it;
+            continue;
+          }
+          std::string saved_pw;
+          bool auto_paired = false;
+          for (const auto& [_, recent] : recent_connections_) {
+            if (recent.remote_id == it->remote_id ||
+                (!it->lan_device_id.empty() &&
+                 recent.lan.device_id == it->lan_device_id)) {
+              if (recent.remember_password) saved_pw = recent.password;
+              auto_paired = recent.auto_paired;
+              break;
+            }
+          }
+          if (!saved_pw.empty() || auto_paired) {
+            ConnectLan(it->lan_address, it->lan_port, saved_pw,
+                       !saved_pw.empty(), it->lan_device_id);
+          } else {
+            ui_->main->invoke_request_lan_connection(
+                UiText(lan::FormatEndpoint(it->lan_address, it->lan_port)),
+                UiText(it->lan_device_id), true);
+          }
+          it = ui_->startup_recovery_sessions.erase(it);
+        }
+      }
+    }
+  }
+
+  // 2. Reconnect to remote hosts that announced an update restart.
+  if (ui_->host_reconnects.Size() > 0) {
+    std::vector<std::string> established;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      for (const auto& [id, props] : remote_sessions_) {
+        if (props && !props->closing_ && props->connection_established_) {
+          established.push_back(id);
+        }
+      }
+    }
+    for (const auto& id : established) ui_->host_reconnects.Cancel(id);
+
+    const auto due = ui_->host_reconnects.PollDue(now);
+    for (const auto& entry : due) {
+      if (auto existing = FindRemoteSession(entry.session.remote_id);
+          existing && !existing->closing_) {
+        continue;
+      }
+      if (!entry.session.is_lan) {
+        if (!signal_connected_) continue;
+        LOG_INFO("Auto-reconnecting cloud session {} after host restart (attempt {})",
+                 entry.session.remote_id, entry.attempts);
+        ConnectTo(entry.session.remote_id, entry.saved_password.c_str(),
+                  entry.session.remember_password);
+        SampleSessionDisplayRefresh(entry.session.remote_id);
+      } else {
+        if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing)) {
+          continue;
+        }
+        LOG_INFO("Auto-reconnecting LAN session {} after host restart (attempt {})",
+                 entry.session.remote_id, entry.attempts);
+        ConnectLan(entry.session.lan_address, entry.session.lan_port,
+                   entry.saved_password, entry.session.remember_password,
+                   entry.session.lan_device_id);
+      }
+    }
+  }
+}
+#endif
 
 }  // namespace crossdesk

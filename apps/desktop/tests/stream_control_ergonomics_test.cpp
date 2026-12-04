@@ -78,23 +78,37 @@ void TestBitrateCapPresets() {
   Expect(BitrateCapPreset::IndexForBps(-5) == BitrateCapPreset::kAutoIndex,
          "negative bps falls back to Auto");
 
-  // Validation accepts 0 or any integer Mbps in [1, 100].
+  // Validation accepts 0 or any integer Mbps in [1, 500].
   Expect(BitrateCapPreset::ValidBps(0), "0 bps valid (Auto)");
   Expect(BitrateCapPreset::ValidBps(8'000'000), "8M valid");
   Expect(BitrateCapPreset::ValidBps(14'000'000), "14M valid");
   Expect(BitrateCapPreset::ValidBps(30'000'000), "30M valid");
   Expect(BitrateCapPreset::ValidBps(50'000'000), "50M valid");
   Expect(BitrateCapPreset::ValidBps(100'000'000), "100M valid");
+  Expect(BitrateCapPreset::ValidBps(250'000'000), "250M valid");
+  Expect(BitrateCapPreset::ValidBps(500'000'000), "500M valid");
   Expect(!BitrateCapPreset::ValidBps(1), "1 bps invalid");
-  Expect(!BitrateCapPreset::ValidBps(101'000'000), "101M invalid");
+  Expect(!BitrateCapPreset::ValidBps(501'000'000), "501M invalid");
   Expect(!BitrateCapPreset::ValidBps(-1), "negative invalid");
 
-  // Wire clamping: negative becomes no-cap, over-max folds to the max.
+  // Custom Mbps clamping, peer-compat wire clamping, and hourly traffic estimate.
+  Expect(BitrateCapPreset::ClampCustomMbps(0) == 1, "custom mbps clamps low to 1");
+  Expect(BitrateCapPreset::ClampCustomMbps(50) == 50, "custom mbps keeps in-range value");
+  Expect(BitrateCapPreset::ClampCustomMbps(999) == 500, "custom mbps clamps high to 500");
   Expect(BitrateCapPreset::ClampWireBps(-100) == 0, "negative clamps to no cap");
   Expect(BitrateCapPreset::ClampWireBps(0) == 0, "zero stays zero");
   Expect(BitrateCapPreset::ClampWireBps(14'000'000) == 14'000'000, "in-range unchanged");
-  Expect(BitrateCapPreset::ClampWireBps(200'000'000) == BitrateCapPreset::kWireMaxBps,
-         "over-max clamps to the wire maximum");
+  Expect(BitrateCapPreset::ClampWireBps(600'000'000) == BitrateCapPreset::kWireMaxBps,
+         "over-max clamps to 500M wire maximum");
+  Expect(BitrateCapPreset::WireCapBpsForPeer(250'000'000, true) == 250'000'000,
+         "high-bitrate peer receives full 250M custom cap");
+  Expect(BitrateCapPreset::WireCapBpsForPeer(250'000'000, false) == 100'000'000,
+         "legacy v1.7.7 peer clamps >100M custom cap to 100M");
+  Expect(BitrateCapPreset::WireCapBpsForPeer(0, false) == 0,
+         "auto 0 bps stays 0 for legacy peers");
+  Expect(BitrateCapPreset::EstimatedGbPerHour(100) > 44.99 &&
+             BitrateCapPreset::EstimatedGbPerHour(100) < 45.01,
+         "100 Mbps corresponds to 45.0 GB/hour");
 }
 
 // Feed one edge into the matcher and return the fired hotkey.

@@ -450,6 +450,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->preview_resolution_supported_ = false;
         props->preview_fps15_supported_ = false;
         props->preview_bandwidth_supported_ = false;
+        props->high_bitrate_supported_ = false;
         props->high_fps_supported_ = false;
         // supports_relative_mouse_ is a per-connection capability exactly like
         // high_fps_supported_ above: it is advertised in BuildHostInformation
@@ -723,6 +724,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_deskhub_resolution = true;
   action.i.supports_deskhub_fps15 = true;
   action.i.supports_deskhub_bandwidth = true;
+  action.i.supports_high_bitrate = true;
   // Advertise relative-mouse injection only where it is actually implemented:
   // macOS (platform/macos/input/mouse/mouse_controller.cpp:139) and Windows
   // (platform/windows/input/mouse/mouse_controller.cpp move_relative case).

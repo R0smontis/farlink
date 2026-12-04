@@ -7,6 +7,7 @@
 #ifndef _VIDEO_FRAME_RATE_H_
 #define _VIDEO_FRAME_RATE_H_
 
+#include <cstdint>
 #include <optional>
 
 namespace crossdesk {
@@ -167,6 +168,42 @@ inline std::optional<int> VideoFrameRateRerequestDecision(
 // stays consistent across bootstrap and renegotiation.
 inline int DegradationPreferenceForFrameRate(int frame_rate) {
   return frame_rate > 60 ? 0 /* maintain frame rate */ : 1 /* maintain resolution */;
+}
+
+// Wire representation for the optional adaptive-resolution switch inside POD
+// structs (e.g. VideoSettings in RemoteAction's union):
+//   0 = unspecified (legacy peer: fall back to DegradationPreferenceForFrameRate)
+//   1 = adaptive resolution OFF (always MaintainResolution, even above 60 fps)
+//   2 = adaptive resolution ON (allow adaptive scaling: MaintainFrameRate >60, Balanced <=60)
+enum class VideoAdaptiveResolutionMode : uint8_t {
+  kUnset = 0,
+  kDisabled = 1,
+  kEnabled = 2,
+};
+
+inline int EffectiveDegradationPreference(int frame_rate,
+                                          uint8_t adaptive_resolution_mode) {
+  if (adaptive_resolution_mode ==
+      static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled)) {
+    return 1;  // MaintainResolution: never downscale for bitrate or backlog
+  }
+  if (adaptive_resolution_mode ==
+      static_cast<uint8_t>(VideoAdaptiveResolutionMode::kEnabled)) {
+    return frame_rate > 60 ? 0 /* maintain frame rate */ : 2 /* balanced */;
+  }
+  return DegradationPreferenceForFrameRate(frame_rate);
+}
+
+inline int EffectiveDegradationPreference(
+    int frame_rate, std::optional<bool> adaptive_resolution) {
+  if (!adaptive_resolution.has_value()) {
+    return DegradationPreferenceForFrameRate(frame_rate);
+  }
+  return EffectiveDegradationPreference(
+      frame_rate,
+      static_cast<uint8_t>(*adaptive_resolution
+                               ? VideoAdaptiveResolutionMode::kEnabled
+                               : VideoAdaptiveResolutionMode::kDisabled));
 }
 
 }  // namespace crossdesk

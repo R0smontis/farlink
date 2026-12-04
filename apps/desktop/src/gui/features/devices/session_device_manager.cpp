@@ -70,7 +70,7 @@ constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
 inline int AudioFrameChannels(size_t frame_bytes) {
   return frame_bytes == size_t(kAudioStereoFrameBytes) ? 2 : 1;
 }
-#if defined(_WIN32) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
 constexpr auto kKeyboardCaptureRetryDelay = std::chrono::seconds(1);
 #endif
 
@@ -661,7 +661,7 @@ int SessionDeviceManager::StopMouseController(bool force) {
 int SessionDeviceManager::StartKeyboardCapturer() {
   captured_keyboard_inputs_.Clear();
   owner_.keyboard_capturer_uses_window_events_ = false;
-#if defined(_WIN32) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
   next_keyboard_capture_retry_ =
       std::chrono::steady_clock::now() + kKeyboardCaptureRetryDelay;
 #endif
@@ -730,6 +730,17 @@ int SessionDeviceManager::StopKeyboardCapturer() {
     LOG_INFO("Stop keyboard capturer");
   }
   return 0;
+}
+
+void SessionDeviceManager::ForceResetInputCapture() {
+#ifdef __APPLE__
+  StopMouseCapturer();
+#endif
+  StopKeyboardCapturer();
+  captured_keyboard_inputs_.Clear();
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
+  next_keyboard_capture_retry_ = {};
+#endif
 }
 
 void SessionDeviceManager::SetKeyboardShortcutMode(int mode) {
@@ -948,9 +959,12 @@ void SessionDeviceManager::UpdateInteractions() {
     }
   } else if (!capture_needed && owner_.screen_capturer_is_started_) {
     StopScreenCapturer();
+    next_display_info_sync_ = {};
   }
-  if (!capture_needed) next_capture_start_retry_ = {};
-  screen_sharing_power_.SetSharing(!controllers.empty() && owner_.screen_capturer_is_started_);
+  if (!capture_needed) {
+    next_capture_start_retry_ = {};
+    next_display_info_sync_ = {};
+  }
 
 #if defined(__linux__) && !defined(__OHOS__)
   if (owner_.screen_capturer_is_started_) {
@@ -967,8 +981,11 @@ void SessionDeviceManager::UpdateInteractions() {
              owner_.mouse_controller_is_started_) {
     if (StopMouseController() == 0) owner_.mouse_controller_is_started_ = false;
   }
-
-  if (owner_.screen_capturer_is_started_ && SyncDisplayInfo()) {
+  const auto display_sync_now = std::chrono::steady_clock::now();
+  if (owner_.screen_capturer_is_started_ &&
+      display_sync_now >= next_display_info_sync_) {
+    next_display_info_sync_ = display_sync_now + std::chrono::milliseconds(500);
+    if (SyncDisplayInfo()) {
 #if defined(_WIN32) || defined(__OHOS__)
     const int active_display = screen_capturer_->GetCurrentMonitorIndex();
     const auto displays = display_info_list();
@@ -983,10 +1000,11 @@ void SessionDeviceManager::UpdateInteractions() {
     }
 #endif
   }
+  }
 
   if (owner_.start_keyboard_capturer_ && owner_.focus_on_stream_window_ &&
       !owner_.privacy_.Snapshot().input_blocked) {
-#if defined(_WIN32) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
     if (owner_.keyboard_capturer_is_started_ &&
         owner_.keyboard_capturer_uses_window_events_ && keyboard_capturer_ &&
         keyboard_capturer_->ShouldRetryHook() &&
@@ -1007,7 +1025,7 @@ void SessionDeviceManager::UpdateInteractions() {
         owner_.keyboard_.ForceReleasePressedKeys();
         owner_.keyboard_capturer_uses_window_events_ = true;
         owner_.keyboard_capturer_is_started_ = true;
-#if defined(_WIN32) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
         next_keyboard_capture_retry_ =
             std::chrono::steady_clock::now() + kKeyboardCaptureRetryDelay;
 #endif
@@ -1026,6 +1044,11 @@ void SessionDeviceManager::UpdateInteractions() {
   // the chord exit still owes the UI its state transition, and hiding the
   // service inside the keyboard branch above would leave chord exits
   // unhandled exactly when the keyboard capturer is down.
+  if (mouse_capturer_ && mouse_capturer_->active() &&
+      !mouse_capturer_->IsTapHealthy()) {
+    LOG_WARN("Mouse CGEventTap unhealthy; exiting game mode");
+    game_mode_exit_requested_.store(true, std::memory_order_release);
+  }
   ServiceGameModeExit();
 #endif
 

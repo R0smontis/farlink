@@ -93,6 +93,9 @@ int Compare(const Version& lhs, const Version& rhs) {
   return int(b.empty()) - int(a.empty());
 }
 
+constexpr std::string_view kDownloadPrefix =
+    "https://github.com/R0smontis/farlink/releases/download/";
+
 bool IsReleasePage(std::string_view url, std::string_view tag) {
   if (!url.starts_with(kReleasePage)) return false;
   url.remove_prefix(kReleasePage.size());
@@ -104,9 +107,230 @@ bool IsReleasePage(std::string_view url, std::string_view tag) {
          url.substr(plus, 3) == "%2B" && url.substr(plus + 3) == tag.substr(plus + 1);
 }
 
+bool IsSafeAssetName(std::string_view name) {
+  if (name.empty() || name.size() > 255) return false;
+  if (name == "." || name == ".." || name.find("..") != name.npos) return false;
+  for (char c : name) {
+    if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < 0x20) return false;
+  }
+  return true;
+}
+
+bool MatchesTagSegment(std::string_view segment, std::string_view tag) {
+  if (segment == tag) return true;
+  const auto plus = tag.find('+');
+  return plus != tag.npos && segment.size() == tag.size() + 2 &&
+         segment.substr(0, plus) == tag.substr(0, plus) &&
+         segment.substr(plus, 3) == "%2B" &&
+         segment.substr(plus + 3) == tag.substr(plus + 1);
+}
+
+bool IsReleaseDownloadUrl(std::string_view url, std::string_view tag,
+                          std::string_view asset_name) {
+  if (!IsSafeAssetName(asset_name)) return false;
+  if (!url.starts_with(kDownloadPrefix)) return false;
+  url.remove_prefix(kDownloadPrefix.size());
+  const auto slash = url.find('/');
+  if (slash == url.npos) return false;
+  if (!MatchesTagSegment(url.substr(0, slash), tag)) return false;
+  url.remove_prefix(slash + 1);
+  return url == asset_name;
+}
+
+bool StartsWithIgnoreCase(std::string_view value, std::string_view prefix) {
+  if (value.size() < prefix.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    char a = value[i];
+    char b = prefix[i];
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+bool EndsWithIgnoreCase(std::string_view value, std::string_view suffix) {
+  if (value.size() < suffix.size()) return false;
+  return StartsWithIgnoreCase(value.substr(value.size() - suffix.size()), suffix);
+}
+
+void ExtractPlatformAssets(const nlohmann::json& release, std::string_view tag,
+                           const ReleasePlatform& platform,
+                           CheckResult& out) {
+  const auto assets_it = release.find("assets");
+  if (assets_it == release.end() || !assets_it->is_array()) return;
+
+  std::string expected_checksums;
+  if (platform.os == ReleasePlatform::Os::macos) {
+    expected_checksums = "SHA256SUMS.macos.txt";
+  } else if (platform.os == ReleasePlatform::Os::windows) {
+    expected_checksums = "SHA256SUMS.windows.txt";
+  } else {
+    return;
+  }
+
+  UpdateAsset macos_dmg;
+  UpdateAsset win_setup;
+  UpdateAsset win_portable;
+  std::string checksums_url;
+  std::string checksums_name;
+
+  for (const auto& item : *assets_it) {
+    if (!item.is_object()) continue;
+    const auto name_it = item.find("name");
+    const auto url_it = item.find("browser_download_url");
+    if (name_it == item.end() || !name_it->is_string() ||
+        url_it == item.end() || !url_it->is_string()) {
+      continue;
+    }
+    const std::string& name = name_it->get_ref<const std::string&>();
+    const std::string& url = url_it->get_ref<const std::string&>();
+    if (!IsReleaseDownloadUrl(url, tag, name)) continue;
+    uint64_t size = 0;
+    if (auto size_it = item.find("size");
+        size_it != item.end() && size_it->is_number_unsigned()) {
+      size = size_it->get<uint64_t>();
+    }
+
+    if (name == expected_checksums) {
+      checksums_name = name;
+      checksums_url = url;
+      continue;
+    }
+    if (name == "SHA256SUMS" && checksums_url.empty()) {
+      checksums_name = name;
+      checksums_url = url;
+      continue;
+    }
+
+    if (platform.os == ReleasePlatform::Os::macos) {
+      const std::string arch_prefix =
+          "farlink-macos-" + (platform.arch.empty() ? std::string("arm64") : platform.arch) + "-";
+      if (StartsWithIgnoreCase(name, arch_prefix) && EndsWithIgnoreCase(name, ".dmg")) {
+        macos_dmg = {UpdateAssetKind::macos_dmg, name, url, size};
+      }
+    } else if (platform.os == ReleasePlatform::Os::windows) {
+      const std::string arch_prefix =
+          "farlink-windows-" + (platform.arch.empty() ? std::string("x64") : platform.arch) + "-";
+      if (StartsWithIgnoreCase(name, arch_prefix)) {
+        if (EndsWithIgnoreCase(name, "-setup.exe")) {
+          win_setup = {UpdateAssetKind::windows_setup_exe, name, url, size};
+        } else if (EndsWithIgnoreCase(name, "-portable.zip")) {
+          win_portable = {UpdateAssetKind::windows_portable_zip, name, url, size};
+        }
+      }
+    }
+  }
+
+  if (checksums_url.empty()) return;
+  if (platform.os == ReleasePlatform::Os::macos &&
+      macos_dmg.kind != UpdateAssetKind::none) {
+    out.asset = std::move(macos_dmg);
+    out.checksums_name = std::move(checksums_name);
+    out.checksums_url = std::move(checksums_url);
+  } else if (platform.os == ReleasePlatform::Os::windows) {
+    UpdateAsset chosen = platform.portable ? win_portable : win_setup;
+    if (chosen.kind != UpdateAssetKind::none) {
+      out.asset = std::move(chosen);
+      out.checksums_name = std::move(checksums_name);
+      out.checksums_url = std::move(checksums_url);
+    }
+  }
+}
+
 }  // namespace
 
+ReleasePlatform CurrentReleasePlatform() {
+  ReleasePlatform p;
+#if defined(__APPLE__)
+  p.os = ReleasePlatform::Os::macos;
+#if defined(__arm64__) || defined(__aarch64__)
+  p.arch = "arm64";
+#else
+  p.arch = "x86_64";
+#endif
+#elif defined(_WIN32)
+  p.os = ReleasePlatform::Os::windows;
+#if defined(_M_ARM64) || defined(__aarch64__)
+  p.arch = "arm64";
+#else
+  p.arch = "x64";
+#endif
+#if defined(CROSSDESK_PORTABLE)
+  p.portable = true;
+#endif
+#else
+  p.os = ReleasePlatform::Os::linux_other;
+#endif
+  return p;
+}
+
+bool IsTrustedDownloadUrl(std::string_view url) {
+  constexpr std::string_view kHttps = "https://";
+  if (!url.starts_with(kHttps)) return false;
+  url.remove_prefix(kHttps.size());
+  const auto path_pos = url.find('/');
+  if (path_pos == url.npos || path_pos == 0) return false;
+  std::string_view authority = url.substr(0, path_pos);
+  if (authority.find('@') != authority.npos) return false;
+  const auto colon = authority.find(':');
+  if (colon != authority.npos) {
+    if (authority.substr(colon + 1) != "443") return false;
+    authority = authority.substr(0, colon);
+  }
+  std::string host(authority);
+  for (char& c : host) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return host == "github.com" ||
+         host == "objects.githubusercontent.com" ||
+         host == "release-assets.githubusercontent.com" ||
+         host == "github-releases.githubusercontent.com" ||
+         host == "codeload.github.com";
+}
+
+std::optional<std::string> ParseSha256Sums(std::string_view text,
+                                           std::string_view asset_name) {
+  if (!IsSafeAssetName(asset_name)) return std::nullopt;
+  size_t pos = 0;
+  while (pos < text.size()) {
+    auto end = text.find('\n', pos);
+    if (end == text.npos) end = text.size();
+    std::string_view line = text.substr(pos, end - pos);
+    pos = end < text.size() ? end + 1 : end;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.size() < 66) continue;
+    std::string digest;
+    digest.reserve(64);
+    bool valid_hex = true;
+    for (size_t i = 0; i < 64; ++i) {
+      const char c = line[i];
+      if (c >= '0' && c <= '9') digest.push_back(c);
+      else if (c >= 'a' && c <= 'f') digest.push_back(c);
+      else if (c >= 'A' && c <= 'F') digest.push_back(static_cast<char>(c - 'A' + 'a'));
+      else { valid_hex = false; break; }
+    }
+    if (!valid_hex) continue;
+    if (line[64] != ' ' && line[64] != '\t') continue;
+    size_t name_start = 65;
+    while (name_start < line.size() &&
+           (line[name_start] == ' ' || line[name_start] == '\t')) {
+      ++name_start;
+    }
+    if (name_start < line.size() && line[name_start] == '*') ++name_start;
+    std::string_view file = line.substr(name_start);
+    if (file.starts_with("./")) file.remove_prefix(2);
+    if (file == asset_name) return digest;
+  }
+  return std::nullopt;
+}
+
 CheckResult SelectRelease(std::string_view current_version, std::string_view json) {
+  return SelectRelease(current_version, json, CurrentReleasePlatform());
+}
+
+CheckResult SelectRelease(std::string_view current_version, std::string_view json,
+                          const ReleasePlatform& platform) {
   Version current;
   if (!ParseVersion(current_version, current))
     return {.error = CheckError::invalid_version};
@@ -116,6 +340,7 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
 
   const bool accepts_prereleases = !current.prerelease.empty();
   Version highest = current;
+  const nlohmann::json* best_release = nullptr;
   std::string_view tag, url;
   for (const auto& release : releases) {
     if (!release.is_object()) continue;
@@ -136,10 +361,15 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
     const auto& page = html_url->get_ref<const std::string&>();
     if (!IsReleasePage(page, candidate)) continue;
     highest = version;
+    best_release = &release;
     tag = candidate;
     url = page;
   }
-  return {.tag = std::string(tag), .release_url = std::string(url)};
+  CheckResult result{.tag = std::string(tag), .release_url = std::string(url)};
+  if (best_release) {
+    ExtractPlatformAssets(*best_release, tag, platform, result);
+  }
+  return result;
 }
 
 }  // namespace crossdesk::updates

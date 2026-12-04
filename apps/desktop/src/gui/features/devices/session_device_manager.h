@@ -97,6 +97,9 @@ public:
   int StopMouseController(bool force = false);
   int StartKeyboardCapturer();
   int StopKeyboardCapturer();
+  // Forcefully tears down native keyboard/mouse capture hooks and pending
+  // queues so disconnect/reconnect never inherits a dead OS event tap.
+  void ForceResetInputCapture();
 
   // 0 = shortcuts go to the remote session (the native capture swallows them
   // locally), 1 = local shortcuts preferred (copies still reach the peer).
@@ -207,7 +210,7 @@ private:
   std::vector<DisplayInfo> display_info_list_;
   size_t registered_display_stream_count_ = 0;
   CapturedKeyboardQueue captured_keyboard_inputs_;
-#if defined(_WIN32) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};
 #endif
 #ifdef _WIN32
@@ -218,6 +221,7 @@ private:
   std::chrono::steady_clock::time_point last_frame_time_{};
   std::chrono::steady_clock::time_point next_frame_deadline_{};
   std::chrono::steady_clock::time_point next_capture_start_retry_{};
+  std::chrono::steady_clock::time_point next_display_info_sync_{};
   std::mutex capture_metrics_mutex_;
   uint64_t capture_metrics_generation_ = 0;
   std::chrono::steady_clock::time_point capture_metrics_started_{};

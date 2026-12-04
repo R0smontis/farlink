@@ -30,6 +30,10 @@ struct PreviewSubscription {
   // Optional negotiated extension: total video budget for this peer, in bps.
   // 0 restores normal congestion control; absent preserves legacy wire format.
   std::optional<int> max_bitrate_bps;
+  // Optional negotiated extension: explicit adaptive-resolution toggle.
+  // false locks the anchored resolution (MaintainResolution); true permits
+  // adaptive scaling; absent preserves legacy frame-rate-derived behavior.
+  std::optional<bool> adaptive_resolution;
 
   static bool ValidResolution(int width, int height) {
     return (width == 0 && height == 0) ||
@@ -51,7 +55,8 @@ struct PreviewSubscription {
            EncoderPreference() == other.EncoderPreference() &&
            audio == other.audio && width == other.width &&
            height == other.height && version == other.version &&
-           max_bitrate_bps == other.max_bitrate_bps;
+           max_bitrate_bps == other.max_bitrate_bps &&
+           adaptive_resolution == other.adaptive_resolution;
   }
 
   int EncoderPreference() const {
@@ -70,6 +75,7 @@ struct PreviewSubscription {
       json["height"] = height;
     }
     if (max_bitrate_bps) json["max_bitrate_bps"] = *max_bitrate_bps;
+    if (adaptive_resolution) json["adaptive_resolution"] = *adaptive_resolution;
     return json;
   }
   static std::optional<PreviewSubscription> Parse(const nlohmann::json &json) {
@@ -118,8 +124,12 @@ struct PreviewSubscription {
       if (json.contains("max_bitrate_bps")) {
         if (!json.at("max_bitrate_bps").is_number_integer()) return {};
         const auto bitrate = json.at("max_bitrate_bps").get<int64_t>();
-        if (bitrate < 0 || bitrate > 100'000'000) return {};
+        if (bitrate < 0 || bitrate > 500'000'000) return {};
         result.max_bitrate_bps = int(bitrate);
+      }
+      if (json.contains("adaptive_resolution")) {
+        if (!json.at("adaptive_resolution").is_boolean()) return {};
+        result.adaptive_resolution = json.at("adaptive_resolution").get<bool>();
       }
       return result;
     } catch (...) {

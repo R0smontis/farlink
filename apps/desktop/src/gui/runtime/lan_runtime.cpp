@@ -209,6 +209,9 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     lan_connecting_ = session;
     props->lan_session_ = session;
     props->remote_id_ = session->key;
+    props->lan_endpoint_address_ = address;
+    props->lan_endpoint_port_ = port;
+    props->lan_device_id_ = std::string(saved_device_id);
     props->InitSessionObservability(session->key);
     props->connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionConnecting;
     props->connection_auth_.Complete();
@@ -218,8 +221,15 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
       // starting rate is min(preference, capability, display).
       std::lock_guard settings_lock(props->video_settings_mutex_);
       const int preferred = config_center_->GetVideoFrameRatePreference();
+      const uint8_t adaptive_wire =
+          static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
+      const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
       props->video_settings_.frame_rate = preferred;
+      props->video_settings_.preference = preference;
+      props->video_settings_.adaptive_resolution = adaptive_wire;
       props->applied_video_settings_.frame_rate = preferred;
+      props->applied_video_settings_.preference = preference;
+      props->applied_video_settings_.adaptive_resolution = adaptive_wire;
       props->requested_video_frame_rate_ = preferred;
     }
     {

@@ -27,6 +27,7 @@
 #include "filesystem_utf8.h"
 #include "platform.h"
 #include "rd_log.h"
+#include "features/update/update_session_recovery.h"
 #include "runtime/gui_runtime.h"
 #include "web_clipboard_protocol.h"
 #ifdef __OHOS__
@@ -260,6 +261,20 @@ void PeerEventHandler::OnReceiveDataBuffer(
   MiniRtcPeerPtr* bound_peer =
       handler->IsDirect() ? handler->DirectPeer() : runtime->peer_;
   std::string json_str(data, size);
+  if (json_str.find("\"host_restarting\"") != std::string::npos) {
+    if (viewer && source_id == viewer->control_data_label_) {
+      if (const auto notice = updates::ParseHostRestartingMessage(json_str)) {
+        viewer->host_restart_retry_after_ms_.store(notice->retry_after_ms,
+                                                   std::memory_order_relaxed);
+        viewer->host_restart_window_ms_.store(notice->window_ms,
+                                              std::memory_order_relaxed);
+        viewer->host_restarting_.store(true, std::memory_order_release);
+        LOG_INFO("Remote host announced update restart: id={}, retry_after_ms={}, window_ms={}",
+                 remote_id, notice->retry_after_ms, notice->window_ms);
+      }
+    }
+    return;
+  }
   if (json_str.find("\"automation\"") != std::string::npos) {
     const auto request = nlohmann::json::parse(json_str, nullptr, false);
     if (request.is_object() && request.value("type", nlohmann::json{}) == "automation") {
@@ -289,31 +304,32 @@ void PeerEventHandler::OnReceiveDataBuffer(
     // Apply encoder quality to this controller only; other controllers retain
     // their own demand. MiniRTC owns per-peer video/audio pause state.
     if (!previous || subscription->IsNewerThan(*previous)) {
-      if (subscription->fps > 0)
-        // Degradation behaviour follows the negotiated frame rate, not the
-        // preference the controller happened to send: above 60 fps this host's
-        // encoder cannot sustain native resolution, so the stream must give up
-        // resolution before frames. Derived through the single pure function so
-        // every renegotiation (60 -> 120 -> 60) re-applies the identical rule.
+      // Apply resolution bounds before any encoder reconfiguration so a single
+      // UpdateVideoSettings sees the anchored ceiling immediately.
+      if (!previous || previous->width != subscription->width ||
+          previous->height != subscription->height)
+        accepted = MiniRtcUpdateVideoResolution(bound_peer, wire_id.data(),
+                                         wire_id.size(), subscription->width,
+                                         subscription->height) == 0;
+      const bool video_settings_changed =
+          !previous || previous->fps == 0 ||
+          previous->quality != subscription->quality ||
+          previous->frame_rate != subscription->frame_rate ||
+          previous->adaptive_resolution != subscription->adaptive_resolution;
+      if (accepted && subscription->fps > 0 && video_settings_changed)
         accepted = MiniRtcUpdateVideoSettings(
                        bound_peer, wire_id.data(), wire_id.size(),
                        static_cast<MiniRtcVideoQuality>(subscription->quality),
                        subscription->frame_rate,
                        static_cast<MiniRtcVideoDegradationPreference>(
-                           crossdesk::DegradationPreferenceForFrameRate(
-                               subscription->frame_rate))) == 0;
+                           crossdesk::EffectiveDegradationPreference(
+                               subscription->frame_rate,
+                               subscription->adaptive_resolution))) == 0;
       if (accepted && (!previous || previous->max_bitrate_bps.value_or(0) !=
                                        subscription->max_bitrate_bps.value_or(0)))
         accepted = MiniRtcUpdateVideoBitrateLimit(
                        bound_peer, wire_id.data(), wire_id.size(),
                        subscription->max_bitrate_bps.value_or(0)) == 0;
-      // Rebalancing bandwidth alone must not force every device to send a
-      // keyframe. The pause API requests its own keyframes on resume.
-      if (accepted && (!previous || previous->width != subscription->width ||
-                       previous->height != subscription->height))
-        accepted = MiniRtcUpdateVideoResolution(bound_peer, wire_id.data(),
-                                         wire_id.size(), subscription->width,
-                                         subscription->height) == 0;
       if (accepted)
         accepted =
             MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(), wire_id.size(),
@@ -424,20 +440,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
         !runtime->IsAuthorizedController(remote_id))
       return;
     const auto& settings = remote_action.vs;
-    // Same frame-rate-derived degradation decision as the preview path: the
-    // negotiated frame rate, not the controller's free preference, chooses how
-    // the stream degrades. See the deskhub_preview branch above.
+    const int effective_preference = crossdesk::EffectiveDegradationPreference(
+        settings.frame_rate, settings.adaptive_resolution);
     remote_action.vs.accepted =
         MiniRtcUpdateVideoSettings(
             bound_peer, wire_id.data(), wire_id.size(),
             static_cast<MiniRtcVideoQuality>(settings.quality), settings.frame_rate,
-            static_cast<MiniRtcVideoDegradationPreference>(
-                crossdesk::DegradationPreferenceForFrameRate(settings.frame_rate))) == 0;
+            static_cast<MiniRtcVideoDegradationPreference>(effective_preference)) == 0;
     LOG_INFO(
         "Video settings: source={} request={} quality={} fps={} preference={} "
-        "accepted={}",
+        "adaptive={} accepted={}",
         source_id, settings.request_id, settings.quality, settings.frame_rate,
-        settings.preference, remote_action.vs.accepted);
+        effective_preference, static_cast<int>(settings.adaptive_resolution),
+        remote_action.vs.accepted);
     remote_action.type = ControlType::video_settings_status;
     const auto message = remote_action.to_json();
     PeerSendReliableDataFrameToPeer(bound_peer, message.data(), message.size(),
@@ -662,6 +677,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_action.i.supports_deskhub_resolution;
         props->preview_fps15_supported_ = remote_action.i.supports_deskhub_fps15;
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
+        props->high_bitrate_supported_ = remote_action.i.supports_high_bitrate;
         props->supports_relative_mouse_ =
             remote_action.i.supports_relative_mouse;
         props->supports_cursor_modes_ =
@@ -712,11 +728,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
                   : NegotiatedVideoFrameRate(
                         props->requested_video_frame_rate_,
                         remote_action.i.supports_high_fps);
+          const uint8_t adaptive_wire = static_cast<uint8_t>(
+              props->adaptive_resolution_.load()
+                  ? VideoAdaptiveResolutionMode::kEnabled
+                  : VideoAdaptiveResolutionMode::kDisabled);
+          props->video_settings_.adaptive_resolution = adaptive_wire;
+          props->video_settings_.preference = EffectiveDegradationPreference(
+              props->video_settings_.frame_rate, adaptive_wire);
           ++props->video_settings_.request_id;
           props->video_settings_pending_ = true;
           props->video_settings_request_tick_ = SDL_GetTicks();
           settings.vs = props->video_settings_;
-          const auto message = settings.to_json();
+          const std::string message = settings.to_json();
           MiniRtcSendReliableDataFrame(
               handler->IsDirect() ? handler->DirectPeer() : props->peer_,
               message.data(), message.size(),

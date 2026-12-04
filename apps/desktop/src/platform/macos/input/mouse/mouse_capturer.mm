@@ -205,9 +205,30 @@ bool PlatformMouseCapturer::HandleKeyEvent(int vk, bool is_down) {
   return false;
 }
 
-void PlatformMouseCapturer::ReenableTap() {
+bool PlatformMouseCapturer::IsTapHealthy() const {
+  if (!active_.load(std::memory_order_acquire) ||
+      passthrough_.load(std::memory_order_acquire)) {
+    return false;
+  }
   std::lock_guard lock(state_mutex_);
-  if (event_tap_) CGEventTapEnable(event_tap_, true);
+  return event_tap_ != nullptr && CFMachPortIsValid(event_tap_) &&
+         CGEventTapIsEnabled(event_tap_);
+}
+
+void PlatformMouseCapturer::ReenableTap() {
+  bool healthy = false;
+  {
+    std::lock_guard lock(state_mutex_);
+    if (event_tap_ && CFMachPortIsValid(event_tap_)) {
+      CGEventTapEnable(event_tap_, true);
+      healthy = CGEventTapIsEnabled(event_tap_);
+    }
+  }
+  if (!healthy) {
+    LOG_WARN("Mouse CGEventTap failed to re-enable; releasing cursor");
+    ReleaseOnTapThread();
+    DeliverExit();
+  }
 }
 
 void PlatformMouseCapturer::FreezeCursor() {
@@ -384,6 +405,7 @@ void PlatformMouseCapturer::RunLoopThreadMain() {
   CFRunLoopRun();
   // Teardown on the same thread that owned the run loop source.
   CGEventTapEnable(tap, false);
+  CFMachPortInvalidate(tap);
   CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
   {
     std::lock_guard lock(state_mutex_);

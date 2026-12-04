@@ -43,7 +43,7 @@ class RemoteInputDispatcher {
   using Completion = std::function<void(InputOutcome)>;
   enum class Result { queued, coalesced, rejected, overflow };
   static constexpr size_t kMaxPendingPerController = 128;
-
+  static constexpr int kMaxCleanupRetries = 5;
   RemoteInputDispatcher(Apply apply, Release release, Report report = {},
                         ResetDisplay reset_display = {},
                         ReleaseMouse release_mouse = {});
@@ -86,6 +86,7 @@ class RemoteInputDispatcher {
     Clock::time_point due;
     std::chrono::milliseconds delay{100};
     unsigned mouse_mask = 0;
+    int attempts = 0;
   };
   struct LogState {
     Clock::time_point slow{};
