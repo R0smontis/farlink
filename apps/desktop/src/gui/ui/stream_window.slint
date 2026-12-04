@@ -910,6 +910,9 @@ export component StreamWindow inherits Window {
             pointer-resume-timer.running = false;
         }
     }
+    changed pointer-released => {
+        if root.pointer-released { root.cancel-remote-pointer(); }
+    }
     pointer-resume-timer := Timer {
         interval: 1ms;
         running: false;
@@ -927,7 +930,6 @@ export component StreamWindow inherits Window {
     changed stream-pointer-cursor => { root.pointer-cursor-changed(); }
     changed remote-pointer-enabled => {
         if !root.remote-pointer-enabled {
-            root.cancel-remote-pointer();
             root.reset-pointer-handoff();
         }
     }
@@ -1110,7 +1112,10 @@ export component StreamWindow inherits Window {
         }
     }
     changed mouse-control-enabled => {
-        if !root.mouse-control-enabled { root.pointer-released = false; }
+        if !root.mouse-control-enabled {
+            root.pointer-released = false;
+            root.cancel-remote-pointer();
+        }
         root.reset-view();
     }
     changed modal-visible => {

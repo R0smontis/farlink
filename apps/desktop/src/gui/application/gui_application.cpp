@@ -5011,6 +5011,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   int retier_frame_rate = 0;
   int retier_quality = 0;
   int retier_preference = 0;
+  int active_video_frame_rate = 60;
   {
     std::lock_guard lock(props->video_settings_mutex_);
     if (props->video_settings_pending_ &&
@@ -5080,6 +5081,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_video_quality_index(props->video_settings_.quality);
     stream->set_frame_rate_index(VideoFrameRateIndex(props->video_settings_.frame_rate));
     stream->set_adaptation_policy_index(props->video_settings_.preference);
+    active_video_frame_rate =
+        props->applied_video_settings_.frame_rate > 0
+            ? props->applied_video_settings_.frame_rate
+            : props->video_settings_.frame_rate;
     // The bitrate cap rides the negotiated subscription bandwidth field, so
     // it is selectable exactly when the peer speaks that extension. The cap
     // itself applies live without the video_settings handshake.
@@ -5202,25 +5207,37 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
 
   const bool stats_visible = stream->get_stats_visible();
   const auto fps_now = std::chrono::steady_clock::now();
+  const auto display_rtt = props->net_traffic_stats_.SmoothedRttMs(fps_now);
   bool refresh_stats = false;
   if (!stats_visible) {
-    props->fps_ = 0;
-    props->frame_count_ = 0;
-    props->last_time_ = {};
-  } else if (props->last_time_.time_since_epoch().count() == 0) {
-    props->last_time_ = fps_now;
+    props->stats_refresh_time_ = {};
+  } else if (props->stats_refresh_time_.time_since_epoch().count() == 0) {
+    props->stats_refresh_time_ = fps_now;
     refresh_stats = true;
   } else {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             fps_now - props->last_time_)
+                             fps_now - props->stats_refresh_time_)
                              .count();
     if (elapsed >= 1000) {
-      props->fps_ = static_cast<int>(props->frame_count_ * 1000 / elapsed);
-      props->frame_count_ = 0;
-      props->last_time_ = fps_now;
+      props->stats_refresh_time_ = fps_now;
       refresh_stats = true;
     }
   }
+  gui_detail::DisplayFpsEstimator::Input fps_input{};
+  fps_input.connected =
+      status == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
+  fps_input.has_frame = stream->get_has_frame();
+  fps_input.target_fps = active_video_frame_rate;
+  fps_input.display_refresh_hz = view.stream_refresh_hz;
+  fps_input.selected_display = props->selected_display_;
+  fps_input.has_net_report = props->net_traffic_stats_.HasRecentReport(fps_now);
+  fps_input.has_recent_rtt = display_rtt.has_value();
+  fps_input.peer_traffic_live =
+      props->net_traffic_stats_.HasRecentPeerTraffic(fps_now);
+  fps_input.video_loss_rate = net.video_inbound_stats.loss_rate;
+  fps_input.video_bitrate_bps = net.video_inbound_stats.bitrate;
+  fps_input.video_rtp_packets = net.video_inbound_stats.rtp_packet_count;
+  props->fps_ = props->display_fps_.Sample(fps_input, fps_now);
   stream->set_stats_fps(UiText(std::to_string(props->fps_)));
   if (!stats_visible ||
       status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
@@ -5240,7 +5257,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                         static_cast<int>(std::lround(latency->average_ms))) +
                         " ms"
                   : "—"));
-  const auto display_rtt = props->net_traffic_stats_.SmoothedRttMs(fps_now);
   const bool rtt_available = stats_visible &&
                             status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
                             display_rtt.has_value();
@@ -5465,7 +5481,7 @@ void GuiApplication::SyncStreamVideoFrame(
         ->set_stats_resolution(UiText(FormatResolution(result.width, result.height)));
   }
   if (result.new_frame) {
-    ++props->frame_count_;
+    props->display_fps_.RecordPresentedFrame(std::chrono::steady_clock::now());
   }
 }
 
@@ -8845,7 +8861,12 @@ void GuiApplication::SyncGallery() {
       device.resolution = video.width > 0 && video.height > 0
           ? UiText(FormatResolution(video.width, video.height))
           : UiText("—");
-      device.fps = video.fps ? UiText(std::to_string(*video.fps) + " FPS") : UiText("—");
+      const auto* active_stream = FindStreamView(id);
+      const std::optional<int> display_fps =
+          (active_stream && props->fps_ > 0) ? std::optional<int>(props->fps_)
+                                             : video.fps;
+      device.fps =
+          display_fps ? UiText(std::to_string(*display_fps) + " FPS") : UiText("—");
       const auto codecs = props->net_traffic_stats_.LoadVideoCodecs();
       device.encoder = UiText(codecs.remote_encoder.empty() ? "—" : codecs.remote_encoder);
       device.decoder = UiText(codecs.local_decoder.empty() ? "—" : codecs.local_decoder);

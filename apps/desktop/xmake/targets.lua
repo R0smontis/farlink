@@ -312,6 +312,13 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
         add_files("apps/desktop/tests/inter_present_gap_test.cpp")
 
+    -- Deterministic unit test for the HUD effective output FPS estimator.
+    target("display_fps_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_files("apps/desktop/tests/display_fps_test.cpp")
+
     target("stream_scheduling_test")
         set_kind("binary")
         set_default(false)

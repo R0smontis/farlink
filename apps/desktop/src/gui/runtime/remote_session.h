@@ -33,6 +33,7 @@
 #include "minirtc.h"
 #include "rendering/video_latency.h"
 #include "runtime/net_traffic_stats_cache.h"
+#include "runtime/display_fps.h"
 #include "runtime/received_video_stats.h"
 #include "runtime/connection_auth_state.h"
 
@@ -323,8 +324,8 @@ struct RemoteSession {
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
   int fps_ = 0;
-  int frame_count_ = 0;
-  std::chrono::steady_clock::time_point last_time_;
+  DisplayFpsEstimator display_fps_;
+  std::chrono::steady_clock::time_point stats_refresh_time_;
   // UI-thread snapshot refreshed with FPS once per second.
   std::optional<VideoLatencyStats::Snapshot> video_latency_snapshot_;
   // UI-thread snapshots of the session-cumulative inter-presentation metrics

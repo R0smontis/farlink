@@ -32,10 +32,13 @@ struct ScopedHandle {
     if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
   }
 };
+std::string FormatError(const char* operation, DWORD code = GetLastError()) {
+  return std::string(operation) + " (Windows error " + std::to_string(code) +
+         ")";
+}
 bool Failed(const char* operation, std::string& error,
             DWORD code = GetLastError()) {
-  error =
-      std::string(operation) + " (Windows error " + std::to_string(code) + ")";
+  error = FormatError(operation, code);
   LOG_ERROR("Privacy high-band: {}", error);
   return false;
 }
@@ -93,11 +96,15 @@ bool PrivacyBandGuard::Available(std::string& error) {
     return false;
   }
   const auto directory = ModuleDirectory();
-  if (directory.empty())
-    return Failed("Resolve privacy module directory", error);
+  if (directory.empty()) {
+    error = FormatError("Resolve privacy module directory");
+    return false;
+  }
   const auto dll = directory / kPrivacyBandDll;
-  if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES)
-    return Failed("Missing farlink_privacy_window.dll", error);
+  if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    error = FormatError("Missing farlink_privacy_window.dll");
+    return false;
+  }
   return true;
 #endif
 }
@@ -106,7 +113,10 @@ bool PrivacyBandGuard::Start(const PrivacyScreenText& text,
                              std::string& error) {
   if (process_)
     return Failed("High-band broker is already running", error, ERROR_BUSY);
-  if (!Available(error)) return false;
+  if (!Available(error)) {
+    LOG_ERROR("Privacy high-band: {}", error);
+    return false;
+  }
   const auto directory = ModuleDirectory();
   if (directory.empty())
     return Failed("Resolve privacy module directory", error);
