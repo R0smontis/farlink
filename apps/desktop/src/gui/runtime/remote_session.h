@@ -152,6 +152,7 @@ struct RemoteSession {
   // Decoder-thread scratch memory, never shared with the UI.
   std::mutex gallery_conversion_mutex_;
   std::vector<unsigned char> gallery_nv12_, gallery_scaled_, gallery_scratch_;
+  std::shared_ptr<std::vector<unsigned char>> gallery_rgba_back_;
   std::shared_ptr<lan::Session> lan_session_;
   MiniRtcParams params_;
   bool true_color_444_ = false;  // UI-thread intent, not the negotiated wire format.

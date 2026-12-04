@@ -330,6 +330,8 @@ struct OpenGlVideoRenderer::Impl {
   int cpu_texture_height = 0;
   bool pixel_unpack_buffer_available = false;
   bool unpack_subimage_available = false;
+  bool cpu_upload_verified = false;
+  std::vector<unsigned char> cpu_fallback;
   std::string uploaded_stream;
   uint64_t uploaded_sequence = 0;
   VideoLatencyFrame uploaded_timing;
@@ -680,6 +682,7 @@ struct OpenGlVideoRenderer::Impl {
     texture_height = 0;
     cpu_texture_width = 0;
     cpu_texture_height = 0;
+    cpu_upload_verified = false;
     uploaded_stream.clear();
     uploaded_sequence = 0;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
@@ -1362,14 +1365,11 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
 
   bool upload_succeeded = true;
   if (slot_index != kFrameSlotCount) {
-    while (glGetError() != GL_NO_ERROR) {
-    }
     const size_t y_size = static_cast<size_t>(source_width) * source_height;
     const size_t required_size = y_size + y_size / 2U;
     bool should_upload = true;
     bool use_pixel_unpack_buffer = false;
     size_t cuda_upload_slot = 0;
-    std::vector<unsigned char> cpu_fallback;
     if (const MiniRtcNativeVideoFrame *native = active_native_frame.Get()) {
       if (native->type == MiniRtcNativeVideoFrameCpuNv12 &&
           native->payload.cpu_nv12.y_stride == native->width &&
@@ -1397,11 +1397,13 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       }
 
       if (should_upload && !use_pixel_unpack_buffer && (!y_data || !uv_data)) {
-        cpu_fallback.resize(required_size);
-        if (native->copy_to_nv12(native->owner, cpu_fallback.data(),
-                                 cpu_fallback.size()) == 0) {
-          y_data = cpu_fallback.data();
-          uv_data = cpu_fallback.data() + y_size;
+        if (impl_->cpu_fallback.size() != required_size) {
+          impl_->cpu_fallback.resize(required_size);
+        }
+        if (native->copy_to_nv12(native->owner, impl_->cpu_fallback.data(),
+                                 impl_->cpu_fallback.size()) == 0) {
+          y_data = impl_->cpu_fallback.data();
+          uv_data = impl_->cpu_fallback.data() + y_size;
         } else {
           upload_succeeded = false;
         }
@@ -1454,8 +1456,19 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
             impl_->cuda_upload_slots[cuda_upload_slot].texture_height;
       }
 #endif
+      const bool needs_upload_error_check =
+          use_pixel_unpack_buffer || !impl_->cpu_upload_verified ||
+          uploaded_texture_width != source_width ||
+          uploaded_texture_height != source_height;
+      if (needs_upload_error_check) {
+        while (glGetError() != GL_NO_ERROR) {
+        }
+      }
       if (uploaded_texture_width != source_width ||
           uploaded_texture_height != source_height) {
+        if (!use_pixel_unpack_buffer) {
+          impl_->cpu_upload_verified = false;
+        }
         impl_->gl.active_texture(GL_TEXTURE0);
         glTexImage2D(GL_TEXTURE_2D, 0,
                      impl_->modern_gl ? GL_R8 : GL_LUMINANCE, source_width,
@@ -1479,7 +1492,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
                         impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
                         GL_UNSIGNED_BYTE, uv_pixels);
       }
-      const GLenum upload_error = glGetError();
+      const GLenum upload_error =
+          needs_upload_error_check ? glGetError() : GL_NO_ERROR;
       upload_succeeded = upload_error == GL_NO_ERROR;
       if (upload_succeeded) {
         impl_->texture_width = source_width;
@@ -1490,6 +1504,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         if (!use_pixel_unpack_buffer) {
           impl_->cpu_texture_width = source_width;
           impl_->cpu_texture_height = source_height;
+          impl_->cpu_upload_verified = true;
         }
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         if (use_pixel_unpack_buffer) {

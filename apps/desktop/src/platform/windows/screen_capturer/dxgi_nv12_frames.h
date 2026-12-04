@@ -38,6 +38,11 @@ class DxgiNv12Frame {
                                               uint32_t height);
   static int Readback(void* owner, uint8_t* destination, size_t size);
 
+  struct ScaleInputViewCache {
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> view;
+  };
+
   std::atomic<ULONG> refs_{1};
   MiniRtcNativeVideoFrame frame_{};
   Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_, staging_;
@@ -45,6 +50,7 @@ class DxgiNv12Frame {
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> output_;
   std::mutex readback_mutex_;
   std::shared_ptr<DxgiNv12Scaler> scaler_;
+  std::array<ScaleInputViewCache, 2> scale_input_views_{};
 };
 
 class DxgiNv12Frames {
@@ -69,8 +75,9 @@ class DxgiNv12Frames {
  private:
   friend class DxgiNv12Frame;
   friend struct DxgiNv12Scaler;
-  Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* texture,
-                                                UINT width, UINT height);
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(
+      ID3D11Texture2D* texture, UINT width, UINT height,
+      DxgiNv12Frame::ScaleInputViewCache* cached_view = nullptr);
   Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertFrom(
       ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
       int display_top, bool* cursor_drawn);

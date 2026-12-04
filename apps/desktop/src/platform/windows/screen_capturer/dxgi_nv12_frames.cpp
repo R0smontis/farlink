@@ -30,20 +30,26 @@ const MiniRtcNativeVideoFrame* DxgiNv12Frame::Scale(void* owner, uint32_t width,
   auto& scaler = *slot.scaler_;
   std::lock_guard lock(scaler.mutex);
   DxgiNv12Frames* outputs = nullptr;
-  for (auto& size : scaler.sizes) {
-    if (size.width == width && size.height == height)
-      outputs = size.outputs.get();
+  size_t cache_idx = 0;
+  for (size_t i = 0; i < scaler.sizes.size(); ++i) {
+    if (scaler.sizes[i].width == width && scaler.sizes[i].height == height) {
+      outputs = scaler.sizes[i].outputs.get();
+      cache_idx = i;
+      break;
+    }
   }
   if (!outputs) {
     ComPtr<ID3D11Device> device;
     slot.texture_->GetDevice(&device);
-    auto& size = scaler.sizes[scaler.next];
+    cache_idx = scaler.next;
+    auto& size = scaler.sizes[cache_idx];
     scaler.next = (scaler.next + 1) % scaler.sizes.size();
     size = {width, height, std::make_unique<DxgiNv12Frames>(device.Get())};
     outputs = size.outputs.get();
   }
   if (slot.key_->AcquireSync(0, 100) != S_OK) return nullptr;
-  auto scaled = outputs->Convert(slot.texture_.Get(), width, height);
+  auto scaled = outputs->Convert(slot.texture_.Get(), width, height,
+                                 &slot.scale_input_views_[cache_idx]);
   if (FAILED(slot.key_->ReleaseSync(0)) || !scaled) return nullptr;
   return scaled.Detach()->Descriptor();
 }
@@ -219,7 +225,13 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
     }
   } else {
     if (!source_) return {};
-    source_->GetDesc(&desc);
+    if (source_width_ != 0 && source_height_ != 0) {
+      desc.Width = source_width_;
+      desc.Height = source_height_;
+      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    } else {
+      source_->GetDesc(&desc);
+    }
   }
   if (processor_ &&
       (source_width_ != desc.Width || source_height_ != desc.Height)) {
@@ -334,8 +346,9 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Blit(
   return {};
 }
 
-ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
-                                              UINT width, UINT height) {
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(
+    ID3D11Texture2D* texture, UINT width, UINT height,
+    DxgiNv12Frame::ScaleInputViewCache* cached_view) {
   if (disabled_) return {};
   D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
@@ -352,6 +365,9 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
   ComPtr<ID3D11VideoProcessorInputView> view = input_;
   if (source_) {
     context_->CopyResource(source_.Get(), texture);
+  } else if (cached_view && cached_view->view &&
+             cached_view->enumerator.Get() == enumerator_.Get()) {
+    view = cached_view->view;
   } else {
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
     input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -360,6 +376,10 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
             view.ReleaseAndGetAddressOf()))) {
       disabled_ = true;
       return {};
+    }
+    if (cached_view) {
+      cached_view->enumerator = enumerator_;
+      cached_view->view = view;
     }
   }
   return Blit(view.Get(), width, height);

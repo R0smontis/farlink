@@ -113,17 +113,29 @@ void PeerEventHandler::OnReceiveVideoBuffer(
                                dw, scaled.data() + dw * dh, dw, dw, dh,
                                libyuv::kFilterBilinear,
                                &props->gallery_scratch_) == 0) {
-            auto rgba = std::make_shared<std::vector<unsigned char>>(
-                static_cast<size_t>(dw) * dh * 4);
+            const size_t rgba_size = static_cast<size_t>(dw) * dh * 4;
+            std::shared_ptr<std::vector<unsigned char>> rgba;
+            if (props->gallery_rgba_back_ &&
+                props->gallery_rgba_back_.use_count() == 1) {
+              rgba = std::move(props->gallery_rgba_back_);
+              if (rgba->size() != rgba_size) {
+                rgba->resize(rgba_size);
+              }
+            } else {
+              rgba = std::make_shared<std::vector<unsigned char>>(rgba_size);
+            }
             if (libyuv::NV12ToABGR(scaled.data(), dw, scaled.data() + dw * dh,
                                    dw, rgba->data(), dw * 4, dw, dh) == 0) {
               std::lock_guard lock(props->gallery_frame_mutex_);
+              props->gallery_rgba_back_ = std::move(props->gallery_rgba_);
               props->gallery_rgba_ = std::move(rgba);
               props->gallery_width_ = dw;
               props->gallery_height_ = dh;
               props->gallery_frame_at_ = timing_now;
               props->gallery_frame_timing_ = gallery_timing;
               ++props->gallery_sequence_;
+            } else {
+              props->gallery_rgba_back_ = std::move(rgba);
             }
           }
         }
