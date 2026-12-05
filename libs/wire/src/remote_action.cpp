@@ -267,8 +267,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {{"seq", action.ks.seq}, {"pressed_keys", keys}};
       break;
     }
-    case ControlType::cursor_state:
-      object["cursor_state"] =
+    case ControlType::cursor_state: {
+      json cs =
           {{"seq", action.cs.seq},
            {"visible", action.cs.visible},
            {"shape", static_cast<int>(action.cs.shape)},
@@ -281,7 +281,28 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
            {"position_update", action.cs.position_update},
            {"render_mode", static_cast<int>(action.cs.render_mode)},
            {"hidden_reason", static_cast<int>(action.cs.hidden_reason)}};
+      if (action.cs.image_hash != 0 &&
+          action.cs.image_width > 0 && action.cs.image_width <= kMaxCursorImageDim &&
+          action.cs.image_height > 0 && action.cs.image_height <= kMaxCursorImageDim) {
+        cs["image_hash"] = action.cs.image_hash;
+        cs["image_width"] = action.cs.image_width;
+        cs["image_height"] = action.cs.image_height;
+        cs["hotspot_x"] = action.cs.hotspot_x;
+        cs["hotspot_y"] = action.cs.hotspot_y;
+        const float scale =
+            (std::isfinite(action.cs.image_scale) && action.cs.image_scale >= 0.25f &&
+             action.cs.image_scale <= 8.0f)
+                ? action.cs.image_scale
+                : 1.0f;
+        cs["image_scale"] = scale;
+        if (!action.cursor_image_rgba_rle_b64.empty() &&
+            action.cursor_image_rgba_rle_b64.size() <= kMaxCursorImageEncodedBytes) {
+          cs["image_rgba_rle_b64"] = action.cursor_image_rgba_rle_b64;
+        }
+      }
+      object["cursor_state"] = std::move(cs);
       break;
+    }
     case ControlType::video_codec_status:
       object["video_codec"] = {{"encoder", action.vcs.encoder}};
       break;
@@ -401,8 +422,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_port_forward", action.i.supports_port_forward},
           {"supports_settings_sync", action.i.supports_settings_sync},
           {"supports_binary_input", action.i.supports_binary_input},
-          {"supports_cursor_modes", action.i.supports_cursor_modes}};
-      // Optional wake target: omitted rather than empty so legacy peers and
+          {"supports_cursor_modes", action.i.supports_cursor_modes},
+          {"supports_cursor_image", action.i.supports_cursor_image}};
       // privacy-sensitive paths never carry a meaningless key.
       if (action.i.mac_address[0] != '\0')
         object["host_info"]["mac_address"] = action.i.mac_address;
@@ -428,6 +449,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
     const json object = json::parse(json_string);
     output.display_resolutions.clear();
     output.preferred_display_resolutions.clear();
+    output.cursor_image_rgba_rle_b64.clear();
     output.type = static_cast<ControlType>(object.at("type").get<int>());
     switch (output.type) {
       case ControlType::display_resolution:
@@ -540,6 +562,42 @@ bool RemoteAction::FromJson(const std::string& json_string,
             std::clamp(output.cs.visual_offset_x, -1.0f, 1.0f);
         output.cs.visual_offset_y =
             std::clamp(output.cs.visual_offset_y, -1.0f, 1.0f);
+        output.cs.image_hash = 0;
+        output.cs.image_width = 0;
+        output.cs.image_height = 0;
+        output.cs.hotspot_x = 0;
+        output.cs.hotspot_y = 0;
+        output.cs.image_scale = 1.0f;
+        output.cursor_image_rgba_rle_b64.clear();
+        if (const auto hash_it = cursor_state_object.find("image_hash");
+            hash_it != cursor_state_object.end() &&
+            hash_it->is_number_unsigned()) {
+          const uint64_t hash = hash_it->get<uint64_t>();
+          const int img_w = cursor_state_object.value("image_width", 0);
+          const int img_h = cursor_state_object.value("image_height", 0);
+          const int hot_x = cursor_state_object.value("hotspot_x", 0);
+          const int hot_y = cursor_state_object.value("hotspot_y", 0);
+          const float img_scale = cursor_state_object.value("image_scale", 1.0f);
+          if (hash != 0 && img_w > 0 && img_w <= kMaxCursorImageDim &&
+              img_h > 0 && img_h <= kMaxCursorImageDim &&
+              hot_x >= -kMaxCursorImageDim && hot_x <= kMaxCursorImageDim &&
+              hot_y >= -kMaxCursorImageDim && hot_y <= kMaxCursorImageDim &&
+              std::isfinite(img_scale) && img_scale >= 0.25f && img_scale <= 8.0f) {
+            output.cs.image_hash = hash;
+            output.cs.image_width = static_cast<uint16_t>(img_w);
+            output.cs.image_height = static_cast<uint16_t>(img_h);
+            output.cs.hotspot_x = static_cast<int16_t>(hot_x);
+            output.cs.hotspot_y = static_cast<int16_t>(hot_y);
+            output.cs.image_scale = img_scale;
+            if (const auto b64_it = cursor_state_object.find("image_rgba_rle_b64");
+                b64_it != cursor_state_object.end() && b64_it->is_string()) {
+              const auto& payload = b64_it->get_ref<const std::string&>();
+              if (payload.size() <= kMaxCursorImageEncodedBytes) {
+                output.cursor_image_rgba_rle_b64 = payload;
+              }
+            }
+          }
+        }
         break;
       }
       case ControlType::video_codec_status: {
@@ -739,6 +797,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_binary_input", false);
         output.i.supports_cursor_modes =
             host_info_object.value("supports_cursor_modes", false);
+        output.i.supports_cursor_image =
+            host_info_object.value("supports_cursor_image", false);
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

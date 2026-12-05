@@ -258,6 +258,7 @@ function setup_targets()
     target("stream_control_ergonomics_test")
         set_kind("binary")
         set_default(false)
+        add_deps("crossdesk_wire")
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
         add_files("apps/desktop/tests/stream_control_ergonomics_test.cpp")
 
@@ -789,6 +790,19 @@ function setup_targets()
         add_packages("nlohmann_json")
         add_deps("config_center", "crossdesk_wire")
         add_files("apps/desktop/tests/config_portable_preferences_test.cpp")
+
+    target("stream_prefs_cursor_trackpad_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_deps("config_center", "crossdesk_wire")
+        add_includedirs("apps/desktop/src/gui", "apps/desktop/src")
+        add_files("apps/desktop/tests/stream_prefs_cursor_trackpad_test.cpp")
+        if is_os("windows") then
+            add_includedirs("apps/desktop/src/platform/windows/input",
+                "apps/desktop/src/platform/common/input")
+            add_syslinks("user32", "gdi32")
+        end
 
     -- Pure style-helper checks always compile; the ConfigCenter INI
     -- round-trip section is enabled here through the define and stays
@@ -1373,6 +1387,7 @@ function setup_targets()
         add_deps("rd_log", "desktop_common", "crossdesk_wire")
         add_includedirs("apps/desktop/src/device_controller", {public = true})
         add_includedirs("apps/desktop/src/platform/common/input")
+        add_includedirs("apps/desktop/src/gui")
         if is_os("windows") then
             add_files("apps/desktop/src/platform/windows/input/mouse/*.cpp",
                 "apps/desktop/src/platform/windows/input/keyboard/*.cpp",
@@ -1666,6 +1681,8 @@ function setup_targets()
             add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm",
                 "apps/desktop/src/platform/macos/gui/tray/*.mm",
                 "apps/desktop/src/platform/macos/gui/window_drag_mac.mm",
+                "apps/desktop/src/platform/macos/gui/macos_cursor_sync.mm",
+                "apps/desktop/src/platform/macos/gui/macos_trackpad_bridge.mm",
                 "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm",
                 "apps/desktop/src/platform/macos/gui/video_frame_scheduler.mm",
                 "apps/desktop/src/platform/macos/gui/video_renderer_factory_metal.mm")

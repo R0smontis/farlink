@@ -64,6 +64,7 @@
 #include "features/input/key_mapping.h"
 #include "features/input/keyboard_platform_support.h"
 #include "features/input/pointer_motion.h"
+#include "features/input/trackpad_scroll_policy.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/bitrate_tiers.h"
@@ -101,6 +102,8 @@
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/window_drag.h"
+#include "platform/macos/gui/macos_cursor_sync.h"
+#include "platform/macos/gui/macos_trackpad_bridge.h"
 #elif defined(__OHOS__)
 #include "platform/harmony/harmony_autostart.h"
 #include "platform/harmony/gui/tray/harmony_tray.h"
@@ -1099,6 +1102,8 @@ struct GuiApplication::StreamView {
       std::make_shared<slint::VectorModel<ui::NetworkStatsRow>>();
   std::shared_ptr<slint::VectorModel<ui::BitrateTierEntry>> bitrate_tier_model =
       std::make_shared<slint::VectorModel<ui::BitrateTierEntry>>();
+  std::shared_ptr<slint::VectorModel<ui::VideoQualityOption>> quality_option_model =
+      std::make_shared<slint::VectorModel<ui::VideoQualityOption>>();
   std::optional<bool> requested_gap_compensation;
   int64_t gap_connection_epoch_ns = -1;
   int cursor_preference = 0;
@@ -1115,10 +1120,22 @@ struct GuiApplication::StreamView {
   RelativePointerMotion relative_pointer;
   uint64_t last_relative_move_tick = 0;
   uint64_t last_relative_resync_tick = 0;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
   bool cursor_refresh_pending = false;
 #endif
   int audio_volume_percent = 100;
+  bool window_prefs_restored = false;
+  bool window_scale_actual = false;
+  bool actual_size_applied = false;
+  bool pending_restore_fullscreen = false;
+  bool last_observed_fullscreen = false;
+#if defined(__APPLE__)
+  MacCursorSync mac_cursor_sync;
+  MacTrackpadBridge mac_trackpad_bridge;
+  TrackpadPinchZoomState pinch_zoom_state;
+  bool pinch_ctrl_held = false;
+  bool mac_bridges_attached = false;
+#endif
   WindowDragState drag;
   std::string endpoint;
   unsigned endpoint_window_number = 1;
@@ -1216,6 +1233,18 @@ struct GuiApplication::StreamView {
     return slint::LogicalPosition({point.x / scale, point.y / scale});
   }
 
+#elif defined(__APPLE__)
+  std::optional<slint::LogicalPosition> NativePointerPosition() const {
+    if (!Visible()) return std::nullopt;
+    float x = 0.0f;
+    float y = 0.0f;
+    if (!MacNativePointerPosition(window->window().appkit_view(), &x, &y))
+      return std::nullopt;
+    return slint::LogicalPosition({x, y});
+  }
+#endif
+
+#if defined(_WIN32) || defined(__APPLE__)
   void RefreshPointerCursor() {
     if (!std::exchange(cursor_refresh_pending, false)) return;
     const auto point = NativePointerPosition();
@@ -1243,7 +1272,9 @@ struct GuiApplication::StreamView {
     const bool maximized = native.is_maximized();
     window->set_fullscreen_enabled(fullscreen);
     window->set_window_maximized(maximized);
-    if (position_attempts > 0 || !Visible() || fullscreen || maximized) return;
+    if (position_attempts > 0 || !Visible() || fullscreen || maximized ||
+        window_scale_actual)
+      return;
     const auto size = native.size();
     const float scale = native.scale_factor();
     if (!(scale > 0)) return;
@@ -1264,6 +1295,10 @@ struct GuiApplication::StreamView {
   ~StreamView() {
 #if defined(__APPLE__) || defined(_WIN32)
     shell_drop.reset();
+#endif
+#if defined(__APPLE__)
+    mac_trackpad_bridge.Detach();
+    mac_cursor_sync.Detach();
 #endif
     session->SetVideoRenderer(nullptr);
     presenter.Detach();
@@ -2893,7 +2928,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     MiniRtcSendReliableDataFrame(props->peer_, message.c_str(), message.size(),
                           props->control_data_label_.c_str());
   });
-  const auto send_privacy = [&view](bool relock) {
+  const auto send_privacy = [this, &view](bool relock) {
     const auto& props = view.session;
     if (!props->peer_ || !props->control_mouse_ ||
         props->connection_status_.load() != MiniRtcConnectionStatus::MiniRtcConnectionConnected) return;
@@ -2924,6 +2959,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->privacy_command_pending_ = false;
       if (!relock) props->privacy_status_received_ = false;
       LOG_WARN("Privacy command send failed");
+    } else if (!relock && !props->device_preference_key_.empty()) {
+      config_center_->SetDevicePrivacyMode(
+          props->device_preference_key_,
+          action.pc.flag == PrivacyCommandFlag::enable);
     }
   };
   stream->on_toggle_privacy([send_privacy] { send_privacy(false); });
@@ -2962,6 +3001,15 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->clipboard_allowed_ = false;
       ui_->file_browsers.erase(props->remote_id_);
     }
+    if (!props->view_only_locked_ && !props->device_preference_key_.empty()) {
+      config_center_->SetWatchModeEnabled(props->device_preference_key_,
+                                          enter_watch);
+    }
+#if defined(__APPLE__)
+    view.mac_trackpad_bridge.SuppressMomentumScroll();
+    view.mac_trackpad_bridge.CancelActivePinch();
+    if (enter_watch) view.mac_cursor_sync.RestoreDefault();
+#endif
     view.window->set_mouse_control_enabled(!enter_watch);
     view.presenter.SetTitlebarWatchState(enter_watch,
                                          !props->view_only_locked_);
@@ -2977,6 +3025,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_release_pointer([this] {
     RequestGameModeExit();
   });
+  stream->on_pointer_cursor_changed([&view] { view.cursor_refresh_pending = true; });
   stream->on_toggle_game_mouse([this, &view] {
     if (game_mode_active_) {
       ExitGameMode();
@@ -2998,7 +3047,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     const auto& props = view.session;
     const int requested = VideoFrameRateForIndex(frame_rate_index);
     if (IsValidVideoFrameRate(requested))
-      config_center_->SetVideoFrameRatePreference(requested);
+      config_center_->SetDeviceVideoFrameRatePreference(
+          props->device_preference_key_, requested);
     if (IsValidVideoFrameRate(requested)) {
       std::lock_guard settings_lock(props->video_settings_mutex_);
       props->requested_video_frame_rate_ = requested;
@@ -3112,6 +3162,14 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     devices_.SetAudioVolume(view.session->remote_id_,
                             static_cast<float>(clamped) / 100.0f);
   });
+  stream->on_commit_audio_volume([this, &view](int percent) {
+    const int clamped = std::clamp(percent, 0, 100);
+    view.audio_volume_percent = clamped;
+    if (!view.session->device_preference_key_.empty()) {
+      config_center_->SetAudioVolumePercent(
+          view.session->device_preference_key_, clamped);
+    }
+  });
   stream->on_toggle_force_relay([this, &view](bool enabled) {
     if (config_center_->SetForceRelay(enabled) == 0) {
       view.window->set_force_relay_enabled(enabled);
@@ -3119,6 +3177,13 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_control_center_state_changed([&view](bool open) {
     view.presenter.SetTitlebarControlCenterActive(open);
+#if defined(__APPLE__)
+    if (open) {
+      view.mac_cursor_sync.RestoreDefault();
+      view.mac_trackpad_bridge.SuppressMomentumScroll();
+      view.mac_trackpad_bridge.CancelActivePinch();
+    }
+#endif
   });
   stream->on_toggle_host_mute([this, &view](bool enabled) {
     const auto& props = view.session;
@@ -3143,6 +3208,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     // unmuted, matching commercial remote desktops. It survives a transient reconnect through the
     // capability re-advertisement path and dies with the session object.
     props->host_mute_requested_.store(enabled);
+    if (!props->device_preference_key_.empty()) {
+      config_center_->SetHostMuteEnabled(props->device_preference_key_, enabled);
+    }
   });
   stream->on_change_remote_resolution([this, &view](int index) {
     const auto& props = view.session;
@@ -3191,6 +3259,48 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     else
       UnmuteRemoteAudio(props);
     SyncAudioPlayback();
+    if (!props->device_preference_key_.empty()) {
+      config_center_->SetRemoteAudioEnabled(
+          props->device_preference_key_, props->audio_capture_button_pressed_);
+    }
+  });
+  stream->on_choose_window_scale_actual([this, &view](bool actual) {
+    view.window_scale_actual = actual;
+    view.actual_size_applied = false;
+    if (!view.session->device_preference_key_.empty()) {
+      config_center_->SetWindowScaleActual(
+          view.session->device_preference_key_, actual);
+    }
+    ApplyStreamWindowActualSize(view, actual);
+  });
+  stream->on_floating_ball_moved([this, &view](bool docked_right, int pos_y) {
+    if (!view.session->device_preference_key_.empty()) {
+      config_center_->SetFloatingBallDockedRight(
+          view.session->device_preference_key_, docked_right);
+      config_center_->SetFloatingBallPosY(
+          view.session->device_preference_key_, pos_y);
+    }
+  });
+  stream->on_toggle_invert_scroll([this, &view](bool enabled) {
+    view.session->invert_scroll_enabled_.store(enabled,
+                                               std::memory_order_relaxed);
+    view.window->set_invert_scroll_enabled(enabled);
+    if (!view.session->device_preference_key_.empty()) {
+      config_center_->SetInvertScrollEnabled(
+          view.session->device_preference_key_, enabled);
+    }
+  });
+  stream->on_toggle_trackpad_pinch_zoom([this, &view](bool enabled) {
+    view.session->trackpad_pinch_zoom_enabled_.store(enabled,
+                                                     std::memory_order_relaxed);
+    view.window->set_trackpad_pinch_zoom_enabled(enabled);
+#if defined(__APPLE__)
+    if (!enabled) view.mac_trackpad_bridge.CancelActivePinch();
+#endif
+    if (!view.session->device_preference_key_.empty()) {
+      config_center_->SetTrackpadPinchZoomEnabled(
+          view.session->device_preference_key_, enabled);
+    }
   });
   stream->on_select_file([this, &view] {
     OpenFileManager(view.session->remote_id_);
@@ -3619,6 +3729,7 @@ void GuiApplication::ShareLocalCursorState() {
   constexpr float kCursorPositionEpsilon = 0.00005f;
 
   std::vector<std::string> connected_controllers;
+  std::unordered_set<std::string> cursor_image_controllers;
   {
     std::shared_lock lock(connection_status_mutex_);
     connected_controllers.reserve(connection_status_.size());
@@ -3628,6 +3739,7 @@ void GuiApplication::ShareLocalCursorState() {
         connected_controllers.push_back(remote_id);
       }
     }
+    cursor_image_controllers = cursor_image_controllers_;
   }
   if (!is_server_mode_ || connected_controllers.empty()) {
     cursor_delivery_states_.clear();
@@ -3635,8 +3747,10 @@ void GuiApplication::ShareLocalCursorState() {
   }
 
   CursorState sampled{};
+  std::string sampled_image_b64;
   const bool sample_ok = cursor_state_provider_.Sample(
-      devices_.display_info_list(), selected_display_, &sampled);
+      devices_.display_info_list(), selected_display_, &sampled,
+      &sampled_image_b64);
   if (!sample_ok) {
     sampled.render_mode = CursorRenderMode::unknown;
     if (sampled.hidden_reason == CursorHiddenReason::unspecified) {
@@ -3706,6 +3820,7 @@ void GuiApplication::ShareLocalCursorState() {
         sampled.hidden_reason != previous.hidden_reason ||
         (sample_ok &&
          (sampled.visible != previous.visible || sampled.shape != previous.shape ||
+          sampled.image_hash != previous.image_hash ||
           std::abs(sampled.visual_offset_x - previous.visual_offset_x) >
               kCursorPositionEpsilon ||
           std::abs(sampled.visual_offset_y - previous.visual_offset_y) >
@@ -3772,12 +3887,29 @@ void GuiApplication::ShareLocalCursorState() {
                                 : -1;
     }
 
+    const bool peer_supports_cursor_image =
+        cursor_image_controllers.find(recipient.remote_id) !=
+        cursor_image_controllers.end();
+    bool attached_image = false;
     RemoteAction action{};
     action.type = ControlType::cursor_state;
+    if (!peer_supports_cursor_image) {
+      outgoing.image_hash = 0;
+      outgoing.image_width = 0;
+      outgoing.image_height = 0;
+      outgoing.hotspot_x = 0;
+      outgoing.hotspot_y = 0;
+      outgoing.image_scale = 1.0f;
+    } else if (outgoing.image_hash != 0 && !sampled_image_b64.empty() &&
+               delivery.sent_image_hashes.find(outgoing.image_hash) ==
+                   delivery.sent_image_hashes.end()) {
+      action.cursor_image_rgba_rle_b64 = sampled_image_b64;
+      attached_image = true;
+    }
     action.cs = outgoing;
     const std::string message = action.to_json();
     int result = 0;
-    if (recipient.reliable) {
+    if (recipient.reliable || attached_image) {
       result = SendControllerData(recipient.remote_id, message.c_str(),
                                   message.size(), mouse_label_.c_str());
     } else {
@@ -3806,6 +3938,12 @@ void GuiApplication::ShareLocalCursorState() {
     }
     delivery.last_sent = outgoing;
     delivery.has_sent = true;
+    if (attached_image && outgoing.image_hash != 0) {
+      if (delivery.sent_image_hashes.size() >= 64) {
+        delivery.sent_image_hashes.clear();
+      }
+      delivery.sent_image_hashes.insert(outgoing.image_hash);
+    }
     if (recipient.include_position) {
       delivery.feedback_pending = false;
     }
@@ -4756,6 +4894,15 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_stats_rows(view.stats_model);
   stream->set_bitrate_tiers(view.bitrate_tier_model);
   ui::UpdateModelRows(*view.bitrate_tier_model, BitrateTierRows(*config_center_));
+  stream->set_video_quality_options(view.quality_option_model);
+  {
+    std::vector<ui::VideoQualityOption> initial_presets;
+    for (const auto& option : BuildAvailableVideoQualityPresets({}, 0, 0)) {
+      initial_presets.push_back(
+          {static_cast<int>(option.preset), UiText(option.label)});
+    }
+    ui::UpdateModelRows(*view.quality_option_model, std::move(initial_presets));
+  }
   BindNetworkOverlay(
       stream, *config_center_,
       [this](bool visible) { ApplyNetworkOverlayVisibility(visible); },
@@ -4799,7 +4946,289 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
     view.session->display_refresh_hz_.store(refresh_hz,
                                            std::memory_order_relaxed);
   }
+  if (!view.session->device_preference_key_.empty()) {
+    RestoreStreamWindowPreferences(view);
+  }
 }
+
+void GuiApplication::RestoreStreamWindowPreferences(StreamView& view) {
+  const auto& key = view.session->device_preference_key_;
+  if (key.empty()) return;
+  view.window_prefs_restored = true;
+  auto& stream = view.window;
+
+  if (view.position_attempts > 0) {
+    if (auto saved = config_center_->GetStreamWindowSize(key)) {
+      view.normal_size = *saved;
+      stream->window().set_size(slint::LogicalSize({
+          static_cast<float>(view.normal_size.width),
+          static_cast<float>(view.normal_size.height)}));
+    }
+  }
+
+  view.window_scale_actual = config_center_->IsWindowScaleActual(key);
+  view.actual_size_applied = false;
+  stream->set_window_scale_actual(view.window_scale_actual);
+
+  const int vol = config_center_->GetAudioVolumePercent(key);
+  view.audio_volume_percent = vol;
+  stream->set_audio_volume_percent(static_cast<float>(vol));
+  {
+    std::lock_guard delivery_lock(audio_delivery_mutex_);
+    devices_.SetAudioVolume(view.session->remote_id_,
+                            static_cast<float>(vol) / 100.0f);
+  }
+
+  stream->set_audio_enabled(view.session->audio_capture_button_pressed_);
+  stream->set_invert_scroll_enabled(
+      view.session->invert_scroll_enabled_.load(std::memory_order_relaxed));
+  stream->set_trackpad_pinch_zoom_enabled(
+      view.session->trackpad_pinch_zoom_enabled_.load(std::memory_order_relaxed));
+
+  stream->set_ball_docked_right(config_center_->IsFloatingBallDockedRight(key));
+  if (auto ball_y = config_center_->GetFloatingBallPosY(key)) {
+    stream->set_ball_pos_y(static_cast<float>(*ball_y));
+  }
+
+  if (!view.session->wall_managed_ &&
+      config_center_->IsStreamFullscreenEnabled(key)) {
+    view.pending_restore_fullscreen = true;
+  }
+}
+
+void GuiApplication::ApplyStreamWindowActualSize(StreamView& view,
+                                                 bool actual_size) {
+  auto& stream = view.window;
+  auto& native = stream->window();
+  if (view.Fullscreen()) return;
+  if (!actual_size) {
+    view.actual_size_applied = false;
+    native.set_size(slint::LogicalSize({
+        static_cast<float>(view.normal_size.width),
+        static_cast<float>(view.normal_size.height)}));
+    return;
+  }
+  int video_w = 0;
+  int video_h = 0;
+  {
+    std::lock_guard frame_lock(view.session->video_frame_mutex_);
+    video_w = view.session->video_width_;
+    video_h = view.session->video_height_;
+  }
+  if (video_w <= 0 || video_h <= 0) return;
+
+  const float scale = std::max(1.0f, native.scale_factor());
+  float target_w = static_cast<float>(video_w) / scale;
+  float target_h = static_cast<float>(video_h) / scale;
+  const float chrome_h = std::max(0.0f, stream->get_video_area_top());
+
+  const SDL_DisplayID display = DisplayForSlintWindow(native);
+  SDL_Rect usable{};
+  if (display != 0 && SDL_GetDisplayUsableBounds(display, &usable)) {
+#if defined(__APPLE__)
+    const float max_w = static_cast<float>(usable.w);
+    const float max_h = std::max(360.0f, static_cast<float>(usable.h) - chrome_h);
+#else
+    const float max_w = static_cast<float>(usable.w) / scale;
+    const float max_h =
+        std::max(360.0f, static_cast<float>(usable.h) / scale - chrome_h);
+#endif
+    if (target_w > max_w || target_h > max_h) {
+      const float fit = std::min(max_w / target_w, max_h / target_h);
+      target_w *= fit;
+      target_h *= fit;
+    }
+  }
+  const float min_w = std::max(640.0f, stream->get_minimum_window_width());
+  const float min_h = std::max(360.0f, stream->get_minimum_window_height());
+  const float final_w = std::max(min_w, std::round(target_w));
+  const float final_h = std::max(min_h, std::round(target_h + chrome_h));
+  native.set_size(slint::LogicalSize({final_w, final_h}));
+  view.actual_size_applied = true;
+#if defined(__APPLE__)
+  NotifyVideoFrameReady(*view.session);
+#endif
+}
+#if defined(__APPLE__)
+void GuiApplication::SendSyntheticRemoteKey(RemoteSession& props, int key_value,
+                                            bool down) {
+  if (!props.peer_ || props.closing_.load()) return;
+  const KeyFlag flag = down ? KeyFlag::key_down : KeyFlag::key_up;
+  if (props.supports_binary_input_.load(std::memory_order_acquire)) {
+    std::array<char, input_wire::kMaxPacketBytes> frame{};
+    const uint64_t now_us = input_wire::Encoder::NowMicroseconds();
+    std::size_t frame_size = 0;
+    {
+      std::lock_guard enc_lock(props.input_encoder_mutex_);
+      frame_size = props.input_encoder_.EncodeKey(
+          frame.data(), static_cast<uint16_t>(key_value), 0, false, flag,
+          now_us);
+    }
+    if (frame_size > 0) {
+      MiniRtcSendReliableDataFrame(props.peer_, frame.data(), frame_size,
+                                   props.keyboard_label_.c_str());
+    }
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::keyboard;
+  action.k.key_value = key_value;
+  action.k.flag = flag;
+  const std::string msg = action.to_json();
+  MiniRtcSendReliableDataFrame(props.peer_, msg.data(), msg.size(),
+                               props.keyboard_label_.c_str());
+}
+
+void GuiApplication::SendSyntheticRemotePinchWheel(StreamView& view, float x,
+                                                   float y, float pixel_delta) {
+  auto& props = *view.session;
+  if (!props.peer_ || props.closing_.load() || !props.control_mouse_) return;
+  const float video_y = y - view.window->get_video_area_top();
+  auto mapped = MapRemotePointer(props, x, video_y);
+  const float rx = mapped ? mapped->x : ui_->pointer_x;
+  const float ry = mapped ? mapped->y : ui_->pointer_y;
+  if (props.supports_binary_input_.load(std::memory_order_acquire)) {
+    std::array<char, input_wire::kMaxPacketBytes> move_frame{};
+    std::array<char, input_wire::kMaxPacketBytes> scroll_frame{};
+    std::size_t move_size = 0;
+    std::size_t scroll_size = 0;
+    const uint64_t now_us = input_wire::Encoder::NowMicroseconds();
+    {
+      std::lock_guard enc_lock(props.input_encoder_mutex_);
+      if (mapped &&
+          (!props.last_pointer_synced_ ||
+           std::abs(rx - props.last_synced_pointer_x_) > 1e-4f ||
+           std::abs(ry - props.last_synced_pointer_y_) > 1e-4f)) {
+        move_size =
+            props.input_encoder_.EncodeMoveAbs(move_frame.data(), rx, ry, now_us);
+        props.last_pointer_synced_ = true;
+        props.last_synced_pointer_x_ = rx;
+        props.last_synced_pointer_y_ = ry;
+      }
+      const int steps = std::clamp(
+          static_cast<int>(std::lround(pixel_delta / ScrollAccumulator::kPixelsPerNotch)),
+          -10, 10);
+      scroll_size = props.input_encoder_.EncodeScrollPixel(
+          scroll_frame.data(), 0.0f, pixel_delta, 0,
+          static_cast<int16_t>(steps == 0 ? (pixel_delta > 0 ? 1 : -1) : steps),
+          now_us);
+    }
+    if (move_size > 0) {
+      MiniRtcSendReliableDataFrame(props.peer_, move_frame.data(), move_size,
+                                   props.mouse_label_.c_str());
+    }
+    if (scroll_size > 0) {
+      MiniRtcSendReliableDataFrame(props.peer_, scroll_frame.data(), scroll_size,
+                                   props.mouse_label_.c_str());
+    }
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::mouse;
+  action.m.x = rx;
+  action.m.y = ry;
+  action.m.s = pixel_delta > 0 ? 1 : -1;
+  action.m.flag = MouseFlag::wheel_vertical;
+  const std::string msg = action.to_json();
+  MiniRtcSendReliableDataFrame(props.peer_, msg.data(), msg.size(),
+                               props.mouse_label_.c_str());
+}
+
+void GuiApplication::HandleTrackpadControlPinch(StreamView& view, int phase,
+                                                double magnification_delta,
+                                                float x, float y) {
+  auto& props = *view.session;
+  const HostPlatform remote_platform =
+      props.remote_platform_atomic_.load(std::memory_order_relaxed);
+  const bool active_control =
+      props.peer_ && !props.closing_.load() && props.control_mouse_ &&
+      !props.watch_only_.load() && !props.view_only_locked_ &&
+      props.connection_status_.load() ==
+          MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
+      !(game_mode_active_ && game_mode_target_ == props.remote_id_);
+  const auto release_ctrl = [&]() {
+    view.pinch_zoom_state.End();
+    if (view.pinch_ctrl_held) {
+      view.pinch_ctrl_held = false;
+      SendSyntheticRemoteKey(props, 0xA2 /* VK_LCONTROL */, false);
+    }
+  };
+  if (!active_control ||
+      !props.trackpad_pinch_zoom_enabled_.load(std::memory_order_relaxed)) {
+    release_ctrl();
+    return;
+  }
+
+  const auto pinch_phase = static_cast<MacTrackpadBridge::PinchPhase>(phase);
+  if (pinch_phase == MacTrackpadBridge::PinchPhase::kEnd) {
+    release_ctrl();
+    return;
+  }
+
+  const auto out = (pinch_phase == MacTrackpadBridge::PinchPhase::kBegin)
+                       ? view.pinch_zoom_state.Begin()
+                       : view.pinch_zoom_state.Update(magnification_delta);
+
+  if (remote_platform == HostPlatform::MacOS) {
+    if (out.zoom_steps != 0) {
+      const int key = out.zoom_steps > 0 ? 0xBB /* VK_OEM_PLUS */
+                                         : 0xBD /* VK_OEM_MINUS */;
+      const int count = std::min(4, std::abs(out.zoom_steps));
+      SendSyntheticRemoteKey(props, 0x5B /* VK_LWIN / Cmd */, true);
+      for (int i = 0; i < count; ++i) {
+        SendSyntheticRemoteKey(props, key, true);
+        SendSyntheticRemoteKey(props, key, false);
+      }
+      SendSyntheticRemoteKey(props, 0x5B /* VK_LWIN / Cmd */, false);
+    }
+    return;
+  }
+
+  // Windows / Linux hosts: hold Ctrl + vertical wheel at pointer, with
+  // guaranteed Ctrl release on end/cancel/blur/disconnect.
+  if (out.press_modifier && !view.pinch_ctrl_held) {
+    view.pinch_ctrl_held = true;
+    SendSyntheticRemoteKey(props, 0xA2 /* VK_LCONTROL */, true);
+  }
+  if (out.zoom_steps != 0) {
+    const float pixel_delta =
+        static_cast<float>(out.zoom_steps) * ScrollAccumulator::kPixelsPerNotch;
+    SendSyntheticRemotePinchWheel(view, x, y, pixel_delta);
+  }
+  if (out.release_modifier) {
+    release_ctrl();
+  }
+}
+
+void GuiApplication::HandleTrackpadControlSwipe(StreamView& view,
+                                                int direction) {
+  auto& props = *view.session;
+  if (!props.peer_ || props.closing_.load() || !props.control_mouse_ ||
+      props.watch_only_.load() || props.view_only_locked_ ||
+      props.connection_status_.load() !=
+          MiniRtcConnectionStatus::MiniRtcConnectionConnected ||
+      (game_mode_active_ && game_mode_target_ == props.remote_id_)) {
+    return;
+  }
+  const HostPlatform remote_platform =
+      props.remote_platform_atomic_.load(std::memory_order_relaxed);
+  if (remote_platform == HostPlatform::MacOS) {
+    const int key = direction < 0 ? 0xDB /* VK_OEM_4 '[' */
+                                  : 0xDD /* VK_OEM_6 ']' */;
+    SendSyntheticRemoteKey(props, 0x5B /* Cmd */, true);
+    SendSyntheticRemoteKey(props, key, true);
+    SendSyntheticRemoteKey(props, key, false);
+    SendSyntheticRemoteKey(props, 0x5B /* Cmd */, false);
+  } else {
+    const int key = direction < 0 ? 0x25 /* VK_LEFT */ : 0x27 /* VK_RIGHT */;
+    SendSyntheticRemoteKey(props, 0xA4 /* VK_LMENU / Alt */, true);
+    SendSyntheticRemoteKey(props, key, true);
+    SendSyntheticRemoteKey(props, key, false);
+    SendSyntheticRemoteKey(props, 0xA4 /* VK_LMENU / Alt */, false);
+  }
+}
+#endif
+// end InitializeStreamWindow helpers
 
 NetworkOverlayPresetAdapter& GuiApplication::OverlayPresetAdapterFor(
     bool gallery_window) {
@@ -5046,6 +5475,70 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       --view.chrome_attempts;
     }
   }
+  if (!view.mac_bridges_attached && NativeWindowReady(stream->window())) {
+    if (void* appkit_view = stream->window().appkit_view()) {
+      view.mac_cursor_sync.Attach(appkit_view);
+      MacTrackpadBridge::Callbacks cb{};
+      const std::string remote_id = props->remote_id_;
+      cb.is_controlling = [this, remote_id]() {
+        auto* sv = FindStreamView(remote_id);
+        return sv && sv->session && sv->session->control_mouse_ &&
+               !sv->window->get_local_input_active();
+      };
+      cb.is_watch_mode = [this, remote_id]() {
+        auto* sv = FindStreamView(remote_id);
+        return sv && sv->session && !sv->session->control_mouse_ &&
+               !sv->window->get_local_input_active();
+      };
+      cb.is_game_mode = [this, remote_id]() {
+        return game_mode_active_ && game_mode_target_ == remote_id;
+      };
+      cb.pinch_zoom_enabled = [this, remote_id]() {
+        auto* sv = FindStreamView(remote_id);
+        return sv && sv->session &&
+               sv->session->trackpad_pinch_zoom_enabled_.load(
+                   std::memory_order_relaxed);
+      };
+      cb.on_watch_zoom = [this, remote_id](float scale_factor, float x,
+                                           float y) {
+        auto* sv = FindStreamView(remote_id);
+        if (!sv) return;
+        const float vy = y - sv->window->get_video_area_top();
+        if (vy < 0.0f || sv->window->invoke_is_local_control_area(x, vy)) return;
+        sv->window->invoke_watch_zoom_by(scale_factor, x, vy);
+      };
+      cb.on_watch_smart_magnify = [this, remote_id](float x, float y) {
+        auto* sv = FindStreamView(remote_id);
+        if (!sv) return;
+        const float vy = y - sv->window->get_video_area_top();
+        if (vy < 0.0f || sv->window->invoke_is_local_control_area(x, vy)) return;
+        sv->window->invoke_watch_smart_magnify(x, vy);
+      };
+      cb.on_control_pinch = [this, remote_id](MacTrackpadBridge::PinchPhase phase,
+                                              double mag_delta, float x,
+                                              float y) {
+        auto* sv = FindStreamView(remote_id);
+        if (!sv) return;
+        HandleTrackpadControlPinch(*sv, static_cast<int>(phase), mag_delta, x,
+                                   y);
+      };
+      cb.on_control_swipe_horizontal = [this, remote_id](int direction) {
+        auto* sv = FindStreamView(remote_id);
+        if (!sv) return;
+        HandleTrackpadControlSwipe(*sv, direction);
+      };
+      view.mac_trackpad_bridge.Attach(appkit_view, std::move(cb));
+      view.mac_bridges_attached = true;
+    }
+  }
+  if (view.mac_bridges_attached) {
+    const float vx = 0.0f;
+    const float vy = stream->get_video_area_top();
+    const float vw = stream->get_video_area_width();
+    const float vh = stream->get_video_area_height();
+    view.mac_cursor_sync.SetVideoSurfaceRect(vx, vy, vw, vh);
+    view.mac_trackpad_bridge.SetVideoSurfaceRect(vx, vy, vw, vh);
+  }
 #endif
   if (view.position_attempts > 0 && NativeWindowReady(stream->window())) {
     if (PositionWindowAtCenter(stream->window(), ui_->main->window(),
@@ -5062,6 +5555,15 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     NotifyVideoFrameReady(*props);
   }
   view.was_visible = visible;
+  if (!view.window_prefs_restored && !props->device_preference_key_.empty()) {
+    RestoreStreamWindowPreferences(view);
+  }
+  if (view.pending_restore_fullscreen && visible && view.position_attempts == 0) {
+    view.pending_restore_fullscreen = false;
+    if (!view.Fullscreen()) {
+      ToggleStreamFullscreen(view);
+    }
+  }
   const MiniRtcConnectionStatus status = props->connection_status_.load();
   const bool compensate = config_center_->VideoGapCompensationEnabled();
   stream->set_gap_compensation_enabled(compensate);
@@ -5168,8 +5670,56 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         : localization::privacy_screen[language];
     stream->set_privacy_status_text(UiText(text));
   }
+  if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
+      props->control_mouse_ && !props->watch_only_.load() &&
+      !props->view_only_locked_ && !props->device_preference_key_.empty()) {
+    std::optional<bool> saved_privacy =
+        config_center_->GetDevicePrivacyMode(props->device_preference_key_);
+    if (saved_privacy.has_value()) {
+      bool should_send = false;
+      bool target_enable = *saved_privacy;
+      {
+        std::lock_guard lock(props->privacy_status_mutex_);
+        if (props->privacy_status_received_ &&
+            !props->saved_privacy_applied_.load(std::memory_order_relaxed)) {
+          const uint64_t now = SDL_GetTicks();
+          const auto controls = GetPrivacyControlState(
+              props->privacy_status_, props->privacy_status_received_,
+              props->privacy_command_pending_, now - props->privacy_status_tick_,
+              now - props->privacy_command_tick_);
+          props->saved_privacy_applied_.store(true, std::memory_order_relaxed);
+          if (props->privacy_desktop_available_ && controls.can_toggle &&
+              controls.active != target_enable) {
+            should_send = true;
+            props->privacy_command_pending_ = true;
+            props->privacy_command_tick_ = now;
+            props->privacy_request_revision_ = props->privacy_status_.revision;
+          }
+        }
+      }
+      if (should_send && props->peer_) {
+        RemoteAction action{};
+        action.type = ControlType::privacy_command;
+        action.pc.flag = target_enable ? PrivacyCommandFlag::enable
+                                       : PrivacyCommandFlag::disable;
+        action.pc.block_local_input = true;
+        const auto msg = action.to_json();
+        MiniRtcSendReliableDataFrame(props->peer_, msg.data(), msg.size(),
+                                     props->control_data_label_.c_str());
+      }
+    }
+  }
   auto remote_cursor_shape = RemoteCursorShape::default_cursor;
   bool remote_cursor_active = false;
+  uint64_t remote_cursor_image_hash = 0;
+  uint16_t remote_cursor_img_w = 0;
+  uint16_t remote_cursor_img_h = 0;
+  int16_t remote_cursor_hot_x = 0;
+  int16_t remote_cursor_hot_y = 0;
+  float remote_cursor_scale = 1.0f;
+  std::vector<uint8_t> remote_cursor_rgba;
+  float remote_cursor_visual_ox = 0.0f;
+  float remote_cursor_visual_oy = 0.0f;
   if (controlling) {
     std::lock_guard lock(props->remote_cursor_state_mutex_);
 #if defined(_WIN32)
@@ -5183,9 +5733,65 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       remote_cursor_shape = view.cursor_embedded ? RemoteCursorShape::none
           : props->cursor_presentation_.Resolve(SDL_GetTicks(), remote_platform);
 #endif
+    if (remote_cursor_active && !view.cursor_embedded) {
+      const auto& cs = props->remote_cursor_state_;
+      remote_cursor_visual_ox = cs.visual_offset_x;
+      remote_cursor_visual_oy = cs.visual_offset_y;
+      if (cs.image_hash != 0) {
+        remote_cursor_image_hash = cs.image_hash;
+        if (auto it = props->remote_cursor_images_.find(cs.image_hash);
+            it != props->remote_cursor_images_.end()) {
+          remote_cursor_img_w = it->second.width;
+          remote_cursor_img_h = it->second.height;
+          remote_cursor_hot_x = it->second.hotspot_x;
+          remote_cursor_hot_y = it->second.hotspot_y;
+          remote_cursor_scale = it->second.scale;
+          remote_cursor_rgba = it->second.rgba;
+        }
+      }
+    }
   }
   stream->set_remote_cursor_shape(static_cast<int>(remote_cursor_shape));
   stream->set_remote_cursor_active(remote_cursor_active);
+  {
+    const auto& rc_global = stream->global<ui::RemoteCursor>();
+    rc_global.set_visual_offset_x(remote_cursor_visual_ox);
+    rc_global.set_visual_offset_y(remote_cursor_visual_oy);
+  }
+#if defined(__APPLE__)
+  if (view.mac_bridges_attached) {
+    bool over_local_control = stream->get_local_input_active();
+    if (!over_local_control) {
+      if (auto pos = view.NativePointerPosition()) {
+        const float vy = pos->y - stream->get_video_area_top();
+        over_local_control =
+            vy < 0.0f || stream->invoke_is_local_control_area(pos->x, vy);
+      }
+    }
+    const bool adjusted_active =
+        stream->global<ui::RemoteCursor>().get_adjusted() ||
+        stream->global<ui::RemoteCursor>().get_outside_video();
+    const bool game_active =
+        game_mode_active_ && game_mode_target_ == props->remote_id_;
+    const bool allow_native_cursor = controlling && visible &&
+                                     remote_cursor_active &&
+                                     !over_local_control && !adjusted_active &&
+                                     !game_active;
+    view.mac_cursor_sync.UpdateCursor(
+        allow_native_cursor, remote_cursor_shape, remote_cursor_image_hash,
+        remote_cursor_img_w, remote_cursor_img_h, remote_cursor_hot_x,
+        remote_cursor_hot_y, remote_cursor_scale,
+        remote_cursor_rgba.empty() ? nullptr : remote_cursor_rgba.data(),
+        remote_cursor_rgba.size());
+  }
+#endif
+  if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
+      !props->audio_capture_button_pressed_ &&
+      !props->initial_audio_mute_synced_.exchange(true,
+                                                  std::memory_order_relaxed)) {
+    MuteRemoteAudio(props);
+    SyncAudioPlayback();
+  }
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
   stream->set_true_color_enabled(props->true_color_444_);
   // Decision to re-request the capture tier (in either direction — a drop when
@@ -5330,7 +5936,16 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                              retier_preference, props->adaptive_resolution_.load());
   }
   view.ObserveWindowState();
-
+  const bool observed_fs = view.Fullscreen();
+  if (visible && view.position_attempts == 0 &&
+      !view.pending_restore_fullscreen &&
+      observed_fs != view.last_observed_fullscreen) {
+    view.last_observed_fullscreen = observed_fs;
+    if (!props->wall_managed_ && !props->device_preference_key_.empty()) {
+      config_center_->SetStreamFullscreenEnabled(props->device_preference_key_,
+                                                 observed_fs);
+    }
+  }
   std::vector<slint::SharedString> displays;
   {
     std::lock_guard lock(props->remote_version_mutex_);
@@ -5344,6 +5959,18 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   ui::UpdateModelRows(*view.display_model, std::move(displays));
   stream->set_selected_display(props->selected_display_);
+  if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected &&
+      view.display_model->row_count() > 1 &&
+      !props->device_preference_key_.empty() &&
+      !props->saved_display_applied_.exchange(true, std::memory_order_relaxed)) {
+    const int saved_display =
+        config_center_->GetSelectedDisplay(props->device_preference_key_);
+    if (saved_display >= 0 &&
+        saved_display < static_cast<int>(view.display_model->row_count()) &&
+        saved_display != props->selected_display_) {
+      SwitchStreamDisplay(view, saved_display);
+    }
+  }
   {
     std::lock_guard lock(props->display_resolution_mutex_);
     auto& state = props->display_resolution_;
@@ -5375,8 +6002,29 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       current_video_w = props->video_width_;
       current_video_h = props->video_height_;
     }
-    stream->set_original_quality_label(UiText(FormatOriginalQualityPresetLabel(
-        view.resolution_choices, current_video_w, current_video_h)));
+    if (view.window_scale_actual && !view.actual_size_applied &&
+        current_video_w > 0 && current_video_h > 0 &&
+        view.position_attempts == 0 && !view.Fullscreen()) {
+      ApplyStreamWindowActualSize(view, true);
+    }
+    const auto available_presets = BuildAvailableVideoQualityPresets(
+        view.resolution_choices, current_video_w, current_video_h);
+    std::vector<ui::VideoQualityOption> preset_rows;
+    preset_rows.reserve(available_presets.size());
+    for (const auto& option : available_presets) {
+      preset_rows.push_back(
+          {static_cast<int>(option.preset), UiText(option.label)});
+    }
+    ui::UpdateModelRows(*view.quality_option_model, std::move(preset_rows));
+    if (!available_presets.empty()) {
+      stream->set_original_quality_label(UiText(available_presets.front().label));
+    }
+    const auto active_source = ActiveDisplayResolution(
+        view.resolution_choices, current_video_w, current_video_h);
+    const auto effective_preset = NormalizeVideoQualityPresetForSource(
+        ClampVideoQualityPreset(props->video_quality_preset_.load()),
+        active_source.width, active_source.height);
+    stream->set_video_quality_preset_index(static_cast<int>(effective_preset));
   }
   const auto stats_now = std::chrono::steady_clock::now();
   const bool stats_visible_now = stream->get_stats_visible();
@@ -5391,7 +6039,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       localization_language_index_ != view.last_stats_language ||
       stats_now - view.last_stats_ui_sync >= stats_ui_interval;
   if (!stats_ui_due) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     view.RefreshPointerCursor();
 #endif
     return;
@@ -5676,7 +6324,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
               net.rtt_ms,
               display_rtt.value_or(-1));
   }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
   view.RefreshPointerCursor();
 #endif
 }
@@ -7259,6 +7907,11 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
     return;
   }
   auto* view = ui_->gallery_control_id.empty() ? FindStreamView(props->remote_id_) : nullptr;
+#if defined(__APPLE__)
+  if (view && kind == 1) {
+    view->mac_trackpad_bridge.SuppressMomentumScroll();
+  }
+#endif
 #if defined(__APPLE__) || defined(_WIN32)
   using Press = StreamView::ExportGesture::SecondaryPress;
   if (view && view->shell_export && view->shell_export->outside) {
@@ -7451,6 +8104,9 @@ void GuiApplication::SwitchStreamDisplay(StreamView& view, int index) {
     if (index >= static_cast<int>(props->display_info_list_.size())) return;
   }
   props->selected_display_ = index;
+  if (!props->device_preference_key_.empty()) {
+    config_center_->SetSelectedDisplay(props->device_preference_key_, index);
+  }
 #ifdef __APPLE__
   // The capture scale and the host display bounds both change with the
   // peer's display; game mode re-enters deliberately, never implicitly.
@@ -7478,6 +8134,12 @@ void GuiApplication::ToggleStreamFullscreen(StreamView& view) {
   auto& window = stream->window();
   window.request_redraw();
   window.set_fullscreen(enter_fullscreen);
+  view.last_observed_fullscreen = enter_fullscreen;
+  if (!view.session->wall_managed_ &&
+      !view.session->device_preference_key_.empty()) {
+    config_center_->SetStreamFullscreenEnabled(
+        view.session->device_preference_key_, enter_fullscreen);
+  }
 #if defined(__APPLE__)
   NotifyVideoFrameReady(*view.session);
 #endif
@@ -8009,8 +8671,26 @@ void GuiApplication::SendGameModeActionDirect(const std::string& target,
   const bool binary =
       props->supports_binary_input_.load(std::memory_order_acquire);
 
+  float effective_wheel_delta = wheel_delta;
+  if (wheel) {
+#if defined(__APPLE__)
+    constexpr HostPlatform kLocalPlatform = HostPlatform::MacOS;
+#elif defined(_WIN32)
+    constexpr HostPlatform kLocalPlatform = HostPlatform::Windows;
+#elif defined(__OHOS__)
+    constexpr HostPlatform kLocalPlatform = HostPlatform::HarmonyOS;
+#else
+    constexpr HostPlatform kLocalPlatform = HostPlatform::Linux;
+#endif
+    effective_wheel_delta = TransformTrackpadScrollDelta(
+        action.m.flag == MouseFlag::wheel_vertical, wheel_delta, kLocalPlatform,
+        props->remote_platform_atomic_.load(std::memory_order_relaxed),
+        props->invert_scroll_enabled_.load(std::memory_order_relaxed));
+  }
+
   std::string message;
   if (!binary) {
+    if (!move) action.m.position = MousePosition::current;
     if (wheel) {
       // Consume before encoding: game_mode_mutex_ never nests inside
       // remote_sessions_mutex_, and the accumulator here is dedicated to
@@ -8022,7 +8702,7 @@ void GuiApplication::SendGameModeActionDirect(const std::string& target,
       {
         std::lock_guard game_lock(game_mode_mutex_);
         steps = game_mode_scroll_.Consume(
-            action.m.flag == MouseFlag::wheel_vertical, wheel_delta,
+            action.m.flag == MouseFlag::wheel_vertical, effective_wheel_delta,
             game_mode_wheel_percent_);
       }
       if (steps == 0) return;
@@ -8049,7 +8729,7 @@ void GuiApplication::SendGameModeActionDirect(const std::string& target,
       } else if (wheel) {
         // Same continuous-pixel conversion as the Slint scroll path: game
         // mode never quantizes to notches on a binary-capable peer.
-        const double scaled = static_cast<double>(wheel_delta) *
+        const double scaled = static_cast<double>(effective_wheel_delta) *
                               game_mode_wheel_percent_ / 100.0;
         if (scaled == 0) return;
         const bool vertical = action.m.flag == MouseFlag::wheel_vertical;
@@ -8284,6 +8964,11 @@ void GuiApplication::ReleaseControl(bool preserve_local_ui) {
   // Capture must end before the ordinary release pass runs: the capturer
   // owns button state while active, and focus loss is an automatic exit.
   ExitGameMode();
+  if (auto* stream_view = FindStreamView(controlled_remote_id_)) {
+    stream_view->mac_trackpad_bridge.SuppressMomentumScroll();
+    stream_view->mac_trackpad_bridge.CancelActivePinch();
+    stream_view->mac_cursor_sync.RestoreDefault();
+  }
 #endif
   devices_.StopKeyboardCapturer();
   ReleasePressedInput(preserve_local_ui);

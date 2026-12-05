@@ -202,6 +202,20 @@ class ConfigCenter {
   // Cursor mode: 0 = smart, 1 = controller, 2 = host. A device's explicit
   // selection takes precedence over the desktop default, including smart.
   int SetDeviceCursorMode(const std::string& device, int mode);
+  // Remembered per-device remote-control UI options.
+  int SetSelectedDisplay(const std::string& device, int display_index);
+  int SetDeviceVideoFrameRatePreference(const std::string& device, int fps);
+  int SetWindowScaleActual(const std::string& device, bool actual);
+  int SetWatchModeEnabled(const std::string& device, bool enabled);
+  int SetStreamFullscreenEnabled(const std::string& device, bool enabled);
+  int SetRemoteAudioEnabled(const std::string& device, bool enabled);
+  int SetAudioVolumePercent(const std::string& device, int percent);
+  int SetHostMuteEnabled(const std::string& device, bool enabled);
+  int SetDevicePrivacyMode(const std::string& device, bool enabled);
+  int SetInvertScrollEnabled(const std::string& device, bool enabled);
+  int SetTrackpadPinchZoomEnabled(const std::string& device, bool enabled);
+  int SetFloatingBallDockedRight(const std::string& device, bool docked_right);
+  int SetFloatingBallPosY(const std::string& device, int pos_y);
   int SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers);
   // Move between final positions in the tier list. Auto stays at index zero.
   int MoveBitrateTier(int from, int to);
@@ -287,6 +301,19 @@ class ConfigCenter {
   int GetVideoQualityPreset(const std::string& device) const;
   bool IsAdaptiveResolutionEnabled(const std::string& device) const;
   int GetDeviceCursorMode(const std::string& device) const;
+  int GetSelectedDisplay(const std::string& device) const;
+  int GetDeviceVideoFrameRatePreference(const std::string& device) const;
+  bool IsWindowScaleActual(const std::string& device) const;
+  bool IsWatchModeEnabled(const std::string& device) const;
+  bool IsStreamFullscreenEnabled(const std::string& device) const;
+  bool IsRemoteAudioEnabled(const std::string& device) const;
+  int GetAudioVolumePercent(const std::string& device) const;
+  bool IsHostMuteEnabled(const std::string& device) const;
+  std::optional<bool> GetDevicePrivacyMode(const std::string& device) const;
+  bool IsInvertScrollEnabled(const std::string& device) const;
+  bool IsTrackpadPinchZoomEnabled(const std::string& device) const;
+  bool IsFloatingBallDockedRight(const std::string& device) const;
+  std::optional<int> GetFloatingBallPosY(const std::string& device) const;
   std::vector<BitrateTierConfig> GetBitrateTiers() const;
   NetworkOverlayConfig GetNetworkOverlayConfig() const;
   // Always at least one preset: Load() migrates the effective layout into a
@@ -357,7 +384,7 @@ class ConfigCenter {
   int default_bitrate_mbps_ = 0;
   int default_cursor_mode_ = 0;
   std::atomic<bool> desktop_realtime_rate_control_{true};
-  bool video_gap_compensation_ = true;
+  bool video_gap_compensation_ = false;
   // This member initializer is what a fresh profile actually gets: Load()
   // returns early (before the key is read) when no config file exists yet, so
   // the in-memory default must already be the platform default.
@@ -404,6 +431,19 @@ class ConfigCenter {
   std::map<std::string, int> device_video_quality_preset_;
   std::map<std::string, int> device_adaptive_resolution_;
   std::map<std::string, int> device_cursor_mode_;
+  std::map<std::string, int> device_selected_display_;
+  std::map<std::string, int> device_video_frame_rate_;
+  std::map<std::string, int> device_window_scale_actual_;
+  std::map<std::string, int> device_watch_mode_;
+  std::map<std::string, int> device_stream_fullscreen_;
+  std::map<std::string, int> device_audio_enabled_;
+  std::map<std::string, int> device_audio_volume_percent_;
+  std::map<std::string, int> device_host_mute_enabled_;
+  std::map<std::string, int> device_privacy_mode_;
+  std::map<std::string, int> device_invert_scroll_;
+  std::map<std::string, int> device_trackpad_pinch_zoom_;
+  std::map<std::string, int> device_floating_ball_docked_right_;
+  std::map<std::string, int> device_floating_ball_pos_y_;
   std::map<std::string, std::vector<DisplayResolutionPreference>> remote_display_preferences_;
   int deskhub_resolution_ = 0;
   int deskhub_frame_rate_ = 0;

@@ -26,8 +26,8 @@ struct BitrateTier {
 };
 
 struct BitrateCapPreset {
-  // Default tiers matching the reference control center:
-  // Auto (no cap), 原画 30M, 超清 14M, 高清 8M.
+  // Default bandwidth ceiling tiers (distinct from resolution preset names):
+  // 自动 (no cap), 高 30M, 中 14M, 低 8M.
   static constexpr int kAutoIndex = 0;
   static constexpr int kNoCapBps = 0;
   static constexpr int kMinExplicitMbps = 1;
@@ -39,10 +39,10 @@ struct BitrateCapPreset {
   static constexpr int kMaxCustomTiers = 12;
   static std::vector<BitrateTier> DefaultTiers() {
     return {
-        {"自动（原画）", 0},
-        {"原画", 30},
-        {"超清", 14},
-        {"高清", 8},
+        {"自动", 0},
+        {"高", 30},
+        {"中", 14},
+        {"低", 8},
     };
   }
 
@@ -57,7 +57,7 @@ struct BitrateCapPreset {
   }
 
   static std::string FormatTierLabel(const BitrateTier& tier) {
-    if (tier.mbps <= 0) return tier.name.empty() ? "自动（原画）" : tier.name;
+    if (tier.mbps <= 0) return tier.name.empty() ? "自动" : tier.name;
     const std::string base = tier.name.empty() ? "自定义" : tier.name;
     return base + " " + std::to_string(tier.mbps) + "M";
   }

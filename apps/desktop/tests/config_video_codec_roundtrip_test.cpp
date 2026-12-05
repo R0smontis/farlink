@@ -201,6 +201,20 @@ int main() {
     Expect(fresh.GetVideoFrameRatePreference() == 60,
            "fresh profile frame-rate preference must default to 60");
   }
+  Expect(!ConfigCenter(config).VideoGapCompensationEnabled(),
+         "fresh profile must default video_gap_compensation to disabled");
+  // Legacy untouched default bitrate tiers migrate to non-colliding defaults.
+  SeedIni(config,
+          "[Settings]\nvideo_bitrate_tiers = "
+          "[{\"name\":\"自动（原画）\",\"mbps\":0},{\"name\":\"原画\",\"mbps\":30},"
+          "{\"name\":\"超清\",\"mbps\":14},{\"name\":\"高清\",\"mbps\":8}]\n");
+  {
+    const auto migrated = ConfigCenter(config).GetBitrateTiers();
+    Expect(migrated.size() == 4 && migrated[0].name == "自动" &&
+               migrated[1].name == "高" && migrated[2].name == "中" &&
+               migrated[3].name == "低",
+           "untouched legacy default bitrate tiers must migrate to clean names");
+  }
 
   SeedIni(config, "[Settings]\nvideo_gap_compensation = true\n");
   {

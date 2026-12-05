@@ -210,6 +210,7 @@ struct ConnectionState {
   std::unordered_map<std::string, MiniRtcConnectionStatus> connection_status_;
   std::unordered_map<std::string, std::string> connection_host_names_;
   std::unordered_set<std::string> codec_status_controllers_;
+  std::unordered_set<std::string> cursor_image_controllers_;
   // Negotiated SRTP state per incoming controller, published from transport
   // network reports. Absent means unencrypted or unknown — never assume.
   std::unordered_map<std::string, bool> controller_srtp_active_;

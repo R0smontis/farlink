@@ -1,11 +1,15 @@
 export global RemoteCursor {
     in-out property <length> adjusted-x: -1px;
     in-out property <length> adjusted-y: 0px;
+    in-out property <length> visual-offset-x: 0px;
+    in-out property <length> visual-offset-y: 0px;
     in-out property <bool> outside-video: false;
     out property <bool> adjusted: self.adjusted-x >= 0px;
     public function reset() {
         self.adjusted-x = -1px;
         self.outside-video = false;
+        self.visual-offset-x = 0px;
+        self.visual-offset-y = 0px;
     }
     // Numeric values mirror crossdesk::RemoteCursorShape on the wire.
     public pure function shape(value: int) -> MouseCursor {
@@ -46,7 +50,7 @@ export global RemoteCursor {
 // video when pointer gain makes the two positions differ.
 export component AdjustedPointer inherits Rectangle {
     in property <int> shape;
-    x: RemoteCursor.adjusted-x; y: RemoteCursor.adjusted-y;
+    x: RemoteCursor.adjusted-x + RemoteCursor.visual-offset-x; y: RemoteCursor.adjusted-y + RemoteCursor.visual-offset-y;
     width: 16px; height: 21px;
     visible: RemoteCursor.adjusted && (RemoteCursor.outside-video || root.shape != 1);
     accessible-role: none;

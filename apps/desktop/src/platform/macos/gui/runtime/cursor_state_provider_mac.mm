@@ -1,4 +1,5 @@
 #include "runtime/cursor_state_provider.h"
+#include "cursor_image_codec.h"
 
 #include <remote_action.h>
 
@@ -8,6 +9,11 @@
 #import <CoreGraphics/CGRemoteOperation.h>
 
 #include <cstdint>
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/cursor_position.h"
@@ -197,16 +203,108 @@ RemoteCursorShape ShapeFromMacCursor(NSCursor* cursor) {
   return RemoteCursorShape::default_cursor;
 }
 
+
+struct CachedEncodedCursor {
+  uint64_t hash = 0;
+  uint16_t width = 0;
+  uint16_t height = 0;
+  int16_t hotspot_x = 0;
+  int16_t hotspot_y = 0;
+  float scale = 1.0f;
+  std::string encoded_b64;
+};
+
+bool ExtractMacCursorImage(NSCursor* cursor, CachedEncodedCursor* out) {
+  if (!cursor || !cursor.image || !out) return false;
+  NSImage* ns_image = cursor.image;
+  const NSSize logical_size = ns_image.size;
+  if (logical_size.width <= 0.0 || logical_size.height <= 0.0) return false;
+
+  NSRect proposed_rect = {NSZeroPoint, logical_size};
+  CGImageRef cg_image = [ns_image CGImageForProposedRect:&proposed_rect
+                                                 context:nil
+                                                   hints:nil];
+  if (!cg_image) return false;
+
+  const size_t src_w = CGImageGetWidth(cg_image);
+  const size_t src_h = CGImageGetHeight(cg_image);
+  if (src_w == 0 || src_h == 0) return false;
+
+  float scale = static_cast<float>(src_w / logical_size.width);
+  if (!std::isfinite(scale) || scale < 0.5f) scale = 1.0f;
+  scale = std::clamp(scale, 0.5f, 4.0f);
+
+  size_t dst_w = src_w;
+  size_t dst_h = src_h;
+  float downscale = 1.0f;
+  const size_t max_dim = std::max(dst_w, dst_h);
+  if (max_dim > kMaxCursorImageDim) {
+    downscale = static_cast<float>(kMaxCursorImageDim) / static_cast<float>(max_dim);
+    dst_w = std::max<size_t>(1, static_cast<size_t>(std::lround(src_w * downscale)));
+    dst_h = std::max<size_t>(1, static_cast<size_t>(std::lround(src_h * downscale)));
+    scale = std::clamp(scale * downscale, 0.25f, 4.0f);
+  }
+
+  std::vector<uint8_t> rgba(dst_w * dst_h * 4, 0);
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  if (!cs) return false;
+  CGContextRef ctx = CGBitmapContextCreate(
+      rgba.data(), dst_w, dst_h, 8, dst_w * 4, cs,
+      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGColorSpaceRelease(cs);
+  if (!ctx) return false;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGContextDrawImage(ctx, CGRectMake(0, 0, dst_w, dst_h), cg_image);
+  CGContextRelease(ctx);
+
+  // Un-premultiply to straight RGBA8 so all host platforms share one wire format.
+  for (size_t i = 0; i < rgba.size(); i += 4) {
+    const uint8_t a = rgba[i + 3];
+    if (a > 0 && a < 255) {
+      rgba[i + 0] = static_cast<uint8_t>(std::min<int>(255, (rgba[i + 0] * 255 + a / 2) / a));
+      rgba[i + 1] = static_cast<uint8_t>(std::min<int>(255, (rgba[i + 1] * 255 + a / 2) / a));
+      rgba[i + 2] = static_cast<uint8_t>(std::min<int>(255, (rgba[i + 2] * 255 + a / 2) / a));
+    }
+  }
+
+  const NSPoint hot = cursor.hotSpot;
+  const int16_t hot_x = static_cast<int16_t>(
+      std::clamp<long>(std::lround(hot.x * scale), 0, static_cast<long>(dst_w)));
+  const int16_t hot_y = static_cast<int16_t>(
+      std::clamp<long>(std::lround(hot.y * scale), 0, static_cast<long>(dst_h)));
+  const uint16_t w16 = static_cast<uint16_t>(dst_w);
+  const uint16_t h16 = static_cast<uint16_t>(dst_h);
+  const uint64_t hash = HashCursorImage(w16, h16, hot_x, hot_y, scale,
+                                        rgba.data(), rgba.size());
+  if (hash == 0) return false;
+  std::string encoded = EncodeCursorRgbaRleBase64(rgba.data(), dst_w * dst_h);
+  if (encoded.empty() || encoded.size() > kMaxCursorImageEncodedBytes) return false;
+
+  out->hash = hash;
+  out->width = w16;
+  out->height = h16;
+  out->hotspot_x = hot_x;
+  out->hotspot_y = hot_y;
+  out->scale = scale;
+  out->encoded_b64 = std::move(encoded);
+  return true;
+}
 }  // namespace
 
-struct CursorStateProvider::Impl {};
+struct CursorStateProvider::Impl {
+  static constexpr size_t kMaxCacheEntries = 64;
+  std::unordered_map<uint64_t, CachedEncodedCursor> encoded_cache;
+  std::deque<uint64_t> cache_order;
+};
 
 CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
 CursorStateProvider::~CursorStateProvider() = default;
 
 bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
-                                 int preferred_display, CursorState* state) {
+                                 int preferred_display, CursorState* state,
+                                 std::string* encoded_image_b64) {
   if (!state) return false;
+  if (encoded_image_b64) encoded_image_b64->clear();
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -220,6 +318,42 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   state->visible = visible && cursor != nil;
   state->shape = state->visible ? ShapeFromMacCursor(cursor)
                                 : RemoteCursorShape::none;
+  state->image_hash = 0;
+  state->image_width = 0;
+  state->image_height = 0;
+  state->hotspot_x = 0;
+  state->hotspot_y = 0;
+  state->image_scale = 1.0f;
+  if (state->visible && cursor != nil) {
+    CursorFingerprint fp{};
+    if (FingerprintCursor(cursor, &fp)) {
+      const uint64_t fp_key = fp.pixel_hash ^
+          (static_cast<uint64_t>(std::lround(fp.hot_spot.x * 16.0)) << 16) ^
+          (static_cast<uint64_t>(std::lround(fp.hot_spot.y * 16.0)) << 32);
+      auto it = impl_->encoded_cache.find(fp_key);
+      if (it == impl_->encoded_cache.end()) {
+        CachedEncodedCursor entry{};
+        if (ExtractMacCursorImage(cursor, &entry)) {
+          while (impl_->cache_order.size() >= Impl::kMaxCacheEntries) {
+            const uint64_t oldest = impl_->cache_order.front();
+            impl_->cache_order.pop_front();
+            impl_->encoded_cache.erase(oldest);
+          }
+          impl_->cache_order.push_back(fp_key);
+          it = impl_->encoded_cache.emplace(fp_key, std::move(entry)).first;
+        }
+      }
+      if (it != impl_->encoded_cache.end()) {
+        state->image_hash = it->second.hash;
+        state->image_width = it->second.width;
+        state->image_height = it->second.height;
+        state->hotspot_x = it->second.hotspot_x;
+        state->hotspot_y = it->second.hotspot_y;
+        state->image_scale = it->second.scale;
+        if (encoded_image_b64) *encoded_image_b64 = it->second.encoded_b64;
+      }
+    }
+  }
   ResetCursorPosition(state);
   CGEventRef event = CGEventCreate(nullptr);
   if (event) {

@@ -16,6 +16,8 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <deque>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -99,6 +101,7 @@ struct RemoteSession {
   // report the effective embedded state. Controllers must not send
   // cursor_mode_request unless this is true.
   std::atomic<bool> supports_cursor_modes_{false};
+  std::atomic<bool> supports_cursor_image_{false};
   // Last cursor_mode_state from the host: 2 * requested_mode + embedded,
   // kCursorModeAckNone until the first acknowledgement. Read as one atomic so
   // a UI thread never observes the mode echo and embedded bit from different
@@ -132,6 +135,15 @@ struct RemoteSession {
   // overwriting a cap the user picked in-session.
   std::atomic<bool> bitrate_cap_seeded_{false};
   std::atomic<bool> quality_preset_seeded_{false};
+  std::atomic<bool> device_prefs_seeded_{false};
+  std::atomic<bool> initial_audio_mute_synced_{false};
+  std::atomic<bool> saved_display_applied_{false};
+  std::atomic<bool> saved_privacy_applied_{false};
+  std::atomic<bool> invert_scroll_enabled_{false};
+  std::atomic<bool> trackpad_pinch_zoom_enabled_{true};
+  std::atomic<bool> last_pointer_synced_{false};
+  std::atomic<float> last_synced_pointer_x_{-1.0f};
+  std::atomic<float> last_synced_pointer_y_{-1.0f};
   std::atomic<bool> host_restarting_{false};
   std::atomic<int64_t> host_restart_retry_after_ms_{3000};
   std::atomic<int64_t> host_restart_window_ms_{120000};
@@ -261,6 +273,7 @@ struct RemoteSession {
   std::mutex remote_version_mutex_;
   bool remote_host_info_received_ = false;
   HostPlatform remote_platform_ = HostPlatform::Unknown;
+  std::atomic<HostPlatform> remote_platform_atomic_{HostPlatform::Unknown};
   // Resolved on the UI tick from the per-device preference and this session's
   // negotiated platform. Read by the input hot path without the version lock;
   // false for same-platform/Linux/unknown peers so a group leader's swap never
@@ -334,6 +347,18 @@ struct RemoteSession {
   uint32_t cursor_shape_seq_ = 0;
   uint32_t cursor_position_seq_ = 0;
   CursorPresentation cursor_presentation_;
+  struct DecodedCursorImage {
+    uint64_t hash = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    int16_t hotspot_x = 0;
+    int16_t hotspot_y = 0;
+    float scale = 1.0f;
+    std::vector<uint8_t> rgba;
+  };
+  static constexpr std::size_t kMaxCachedCursorImages = 64;
+  std::unordered_map<uint64_t, DecodedCursorImage> remote_cursor_images_;
+  std::deque<uint64_t> remote_cursor_image_order_;
   // Shared by minirtc callbacks, Slint rendering and SDL audio callbacks.
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};

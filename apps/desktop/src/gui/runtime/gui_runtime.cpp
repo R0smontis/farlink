@@ -22,6 +22,9 @@
 #include "rd_log.h"
 #include "features/input/input_admission.h"
 #include "features/input/key_mapping.h"
+#include "features/input/trackpad_scroll_policy.h"
+#include "features/settings/bitrate_cap_preset.h"
+#include "features/settings/video_quality_preset.h"
 #ifdef _WIN32
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/service/autostart_control.h"
@@ -150,9 +153,23 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
       outgoing = &*mapped_action;
     }
     if (wheel) {
+#if defined(__APPLE__)
+      constexpr HostPlatform kLocalPlatform = HostPlatform::MacOS;
+#elif defined(_WIN32)
+      constexpr HostPlatform kLocalPlatform = HostPlatform::Windows;
+#elif defined(__OHOS__)
+      constexpr HostPlatform kLocalPlatform = HostPlatform::HarmonyOS;
+#else
+      constexpr HostPlatform kLocalPlatform = HostPlatform::Linux;
+#endif
       const int percent = config_center_->GetWheelSensitivityPercent(
           props->device_preference_key_);
       const bool vertical = action.m.flag == MouseFlag::wheel_vertical;
+      const float adjusted_delta = TransformTrackpadScrollDelta(
+          vertical, wheel_delta, kLocalPlatform,
+          props->remote_platform_atomic_.load(std::memory_order_relaxed),
+          props->invert_scroll_enabled_.load(std::memory_order_relaxed));
+      if (adjusted_delta == 0.0f) continue;
       if (binary) {
         // Pixel-precise path: logical pixel deltas scale by sensitivity and
         // ride the binary wire as exact continuous values — no quantization,
@@ -160,8 +177,37 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
         // (Windows/Linux) accumulate the same stream into their notch-based
         // APIs on the receive side, so nothing is ever dropped.
         const double scaled =
-            static_cast<double>(wheel_delta) * percent / 100.0;
+            static_cast<double>(adjusted_delta) * percent / 100.0;
         if (scaled == 0) continue;
+        const uint64_t now_us = input_wire::Encoder::NowMicroseconds();
+        // Scroll-before-move sync: ScrollPixel carries no coordinates, so if
+        // the pointer moved over a different pane (or the preceding unreliable
+        // move dropped), push an ordered absolute move on the reliable mouse
+        // stream first so the host scrolls under the exact pointer location.
+        if (action.m.position != MousePosition::current &&
+            std::isfinite(action.m.x) && std::isfinite(action.m.y)) {
+          const bool synced = props->last_pointer_synced_.load(std::memory_order_relaxed);
+          const float prev_x = props->last_synced_pointer_x_.load(std::memory_order_relaxed);
+          const float prev_y = props->last_synced_pointer_y_.load(std::memory_order_relaxed);
+          if (!synced || std::abs(action.m.x - prev_x) > 1e-4f ||
+              std::abs(action.m.y - prev_y) > 1e-4f) {
+            std::array<char, input_wire::kMaxPacketBytes> move_frame{};
+            std::size_t move_size = 0;
+            {
+              std::lock_guard enc_lock(props->input_encoder_mutex_);
+              move_size = props->input_encoder_.EncodeMoveAbs(
+                  move_frame.data(), action.m.x, action.m.y, now_us);
+            }
+            if (move_size > 0 &&
+                MiniRtcSendReliableDataFrame(props->peer_, move_frame.data(),
+                                             move_size,
+                                             props->mouse_label_.c_str()) == 0) {
+              props->last_synced_pointer_x_.store(action.m.x, std::memory_order_relaxed);
+              props->last_synced_pointer_y_.store(action.m.y, std::memory_order_relaxed);
+              props->last_pointer_synced_.store(true, std::memory_order_relaxed);
+            }
+          }
+        }
         const int legacy_steps = std::max(-32767, std::min(32767,
             static_cast<int>(scaled / ScrollAccumulator::kPixelsPerNotch)));
         const float dx_px = vertical ? 0.0f : static_cast<float>(scaled);
@@ -173,8 +219,7 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
           frame_size = props->input_encoder_.EncodeScrollPixel(
               frame.data(), dx_px, dy_px,
               static_cast<int16_t>(vertical ? 0 : legacy_steps),
-              static_cast<int16_t>(vertical ? legacy_steps : 0),
-              input_wire::Encoder::NowMicroseconds());
+              static_cast<int16_t>(vertical ? legacy_steps : 0), now_us);
         }
         if (frame_size == 0) continue;
         {
@@ -188,7 +233,7 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
         continue;
       }
       const int steps = props->scroll_.Consume(vertical,
-          wheel_delta, percent);
+          adjusted_delta, percent);
       if (steps == 0) continue;
       RemoteAction scaled{};
       scaled.type = ControlType::mouse;
@@ -214,10 +259,14 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
             frame_size =
                 encoder.EncodeMoveAbs(frame.data(), action.m.x, action.m.y,
                                       now_us);
+            props->last_synced_pointer_x_.store(action.m.x, std::memory_order_relaxed);
+            props->last_synced_pointer_y_.store(action.m.y, std::memory_order_relaxed);
+            props->last_pointer_synced_.store(true, std::memory_order_relaxed);
             break;
           case MouseFlag::move_relative:
             encoder.AddRelative(action.m.dx, action.m.dy);
             frame_size = encoder.EncodeRelative(frame.data(), now_us);
+            props->last_pointer_synced_.store(false, std::memory_order_relaxed);
             break;
           case MouseFlag::left_down:
           case MouseFlag::left_up:
@@ -231,6 +280,9 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
             } else {
               frame_size = encoder.EncodeMouseButton(
                   frame.data(), action.m.x, action.m.y, action.m.flag, 0, now_us);
+              props->last_synced_pointer_x_.store(action.m.x, std::memory_order_relaxed);
+              props->last_synced_pointer_y_.store(action.m.y, std::memory_order_relaxed);
+              props->last_pointer_synced_.store(true, std::memory_order_relaxed);
             }
             break;
           default:
@@ -273,6 +325,71 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
               props->peer_, wire_message.data(), wire_message.size(),
               mouse ? props->mouse_label_.c_str() : props->keyboard_label_.c_str());
     if (result != 0) LOG_WARN("Send remote input failed, ret={}", result);
+  }
+}
+
+void GuiRuntime::SeedSessionDevicePreferences(RemoteSession& props,
+                                              bool background) {
+  if (props.device_preference_key_.empty()) return;
+  if (props.device_prefs_seeded_.exchange(true)) return;
+  const std::string& key = props.device_preference_key_;
+
+  {
+    std::lock_guard settings_lock(props.video_settings_mutex_);
+    const int preferred = config_center_->GetDeviceVideoFrameRatePreference(key);
+    const int preset = config_center_->GetVideoQualityPreset(key);
+    const bool adaptive = config_center_->IsAdaptiveResolutionEnabled(key);
+    props.video_quality_preset_.store(preset);
+    props.adaptive_resolution_.store(adaptive);
+    props.quality_preset_seeded_.store(true);
+    const int quality = VideoQualityPresetWireQuality(ClampVideoQualityPreset(preset));
+    const uint8_t adaptive_wire = static_cast<uint8_t>(
+        adaptive ? VideoAdaptiveResolutionMode::kEnabled
+                 : VideoAdaptiveResolutionMode::kDisabled);
+    const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
+    props.video_settings_.quality = quality;
+    props.video_settings_.frame_rate = preferred;
+    props.video_settings_.preference = preference;
+    props.video_settings_.adaptive_resolution = adaptive_wire;
+    props.applied_video_settings_.quality = quality;
+    props.applied_video_settings_.frame_rate = preferred;
+    props.applied_video_settings_.preference = preference;
+    props.applied_video_settings_.adaptive_resolution = adaptive_wire;
+    props.requested_video_frame_rate_ = preferred;
+  }
+
+  {
+    const bool custom_enabled = config_center_->IsCustomBitrateEnabled(key);
+    const int custom_mbps = BitrateCapPreset::ClampCustomMbps(
+        config_center_->GetCustomBitrateMbps(key));
+    const int cap_bps = custom_enabled
+                            ? custom_mbps * 1'000'000
+                            : config_center_->GetVideoBitrateCapBps(key);
+    props.custom_bitrate_enabled_.store(custom_enabled);
+    props.custom_bitrate_mbps_.store(custom_mbps);
+    props.video_bitrate_cap_bps_.store(cap_bps);
+    props.bitrate_cap_seeded_.store(true);
+    if (cap_bps > 0 || props.video_quality_preset_.load() != 0 ||
+        props.adaptive_resolution_.load()) {
+      props.preview_needs_sync_ = true;
+    }
+  }
+
+  props.invert_scroll_enabled_.store(
+      config_center_->IsInvertScrollEnabled(key), std::memory_order_relaxed);
+  props.trackpad_pinch_zoom_enabled_.store(
+      config_center_->IsTrackpadPinchZoomEnabled(key), std::memory_order_relaxed);
+
+  if (!background) {
+    props.audio_capture_button_pressed_ = config_center_->IsRemoteAudioEnabled(key);
+    if (!props.view_only_locked_.load()) {
+      if (config_center_->IsWatchModeEnabled(key)) {
+        props.watch_only_.store(true, std::memory_order_release);
+        props.control_mouse_ = false;
+        props.enable_mouse_control_ = false;
+      }
+      props.host_mute_requested_.store(config_center_->IsHostMuteEnabled(key));
+    }
   }
 }
 

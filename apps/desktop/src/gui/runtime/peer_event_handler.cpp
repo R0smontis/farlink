@@ -685,10 +685,12 @@ void PeerEventHandler::OnNetStatusReport(
         net_traffic_stats->rtt_ms >= 0) {
       LOG_INFO(
           "Net sample: remote={} rtt_ms={:.1f} video_in_bps={} "
-          "video_in_loss={:.4f} audio_in_bps={} local_ep={} remote_ep={}",
+          "video_in_loss={:.4f} playout_target_ms={} audio_in_bps={} "
+          "local_ep={} remote_ep={}",
           remote_id, net_traffic_stats->rtt_ms,
           net_traffic_stats->video_inbound_stats.bitrate,
           net_traffic_stats->video_inbound_stats.loss_rate,
+          net_traffic_stats->video_target_delay_ms,
           net_traffic_stats->audio_inbound_stats.bitrate,
           net_traffic_stats->local_endpoint,
           net_traffic_stats->remote_endpoint);
@@ -742,6 +744,11 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // live capture-cursor switch and a truthful embedded-state query. Absent
   // or false tells controllers to keep their legacy absolute/local behavior.
   action.i.supports_cursor_modes = HostCursorModeCaptureSupported();
+#if defined(__APPLE__) || defined(_WIN32)
+  action.i.supports_cursor_image = true;
+#else
+  action.i.supports_cursor_image = false;
+#endif
   action.i.supports_high_fps = true;
   // The binary input wire decoder lives in the shared receiver path
   // (peer_data_callbacks.cpp), so every desktop platform accepts it. The

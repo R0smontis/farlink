@@ -110,9 +110,9 @@ int main() {
   };
   const auto open_editor = [&] {
     open_picker();
-    // Submenu 1: 5 anchored presets + adaptive toggle (168) + divider (9) +
-    // 0 frame-rate rows + divider (9) + bitrate tiers + "自定义码率…" (28) + "编辑码率档位…".
-    click(800, picker_origin + 6 + 65 + 6 + 168 + 9 + 9 + model->row_count() * 28 + 28 + 14);
+    // Submenu 1: 清晰度 header (24) + 5 presets + adaptive (168) + divider (9) +
+    // 码率上限 header (24) (frame-rate section hidden when empty) + bitrate tiers + "自定义码率…" (28) + "编辑码率档位…".
+    click(800, picker_origin + 6 + 65 + 6 + 24 + 168 + 9 + 24 + model->row_count() * 28 + 28 + 14);
     return stream->get_bitrate_editor_open();
   };
   const auto drag = [&](int source, slint::LogicalPosition target) {
@@ -237,7 +237,7 @@ int main() {
     custom_cb_mbps = mbps;
   });
   open_picker();
-  click(800, picker_origin + 6 + 65 + 6 + 168 + 9 + 9 + model->row_count() * 28 + 14);
+  click(800, picker_origin + 6 + 65 + 6 + 24 + 168 + 9 + 24 + model->row_count() * 28 + 14);
   if (!stream->get_custom_bitrate_open())
     return Fail("Quality flyout did not open the custom bitrate modal");
   adapter.Settle(5);

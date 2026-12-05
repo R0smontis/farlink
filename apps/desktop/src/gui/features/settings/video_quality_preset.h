@@ -118,7 +118,7 @@ inline std::pair<int, int> ResolveStreamResolutionBound(
 }
 
 // Find the host display's highest supported mode (falling back to current mode
-// or received video dimensions) for displaying the Original preset ceiling.
+// or received video dimensions).
 inline DisplayResolution HighestSupportedDisplayResolution(
     const DisplayResolutionInfo& display, int fallback_width = 0,
     int fallback_height = 0) {
@@ -142,6 +142,21 @@ inline DisplayResolution HighestSupportedDisplayResolution(
   return best;
 }
 
+// Resolve the host display's active resolution for quality-ladder ceilings:
+// prefer display.current, then actual received video dimensions, and only fall
+// back to highest supported mode when neither is available.
+inline DisplayResolution ActiveDisplayResolution(
+    const DisplayResolutionInfo& display, int fallback_width = 0,
+    int fallback_height = 0) {
+  if (display.current.width >= 2 && display.current.height >= 2) {
+    return display.current;
+  }
+  if (fallback_width >= 2 && fallback_height >= 2) {
+    return {fallback_width, fallback_height};
+  }
+  return HighestSupportedDisplayResolution(display, 0, 0);
+}
+
 inline std::string FormatResolutionTierTag(int width, int height) {
   if (width < 2 || height < 2) return {};
   const int short_edge = std::min(width, height);
@@ -159,13 +174,68 @@ inline std::string FormatResolutionTierTag(int width, int height) {
 inline std::string FormatOriginalQualityPresetLabel(
     const DisplayResolutionInfo& display, int fallback_width = 0,
     int fallback_height = 0) {
-  const auto highest =
-      HighestSupportedDisplayResolution(display, fallback_width, fallback_height);
-  const auto tag = FormatResolutionTierTag(highest.width, highest.height);
+  const auto active =
+      ActiveDisplayResolution(display, fallback_width, fallback_height);
+  const auto tag = FormatResolutionTierTag(active.width, active.height);
   if (tag.empty()) return "原画";
   return "原画 (" + tag + ")";
 }
 
+struct VideoQualityPresetOption {
+  VideoQualityPreset preset = VideoQualityPreset::kOriginal;
+  std::string label;
+};
+
+// Map presets at or above the host's active short edge back to kOriginal so
+// UI selection and wire quality stay consistent when switching hosts/modes.
+inline VideoQualityPreset NormalizeVideoQualityPresetForSource(
+    VideoQualityPreset preset, int source_width, int source_height) {
+  const int target_short = VideoQualityPresetShortEdge(preset);
+  if (target_short <= 0 || source_width < 2 || source_height < 2) {
+    return preset;
+  }
+  if (std::min(source_width, source_height) <= target_short) {
+    return VideoQualityPreset::kOriginal;
+  }
+  return preset;
+}
+
+// Build a strictly monotonic resolution ladder for the host's active display:
+// always starts with 原画 (<active_tag>), followed only by downscale tiers
+// strictly below the active short edge (or all tiers when dimensions are not
+// yet known).
+inline std::vector<VideoQualityPresetOption> BuildAvailableVideoQualityPresets(
+    const DisplayResolutionInfo& display, int fallback_width = 0,
+    int fallback_height = 0) {
+  const auto active =
+      ActiveDisplayResolution(display, fallback_width, fallback_height);
+  const int source_short =
+      (active.width >= 2 && active.height >= 2)
+          ? std::min(active.width, active.height)
+          : 0;
+  std::vector<VideoQualityPresetOption> options;
+  options.reserve(kVideoQualityPresetCount);
+  options.push_back({VideoQualityPreset::kOriginal,
+                     FormatOriginalQualityPresetLabel(display, fallback_width,
+                                                      fallback_height)});
+  struct FixedTier {
+    VideoQualityPreset preset;
+    const char* label;
+  };
+  static constexpr FixedTier kFixedTiers[] = {
+      {VideoQualityPreset::kUltraHd, "超清 (2K)"},
+      {VideoQualityPreset::kHd, "高清 (1080P)"},
+      {VideoQualityPreset::kSd, "标清 (720P)"},
+      {VideoQualityPreset::kSmooth, "流畅 (480P)"},
+  };
+  for (const auto& tier : kFixedTiers) {
+    if (source_short == 0 ||
+        VideoQualityPresetShortEdge(tier.preset) < source_short) {
+      options.push_back({tier.preset, tier.label});
+    }
+  }
+  return options;
+}
 }  // namespace crossdesk
 
 #endif

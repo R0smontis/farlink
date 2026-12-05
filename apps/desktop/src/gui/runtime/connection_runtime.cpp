@@ -285,6 +285,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     devices_.OnControllerConnectionsChanged();
     connection_host_names_.erase(remote_id);
     codec_status_controllers_.erase(remote_id);
+    cursor_image_controllers_.erase(remote_id);
     privacy_sessions_.Disconnected(remote_id);
     // A cursor-mode request belongs to this connection only. Dropping it
     // recomputes the shared capture policy on the next tick for the peers
@@ -817,35 +818,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->control_mouse_ = !background;
         props->enable_mouse_control_ = !background;
         props->audio_capture_button_pressed_ = !background;
-        {
-          // Seed the requested capture tier from the controller-side preference
-          // instead of the hardcoded 60. Capability and display clamps are
-          // applied downstream (demand negotiation and the display re-evaluation)
-          // once they become known, so the effective starting rate is
-          // min(preference, capability, display) as required.
-          std::lock_guard settings_lock(props->video_settings_mutex_);
-          const int preferred = config_center_->GetVideoFrameRatePreference();
-          const int preset = config_center_->GetVideoQualityPreset(props->device_preference_key_);
-          const bool adaptive =
-              config_center_->IsAdaptiveResolutionEnabled(props->device_preference_key_);
-          props->video_quality_preset_.store(preset);
-          props->adaptive_resolution_.store(adaptive);
-          props->quality_preset_seeded_.store(true);
-          const int quality = preset <= 1 ? 2 : (preset == 2 ? 1 : 0);
-          const uint8_t adaptive_wire = static_cast<uint8_t>(
-              adaptive ? VideoAdaptiveResolutionMode::kEnabled
-                       : VideoAdaptiveResolutionMode::kDisabled);
-          const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
-          props->video_settings_.quality = quality;
-          props->video_settings_.frame_rate = preferred;
-          props->video_settings_.preference = preference;
-          props->video_settings_.adaptive_resolution = adaptive_wire;
-          props->applied_video_settings_.quality = quality;
-          props->applied_video_settings_.frame_rate = preferred;
-          props->applied_video_settings_.preference = preference;
-          props->applied_video_settings_.adaptive_resolution = adaptive_wire;
-          props->requested_video_frame_rate_ = preferred;
-        }
+        SeedSessionDevicePreferences(*props, background);
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
         props->params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
         props->params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();

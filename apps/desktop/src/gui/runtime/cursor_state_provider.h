@@ -8,6 +8,7 @@
 #define _CURSOR_STATE_PROVIDER_H_
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <remote_action.h>
@@ -27,7 +28,8 @@ class CursorStateProvider {
   CursorStateProvider& operator=(const CursorStateProvider&) = delete;
 
   bool Sample(const std::vector<DisplayInfo>& displays,
-              int preferred_display, CursorState* state);
+              int preferred_display, CursorState* state,
+              std::string* encoded_image_b64 = nullptr);
 
  private:
   struct Impl;

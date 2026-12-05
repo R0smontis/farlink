@@ -579,6 +579,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           (!props->remote_cursor_state_received_ ||
            props->remote_cursor_state_.visible != remote_action.cs.visible ||
            props->remote_cursor_state_.shape != remote_action.cs.shape ||
+           props->remote_cursor_state_.image_hash != remote_action.cs.image_hash ||
            props->remote_cursor_state_.render_mode !=
                remote_action.cs.render_mode ||
            props->remote_cursor_state_.hidden_reason !=
@@ -593,6 +594,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
           merged.hidden_reason = props->remote_cursor_state_.hidden_reason;
           merged.visual_offset_x = props->remote_cursor_state_.visual_offset_x;
           merged.visual_offset_y = props->remote_cursor_state_.visual_offset_y;
+          merged.image_hash = props->remote_cursor_state_.image_hash;
+          merged.image_width = props->remote_cursor_state_.image_width;
+          merged.image_height = props->remote_cursor_state_.image_height;
+          merged.hotspot_x = props->remote_cursor_state_.hotspot_x;
+          merged.hotspot_y = props->remote_cursor_state_.hotspot_y;
+          merged.image_scale = props->remote_cursor_state_.image_scale;
         }
         // Position-stale (or position-suppressed) messages keep the newer
         // position already applied.
@@ -601,6 +608,32 @@ void PeerEventHandler::OnReceiveDataBuffer(
           merged.x = props->remote_cursor_state_.x;
           merged.y = props->remote_cursor_state_.y;
           merged.display_id = props->remote_cursor_state_.display_id;
+        }
+      }
+      if (shape_newer && remote_action.cs.image_hash != 0 &&
+          !remote_action.cursor_image_rgba_rle_b64.empty() &&
+          props->remote_cursor_images_.find(remote_action.cs.image_hash) ==
+              props->remote_cursor_images_.end()) {
+        std::vector<uint8_t> decoded;
+        if (DecodeCursorRgbaRleBase64(remote_action.cursor_image_rgba_rle_b64,
+                                      remote_action.cs.image_width,
+                                      remote_action.cs.image_height, &decoded)) {
+          while (props->remote_cursor_image_order_.size() >=
+                 GuiRuntime::RemoteSession::kMaxCachedCursorImages) {
+            const uint64_t oldest = props->remote_cursor_image_order_.front();
+            props->remote_cursor_image_order_.pop_front();
+            props->remote_cursor_images_.erase(oldest);
+          }
+          GuiRuntime::RemoteSession::DecodedCursorImage entry{};
+          entry.hash = remote_action.cs.image_hash;
+          entry.width = remote_action.cs.image_width;
+          entry.height = remote_action.cs.image_height;
+          entry.hotspot_x = remote_action.cs.hotspot_x;
+          entry.hotspot_y = remote_action.cs.hotspot_y;
+          entry.scale = remote_action.cs.image_scale;
+          entry.rgba = std::move(decoded);
+          props->remote_cursor_image_order_.push_back(entry.hash);
+          props->remote_cursor_images_.emplace(entry.hash, std::move(entry));
         }
       }
       merged.seq = std::max(seq, props->remote_cursor_state_.seq);
@@ -655,6 +688,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::lock_guard lock(props->remote_version_mutex_);
         props->remote_host_info_received_ = true;
         props->remote_platform_ = remote_action.i.platform;
+        props->remote_platform_atomic_.store(remote_action.i.platform,
+                                             std::memory_order_relaxed);
         props->recent_platform_ = remote_action.i.platform;
         // Learn the wake target only on authenticated direct LAN sessions;
         // cloud peers never receive the field and therefore cannot seed one.
@@ -682,6 +717,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_action.i.supports_relative_mouse;
         props->supports_cursor_modes_ =
             remote_action.i.supports_cursor_modes;
+        props->supports_cursor_image_ = remote_action.i.supports_cursor_image;
         props->supports_binary_input_ =
             remote_action.i.supports_binary_input;
         props->high_fps_supported_ = remote_action.i.supports_high_fps;
@@ -694,7 +730,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const bool was_host_mute_capable = props->host_mute_supported_.load();
         props->host_mute_supported_ = remote_action.i.supports_host_mute;
         if (props->host_mute_supported_.load() && !was_host_mute_capable &&
-            props->host_mute_requested_.load()) {
+            props->host_mute_requested_.load() && props->control_mouse_ &&
+            !props->watch_only_.load() && !props->view_only_locked_.load()) {
           RemoteAction mute{};
           mute.type = ControlType::host_mute;
           mute.a = true;
@@ -781,6 +818,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
             runtime->codec_status_controllers_.insert(remote_id);
           else
             runtime->codec_status_controllers_.erase(remote_id);
+          if (remote_action.i.supports_cursor_image)
+            runtime->cursor_image_controllers_.insert(remote_id);
+          else
+            runtime->cursor_image_controllers_.erase(remote_id);
         }
       }
       LOG_DEBUG("Remote hostname: [{}]", host_name);

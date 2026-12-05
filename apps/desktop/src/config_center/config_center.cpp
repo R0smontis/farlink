@@ -320,13 +320,13 @@ void NormalizeBitrateTiers(std::vector<ConfigCenter::BitrateTierConfig>& tiers) 
   const auto automatic = std::find_if(tiers.begin(), tiers.end(),
       [](const auto& tier) { return tier.mbps == 0; });
   if (automatic == tiers.end()) {
-    tiers.insert(tiers.begin(), {"自动（原画）", 0});
+    tiers.insert(tiers.begin(), {"自动", 0});
   } else {
     std::rotate(tiers.begin(), automatic, automatic + 1);
     tiers.erase(std::remove_if(tiers.begin() + 1, tiers.end(),
                     [](const auto& tier) { return tier.mbps == 0; }),
                 tiers.end());
-    if (tiers.front().name.empty()) tiers.front().name = "自动（原画）";
+    if (tiers.front().name.empty()) tiers.front().name = "自动";
   }
   if (tiers.size() > kMaxBitrateTiers) tiers.resize(kMaxBitrateTiers);
   for (auto& tier : tiers) {
@@ -365,7 +365,7 @@ int ConfigCenter::Load() {
   ini_ = std::move(loaded);
   const char* gap_override = std::getenv("MINIRTC_GAP_RESERVE");
   video_gap_compensation_ = ini_->GetBoolValue(section_, "video_gap_compensation",
-      !gap_override || std::strcmp(gap_override, "0") != 0);
+      gap_override && gap_override[0] != '\0' && std::strcmp(gap_override, "0") != 0);
 
   bool persist_config_migration = false;
   // Hardware codecs are always preferred, with software fallback in MiniRTC.
@@ -569,6 +569,26 @@ int ConfigCenter::Load() {
   device_video_quality_preset_ = read_device_numbers("device_video_quality_preset", 0, 4);
   device_adaptive_resolution_ = read_device_numbers("device_adaptive_resolution", 0, 1);
   device_cursor_mode_ = read_device_numbers("device_cursor_mode", 0, 2);
+  device_selected_display_ = read_device_numbers("device_selected_display", 0, 31);
+  device_video_frame_rate_ = read_device_numbers("device_video_frame_rate", 30, 144);
+  for (auto it = device_video_frame_rate_.begin(); it != device_video_frame_rate_.end();) {
+    if (!IsValidVideoFrameRate(it->second)) {
+      it = device_video_frame_rate_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  device_window_scale_actual_ = read_device_numbers("device_window_scale_actual", 0, 1);
+  device_watch_mode_ = read_device_numbers("device_watch_mode", 0, 1);
+  device_stream_fullscreen_ = read_device_numbers("device_stream_fullscreen", 0, 1);
+  device_audio_enabled_ = read_device_numbers("device_audio_enabled", 0, 1);
+  device_audio_volume_percent_ = read_device_numbers("device_audio_volume_percent", 0, 100);
+  device_host_mute_enabled_ = read_device_numbers("device_host_mute_enabled", 0, 1);
+  device_privacy_mode_ = read_device_numbers("device_privacy_mode", 0, 1);
+  device_invert_scroll_ = read_device_numbers("device_invert_scroll", 0, 1);
+  device_trackpad_pinch_zoom_ = read_device_numbers("device_trackpad_pinch_zoom", 0, 1);
+  device_floating_ball_docked_right_ = read_device_numbers("device_floating_ball_docked_right", 0, 1);
+  device_floating_ball_pos_y_ = read_device_numbers("device_floating_ball_pos_y", 12, 4096);
   bitrate_tiers_.clear();
   const auto saved_tiers = nlohmann::json::parse(
       ini_->GetValue(section_, "video_bitrate_tiers", "[]"), nullptr, false);
@@ -587,6 +607,17 @@ int ConfigCenter::Load() {
     }
   }
   if (!bitrate_tiers_.empty()) NormalizeBitrateTiers(bitrate_tiers_);
+  // Migrate untouched legacy default tier names that collided with resolution
+  // presets ("原画/超清/高清"), while leaving any customized tiers intact.
+  static const std::vector<BitrateTierConfig> kLegacyDefaultTiers = {
+      {"自动（原画）", 0},
+      {"原画", 30},
+      {"超清", 14},
+      {"高清", 8},
+  };
+  if (bitrate_tiers_ == kLegacyDefaultTiers) {
+    bitrate_tiers_.clear();
+  }
   network_overlay_config_ = NetworkOverlayConfig{};
   const auto saved_overlay = nlohmann::json::parse(
       ini_->GetValue(section_, "network_overlay_config", "{}"), nullptr, false);
@@ -1574,14 +1605,293 @@ int ConfigCenter::SetAdaptiveResolutionEnabled(const std::string& device, bool e
   return 0;
 }
 
+int ConfigCenter::GetSelectedDisplay(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_selected_display_.find(DeviceSelector(device));
+  return found == device_selected_display_.end() ? -1 : found->second;
+}
+
+int ConfigCenter::SetSelectedDisplay(const std::string& device, int display_index) {
+  if (device.empty() || display_index < 0 || display_index > 31) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_selected_display_.find(selector);
+  if (existing != device_selected_display_.end() && existing->second == display_index) return 0;
+  auto devices = device_selected_display_;
+  devices[selector] = display_index;
+  if (StoreValues({{"device_selected_display", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_selected_display_ = std::move(devices);
+  return 0;
+}
+
+int ConfigCenter::GetDeviceVideoFrameRatePreference(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_video_frame_rate_.find(DeviceSelector(device));
+  if (found != device_video_frame_rate_.end() && IsValidVideoFrameRate(found->second)) {
+    return found->second;
+  }
+  return video_frame_rate_preference_.load();
+}
+
+int ConfigCenter::SetDeviceVideoFrameRatePreference(const std::string& device, int fps) {
+  if (!IsValidVideoFrameRate(fps)) return -1;
+  if (device.empty()) return SetVideoFrameRatePreference(fps);
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_video_frame_rate_.find(selector);
+  const bool same_device = existing != device_video_frame_rate_.end() && existing->second == fps;
+  const bool same_global = video_frame_rate_preference_.load() == fps;
+  if (same_device && same_global) return 0;
+  auto devices = device_video_frame_rate_;
+  devices[selector] = fps;
+  if (StoreValues({{"device_video_frame_rate", nlohmann::json(devices).dump()},
+                   {"video_frame_rate_preference", std::to_string(fps)}}) != 0)
+    return -1;
+  device_video_frame_rate_ = std::move(devices);
+  video_frame_rate_preference_.store(fps);
+  return 0;
+}
+
+bool ConfigCenter::IsWindowScaleActual(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_window_scale_actual_.find(DeviceSelector(device));
+  return found != device_window_scale_actual_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetWindowScaleActual(const std::string& device, bool actual) {
+  if (device.empty()) return -1;
+  const int value = actual ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_window_scale_actual_.find(selector);
+  if (existing != device_window_scale_actual_.end() && existing->second == value) return 0;
+  auto devices = device_window_scale_actual_;
+  devices[selector] = value;
+  if (StoreValues({{"device_window_scale_actual", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_window_scale_actual_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsWatchModeEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_watch_mode_.find(DeviceSelector(device));
+  return found != device_watch_mode_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetWatchModeEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_watch_mode_.find(selector);
+  if (existing != device_watch_mode_.end() && existing->second == value) return 0;
+  auto devices = device_watch_mode_;
+  devices[selector] = value;
+  if (StoreValues({{"device_watch_mode", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_watch_mode_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsStreamFullscreenEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_stream_fullscreen_.find(DeviceSelector(device));
+  return found != device_stream_fullscreen_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetStreamFullscreenEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_stream_fullscreen_.find(selector);
+  if (existing != device_stream_fullscreen_.end() && existing->second == value) return 0;
+  auto devices = device_stream_fullscreen_;
+  devices[selector] = value;
+  if (StoreValues({{"device_stream_fullscreen", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_stream_fullscreen_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsRemoteAudioEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_audio_enabled_.find(DeviceSelector(device));
+  return found == device_audio_enabled_.end() ? true : found->second != 0;
+}
+
+int ConfigCenter::SetRemoteAudioEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_audio_enabled_.find(selector);
+  if (existing != device_audio_enabled_.end() && existing->second == value) return 0;
+  auto devices = device_audio_enabled_;
+  devices[selector] = value;
+  if (StoreValues({{"device_audio_enabled", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_audio_enabled_ = std::move(devices);
+  return 0;
+}
+
+int ConfigCenter::GetAudioVolumePercent(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_audio_volume_percent_.find(DeviceSelector(device));
+  return found == device_audio_volume_percent_.end() ? 100 : found->second;
+}
+
+int ConfigCenter::SetAudioVolumePercent(const std::string& device, int percent) {
+  if (device.empty() || percent < 0 || percent > 100) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_audio_volume_percent_.find(selector);
+  if (existing != device_audio_volume_percent_.end() && existing->second == percent) return 0;
+  auto devices = device_audio_volume_percent_;
+  devices[selector] = percent;
+  if (StoreValues({{"device_audio_volume_percent", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_audio_volume_percent_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsHostMuteEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_host_mute_enabled_.find(DeviceSelector(device));
+  return found != device_host_mute_enabled_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetHostMuteEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_host_mute_enabled_.find(selector);
+  if (existing != device_host_mute_enabled_.end() && existing->second == value) return 0;
+  auto devices = device_host_mute_enabled_;
+  devices[selector] = value;
+  if (StoreValues({{"device_host_mute_enabled", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_host_mute_enabled_ = std::move(devices);
+  return 0;
+}
+
+std::optional<bool> ConfigCenter::GetDevicePrivacyMode(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_privacy_mode_.find(DeviceSelector(device));
+  if (found == device_privacy_mode_.end()) return std::nullopt;
+  return found->second != 0;
+}
+
+int ConfigCenter::SetDevicePrivacyMode(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_privacy_mode_.find(selector);
+  if (existing != device_privacy_mode_.end() && existing->second == value) return 0;
+  auto devices = device_privacy_mode_;
+  devices[selector] = value;
+  if (StoreValues({{"device_privacy_mode", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_privacy_mode_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsInvertScrollEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_invert_scroll_.find(DeviceSelector(device));
+  return found != device_invert_scroll_.end() && found->second != 0;
+}
+
+int ConfigCenter::SetInvertScrollEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_invert_scroll_.find(selector);
+  if (existing != device_invert_scroll_.end() && existing->second == value) return 0;
+  auto devices = device_invert_scroll_;
+  devices[selector] = value;
+  if (StoreValues({{"device_invert_scroll", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_invert_scroll_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsTrackpadPinchZoomEnabled(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_trackpad_pinch_zoom_.find(DeviceSelector(device));
+  return found == device_trackpad_pinch_zoom_.end() ? true : found->second != 0;
+}
+
+int ConfigCenter::SetTrackpadPinchZoomEnabled(const std::string& device, bool enabled) {
+  if (device.empty()) return -1;
+  const int value = enabled ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_trackpad_pinch_zoom_.find(selector);
+  if (existing != device_trackpad_pinch_zoom_.end() && existing->second == value) return 0;
+  auto devices = device_trackpad_pinch_zoom_;
+  devices[selector] = value;
+  if (StoreValues({{"device_trackpad_pinch_zoom", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_trackpad_pinch_zoom_ = std::move(devices);
+  return 0;
+}
+
+bool ConfigCenter::IsFloatingBallDockedRight(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_floating_ball_docked_right_.find(DeviceSelector(device));
+  return found == device_floating_ball_docked_right_.end() ? true : found->second != 0;
+}
+
+int ConfigCenter::SetFloatingBallDockedRight(const std::string& device, bool docked_right) {
+  if (device.empty()) return -1;
+  const int value = docked_right ? 1 : 0;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_floating_ball_docked_right_.find(selector);
+  if (existing != device_floating_ball_docked_right_.end() && existing->second == value) return 0;
+  auto devices = device_floating_ball_docked_right_;
+  devices[selector] = value;
+  if (StoreValues({{"device_floating_ball_docked_right", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_floating_ball_docked_right_ = std::move(devices);
+  return 0;
+}
+
+std::optional<int> ConfigCenter::GetFloatingBallPosY(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  const auto found = device_floating_ball_pos_y_.find(DeviceSelector(device));
+  if (found == device_floating_ball_pos_y_.end()) return std::nullopt;
+  return found->second;
+}
+
+int ConfigCenter::SetFloatingBallPosY(const std::string& device, int pos_y) {
+  if (device.empty() || pos_y < 12 || pos_y > 4096) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto existing = device_floating_ball_pos_y_.find(selector);
+  if (existing != device_floating_ball_pos_y_.end() && existing->second == pos_y) return 0;
+  auto devices = device_floating_ball_pos_y_;
+  devices[selector] = pos_y;
+  if (StoreValues({{"device_floating_ball_pos_y", nlohmann::json(devices).dump()}}) != 0)
+    return -1;
+  device_floating_ball_pos_y_ = std::move(devices);
+  return 0;
+}
+
 std::vector<ConfigCenter::BitrateTierConfig> ConfigCenter::GetBitrateTiers() const {
   std::lock_guard lock(preferences_mutex_);
   if (!bitrate_tiers_.empty()) return bitrate_tiers_;
   return {
-      {"自动（原画）", 0},
-      {"原画", 30},
-      {"超清", 14},
-      {"高清", 8},
+      {"自动", 0},
+      {"高", 30},
+      {"中", 14},
+      {"低", 8},
   };
 }
 

@@ -33,6 +33,11 @@ export struct BitrateTierEntry {
     label: string,
 }
 
+export struct VideoQualityOption {
+    preset: int,
+    label: string,
+}
+
 export global StreamStrings {
     in-out property <string> window-minimize: "Minimize";
     in-out property <string> window-maximize: "Maximize";
@@ -552,6 +557,17 @@ export component StreamWindow inherits Window {
         root.view-pan-x = before.pan-x * ratio + (x - video.width / 2) * (1 - ratio);
         root.view-pan-y = before.pan-y * ratio + (y - video.height / 2) * (1 - ratio);
     }
+    public function watch-zoom-by(factor: float, x: length, y: length) {
+        if !root.mouse-control-enabled {
+            root.zoom-at(root.view-zoom * factor, x, y);
+        }
+    }
+    public function watch-smart-magnify(x: length, y: length) {
+        if !root.mouse-control-enabled {
+            let target = root.view-zoom > 1.1 ? 1.0 : 2.0;
+            root.zoom-at(target, x, y);
+        }
+    }
     function reset-view() {
         root.view-zoom = 1;
         root.view-pan-x = 0px;
@@ -612,6 +628,7 @@ export component StreamWindow inherits Window {
     in property <bool> audio-enabled: true;
     in-out property <float> audio-volume-percent: 100;
     callback change-audio-volume(int);
+    callback commit-audio-volume(int);
 
     // Video settings: anchored quality presets + adaptive-resolution toggle +
     // frame rate + bitrate cap + true color.
@@ -622,6 +639,13 @@ export component StreamWindow inherits Window {
     in-out property <int> video-quality-index: 2;
     in-out property <int> video-quality-preset-index: 0;
     in property <string> original-quality-label: "原画";
+    in property <[VideoQualityOption]> video-quality-options: [
+        { preset: 0, label: "原画" },
+        { preset: 1, label: "超清 (2K)" },
+        { preset: 2, label: "高清 (1080P)" },
+        { preset: 3, label: "标清 (720P)" },
+        { preset: 4, label: "流畅 (480P)" },
+    ];
     in-out property <bool> adaptive-resolution-enabled: false;
     in property <[int]> frame-rate-tiers;
     in-out property <int> frame-rate-index: 1;
@@ -631,10 +655,10 @@ export component StreamWindow inherits Window {
     callback toggle-adaptive-resolution(bool);
     in property <bool> bitrate-cap-enabled: false;
     in property <[BitrateTierEntry]> bitrate-tiers: [
-        { name: "自动（原画）", mbps: 0, label: "自动（原画）" },
-        { name: "原画", mbps: 30, label: "原画 30M" },
-        { name: "超清", mbps: 14, label: "超清 14M" },
-        { name: "高清", mbps: 8, label: "高清 8M" },
+        { name: "自动", mbps: 0, label: "自动" },
+        { name: "高", mbps: 30, label: "高 30M" },
+        { name: "中", mbps: 14, label: "中 14M" },
+        { name: "低", mbps: 8, label: "低 8M" },
     ];
     in-out property <int> bitrate-cap-index: 0;
     callback choose-bitrate-cap(int);
@@ -669,6 +693,11 @@ export component StreamWindow inherits Window {
 
     // Display fit mode: false = adaptive fit, true = actual size 1:1.
     in-out property <bool> window-scale-actual: false;
+    callback choose-window-scale-actual(bool);
+    in-out property <bool> invert-scroll-enabled: false;
+    callback toggle-invert-scroll(bool);
+    in-out property <bool> trackpad-pinch-zoom-enabled: true;
+    callback toggle-trackpad-pinch-zoom(bool);
     in-out property <float> mouse-sensitivity-percent: 100;
     in-out property <float> wheel-sensitivity-percent: 100;
     in property <string> sensitivity-error;
@@ -791,8 +820,9 @@ export component StreamWindow inherits Window {
     }
     // Fullscreen floating ball state (visible ONLY in fullscreen mode).
     private property <length> ball-size: 38px;
-    private property <bool> ball-docked-right: true;
-    private property <length> ball-pos-y: 120px;
+    in-out property <bool> ball-docked-right: true;
+    in-out property <length> ball-pos-y: 120px;
+    callback floating-ball-moved(bool, int);
     private property <bool> ball-dragging: false;
     private property <bool> ball-drag-pending: false;
     private property <length> ball-drag-start-x: 0px;
@@ -1496,6 +1526,7 @@ export component StreamWindow inherits Window {
                                 let was-dragging = root.ball-dragging;
                                 if was-dragging {
                                     root.ball-docked-right = root.ball-drag-x + root.ball-size / 2 >= video.width / 2;
+                                    root.floating-ball-moved(root.ball-docked-right, round(root.ball-pos-y / 1px));
                                 }
                                 root.ball-dragging = false;
                                 root.ball-drag-pending = false;
@@ -1927,11 +1958,11 @@ export component StreamWindow inherits Window {
                 if root.control-center-open && root.cc-submenu == 1: CcMenuSurface {
                     private property <length> sub-w: 272px;
                     private property <length> sub-h: min(video.height - 16px,
-                        5 * 28px + 28px + 9px
-                        + root.frame-rate-tiers.length * 28px + 9px
-                        + root.bitrate-tiers.length * 28px + 28px + 28px + 9px
-                        + 28px + 9px
-                        + 56px + 16px);
+                        24px + root.video-quality-options.length * 28px + 28px
+                        + (root.frame-rate-tiers.length > 0
+                            ? 9px + 24px + root.frame-rate-tiers.length * 28px : 0px)
+                        + 9px + 24px + root.bitrate-tiers.length * 28px + 28px + 28px
+                        + 9px + 24px + 3 * 28px + 16px);
                     x: root.flyout-x(self.sub-w);
                     y: root.flyout-y(65px, self.sub-h);
                     width: self.sub-w;
@@ -1943,35 +1974,12 @@ export component StreamWindow inherits Window {
                         horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
                             padding: 6px; spacing: 0px;
-                            CcSubItem {
-                                label: root.original-quality-label;
-                                radio-dot: root.video-quality-preset-index == 0;
+                            CcSectionTitle { label: "清晰度"; }
+                            for opt in root.video-quality-options: CcSubItem {
+                                label: opt.label;
+                                radio-dot: root.video-quality-preset-index == opt.preset;
                                 enabled: root.video-settings-enabled;
-                                activated => { root.choose-video-quality-preset(0); }
-                            }
-                            CcSubItem {
-                                label: "超清 (2K)";
-                                radio-dot: root.video-quality-preset-index == 1;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.choose-video-quality-preset(1); }
-                            }
-                            CcSubItem {
-                                label: "高清 (1080P)";
-                                radio-dot: root.video-quality-preset-index == 2;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.choose-video-quality-preset(2); }
-                            }
-                            CcSubItem {
-                                label: "标清 (720P)";
-                                radio-dot: root.video-quality-preset-index == 3;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.choose-video-quality-preset(3); }
-                            }
-                            CcSubItem {
-                                label: "流畅 (480P)";
-                                radio-dot: root.video-quality-preset-index == 4;
-                                enabled: root.video-settings-enabled;
-                                activated => { root.choose-video-quality-preset(4); }
+                                activated => { root.choose-video-quality-preset(opt.preset); }
                             }
                             CcSubItem {
                                 label: "自适应分辨率";
@@ -1979,7 +1987,8 @@ export component StreamWindow inherits Window {
                                 enabled: root.video-settings-enabled;
                                 activated => { root.toggle-adaptive-resolution(!root.adaptive-resolution-enabled); }
                             }
-                            CcDivider {}
+                            if root.frame-rate-tiers.length > 0: CcDivider {}
+                            if root.frame-rate-tiers.length > 0: CcSectionTitle { label: "帧率"; }
                             for rate[index] in root.frame-rate-tiers: CcSubItem {
                                 private property <int> tier-index: root.frame-rate-tiers.length - 1 - index;
                                 label: "\{rate} 帧";
@@ -1989,7 +1998,7 @@ export component StreamWindow inherits Window {
                                 activated => { root.change-video-settings(root.video-quality-index, self.tier-index, root.adaptation-policy-index); }
                             }
                             CcDivider {}
-                            // Bitrate cap tiers (optional bandwidth ceiling; never downscales anchored resolution while adaptive is off)
+                            CcSectionTitle { label: "码率上限"; }
                             for tier[tidx] in root.bitrate-tiers: CcSubItem {
                                 label: tier.label;
                                 radio-dot: tidx == root.bitrate-cap-index;
@@ -2017,12 +2026,12 @@ export component StreamWindow inherits Window {
                                 }
                             }
                             CcDivider {}
+                            CcSectionTitle { label: "画质与传输"; }
                             CcSubItem {
                                 label: "真彩模式 4:4:4";
                                 checked: root.true-color-enabled;
                                 activated => { root.toggle-true-color(!root.true-color-enabled); }
                             }
-                            CcDivider {}
                             CcSubItem {
                                 label: "自动卡顿补偿";
                                 checked: root.gap-compensation-enabled;
@@ -2071,12 +2080,18 @@ export component StreamWindow inherits Window {
                         CcSubItem {
                             label: "自适应";
                             radio-dot: !root.window-scale-actual;
-                            activated => { root.window-scale-actual = false; }
+                            activated => {
+                                root.window-scale-actual = false;
+                                root.choose-window-scale-actual(false);
+                            }
                         }
                         CcSubItem {
                             label: "实际大小 1:1";
                             radio-dot: root.window-scale-actual;
-                            activated => { root.window-scale-actual = true; }
+                            activated => {
+                                root.window-scale-actual = true;
+                                root.choose-window-scale-actual(true);
+                            }
                         }
                         CcDivider {}
                         CcSubItem {
@@ -2112,7 +2127,7 @@ export component StreamWindow inherits Window {
                             value-text: round(root.audio-volume-percent) + "%";
                             icon-clicked => { root.toggle-audio(); }
                             edited(v) => { root.change-audio-volume(round(v)); }
-                            committed(v) => { root.change-audio-volume(round(v)); }
+                            committed(v) => { root.commit-audio-volume(round(v)); }
                         }
                         CcSubItem {
                             label: "播放被控端声音";
@@ -2278,6 +2293,18 @@ export component StreamWindow inherits Window {
                                 value <=> root.wheel-sensitivity-percent;
                                 value-text: round(root.wheel-sensitivity-percent) + "%";
                                 committed(v) => { root.commit-input-sensitivity(); }
+                            }
+                            CcSubItem {
+                                label: "反转滚动方向";
+                                checked: root.invert-scroll-enabled;
+                                enabled: root.mouse-control-enabled;
+                                activated => { root.toggle-invert-scroll(!root.invert-scroll-enabled); }
+                            }
+                            CcSubItem {
+                                label: "触控板捏合缩放";
+                                checked: root.trackpad-pinch-zoom-enabled;
+                                enabled: root.mouse-control-enabled;
+                                activated => { root.toggle-trackpad-pinch-zoom(!root.trackpad-pinch-zoom-enabled); }
                             }
                         }
                     }

@@ -8,9 +8,15 @@
 #define _WINDOWS_CURSOR_STATE_H_
 
 #include <remote_action.h>
+#include <cursor_image_codec.h>
 #include <windows.h>
 
 #include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "windows_cursor_shape.h"
@@ -22,7 +28,9 @@ namespace crossdesk {
 // Touch/pen suppression and cursors already in the frame retain precedence.
 class WindowsCursorState {
  public:
-  void Sample(const CURSORINFO& info, bool embedded, CursorState* state) {
+  void Sample(const CURSORINFO& info, bool embedded, CursorState* state,
+              std::string* encoded_image_b64 = nullptr) {
+    if (encoded_image_b64) encoded_image_b64->clear();
     const bool showing = (info.flags & CURSOR_SHOWING) != 0;
     state->render_mode = embedded ? CursorRenderMode::embedded
                          : showing ? CursorRenderMode::separate
@@ -30,6 +38,12 @@ class WindowsCursorState {
     state->visible = state->render_mode == CursorRenderMode::separate;
     state->shape = state->visible ? ShapeFromWindowsCursor(info.hCursor)
                                   : RemoteCursorShape::none;
+    state->image_hash = 0;
+    state->image_width = 0;
+    state->image_height = 0;
+    state->hotspot_x = 0;
+    state->hotspot_y = 0;
+    state->image_scale = 1.0f;
     state->hidden_reason = CursorHiddenReason::unspecified;
     if (!showing && !embedded) {
       state->hidden_reason = (info.flags & CURSOR_SUPPRESSED)
@@ -37,6 +51,9 @@ class WindowsCursorState {
                              : NoPointingDevice()
                                  ? CursorHiddenReason::no_pointing_device
                                  : CursorHiddenReason::system_hidden;
+    }
+    if (state->visible && info.hCursor) {
+      PopulateCursorBitmap(info.hCursor, state, encoded_image_b64);
     }
   }
 
@@ -82,6 +99,177 @@ class WindowsCursorState {
   bool absent_before_ = false;
   bool absence_confirmed_ = false;
   std::chrono::steady_clock::time_point next_device_check_{};
+  struct CachedCursorBitmap {
+    uint64_t hash = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    int16_t hotspot_x = 0;
+    int16_t hotspot_y = 0;
+    float scale = 1.0f;
+    std::string encoded_b64;
+  };
+  static constexpr size_t kMaxBitmapCache = 64;
+  std::unordered_map<uintptr_t, CachedCursorBitmap> bitmap_cache_;
+  std::deque<uintptr_t> bitmap_cache_order_;
+
+  static float QuerySystemDpiScale() {
+    using GetDpiForSystemFn = UINT(WINAPI*)();
+    static const auto fn = reinterpret_cast<GetDpiForSystemFn>(
+        GetProcAddress(GetModuleHandleA("user32.dll"), "GetDpiForSystem"));
+    if (!fn) return 1.0f;
+    const UINT dpi = fn();
+    if (dpi < 48 || dpi > 768) return 1.0f;
+    return static_cast<float>(dpi) / 96.0f;
+  }
+
+  static bool ExtractHCursorBitmap(HCURSOR cursor, CachedCursorBitmap* out) {
+    if (!cursor || !out) return false;
+    ICONINFO ii{};
+    if (!GetIconInfo(cursor, &ii)) return false;
+    struct Guard {
+      HBITMAP color;
+      HBITMAP mask;
+      ~Guard() {
+        if (color) DeleteObject(color);
+        if (mask) DeleteObject(mask);
+      }
+    } guard{ii.hbmColor, ii.hbmMask};
+
+    BITMAP bm{};
+    HBITMAP ref_bmp = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    if (!ref_bmp || GetObject(ref_bmp, sizeof(bm), &bm) == 0) return false;
+    const int raw_w = bm.bmWidth;
+    const int raw_h = ii.hbmColor ? bm.bmHeight : (bm.bmHeight / 2);
+    if (raw_w <= 0 || raw_h <= 0 || raw_w > kMaxCursorImageDim ||
+        raw_h > kMaxCursorImageDim) {
+      return false;
+    }
+
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) return false;
+    struct DcGuard {
+      HDC dc;
+      ~DcGuard() { ReleaseDC(nullptr, dc); }
+    } dc_guard{hdc};
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(raw_w) * raw_h * 4, 0);
+    if (ii.hbmColor) {
+      BITMAPINFO bi{};
+      bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bi.bmiHeader.biWidth = raw_w;
+      bi.bmiHeader.biHeight = -raw_h;  // top-down
+      bi.bmiHeader.biPlanes = 1;
+      bi.bmiHeader.biBitCount = 32;
+      bi.bmiHeader.biCompression = BI_RGB;
+      std::vector<uint8_t> bgra(static_cast<size_t>(raw_w) * raw_h * 4, 0);
+      if (GetDIBits(hdc, ii.hbmColor, 0, raw_h, bgra.data(), &bi,
+                    DIB_RGB_COLORS) == 0) {
+        return false;
+      }
+      bool has_alpha = false;
+      for (size_t i = 3; i < bgra.size(); i += 4) {
+        if (bgra[i] != 0) {
+          has_alpha = true;
+          break;
+        }
+      }
+      std::vector<uint8_t> mask_bgra;
+      if (!has_alpha && ii.hbmMask) {
+        mask_bgra.resize(static_cast<size_t>(raw_w) * raw_h * 4, 0);
+        GetDIBits(hdc, ii.hbmMask, 0, raw_h, mask_bgra.data(), &bi,
+                  DIB_RGB_COLORS);
+      }
+      for (size_t p = 0; p < static_cast<size_t>(raw_w) * raw_h; ++p) {
+        const size_t i = p * 4;
+        rgba[i + 0] = bgra[i + 2];
+        rgba[i + 1] = bgra[i + 1];
+        rgba[i + 2] = bgra[i + 0];
+        if (has_alpha) {
+          rgba[i + 3] = bgra[i + 3];
+        } else if (!mask_bgra.empty()) {
+          rgba[i + 3] = (mask_bgra[i] == 0) ? 255 : 0;
+        } else {
+          rgba[i + 3] = 255;
+        }
+      }
+    } else if (ii.hbmMask) {
+      BITMAPINFO bi{};
+      bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      bi.bmiHeader.biWidth = raw_w;
+      bi.bmiHeader.biHeight = -(raw_h * 2);  // top-down AND + XOR
+      bi.bmiHeader.biPlanes = 1;
+      bi.bmiHeader.biBitCount = 32;
+      bi.bmiHeader.biCompression = BI_RGB;
+      std::vector<uint8_t> mask_bgra(static_cast<size_t>(raw_w) * raw_h * 2 * 4, 0);
+      if (GetDIBits(hdc, ii.hbmMask, 0, raw_h * 2, mask_bgra.data(), &bi,
+                    DIB_RGB_COLORS) == 0) {
+        return false;
+      }
+      const size_t plane_bytes = static_cast<size_t>(raw_w) * raw_h * 4;
+      for (size_t p = 0; p < static_cast<size_t>(raw_w) * raw_h; ++p) {
+        const size_t i = p * 4;
+        const bool and_bit = mask_bgra[i] != 0;
+        const bool xor_bit = mask_bgra[plane_bytes + i] != 0;
+        if (and_bit && !xor_bit) {
+          rgba[i + 3] = 0;
+        } else if (!and_bit && !xor_bit) {
+          rgba[i + 0] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0; rgba[i + 3] = 255;
+        } else if (!and_bit && xor_bit) {
+          rgba[i + 0] = 255; rgba[i + 1] = 255; rgba[i + 2] = 255; rgba[i + 3] = 255;
+        } else {
+          // Inverted monochrome cursor (e.g. I-beam): render dark crisp glyph.
+          rgba[i + 0] = 20; rgba[i + 1] = 20; rgba[i + 2] = 20; rgba[i + 3] = 255;
+        }
+      }
+    } else {
+      return false;
+    }
+
+    const float scale = QuerySystemDpiScale();
+    const uint16_t w16 = static_cast<uint16_t>(raw_w);
+    const uint16_t h16 = static_cast<uint16_t>(raw_h);
+    const int16_t hot_x = static_cast<int16_t>(std::clamp<int>(ii.xHotspot, 0, raw_w));
+    const int16_t hot_y = static_cast<int16_t>(std::clamp<int>(ii.yHotspot, 0, raw_h));
+    const uint64_t hash = HashCursorImage(w16, h16, hot_x, hot_y, scale,
+                                          rgba.data(), rgba.size());
+    if (hash == 0) return false;
+    std::string encoded = EncodeCursorRgbaRleBase64(rgba.data(),
+                                                    static_cast<size_t>(raw_w) * raw_h);
+    if (encoded.empty() || encoded.size() > kMaxCursorImageEncodedBytes) return false;
+
+    out->hash = hash;
+    out->width = w16;
+    out->height = h16;
+    out->hotspot_x = hot_x;
+    out->hotspot_y = hot_y;
+    out->scale = scale;
+    out->encoded_b64 = std::move(encoded);
+    return true;
+  }
+
+  void PopulateCursorBitmap(HCURSOR cursor, CursorState* state,
+                            std::string* encoded_image_b64) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(cursor);
+    auto it = bitmap_cache_.find(key);
+    if (it == bitmap_cache_.end()) {
+      CachedCursorBitmap entry{};
+      if (!ExtractHCursorBitmap(cursor, &entry)) return;
+      while (bitmap_cache_order_.size() >= kMaxBitmapCache) {
+        const uintptr_t oldest = bitmap_cache_order_.front();
+        bitmap_cache_order_.pop_front();
+        bitmap_cache_.erase(oldest);
+      }
+      bitmap_cache_order_.push_back(key);
+      it = bitmap_cache_.emplace(key, std::move(entry)).first;
+    }
+    state->image_hash = it->second.hash;
+    state->image_width = it->second.width;
+    state->image_height = it->second.height;
+    state->hotspot_x = it->second.hotspot_x;
+    state->hotspot_y = it->second.hotspot_y;
+    state->image_scale = it->second.scale;
+    if (encoded_image_b64) *encoded_image_b64 = it->second.encoded_b64;
+  }
 };
 
 }  // namespace crossdesk

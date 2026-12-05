@@ -20,6 +20,7 @@ PlatformMouseController::~PlatformMouseController() { Destroy(); }
 int PlatformMouseController::Init(std::vector<DisplayInfo> display_info_list) {
   std::lock_guard<std::mutex> lock(display_info_mutex_);
   display_info_list_ = display_info_list;
+  wheel_accumulator_.Reset();
 
   return 0;
 }
@@ -207,15 +208,10 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       const bool pixel_precise =
           remote_action.m.dx != 0 || remote_action.m.dy != 0;
       if (pixel_precise) {
-        constexpr double kWheelUnitsPerPixel = 120.0 / 60.0;
         const bool vertical =
             remote_action.m.flag == MouseFlag::wheel_vertical;
-        double& remainder =
-            vertical ? wheel_pixel_remainder_y_ : wheel_pixel_remainder_x_;
         const double px = vertical ? remote_action.m.dy : remote_action.m.dx;
-        remainder += px * kWheelUnitsPerPixel;
-        const int units = static_cast<int>(remainder);
-        remainder -= units;
+        const int units = wheel_accumulator_.Accumulate(vertical, px);
         if (units == 0) return 0;
         ip.mi.dwFlags =
             vertical ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;

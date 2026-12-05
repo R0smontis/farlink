@@ -53,6 +53,7 @@ private:
     bool has_sent = false;
     bool feedback_pending = false;
     std::chrono::steady_clock::time_point last_sent_time{};
+    std::unordered_set<uint64_t> sent_image_hashes;
   };
 
   void InitializeLogger();
@@ -146,6 +147,16 @@ private:
   void ResetSettingsUi(bool gallery_window = false);
   void RefreshPortablePreferences();
   void TransferPortablePreferences(bool importing, bool gallery_window);
+  void RestoreStreamWindowPreferences(StreamView& view);
+  void ApplyStreamWindowActualSize(StreamView& view, bool actual_size);
+#if defined(__APPLE__)
+  void HandleTrackpadControlPinch(StreamView& view, int phase,
+                                  double magnification_delta, float x, float y);
+  void HandleTrackpadControlSwipe(StreamView& view, int direction);
+  void SendSyntheticRemoteKey(RemoteSession& props, int key_value, bool down);
+  void SendSyntheticRemotePinchWheel(StreamView& view, float x, float y,
+                                     float pixel_delta);
+#endif
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
   bool SaveSettingsFromUi(bool gallery_window = false);
   // Overlay presets are isolated from the rest of the settings draft: these

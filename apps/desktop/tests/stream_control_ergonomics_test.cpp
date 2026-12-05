@@ -17,6 +17,7 @@
  */
 
 #include "features/settings/bitrate_cap_preset.h"
+#include "features/settings/video_quality_preset.h"
 #include "features/input/input_admission.h"
 #include "features/input/stream_hotkey_matcher.h"
 
@@ -40,7 +41,7 @@ void Expect(bool condition, const char* message) {
 }
 
 void TestBitrateCapPresets() {
-  // Default tiers: Auto (0), 原画 30M, 超清 14M, 高清 8M.
+  // Default tiers: 自动 (0), 高 30M, 中 14M, 低 8M (distinct from resolution names).
   Expect(BitrateCapPreset::BpsForIndex(0) == 0, "Auto preset must be 0 bps (no cap)");
   Expect(BitrateCapPreset::BpsForIndex(1) == 30'000'000, "index 1 must be 30 Mbps");
   Expect(BitrateCapPreset::BpsForIndex(2) == 14'000'000, "index 2 must be 14 Mbps");
@@ -109,6 +110,19 @@ void TestBitrateCapPresets() {
   Expect(BitrateCapPreset::EstimatedGbPerHour(100) > 44.99 &&
              BitrateCapPreset::EstimatedGbPerHour(100) < 45.01,
          "100 Mbps corresponds to 45.0 GB/hour");
+
+  // Default bitrate tier names must never collide with resolution preset labels.
+  const auto defaults = BitrateCapPreset::DefaultTiers();
+  for (const auto& tier : defaults) {
+    Expect(tier.name != "自动（原画）" && tier.name != "原画" &&
+               tier.name != "超清" && tier.name != "高清" &&
+               tier.name != "标清" && tier.name != "流畅",
+           "default bitrate tier names must not collide with resolution labels");
+  }
+  Expect(BitrateCapPreset::FormatTierLabel(defaults[0]) == "自动",
+         "default auto bitrate label must be 自动");
+  Expect(BitrateCapPreset::FormatTierLabel(defaults[1]) == "高 30M",
+         "30M bitrate tier label must be 高 30M");
 }
 
 // Feed one edge into the matcher and return the fired hotkey.
@@ -383,10 +397,103 @@ void TestFullChordSequence() {
          "a fresh chord cycle fires independently");
 }
 
+void TestVideoQualityPresetLadders() {
+  using crossdesk::ActiveDisplayResolution;
+  using crossdesk::BuildAvailableVideoQualityPresets;
+  using crossdesk::DisplayResolution;
+  using crossdesk::DisplayResolutionInfo;
+  using crossdesk::NormalizeVideoQualityPresetForSource;
+  using crossdesk::VideoQualityPreset;
+
+  // 1080P active display even when higher scaled modes exist in display.modes:
+  // must anchor to current (1080P), omit 2K and duplicate 1080P.
+  DisplayResolutionInfo host_1080p{};
+  host_1080p.current = {1920, 1080};
+  host_1080p.modes = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}};
+  const auto active_1080p = ActiveDisplayResolution(host_1080p, 3840, 2160);
+  Expect(active_1080p.width == 1920 && active_1080p.height == 1080,
+         "ActiveDisplayResolution must prefer display.current over higher modes");
+  const auto ladder_1080p = BuildAvailableVideoQualityPresets(host_1080p);
+  Expect(ladder_1080p.size() == 3, "1080P host must offer exactly 3 presets");
+  if (ladder_1080p.size() == 3) {
+    Expect(ladder_1080p[0].preset == VideoQualityPreset::kOriginal &&
+               ladder_1080p[0].label == "原画 (1080P)",
+           "1080P preset 0 must be 原画 (1080P)");
+    Expect(ladder_1080p[1].preset == VideoQualityPreset::kSd &&
+               ladder_1080p[1].label == "标清 (720P)",
+           "1080P preset 1 must be 标清 (720P)");
+    Expect(ladder_1080p[2].preset == VideoQualityPreset::kSmooth &&
+               ladder_1080p[2].label == "流畅 (480P)",
+           "1080P preset 2 must be 流畅 (480P)");
+  }
+
+  // 4K host: full 5-tier strictly descending ladder.
+  DisplayResolutionInfo host_4k{};
+  host_4k.current = {3840, 2160};
+  const auto ladder_4k = BuildAvailableVideoQualityPresets(host_4k);
+  Expect(ladder_4k.size() == 5, "4K host must offer all 5 presets");
+  if (ladder_4k.size() == 5) {
+    Expect(ladder_4k[0].label == "原画 (4K)" &&
+               ladder_4k[1].label == "超清 (2K)" &&
+               ladder_4k[2].label == "高清 (1080P)" &&
+               ladder_4k[3].label == "标清 (720P)" &&
+               ladder_4k[4].label == "流畅 (480P)",
+           "4K ladder must descend monotonically from 4K to 480P");
+  }
+
+  // 2K host: omits duplicate 2K, offers 4 strictly descending tiers.
+  DisplayResolutionInfo host_2k{};
+  host_2k.current = {2560, 1440};
+  const auto ladder_2k = BuildAvailableVideoQualityPresets(host_2k);
+  Expect(ladder_2k.size() == 4 && ladder_2k[0].label == "原画 (2K)" &&
+             ladder_2k[1].preset == VideoQualityPreset::kHd &&
+             ladder_2k[2].preset == VideoQualityPreset::kSd &&
+             ladder_2k[3].preset == VideoQualityPreset::kSmooth,
+         "2K host must offer 原画 (2K), 1080P, 720P, 480P without duplicating 2K");
+
+  // 720P host: offers 原画 (720P) and 流畅 (480P) only.
+  DisplayResolutionInfo host_720p{};
+  host_720p.current = {1280, 720};
+  const auto ladder_720p = BuildAvailableVideoQualityPresets(host_720p);
+  Expect(ladder_720p.size() == 2 && ladder_720p[0].label == "原画 (720P)" &&
+             ladder_720p[1].preset == VideoQualityPreset::kSmooth,
+         "720P host must offer 原画 (720P) and 流畅 (480P) only");
+
+  // 480P host: offers 原画 (480P) only.
+  DisplayResolutionInfo host_480p{};
+  host_480p.current = {854, 480};
+  const auto ladder_480p = BuildAvailableVideoQualityPresets(host_480p);
+  Expect(ladder_480p.size() == 1 && ladder_480p[0].label == "原画 (480P)",
+         "480P host must offer 原画 (480P) only");
+
+  // Fallback to live received video dimensions when display.current is absent.
+  DisplayResolutionInfo empty_display{};
+  const auto ladder_fallback = BuildAvailableVideoQualityPresets(empty_display, 1920, 1080);
+  Expect(ladder_fallback.size() == 3 && ladder_fallback[0].label == "原画 (1080P)",
+         "missing display.current must fall back to received video dimensions");
+
+  // Unknown resolution before connection: keep full 5-tier list with bare 原画.
+  const auto ladder_unknown = BuildAvailableVideoQualityPresets(empty_display, 0, 0);
+  Expect(ladder_unknown.size() == 5 && ladder_unknown[0].label == "原画",
+         "unknown resolution must fall back to bare 原画 + 4 downscale tiers");
+
+  // Saved preset normalization on smaller hosts.
+  Expect(NormalizeVideoQualityPresetForSource(VideoQualityPreset::kUltraHd, 1920, 1080) ==
+             VideoQualityPreset::kOriginal,
+         "2K preset must normalize to Original on a 1080P host");
+  Expect(NormalizeVideoQualityPresetForSource(VideoQualityPreset::kHd, 1920, 1080) ==
+             VideoQualityPreset::kOriginal,
+         "1080P preset must normalize to Original on a 1080P host");
+  Expect(NormalizeVideoQualityPresetForSource(VideoQualityPreset::kSd, 1920, 1080) ==
+             VideoQualityPreset::kSd,
+         "720P preset must remain 720P on a 1080P host");
+}
+
 }  // namespace
 
 int main() {
   TestBitrateCapPresets();
+  TestVideoQualityPresetLadders();
   TestHotkeyRecognition();
   TestWrongModifierRejection();
   TestRepeatSuppression();

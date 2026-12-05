@@ -86,6 +86,7 @@ void GuiRuntime::InitializeLan() {
       props->true_color_444_ = true_color;
       props->device_preference_key_ =
           nlohmann::json::array({"lan", session->target.device_id}).dump();
+      SeedSessionDevicePreferences(*props, props->wall_managed_.load());
       props->peer_events_ = events;
       props->local_id_ = session->local_id;
     }
@@ -212,13 +213,16 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     props->lan_endpoint_address_ = address;
     props->lan_endpoint_port_ = port;
     props->lan_device_id_ = std::string(saved_device_id);
+    if (!saved_device_id.empty()) {
+      props->device_preference_key_ =
+          nlohmann::json::array({"lan", saved_device_id}).dump();
+    }
     props->InitSessionObservability(session->key);
     props->connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionConnecting;
     props->connection_auth_.Complete();
-    {
-      // Seed the requested capture tier from the controller-side preference;
-      // capability and display clamps are applied downstream, so the effective
-      // starting rate is min(preference, capability, display).
+    if (!props->device_preference_key_.empty()) {
+      SeedSessionDevicePreferences(*props, props->wall_managed_.load());
+    } else {
       std::lock_guard settings_lock(props->video_settings_mutex_);
       const int preferred = config_center_->GetVideoFrameRatePreference();
       const uint8_t adaptive_wire =

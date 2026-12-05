@@ -14,6 +14,7 @@
 
 #include <remote_cursor_shape.h>
 #include <display_resolution.h>
+#include <cursor_image_codec.h>
 #include <video_frame_rate.h>
 
 namespace crossdesk {
@@ -166,6 +167,14 @@ struct CursorState {
   // embedded pointer from a hidden pointer and an unavailable sample.
   CursorRenderMode render_mode;
   CursorHiddenReason hidden_reason;
+  // Optional host cursor bitmap identity & metrics for pixel-accurate remote
+  // cursor synchronization. Zero image_hash means semantic |shape| only.
+  uint64_t image_hash;
+  uint16_t image_width;
+  uint16_t image_height;
+  int16_t hotspot_x;
+  int16_t hotspot_y;
+  float image_scale;
 };
 
 enum class HostPlatform { Unknown, Windows, MacOS, Linux, IOS, Android, HarmonyOS };
@@ -236,6 +245,9 @@ struct HostInfo {
   // cursor_mode_request to a peer that does not advertise it; legacy peers
   // drop the unknown control type harmlessly.
   bool supports_cursor_modes;
+  // Optional capability; when true, peer can accept/emit CursorState RGBA
+  // bitmap payloads (RLE+Base64) cached by image_hash.
+  bool supports_cursor_image;
 };
 
 struct ServiceStatus {
@@ -322,6 +334,9 @@ struct RemoteAction {
   // Only meaningful for cursor_mode_state: whether the host's captured video
   // currently embeds the cursor for every viewer of this shared capture.
   bool cursor_embedded = false;
+  // Optional RLE+Base64 RGBA cursor bitmap for cursor_state when cs.image_hash
+  // is non-zero and the receiver has not yet cached that hash.
+  std::string cursor_image_rgba_rle_b64;
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

@@ -1963,7 +1963,16 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     // The default of three lets a slow GPU frame sit an extra display interval
     // before it reaches the screen, which is pure added latency for live video.
     impl_->metal_layer.maximumDrawableCount = 2;
-    impl_->metal_layer.displaySyncEnabled = YES;
+    // Windowed CAMetalLayer on macOS is always composited by WindowServer (no
+    // tearing). Keeping displaySyncEnabled=NO avoids stalling commit/present
+    // across an extra compositor interval; FARLINK_METAL_DISPLAY_SYNC=1
+    // restores VSync-coupled presentation for A/B testing.
+    const char* display_sync_env = std::getenv("FARLINK_METAL_DISPLAY_SYNC");
+    impl_->metal_layer.displaySyncEnabled =
+        (display_sync_env && display_sync_env[0] != '\0' &&
+         std::strcmp(display_sync_env, "0") != 0)
+            ? YES
+            : NO;
     // CAMetalLayer defaults to NO for a standalone sublayer, but the
     // display-link cadence contract depends on it: commits must reach the
     // compositor at the next VBlank instead of waiting for a CATransaction

@@ -22,8 +22,10 @@ CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
 CursorStateProvider::~CursorStateProvider() = default;
 
 bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
-                                 int preferred_display, CursorState* state) {
+                                 int preferred_display, CursorState* state,
+                                 std::string* encoded_image_b64) {
   if (!state) return false;
+  if (encoded_image_b64) encoded_image_b64->clear();
 
   SecureDesktopCursorSnapshot secure_cursor{};
   if (SharedSecureDesktopCursorState().Get(&secure_cursor)) {
@@ -57,7 +59,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   const bool embedded = SharedCapturedCursorState().IsEmbedded(cursor_monitor) ||
       ((info.flags & CURSOR_SHOWING) != 0 &&
        !SharedDxgiCursorState().ShouldDrawCursor(true, cursor_monitor));
-  impl_->cursor.Sample(info, embedded, state);
+  impl_->cursor.Sample(info, embedded, state, encoded_image_b64);
   return true;
 }
 
@@ -104,8 +106,10 @@ CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
 CursorStateProvider::~CursorStateProvider() = default;
 
 bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
-                                 int preferred_display, CursorState* state) {
+                                 int preferred_display, CursorState* state,
+                                 std::string* encoded_image_b64) {
   if (!state || !impl_) return false;
+  if (encoded_image_b64) encoded_image_b64->clear();
   *state = {};
   ResetCursorPosition(state);
 

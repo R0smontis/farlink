@@ -16,6 +16,7 @@
 
 #include "device_controller.h"
 #include "display_info.h"
+#include "features/input/trackpad_scroll_policy.h"
 
 namespace crossdesk {
 
@@ -50,8 +51,7 @@ class PlatformMouseController final : public MouseController {
   // per axis. Windows mouseData is a whole WHEEL_DELTA-unit integer, so the
   // fractional part of the pixel-to-unit conversion accumulates here and
   // small continuous trackpad gestures are never dropped.
-  double wheel_pixel_remainder_x_ = 0;
-  double wheel_pixel_remainder_y_ = 0;
+  WindowsPixelWheelAccumulator wheel_accumulator_;
 
   static constexpr std::chrono::milliseconds kRelativeAnchorMaxAge{500};
   bool relative_anchor_valid_ = false;
