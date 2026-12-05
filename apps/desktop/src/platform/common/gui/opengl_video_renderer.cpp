@@ -292,6 +292,36 @@ void RestoreVertexAttrib(const OpenGlFunctions &gl, GLuint index,
   }
 }
 
+void RecordReplacedStage(const VideoLatencyFrame &timing,
+                         VideoLatencyFrame::Clock::time_point now) {
+  if (!timing.stats) {
+    return;
+  }
+  timing.stats->MutableRenderStages().replaced.fetch_add(
+      1, std::memory_order_relaxed);
+  timing.MarkStage(VideoFrameStage::replaced, now);
+}
+
+void RecordBusyStage(const VideoLatencyFrame &timing,
+                     VideoLatencyFrame::Clock::time_point now) {
+  if (!timing.stats) {
+    return;
+  }
+  timing.stats->MutableRenderStages().busy_drop.fetch_add(
+      1, std::memory_order_relaxed);
+  timing.MarkStage(VideoFrameStage::busy, now);
+}
+
+void RecordAcceptedStage(const VideoLatencyFrame &timing,
+                         VideoLatencyFrame::Clock::time_point now) {
+  if (!timing.stats) {
+    return;
+  }
+  timing.stats->MutableRenderStages().submitted.fetch_add(
+      1, std::memory_order_relaxed);
+  timing.MarkStage(VideoFrameStage::accepted, now);
+}
+
 } // namespace
 
 struct OpenGlVideoRenderer::Impl {
@@ -316,11 +346,12 @@ struct OpenGlVideoRenderer::Impl {
   GLint source_size_location = -1;
   GLint filter_direction_location = -1;
   GLint packed_video_location = -1;
-  GLuint scale_framebuffer = 0;
+  std::array<GLuint, 2> scale_framebuffers{};
   std::array<GLuint, 2> scale_textures{};
   std::array<std::pair<int, int>, 2> scale_sizes{};
   uint64_t scaled_sequence = 0;
   bool scaling_available = false;
+  bool scale_verified = false;
   GLenum framebuffer_target = GL_FRAMEBUFFER;
   GLenum framebuffer_binding = GL_FRAMEBUFFER_BINDING;
   std::array<int, 4> logged_render_size{};
@@ -571,15 +602,23 @@ struct OpenGlVideoRenderer::Impl {
   }
 
   bool PrepareScaleTarget(size_t index, int width, int height) {
-    gl.active_texture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, scale_textures[index]);
-    if (scale_sizes[index] != std::pair{width, height}) {
+    gl.bind_framebuffer(framebuffer_target, scale_framebuffers[index]);
+    const bool resized = scale_sizes[index] != std::pair{width, height};
+    if (!resized && scale_verified) {
+      return true;
+    }
+    if (resized) {
+      scale_verified = false;
+      while (glGetError() != GL_NO_ERROR) {
+      }
+      gl.active_texture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, scale_textures[index]);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
                    GL_UNSIGNED_BYTE, nullptr);
+      gl.framebuffer_texture_2d(framebuffer_target, GL_COLOR_ATTACHMENT0,
+                                GL_TEXTURE_2D, scale_textures[index], 0);
       scale_sizes[index] = {width, height};
     }
-    gl.framebuffer_texture_2d(framebuffer_target, GL_COLOR_ATTACHMENT0,
-                              GL_TEXTURE_2D, scale_textures[index], 0);
     return gl.check_framebuffer_status(framebuffer_target) ==
                GL_FRAMEBUFFER_COMPLETE &&
            glGetError() == GL_NO_ERROR;
@@ -597,8 +636,9 @@ struct OpenGlVideoRenderer::Impl {
 
     GLint previous_framebuffer = 0;
     glGetIntegerv(framebuffer_binding, &previous_framebuffer);
-    if (scale_framebuffer == 0) {
-      gl.gen_framebuffers(1, &scale_framebuffer);
+    if (scale_framebuffers[0] == 0) {
+      gl.gen_framebuffers(static_cast<GLsizei>(scale_framebuffers.size()),
+                          scale_framebuffers.data());
       glGenTextures(static_cast<GLsizei>(scale_textures.size()),
                       scale_textures.data());
       gl.active_texture(GL_TEXTURE0);
@@ -609,15 +649,15 @@ struct OpenGlVideoRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
       }
+      scale_verified = false;
     }
     // A CUDA upload may have left its PBO bound: nullptr below allocates empty
     // render targets and must never be interpreted as a PBO byte offset.
     if (pixel_unpack_buffer_available) {
       gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
     }
-    gl.bind_framebuffer(framebuffer_target, scale_framebuffer);
-    bool success = scale_framebuffer != 0 && scale_textures[0] != 0 &&
-                   scale_textures[1] != 0;
+    bool success = scale_framebuffers[0] != 0 && scale_framebuffers[1] != 0 &&
+                   scale_textures[0] != 0 && scale_textures[1] != 0;
     bool packed = false;
     while (success && (width != output_width || height != output_height)) {
       // Bound shader work without truncating the filter for very small windows.
@@ -636,7 +676,9 @@ struct OpenGlVideoRenderer::Impl {
       DrawVideo(scale_textures[0], uv, next_width, height, next_width,
                 next_height, 0, 0, next_width, next_height, 0, true, true,
                 0.0f, 1.0f);
-      success = glGetError() == GL_NO_ERROR;
+      if (!scale_verified) {
+        success = glGetError() == GL_NO_ERROR;
+      }
       y = scale_textures[1];
       width = next_width;
       height = next_height;
@@ -646,11 +688,13 @@ struct OpenGlVideoRenderer::Impl {
                          static_cast<GLuint>(previous_framebuffer));
     if (!success) {
       scaling_available = false;
+      scale_verified = false;
       while (glGetError() != GL_NO_ERROR) {
       }
       LOG_WARN("OpenGL video downsampling unavailable; using linear sampling");
       return false;
     }
+    scale_verified = true;
     scaled_sequence = uploaded_sequence;
     return true;
   }
@@ -673,11 +717,12 @@ struct OpenGlVideoRenderer::Impl {
     source_size_location = -1;
     filter_direction_location = -1;
     packed_video_location = -1;
-    scale_framebuffer = 0;
+    scale_framebuffers = {};
     scale_textures = {};
     scale_sizes = {};
     scaled_sequence = 0;
     scaling_available = false;
+    scale_verified = false;
     logged_render_size = {};
     texture_width = 0;
     texture_height = 0;
@@ -687,6 +732,7 @@ struct OpenGlVideoRenderer::Impl {
     draw_verified = false;
     uploaded_stream.clear();
     uploaded_sequence = 0;
+    uploaded_timing = {};
 #if CROSSDESK_OPENGL_CUDA_INTEROP
     displayed_cuda_upload_slot = kCudaUploadSlotCount;
 #endif
@@ -1002,8 +1048,10 @@ void main() {
 
 void OpenGlVideoRenderer::Teardown() {
   impl_->ready.store(false, std::memory_order_release);
-  if (impl_->scale_framebuffer != 0) {
-    impl_->gl.delete_framebuffers(1, &impl_->scale_framebuffer);
+  if (impl_->scale_framebuffers[0] != 0 || impl_->scale_framebuffers[1] != 0) {
+    impl_->gl.delete_framebuffers(
+        static_cast<GLsizei>(impl_->scale_framebuffers.size()),
+        impl_->scale_framebuffers.data());
   }
   glDeleteTextures(static_cast<GLsizei>(impl_->scale_textures.size()),
                     impl_->scale_textures.data());
@@ -1027,6 +1075,7 @@ void OpenGlVideoRenderer::Teardown() {
     std::lock_guard lock(impl_->frames->mutex);
     for (auto &slot : impl_->frames->slots) {
       slot.native_frame.Reset();
+      slot.timing = {};
       slot.valid = false;
       slot.use = SlotUse::available;
     }
@@ -1052,6 +1101,7 @@ bool OpenGlVideoRenderer::SetSelectedStream(std::string remote_id) {
       slot.use = SlotUse::available;
       slot.valid = false;
       slot.native_frame.Reset();
+      slot.timing = {};
     }
   }
   return true;
@@ -1065,6 +1115,7 @@ void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
       slot.use = SlotUse::available;
       slot.remote_id.clear();
       slot.native_frame.Reset();
+      slot.timing = {};
     }
   }
   if (impl_->frames->selected_stream == remote_id) {
@@ -1102,61 +1153,75 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   }
 
   auto &frames = *impl_->frames;
-  std::lock_guard lock(frames.mutex);
-  if (!IsReady()) {
-    return SubmitResult::failed;
-  }
-  if (frames.selected_stream != remote_id) {
-    return SubmitResult::not_selected;
-  }
+  VideoLatencyFrame replaced_timing;
+  SubmitResult result = SubmitResult::submitted;
+  {
+    std::lock_guard lock(frames.mutex);
+    if (!IsReady()) {
+      return SubmitResult::failed;
+    }
+    if (frames.selected_stream != remote_id) {
+      return SubmitResult::not_selected;
+    }
 
-  FrameSlot *target = nullptr;
-  if (replace_pending) {
-    for (auto &slot : frames.slots) {
-      if (slot.use == SlotUse::pending) {
-        target = &slot;
-        break;
+    FrameSlot *target = nullptr;
+    if (replace_pending) {
+      for (auto &slot : frames.slots) {
+        if (slot.use == SlotUse::pending) {
+          target = &slot;
+          break;
+        }
+      }
+    } else {
+      for (const auto &slot : frames.slots) {
+        if (slot.valid && slot.remote_id == remote_id &&
+            (slot.use == SlotUse::pending || slot.use == SlotUse::uploading)) {
+          return SubmitResult::dropped;
+        }
       }
     }
-  } else {
-    for (const auto &slot : frames.slots) {
-      if (slot.valid && slot.remote_id == remote_id &&
-          (slot.use == SlotUse::pending || slot.use == SlotUse::uploading)) {
-        return SubmitResult::dropped;
+    if (target == nullptr) {
+      uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
+      for (auto &slot : frames.slots) {
+        if (slot.use != SlotUse::available) {
+          continue;
+        }
+        if (!slot.valid) {
+          target = &slot;
+          break;
+        }
+        if (slot.sequence < oldest_sequence) {
+          oldest_sequence = slot.sequence;
+          target = &slot;
+        }
       }
     }
-  }
-  if (target == nullptr) {
-    uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
-    for (auto &slot : frames.slots) {
-      if (slot.use != SlotUse::available) {
-        continue;
+    if (target == nullptr) {
+      result = SubmitResult::dropped;
+    } else {
+      if (target->use == SlotUse::pending) {
+        replaced_timing = std::move(target->timing);
       }
-      if (!slot.valid) {
-        target = &slot;
-        break;
-      }
-      if (slot.sequence < oldest_sequence) {
-        oldest_sequence = slot.sequence;
-        target = &slot;
-      }
+      target->bytes.resize(required_size);
+      std::memcpy(target->bytes.data(), data, required_size);
+      target->native_frame.Reset();
+      target->width = width;
+      target->height = height;
+      target->remote_id.assign(remote_id);
+      target->sequence = frames.next_sequence++;
+      target->timing = timing;
+      target->use = SlotUse::pending;
+      target->valid = true;
     }
   }
-  if (target == nullptr) {
-    return SubmitResult::dropped;
+  const auto now = VideoLatencyFrame::Clock::now();
+  if (result == SubmitResult::dropped) {
+    RecordBusyStage(timing, now);
+    return result;
   }
-
-  target->bytes.resize(required_size);
-  std::memcpy(target->bytes.data(), data, required_size);
-  target->native_frame.Reset();
-  target->width = width;
-  target->height = height;
-  target->remote_id.assign(remote_id);
-  target->sequence = frames.next_sequence++;
-  target->timing = timing;
-  target->use = SlotUse::pending;
-  target->valid = true;
-  return SubmitResult::submitted;
+  RecordReplacedStage(replaced_timing, now);
+  RecordAcceptedStage(timing, now);
+  return result;
 }
 
 OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
@@ -1171,72 +1236,104 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
   }
 
   auto &frames = *impl_->frames;
-  std::lock_guard lock(frames.mutex);
-  if (!IsReady()) {
-    return SubmitResult::failed;
-  }
-  if (frames.selected_stream != remote_id) {
-    return SubmitResult::not_selected;
-  }
-
-  // Latest-frame-only queue: replacing an unconsumed decoded frame bounds
-  // latency without dropping compressed delta frames before decode.
-  FrameSlot *target = nullptr;
-  for (auto &slot : frames.slots) {
-    if (slot.use == SlotUse::pending) {
-      target = &slot;
-      break;
+  VideoLatencyFrame replaced_timing;
+  SubmitResult result = SubmitResult::submitted;
+  {
+    std::lock_guard lock(frames.mutex);
+    if (!IsReady()) {
+      return SubmitResult::failed;
     }
-  }
-  if (!target) {
-    uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
+    if (frames.selected_stream != remote_id) {
+      return SubmitResult::not_selected;
+    }
+
+    // Latest-frame-only queue: replacing an unconsumed decoded frame bounds
+    // latency without dropping compressed delta frames before decode.
+    FrameSlot *target = nullptr;
     for (auto &slot : frames.slots) {
-      if (slot.use != SlotUse::available) {
-        continue;
-      }
-      if (!slot.valid) {
+      if (slot.use == SlotUse::pending) {
         target = &slot;
         break;
       }
-      if (slot.sequence < oldest_sequence) {
-        oldest_sequence = slot.sequence;
-        target = &slot;
+    }
+    if (!target) {
+      uint64_t oldest_sequence = std::numeric_limits<uint64_t>::max();
+      for (auto &slot : frames.slots) {
+        if (slot.use != SlotUse::available) {
+          continue;
+        }
+        if (!slot.valid) {
+          target = &slot;
+          break;
+        }
+        if (slot.sequence < oldest_sequence) {
+          oldest_sequence = slot.sequence;
+          target = &slot;
+        }
+      }
+    }
+    if (!target) {
+      result = SubmitResult::dropped;
+    } else {
+      if (target->use == SlotUse::pending) {
+        replaced_timing = std::move(target->timing);
+        target->timing = {};
+      }
+#if CROSSDESK_OPENGL_CUDA_INTEROP
+      if (native->type == MiniRtcNativeVideoFrameCudaNv12 &&
+          impl_->cuda_cpu_fallback.load(std::memory_order_acquire)) {
+        const size_t required_size =
+            static_cast<size_t>(native->width) * native->height * 3U / 2U;
+        target->bytes.resize(required_size);
+        if (native->copy_to_nv12(native->owner, target->bytes.data(),
+                                 target->bytes.size()) != 0) {
+          target->bytes.clear();
+          target->native_frame.Reset();
+          target->timing = {};
+          target->valid = false;
+          target->use = SlotUse::available;
+          result = SubmitResult::failed;
+        } else {
+          target->native_frame.Reset();
+        }
+      } else
+#endif
+      {
+        target->bytes.clear();
+        target->native_frame = NativeVideoFrameRef(native);
+      }
+      if (result == SubmitResult::submitted) {
+        target->width = static_cast<int>(native->width);
+        target->height = static_cast<int>(native->height);
+        target->remote_id.assign(remote_id);
+        target->sequence = frames.next_sequence++;
+        target->timing = timing;
+        target->use = SlotUse::pending;
+        target->valid = true;
       }
     }
   }
-  if (!target) {
-    return SubmitResult::dropped;
+  const auto now = VideoLatencyFrame::Clock::now();
+  RecordReplacedStage(replaced_timing, now);
+  if (result == SubmitResult::dropped) {
+    RecordBusyStage(timing, now);
+  } else if (result == SubmitResult::submitted) {
+    RecordAcceptedStage(timing, now);
   }
+  return result;
+}
 
-#if CROSSDESK_OPENGL_CUDA_INTEROP
-  if (native->type == MiniRtcNativeVideoFrameCudaNv12 &&
-      impl_->cuda_cpu_fallback.load(std::memory_order_acquire)) {
-    const size_t required_size =
-        static_cast<size_t>(native->width) * native->height * 3U / 2U;
-    target->bytes.resize(required_size);
-    if (native->copy_to_nv12(native->owner, target->bytes.data(),
-                             target->bytes.size()) != 0) {
-      target->bytes.clear();
-      target->native_frame.Reset();
-      target->valid = false;
-      target->use = SlotUse::available;
-      return SubmitResult::failed;
+uint64_t OpenGlVideoRenderer::PendingFrameSequence(
+    std::string_view remote_id) const {
+  std::lock_guard lock(impl_->frames->mutex);
+  uint64_t newest = 0;
+  for (const auto &slot : impl_->frames->slots) {
+    if (slot.valid && slot.use == SlotUse::pending &&
+        slot.remote_id == remote_id && slot.sequence > newest) {
+      newest = slot.sequence;
     }
-    target->native_frame.Reset();
-  } else
-#endif
-  {
-    target->bytes.clear();
-    target->native_frame = NativeVideoFrameRef(native);
   }
-  target->width = static_cast<int>(native->width);
-  target->height = static_cast<int>(native->height);
-  target->remote_id.assign(remote_id);
-  target->sequence = frames.next_sequence++;
-  target->timing = timing;
-  target->use = SlotUse::pending;
-  target->valid = true;
-  return SubmitResult::submitted;
+  return newest;
 }
 
 OpenGlVideoRenderer::RenderOutcome
@@ -1259,6 +1356,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   const unsigned char *uv_data = nullptr;
   NativeVideoFrameRef active_native_frame;
   VideoLatencyFrame timing;
+  std::array<VideoLatencyFrame, kFrameSlotCount> replaced_timings{};
+  size_t replaced_count = 0;
   {
     std::lock_guard lock(impl_->frames->mutex);
     for (size_t index = 0; index < impl_->frames->slots.size(); ++index) {
@@ -1276,7 +1375,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       source_width = selected.width;
       source_height = selected.height;
       active_native_frame = selected.native_frame;
-      timing = selected.timing;
+      timing = std::move(selected.timing);
+      selected.timing = {};
       if (!selected.bytes.empty()) {
         const size_t y_size = static_cast<size_t>(source_width) * source_height;
         y_data = selected.bytes.data();
@@ -1286,11 +1386,21 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         auto &slot = impl_->frames->slots[index];
         if (index != slot_index && slot.use == SlotUse::pending &&
             slot.remote_id == remote_id) {
+          if (slot.timing.stats && replaced_count < replaced_timings.size()) {
+            replaced_timings[replaced_count++] = std::move(slot.timing);
+          }
+          slot.timing = {};
           slot.use = SlotUse::available;
           slot.valid = false;
           slot.native_frame.Reset();
         }
       }
+    }
+  }
+  if (replaced_count > 0) {
+    const auto now = VideoLatencyFrame::Clock::now();
+    for (size_t index = 0; index < replaced_count; ++index) {
+      RecordReplacedStage(replaced_timings[index], now);
     }
   }
 
@@ -1520,6 +1630,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         }
 #endif
       } else {
+        impl_->uploaded_timing = {};
         LOG_WARN("OpenGL NV12 texture upload failed, error={}", upload_error);
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         if (use_pixel_unpack_buffer) {
@@ -1648,8 +1759,15 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   }
 #endif
   const GLenum draw_error = check_draw_errors ? glGetError() : GL_NO_ERROR;
-  if (has_video && draw_error == GL_NO_ERROR)
-    impl_->uploaded_timing.MarkSubmitted();
+  if (has_video && draw_error == GL_NO_ERROR && impl_->uploaded_timing.stats) {
+    const VideoLatencyFrame submitted_timing = std::move(impl_->uploaded_timing);
+    impl_->uploaded_timing = {};
+    const auto committed_at = VideoLatencyFrame::Clock::now();
+    submitted_timing.stats->MutableRenderStages().commits.fetch_add(
+        1, std::memory_order_relaxed);
+    submitted_timing.MarkStage(VideoFrameStage::committed, committed_at);
+    submitted_timing.MarkSubmitted(committed_at);
+  }
   RenderOutcome outcome{
       !upload_succeeded || draw_error != GL_NO_ERROR
           ? RenderResult::failed

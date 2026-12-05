@@ -386,12 +386,12 @@ class VideoLatencyStats
       for (size_t i = 0; i < size_; ++i) {
         auto& slot = ring_[(head_ + i) % kCapacity];
         if (slot.frame_id != frame_id) continue;
-        if (!estimated || slot.estimated) {
-          // Upgrade in place: prefer the true endpoint, keep the first value
-          // when the new sample is not strictly better information.
-          if (!slot.estimated && estimated) return;
+        // Upgrade in place only when a true presentation replaces an earlier
+        // estimate. Redraws and duplicate completions keep the first sample so
+        // static UI repaints cannot inflate render latency.
+        if (slot.estimated && !estimated) {
           slot.ms = ms;
-          slot.estimated = estimated;
+          slot.estimated = false;
         }
         return;
       }

@@ -228,7 +228,10 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
             glPixelStorei(GL_UNPACK_ALIGNMENT, previous_unpack_alignment);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
             gl_pending_dirty = false;
-            gl_pending_timing.MarkSubmitted();
+            const VideoLatencyFrame submitted_timing =
+                std::move(gl_pending_timing);
+            gl_pending_timing = {};
+            submitted_timing.MarkSubmitted();
             return;
           }
 
@@ -245,6 +248,7 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
             gl_image_size = {};
             gl_pending_size = {};
             gl_pending_dirty = false;
+            gl_pending_timing = {};
             gl_pending_frame.clear();
             gl_last_outcome = {};
           }
@@ -459,10 +463,16 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
       result.height = outcome.height;
       result.new_frame = impl_->MarkPresented(outcome.sequence);
     }
-    // A rendering acknowledgement also schedules Present(). Do not draw the
-    // same video again solely to acknowledge it, especially for low-FPS peers.
-    if (needs_redraw || impl_->gl_requested_sequence != frame.sequence) {
-      impl_->gl_requested_sequence = frame.sequence;
+    const uint64_t pending_sequence =
+        opengl_renderer->PendingFrameSequence(impl_->remote_id);
+    // A rendering acknowledgement also schedules Present(). Only request a
+    // redraw when native state changed or an unrendered frame is still
+    // pending in the OpenGL queue; if BeforeRendering already consumed the
+    // latest frame, avoid scheduling a duplicate full-window repaint.
+    if (needs_redraw ||
+        (pending_sequence != 0 &&
+         impl_->gl_requested_sequence != pending_sequence)) {
+      impl_->gl_requested_sequence = pending_sequence;
       (*impl_->stream)->window().request_redraw();
     }
     return result;

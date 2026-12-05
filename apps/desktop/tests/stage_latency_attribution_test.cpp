@@ -154,6 +154,37 @@ void TestRenderWindowStats() {
   ExpectNear(snap.render.mean_ms, 4.5, 1e-9, "true endpoint replaces estimate");
 }
 
+void TestRenderWindowDuplicateRedrawsKeepFirstSample() {
+  auto stats = std::make_shared<VideoLatencyStats>();
+  // Static UI repaints on OpenGL previously re-submitted the same frame id
+  // with estimated=true seconds later, overwriting the original render time.
+  auto frame = stats->FrameWithDecode(0, -1, 2.0, At(100.0));
+  stats->Record(frame, At(103.5), true);      // initial submission: 3.5 ms
+  stats->Record(frame, At(90100.0), true);    // static redraw 90 s later
+  auto snap = stats->TakeStageSnapshot();
+  Expect(snap.render.samples == 1, "duplicate estimate does not double-count");
+  ExpectNear(snap.render.mean_ms, 3.5, 1e-9,
+             "duplicate estimate preserves first submission latency");
+  ExpectNear(snap.render.max_ms, 3.5, 1e-9,
+             "duplicate estimate cannot inflate render max");
+
+  // A true presentation still upgrades the earlier estimate in place.
+  stats->Record(frame, At(107.0), false);
+  snap = stats->TakeStageSnapshot();
+  Expect(snap.render.samples == 1, "upgrade after duplicate estimate stays single");
+  ExpectNear(snap.render.mean_ms, 7.0, 1e-9,
+             "true presentation replaces retained initial estimate");
+
+  // Subsequent true or estimated duplicates must keep the first true endpoint.
+  stats->Record(frame, At(500.0), false);
+  stats->Record(frame, At(600.0), true);
+  snap = stats->TakeStageSnapshot();
+  ExpectNear(snap.render.mean_ms, 7.0, 1e-9,
+             "duplicate presentation preserves first true latency");
+  ExpectNear(snap.render.max_ms, 7.0, 1e-9,
+             "late duplicate cannot inflate true render max");
+}
+
 void TestRenderWindowResetIsolation() {
   auto stats = std::make_shared<VideoLatencyStats>();
   DriveFrame(stats, 0, -1, 3.0, 100.0, 106.0);
@@ -248,6 +279,7 @@ int main() {
   TestDecodeWindowInvalidInput();
   TestDecodeWindowEviction();
   TestRenderWindowStats();
+  TestRenderWindowDuplicateRedrawsKeepFirstSample();
   TestRenderWindowResetIsolation();
   TestClassifyBottleneck();
   TestPlayoutWaitSeparation();

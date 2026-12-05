@@ -1145,6 +1145,8 @@ struct GuiApplication::StreamView {
   int chrome_attempts = 30;
 #endif
   bool was_visible = false;
+  int presented_video_width = 0;
+  int presented_video_height = 0;
   std::chrono::steady_clock::time_point last_stats_ui_sync{};
   bool last_stats_visible = false;
   bool last_overlay_enabled = false;
@@ -6082,7 +6084,13 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   ui::UpdateModelRows(*view.stats_model, std::move(stats_rows));
   {
     std::lock_guard lock(props->video_frame_mutex_);
-    stream->set_stats_resolution(UiText(FormatResolution(props->video_width_, props->video_height_)));
+    if (props->video_width_ != view.presented_video_width ||
+        props->video_height_ != view.presented_video_height) {
+      stream->set_stats_resolution(
+          UiText(FormatResolution(props->video_width_, props->video_height_)));
+      view.presented_video_width = 0;
+      view.presented_video_height = 0;
+    }
   }
   const auto mode = props->traversal_mode_.load();
   const bool direct = mode == MiniRtcTraversalP2P &&
@@ -6368,7 +6376,11 @@ void GuiApplication::SyncStreamVideoFrame(
   }
 
   const auto result = view.presenter.Present(frame);
-  if (result.width > 0 && result.height > 0) {
+  if (result.width > 0 && result.height > 0 &&
+      (result.width != view.presented_video_width ||
+       result.height != view.presented_video_height)) {
+    view.presented_video_width = result.width;
+    view.presented_video_height = result.height;
     view.window->set_frame_aspect(static_cast<float>(result.width) / result.height);
     view.window
         ->set_stats_resolution(UiText(FormatResolution(result.width, result.height)));

@@ -55,6 +55,10 @@ public:
                              int target_height, int top_inset_pixels,
                              int corner_radius_pixels, float zoom, int pan_x, int pan_y);
 
+  // Returns the newest pending frame sequence queued for remote_id, or 0 when
+  // no unrendered frame awaits BeforeRendering.
+  uint64_t PendingFrameSequence(std::string_view remote_id) const;
+
   // Used during disconnect cleanup so thumbnail generation does not require a
   // second per-frame CPU copy during normal playback.
   bool CopyLatestNv12(std::string_view remote_id,
