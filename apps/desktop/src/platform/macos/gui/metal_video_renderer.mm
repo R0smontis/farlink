@@ -1171,6 +1171,43 @@ bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
 // app runs instead of a copy.
 }  // namespace
 
+MetalPendingSelection SelectMetalPendingFrame(
+    const MetalPendingFrameCandidate* candidates, size_t count,
+    double drawable_wait_ms, bool prebound_drawable) {
+  // Tightly paired decode bursts (e.g. two 60 fps frames arriving within a few
+  // milliseconds while the drawable pool is idle) present in order so neither
+  // frame is dropped needlessly. When the compositor already backpressured
+  // nextDrawable (>= 2 ms), when presenting on a VBlank-paced prebound
+  // drawable, or when the older frame has already waited past 5 ms (below one
+  // 120 Hz interval), jump straight to the newest frame and drop the stale one
+  // so 120 fps streams cannot phase-lock one full frame behind.
+  constexpr double kMaxPendingAgeMs = 5.0;
+  constexpr double kBackpressureDrawableWaitMs = 2.0;
+  MetalPendingSelection result;
+  if (!candidates || count == 0) return result;
+  size_t oldest = 0;
+  size_t newest = 0;
+  for (size_t i = 1; i < count; ++i) {
+    if (candidates[i].sequence < candidates[oldest].sequence) oldest = i;
+    if (candidates[i].sequence > candidates[newest].sequence) newest = i;
+  }
+  if (oldest == newest) {
+    result.selected_slot = candidates[oldest].slot_index;
+    return result;
+  }
+  const bool prefer_newest =
+      prebound_drawable ||
+      drawable_wait_ms >= kBackpressureDrawableWaitMs ||
+      candidates[oldest].age_ms > kMaxPendingAgeMs;
+  if (prefer_newest) {
+    result.selected_slot = candidates[newest].slot_index;
+    result.replaced_slot = candidates[oldest].slot_index;
+  } else {
+    result.selected_slot = candidates[oldest].slot_index;
+  }
+  return result;
+}
+
 struct MacMetalVideoRenderer::Impl {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> command_queue = nil;
@@ -2386,37 +2423,38 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
     bool matching_frame_in_flight = false;
     uint64_t content_generation = 0;
     bool redraw_cached_frame = false;
-    // Absorb tightly paired decode completions without letting the older
-    // frame wait a full 60 Hz interval when newer content is ready.
+    // Absorb tightly paired decode completions when the drawable pool is idle,
+    // without phase-locking one frame behind under 120 Hz/compositor
+    // backpressure or VBlank-paced prebound presentation.
     size_t stale_index = kFrameSlotCount;
-    const auto select_frame = [&] {
-      constexpr auto kMaxPendingAge = std::chrono::milliseconds(12);
-      size_t newest_pending = kFrameSlotCount;
+    const auto select_frame = [&](double observed_drawable_wait_ms,
+                                  bool has_prebound_drawable) {
+      std::array<MetalPendingFrameCandidate, kFrameSlotCount> candidates{};
+      size_t candidate_count = 0;
       stale_index = kFrameSlotCount;
       slot_index = kFrameSlotCount;
       sequence = 0;
       matching_frame_in_flight = false;
+      const auto now = VideoLatencyFrame::Clock::now();
       for (size_t index = 0; index < frames.slots.size(); ++index) {
         const auto& slot = frames.slots[index];
         matching_frame_in_flight |= slot.valid &&
             slot.use == SlotUse::in_flight && slot.remote_id == remote_id;
         if (!slot.valid || slot.use != SlotUse::pending ||
             slot.remote_id != remote_id) continue;
-        if (slot_index == kFrameSlotCount || slot.sequence < sequence) {
-          slot_index = index;
-          sequence = slot.sequence;
-        }
-        if (newest_pending == kFrameSlotCount ||
-            slot.sequence > frames.slots[newest_pending].sequence) {
-          newest_pending = index;
-        }
+        const double age_ms = std::chrono::duration<double, std::milli>(
+            now - slot.queued_at).count();
+        candidates[candidate_count++] = {index, slot.sequence, age_ms};
       }
-      if (slot_index != newest_pending &&
-          VideoLatencyFrame::Clock::now() - frames.slots[slot_index].queued_at >
-              kMaxPendingAge) {
-        stale_index = slot_index;
-        slot_index = newest_pending;
+      const auto selection = SelectMetalPendingFrame(
+          candidates.data(), candidate_count, observed_drawable_wait_ms,
+          has_prebound_drawable);
+      if (selection.selected_slot != MetalPendingSelection::kNoSlot) {
+        slot_index = selection.selected_slot;
         sequence = frames.slots[slot_index].sequence;
+      }
+      if (selection.replaced_slot != MetalPendingSelection::kNoSlot) {
+        stale_index = selection.replaced_slot;
       }
       if (slot_index == kFrameSlotCount && redraw_cached_frame) {
         for (size_t index = 0; index < frames.slots.size(); ++index) {
@@ -2440,7 +2478,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
       redraw_cached_frame = allow_cached_frame && (stream_changed ||
           state->native_surface_needs_redraw->load(std::memory_order_acquire) ||
           frames.rendered_content_generation != content_generation);
-      select_frame();
+      select_frame(prebound_wait_ms, prebound_drawable != nil);
       if (slot_index == kFrameSlotCount && !redraw_cached_frame) {
         return {RenderResult::idle};
       }
@@ -2520,7 +2558,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
         state->native_surface_needs_redraw->store(true, std::memory_order_release);
         return {RenderResult::idle};
       }
-      select_frame();
+      select_frame(drawable_wait_ms, prebound_drawable != nil);
       if (slot_index != kFrameSlotCount) {
         auto& slot = frames.slots[slot_index];
         if (slot.width != source_width || slot.height != source_height) {

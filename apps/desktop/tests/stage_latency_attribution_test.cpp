@@ -163,6 +163,47 @@ void TestRenderWindowResetIsolation() {
   Expect(snap.render.samples == 0, "reset clears render window");
 }
 
+void TestPlayoutWaitSeparation() {
+  auto stats = std::make_shared<VideoLatencyStats>();
+  // Pure decode is 2.5 ms while playout buffer held the frame for 11.5 ms.
+  for (int i = 0; i < 30; ++i) {
+    auto f = stats->FrameWithDecode(0, -1, 2.0, At(i * 16.0), 10.0);
+    stats->Record(f, At(i * 16.0 + 6.0), false);
+  }
+  for (int i = 30; i < 60; ++i) {
+    auto f = stats->FrameWithDecode(0, -1, 3.0, At(i * 16.0), 14.0);
+    stats->Record(f, At(i * 16.0 + 6.0), false);
+  }
+  auto snap = stats->TakeStageSnapshot();
+  Expect(snap.playout_wait.samples == 60, "playout_wait window holds 60 samples");
+  ExpectNear(snap.playout_wait.mean_ms, 12.0, 1e-9, "playout_wait mean exact");
+  ExpectNear(snap.playout_wait.p95_ms, 14.0, 1e-9, "playout_wait p95 exact");
+  ExpectNear(snap.decode.mean_ms, 2.5, 1e-9,
+             "pure decode mean excludes playout_wait");
+  // Separated pure decode (2.5 ms) under 16 ms jitter target classifies as
+  // jitter-bound rather than misattributing playout wait to decode.
+  Expect(crossdesk::ClassifyLatencyBottleneck(9.0, 16.0, snap.decode.mean_ms,
+                                              snap.render.mean_ms) ==
+             LatencyBottleneck::jitter,
+         "separated playout_wait avoids false decode bottleneck");
+  // Invalid / missing playout_wait samples are ignored; Reset() clears all.
+  stats->Reset(At(2000.0));
+  auto empty = stats->TakeStageSnapshot();
+  Expect(empty.playout_wait.samples == 0, "reset clears playout_wait window");
+  stats->FrameWithDecode(0, -1, 2.0, At(2016.0), -1.0);
+  stats->FrameWithDecode(0, -1, 2.0, At(2032.0), NAN);
+  stats->FrameWithDecode(0, -1, 2.0, At(2048.0), INFINITY);
+  auto after_invalid = stats->TakeStageSnapshot();
+  Expect(after_invalid.playout_wait.samples == 0,
+         "invalid playout_wait samples are rejected");
+  stats->FrameWithDecode(0, -1, 2.0, At(2064.0), 0.0);
+  auto after_zero = stats->TakeStageSnapshot();
+  Expect(after_zero.playout_wait.samples == 1,
+         "zero playout_wait is a valid measurement");
+  ExpectNear(after_zero.playout_wait.mean_ms, 0.0, 1e-9,
+             "zero playout_wait mean is zero");
+}
+
 // ---------------------------------------------------------------------------
 // ClassifyLatencyBottleneck: all five regimes
 // ---------------------------------------------------------------------------
@@ -209,6 +250,7 @@ int main() {
   TestRenderWindowStats();
   TestRenderWindowResetIsolation();
   TestClassifyBottleneck();
+  TestPlayoutWaitSeparation();
 
   // -------------------------------------------------------------------------
   // Dispatcher FIFO ordering + queue-latency microbenchmark

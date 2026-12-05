@@ -149,7 +149,7 @@ std::string SerializeMappedCapture(const VideoLatencyStats::InterPresentGapStats
 // so a parser can distinguish "unmeasured" from "zero cost".
 std::string SerializeStageBreakdown(
     const VideoLatencyStats::StageSnapshot& stage) {
-  char buf[320];
+  char buf[512];
   const auto mean_or_none = [](double value, char* out, size_t size) {
     if (value < 0) {
       std::snprintf(out, size, "none");
@@ -159,18 +159,26 @@ std::string SerializeStageBreakdown(
   };
   char decode_mean[24], decode_p95[24], decode_max[24];
   char render_mean[24], render_p95[24], render_max[24];
+  char playout_mean[24], playout_p95[24], playout_max[24];
   mean_or_none(stage.decode.mean_ms, decode_mean, sizeof(decode_mean));
   mean_or_none(stage.decode.p95_ms, decode_p95, sizeof(decode_p95));
   mean_or_none(stage.decode.max_ms, decode_max, sizeof(decode_max));
   mean_or_none(stage.render.mean_ms, render_mean, sizeof(render_mean));
   mean_or_none(stage.render.p95_ms, render_p95, sizeof(render_p95));
   mean_or_none(stage.render.max_ms, render_max, sizeof(render_max));
+  mean_or_none(stage.playout_wait.mean_ms, playout_mean, sizeof(playout_mean));
+  mean_or_none(stage.playout_wait.p95_ms, playout_p95, sizeof(playout_p95));
+  mean_or_none(stage.playout_wait.max_ms, playout_max, sizeof(playout_max));
   std::snprintf(buf, sizeof(buf),
                 "stage decode_samples=%zu decode_mean_ms=%s decode_p95_ms=%s"
                 " decode_max_ms=%s render_samples=%zu render_mean_ms=%s"
-                " render_p95_ms=%s render_max_ms=%s",
+                " render_p95_ms=%s render_max_ms=%s"
+                " playout_wait_samples=%zu playout_wait_mean_ms=%s"
+                " playout_wait_p95_ms=%s playout_wait_max_ms=%s",
                 stage.decode.samples, decode_mean, decode_p95, decode_max,
-                stage.render.samples, render_mean, render_p95, render_max);
+                stage.render.samples, render_mean, render_p95, render_max,
+                stage.playout_wait.samples, playout_mean, playout_p95,
+                playout_max);
   return buf;
 }
 

@@ -173,24 +173,35 @@ void PeerEventHandler::OnReceiveVideoBuffer(
       props->streaming_ = true;
       return;
     }
-    // Per-stage attribution: the transport reports when this frame finished
-    // RTP reassembly (received_timestamp) and when the decoder handed it back
-    // (decoded_timestamp), both in the same local monotonic microsecond clock
-    // as MiniRtcGetSystemTimeMicros. Their difference is the exact decode
-    // stage cost — queue wait plus hardware/software decode — independent of
-    // any clock-domain translation because it is a same-clock subtraction.
-    // Zero timestamps mean the backend did not measure that stage (either
-    // pre-calibration or a decoder without timestamp plumbing); such frames
-    // pass -1 and never enter the decode rolling window.
+    // Per-stage attribution: separate receiver playout/admission wait
+    // (decode_start_timestamp - received_timestamp) from pure decode duration
+    // (decoded_timestamp - decode_start_timestamp). All timestamps share the
+    // same local monotonic microsecond clock, so both subtractions are exact.
+    // Fall back to decoded - received for legacy backends/tests that do not
+    // populate decode_start_timestamp.
+    double playout_wait_ms = -1;
     double decode_ms = -1;
-    if (video_frame->received_timestamp > 0 &&
-        video_frame->decoded_timestamp >= video_frame->received_timestamp) {
+    if (video_frame->decode_start_timestamp > 0) {
+      if (video_frame->received_timestamp > 0 &&
+          video_frame->decode_start_timestamp >= video_frame->received_timestamp) {
+        playout_wait_ms = static_cast<double>(
+            video_frame->decode_start_timestamp - video_frame->received_timestamp) /
+            1000.0;
+      }
+      if (video_frame->decoded_timestamp >= video_frame->decode_start_timestamp) {
+        decode_ms = static_cast<double>(
+            video_frame->decoded_timestamp - video_frame->decode_start_timestamp) /
+            1000.0;
+      }
+    } else if (video_frame->received_timestamp > 0 &&
+               video_frame->decoded_timestamp >= video_frame->received_timestamp) {
       decode_ms = static_cast<double>(
           video_frame->decoded_timestamp - video_frame->received_timestamp) /
           1000.0;
     }
     const auto timing = props->video_latency_->FrameWithDecode(
-        video_frame->captured_timestamp, local_now_us, decode_ms, timing_now);
+        video_frame->captured_timestamp, local_now_us, decode_ms, timing_now,
+        playout_wait_ms);
     bool background_snapshot_only = false;
     auto native_renderer = props->GetVideoRenderer();
     if (native_renderer && native_renderer->IsActive()) {

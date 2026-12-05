@@ -35,10 +35,10 @@ enum class LatencyBottleneck : uint8_t {
 
 // Classify the dominant per-stage contributor of a degraded stream. `rtt_ms`
 // is the smoothed transport round-trip, `jitter_target_ms` the live jitter
-// buffer target delay, `decode_ms` the decoder completion minus reassembly
-// time, `render_ms` the decode-callback to presentation time. Every input is
-// a rolling mean in milliseconds; negative inputs are treated as unavailable
-// and never dominate.
+// buffer target delay, `decode_ms` the pure decode stage (decoder entry to
+// completion, excluding playout buffer hold), `render_ms` the decode-callback
+// to presentation time. Every input is a rolling mean in milliseconds;
+// negative inputs are treated as unavailable and never dominate.
 //
 // Returns LatencyBottleneck::none when the pipeline is healthy across every
 // measured stage — the exact thresholds mirror the reference-grade interactive
@@ -121,14 +121,17 @@ struct VideoLatencyFrame {
   Clock::time_point capture_time{};
   bool capture_valid = true;
   Clock::time_point received_time{};
-  // Decode stage duration in milliseconds, measured inside minirtc as
-  // (decoded_timestamp - received_timestamp) of the arriving frame: the
-  // exact span from completed RTP reassembly to completed hardware/software
-  // decode, including any decoder queue wait. Negative when the transport
-  // did not supply both timestamps for this frame (pre-calibration frames,
-  // or a backend that never reports them); such frames simply never feed
+  // Pure decode stage duration in milliseconds, measured inside minirtc as
+  // (decoded_timestamp - decode_start_timestamp) when available, falling back
+  // to (decoded_timestamp - received_timestamp) for legacy backends without
+  // decode_start_timestamp. Negative when unavailable; such frames never feed
   // the decode rolling window. Immutable once the frame is constructed.
   double decode_ms = -1;
+  // Playout/admission buffer hold in milliseconds, measured inside minirtc as
+  // (decode_start_timestamp - received_timestamp). Kept separate from
+  // decode_ms so receiver playout delay is never double-counted as decode
+  // latency. Negative when unavailable.
+  double playout_wait_ms = -1;
   void MarkPresented(Clock::time_point now = Clock::now()) const;
   // GPU completion/submission are estimates: neither confirms screen display.
   void MarkEstimated(Clock::time_point now = Clock::now()) const;
@@ -459,15 +462,17 @@ class VideoLatencyStats
     size_t size_ = 0;
   };
 
-  // Copy-out snapshot of both per-stage rolling windows. Read by the HUD once
+  // Copy-out snapshot of the per-stage rolling windows. Read by the HUD once
   // per second and once at teardown; never allocated per frame.
   struct StageSnapshot {
+    StageWindow::Snapshot playout_wait;
     StageWindow::Snapshot decode;
     StageWindow::Snapshot render;
   };
 
   StageSnapshot TakeStageSnapshot() const {
     StageSnapshot result;
+    result.playout_wait = playout_wait_window_.Get();
     result.decode = decode_window_.Get();
     result.render = render_window_.Get();
     return result;
@@ -594,21 +599,25 @@ class VideoLatencyStats
     return FrameWithDecode(captured_us, local_now_us, -1, now);
   }
 
-  // Same as Frame() but additionally carries the transport-measured decode
-  // stage duration in milliseconds (decoded_timestamp - received_timestamp
-  // of the arriving MiniRtc frame). Pass a negative value when either
-  // timestamp was unavailable — the frame then simply never enters the
-  // decode rolling window. The decode sample is recorded here, once, at
-  // frame creation: it is a property of the transport pipeline that has
-  // already completed by the time this callback runs, so it does not depend
-  // on any later render endpoint.
+  // Same as Frame() but additionally carries the transport-measured pure
+  // decode stage duration (decoded_timestamp - decode_start_timestamp, or
+  // legacy decoded_timestamp - received_timestamp) and optional playout/
+  // admission buffer wait (decode_start_timestamp - received_timestamp), both
+  // in milliseconds. Pass a negative value when a stage was unavailable — the
+  // frame then never enters that rolling window. Both samples are recorded
+  // here, once, at frame creation, because both stages completed before this
+  // callback ran.
   VideoLatencyFrame FrameWithDecode(uint64_t captured_us,
                                     int64_t local_now_us,
                                     double decode_ms,
-                                    Clock::time_point now = Clock::now()) {
+                                    Clock::time_point now = Clock::now(),
+                                    double playout_wait_ms = -1) {
     const bool valid_capture = captured_us != 0 && local_now_us > 0 &&
         captured_us <= uint64_t(local_now_us) &&
         uint64_t(local_now_us) - captured_us <= 5'000'000;
+    if (playout_wait_ms >= 0 && std::isfinite(playout_wait_ms)) {
+      playout_wait_window_.Add(playout_wait_ms);
+    }
     if (decode_ms >= 0 && std::isfinite(decode_ms)) {
       // Atomic rolling accumulator: the decode callback thread is the only
       // writer, HUD and teardown readers never block the frame path.
@@ -621,7 +630,7 @@ class VideoLatencyStats
             valid_capture
                 ? now - std::chrono::microseconds(local_now_us - captured_us)
                 : now,
-            valid_capture, now, decode_ms};
+            valid_capture, now, decode_ms, playout_wait_ms};
     RecordStageLocked(frame, VideoFrameStage::received, now, 0);
     return frame;
   }
@@ -880,6 +889,7 @@ class VideoLatencyStats
   }
 
   std::optional<DiagnosticsSnapshot> Reset(Clock::time_point now = Clock::now()) {
+    playout_wait_window_.Reset();
     decode_window_.Reset();
     render_window_.Reset();
     std::lock_guard lock(mutex_);
@@ -1114,6 +1124,7 @@ class VideoLatencyStats
   // render stages against each other or behind the much larger pipeline
   // state lock. Reset() clears both so a fresh session never reads a stage
   // sample produced before the reset boundary.
+  StageWindow playout_wait_window_;
   StageWindow decode_window_;
   StageWindow render_window_;
 };

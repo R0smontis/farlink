@@ -747,6 +747,62 @@ void TestRendererBurstAdmission() {
   }
 }
 
+void TestPendingFrameSelectionPolicy() {
+  using crossdesk::MetalPendingFrameCandidate;
+  using crossdesk::MetalPendingSelection;
+  using crossdesk::SelectMetalPendingFrame;
+
+  // 1. Empty queue selects nothing.
+  {
+    const auto sel = SelectMetalPendingFrame(nullptr, 0, 0.0, false);
+    Check(sel.selected_slot == MetalPendingSelection::kNoSlot &&
+              sel.replaced_slot == MetalPendingSelection::kNoSlot,
+          "empty pending list yields no selection");
+  }
+
+  // 2. Single pending frame is always committed even after long wait/age.
+  {
+    const MetalPendingFrameCandidate one[] = {{2, 10, 20.0}};
+    const auto sel = SelectMetalPendingFrame(one, 1, 10.0, true);
+    Check(sel.selected_slot == 2 &&
+              sel.replaced_slot == MetalPendingSelection::kNoSlot,
+          "single pending frame is never dropped");
+  }
+
+  // 3. Tightly paired 60 fps burst with idle drawable pool keeps order.
+  {
+    const MetalPendingFrameCandidate pair[] = {{1, 41, 2.5}, {3, 42, 0.4}};
+    const auto sel = SelectMetalPendingFrame(pair, 2, 0.2, false);
+    Check(sel.selected_slot == 1 &&
+              sel.replaced_slot == MetalPendingSelection::kNoSlot,
+          "fresh burst with idle compositor commits older frame first");
+  }
+
+  // 4. Older frame aged past 5 ms (below one 120 Hz period) jumps to newest.
+  {
+    const MetalPendingFrameCandidate pair[] = {{1, 41, 6.0}, {3, 42, 0.5}};
+    const auto sel = SelectMetalPendingFrame(pair, 2, 0.1, false);
+    Check(sel.selected_slot == 3 && sel.replaced_slot == 1,
+          "stale pending frame (>5 ms) is replaced by newest");
+  }
+
+  // 5. Compositor backpressure (nextDrawable wait >= 2 ms) breaks +1-frame lock.
+  {
+    const MetalPendingFrameCandidate pair[] = {{3, 42, 0.3}, {1, 41, 3.0}};
+    const auto sel = SelectMetalPendingFrame(pair, 2, 2.5, false);
+    Check(sel.selected_slot == 3 && sel.replaced_slot == 1,
+          "drawable-wait backpressure jumps directly to newest pending frame");
+  }
+
+  // 6. VBlank-paced prebound drawable always commits the newest frame.
+  {
+    const MetalPendingFrameCandidate pair[] = {{0, 100, 1.0}, {2, 101, 0.1}};
+    const auto sel = SelectMetalPendingFrame(pair, 2, 0.0, true);
+    Check(sel.selected_slot == 2 && sel.replaced_slot == 0,
+          "prebound VBlank drawable always commits newest pending frame");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -769,6 +825,7 @@ int main(int argc, char** argv) {
     RunDisplayLinkTests();
     RunTitlebarWatchTests();
     TestRendererBurstAdmission();
+    TestPendingFrameSelectionPolicy();
     if (g_failures == 0) {
       std::printf("RESULT: all checks passed\n");
     } else {
