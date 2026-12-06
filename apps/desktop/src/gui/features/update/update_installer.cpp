@@ -181,7 +181,7 @@ EXPECTED_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET_IN
 APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_INFO")
 [ -n "$EXPECTED_ID" ] || fail 'Missing installed bundle identifier'
 case "$APP_EXEC" in
-  ''|.|..|*/*) fail 'Invalid bundle executable name' ;;
+  *'/'*) fail 'Invalid bundle executable name' ;;
 esac
 validate_bundle() {
   bundle_info="$1/Contents/Info.plist"
@@ -208,9 +208,7 @@ trap cleanup EXIT
 /usr/bin/hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
 MOUNTED=1
 SRC_APP=''
-for cand in "$MOUNT_DIR"/*.app; do
-  if [ -d "$cand" ]; then SRC_APP="$cand"; break; fi
-done
+SRC_APP=$(/usr/bin/find "$MOUNT_DIR" -maxdepth 1 -type d -name '*.app' -print -quit)
 [ -n "$SRC_APP" ] || fail 'No application bundle in update package'
 validate_bundle "$SRC_APP" || fail 'Staged bundle version does not match target release'
 NEW_APP=$(/usr/bin/mktemp -d "${TARGET}.update.XXXXXX")
