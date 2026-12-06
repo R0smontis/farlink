@@ -38,11 +38,11 @@ class ConfigCenter {
   };
   enum class CONNECTION_MODE { DEVICE_ID = 0, DIRECT_IP = 1 };
   using VIDEO_ENCODE_FORMAT = MiniRtcVideoCodec;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
   // Single source of truth for the platform's default codec, used by the member
   // initializer, by Load()'s missing-key fallback, and by its invalid-value
-  // fallback. Apple hosts default to hardware HEVC; the SDP negotiation still
-  // falls back to H.264 with peers that do not offer H.265.
+  // fallback. Apple and Windows hosts default to hardware HEVC; the SDP
+  // negotiation still falls back to H.264 with peers that do not offer H.265.
   static constexpr VIDEO_ENCODE_FORMAT kDefaultVideoEncodeFormat =
       VIDEO_ENCODE_FORMAT::H265;
 #else

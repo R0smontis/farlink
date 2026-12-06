@@ -6,6 +6,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <unknwn.h>
+#include <cstdlib>
 #elif defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -45,6 +47,31 @@ constexpr size_t kFrameSlotCount = 3;
 constexpr size_t kCudaUploadSlotCount = 3;
 
 #endif
+#if defined(_WIN32)
+using PFNWGLSWAPINTERVALEXTPROC = BOOL(WINAPI *)(int interval);
+using PFNWGLDXOPENDEVICENVPROC = HANDLE(WINAPI *)(void *dxDevice);
+using PFNWGLDXCLOSEDEVICENVPROC = BOOL(WINAPI *)(HANDLE hDevice);
+using PFNWGLDXREGISTEROBJECTNVPROC = HANDLE(WINAPI *)(
+    HANDLE hDevice, void *dxObject, GLuint name, GLenum type, GLenum access);
+using PFNWGLDXUNREGISTEROBJECTNVPROC = BOOL(WINAPI *)(HANDLE hDevice,
+                                                      HANDLE hObject);
+using PFNWGLDXLOCKOBJECTSNVPROC = BOOL(WINAPI *)(HANDLE hDevice, GLint count,
+                                                 HANDLE *hObjects);
+using PFNWGLDXUNLOCKOBJECTSNVPROC = BOOL(WINAPI *)(HANDLE hDevice, GLint count,
+                                                   HANDLE *hObjects);
+constexpr GLenum kWglAccessReadOnlyNv = 0x00000000u;
+constexpr size_t kMaxD3D11InteropTextures = 8;
+
+bool EnvFlagEnabled(const char *name) {
+  const char *value = std::getenv(name);
+  return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+bool EnvFlagDisabled(const char *name) {
+  const char *value = std::getenv(name);
+  return value && value[0] != '\0' && std::strcmp(value, "0") == 0;
+}
+#endif
 
 enum class SlotUse {
   available,
@@ -69,6 +96,11 @@ struct SharedFrameState {
   std::array<FrameSlot, kFrameSlotCount> slots;
   std::string selected_stream;
   uint64_t next_sequence = 1;
+  NativeVideoFrameRef latest_native_frame;
+  std::string latest_native_stream;
+  int latest_native_width = 0;
+  int latest_native_height = 0;
+  uint64_t latest_native_sequence = 0;
 };
 
 template <typename T> bool LoadOpenGlFunction(T *function, const char *name) {
@@ -136,6 +168,15 @@ struct OpenGlFunctions {
   PFNGLCLIENTWAITSYNCPROC client_wait_sync = nullptr;
   PFNGLDELETESYNCPROC delete_sync = nullptr;
 #endif
+#if defined(_WIN32)
+  PFNWGLSWAPINTERVALEXTPROC wgl_swap_interval = nullptr;
+  PFNWGLDXOPENDEVICENVPROC wgl_dx_open_device = nullptr;
+  PFNWGLDXCLOSEDEVICENVPROC wgl_dx_close_device = nullptr;
+  PFNWGLDXREGISTEROBJECTNVPROC wgl_dx_register_object = nullptr;
+  PFNWGLDXUNREGISTEROBJECTNVPROC wgl_dx_unregister_object = nullptr;
+  PFNWGLDXLOCKOBJECTSNVPROC wgl_dx_lock_objects = nullptr;
+  PFNWGLDXUNLOCKOBJECTSNVPROC wgl_dx_unlock_objects = nullptr;
+#endif
 
   bool Load() {
     return LoadOpenGlFunction(&active_texture, "glActiveTexture") &&
@@ -192,6 +233,19 @@ struct OpenGlFunctions {
     return LoadOpenGlFunction(&fence_sync, "glFenceSync") &&
            LoadOpenGlFunction(&client_wait_sync, "glClientWaitSync") &&
            LoadOpenGlFunction(&delete_sync, "glDeleteSync");
+  }
+#endif
+#if defined(_WIN32)
+  bool LoadWindowsExtensions() {
+    LoadOpenGlFunction(&wgl_swap_interval, "wglSwapIntervalEXT");
+    return LoadOpenGlFunction(&wgl_dx_open_device, "wglDXOpenDeviceNV") &&
+           LoadOpenGlFunction(&wgl_dx_close_device, "wglDXCloseDeviceNV") &&
+           LoadOpenGlFunction(&wgl_dx_register_object,
+                              "wglDXRegisterObjectNV") &&
+           LoadOpenGlFunction(&wgl_dx_unregister_object,
+                              "wglDXUnregisterObjectNV") &&
+           LoadOpenGlFunction(&wgl_dx_lock_objects, "wglDXLockObjectsNV") &&
+           LoadOpenGlFunction(&wgl_dx_unlock_objects, "wglDXUnlockObjectsNV");
   }
 #endif
 };
@@ -346,6 +400,7 @@ struct OpenGlVideoRenderer::Impl {
   GLint source_size_location = -1;
   GLint filter_direction_location = -1;
   GLint packed_video_location = -1;
+  GLint rgb_input_location = -1;
   std::array<GLuint, 2> scale_framebuffers{};
   std::array<GLuint, 2> scale_textures{};
   std::array<std::pair<int, int>, 2> scale_sizes{};
@@ -367,6 +422,155 @@ struct OpenGlVideoRenderer::Impl {
   std::string uploaded_stream;
   uint64_t uploaded_sequence = 0;
   VideoLatencyFrame uploaded_timing;
+  bool uploaded_rgb_input = false;
+#if defined(_WIN32)
+  struct D3D11TextureEntry {
+    IUnknown *d3d_texture = nullptr;
+    GLuint gl_texture = 0;
+    HANDLE dx_object = nullptr;
+    int width = 0;
+    int height = 0;
+    bool configured = false;
+    uint64_t last_used = 0;
+  };
+
+  bool swap_interval_zero_wanted = false;
+  int last_swap_interval_width = 0;
+  int last_swap_interval_height = 0;
+  bool d3d11_interop_available = false;
+  bool d3d11_interop_disabled = false;
+  bool d3d11_native_logged = false;
+  bool d3d11_fallback_logged = false;
+  IUnknown *d3d11_bound_device = nullptr;
+  HANDLE d3d11_dx_device = nullptr;
+  std::array<D3D11TextureEntry, kMaxD3D11InteropTextures> d3d11_entries{};
+  uint64_t d3d11_use_counter = 0;
+  NativeVideoFrameRef displayed_d3d11_frame;
+  size_t displayed_d3d11_entry = kMaxD3D11InteropTextures;
+
+  void ReleaseD3D11Entry(D3D11TextureEntry &entry) {
+    if (entry.dx_object && d3d11_dx_device && gl.wgl_dx_unregister_object) {
+      gl.wgl_dx_unregister_object(d3d11_dx_device, entry.dx_object);
+    }
+    if (entry.gl_texture != 0) {
+      glDeleteTextures(1, &entry.gl_texture);
+    }
+    if (entry.d3d_texture) {
+      entry.d3d_texture->Release();
+    }
+    entry = {};
+  }
+
+  void ReleaseD3D11Interop() {
+    if (d3d11_dx_device) {
+      glFinish();
+    }
+    for (auto &entry : d3d11_entries) {
+      ReleaseD3D11Entry(entry);
+    }
+    if (d3d11_dx_device && gl.wgl_dx_close_device) {
+      gl.wgl_dx_close_device(d3d11_dx_device);
+    }
+    d3d11_dx_device = nullptr;
+    displayed_d3d11_frame.Reset();
+    displayed_d3d11_entry = kMaxD3D11InteropTextures;
+    uploaded_rgb_input = false;
+    if (d3d11_bound_device) {
+      d3d11_bound_device->Release();
+      d3d11_bound_device = nullptr;
+    }
+  }
+
+  bool PrepareD3D11Frame(const NativeVideoFrameRef &native_frame,
+                         size_t *out_entry_index) {
+    const MiniRtcNativeVideoFrame *frame = native_frame.Get();
+    if (!out_entry_index || !d3d11_interop_available ||
+        d3d11_interop_disabled || !frame ||
+        frame->type != MiniRtcNativeVideoFrameD3D11Bgra ||
+        !frame->payload.d3d11_bgra.device ||
+        !frame->payload.d3d11_bgra.texture) {
+      return false;
+    }
+    auto *dev = static_cast<IUnknown *>(frame->payload.d3d11_bgra.device);
+    auto *tex = static_cast<IUnknown *>(frame->payload.d3d11_bgra.texture);
+    const int width = static_cast<int>(frame->width);
+    const int height = static_cast<int>(frame->height);
+    if (dev != d3d11_bound_device || !d3d11_dx_device) {
+      ReleaseD3D11Interop();
+      d3d11_dx_device = gl.wgl_dx_open_device(dev);
+      if (!d3d11_dx_device) {
+        d3d11_interop_disabled = true;
+        return false;
+      }
+      dev->AddRef();
+      d3d11_bound_device = dev;
+    }
+    for (size_t i = 0; i < d3d11_entries.size(); ++i) {
+      auto &entry = d3d11_entries[i];
+      if (entry.d3d_texture == tex && entry.dx_object != nullptr) {
+        if (entry.width == width && entry.height == height) {
+          entry.last_used = ++d3d11_use_counter;
+          *out_entry_index = i;
+          return true;
+        }
+        glFinish();
+        ReleaseD3D11Entry(entry);
+        if (displayed_d3d11_entry == i) {
+          displayed_d3d11_entry = kMaxD3D11InteropTextures;
+        }
+        break;
+      }
+    }
+    size_t target = kMaxD3D11InteropTextures;
+    uint64_t oldest_use = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < d3d11_entries.size(); ++i) {
+      if (!d3d11_entries[i].dx_object) {
+        target = i;
+        break;
+      }
+      if (i != displayed_d3d11_entry &&
+          d3d11_entries[i].last_used < oldest_use) {
+        oldest_use = d3d11_entries[i].last_used;
+        target = i;
+      }
+    }
+    if (target == kMaxD3D11InteropTextures) {
+      target = 0;
+    }
+    auto &entry = d3d11_entries[target];
+    if (entry.dx_object) {
+      glFinish();
+      ReleaseD3D11Entry(entry);
+      if (displayed_d3d11_entry == target) {
+        displayed_d3d11_entry = kMaxD3D11InteropTextures;
+      }
+    }
+    glGenTextures(1, &entry.gl_texture);
+    if (entry.gl_texture == 0) {
+      d3d11_interop_disabled = true;
+      ReleaseD3D11Interop();
+      return false;
+    }
+    entry.dx_object = gl.wgl_dx_register_object(
+        d3d11_dx_device, tex, entry.gl_texture, GL_TEXTURE_2D,
+        kWglAccessReadOnlyNv);
+    if (!entry.dx_object) {
+      glDeleteTextures(1, &entry.gl_texture);
+      entry.gl_texture = 0;
+      d3d11_interop_disabled = true;
+      ReleaseD3D11Interop();
+      return false;
+    }
+    tex->AddRef();
+    entry.d3d_texture = tex;
+    entry.width = width;
+    entry.height = height;
+    entry.configured = false;
+    entry.last_used = ++d3d11_use_counter;
+    *out_entry_index = target;
+    return true;
+  }
+#endif
 
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   enum class CudaUploadResult {
@@ -581,7 +785,7 @@ struct OpenGlVideoRenderer::Impl {
                  int target_width, int target_height, int video_x, int video_y,
                  int video_width, int video_height, int corner_radius,
                  bool enabled, bool packed, float filter_x = 0.0f,
-                 float filter_y = 0.0f) {
+                 float filter_y = 0.0f, bool rgb_input = false) {
     gl.active_texture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, y);
     gl.active_texture(GL_TEXTURE1);
@@ -591,11 +795,13 @@ struct OpenGlVideoRenderer::Impl {
     gl.uniform_2f(target_size_location, static_cast<GLfloat>(target_width),
                   static_cast<GLfloat>(target_height));
     gl.uniform_4f(video_rect_location, static_cast<GLfloat>(video_x),
-                  static_cast<GLfloat>(video_y), static_cast<GLfloat>(video_width),
+                  static_cast<GLfloat>(video_y),
+                  static_cast<GLfloat>(video_width),
                   static_cast<GLfloat>(video_height));
     gl.uniform_1f(corner_radius_location, static_cast<GLfloat>(corner_radius));
     gl.uniform_1f(video_enabled_location, enabled ? 1.0f : 0.0f);
     gl.uniform_1f(packed_video_location, packed ? 1.0f : 0.0f);
+    gl.uniform_1f(rgb_input_location, rgb_input ? 1.0f : 0.0f);
     gl.uniform_2f(filter_direction_location, filter_x, filter_y);
     glViewport(0, 0, target_width, target_height);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -625,7 +831,7 @@ struct OpenGlVideoRenderer::Impl {
   }
 
   bool ScaleVideo(GLuint y, GLuint uv, int width, int height, int output_width,
-                  int output_height) {
+                  int output_height, bool rgb_input = false) {
     if (!scaling_available) {
       return false;
     }
@@ -668,14 +874,14 @@ struct OpenGlVideoRenderer::Impl {
         break;
       }
       DrawVideo(y, uv, width, height, next_width, height, 0, 0, next_width,
-                height, 0, true, packed, 1.0f, 0.0f);
+                height, 0, true, packed, 1.0f, 0.0f, rgb_input);
       if (!PrepareScaleTarget(1, next_width, next_height)) {
         success = false;
         break;
       }
       DrawVideo(scale_textures[0], uv, next_width, height, next_width,
                 next_height, 0, 0, next_width, next_height, 0, true, true,
-                0.0f, 1.0f);
+                0.0f, 1.0f, rgb_input);
       if (!scale_verified) {
         success = glGetError() == GL_NO_ERROR;
       }
@@ -717,6 +923,13 @@ struct OpenGlVideoRenderer::Impl {
     source_size_location = -1;
     filter_direction_location = -1;
     packed_video_location = -1;
+    rgb_input_location = -1;
+    uploaded_rgb_input = false;
+#if defined(_WIN32)
+    last_swap_interval_width = 0;
+    last_swap_interval_height = 0;
+    displayed_d3d11_entry = kMaxD3D11InteropTextures;
+#endif
     scale_framebuffers = {};
     scale_textures = {};
     scale_sizes = {};
@@ -797,6 +1010,23 @@ bool OpenGlVideoRenderer::Setup() {
     LOG_WARN("CUDA/OpenGL sync functions unavailable; using CPU fallback");
   }
 #endif
+#if defined(_WIN32)
+  impl_->d3d11_interop_available =
+      impl_->gl.LoadWindowsExtensions() &&
+      !EnvFlagDisabled("FARLINK_OPENGL_D3D11_INTEROP");
+  impl_->d3d11_interop_disabled = !impl_->d3d11_interop_available;
+  impl_->d3d11_native_logged = false;
+  impl_->d3d11_fallback_logged = false;
+  // Windowed OpenGL on Windows is always composited by DWM (tear-free).
+  // Disabling VSync swap blocking avoids stalling the UI thread for up to one
+  // display interval per frame; FARLINK_OPENGL_VSYNC=1 restores VSync for A/B.
+  impl_->swap_interval_zero_wanted = !EnvFlagEnabled("FARLINK_OPENGL_VSYNC");
+  if (impl_->swap_interval_zero_wanted && impl_->gl.wgl_swap_interval) {
+    const BOOL applied = impl_->gl.wgl_swap_interval(0);
+    LOG_INFO("OpenGL swap interval set to 0 (immediate DWM present, ok={})",
+             applied ? "true" : "false");
+  }
+#endif
 
   const std::string shader_version = is_gles
       ? (impl_->modern_gl ? "#version 300 es\n" : "#version 100\n")
@@ -828,6 +1058,7 @@ uniform vec2 target_size;
 uniform vec2 source_size;
 uniform vec2 filter_direction;
 uniform float packed_video;
+uniform float rgb_input;
 uniform vec4 video_rect;
 uniform float corner_radius;
 uniform float video_enabled;
@@ -862,7 +1093,7 @@ vec4 sample_plane(sampler2D plane, vec2 size, vec2 coord) {
 }
 vec3 sample_video(vec2 coord) {
   vec4 y_sample = sample_plane(y_texture, source_size, coord);
-  if (packed_video > 0.5) return y_sample.rgb;
+  if (packed_video > 0.5 || rgb_input > 0.5) return y_sample.rgb;
   return vec3(y_sample.r,
               sample_plane(uv_texture, source_size * 0.5, coord).UV_CHANNELS);
 }
@@ -876,18 +1107,22 @@ void main() {
       surface_point.y <= video_rect.y + video_rect.w) {
     vec2 frame_texcoord =
         (surface_point - video_rect.xy) / video_rect.zw;
-    vec3 yuv = sample_video(frame_texcoord);
+    vec3 sample_val = sample_video(frame_texcoord);
     if (filter_direction.x + filter_direction.y > 0.5) {
-      // Intermediate RGBA textures carry Y/U/V until the final conversion.
-      fragment_color = vec4(yuv, 1.0);
+      // Intermediate RGBA textures carry Y/U/V (or R/G/B) until the final pass.
+      fragment_color = vec4(sample_val, 1.0);
       return;
     }
-    float y = 1.16438356 * (yuv.x - 16.0 / 255.0);
-    vec2 uv = yuv.yz - vec2(128.0 / 255.0);
-    rgb = clamp(vec3(y + 1.59602678 * uv.y,
-                     y - 0.39176229 * uv.x - 0.81296764 * uv.y,
-                     y + 2.01723214 * uv.x),
-                0.0, 1.0);
+    if (rgb_input > 0.5) {
+      rgb = sample_val;
+    } else {
+      float y = 1.16438356 * (sample_val.x - 16.0 / 255.0);
+      vec2 uv = sample_val.yz - vec2(128.0 / 255.0);
+      rgb = clamp(vec3(y + 1.59602678 * uv.y,
+                       y - 0.39176229 * uv.x - 0.81296764 * uv.y,
+                       y + 2.01723214 * uv.x),
+                  0.0, 1.0);
+    }
   }
   float coverage = 1.0;
   if (corner_radius > 0.0) {
@@ -962,12 +1197,15 @@ void main() {
       impl_->gl.get_uniform_location(impl_->program, "filter_direction");
   impl_->packed_video_location =
       impl_->gl.get_uniform_location(impl_->program, "packed_video");
+  impl_->rgb_input_location =
+      impl_->gl.get_uniform_location(impl_->program, "rgb_input");
   if (impl_->position_location < 0 || impl_->texcoord_location < 0 ||
       impl_->y_texture_location < 0 || impl_->uv_texture_location < 0 ||
       impl_->target_size_location < 0 || impl_->video_rect_location < 0 ||
       impl_->corner_radius_location < 0 ||
       impl_->video_enabled_location < 0 || impl_->source_size_location < 0 ||
-      impl_->filter_direction_location < 0 || impl_->packed_video_location < 0) {
+      impl_->filter_direction_location < 0 || impl_->packed_video_location < 0 ||
+      impl_->rgb_input_location < 0) {
     LOG_ERROR("OpenGL NV12 program is missing required shader bindings");
     impl_->gl.delete_program(impl_->program);
     impl_->ResetGlHandles();
@@ -1048,6 +1286,20 @@ void main() {
 
 void OpenGlVideoRenderer::Teardown() {
   impl_->ready.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    for (auto &slot : impl_->frames->slots) {
+      slot.native_frame.Reset();
+      slot.timing = {};
+      slot.valid = false;
+      slot.use = SlotUse::available;
+    }
+    impl_->frames->latest_native_frame.Reset();
+    impl_->frames->latest_native_stream.clear();
+    impl_->frames->latest_native_width = 0;
+    impl_->frames->latest_native_height = 0;
+    impl_->frames->latest_native_sequence = 0;
+  }
   if (impl_->scale_framebuffers[0] != 0 || impl_->scale_framebuffers[1] != 0) {
     impl_->gl.delete_framebuffers(
         static_cast<GLsizei>(impl_->scale_framebuffers.size()),
@@ -1057,6 +1309,9 @@ void OpenGlVideoRenderer::Teardown() {
                     impl_->scale_textures.data());
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   impl_->ReleaseCudaInterop();
+#endif
+#if defined(_WIN32)
+  impl_->ReleaseD3D11Interop();
 #endif
   if (impl_->y_texture != 0)
     glDeleteTextures(1, &impl_->y_texture);
@@ -1070,15 +1325,6 @@ void OpenGlVideoRenderer::Teardown() {
   }
   if (impl_->program != 0 && impl_->gl.delete_program) {
     impl_->gl.delete_program(impl_->program);
-  }
-  {
-    std::lock_guard lock(impl_->frames->mutex);
-    for (auto &slot : impl_->frames->slots) {
-      slot.native_frame.Reset();
-      slot.timing = {};
-      slot.valid = false;
-      slot.use = SlotUse::available;
-    }
   }
   impl_->ResetGlHandles();
 }
@@ -1120,6 +1366,13 @@ void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
   }
   if (impl_->frames->selected_stream == remote_id) {
     impl_->frames->selected_stream.clear();
+  }
+  if (impl_->frames->latest_native_stream == remote_id) {
+    impl_->frames->latest_native_frame.Reset();
+    impl_->frames->latest_native_stream.clear();
+    impl_->frames->latest_native_width = 0;
+    impl_->frames->latest_native_height = 0;
+    impl_->frames->latest_native_sequence = 0;
   }
 }
 
@@ -1403,6 +1656,15 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       RecordReplacedStage(replaced_timings[index], now);
     }
   }
+#if defined(_WIN32)
+  if (impl_->swap_interval_zero_wanted && impl_->gl.wgl_swap_interval &&
+      (impl_->last_swap_interval_width != target_width ||
+       impl_->last_swap_interval_height != target_height)) {
+    impl_->gl.wgl_swap_interval(0);
+    impl_->last_swap_interval_width = target_width;
+    impl_->last_swap_interval_height = target_height;
+  }
+#endif
 
   GLint previous_program = 0;
   GLint previous_active_texture = GL_TEXTURE0;
@@ -1481,6 +1743,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     const size_t required_size = y_size + y_size / 2U;
     bool should_upload = true;
     bool use_pixel_unpack_buffer = false;
+    bool use_d3d11_interop = false;
     size_t cuda_upload_slot = 0;
     if (const MiniRtcNativeVideoFrame *native = active_native_frame.Get()) {
       if (native->type == MiniRtcNativeVideoFrameCpuNv12 &&
@@ -1488,6 +1751,31 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
           native->payload.cpu_nv12.uv_stride == native->width) {
         y_data = native->payload.cpu_nv12.y_plane;
         uv_data = native->payload.cpu_nv12.uv_plane;
+      } else if (native->type == MiniRtcNativeVideoFrameD3D11Bgra) {
+#if defined(_WIN32)
+        size_t d3d11_entry_index = kMaxD3D11InteropTextures;
+        if (impl_->PrepareD3D11Frame(active_native_frame, &d3d11_entry_index)) {
+          use_d3d11_interop = true;
+          should_upload = false;
+          impl_->texture_width = source_width;
+          impl_->texture_height = source_height;
+          impl_->uploaded_stream.assign(remote_id);
+          impl_->uploaded_sequence = sequence;
+          impl_->uploaded_timing = timing;
+          impl_->uploaded_rgb_input = true;
+          impl_->displayed_d3d11_frame = active_native_frame;
+          impl_->displayed_d3d11_entry = d3d11_entry_index;
+          if (!impl_->d3d11_native_logged) {
+            LOG_INFO("Native D3D11/OpenGL zero-copy interop active ({}x{})",
+                     source_width, source_height);
+            impl_->d3d11_native_logged = true;
+          }
+        } else if (!impl_->d3d11_fallback_logged) {
+          LOG_WARN("D3D11/OpenGL zero-copy interop unavailable; falling back "
+                   "to CPU NV12 upload");
+          impl_->d3d11_fallback_logged = true;
+        }
+#endif
       } else if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         const auto cuda_result = impl_->CopyCudaFrameToUploadBuffer(
@@ -1508,7 +1796,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
 #endif
       }
 
-      if (should_upload && !use_pixel_unpack_buffer && (!y_data || !uv_data)) {
+      if (should_upload && !use_pixel_unpack_buffer && !use_d3d11_interop &&
+          (!y_data || !uv_data)) {
         if (impl_->cpu_fallback.size() != required_size) {
           impl_->cpu_fallback.resize(required_size);
         }
@@ -1614,6 +1903,11 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         impl_->uploaded_stream.assign(remote_id);
         impl_->uploaded_sequence = sequence;
         impl_->uploaded_timing = timing;
+        impl_->uploaded_rgb_input = false;
+#if defined(_WIN32)
+        impl_->displayed_d3d11_frame.Reset();
+        impl_->displayed_d3d11_entry = kMaxD3D11InteropTextures;
+#endif
         if (!use_pixel_unpack_buffer) {
           impl_->cpu_texture_width = source_width;
           impl_->cpu_texture_height = source_height;
@@ -1648,6 +1942,15 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     if (slot_index != kFrameSlotCount) {
       auto &slot = impl_->frames->slots[slot_index];
       if (slot.sequence == sequence && slot.use == SlotUse::uploading) {
+        if (upload_succeeded && active_native_frame &&
+            sequence >= impl_->frames->latest_native_sequence) {
+          impl_->frames->latest_native_frame = active_native_frame;
+          impl_->frames->latest_native_stream.assign(remote_id);
+          impl_->frames->latest_native_width = source_width;
+          impl_->frames->latest_native_height = source_height;
+          impl_->frames->latest_native_sequence = sequence;
+        }
+        slot.native_frame.Reset();
         slot.use = SlotUse::available;
       }
     }
@@ -1707,6 +2010,45 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     displayed_uv_texture = cuda_slot.uv_texture;
   }
 #endif
+  const bool needs_downscale = has_video && impl_->scaling_available &&
+      (source_width > video_width || source_height > video_height);
+  const bool reuse_scaled = needs_downscale &&
+      impl_->scaled_sequence == impl_->uploaded_sequence &&
+      impl_->scale_sizes[1] == std::pair{video_width, video_height};
+#if defined(_WIN32)
+  HANDLE locked_dx_object = nullptr;
+  const bool use_active_d3d11 = has_video && impl_->uploaded_rgb_input &&
+      impl_->d3d11_dx_device != nullptr &&
+      impl_->displayed_d3d11_entry < kMaxD3D11InteropTextures &&
+      impl_->d3d11_entries[impl_->displayed_d3d11_entry].dx_object != nullptr;
+  if (has_video && impl_->uploaded_rgb_input && !reuse_scaled) {
+    if (!use_active_d3d11) {
+      upload_succeeded = false;
+    } else {
+      auto &entry = impl_->d3d11_entries[impl_->displayed_d3d11_entry];
+      if (impl_->gl.wgl_dx_lock_objects(impl_->d3d11_dx_device, 1,
+                                        &entry.dx_object)) {
+        locked_dx_object = entry.dx_object;
+        displayed_y_texture = entry.gl_texture;
+        if (!entry.configured) {
+          impl_->gl.active_texture(GL_TEXTURE0);
+          glBindTexture(GL_TEXTURE_2D, entry.gl_texture);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+          entry.configured = true;
+        }
+      } else {
+        LOG_WARN("WGL_NV_DX_interop2 lock failed (err={}); disabling zero-copy",
+                 GetLastError());
+        impl_->d3d11_interop_disabled = true;
+        impl_->ReleaseD3D11Interop();
+        upload_succeeded = false;
+      }
+    }
+  }
+#endif
   impl_->gl.use_program(impl_->program);
   impl_->gl.uniform_1i(impl_->y_texture_location, 0);
   impl_->gl.uniform_1i(impl_->uv_texture_location, 1);
@@ -1722,10 +2064,12 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       static_cast<GLuint>(impl_->position_location));
   impl_->gl.enable_vertex_attrib_array(
       static_cast<GLuint>(impl_->texcoord_location));
-  const bool downscaled = has_video &&
+  const bool draw_enabled = has_video && upload_succeeded;
+  const bool downscaled = draw_enabled &&
       (source_width > video_width || source_height > video_height) &&
       impl_->ScaleVideo(displayed_y_texture, displayed_uv_texture, source_width,
-                        source_height, video_width, video_height);
+                        source_height, video_width, video_height,
+                        impl_->uploaded_rgb_input);
   if (zoom != 1.0f && content_y > 0) {
     glEnable(GL_SCISSOR_TEST);
     glScissor(0, 0, target_width, content_height);
@@ -1736,8 +2080,15 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       downscaled ? video_height : source_height, target_width, target_height,
       video_x, video_y, video_width, video_height,
       std::clamp(corner_radius_pixels, 0, std::min(target_width, target_height) / 2),
-      has_video, downscaled);
-  if (has_video && impl_->logged_render_size != render_size) {
+      draw_enabled, downscaled, 0.0f, 0.0f, impl_->uploaded_rgb_input);
+#if defined(_WIN32)
+  if (locked_dx_object && impl_->d3d11_dx_device) {
+    glFlush();
+    impl_->gl.wgl_dx_unlock_objects(impl_->d3d11_dx_device, 1,
+                                    &locked_dx_object);
+  }
+#endif
+  if (draw_enabled && impl_->logged_render_size != render_size) {
     LOG_INFO("OpenGL video presentation: source={}x{}, display={}x{} physical "
              "pixels, filter={}", source_width, source_height, video_width,
              video_height, downscaled ? "Lanczos2" : "linear");
@@ -1852,18 +2203,28 @@ bool OpenGlVideoRenderer::CopyLatestNv12(
     std::lock_guard lock(impl_->frames->mutex);
     const FrameSlot *newest = nullptr;
     for (const auto &slot : impl_->frames->slots) {
-      if (slot.valid && slot.remote_id == remote_id &&
+      const bool has_pixels =
+          !slot.bytes.empty() || static_cast<bool>(slot.native_frame);
+      if (slot.valid && has_pixels && slot.remote_id == remote_id &&
           (!newest || slot.sequence > newest->sequence)) {
         newest = &slot;
       }
     }
-    if (!newest) {
+    const uint64_t slot_seq = newest ? newest->sequence : 0;
+    if (impl_->frames->latest_native_frame &&
+        impl_->frames->latest_native_stream == remote_id &&
+        impl_->frames->latest_native_sequence >= slot_seq) {
+      *width = impl_->frames->latest_native_width;
+      *height = impl_->frames->latest_native_height;
+      native_frame = impl_->frames->latest_native_frame;
+    } else if (newest) {
+      *width = newest->width;
+      *height = newest->height;
+      cpu_frame = newest->bytes;
+      native_frame = newest->native_frame;
+    } else {
       return false;
     }
-    *width = newest->width;
-    *height = newest->height;
-    cpu_frame = newest->bytes;
-    native_frame = newest->native_frame;
   }
 
   if (!cpu_frame.empty()) {

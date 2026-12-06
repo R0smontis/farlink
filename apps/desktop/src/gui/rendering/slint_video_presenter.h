@@ -8,6 +8,7 @@
 #define _SLINT_VIDEO_PRESENTER_H_
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -45,6 +46,7 @@ public:
     int width = 0;
     int height = 0;
     bool new_frame = false;
+    std::vector<std::chrono::steady_clock::time_point> presented_timestamps;
   };
 
   using DirtyCallback = std::function<void()>;
@@ -76,6 +78,10 @@ public:
   bool NeedsRedraw() const;
 
   PresentResult Present(const Frame& frame);
+  // Harvests frames presented asynchronously by an independent native backend
+  // (e.g. Windows DirectComposition) so FPS and resolution stats stay exact
+  // without per-frame UI thread wakeups.
+  PresentResult DrainIndependentPresentation();
   void Detach();
 
 private:

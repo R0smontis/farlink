@@ -49,6 +49,9 @@ public:
   // additionally requires attachment to an AppKit view; OpenGL requires an
   // active Slint rendering context.
   virtual bool IsActive() const = 0;
+  // True when this backend presents decoded frames independently on its own
+  // compositor/render thread without requiring per-frame UI event-loop redraws.
+  virtual bool PresentsIndependently() const { return false; }
 
   virtual bool SetSelectedStream(std::string remote_id) = 0;
   virtual void DiscardStream(std::string_view remote_id) = 0;

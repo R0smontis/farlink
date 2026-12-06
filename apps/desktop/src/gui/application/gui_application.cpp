@@ -95,6 +95,7 @@
 #include "platform/windows/gui/tray/win_tray.h"
 #include "platform/windows/gui/window_icons.h"
 #include "platform/windows/gui/window_taskbar.h"
+#include "platform/windows/gui/window_chrome.h"
 #include "platform/windows/service/autostart_control.h"
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
@@ -4887,6 +4888,7 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
 #endif
   stream->set_control_hand_cursor_supported(SupportsControlHandCursor(ui_->main->window()));
 #if defined(_WIN32)
+  stream->set_windows_titlebar(true);
   stream->set_overlay_font_family("Consolas");
 #endif
   ui_localization::ApplyStreamWindowStrings(stream, localization_language_index_);
@@ -4931,7 +4933,8 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   view.presenter.SetTitlebarWatchState(!view.session->control_mouse_,
                                        !view.session->view_only_locked_);
   view.session->SetVideoRenderer(view.renderer);
-  if (stream->get_custom_titlebar()) view.normal_size.height += kWaylandTitlebarLogicalHeight;
+  if (stream->get_custom_titlebar() || stream->get_windows_titlebar())
+    view.normal_size.height += kWaylandTitlebarLogicalHeight;
   if (auto saved = config_center_->GetStreamWindowSize(view.session->device_preference_key_))
     view.normal_size = *saved;
   stream->window().set_size(slint::LogicalSize({
@@ -5460,6 +5463,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   if (view.endpoint_window_number > 1) title += " #" + std::to_string(view.endpoint_window_number);
   stream->set_session_title(UiText(title));
 #if _WIN32
+  ConfigureWindowsStreamChrome(
+      stream->window().win32_hwnd(),
+      [weak = slint::ComponentWeakHandle(stream)] {
+        if (auto handle = weak.lock()) {
+          return !(*handle)->get_fullscreen_enabled();
+        }
+        return false;
+      });
   ConfigureWindowsStreamTaskbar(stream->window().win32_hwnd());
   ConfigureWindowsWindowIcons(stream->window().win32_hwnd());
 #elif defined(__APPLE__)
@@ -6122,6 +6133,22 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       refresh_stats = true;
     }
   }
+  if (view.renderer && view.renderer->PresentsIndependently()) {
+    const auto drained = view.presenter.DrainIndependentPresentation();
+    if (drained.width > 0 && drained.height > 0 &&
+        (drained.width != view.presented_video_width ||
+         drained.height != view.presented_video_height)) {
+      view.presented_video_width = drained.width;
+      view.presented_video_height = drained.height;
+      stream->set_frame_aspect(
+          static_cast<float>(drained.width) / drained.height);
+      stream->set_stats_resolution(
+          UiText(FormatResolution(drained.width, drained.height)));
+    }
+    for (const auto ts : drained.presented_timestamps) {
+      props->display_fps_.RecordPresentedFrame(ts);
+    }
+  }
   gui_detail::DisplayFpsEstimator::Input fps_input{};
   fps_input.connected =
       status == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
@@ -6385,7 +6412,11 @@ void GuiApplication::SyncStreamVideoFrame(
     view.window
         ->set_stats_resolution(UiText(FormatResolution(result.width, result.height)));
   }
-  if (result.new_frame) {
+  if (!result.presented_timestamps.empty()) {
+    for (const auto ts : result.presented_timestamps) {
+      props->display_fps_.RecordPresentedFrame(ts);
+    }
+  } else if (result.new_frame) {
     props->display_fps_.RecordPresentedFrame(std::chrono::steady_clock::now());
   }
 }
@@ -6449,14 +6480,15 @@ void GuiApplication::ScheduleNextVideoFrame() {
   }
 #endif
 
-  bool any_visible_stream = false;
+  bool any_timer_driven_stream = false;
   for (const auto& [_, view] : ui_->streams) {
-    if (view.Visible()) {
-      any_visible_stream = true;
+    if (view.Visible() &&
+        !(view.renderer && view.renderer->PresentsIndependently())) {
+      any_timer_driven_stream = true;
       break;
     }
   }
-  if (!any_visible_stream) {
+  if (!any_timer_driven_stream) {
     ui_->video_timer.stop();
     next_video_frame_time_ = {};
     return;

@@ -96,7 +96,7 @@ int main() {
            "committing direct-only and turning off forced relay keep TURN disabled");
     Expect(writer.SetDeviceCursorMode("manual", 0) == 0 && writer.SetVideoBitrateCapBps("manual", 0) == 0,
            "an explicit automatic choice can override a fixed desktop default");
-    prefs.default_bitrate_mbps = 101;
+    prefs.default_bitrate_mbps = 501;
     prefs.prefer_fast_lan_route = true;
     Expect(writer.SetDesktopPreferences(prefs) != 0, "an invalid advanced draft is rejected as a whole");
     ConfigCenter reader(path);
@@ -140,7 +140,7 @@ int main() {
   // 2. An invalid stored value sanitizes to the SAME platform default a
   //    missing key uses — never a hard-coded H.264. On Apple that is HEVC,
   //    elsewhere H.264. One platform default, one behaviour for both cases.
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
   const MiniRtcVideoCodec kPlatformDefault = MiniRtcVideoCodec::H265;
 #else
   const MiniRtcVideoCodec kPlatformDefault = MiniRtcVideoCodec::H264;

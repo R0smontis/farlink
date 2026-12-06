@@ -228,54 +228,81 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
   const auto install_dir = exe.parent_path();
   const auto staging = asset_path.parent_path();
   const auto script_path = staging / "apply_update.ps1";
+  const auto log_path = staging / "apply_update.log";
   const DWORD pid = GetCurrentProcessId();
 
   std::ostringstream ps;
   // UTF-8 BOM ensures Windows PowerShell 5.1 reads non-ASCII paths as UTF-8.
   ps << "\xEF\xBB\xBF"
      << "$ErrorActionPreference = 'Stop'\n"
-     << "$pidToWait = " << pid << "\n"
-     << "$deadline = (Get-Date).AddSeconds(30)\n"
-     << "while ((Get-Date) -lt $deadline) {\n"
-     << "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
-     << "  Start-Sleep -Milliseconds 150\n"
-     << "}\n";
+     << "$logPath = " << PowerShellSingleQuote(PathToUtf8(log_path)) << "\n"
+     << "$staging = " << PowerShellSingleQuote(PathToUtf8(staging)) << "\n"
+     << "try {\n"
+     << "  $pidToWait = " << pid << "\n"
+     << "  $deadline = (Get-Date).AddSeconds(30)\n"
+     << "  while ((Get-Date) -lt $deadline) {\n"
+     << "    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
+     << "    Start-Sleep -Milliseconds 150\n"
+     << "  }\n";
 
   if (kind == UpdateAssetKind::windows_setup_exe) {
-    ps << "$setup = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "$exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
-       << "$proc = Start-Process -FilePath $setup -ArgumentList "
+    ps << "  $setup = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
+       << "  $exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
+       << "  $proc = Start-Process -FilePath $setup -ArgumentList "
           "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS' "
           "-Wait -PassThru -WindowStyle Hidden\n"
-       << "if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $exe)) {\n"
-       << "  Start-Process -FilePath $exe\n"
-       << "}\n";
+       << "  if ($proc.ExitCode -ne 0) { throw \"Installer exited with code $($proc.ExitCode)\" }\n"
+       << "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }\n";
   } else {
     const auto extract_dir = staging / "extracted";
-    ps << "$zip = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "$dest = " << PowerShellSingleQuote(PathToUtf8(install_dir)) << "\n"
-       << "$extract = " << PowerShellSingleQuote(PathToUtf8(extract_dir)) << "\n"
-       << "$exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
-       << "if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }\n"
-       << "Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force\n"
-       << "$source = $extract\n"
-       << "$children = @(Get-ChildItem -LiteralPath $extract)\n"
-       << "if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }\n"
-       << "Get-ChildItem -LiteralPath $source -Force | ForEach-Object {\n"
-       << "  if ($_.Name -ieq 'config.ini' -or $_.Name -ieq 'data' -or $_.Name -ieq 'logs') { return }\n"
-       << "  Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force\n"
-       << "}\n"
-       << "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }\n";
+    ps << "  $zip = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
+       << "  $dest = " << PowerShellSingleQuote(PathToUtf8(install_dir)) << "\n"
+       << "  $extract = " << PowerShellSingleQuote(PathToUtf8(extract_dir)) << "\n"
+       << "  $exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
+       << "  if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }\n"
+       << "  Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force\n"
+       << "  $source = $extract\n"
+       << "  $children = @(Get-ChildItem -LiteralPath $extract)\n"
+       << "  if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }\n"
+       << "  Get-ChildItem -LiteralPath $source -Force | ForEach-Object {\n"
+       << "    if ($_.Name -ieq 'config.ini' -or $_.Name -ieq 'data' -or $_.Name -ieq 'logs') { return }\n"
+       << "    $item = $_.FullName\n"
+       << "    for ($attempt = 1; $attempt -le 10; $attempt++) {\n"
+       << "      try {\n"
+       << "        Copy-Item -LiteralPath $item -Destination $dest -Recurse -Force\n"
+       << "        break\n"
+       << "      } catch {\n"
+       << "        if ($attempt -eq 10) { throw }\n"
+       << "        Start-Sleep -Milliseconds 300\n"
+       << "      }\n"
+       << "    }\n"
+       << "  }\n"
+       << "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }\n";
   }
-  ps << "Remove-Item -LiteralPath " << PowerShellSingleQuote(PathToUtf8(staging))
-     << " -Recurse -Force -ErrorAction SilentlyContinue\n";
+  ps << "  Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue\n"
+     << "} catch {\n"
+     << "  $_ | Out-String | Set-Content -LiteralPath $logPath -Encoding UTF8\n"
+     << "  exit 1\n"
+     << "}\n";
   try {
     private_file::Write(script_path, ps.str());
   } catch (...) {
     return {.launched = false, .error = "无法写入更新脚本"};
   }
 
-  std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
+  std::wstring powershell = L"powershell.exe";
+  wchar_t sys_dir[MAX_PATH]{};
+  const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (sys_len > 0 && sys_len < MAX_PATH) {
+    const auto candidate = std::filesystem::path(sys_dir) /
+                           L"WindowsPowerShell\\v1.0\\powershell.exe";
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec)) {
+      powershell = L"\"" + candidate.wstring() + L"\"";
+    }
+  }
+  std::wstring cmd = powershell +
+                     L" -NoProfile -NonInteractive -WindowStyle Hidden "
                      L"-ExecutionPolicy Bypass -File \"" +
                      script_path.wstring() + L"\"";
   STARTUPINFOW si{};
@@ -283,9 +310,10 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
   PROCESS_INFORMATION pi{};
+  // Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW: on Windows
+  // powershell.exe exits immediately without running -File when both are set.
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                      CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr,
-                      &si, &pi)) {
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
     return {.launched = false, .error = "无法启动更新进程"};
   }
   CloseHandle(pi.hThread);

@@ -256,7 +256,10 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         props->background_snapshot_time_ = {};
         ++props->video_frame_sequence_;
         props->streaming_ = true;
-        runtime->NotifyVideoFrameReady(*props);
+        if (!native_renderer->PresentsIndependently() || size_changed ||
+            props->video_frame_sequence_ == 1) {
+          runtime->NotifyVideoFrameReady(*props);
+        }
         return;
       }
       if (submit_result == VideoRenderer::SubmitResult::dropped ||

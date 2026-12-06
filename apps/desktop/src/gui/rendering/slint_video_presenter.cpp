@@ -22,6 +22,9 @@
 #include <GL/gl.h>
 
 #include "platform/common/gui/opengl_video_renderer.h"
+#if defined(_WIN32)
+#include "platform/windows/gui/d3d11_video_renderer.h"
+#endif
 #endif
 
 namespace crossdesk {
@@ -138,6 +141,10 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
           std::lock_guard lock(gl_mutex);
           auto* opengl_renderer =
               dynamic_cast<OpenGlVideoRenderer*>(renderer.get());
+#if defined(_WIN32)
+          auto* d3d11_renderer =
+              dynamic_cast<WindowsD3D11VideoRenderer*>(renderer.get());
+#endif
           if (state == slint::RenderingState::RenderingSetup && stream) {
             gl_use_pixel_buffers = false;
             gl_last_outcome = {};
@@ -158,12 +165,82 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kGlClampToEdge);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
             gl_texture = texture;
+#if defined(_WIN32)
+            if (d3d11_renderer) {
+              HWND hwnd = (*stream)->window().win32_hwnd();
+              std::weak_ptr<Impl> weak_self = shared_from_this();
+              if (d3d11_renderer->Setup(hwnd, [weak_self] {
+                    if (auto self = weak_self.lock()) {
+                      self->MarkDirty();
+                    }
+                  })) {
+                d3d11_renderer->SetSelectedStream(remote_id);
+                MarkDirty();
+              }
+              return;
+            }
+#endif
             if (opengl_renderer && opengl_renderer->Setup()) {
               opengl_renderer->SetSelectedStream(remote_id);
               MarkDirty();
             }
             return;
           }
+
+#if defined(_WIN32)
+          if (state == slint::RenderingState::BeforeRendering && stream &&
+              d3d11_renderer && d3d11_renderer->IsReady()) {
+            const bool dcomp_active =
+                d3d11_renderer->IsDirectCompositionActive();
+            if (dcomp_active || (*stream)->get_native_video_enabled()) {
+              const auto window_size = (*stream)->window().size();
+              const float scale_factor =
+                  std::max(1.0f, (*stream)->window().scale_factor());
+              const int top_inset = static_cast<int>(std::lround(
+                  (*stream)->get_video_area_top() * scale_factor));
+              const bool rounded_window = (*stream)->get_custom_titlebar() &&
+                                          !(*stream)->get_fullscreen_enabled() &&
+                                          !(*stream)->window().is_maximized();
+              const int corner_radius =
+                  rounded_window ? static_cast<int>(std::lround(
+                                       kStreamWindowCornerRadius * scale_factor))
+                                 : 0;
+              const auto transform = (*stream)->get_viewing_transform();
+              const auto outcome = d3d11_renderer->OnBeforeRendering(
+                  remote_id, static_cast<int>(window_size.width),
+                  static_cast<int>(window_size.height), top_inset, corner_radius,
+                  transform.zoom, std::lround(transform.pan_x * scale_factor),
+                  std::lround(transform.pan_y * scale_factor));
+              if (!dcomp_active) {
+                if (outcome.result == VideoRenderer::RenderResult::idle) {
+                  return;
+                }
+                if (outcome.result == VideoRenderer::RenderResult::failed) {
+                  gl_use_pixel_buffers = true;
+                  LOG_WARN("Switching Slint video presentation to pixel buffers");
+                }
+                const bool changed = gl_last_outcome.result != outcome.result ||
+                    gl_last_outcome.sequence != outcome.sequence ||
+                    gl_last_outcome.width != outcome.width ||
+                    gl_last_outcome.height != outcome.height;
+                gl_last_outcome = outcome;
+                if (changed) {
+                  MarkDirty();
+                }
+              }
+              return;
+            }
+          }
+
+          if (state == slint::RenderingState::AfterRendering && stream &&
+              d3d11_renderer && d3d11_renderer->IsDirectCompositionActive()) {
+            const auto window_size = (*stream)->window().size();
+            d3d11_renderer->OnAfterRendering(
+                static_cast<int>(window_size.width),
+                static_cast<int>(window_size.height));
+            return;
+          }
+#endif
 
           if (state == slint::RenderingState::BeforeRendering && stream &&
               opengl_renderer && opengl_renderer->IsReady() &&
@@ -236,6 +313,11 @@ struct SlintVideoPresenter::Impl : std::enable_shared_from_this<Impl> {
           }
 
           if (state == slint::RenderingState::RenderingTeardown) {
+#if defined(_WIN32)
+            if (d3d11_renderer) {
+              d3d11_renderer->Teardown();
+            }
+#endif
             if (opengl_renderer) {
               opengl_renderer->Teardown();
             }
@@ -384,6 +466,21 @@ void SlintVideoPresenter::UpdateViewingTransform() {
     const auto t = (*impl_->stream)->get_viewing_transform();
     metal->SetViewingTransform(t.zoom, t.pan_x, t.pan_y);
   }
+#elif defined(_WIN32)
+  if (auto* d3d11 =
+          dynamic_cast<WindowsD3D11VideoRenderer*>(impl_->renderer.get());
+      d3d11 && d3d11->IsDirectCompositionActive()) {
+    const auto window_size = (*impl_->stream)->window().size();
+    const float scale_factor =
+        std::max(1.0f, (*impl_->stream)->window().scale_factor());
+    const int top_inset = static_cast<int>(
+        std::lround((*impl_->stream)->get_video_area_top() * scale_factor));
+    const auto t = (*impl_->stream)->get_viewing_transform();
+    d3d11->UpdateViewport(static_cast<int>(window_size.width),
+                          static_cast<int>(window_size.height), top_inset,
+                          t.zoom, std::lround(t.pan_x * scale_factor),
+                          std::lround(t.pan_y * scale_factor));
+  }
 #endif
   (*impl_->stream)->window().request_redraw();
 }
@@ -441,6 +538,56 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
     return result;
   }
 #elif !defined(__OHOS__)
+#if defined(_WIN32)
+  if (auto* d3d11_renderer =
+          dynamic_cast<WindowsD3D11VideoRenderer*>(impl_->renderer.get());
+      d3d11_renderer && d3d11_renderer->IsReady()) {
+    bool needs_redraw = d3d11_renderer->SetSelectedStream(impl_->remote_id);
+    if (!(*impl_->stream)->get_native_video_enabled()) {
+      (*impl_->stream)->set_native_video_enabled(true);
+      needs_redraw = true;
+    }
+    if (d3d11_renderer->IsDirectCompositionActive()) {
+      const auto outcome = d3d11_renderer->TakePresentedState(
+          impl_->remote_id, &result.presented_timestamps);
+      const bool has_frame =
+          outcome.result == VideoRenderer::RenderResult::rendered;
+      impl_->UpdateHasFrame(has_frame);
+      if (has_frame) {
+        result.width = outcome.width;
+        result.height = outcome.height;
+        result.new_frame = impl_->MarkPresented(outcome.sequence);
+      }
+      if (needs_redraw) {
+        (*impl_->stream)->window().request_redraw();
+      }
+      return result;
+    }
+    // OpenGL fallback hosted inside WindowsD3D11VideoRenderer.
+    VideoRenderer::RenderOutcome outcome;
+    {
+      std::lock_guard lock(impl_->gl_mutex);
+      outcome = impl_->gl_last_outcome;
+    }
+    const bool has_frame =
+        outcome.result == VideoRenderer::RenderResult::rendered;
+    impl_->UpdateHasFrame(has_frame);
+    if (has_frame) {
+      result.width = outcome.width;
+      result.height = outcome.height;
+      result.new_frame = impl_->MarkPresented(outcome.sequence);
+    }
+    const uint64_t pending_sequence =
+        d3d11_renderer->PendingFrameSequence(impl_->remote_id);
+    if (needs_redraw ||
+        (pending_sequence != 0 &&
+         impl_->gl_requested_sequence != pending_sequence)) {
+      impl_->gl_requested_sequence = pending_sequence;
+      (*impl_->stream)->window().request_redraw();
+    }
+    return result;
+  }
+#endif
   auto* opengl_renderer =
       dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
   if (opengl_renderer && opengl_renderer->IsReady()) {
@@ -598,6 +745,29 @@ SlintVideoPresenter::PresentResult SlintVideoPresenter::Present(
   return result;
 }
 
+SlintVideoPresenter::PresentResult
+SlintVideoPresenter::DrainIndependentPresentation() {
+  PresentResult result;
+#if defined(_WIN32)
+  if (!impl_->stream) return result;
+  if (auto* d3d11_renderer =
+          dynamic_cast<WindowsD3D11VideoRenderer*>(impl_->renderer.get());
+      d3d11_renderer && d3d11_renderer->IsDirectCompositionActive()) {
+    const auto outcome = d3d11_renderer->TakePresentedState(
+        impl_->remote_id, &result.presented_timestamps);
+    const bool has_frame =
+        outcome.result == VideoRenderer::RenderResult::rendered;
+    impl_->UpdateHasFrame(has_frame);
+    if (has_frame) {
+      result.width = outcome.width;
+      result.height = outcome.height;
+      result.new_frame = impl_->MarkPresented(outcome.sequence);
+    }
+  }
+#endif
+  return result;
+}
+
 void SlintVideoPresenter::Detach() {
   impl_->renderer->SetSelectedStream({});
 #if defined(__APPLE__)
@@ -607,6 +777,11 @@ void SlintVideoPresenter::Detach() {
   }
   impl_->attachment_attempts = 0;
   impl_->skip_attachment_once = false;
+#elif defined(_WIN32)
+  if (auto* d3d11_renderer =
+          dynamic_cast<WindowsD3D11VideoRenderer*>(impl_->renderer.get())) {
+    d3d11_renderer->ClearUiNotify();
+  }
 #endif
   impl_->ui_has_frame = false;
   impl_->stream = nullptr;

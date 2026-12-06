@@ -89,7 +89,11 @@ struct PeerState {
   std::string file_feedback_label_ = kFileFeedbackStream;
   std::string clipboard_label_ = kClipboardStream;
   MiniRtcParams params_{};
+#if defined(__APPLE__) || defined(_WIN32)
+  MiniRtcVideoCodec preferred_video_codec_ = MiniRtcVideoCodec::H265;
+#else
   MiniRtcVideoCodec preferred_video_codec_ = MiniRtcVideoCodec::H264;
+#endif
 };
 
 // OS-specific service and permission state is kept separate from transport

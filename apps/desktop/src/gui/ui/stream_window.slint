@@ -449,7 +449,7 @@ export component StreamWindow inherits Window {
         : StreamStrings.watch-mode + " — " + root.session-title;
     icon: @image-url("../../../resources/linux/farlink_256x256.png");
     preferred-width: 1280px;
-    preferred-height: 720px + (root.custom-titlebar ? 32px : 0px);
+    preferred-height: 720px + (root.custom-titlebar || root.windows-titlebar ? 32px : 0px);
     min-width: root.minimum-window-width;
     min-height: root.minimum-window-height;
     no-frame: root.custom-titlebar;
@@ -458,10 +458,10 @@ export component StreamWindow inherits Window {
     default-font-size: ImGuiFontStyle.base;
 
     out property <length> minimum-window-width: 640px;
-    out property <length> minimum-window-height: 360px + (root.custom-titlebar ? 32px : 0px);
+    out property <length> minimum-window-height: 360px + (root.custom-titlebar || root.windows-titlebar ? 32px : 0px);
 
     in property <bool> custom-titlebar: false;
-    // True when the host platform embeds the window-mode "控制中心" button inside
+    in property <bool> windows-titlebar: false;
     // its native titlebar (macOS NSTitlebarAccessoryViewController). False on
     // platforms that render the Slint topbar inside the window surface.
     in property <bool> native-titlebar-control: false;
@@ -1253,23 +1253,32 @@ export component StreamWindow inherits Window {
             x: 0px; y: 0px;
             width: parent.width;
             height: root.titlebar-height;
-            background: CcTheme.topbar;
+            background: root.windows-titlebar ? #f9f9f9 : CcTheme.topbar;
             z: 100;
 
+            if root.windows-titlebar: Image {
+                x: 10px;
+                y: 8px;
+                width: 16px;
+                height: 16px;
+                source: @image-url("../../../resources/linux/farlink_16x16.png");
+                image-fit: contain;
+            }
             Text {
-                x: 12px;
-                width: max(0px, topbar-watch-btn.x - 20px);
+                x: root.windows-titlebar ? 32px : 12px;
+                width: max(0px, topbar-watch-btn.x - (root.windows-titlebar ? 40px : 20px));
                 height: parent.height;
                 text: root.title;
-                color: root.window-active ? CcTheme.text : CcTheme.muted;
-                font-size: 12px; font-weight: 600;
+                color: root.window-active ? (root.windows-titlebar ? #202124 : CcTheme.text) : CcTheme.muted;
+                font-size: 12px;
+                font-weight: root.windows-titlebar ? 400 : 600;
                 vertical-alignment: center; overflow: elide;
             }
             if root.custom-titlebar: TouchArea {
                 x: 0px; width: max(0px, topbar-watch-btn.x - 4px); height: parent.height;
                 property <int> phase: self.pressed ? 1 : 0;
                 changed phase => { root.stream-title-drag(phase, self.mouse-x, self.mouse-y); }
-                moved => { if self.pressed { root.stream-title-drag(2, self.mouse-x, self.mouse-y); } }
+                moved => { if (self.pressed) { root.stream-title-drag(2, self.mouse-x, self.mouse-y); } }
                 double-clicked => { root.toggle-maximize-stream-window(); }
             }
 
@@ -1319,7 +1328,8 @@ export component StreamWindow inherits Window {
             // "控制中心" button sitting inside the window topbar (reference image #1:
             // rounded 6px rect, 24px tall, icon + label, subtle fill on hover/active).
             topbar-cc-btn := Rectangle {
-                x: root.custom-titlebar ? parent.width - 122px - self.width : parent.width - self.width - 10px;
+                x: root.windows-titlebar ? parent.width - 138px - 8px - self.width
+                    : root.custom-titlebar ? parent.width - 122px - self.width : parent.width - self.width - 10px;
                 y: (parent.height - self.height) / 2;
                 width: 86px; height: 24px;
                 border-radius: 6px;
@@ -1347,6 +1357,78 @@ export component StreamWindow inherits Window {
                 }
             }
 
+            if root.windows-titlebar: Rectangle {
+                x: parent.width - 138px;
+                y: 0px;
+                width: 46px;
+                height: parent.height;
+                background: win-min-touch.pressed ? #c7c7c7
+                    : win-min-touch.has-hover ? #e5e5e5 : transparent;
+                accessible-role: button;
+                accessible-label: StreamStrings.window-minimize;
+                accessible-action-default => { win-min-touch.clicked(); }
+                Rectangle {
+                    x: 18px; y: 16px; width: 10px; height: 1px;
+                    background: root.window-active ? #202124 : #6b7280;
+                }
+                win-min-touch := TouchArea {
+                    clicked => { root.minimize-stream-window(); }
+                    scroll-event(event) => { accept }
+                }
+            }
+            if root.windows-titlebar: Rectangle {
+                x: parent.width - 92px;
+                y: 0px;
+                width: 46px;
+                height: parent.height;
+                background: win-max-touch.pressed ? #c7c7c7
+                    : win-max-touch.has-hover ? #e5e5e5 : transparent;
+                accessible-role: button;
+                accessible-label: root.window-maximized
+                    ? StreamStrings.window-restore : StreamStrings.window-maximize;
+                accessible-action-default => { win-max-touch.clicked(); }
+                if !root.window-maximized: Rectangle {
+                    x: 18px; y: 11px; width: 10px; height: 10px;
+                    border-width: 1px;
+                    border-color: root.window-active ? #202124 : #6b7280;
+                    background: transparent;
+                }
+                if root.window-maximized: Path {
+                    x: 18px; y: 11px; width: 10px; height: 10px;
+                    viewbox-width: 10; viewbox-height: 10;
+                    commands: "M 0 2 L 8 2 L 8 10 L 0 10 Z M 2 2 L 2 0 L 10 0 L 10 8 L 8 8";
+                    stroke: root.window-active ? #202124 : #6b7280;
+                    stroke-width: 1px;
+                    fill: transparent;
+                }
+                win-max-touch := TouchArea {
+                    clicked => { root.toggle-maximize-stream-window(); }
+                    scroll-event(event) => { accept }
+                }
+            }
+            if root.windows-titlebar: Rectangle {
+                x: parent.width - 46px;
+                y: 0px;
+                width: 46px;
+                height: parent.height;
+                background: win-close-touch.pressed ? #b3251b
+                    : win-close-touch.has-hover ? #c42b1c : transparent;
+                accessible-role: button;
+                accessible-label: StreamStrings.window-close;
+                accessible-action-default => { win-close-touch.clicked(); }
+                Path {
+                    x: 18px; y: 11px; width: 10px; height: 10px;
+                    viewbox-width: 10; viewbox-height: 10;
+                    commands: "M 0.5 0.5 L 9.5 9.5 M 9.5 0.5 L 0.5 9.5";
+                    stroke: win-close-touch.has-hover || win-close-touch.pressed
+                        ? white : (root.window-active ? #202124 : #6b7280);
+                    stroke-width: 1px;
+                }
+                win-close-touch := TouchArea {
+                    clicked => { root.close-stream-window(); }
+                    scroll-event(event) => { accept }
+                }
+            }
             if root.custom-titlebar: Rectangle {
                 x: parent.width - 114px; y: 4px; width: 24px; height: 24px; border-radius: 12px;
                 background: min-t.pressed ? #c0bfbc : min-t.has-hover ? #deddda : #e6e6e6;

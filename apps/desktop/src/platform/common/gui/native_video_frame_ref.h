@@ -91,6 +91,18 @@ inline const MiniRtcNativeVideoFrame *GetOpenGlNativeFrame(
                ? native
                : nullptr;
   }
+  if (native->type == MiniRtcNativeVideoFrameD3D11Bgra) {
+    return native->payload.d3d11_bgra.texture &&
+                   native->payload.d3d11_bgra.device
+               ? native
+               : nullptr;
+  }
+  if (native->type == MiniRtcNativeVideoFrameD3D11Nv12Texture) {
+    return native->payload.d3d11_nv12_texture.texture &&
+                   native->payload.d3d11_nv12_texture.device
+               ? native
+               : nullptr;
+  }
   return nullptr;
 }
 
