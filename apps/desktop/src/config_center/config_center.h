@@ -37,6 +37,7 @@ class ConfigCenter {
     BRAZILIAN_PORTUGUESE = 9, SYSTEM = 10
   };
   enum class CONNECTION_MODE { DEVICE_ID = 0, DIRECT_IP = 1 };
+  enum class UPDATE_CHANNEL { STABLE = 0, BETA = 1 };
   using VIDEO_ENCODE_FORMAT = MiniRtcVideoCodec;
 #if defined(__APPLE__) || defined(_WIN32)
   // Single source of truth for the platform's default codec, used by the member
@@ -153,6 +154,7 @@ class ConfigCenter {
   // write config
   int SetLanguage(LANGUAGE language);
   int SetAutomaticUpdateChecks(bool enabled);
+  int SetUpdateChannel(UPDATE_CHANNEL channel);
   void RecordUpdateCheckMinute(long minute);
   int SetConnectionMode(CONNECTION_MODE mode);
   int SetIpDirectEnabled(bool enabled);
@@ -252,6 +254,8 @@ class ConfigCenter {
   bool ShowNetworkOverlay() const { return show_network_overlay_; }
   bool SilentAutostart() const { return silent_autostart_; }
   bool AutomaticUpdateChecks() const { return automatic_update_checks_; }
+  // No explicit preference: let the installed release choose its default.
+  std::optional<UPDATE_CHANNEL> GetUpdateChannel() const;
   long LastUpdateCheckMinute() const { return last_update_check_minute_; }
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
@@ -380,6 +384,7 @@ class ConfigCenter {
   bool show_network_overlay_ = false;
   bool silent_autostart_ = true;
   bool automatic_update_checks_ = true;
+  std::optional<UPDATE_CHANNEL> update_channel_;
   long last_update_check_minute_ = 0;
   int default_bitrate_mbps_ = 0;
   int default_cursor_mode_ = 0;

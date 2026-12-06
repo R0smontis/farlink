@@ -146,6 +146,9 @@ inline int ApplyMainWindowStrings(
   };
   strings.set_advanced(label("高级设置"));
   strings.set_automatic_update_checks(label("启动时检查更新"));
+  strings.set_update_channel(label("更新频道"));
+  strings.set_update_channel_stable(label("正式版"));
+  strings.set_update_channel_beta(label("测试版"));
   strings.set_preferences_file(label("设置文件"));
   strings.set_import_preferences(label("导入设置"));
   strings.set_export_preferences(label("导出设置"));

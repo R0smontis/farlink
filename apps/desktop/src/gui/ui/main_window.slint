@@ -106,6 +106,9 @@ export global UiStrings {
     in-out property <string> server-port: "Signal port";
     in-out property <string> version: "Version";
     in-out property <string> automatic-update-checks: "Check for updates on startup";
+    in-out property <string> update-channel: "Update channel";
+    in-out property <string> update-channel-stable: "Stable";
+    in-out property <string> update-channel-beta: "Beta";
     in-out property <string> preferences-file: "Settings file";
     in-out property <string> import-preferences: "Import settings";
     in-out property <string> export-preferences: "Export settings";
@@ -888,6 +891,8 @@ export component MainWindow inherits Window {
     callback open-about-link(string);
     in property <bool> update-check-supported: false;
     in-out property <bool> automatic-update-checks: true;
+    in-out property <int> update-channel-index: 0;
+    in property <bool> update-channel-enabled: true;
     in property <bool> update-checking: false;
     in property <bool> update-install-supported: false;
     in property <bool> update-downloading: false;
@@ -895,6 +900,7 @@ export component MainWindow inherits Window {
     in property <float> update-download-progress: 0;
     in property <string> update-check-status;
     in property <string> available-update-tag;
+    callback select-update-channel(int);
     callback check-for-updates();
     callback open-update-release();
     callback start-update-download();
@@ -3370,6 +3376,20 @@ export component MainWindow inherits Window {
                     }
                     if root.update-check-supported: VerticalLayout {
                         spacing: 8px;
+                        SettingsRow {
+                            label: UiStrings.update-channel; divider: false;
+                            enabled: root.update-channel-enabled && !root.update-checking
+                                && !root.update-downloading && !root.update-installing;
+                            label-reserve: update-channel-select.width + 32px;
+                            update-channel-select := SettingsSelect {
+                                x: parent.width - self.width - 12px; y: 4px; width: 160px;
+                                enabled: parent.enabled;
+                                model: [UiStrings.update-channel-stable, UiStrings.update-channel-beta];
+                                current-index <=> root.update-channel-index;
+                                accessible-label: UiStrings.update-channel;
+                                selected(index) => { root.select-update-channel(index); }
+                            }
+                        }
                         HorizontalLayout {
                             alignment: start;
                             spacing: 8px;

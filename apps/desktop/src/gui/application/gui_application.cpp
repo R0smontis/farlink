@@ -1392,6 +1392,7 @@ struct GuiApplication::SlintUi {
   struct PendingUpdateInstall {
     std::filesystem::path asset_path;
     updates::UpdateAssetKind kind = updates::UpdateAssetKind::none;
+    std::string target_tag;
     std::chrono::steady_clock::time_point launch_at{};
   };
   std::optional<PendingUpdateInstall> pending_update_install;
@@ -2009,6 +2010,16 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_show_network_overlay(preferences.show_network_overlay);
   main->set_silent_autostart(preferences.silent_autostart);
   main->set_automatic_update_checks(config_center_->AutomaticUpdateChecks());
+#ifndef __OHOS__
+  const auto configured_update_channel = config_center_->GetUpdateChannel();
+  const int update_channel_index = configured_update_channel
+      ? (*configured_update_channel == ConfigCenter::UPDATE_CHANNEL::BETA ? 1 : 0)
+      : (updates::DefaultUpdateChannel(CROSSDESK_VERSION) ==
+                 updates::UpdateChannel::beta
+             ? 1
+             : 0);
+  main->set_update_channel_index(update_channel_index);
+#endif
 #if defined(__OHOS__)
   main->set_silent_autostart_available(false);
 #endif
@@ -2475,6 +2486,9 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   });
   main->on_cancel_settings([this, main] {
     ResetSettingsUi(main->get_gallery_mode());
+  });
+  main->on_select_update_channel([main](int index) {
+    if (index >= 0 && index <= 1) main->set_update_channel_index(index);
   });
 #if defined(__OHOS__)
   main->on_refresh_autostart_status([] { RefreshHarmonyAutostartStatus(); });
@@ -3396,8 +3410,8 @@ void GuiApplication::Tick() {
       std::chrono::steady_clock::now() >= ui_->pending_update_install->launch_at) {
     auto pending = std::move(*ui_->pending_update_install);
     ui_->pending_update_install.reset();
-    const auto launch =
-        updates::LaunchStagedInstall(pending.asset_path, pending.kind);
+    const auto launch = updates::LaunchStagedInstall(
+        pending.asset_path, pending.kind, pending.target_tag);
     if (launch.launched) {
       LOG_INFO("Staged update installer launched; shutting down to apply update");
       exit_ = true;
@@ -7475,7 +7489,12 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
   }
   if (!SaveNetworkOverlayPresetsFromUi(gallery_window)) return false;
 #ifndef __OHOS__
-  if (config_center_->SetAutomaticUpdateChecks(main->get_automatic_update_checks()) != 0) {
+  if (config_center_->SetAutomaticUpdateChecks(main->get_automatic_update_checks()) != 0 ||
+      main->get_update_channel_index() < 0 || main->get_update_channel_index() > 1 ||
+      config_center_->SetUpdateChannel(
+          main->get_update_channel_index() == 1
+              ? ConfigCenter::UPDATE_CHANNEL::BETA
+              : ConfigCenter::UPDATE_CHANNEL::STABLE) != 0) {
     main->set_settings_tab(0);
     main->set_settings_save_error(UiText(localization::Literal(
         "保存失败，请重试", localization_language_index_)));
@@ -10643,6 +10662,7 @@ bool GuiApplication::BeginUpdateInstallRestart(
   ui_->pending_update_install = SlintUi::PendingUpdateInstall{
       .asset_path = asset_path,
       .kind = kind,
+      .target_tag = target_tag,
       .launch_at = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds(controllers.empty() ? 50 : 350),
   };

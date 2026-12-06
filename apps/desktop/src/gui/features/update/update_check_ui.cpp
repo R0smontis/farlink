@@ -104,10 +104,18 @@ void UpdateCheckUi::Start(bool manual) {
   download_result_.reset();
   result_.reset();
   try {
+    // Resolve the channel on the UI thread so the worker only performs the
+    // network request. An absent preference follows the installed build.
+    const auto configured_channel = config_.GetUpdateChannel();
+    const UpdateChannel channel = configured_channel
+        ? (*configured_channel == ConfigCenter::UPDATE_CHANNEL::BETA
+               ? UpdateChannel::beta
+               : UpdateChannel::stable)
+        : DefaultUpdateChannel(version_);
     // Only the worker owns the HTTPS request. Dropping the future on quit
     // neither waits on DNS nor lets the worker touch the destroyed UI.
     std::packaged_task<CheckResult()> work(
-        [version = version_] { return CheckForUpdate(version); });
+        [version = version_, channel] { return CheckForUpdate(version, channel); });
     auto pending = work.get_future();
     std::thread(std::move(work)).detach();
     pending_ = std::move(pending);
@@ -116,7 +124,6 @@ void UpdateCheckUi::Start(bool manual) {
   } catch (const std::system_error&) {
     if (manual_) result_ = CheckResult{.error = CheckError::network};
   }
-  Present();
 }
 
 void UpdateCheckUi::StartDownload() {

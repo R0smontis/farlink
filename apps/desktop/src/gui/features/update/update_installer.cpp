@@ -136,13 +136,22 @@ bool CanAutoInstall(UpdateAssetKind kind) {
 }
 
 InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
-                                        UpdateAssetKind kind) {
+                                        UpdateAssetKind kind,
+                                        std::string_view target_tag) {
   if (!CanAutoInstall(kind)) {
     return {.launched = false, .error = "当前安装方式不支持自动更新"};
   }
   std::error_code ec;
   if (!std::filesystem::is_regular_file(asset_path, ec)) {
     return {.launched = false, .error = "更新文件不存在"};
+  }
+  std::string target_version(target_tag);
+  if (!target_version.empty() &&
+      (target_version.front() == 'v' || target_version.front() == 'V')) {
+    target_version.erase(0, 1);
+  }
+  if (target_version.empty()) {
+    return {.launched = false, .error = "更新目标版本无效"};
   }
 
 #if defined(__APPLE__)
@@ -160,40 +169,80 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
          << "TARGET=" << ShellQuote(bundle.string()) << "\n"
          << "STAGING=" << ShellQuote(staging.string()) << "\n"
          << "LOG=" << ShellQuote(log_path.string()) << "\n"
-         << "exec >>\"$LOG\" 2>&1\n"
-         << "i=0\n"
-         << "while kill -0 \"$PID\" 2>/dev/null; do\n"
-         << "  i=$((i + 1))\n"
-         << "  if [ \"$i\" -gt 300 ]; then break; fi\n"
-         << "  sleep 0.1\n"
-         << "done\n"
-         << "MOUNT_DIR=\"$STAGING/mount\"\n"
-         << "mkdir -p \"$MOUNT_DIR\"\n"
-         << "cleanup() {\n"
-         << "  hdiutil detach \"$MOUNT_DIR\" -quiet 2>/dev/null || true\n"
-         << "}\n"
-         << "trap cleanup EXIT\n"
-         << "hdiutil attach \"$DMG\" -nobrowse -readonly -mountpoint \"$MOUNT_DIR\" -quiet\n"
-         << "SRC_APP=\"\"\n"
-         << "for cand in \"$MOUNT_DIR\"/*.app; do\n"
-         << "  if [ -d \"$cand\" ]; then SRC_APP=\"$cand\"; break; fi\n"
-         << "done\n"
-         << "if [ -z \"$SRC_APP\" ]; then exit 1; fi\n"
-         << "NEW_APP=\"${TARGET}.new\"\n"
-         << "BAK_APP=\"${TARGET}.bak\"\n"
-         << "rm -rf \"$NEW_APP\" \"$BAK_APP\"\n"
-         << "ditto \"$SRC_APP\" \"$NEW_APP\"\n"
-         << "xattr -dr com.apple.quarantine \"$NEW_APP\" 2>/dev/null || true\n"
-         << "mv \"$TARGET\" \"$BAK_APP\"\n"
-         << "if mv \"$NEW_APP\" \"$TARGET\"; then\n"
-         << "  rm -rf \"$BAK_APP\"\n"
-         << "else\n"
-         << "  mv \"$BAK_APP\" \"$TARGET\" 2>/dev/null || true\n"
-         << "  exit 1\n"
-         << "fi\n"
-         << "cleanup\n"
-         << "open -n \"$TARGET\" || open \"$TARGET\"\n"
-         << "rm -rf \"$STAGING\"\n";
+         << "EXPECTED_RELEASE=" << ShellQuote(target_version) << "\n"
+         << R"SH(exec >>"$LOG" 2>&1
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+EXPECTED_BASE="${EXPECTED_RELEASE%%[-+]*}"
+TARGET_INFO="$TARGET/Contents/Info.plist"
+EXPECTED_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET_INFO")
+APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_INFO")
+[ -n "$EXPECTED_ID" ] || fail 'Missing installed bundle identifier'
+case "$APP_EXEC" in
+  ''|.|..|*/*) fail 'Invalid bundle executable name' ;;
+esac
+validate_bundle() {
+  bundle_info="$1/Contents/Info.plist"
+  bundle_release=$(/usr/libexec/PlistBuddy -c 'Print :FarlinkReleaseVersion' "$bundle_info") || return 1
+  case "$bundle_release" in v*|V*) bundle_release="${bundle_release#?}" ;; esac
+  [ "$bundle_release" = "$EXPECTED_RELEASE" ] || return 1
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle_info")" = "$EXPECTED_ID" ] || return 1
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle_info")" = "$APP_EXEC" ] || return 1
+  [ -f "$1/Contents/MacOS/$APP_EXEC" ] && [ -x "$1/Contents/MacOS/$APP_EXEC" ]
+}
+MOUNT_DIR="$STAGING/mount"
+MOUNTED=0
+NEW_APP=''
+cleanup() {
+  if [ "$MOUNTED" -eq 1 ]; then
+    /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+  fi
+  if [ -n "$NEW_APP" ]; then /bin/rm -rf "$NEW_APP"; fi
+}
+trap cleanup EXIT
+/bin/mkdir -p "$MOUNT_DIR"
+/usr/bin/hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
+MOUNTED=1
+SRC_APP=''
+for cand in "$MOUNT_DIR"/*.app; do
+  if [ -d "$cand" ]; then SRC_APP="$cand"; break; fi
+done
+[ -n "$SRC_APP" ] || fail 'No application bundle in update package'
+validate_bundle "$SRC_APP" || fail 'Staged bundle version does not match target release'
+NEW_APP=$(/usr/bin/mktemp -d "${TARGET}.update.XXXXXX")
+BAK_APP="${NEW_APP}.bak"
+/usr/bin/ditto "$SRC_APP" "$NEW_APP"
+/usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
+validate_bundle "$NEW_APP" || fail 'Copied bundle version does not match target release'
+/usr/bin/cmp -s "$SRC_APP/Contents/MacOS/$APP_EXEC" "$NEW_APP/Contents/MacOS/$APP_EXEC" || fail 'Staged executable copy is incomplete'
+NEW_ID=$(/usr/bin/stat -f '%d:%i' "$NEW_APP")
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  if [ "$i" -ge 300 ]; then fail 'Timed out waiting for Farlink to exit'; fi
+  /bin/sleep 0.1
+  i=$((i + 1))
+done
+/bin/mv "$TARGET" "$BAK_APP"
+if ! /bin/mv "$NEW_APP" "$TARGET"; then
+  /bin/mv "$BAK_APP" "$TARGET" 2>/dev/null || true
+  fail 'Failed to replace installed bundle'
+fi
+if ! validate_bundle "$TARGET" ||
+   [ "$(/usr/bin/stat -f '%d:%i' "$TARGET")" != "$NEW_ID" ] ||
+   ! /usr/bin/cmp -s "$SRC_APP/Contents/MacOS/$APP_EXEC" "$TARGET/Contents/MacOS/$APP_EXEC"; then
+  /bin/mv "$TARGET" "$NEW_APP" && /bin/mv "$BAK_APP" "$TARGET" || true
+  fail 'Installed bundle verification failed; application was not relaunched'
+fi
+/bin/rm -rf "$BAK_APP"
+cleanup
+trap - EXIT
+/usr/bin/open -g -n "$TARGET"
+/bin/rm -rf "$STAGING"
+)SH";
 
   try {
     private_file::Write(script_path, script.str());
@@ -237,53 +286,93 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
      << "$ErrorActionPreference = 'Stop'\n"
      << "$logPath = " << PowerShellSingleQuote(PathToUtf8(log_path)) << "\n"
      << "$staging = " << PowerShellSingleQuote(PathToUtf8(staging)) << "\n"
-     << "try {\n"
-     << "  $pidToWait = " << pid << "\n"
-     << "  $deadline = (Get-Date).AddSeconds(30)\n"
-     << "  while ((Get-Date) -lt $deadline) {\n"
-     << "    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
-     << "    Start-Sleep -Milliseconds 150\n"
-     << "  }\n";
+     << "$exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
+     << "$dest = " << PowerShellSingleQuote(PathToUtf8(install_dir)) << "\n"
+     << "$targetTag = " << PowerShellSingleQuote(target_version) << "\n"
+     << "$pidToWait = " << pid << "\n"
+     << R"PS(function ConvertTo-ReleaseVersion([string]$value) {
+  $match = [regex]::Match($value.Trim(), '\A[vV]?(?<core>[0-9]+(?:\.[0-9]+){2,3})(?<suffix>(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)\z')
+  if (-not $match.Success) { throw "Invalid or missing product version: $value" }
+  $core = [version]$match.Groups['core'].Value
+  return [pscustomobject]@{
+    Numeric = [version]::new($core.Major, $core.Minor, $core.Build, [Math]::Max(0, $core.Revision))
+    Suffix = $match.Groups['suffix'].Value
+  }
+}
+function Assert-TargetVersion([string]$path) {
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected executable is missing: $path" }
+  $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+  $actual = ConvertTo-ReleaseVersion $info.ProductVersion
+  if ($actual.Numeric -ne $targetVersion.Numeric -or $actual.Suffix -cne $targetVersion.Suffix) {
+    throw "Product version '$($info.ProductVersion)' does not match target '$targetTag': $path"
+  }
+}
+try {
+  $targetVersion = ConvertTo-ReleaseVersion $targetTag
+  $expectedExeHash = $null
+)PS";
 
   if (kind == UpdateAssetKind::windows_setup_exe) {
     ps << "  $setup = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "  $exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
-       << "  $proc = Start-Process -FilePath $setup -ArgumentList "
-          "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS' "
-          "-Wait -PassThru -WindowStyle Hidden\n"
-       << "  if ($proc.ExitCode -ne 0) { throw \"Installer exited with code $($proc.ExitCode)\" }\n"
-       << "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }\n";
+       << "  Assert-TargetVersion $setup\n";
   } else {
     const auto extract_dir = staging / "extracted";
     ps << "  $zip = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "  $dest = " << PowerShellSingleQuote(PathToUtf8(install_dir)) << "\n"
        << "  $extract = " << PowerShellSingleQuote(PathToUtf8(extract_dir)) << "\n"
-       << "  $exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
-       << "  if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }\n"
-       << "  Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force\n"
-       << "  $source = $extract\n"
-       << "  $children = @(Get-ChildItem -LiteralPath $extract)\n"
-       << "  if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }\n"
-       << "  Get-ChildItem -LiteralPath $source -Force | ForEach-Object {\n"
-       << "    if ($_.Name -ieq 'config.ini' -or $_.Name -ieq 'data' -or $_.Name -ieq 'logs') { return }\n"
-       << "    $item = $_.FullName\n"
-       << "    for ($attempt = 1; $attempt -le 10; $attempt++) {\n"
-       << "      try {\n"
-       << "        Copy-Item -LiteralPath $item -Destination $dest -Recurse -Force\n"
-       << "        break\n"
-       << "      } catch {\n"
-       << "        if ($attempt -eq 10) { throw }\n"
-       << "        Start-Sleep -Milliseconds 300\n"
-       << "      }\n"
-       << "    }\n"
-       << "  }\n"
-       << "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }\n";
+       << R"PS(  if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+  Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+  $source = $extract
+  $children = @(Get-ChildItem -LiteralPath $extract -Force)
+  if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }
+  $sourceExe = Join-Path $source 'farlink.exe'
+  Assert-TargetVersion $sourceExe
+  $expectedExeHash = (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash
+)PS";
   }
-  ps << "  Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue\n"
-     << "} catch {\n"
-     << "  $_ | Out-String | Set-Content -LiteralPath $logPath -Encoding UTF8\n"
-     << "  exit 1\n"
-     << "}\n";
+  ps << R"PS(  $oldExeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+  $parent = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+  if ($null -ne $parent -and -not $parent.WaitForExit(30000)) {
+    throw 'Timed out waiting for Farlink to exit; application was not relaunched'
+  }
+)PS";
+  if (kind == UpdateAssetKind::windows_setup_exe) {
+    ps << R"PS(  $arguments = @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+                  '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', ('/DIR="' + $dest + '"'))
+  $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -WindowStyle Hidden
+  $null = $proc.Handle
+  if (-not $proc.WaitForExit(300000)) { throw 'Timed out waiting for setup; application was not relaunched' }
+  $proc.Refresh()
+  if ($proc.ExitCode -ne 0) { throw "Installer exited with code $($proc.ExitCode)" }
+)PS";
+  } else {
+    ps << R"PS(  Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
+    if ($_.Name -ieq 'config.ini' -or $_.Name -ieq 'data' -or $_.Name -ieq 'logs') { return }
+    $item = $_.FullName
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+      try {
+        Copy-Item -LiteralPath $item -Destination $dest -Recurse -Force
+        break
+      } catch {
+        if ($attempt -eq 10) { throw }
+        Start-Sleep -Milliseconds 300
+      }
+    }
+  }
+)PS";
+  }
+  ps << R"PS(  Assert-TargetVersion $exe
+  $installedExeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+  if ($installedExeHash -eq $oldExeHash) { throw 'Installed executable was not replaced; application was not relaunched' }
+  if ($null -ne $expectedExeHash -and $installedExeHash -ne $expectedExeHash) {
+    throw 'Installed executable does not match staged executable; application was not relaunched'
+  }
+  Start-Process -FilePath $exe -WorkingDirectory $dest -WindowStyle Hidden
+  Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+} catch {
+  $_ | Out-String | Set-Content -LiteralPath $logPath -Encoding UTF8
+  exit 1
+}
+)PS";
   try {
     private_file::Write(script_path, ps.str());
   } catch (...) {

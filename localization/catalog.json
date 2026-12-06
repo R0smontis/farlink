@@ -12720,6 +12720,42 @@
       "es": "Buscar actualizaciones al iniciar",
       "pt-BR": "Verificar atualizações ao iniciar"
     },
+    "更新频道": {
+      "zh-Hans": "更新频道",
+      "en": "Update channel",
+      "ru": "Канал обновлений",
+      "zh-Hant": "更新頻道",
+      "ja": "更新チャンネル",
+      "ko": "업데이트 채널",
+      "de": "Update-Kanal",
+      "fr": "Canal de mise à jour",
+      "es": "Canal de actualizaciones",
+      "pt-BR": "Canal de atualização"
+    },
+    "正式版": {
+      "zh-Hans": "正式版",
+      "en": "Stable",
+      "ru": "Стабильный",
+      "zh-Hant": "正式版",
+      "ja": "安定版",
+      "ko": "정식 버전",
+      "de": "Stabil",
+      "fr": "Stable",
+      "es": "Estable",
+      "pt-BR": "Estável"
+    },
+    "测试版": {
+      "zh-Hans": "测试版",
+      "en": "Beta",
+      "ru": "Бета",
+      "zh-Hant": "測試版",
+      "ja": "ベータ版",
+      "ko": "베타 버전",
+      "de": "Beta",
+      "fr": "Bêta",
+      "es": "Beta",
+      "pt-BR": "Beta"
+    },
     "打开发布页面": {
       "zh-Hans": "打开发布页面",
       "en": "Open release page",
@@ -13955,6 +13991,9 @@
       "MAC 地址无效",
       "重试",
       "启动时检查更新",
+      "更新频道",
+      "正式版",
+      "测试版",
       "检查更新",
       "正在检查更新…",
       "已是最新版本",

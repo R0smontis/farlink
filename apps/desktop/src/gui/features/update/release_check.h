@@ -32,6 +32,11 @@ enum class UpdateAssetKind {
   windows_portable_zip,
 };
 
+enum class UpdateChannel {
+  stable,
+  beta,
+};
+
 struct ReleasePlatform {
   enum class Os { macos, windows, linux_other };
   Os os = Os::linux_other;
@@ -101,6 +106,11 @@ std::optional<std::string> ParseSha256Sums(std::string_view text,
 // Computes the lowercase hex SHA-256 digest of a local file in streaming chunks.
 std::optional<std::string> ComputeFileSha256(const std::filesystem::path& path);
 
+// Chooses the beta channel for a prerelease build and the stable channel for
+// a stable build. Invalid versions fall back to stable; selection still
+// reports the invalid version to the caller.
+UpdateChannel DefaultUpdateChannel(std::string_view current_version);
+
 // Selects the highest eligible release from the public GitHub response. A
 // successful result with an empty tag means no newer release on this channel.
 CheckResult SelectRelease(std::string_view current_version,
@@ -108,9 +118,16 @@ CheckResult SelectRelease(std::string_view current_version,
 CheckResult SelectRelease(std::string_view current_version,
                           std::string_view json,
                           const ReleasePlatform& platform);
+CheckResult SelectRelease(std::string_view current_version,
+                          std::string_view json, UpdateChannel channel);
+CheckResult SelectRelease(std::string_view current_version,
+                          std::string_view json, UpdateChannel channel,
+                          const ReleasePlatform& platform);
 
 // Synchronous transport entry points. Call off the GUI thread.
 CheckResult CheckForUpdate(std::string_view current_version);
+CheckResult CheckForUpdate(std::string_view current_version,
+                           UpdateChannel channel);
 DownloadResult DownloadVerifiedRelease(
     std::string_view current_version, const CheckResult& release,
     const std::filesystem::path& staging_dir, const std::atomic<bool>& cancel,

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "release_check.h"
 
@@ -22,8 +23,10 @@ std::filesystem::path UpdateStagingDirectory(const std::filesystem::path& cache_
                                              std::string_view tag);
 
 // Spawns a detached helper process that waits for the current Farlink PID to
-// exit, applies the verified package, and relaunches Farlink.
+// exit, verifies the package and replacement against target_tag, and relaunches
+// only after the target installation has been replaced successfully.
 InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
-                                        UpdateAssetKind kind);
+                                        UpdateAssetKind kind,
+                                        std::string_view target_tag);
 
 }  // namespace crossdesk::updates

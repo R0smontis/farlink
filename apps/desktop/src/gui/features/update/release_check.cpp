@@ -325,12 +325,30 @@ std::optional<std::string> ParseSha256Sums(std::string_view text,
   return std::nullopt;
 }
 
+UpdateChannel DefaultUpdateChannel(std::string_view current_version) {
+  Version current;
+  return ParseVersion(current_version, current) && !current.prerelease.empty()
+             ? UpdateChannel::beta
+             : UpdateChannel::stable;
+}
+
 CheckResult SelectRelease(std::string_view current_version, std::string_view json) {
-  return SelectRelease(current_version, json, CurrentReleasePlatform());
+  return SelectRelease(current_version, json, DefaultUpdateChannel(current_version));
 }
 
 CheckResult SelectRelease(std::string_view current_version, std::string_view json,
                           const ReleasePlatform& platform) {
+  return SelectRelease(current_version, json, DefaultUpdateChannel(current_version),
+                       platform);
+}
+
+CheckResult SelectRelease(std::string_view current_version, std::string_view json,
+                          UpdateChannel channel) {
+  return SelectRelease(current_version, json, channel, CurrentReleasePlatform());
+}
+
+CheckResult SelectRelease(std::string_view current_version, std::string_view json,
+                          UpdateChannel channel, const ReleasePlatform& platform) {
   Version current;
   if (!ParseVersion(current_version, current))
     return {.error = CheckError::invalid_version};
@@ -338,7 +356,7 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
   const auto releases = nlohmann::json::parse(json, nullptr, false);
   if (!releases.is_array()) return {.error = CheckError::invalid_response};
 
-  const bool accepts_prereleases = !current.prerelease.empty();
+  const bool accepts_prereleases = channel == UpdateChannel::beta;
   Version highest = current;
   const nlohmann::json* best_release = nullptr;
   std::string_view tag, url;

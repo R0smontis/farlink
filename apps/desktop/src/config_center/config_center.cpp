@@ -387,6 +387,16 @@ int ConfigCenter::Load() {
       ini_->Delete(section_, "lock_on_disconnect");
   silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
   automatic_update_checks_ = ini_->GetBoolValue(section_, "automatic_update_checks", true);
+  update_channel_.reset();
+  if (const char* channel = ini_->GetValue(section_, "update_channel", nullptr)) {
+    if (std::strcmp(channel, "stable") == 0) {
+      update_channel_ = UPDATE_CHANNEL::STABLE;
+    } else if (std::strcmp(channel, "beta") == 0) {
+      update_channel_ = UPDATE_CHANNEL::BETA;
+    } else {
+      persist_config_migration |= ini_->Delete(section_, "update_channel");
+    }
+  }
   last_update_check_minute_ = ini_->GetLongValue(section_, "last_update_check_minute", 0);
   prefer_fast_lan_route_ = ini_->GetBoolValue(section_, "prefer_fast_lan_route", true);
   discover_paired_shortcuts_.store(ini_->GetBoolValue(section_, "discover_paired_shortcuts", true));
@@ -856,6 +866,12 @@ int ConfigCenter::Save() {
   }
   ini_->SetBoolValue(section_, "silent_autostart", silent_autostart_);
   ini_->SetBoolValue(section_, "automatic_update_checks", automatic_update_checks_);
+  if (update_channel_) {
+    ini_->SetValue(section_, "update_channel",
+                   *update_channel_ == UPDATE_CHANNEL::STABLE ? "stable" : "beta");
+  } else {
+    ini_->Delete(section_, "update_channel");
+  }
   ini_->SetLongValue(section_, "default_bitrate_mbps", default_bitrate_mbps_);
   ini_->SetLongValue(section_, "default_cursor_mode", default_cursor_mode_);
   ini_->SetBoolValue(section_, "desktop_realtime_rate_control", desktop_realtime_rate_control_.load());
@@ -1022,6 +1038,18 @@ int ConfigCenter::SetAutomaticUpdateChecks(bool enabled) {
   if (StoreValues({{"automatic_update_checks", enabled ? "true" : "false"}}) != 0)
     return -1;
   automatic_update_checks_ = enabled;
+  return 0;
+}
+
+int ConfigCenter::SetUpdateChannel(UPDATE_CHANNEL channel) {
+  std::lock_guard lock(preferences_mutex_);
+  if (channel != UPDATE_CHANNEL::STABLE && channel != UPDATE_CHANNEL::BETA)
+    return -1;
+  if (update_channel_ == channel) return 0;
+  if (StoreValues({{"update_channel", channel == UPDATE_CHANNEL::STABLE
+                                          ? "stable" : "beta"}}) != 0)
+    return -1;
+  update_channel_ = channel;
   return 0;
 }
 
@@ -2158,6 +2186,11 @@ int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
 // getters
 
 ConfigCenter::LANGUAGE ConfigCenter::GetLanguage() const { return language_; }
+
+std::optional<ConfigCenter::UPDATE_CHANNEL> ConfigCenter::GetUpdateChannel() const {
+  std::lock_guard lock(preferences_mutex_);
+  return update_channel_;
+}
 
 ConfigCenter::CONNECTION_MODE ConfigCenter::GetConnectionMode() const {
   return connection_mode_;

@@ -13,14 +13,18 @@
 namespace {
 
 using crossdesk::updates::CheckError;
+using crossdesk::updates::DefaultUpdateChannel;
 using crossdesk::updates::ReleasePlatform;
 using crossdesk::updates::SelectRelease;
 using crossdesk::updates::UpdateAssetKind;
+using crossdesk::updates::UpdateChannel;
 using nlohmann::json;
 
 constexpr std::string_view kReleasePage = "https://github.com/R0smontis/farlink/releases/tag/";
 constexpr std::string_view kDownloadBase =
     "https://github.com/R0smontis/farlink/releases/download/";
+constexpr UpdateChannel kChannels[] = {UpdateChannel::stable, UpdateChannel::beta};
+
 json Release(std::string_view tag, bool prerelease = false, bool draft = false) {
   return {{"tag_name", tag}, {"prerelease", prerelease}, {"draft", draft},
           {"html_url", std::string(kReleasePage) + std::string(tag)}};
@@ -34,6 +38,13 @@ void Require(bool condition, const char* expectation) {
 }
 
 void CheckSelection() {
+  Require(DefaultUpdateChannel("1.7.7") == UpdateChannel::stable &&
+              DefaultUpdateChannel("v1.7.7+local.012") == UpdateChannel::stable,
+          "Stable versions, including build metadata, must default to the stable channel");
+  Require(DefaultUpdateChannel("v1.7.7-beta.6+local.012") == UpdateChannel::beta &&
+              DefaultUpdateChannel("1.7.7-rc.1") == UpdateChannel::beta,
+          "Every valid prerelease version must default to the beta channel");
+
   const auto betas = json::array({Release("v1.7.7-beta.9", true),
       Release("v1.7.7-beta.10", true), Release("v1.7.7-beta.6", true),
       Release("v1.7.7-beta.5", true)}).dump();
@@ -41,20 +52,53 @@ void CheckSelection() {
   Require(update.error == CheckError::none && update.tag == "v1.7.7-beta.10" &&
           update.release_url == std::string(kReleasePage) + "v1.7.7-beta.10",
           "Beta.10 must outrank beta.9 and beta.6 and carry its exact release page");
+  Require(SelectRelease("1.7.7-beta.6", betas, UpdateChannel::beta).tag ==
+              "v1.7.7-beta.10",
+          "The explicit beta channel must select the highest newer beta");
   const auto same = SelectRelease("v1.7.7-beta.10+local.012", betas);
   Require(same.error == CheckError::none && same.tag.empty() && same.release_url.empty(),
           "Same version with build metadata must not be reported as a newer release");
   const auto stable = SelectRelease("1.7.6", betas);
   Require(stable.error == CheckError::none && stable.tag.empty(),
           "Stable installations must not see beta releases, even on a newer base version");
+  Require(SelectRelease("1.7.6", betas, UpdateChannel::beta).tag ==
+              "v1.7.7-beta.10",
+          "Stable installations must see newer betas when explicitly opting in");
+  Require(SelectRelease("1.7.7-beta.6", betas, UpdateChannel::stable).tag.empty(),
+          "The explicit stable channel must reject betas even from a beta installation");
+  Require(SelectRelease("1.7.7", betas, UpdateChannel::beta).tag.empty(),
+          "Opting in to beta must not downgrade a stable version to an older prerelease");
 
   const auto mixed = json::array({Release("v2.10.0-beta.1"),
       Release("v2.9.0", true), Release("v2.11.0", false, true),
+      Release("v2.12.0-beta.1", true, true),
       Release("v1.8.0"), Release("v2.1.1"), Release("v2.1.0")}).dump();
   Require(SelectRelease("v1.7.7", mixed).tag == "v2.1.1",
-          "Stable builds must see the highest stable tag and ignore prerelease flags and drafts");
+          "Stable builds must select the highest stable tag and reject flagged releases and drafts");
+  Require(SelectRelease("v1.7.7", mixed, UpdateChannel::stable).tag == "v2.1.1",
+          "The stable channel must reject both prerelease tags and GitHub prerelease flags");
+  Require(SelectRelease("v1.7.7", mixed, UpdateChannel::beta).tag == "v2.10.0-beta.1",
+          "The beta channel must accept prerelease tags regardless of the flag and ignore drafts");
+  Require(SelectRelease("v1.7.7",
+                        json::array({Release("v2.9.0", true)}).dump(),
+                        UpdateChannel::beta).tag == "v2.9.0",
+          "The beta channel must also accept stable tags marked as GitHub prereleases");
   Require(SelectRelease("v2.1.1-beta.9", json::array({Release("v2.1.1")}).dump()).tag == "v2.1.1",
           "The corresponding stable version replaces a beta");
+  const auto replacements = json::array({Release("v2.1.1-beta.10", true),
+                                         Release("v2.1.1")}).dump();
+  const auto older = json::array({Release("v2.1.0"),
+                                 Release("v2.1.1-beta.8", true)}).dump();
+  for (const auto channel : kChannels) {
+    Require(SelectRelease("v2.1.1-beta.9", replacements, channel).tag == "v2.1.1",
+            "A stable release must replace its beta on either channel and outrank every same-base beta");
+    Require(SelectRelease("v2.1.1-beta.9", older, channel).tag.empty(),
+            "Neither channel may report an older stable release or beta as an update");
+    Require(SelectRelease("v2.1.1+local.012", replacements, channel).tag.empty(),
+            "Neither channel may report the same stable version or its betas as an update");
+    Require(SelectRelease("v1.7.7-beta.10+local.012", betas, channel).tag.empty(),
+            "Build metadata must not make the same beta a newer version on either channel");
+  }
 
   auto unsafe_host = Release("v3.1.0");
   unsafe_host["html_url"] = "https://github.com.evil.example/R0smontis/farlink/releases/tag/v3.1.0";
@@ -76,8 +120,18 @@ void CheckSelection() {
               CheckError::invalid_response &&
           SelectRelease("1.7.7-beta.6", "[}").error == CheckError::invalid_response,
           "A response other than a valid GitHub releases array is an error");
-  Require(SelectRelease("1.7.7.0", betas).error == CheckError::invalid_version,
-          "A malformed build version must not report up to date");
+  constexpr std::string_view invalid_versions[] = {
+      "1.7.7.0", "1.7.7-beta.01", "1.07.7-beta.1", "v1.7.7+", ""};
+  for (const auto current_version : invalid_versions) {
+    Require(DefaultUpdateChannel(current_version) == UpdateChannel::stable &&
+                SelectRelease(current_version, betas).error == CheckError::invalid_version,
+            "Invalid versions must default to stable while still reporting an invalid-version error");
+    for (const auto channel : kChannels) {
+      Require(SelectRelease(current_version, betas, channel).error ==
+                  CheckError::invalid_version,
+              "An explicit channel must not hide an invalid current version");
+    }
+  }
 }
 
 void CheckAssetSelectionAndSecurity() {
@@ -196,6 +250,61 @@ void CheckAssetSelectionAndSecurity() {
               win_beta.asset.name == "farlink-windows-x64-1.8.0-beta.1-setup.exe" &&
               win_beta.checksums_name == "SHA256SUMS",
           "Windows beta check must accept combined SHA256SUMS on published releases");
+
+  struct PlatformAssets {
+    ReleasePlatform platform;
+    UpdateAssetKind kind;
+    std::string_view stable_name;
+    std::string_view beta_name;
+    std::string_view checksums_name;
+  };
+  const PlatformAssets platform_assets[] = {
+      {{ReleasePlatform::Os::macos, "arm64", false}, UpdateAssetKind::macos_dmg,
+       "farlink-macos-arm64-v1.8.0.dmg", "farlink-macos-arm64-1.8.0-beta.1.dmg",
+       "SHA256SUMS.macos.txt"},
+      {{ReleasePlatform::Os::windows, "x64", false}, UpdateAssetKind::windows_setup_exe,
+       "farlink-windows-x64-v1.8.0-setup.exe", "farlink-windows-x64-1.8.0-beta.1-setup.exe",
+       "SHA256SUMS.windows.txt"},
+      {{ReleasePlatform::Os::windows, "x64", true}, UpdateAssetKind::windows_portable_zip,
+       "farlink-windows-x64-v1.8.0-portable.zip", "farlink-windows-x64-1.8.0-beta.1-portable.zip",
+       "SHA256SUMS.windows.txt"},
+  };
+  for (const auto& expected : platform_assets) {
+    for (const auto channel : kChannels) {
+      const auto stable_asset = SelectRelease(
+          "1.7.7-beta.7", payload, channel, expected.platform);
+      Require(stable_asset.error == CheckError::none && stable_asset.tag == "v1.8.0" &&
+                  stable_asset.HasVerifiedAsset() && stable_asset.asset.kind == expected.kind &&
+                  stable_asset.asset.name == expected.stable_name &&
+                  stable_asset.asset.download_url ==
+                      std::string(kDownloadBase) + "v1.8.0/" + std::string(expected.stable_name) &&
+                  stable_asset.checksums_name == expected.checksums_name &&
+                  stable_asset.checksums_url ==
+                      std::string(kDownloadBase) + "v1.8.0/" + std::string(expected.checksums_name),
+              "Both channels must preserve the exact platform asset and checksum URLs for stable releases");
+
+      const auto beta_asset = SelectRelease(
+          "1.7.7", merged_payload, channel, expected.platform);
+      if (channel == UpdateChannel::stable) {
+        Require(beta_asset.error == CheckError::none && beta_asset.tag.empty() &&
+                    beta_asset.release_url.empty() && !beta_asset.HasVerifiedAsset() &&
+                    beta_asset.asset.kind == UpdateAssetKind::none &&
+                    beta_asset.asset.name.empty() && beta_asset.asset.download_url.empty() &&
+                    beta_asset.checksums_url.empty(),
+                "The stable channel must not expose assets from an ineligible beta release");
+      } else {
+        Require(beta_asset.error == CheckError::none && beta_asset.tag == "v1.8.0-beta.1" &&
+                    beta_asset.HasVerifiedAsset() && beta_asset.asset.kind == expected.kind &&
+                    beta_asset.asset.name == expected.beta_name &&
+                    beta_asset.asset.download_url ==
+                        std::string(kDownloadBase) + "v1.8.0-beta.1/" + std::string(expected.beta_name) &&
+                    beta_asset.checksums_name == "SHA256SUMS" &&
+                    beta_asset.checksums_url ==
+                        std::string(kDownloadBase) + "v1.8.0-beta.1/SHA256SUMS",
+                "An explicit beta opt-in must select verified macOS, Windows setup, and portable assets");
+      }
+    }
+  }
 }
 
 void CheckSessionRecoveryAndHostReconnect() {
