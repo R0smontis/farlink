@@ -314,7 +314,11 @@ int SettingsManager::SaveLocked() {
   bool had_previous_cache = false;
   try {
     had_previous_cache = ReadV4Locked();
-    if (had_previous_cache) previous_cache = cache_;
+    if (had_previous_cache) {
+      // ReadV4Locked normalizes terminators after checksum validation.
+      previous_cache = cache_;
+      credential_cache::Seal(previous_cache);
+    }
   } catch (const std::exception &error) {
     cache_ = pending_cache;
     LOG_ERROR("Cannot snapshot the previous credential cache: {}", error.what());
