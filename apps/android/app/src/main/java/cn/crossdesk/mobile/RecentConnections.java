@@ -31,6 +31,18 @@ final class RecentConnections {
         return item != null && item.optBoolean("remember");
     }
     String password(String server,String id)throws Exception{return secrets.get(credential(server,id));}
+    void forgetPassword(String server, String id) {
+        secrets.remove(credential(server, id));
+        JSONArray records = list(server);
+        JSONObject item = find(records, id);
+        if (item == null) return;
+        try {
+            item.put("remember", false);
+        } catch (JSONException error) {
+            return;
+        }
+        preferences.edit().putString(key(server), records.toString()).apply();
+    }
     boolean contains(String server,String id){return find(list(server), id) != null;}
     static String displayName(JSONObject item) {
         String alias = item.optString("alias");

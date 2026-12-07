@@ -401,6 +401,8 @@ int ConfigCenter::Load() {
   prefer_fast_lan_route_ = ini_->GetBoolValue(section_, "prefer_fast_lan_route", true);
   discover_paired_shortcuts_.store(ini_->GetBoolValue(section_, "discover_paired_shortcuts", true));
   show_network_overlay_ = ini_->GetBoolValue(section_, "show_network_overlay", false);
+  mac_permission_prompt_dismissed_ =
+      ini_->GetBoolValue(section_, "mac_permission_prompt_dismissed", false);
   const long default_bitrate = ini_->GetLongValue(section_, "default_bitrate_mbps", 0);
   const long default_cursor = ini_->GetLongValue(section_, "default_cursor_mode", 0);
   default_bitrate_mbps_ = default_bitrate >= 0 && default_bitrate <= 500 ? static_cast<int>(default_bitrate) : 0;
@@ -858,6 +860,8 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "prefer_fast_lan_route", prefer_fast_lan_route_);
   ini_->SetBoolValue(section_, "discover_paired_shortcuts", DiscoverPairedShortcuts());
   ini_->SetBoolValue(section_, "show_network_overlay", show_network_overlay_);
+  ini_->SetBoolValue(section_, "mac_permission_prompt_dismissed",
+                    mac_permission_prompt_dismissed_);
   if (!ini_->GetValue(section_, "network_overlay_presets", nullptr)) {
     const auto presets = NetworkOverlayPresetsJson(network_overlay_presets_).dump();
     ini_->SetValue(section_, "network_overlay_presets", presets.c_str());
@@ -1382,10 +1386,11 @@ bool ConfigCenter::IsPrivacyLocalUnlockAllowed() const {
 }
 
 int ConfigCenter::SetPrivacyBlackScreen(bool enabled) {
-  std::lock_guard lock(preferences_mutex_);
-  if (privacy_black_screen_.load() == enabled) return 0;
-  const PrivacyCoverStyle style = enabled ? PrivacyCoverStyle::kBlack
-                                          : PrivacyCoverStyle::kBranded;
+  const PrivacyCoverStyle desired_style =
+      enabled ? PrivacyCoverStyle::kBlack : PrivacyCoverStyle::kBranded;
+  if (privacy_black_screen_.load() == enabled &&
+      privacy_cover_style_.load() == static_cast<int>(desired_style)) return 0;
+  const PrivacyCoverStyle style = desired_style;
   if (StoreValues({{"privacy_black_screen", enabled ? "true" : "false"},
                    {"privacy_cover_style", PrivacyCoverStyleToString(style)}}) != 0)
     return -1;
@@ -2183,6 +2188,14 @@ int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
   return 0;
 }
 
+int ConfigCenter::SetMacPermissionPromptDismissed(bool dismissed) {
+  std::lock_guard lock(preferences_mutex_);
+  if (StoreValues({{"mac_permission_prompt_dismissed", dismissed ? "true" : "false"}}) != 0)
+    return -1;
+  mac_permission_prompt_dismissed_ = dismissed;
+  return 0;
+}
+
 // getters
 
 ConfigCenter::LANGUAGE ConfigCenter::GetLanguage() const { return language_; }
@@ -2265,6 +2278,10 @@ bool ConfigCenter::IsEnablePrivacyScreen() const {
 
 bool ConfigCenter::IsPortableServicePromptSuppressed() const {
   return portable_service_prompt_suppressed_;
+}
+
+bool ConfigCenter::IsMacPermissionPromptDismissed() const {
+  return mac_permission_prompt_dismissed_;
 }
 
 int ConfigCenter::SetFileTransferSavePath(const std::string& path) {

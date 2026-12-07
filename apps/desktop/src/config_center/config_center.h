@@ -231,6 +231,7 @@ class ConfigCenter {
       const std::string& active_name);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
+  int SetMacPermissionPromptDismissed(bool dismissed);
   int SetFileTransferSavePath(const std::string& path);
   // Host-side consent: the exact destination TCP ports an incoming controller
   // device may ask this host to connect to on 127.0.0.1. Persisted per
@@ -340,6 +341,7 @@ class ConfigCenter {
   std::string GetRecentConnectionAlias(const std::string& device) const;
   int SetRecentConnectionAlias(const std::string& device, const std::string& alias);
   bool IsPortableServicePromptSuppressed() const;
+  bool IsMacPermissionPromptDismissed() const;
   std::string GetFileTransferSavePath() const;
   std::set<std::uint16_t> GetPortForwardAllowlist(const std::string& device) const;
   std::map<std::uint16_t, std::uint16_t> GetPortForwardRules(
@@ -464,6 +466,7 @@ class ConfigCenter {
   // preset's layout. SetNetworkOverlayConfig clears it on direct edits.
   std::string active_network_overlay_preset_ = kDefaultNetworkOverlayPresetName;
   bool portable_service_prompt_suppressed_ = false;
+  bool mac_permission_prompt_dismissed_ = false;
   std::string file_transfer_save_path_ = "";
   std::map<std::string, std::set<std::uint16_t>> device_port_forward_allowlist_;
   std::map<std::string, std::map<std::uint16_t, std::uint16_t>>

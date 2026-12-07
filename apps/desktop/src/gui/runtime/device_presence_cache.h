@@ -26,7 +26,28 @@ public:
     // must not discard server presence or refresh its age.
     if (signal_connected_ == connected) return;
     signal_connected_ = connected;
+    snapshot_received_ = false;
     cache_.clear();
+  }
+
+  // A reconnect must wait for a complete snapshot before accepting deltas.
+  // Otherwise a delayed presence_update from the previous subscription can
+  // make a device appear online without a response from the new session.
+  void BeginSnapshot() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!signal_connected_) return;
+    snapshot_received_ = false;
+    cache_.clear();
+  }
+
+  void EndSnapshot() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (signal_connected_) snapshot_received_ = true;
+  }
+
+  bool HasSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return signal_connected_ && snapshot_received_;
   }
 
   void SetOnline(const std::string &device_id, bool online,
@@ -41,7 +62,7 @@ public:
                                Clock::time_point now = Clock::now()) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = cache_.find(device_id);
-    if (!signal_connected_ || it == cache_.end() ||
+    if (!signal_connected_ || !snapshot_received_ || it == cache_.end() ||
         now - it->second.updated_at >= kMaxAge)
       return std::nullopt;
     return it->second.online;
@@ -55,6 +76,7 @@ public:
   void Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     cache_.clear();
+    snapshot_received_ = false;
   }
 
 private:
@@ -63,6 +85,7 @@ private:
     Clock::time_point updated_at;
   };
   bool signal_connected_ = false;
+  bool snapshot_received_ = false;
   std::unordered_map<std::string, Entry> cache_;
   mutable std::mutex mutex_;
 };

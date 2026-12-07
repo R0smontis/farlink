@@ -20,8 +20,9 @@
  * OLE ownership: Slint's winit backend installs its own drop target for the
  * window. Replacing it would silently remove native file targets that belong
  * to another window/subwindow, so registration is chained: the previous
- * target is kept alive, forwarded every drag notification, and put back when
- * this target is destroyed. No other HWND is touched.
+ * target is kept alive and receives hover notifications, while this bridge
+ * exclusively consumes a drop it accepts; it is put back when this target is
+ * destroyed. No other HWND is touched.
  *
  * Thread contract: InstallDropTarget, every DropTarget method, and destruction
  * run on the Slint UI thread, which is the OLE apartment that owns the HWND.
@@ -1297,52 +1298,81 @@ class OleDropTarget final : public IDropTarget {
 
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD keys, POINTL point,
                                       DWORD* effect) override {
-    ForwardEnter(data, keys, point);
-    return state_ ? state_->DragEnter(data, keys, point, effect) : E_UNEXPECTED;
+    if (!effect) return E_POINTER;
+    *effect = DROPEFFECT_NONE;
+    previous_active_ = false;
+    HRESULT own_result = S_OK;
+    if (state_) {
+      own_result = state_->DragEnter(data, keys, point, effect);
+      if (FAILED(own_result)) return own_result;
+    }
+    if (previous_) {
+      DWORD previous_effect = DROPEFFECT_NONE;
+      const HRESULT previous_result = previous_->DragEnter(data, keys, point,
+                                                           &previous_effect);
+      previous_active_ = true;
+      if (*effect == DROPEFFECT_NONE) *effect = previous_effect;
+      if (FAILED(previous_result) && *effect == DROPEFFECT_NONE) return previous_result;
+    }
+    return own_result;
   }
 
   HRESULT STDMETHODCALLTYPE DragOver(DWORD keys, POINTL point,
                                      DWORD* effect) override {
-    ForwardOver(keys, point);
-    return state_ ? state_->DragOver(keys, point, effect) : E_UNEXPECTED;
+    if (!effect) return E_POINTER;
+    *effect = DROPEFFECT_NONE;
+    HRESULT own_result = S_OK;
+    if (state_) {
+      own_result = state_->DragOver(keys, point, effect);
+      if (FAILED(own_result)) return own_result;
+    }
+    if (previous_active_ && previous_) {
+      DWORD previous_effect = DROPEFFECT_NONE;
+      const HRESULT previous_result = previous_->DragOver(keys, point, &previous_effect);
+      if (*effect == DROPEFFECT_NONE) *effect = previous_effect;
+      if (FAILED(previous_result) && *effect == DROPEFFECT_NONE) return previous_result;
+    }
+    return own_result;
   }
 
   HRESULT STDMETHODCALLTYPE DragLeave() override {
-    if (previous_) previous_->DragLeave();
+    if (previous_active_ && previous_) previous_->DragLeave();
+    previous_active_ = false;
     if (state_) state_->DragLeave();
     return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD keys, POINTL point,
                                  DWORD* effect) override {
-    // Forward first so a pre-existing target still observes the complete
-    // gesture, then let the file bridge own the actual effect and transfer.
-    ForwardDrop(data, keys, point);
-    return state_ ? state_->Drop(data, keys, point, effect) : E_UNEXPECTED;
+    if (!effect) return E_POINTER;
+    *effect = DROPEFFECT_NONE;
+    if (state_) {
+      const HRESULT result = state_->Drop(data, keys, point, effect);
+      if (FAILED(result)) return result;
+      if (*effect != DROPEFFECT_NONE) {
+        // The previous target saw Enter/Over for hover compatibility, but it
+        // must not consume a file drop already accepted by this bridge.
+        if (previous_active_ && previous_) previous_->DragLeave();
+        previous_active_ = false;
+        return result;
+      }
+    }
+    if (previous_active_ && previous_) {
+      DWORD previous_effect = DROPEFFECT_NONE;
+      const HRESULT result = previous_->Drop(data, keys, point, &previous_effect);
+      previous_active_ = false;
+      *effect = previous_effect;
+      return result;
+    }
+    previous_active_ = false;
+    return S_OK;
   }
 
  private:
-  void ForwardEnter(IDataObject* data, DWORD keys, POINTL point) {
-    if (!previous_) return;
-    DWORD ignored = DROPEFFECT_NONE;
-    previous_->DragEnter(data, keys, point, &ignored);
-  }
-
-  void ForwardOver(DWORD keys, POINTL point) {
-    if (!previous_) return;
-    DWORD ignored = DROPEFFECT_NONE;
-    previous_->DragOver(keys, point, &ignored);
-  }
-
-  void ForwardDrop(IDataObject* data, DWORD keys, POINTL point) {
-    if (!previous_) return;
-    DWORD ignored = DROPEFFECT_NONE;
-    previous_->Drop(data, keys, point, &ignored);
-  }
-
-  std::atomic<ULONG> references_{1};
   std::shared_ptr<DropState> state_;
   ComPtr<IDropTarget> previous_;
+  std::atomic<ULONG> references_{1};
+  bool previous_active_ = false;
 };
 
 class WinDropTarget final : public DropTarget {

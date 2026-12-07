@@ -38,6 +38,8 @@ void TestConfigCenterStreamOptionPersistence() {
   {
     ConfigCenter cfg(ini_path);
     // Verify clean defaults before any writes.
+    assert(!cfg.IsMacPermissionPromptDismissed());
+    assert(cfg.SetMacPermissionPromptDismissed(true) == 0);
     assert(cfg.GetSelectedDisplay(dev_a) == 0);
     assert(cfg.GetDeviceVideoFrameRatePreference(dev_a) ==
            cfg.GetVideoFrameRatePreference());
@@ -93,6 +95,7 @@ void TestConfigCenterStreamOptionPersistence() {
   // Reload fresh ConfigCenter from disk and confirm full INI roundtrip.
   {
     ConfigCenter reloaded(ini_path);
+    assert(reloaded.IsMacPermissionPromptDismissed());
     assert(reloaded.GetSelectedDisplay(dev_a) == 2);
     assert(reloaded.GetDeviceVideoFrameRatePreference(dev_a) == 120);
     assert(reloaded.IsWindowScaleActual(dev_a));

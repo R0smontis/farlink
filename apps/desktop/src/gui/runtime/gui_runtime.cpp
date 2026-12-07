@@ -670,11 +670,41 @@ void GuiRuntime::HandleRecentConnections() {
   if (session_cleanup_tasks_.empty() && reload_recent_connections_ && thumbnail_) {
     uint32_t now_time = SDL_GetTicks();
     if (now_time - recent_connection_image_save_time_ >= 50) {
+      // Record the attempt before loading so failures remain throttled for the next retry.
+      recent_connection_image_save_time_ = now_time;
+      // Rewriting a preview also rewrites its metadata timestamp. Restore the
+      // previous order when the record set is unchanged, otherwise a thumbnail
+      // refresh alone makes cards jump in the recent strip.
+      std::vector<std::string> previous_order;
+      previous_order.reserve(recent_connections_.size());
+      for (const auto& [key, _] : recent_connections_)
+        previous_order.push_back(key);
       int ret = thumbnail_->LoadThumbnail(recent_connections_);
+      if (!ret && previous_order.size() == recent_connections_.size()) {
+        bool same_records = true;
+        for (const auto& [key, _] : recent_connections_) {
+          if (std::find(previous_order.begin(), previous_order.end(), key) ==
+              previous_order.end()) {
+            same_records = false;
+            break;
+          }
+        }
+        if (same_records) {
+          const auto order_of = [&previous_order](const auto& key) {
+            return std::find(previous_order.begin(), previous_order.end(), key) -
+                   previous_order.begin();
+          };
+          std::stable_sort(
+              recent_connections_.begin(), recent_connections_.end(),
+              [&order_of](const auto& left, const auto& right) {
+                return order_of(left.first) < order_of(right.first);
+              });
+        }
+      }
       if (!ret) {
         LOG_INFO("Load recent connection thumbnails");
+        reload_recent_connections_ = false;
       }
-      reload_recent_connections_ = false;
 
       recent_connection_ids_.clear();
       for (const auto &conn : recent_connections_) {

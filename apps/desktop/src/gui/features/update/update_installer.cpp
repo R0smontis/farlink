@@ -305,6 +305,20 @@ function Assert-TargetVersion([string]$path) {
     throw "Product version '$($info.ProductVersion)' does not match target '$targetTag': $path"
   }
 }
+function Assert-InstallerVersion([string]$path) {
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected installer is missing: $path" }
+  $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+  $expectedRevision = $targetVersion.Numeric.Revision
+  if ($targetVersion.Suffix -match '(?:^|[.-])([0-9]+)$') {
+    $expectedRevision = [int]$Matches[1]
+  }
+  $expected = [version]::new($targetVersion.Numeric.Major, $targetVersion.Numeric.Minor,
+                              $targetVersion.Numeric.Build, $expectedRevision)
+  $actual = ConvertTo-ReleaseVersion $info.ProductVersion
+  if ($actual.Numeric -ne $expected) {
+    throw "Installer numeric version '$($info.ProductVersion)' does not match target '$targetTag': $path"
+  }
+}
 try {
   $targetVersion = ConvertTo-ReleaseVersion $targetTag
   $expectedExeHash = $null
@@ -312,7 +326,7 @@ try {
 
   if (kind == UpdateAssetKind::windows_setup_exe) {
     ps << "  $setup = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "  Assert-TargetVersion $setup\n";
+       << "  Assert-InstallerVersion $setup\n";
   } else {
     const auto extract_dir = staging / "extracted";
     ps << "  $zip = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"

@@ -217,6 +217,25 @@ int main() {
   }
 
   {
+    // A delayed acknowledgement from the previous mode must not satisfy a
+    // replacement request, even when the capture bit also changed.
+    CursorModeHost policy;
+    policy.SetControllerRequest("A", CursorMode::host);
+    ApplyActual(policy, true);
+    ok &= Expect(policy.Acknowledge("A", CursorMode::host, true),
+                 "initial host acknowledgement rejected");
+    policy.SetControllerRequest("A", CursorMode::controller);
+    ApplyActual(policy, false);
+    ok &= Expect(!policy.Acknowledge("A", CursorMode::host, true),
+                 "delayed acknowledgement from old mode accepted");
+    ok &= Expect(Contains(policy.PendingTransitions(), "A",
+                          CursorMode::controller, false),
+                 "old-mode acknowledgement cleared replacement transition");
+    ok &= Expect(policy.Acknowledge("A", CursorMode::controller, false),
+                 "replacement controller acknowledgement rejected");
+  }
+
+  {
     // Invalid identifiers and mode values are rejected without touching the
     // effective policy.
     CursorModeHost policy;

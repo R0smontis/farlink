@@ -94,18 +94,58 @@ XMAKE_TOOLCHAIN_BIN="${XMAKE_DEVELOPER_DIR}/Toolchains/XcodeDefault.xctoolchain/
 # Xcode also prepends Developer/usr/bin, whose Python 3.9 shadows the host
 # Python selected by setup-python or the caller. Keep Apple's compiler first,
 # but let host tools resolve from the original non-Xcode PATH entries.
+HOST_TOOLS_BIN="${MINIRTC_HOST_TOOLS_BIN:-}"
+if [[ -n "${HOST_TOOLS_BIN}" && ! -x "${HOST_TOOLS_BIN}/python3" ]]; then
+  print -u2 "MINIRTC_HOST_TOOLS_BIN must contain an executable python3."
+  exit 64
+fi
+if [[ -z "${HOST_TOOLS_BIN}" ]]; then
+  for host_tools_candidate in \
+    "${IOS_DIR}/.xmake/xcode-cloud-host/bin" \
+    "${REPO_DIR}/.toolchain/ios-host/bin" \
+    "/opt/homebrew/opt/python@3.13/bin"; do
+    if [[ -x "${host_tools_candidate}/python3" ]]; then
+      HOST_TOOLS_BIN="${host_tools_candidate}"
+      break
+    fi
+  done
+fi
+
+
 XMAKE_HOST_PATH="${XMAKE_TOOLCHAIN_BIN}"
+if [[ -n "${HOST_TOOLS_BIN}" ]]; then
+  XMAKE_HOST_PATH="${HOST_TOOLS_BIN}:${XMAKE_HOST_PATH}"
+fi
 for host_bin in "${(@s/:/)PATH}"; do
   if [[ "${host_bin}" != "${XMAKE_DEVELOPER_DIR}/"* ]]; then
     XMAKE_HOST_PATH+=":${host_bin}"
   fi
 done
-# MiniRTC explicitly uses host Python for its build tools. Check its modules
-# before dependency resolution so a missing setup fails with an actionable error.
-if ! /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" \
-    python3 -B -c 'import setuptools, wheel, pip'; then
-  print -u2 "Host Python 3 with pip, setuptools and wheel is required. Install them in the Python environment on PATH before building."
+
+# MiniRTC explicitly uses a host Python for its build tools. Prefer the pinned
+# project environment, then Xcode Cloud/Homebrew, before falling back to PATH.
+HOST_PYTHON_BIN="${HOST_TOOLS_BIN:+${HOST_TOOLS_BIN}/python3}"
+if [[ -z "${HOST_PYTHON_BIN}" || ! -x "${HOST_PYTHON_BIN}" ]]; then
+  HOST_PYTHON_BIN="$(PATH="${XMAKE_HOST_PATH}" command -v python3 || true)"
+fi
+if [[ -z "${HOST_PYTHON_BIN}" || ! -x "${HOST_PYTHON_BIN}" ]]; then
+  print -u2 "A host Python 3 with pip, setuptools and wheel is required. Install Python 3.10+ or run the repository iOS toolchain setup first."
   exit 69
+fi
+if ! /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" \
+    "${HOST_PYTHON_BIN}" -B -c 'import setuptools, wheel, pip'; then
+  print -u2 "Host Python 3 with pip, setuptools and wheel is required. Install them in the selected Python environment before building."
+  exit 69
+fi
+
+# Some cached pkgconf binaries were produced with an old absolute install name.
+# Keep the cache usable by exposing its matching dylib directory to child tools.
+HOST_PKGCONF_LIB=""
+if [[ -n "${XMAKE_GLOBALDIR:-}" && -d "${XMAKE_GLOBALDIR}/.xmake/packages/p/pkgconf" ]]; then
+  HOST_PKGCONF_DYLIB="$(find "${XMAKE_GLOBALDIR}/.xmake/packages/p/pkgconf" -type f -name 'libpkgconf*.dylib' -print -quit 2>/dev/null || true)"
+  if [[ -n "${HOST_PKGCONF_DYLIB}" ]]; then
+    HOST_PKGCONF_LIB="${HOST_PKGCONF_DYLIB:h}"
+  fi
 fi
 run_xmake() {
   # Match desktop repository selection: use Xmake defaults unless explicitly
@@ -127,6 +167,13 @@ run_xmake() {
       fi
     done
   fi
+  if [[ -n "${HOST_PKGCONF_LIB}" ]]; then
+    local dyld_path="${HOST_PKGCONF_LIB}"
+    if [[ -n "${DYLD_LIBRARY_PATH:-}" ]]; then
+      dyld_path+=":${DYLD_LIBRARY_PATH}"
+    fi
+    xmake_env+=("DYLD_LIBRARY_PATH=${dyld_path}")
+  fi
   /usr/bin/env -i \
     HOME="${HOME}" \
     PATH="${XMAKE_HOST_PATH}" \
@@ -147,7 +194,7 @@ OUTPUT_DIR="${IOS_DIR}/Vendor/${SDK_NAME}/${CONFIG_NAME}"
 OUTPUT_LIBRARY="${OUTPUT_DIR}/libCrossDeskMiniRTC.a"
 mkdir -p "${OUTPUT_DIR}"
 run_xmake --version > "${OUTPUT_DIR}/xmake-version.txt"
-PATH="${XMAKE_HOST_PATH}" python3 -B "${SCRIPT_DIR}/verify_native_build.py" \
+"${HOST_PYTHON_BIN}" -B "${SCRIPT_DIR}/verify_native_build.py" \
   --xmake-version "${OUTPUT_DIR}/xmake-version.txt"
 MINIRTC_BUILD_DIR="${IOS_DIR}/.xmake/minirtc-build${CACHE_SUFFIX}"
 MINIRTC_LIBRARY="${MINIRTC_BUILD_DIR}/iphoneos/arm64/${MODE}/libminirtc.a"

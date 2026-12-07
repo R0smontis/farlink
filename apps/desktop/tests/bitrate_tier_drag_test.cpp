@@ -106,10 +106,18 @@ int main() {
   };
   const auto open_picker = [&] {
     stream->invoke_toggle_control_center_at(1280);
+    if (!stream->get_control_center_open())
+      return false;
     move(slint::LogicalPosition({1100, picker_origin + 84}));
+    return true;
   };
+  stream->set_fullscreen_transitioning(true);
+  stream->invoke_toggle_control_center_at(1280);
+  if (!stream->get_control_center_open()) return Fail("Control Center open request was lost during transition");
+  stream->invoke_toggle_control_center_at(1280);
+  stream->set_fullscreen_transitioning(false);
   const auto open_editor = [&] {
-    open_picker();
+    if (!open_picker()) return false;
     // Submenu 1: 清晰度 header (24) + 5 presets + adaptive (168) + divider (9) +
     // 码率上限 header (24) (frame-rate section hidden when empty) + bitrate tiers + "自定义码率…" (28) + "编辑码率档位…".
     click(800, picker_origin + 6 + 65 + 6 + 24 + 168 + 9 + 24 + model->row_count() * 28 + 28 + 14);

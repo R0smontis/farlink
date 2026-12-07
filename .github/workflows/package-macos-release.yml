@@ -75,6 +75,11 @@ jobs:
             "--CROSSDESK_VERSION=$FARLINK_VERSION" --USE_CUDA=n
           xmake b -y -j 3 farlink
 
+      - name: Verify credential cache publication rollback
+        run: |
+          xmake b -y settings_cache_transaction_test
+          xmake r settings_cache_transaction_test
+
       - name: Package and verify the disk image
         run: |
           version="$FARLINK_VERSION"

@@ -200,6 +200,22 @@ void TestConfigPersistence(const std::string& config) {
     Expect(reader.IsPrivacyBlackScreen() == false,
            "reloaded wallpaper style must keep the black flag clear");
   }
+  // The legacy off toggle must also leave the newer wallpaper style, even
+  // though both states report privacy_black_screen=false.
+  {
+    ConfigCenter writer(config);
+    if (writer.SetPrivacyBlackScreen(false) != 0) {
+      std::cerr << "FAIL: SetPrivacyBlackScreen(false) must restore branded style\n";
+      ++failures;
+    }
+    Expect(writer.GetPrivacyCoverStyle() == static_cast<int>(PrivacyCoverStyle::kBranded),
+           "legacy toggle-off must replace wallpaper with the branded cover");
+  }
+  {
+    ConfigCenter reader(config);
+    Expect(reader.GetPrivacyCoverStyle() == static_cast<int>(PrivacyCoverStyle::kBranded),
+           "legacy toggle-off must persist the branded cover");
+  }
 
   // 2. Black style keeps the legacy boolean in sync for downgraded builds.
   {

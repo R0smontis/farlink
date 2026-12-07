@@ -548,9 +548,26 @@ std::string DirectoryAtPoint(ShellPoint point, bool allow_prompt) {
 }
 
 ShellPoint DesktopPointFromScreenPoint(NSPoint screen_point) {
-  NSScreen* primary = NSScreen.screens.firstObject;
-  if (!primary) return {NAN, NAN};
-  return {screen_point.x, NSMaxY(primary.frame) - screen_point.y};
+  NSScreen* screen_for_point = nil;
+  NSScreen* primary = nil;
+  const CGDirectDisplayID main_id = CGMainDisplayID();
+  for (NSScreen* screen in NSScreen.screens) {
+    NSNumber* screen_number = screen.deviceDescription[@"NSScreenNumber"];
+    const CGDirectDisplayID display = screen_number ? screen_number.unsignedIntValue : 0;
+    if (display == main_id) primary = screen;
+    if (NSPointInRect(screen_point, screen.frame)) screen_for_point = screen;
+  }
+  if (!screen_for_point) screen_for_point = primary ? primary : NSScreen.screens.firstObject;
+  if (!screen_for_point) return {NAN, NAN};
+  NSNumber* screen_number = screen_for_point.deviceDescription[@"NSScreenNumber"];
+  const CGDirectDisplayID display = screen_number ? screen_number.unsignedIntValue : main_id;
+  const CGRect bounds = CGDisplayBounds(display);
+  const CGFloat scale = screen_for_point.backingScaleFactor > 0
+      ? screen_for_point.backingScaleFactor : 1.0;
+  const NSRect frame = screen_for_point.frame;
+  return {bounds.origin.x + (screen_point.x - frame.origin.x) * scale,
+          bounds.origin.y + bounds.size.height -
+              (screen_point.y - frame.origin.y) * scale};
 }
 
 bool IsRemoteInjectedEvent(NSEvent* event) {
@@ -852,6 +869,8 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
   } catch (...) {
     accepted = false;
   }
+  if (!accepted) return NSDragOperationNone;
+
   // Finder uses the right button for a genuine secondary drag. Cache the
   // gesture at entry: performDragOperation may run after the button is up.
   // A drag that starts with the left button may acquire the secondary button
@@ -863,7 +882,7 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
   _passive_right_active = NO;
   _passive_lookup_done = NO;
   _passive_paths.clear();
-  return accepted ? NSDragOperationCopy : NSDragOperationNone;
+  return NSDragOperationCopy;
 }
 
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {

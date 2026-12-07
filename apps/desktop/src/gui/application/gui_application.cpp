@@ -1503,6 +1503,9 @@ int GuiApplication::Run(bool login_launch) {
 #endif
   cache_path_ = path_manager_->GetCachePath().string();
   config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
+#ifdef __APPLE__
+  mac_permission_dialog_dismissed_ = config_center_->IsMacPermissionPromptDismissed();
+#endif
 #ifdef _WIN32
   if (SupportsServiceAutostart() && SharedHostIdentity::Configured()) {
     // User-session features attach after unlock; the persistent host keeps
@@ -2605,6 +2608,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #ifdef __APPLE__
     mac_permission_dialog_dismissed_ = false;
     mac_permission_dialog_requested_ = true;
+    if (config_center_->SetMacPermissionPromptDismissed(false) != 0)
+      LOG_WARN("Could not persist macOS permission prompt state");
     show_request_permission_window_ = true;
     if (main->get_gallery_mode()) ShowMainWindow();
 #endif
@@ -2613,6 +2618,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #ifdef __APPLE__
     mac_permission_dialog_dismissed_ = true;
     mac_permission_dialog_requested_ = false;
+    if (config_center_->SetMacPermissionPromptDismissed(true) != 0)
+      LOG_WARN("Could not persist macOS permission prompt dismissal");
     show_request_permission_window_ = false;
 #endif
   });
@@ -2642,8 +2649,6 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     JoinPortableWindowsServiceInstallThread();
     portable_service_prompt_checked_ = false;
     CheckPortableWindowsService();
-    portable_service_needs_repair_ =
-        portable_service_needs_repair_ || portable_service_installed_;
     portable_service_install_state_.store(PortableServiceInstallState::idle,
                                           std::memory_order_release);
     show_portable_service_install_window_ = true;
@@ -2667,9 +2672,12 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     portable_service_do_not_remind_ =
         main->get_portable_service_do_not_remind();
     if (portable_service_do_not_remind_ && !portable_service_needs_repair_) {
-      portable_service_prompt_suppressed_ = true;
-      config_center_->SetPortableServicePromptSuppressed(true);
-      show_portable_service_prompt_suppressed_window_ = true;
+      if (config_center_->SetPortableServicePromptSuppressed(true) == 0) {
+        portable_service_prompt_suppressed_ = true;
+        show_portable_service_prompt_suppressed_window_ = true;
+      } else {
+        LOG_WARN("Could not persist portable service prompt suppression");
+      }
     }
     show_portable_service_install_window_ = false;
 #endif
@@ -2677,9 +2685,10 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_acknowledge_portable_service([this] {
 #if _WIN32 && CROSSDESK_PORTABLE
     show_portable_service_install_window_ = false;
-    portable_service_installed_ =
-        portable_service_install_state_.load(std::memory_order_acquire) ==
-        PortableServiceInstallState::succeeded;
+    if (portable_service_install_state_.load(std::memory_order_acquire) ==
+        PortableServiceInstallState::succeeded) {
+      portable_service_installed_ = true;
+    }
     JoinPortableWindowsServiceInstallThread();
 #endif
   });
@@ -2746,7 +2755,14 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_viewing_transform_changed([&view] { view.presenter.UpdateViewingTransform(); });
   view.cursor_preference = config_center_->GetDeviceCursorMode(view.session->device_preference_key_);
-  stream->on_pointer_left_video([&view] { view.relative_pointer.Reset(); });
+  stream->on_pointer_left_video([&view] {
+    view.relative_pointer.Reset();
+    // A leave ends the current relative-pointer anchor. Clear the timing
+    // gates too, so a later re-entry starts a fresh resync window instead of
+    // inheriting suppression from the previous hover session.
+    view.last_relative_move_tick = 0;
+    view.last_relative_resync_tick = 0;
+  });
   stream->on_choose_cursor_mode([this, &view](int mode) {
     const auto& session = *view.session;
     if (!session.control_mouse_ || !view.window->get_cursor_mode_supported() || mode < 0 || mode > 2)
@@ -7816,7 +7832,7 @@ void GuiApplication::DisconnectSession(const std::string& remote_id) {
 }
 
 void GuiApplication::SyncCursorMode(StreamView& view, int64_t connection_epoch) {
-  const auto& session = *view.session;
+  auto& session = *view.session;
   const bool supported = view.SupportsCursorModes();
   auto& stream = view.window;
   stream->set_cursor_mode_supported(supported);
@@ -7834,8 +7850,15 @@ void GuiApplication::SyncCursorMode(StreamView& view, int64_t connection_epoch) 
     view.cursor_connection_epoch = connection_epoch;
     view.cursor_send_failed = false;
     view.applied_cursor_ack = kCursorModeAckNone;
+    // Discard the previous connection/request's acknowledgement before the
+    // next request is sent. Otherwise a repeated mode selection can accept a
+    // stale ACK that still echoes the same mode.
+    session.cursor_mode_ack_.store(kCursorModeAckNone, std::memory_order_release);
   }
   if (supported && session.control_mouse_ && view.cursor_request != view.cursor_preference) {
+    // A request can be retransmitted without changing the enum. Clear the
+    // last ACK first so it cannot be mistaken for the new request's result.
+    session.cursor_mode_ack_.store(kCursorModeAckNone, std::memory_order_release);
     RemoteAction action{};
     action.type = ControlType::cursor_mode_request;
     action.cursor_mode = static_cast<CursorMode>(view.cursor_preference);
@@ -7928,19 +7951,21 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
   } else {
     if (!cursor.get_adjusted()) motion.Reset();
     if (view && view->align_next_absolute && rect->Normalize(x, y)) {
-      view->align_next_absolute = false;
       std::lock_guard lock(session.remote_cursor_state_mutex_);
       const auto& state = session.remote_cursor_state_;
-      if (session.remote_cursor_state_received_ && state.position_valid &&
+      const bool host_position_available =
+          session.remote_cursor_state_received_ && state.position_valid &&
           state.display_id == session.selected_display_
 #if defined(_WIN32)
           && state.render_mode == CursorRenderMode::separate &&
           session.cursor_presentation_.HasFreshSample(SDL_GetTicks())
 #endif
-          ) {
+          ;
+      if (host_position_available) {
         const auto hotspot = rect->Local({state.x, state.y});
         motion.Align({x, y}, {width, height}, hotspot);
         cursor.set_adjusted_x(hotspot.x);
+        view->align_next_absolute = false;
       }
     }
     const auto adjusted = motion.Update({x, y}, {width, height}, percent);
@@ -8062,7 +8087,7 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y) {
           std::hypot(host_cursor->x - point->x, host_cursor->y - point->y);
       if (kind == 1 && drift > 0.008f) {
         resync_both_cursors = true;
-      } else if (kind == 3 && (delta.x != 0 || delta.y != 0) &&
+      } else if (kind == 3 && view->last_relative_move_tick != 0 &&
                  drift > 0.012f &&
                  now_tick - view->last_relative_move_tick >= 120 &&
                  now_tick - view->last_relative_resync_tick >= 250) {

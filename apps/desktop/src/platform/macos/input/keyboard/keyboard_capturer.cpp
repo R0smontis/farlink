@@ -105,11 +105,12 @@ static int ResolveVkCodeFromMacEvent(CGEventRef event, CGKeyCode key_code,
 CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
                          CGEventRef event, void* userInfo) {
   (void)proxy;
-  PlatformKeyboardCapturer* keyboard_capturer = (PlatformKeyboardCapturer*)userInfo;
+  PlatformKeyboardCapturer* keyboard_capturer =
+      static_cast<PlatformKeyboardCapturer*>(userInfo);
 
   // A tap the system disabled stops observing everything — including the
-  // keys that would re-enable it — so the re-enable must happen here, on
-  // the tap thread, exactly like the mouse capturer's. Returning the event
+  // keys that would re-enable it — so the re-enable must happen here, on the
+  // tap thread, exactly like the mouse capturer's. Returning the event
   // (not nullptr) because a disabled tap cannot swallow anyway.
   if (type == kCGEventTapDisabledByTimeout ||
       type == kCGEventTapDisabledByUserInput) {
@@ -128,14 +129,16 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
     LOG_ERROR("keyboard_capturer is nullptr");
     return event;
   }
+  const bool preserve_local_shortcuts =
+      keyboard_capturer->PreservesLocalShortcuts();
 
   if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
     const bool is_key_down = (type == kCGEventKeyDown);
-    CGKeyCode key_code = static_cast<CGKeyCode>(
+    const CGKeyCode key_code = static_cast<CGKeyCode>(
         CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
-    int vk_code = ResolveVkCodeFromMacEvent(event, key_code, is_key_down);
+    const int vk_code = ResolveVkCodeFromMacEvent(event, key_code, is_key_down);
     if (vk_code < 0) {
-      return nullptr;
+      return preserve_local_shortcuts ? event : nullptr;
     }
     if (keyboard_capturer->game_mode_active_.load(std::memory_order_acquire)) {
       // Swallow-first ordering (see GameModeExitChord): the G key-up that
@@ -149,15 +152,18 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
       }
     }
     g_on_key_action(vk_code, is_key_down, 0, false, g_user_ptr);
-  } else if (type == kCGEventFlagsChanged) {
+    return preserve_local_shortcuts ? event : nullptr;
+  }
+
+  if (type == kCGEventFlagsChanged) {
     const CGEventFlags current_flags = CGEventGetFlags(event);
-    CGKeyCode key_code = static_cast<CGKeyCode>(
+    const CGKeyCode key_code = static_cast<CGKeyCode>(
         CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
     MacModifierKeyTracker::Emission emission;
     if (!keyboard_capturer->modifier_tracker_.Update(
             static_cast<int>(key_code), static_cast<uint64_t>(current_flags),
             emission)) {
-      return nullptr;
+      return preserve_local_shortcuts ? event : nullptr;
     }
     if (keyboard_capturer->game_mode_active_.load(std::memory_order_acquire) &&
         (emission.vk == 0xA2 || emission.vk == 0xA3 || emission.vk == 0xA4 ||
@@ -168,9 +174,10 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
       keyboard_capturer->exit_chord_.Update(emission.vk, emission.is_down);
     }
     g_on_key_action(emission.vk, emission.is_down, 0, false, g_user_ptr);
+    return preserve_local_shortcuts ? event : nullptr;
   }
 
-  return nullptr;
+  return event;
 }
 
 PlatformKeyboardCapturer::PlatformKeyboardCapturer()
@@ -202,15 +209,20 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
   CGEventMask eventMask = (1 << kCGEventKeyDown) | (1 << kCGEventKeyUp) |
                           (1 << kCGEventFlagsChanged);
 
-  // PreferLocal creates a listen-only tap: events are observed and forwarded
-  // to the peer but never consumed, so local shortcuts keep working. The
-  // option is fixed at creation time; switching modes requires re-hooking.
+  // Use the HID tap so system-level chords such as Option+Tab are intercepted
+  // before macOS's app switcher sees them. If the OS refuses the HID tap for
+  // this process, retain the session-tap fallback so ordinary keyboard input
+  // still works and the permission/error path remains recoverable.
   const CGEventTapOptions options =
       shortcut_mode_ == ShortcutMode::kPreferLocal ? kCGEventTapOptionListenOnly
                                                    : kCGEventTapOptionDefault;
-  event_tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+  event_tap_ = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
                                 options, eventMask, eventCallback, this);
-
+  if (!event_tap_) {
+    LOG_WARN("HID keyboard CGEventTapCreate failed; falling back to session tap");
+    event_tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+                                  options, eventMask, eventCallback, this);
+  }
   if (!event_tap_) {
     LOG_ERROR("CGEventTapCreate failed");
     return -1;

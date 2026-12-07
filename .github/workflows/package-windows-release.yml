@@ -91,6 +91,12 @@ jobs:
           xmake b -y windows_stream_drop_target_test
           xmake r windows_stream_drop_target_test
 
+      - name: Verify credential cache publication rollback
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          xmake b -y settings_cache_transaction_test
+          xmake r settings_cache_transaction_test
+
       - name: Verify build provenance and package the release
         run: |
           $PSNativeCommandUseErrorActionPreference = $true

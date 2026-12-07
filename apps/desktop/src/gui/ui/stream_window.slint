@@ -801,21 +801,31 @@ export component StreamWindow inherits Window {
     private property <int> cc-sub3: 0;
     callback control-center-state-changed(bool);
     changed control-center-open => {
-        if !root.control-center-open {
+        if root.control-center-open {
+            // Reopen from a deterministic top-level state. This matters when
+            // the native titlebar callback arrives after a prior menu was
+            // dismissed by a focus change or fullscreen transition.
+            root.cc-menu-viewport-y = 0px;
+            root.cc-submenu = -1;
+            root.cc-sub3 = 0;
+            root.ball-idle = false;
+        } else {
             root.cc-submenu = -1;
             root.cc-sub3 = 0;
             root.commit-input-sensitivity();
         }
         root.control-center-state-changed(root.control-center-open);
     }
+    public function open-control-center-at(anchor-x: length) {
+        if root.modal-visible { return; }
+        if anchor-x > 0px { root.cc-anchor-x = anchor-x; }
+        root.control-center-open = true;
+    }
     public function toggle-control-center-at(anchor-x: length) {
-        if anchor-x > 0px {
-            root.cc-anchor-x = anchor-x;
-        }
-        root.control-center-open = !root.control-center-open;
         if root.control-center-open {
-            root.cc-submenu = -1;
-            root.cc-sub3 = 0;
+            root.close-control-menus();
+        } else {
+            root.open-control-center-at(anchor-x);
         }
     }
     // Fullscreen floating ball state (visible ONLY in fullscreen mode).
@@ -1594,8 +1604,8 @@ export component StreamWindow inherits Window {
                     pointer-event(event) => {
                         if root.ball-drag-pending {
                             if event.kind == PointerEventKind.move {
-                                if !root.ball-dragging && (abs(self.mouse-x - root.ball-drag-start-x) > 4px
-                                    || abs(self.mouse-y - root.ball-drag-start-y) > 4px) {
+                                if !root.ball-dragging && (abs(self.mouse-x - root.ball-drag-start-x) > 8px
+                                    || abs(self.mouse-y - root.ball-drag-start-y) > 8px) {
                                     root.ball-dragging = true;
                                     root.ball-drag-x = root.ball-x;
                                     root.control-center-open = false;

@@ -740,7 +740,7 @@ int FileTransferManager::SendShellFileFrame(PeerEventHandler* handler,
   if (!handler || !data || !size || owner_.unattended_host_) return -1;
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
-  if (!events || events.get() != handler) return -1;
+  if (!events || events.get() != handler || !ShellDragAuthorized(handler, remote)) return -1;
   auto callback = events->EnterCallback();
   if (!callback || !events->DataAllowed()) return -1;
   MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer()

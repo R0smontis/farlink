@@ -325,7 +325,14 @@ void TestProtocol() {
   text = bad_point.dump();
   Expect(!ParseMessage(text.data(), text.size(), &parsed, &error),
          "out-of-range point rejected");
-
+  Message invalid_encode = begin;
+  invalid_encode.display = -1;
+  Expect(EncodeMessage(invalid_encode).empty(),
+         "encoder rejects negative display boundary");
+  invalid_encode = begin;
+  invalid_encode.x = 1.000001;
+  Expect(EncodeMessage(invalid_encode).empty(),
+         "encoder rejects coordinate above normalized boundary");
   Message reply;
   reply.kind = MessageKind::kCommitReply;
   reply.id = 11;

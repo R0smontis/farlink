@@ -20,12 +20,13 @@ namespace crossdesk {
 
 class PlatformKeyboardCapturer final : public KeyboardCapturer {
  public:
-  // Local-shortcut policy of the capture tap. SendToRemote swallows keys
-  // into the remote session (the historical behaviour); PreferLocal
-  // observes them in listen-only mode, so local chords (Cmd+Space,
-  // Cmd+Tab, …) keep working on the controller while copies still reach
-  // the peer. Switching requires re-creating the tap: the listen-only
-  // option is fixed at CGEventTapCreate time.
+  // Local-shortcut policy of the capture tap. SendToRemote consumes the
+  // physical event at the HID level when permitted, so macOS global shortcuts
+  // do not win the race (for example Option+Tab); PreferLocal uses a
+  // listen-only tap so local chords remain available while a copy is sent to
+  // the peer. The implementation falls back to a session tap when HID tap
+  // creation is unavailable. Switching requires re-creating the tap because
+  // the option is fixed at CGEventTapCreate time.
   enum class ShortcutMode { kSendToRemote, kPreferLocal };
 
   PlatformKeyboardCapturer();
@@ -46,8 +47,11 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
     SetShortcutMode(mode == 1 ? ShortcutMode::kPreferLocal
                               : ShortcutMode::kSendToRemote);
   }
-  bool ShortcutModeRequiresRehook() const override { return true; }
+  bool PreservesLocalShortcuts() const {
+    return shortcut_mode_ == ShortcutMode::kPreferLocal;
+  }
   ShortcutMode GetShortcutMode() const { return shortcut_mode_; }
+  bool ShortcutModeRequiresRehook() const override { return true; }
   // While game mode is active the local escape chord Ctrl+Alt+G belongs to
   // the controller: the key-down that completes it, its auto-repeats and
   // its key-up must never reach the peer through this tap. The mouse

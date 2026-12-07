@@ -1,4 +1,5 @@
 #include "features/settings/settings_manager.h"
+#include "features/settings/settings_cache_transaction.h"
 
 #include <cerrno>
 #include <chrono>
@@ -180,6 +181,34 @@ bool ReplaceFileAtomically(const std::filesystem::path &temporary,
   return false;
 #endif
 }
+bool RemoveFileDurably(const std::filesystem::path &target) {
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(target, ec);
+  if (ec == std::errc::no_such_file_or_directory) return true;
+  if (ec) return false;
+  if (status.type() == std::filesystem::file_type::not_found) return true;
+  if (!std::filesystem::is_regular_file(status) &&
+      !std::filesystem::is_symlink(status)) {
+    return false;
+  }
+  if (!std::filesystem::remove(target, ec) || ec) return !ec;
+#if !defined(_WIN32)
+  const std::filesystem::path parent = target.parent_path().empty()
+                                           ? std::filesystem::path(".")
+                                           : target.parent_path();
+  int directory_flags = O_RDONLY;
+#if defined(O_DIRECTORY)
+  directory_flags |= O_DIRECTORY;
+#endif
+  const int directory = open(parent.c_str(), directory_flags);
+  if (directory < 0) return false;
+  const bool synced = fsync(directory) == 0;
+  close(directory);
+  return synced;
+#else
+  return true;
+#endif
+}
 
 bool WriteFileAtomically(const std::filesystem::path &target,
                          const void *data, size_t size) {
@@ -250,8 +279,26 @@ SettingsManager::SettingsManager(GuiRuntime &owner) : owner_(owner) {}
 bool SettingsManager::ApplyHostIdentity(const std::string& identity, bool self_hosted) {
   if (!credential_cache::ValidIdentity(identity)) return false;
   std::lock_guard lock(cache_mutex_);
+  const CacheV4 previous_cache = cache_;
+  char previous_client_id[sizeof(owner_.client_id_)];
+  char previous_client_id_with_password[
+      sizeof(owner_.client_id_with_password_)];
+  char previous_self_hosted_id[sizeof(owner_.self_hosted_id_)];
+  std::memcpy(previous_client_id, owner_.client_id_, sizeof(previous_client_id));
+  std::memcpy(previous_client_id_with_password,
+              owner_.client_id_with_password_,
+              sizeof(previous_client_id_with_password));
+  std::memcpy(previous_self_hosted_id, owner_.self_hosted_id_,
+              sizeof(previous_self_hosted_id));
   ActivateIdentity(identity.c_str(), self_hosted);
-  return SaveLocked() == 0;
+  if (SaveLocked() == 0) return true;
+  cache_ = previous_cache;
+  std::memcpy(owner_.client_id_, previous_client_id, sizeof(previous_client_id));
+  std::memcpy(owner_.client_id_with_password_, previous_client_id_with_password,
+              sizeof(previous_client_id_with_password));
+  std::memcpy(owner_.self_hosted_id_, previous_self_hosted_id,
+              sizeof(previous_self_hosted_id));
+  return false;
 }
 
 int SettingsManager::Save() {
@@ -260,16 +307,44 @@ int SettingsManager::Save() {
 }
 
 int SettingsManager::SaveLocked() {
+  // Mutators stage cache_ before saving; snapshot the committed file first so
+  // a failed shared-identity publish can restore the durable value.
+  const CacheV4 pending_cache = cache_;
+  CacheV4 previous_cache{};
+  bool had_previous_cache = false;
+  try {
+    had_previous_cache = ReadV4Locked();
+    if (had_previous_cache) previous_cache = cache_;
+  } catch (const std::exception &error) {
+    cache_ = pending_cache;
+    LOG_ERROR("Cannot snapshot the previous credential cache: {}", error.what());
+    return -1;
+  }
+
+  cache_ = pending_cache;
   CopyString(cache_.client_id_with_password, owner_.client_id_with_password_);
   CopyString(cache_.self_hosted_id, owner_.self_hosted_id_);
   std::memcpy(cache_.key, owner_.aes128_key_, sizeof(cache_.key));
   std::memcpy(cache_.iv, owner_.aes128_iv_, sizeof(cache_.iv));
   credential_cache::Seal(cache_);
-  if (!WriteFileAtomically(std::filesystem::path(owner_.cache_path_) /
-                           credential_cache::kCacheName, &cache_, sizeof(cache_))) {
-    return -1;
+
+  const auto target = std::filesystem::path(owner_.cache_path_) /
+                      credential_cache::kCacheName;
+  const auto result = settings_detail::PersistAndPublish(
+      &cache_, sizeof(cache_),
+      had_previous_cache ? &previous_cache : nullptr,
+      had_previous_cache ? sizeof(previous_cache) : 0,
+      had_previous_cache,
+      [&](const void *data, size_t size) {
+        return WriteFileAtomically(target, data, size);
+      },
+      [&] { return RemoveFileDurably(target); },
+      [&] { return owner_.PublishSharedIdentity(); });
+  if (result == settings_detail::CacheCommitResult::kCommitted) return 0;
+  if (result == settings_detail::CacheCommitResult::kRollbackFailed) {
+    LOG_ERROR("Could not roll back credential cache after save failure");
   }
-  return owner_.PublishSharedIdentity() ? 0 : -1;
+  return -1;
 }
 
 bool SettingsManager::ReadV4Locked() {
@@ -576,6 +651,16 @@ bool SettingsManager::PromotePendingPasswordChange() {
   }
 
   const CacheV4 previous = cache_;
+  char previous_client_id[sizeof(owner_.client_id_)];
+  char previous_client_id_with_password[
+      sizeof(owner_.client_id_with_password_)];
+  char previous_self_hosted_id[sizeof(owner_.self_hosted_id_)];
+  std::memcpy(previous_client_id, owner_.client_id_, sizeof(previous_client_id));
+  std::memcpy(previous_client_id_with_password,
+              owner_.client_id_with_password_,
+              sizeof(previous_client_id_with_password));
+  std::memcpy(previous_self_hosted_id, owner_.self_hosted_id_,
+              sizeof(previous_self_hosted_id));
   const std::string identity = cache_.pending_identity;
   const bool self_hosted = cache_.pending_self_hosted;
   ActivateIdentity(identity.c_str(), self_hosted);
@@ -589,6 +674,11 @@ bool SettingsManager::PromotePendingPasswordChange() {
     // disk. Keep it in memory as well so a reconnect in this process retries
     // the credential that the server has accepted.
     cache_ = previous;
+    std::memcpy(owner_.client_id_, previous_client_id, sizeof(previous_client_id));
+    std::memcpy(owner_.client_id_with_password_, previous_client_id_with_password,
+                sizeof(previous_client_id_with_password));
+    std::memcpy(owner_.self_hosted_id_, previous_self_hosted_id,
+                sizeof(previous_self_hosted_id));
     return false;
   }
   return true;

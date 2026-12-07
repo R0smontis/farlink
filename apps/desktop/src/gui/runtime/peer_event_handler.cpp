@@ -132,7 +132,11 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     const auto props = runtime->FindRemoteSession(j["transmission_id"].get<std::string>());
     if (props && !props->closing_) props->connection_auth_.Rejected(j);
   } else if (type == "presence") {
+    // A full snapshot is authoritative. Remove entries from the previous
+    // snapshot first so an omitted device cannot remain online until TTL.
     if (j.contains("devices") && j["devices"].is_array()) {
+      // A valid full snapshot replaces the previous state entirely.
+      runtime->device_presence_cache_.BeginSnapshot();
       for (auto& dev : j["devices"]) {
         if (!dev.is_object()) {
           continue;
@@ -156,8 +160,10 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
           }
         }
       }
+      runtime->device_presence_cache_.EndSnapshot();
     }
-  } else if (type == "presence_update") {
+  } else if (type == "presence_update" &&
+             runtime->device_presence_cache_.HasSnapshot()) {
     if (j.contains("id") && j["id"].is_string() && j.contains("online") &&
         j["online"].is_boolean()) {
       std::string id = j["id"].get<std::string>();

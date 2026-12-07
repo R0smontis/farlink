@@ -1731,9 +1731,9 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   glDisable(GL_STENCIL_TEST);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glViewport(0, 0, target_width, target_height);
-  // The Slint items above this underlay are transparent around the custom
-  // window corners. Keep those pixels transparent so the compositor can show
-  // the desktop instead of an opaque black framebuffer clear.
+  // Keep the framebuffer clear transparent for Slint's overlay and rounded
+  // window corners. The video-surface clear below makes only the content area
+  // opaque, so letterbox and no-frame pixels never expose the desktop.
   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
   glClear(GL_COLOR_BUFFER_BIT);
 
@@ -2070,17 +2070,30 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       impl_->ScaleVideo(displayed_y_texture, displayed_uv_texture, source_width,
                         source_height, video_width, video_height,
                         impl_->uploaded_rgb_input);
-  if (zoom != 1.0f && content_y > 0) {
+  if (content_y > 0) {
     glEnable(GL_SCISSOR_TEST);
     glScissor(0, 0, target_width, content_height);
   }
-  impl_->DrawVideo(
-      downscaled ? impl_->scale_textures[1] : displayed_y_texture,
-      displayed_uv_texture, downscaled ? video_width : source_width,
-      downscaled ? video_height : source_height, target_width, target_height,
-      video_x, video_y, video_width, video_height,
-      std::clamp(corner_radius_pixels, 0, std::min(target_width, target_height) / 2),
-      draw_enabled, downscaled, 0.0f, 0.0f, impl_->uploaded_rgb_input);
+  if (content_height > 0) {
+    // Fill the video surface with opaque black before drawing the frame. The
+    // shader's rounded coverage keeps only the custom window corners clear,
+    // while letterbox, zoom and no-frame pixels stay independent of the
+    // transparent framebuffer underneath.
+    impl_->DrawVideo(displayed_y_texture, displayed_uv_texture, target_width,
+                     target_height, target_width, target_height, 0, 0,
+                     target_width, target_height,
+                     std::clamp(corner_radius_pixels, 0,
+                                std::min(target_width, target_height) / 2),
+                     false, false);
+    impl_->DrawVideo(
+        downscaled ? impl_->scale_textures[1] : displayed_y_texture,
+        displayed_uv_texture, downscaled ? video_width : source_width,
+        downscaled ? video_height : source_height, target_width, target_height,
+        video_x, video_y, video_width, video_height,
+        std::clamp(corner_radius_pixels, 0,
+                   std::min(target_width, target_height) / 2),
+        draw_enabled, downscaled, 0.0f, 0.0f, impl_->uploaded_rgb_input);
+  }
 #if defined(_WIN32)
   if (locked_dx_object && impl_->d3d11_dx_device) {
     glFlush();
@@ -2130,9 +2143,6 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     LOG_WARN("OpenGL NV12 presentation failed: upload={}, draw_error={}, "
              "vao={}; disabling native video until the context is recreated",
              upload_succeeded, draw_error, impl_->vertex_array);
-    // Do not expose the desktop during the UI tick that switches to pixels.
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
   }
 
   if (impl_->vertex_array != 0) {

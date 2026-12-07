@@ -786,7 +786,6 @@ struct Controller::Impl {
     }
     Expire();
   }
-
   // ---- host-side control handlers ----------------------------------------
 
   void OnBegin(PeerEventHandler* handler, const std::string& remote,
@@ -1340,7 +1339,12 @@ struct Controller::Impl {
       if (explicit_finish) {
         // Only an explicit outside drop turns an empty/failed snapshot into a
         // user-visible no-target notice. Ordinary intra-view gestures stay
-        // silent and expire without transferring bytes.
+        // silent until the pointer is released.
+        Notify(gesture, "", failure, NoticeCodeFor(failure), false);
+        EraseGesture(gesture, true, true);
+      } else if (failure != "empty") {
+        // A rejected snapshot cannot become usable later. Release its routes
+        // and host gesture now rather than waiting for expiry.
         Notify(gesture, "", failure, NoticeCodeFor(failure), false);
         EraseGesture(gesture, true, true);
       }
@@ -1431,7 +1435,9 @@ struct Controller::Impl {
     ready.kind = MessageKind::kReady;
     ready.id = gesture->id;
     if (!SendControl(gesture->handler, gesture->remote, ready)) {
-      FailViewerExport(gesture, "send_failed");
+      // No file bytes have been sent yet. A failed handshake cannot be
+      // finalized by the receiver, so cancel instead of waiting for expiry.
+      CancelViewerExport(gesture, "send_failed");
     }
   }
 
@@ -1767,17 +1773,28 @@ struct Controller::Impl {
 
   void FailViewerExport(const std::shared_ptr<Gesture>& gesture,
                         const std::string& error) {
+    bool accepted = false;
     {
       std::lock_guard lock(mutex);
       if (gesture->cancelled || gesture->commit_sent) return;
       gesture->failed = true;
       gesture->error = error;
-      gesture->finalize_pending = true;
+      accepted = gesture->finished && gesture->accepted;
+      if (accepted) gesture->finalize_pending = true;
     }
     Notify(gesture, "", error, NoticeCode::kTransferFailed, false);
+    if (!accepted) {
+      // Preparation failed before the user accepted an outside drop. Release
+      // the host gesture and routes immediately.
+      Message cancel;
+      cancel.kind = MessageKind::kCancel;
+      cancel.id = gesture->id;
+      SendControl(gesture->handler, gesture->remote, cancel);
+      EraseGesture(gesture, true, true);
+      return;
+    }
     Wake();
   }
-
   void CancelViewerExport(const std::shared_ptr<Gesture>& gesture,
                           const std::string& error) {
     {

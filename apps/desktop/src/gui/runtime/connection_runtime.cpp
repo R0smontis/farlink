@@ -23,6 +23,10 @@ namespace {
 constexpr auto kPresenceProbeTimeout = std::chrono::seconds(5);
 constexpr auto kPresenceRefreshInterval = std::chrono::seconds(30);
 constexpr auto kPresenceRetryInterval = std::chrono::seconds(1);
+// Keep a cancelled probe slot until its response window closes. Reusing the
+// same slot immediately would let a delayed response from the cancelled probe
+// complete the replacement probe for the same device.
+constexpr char kCancelledPresenceProbe[] = "\1cancelled";
 }  // namespace
 
 bool GuiRuntime::HasActiveSession() {
@@ -151,10 +155,12 @@ void GuiRuntime::CancelPendingConnection(const std::string& remote_id) {
   if (auto props = FindRemoteSession(remote_id)) props->rejoin_ = false;
   std::lock_guard lock(pending_presence_probe_mutex_);
   if (pending_presence_remote_id_ != remote_id) return;
-  pending_presence_probe_ = false;
+  // Do not clear the slot yet. A response already in flight has no request
+  // id in the signaling protocol; retaining a tombstone for the five-second
+  // probe window prevents it from being attributed to a replacement probe.
+  pending_presence_remote_id_ = std::string(kCancelledPresenceProbe);
   pending_presence_result_ready_ = false;
   pending_presence_online_ = false;
-  pending_presence_remote_id_.clear();
   pending_presence_password_.clear();
   pending_presence_remember_password_ = false;
 }
@@ -190,7 +196,8 @@ void GuiRuntime::HandlePendingPresenceProbe() {
 
   {
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
-    if (!pending_presence_probe_ || !pending_presence_result_ready_) {
+    if (!pending_presence_probe_ || !pending_presence_result_ready_ ||
+        pending_presence_remote_id_ == kCancelledPresenceProbe) {
       return;
     }
 
@@ -207,7 +214,6 @@ void GuiRuntime::HandlePendingPresenceProbe() {
     pending_presence_password_.clear();
     pending_presence_remember_password_ = false;
   }
-
   if (!has_action) {
     return;
   }
@@ -231,7 +237,8 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
     if (pending_presence_probe_ && !pending_presence_result_ready_ &&
         now - pending_presence_probe_started_at_ >= kPresenceProbeTimeout) {
-      presence_probe_timed_out = true;
+      presence_probe_timed_out =
+          pending_presence_remote_id_ != kCancelledPresenceProbe;
       presence_remote_id = pending_presence_remote_id_;
       presence_password = pending_presence_password_;
       presence_remember_password = pending_presence_remember_password_;
@@ -340,6 +347,11 @@ int GuiRuntime::RequestSingleDevicePresence(const std::string& remote_id,
 
   {
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
+    if (pending_presence_probe_) {
+      // There is no request id in presence replies. Do not replace an active
+      // (or cancelled tombstone) slot while its response window is open.
+      return -1;
+    }
     pending_presence_probe_ = true;
     pending_presence_result_ready_ = false;
     pending_presence_online_ = false;
@@ -357,12 +369,14 @@ int GuiRuntime::RequestSingleDevicePresence(const std::string& remote_id,
   int ret = PeerSendSignalMessage(peer_, s.data(), s.size());
   if (ret != 0) {
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
-    pending_presence_probe_ = false;
-    pending_presence_result_ready_ = false;
-    pending_presence_online_ = false;
-    pending_presence_remote_id_.clear();
-    pending_presence_password_.clear();
-    pending_presence_remember_password_ = false;
+    if (pending_presence_remote_id_ == remote_id) {
+      pending_presence_probe_ = false;
+      pending_presence_result_ready_ = false;
+      pending_presence_online_ = false;
+      pending_presence_remote_id_.clear();
+      pending_presence_password_.clear();
+      pending_presence_remember_password_ = false;
+    }
   }
 
   return ret;

@@ -188,7 +188,7 @@ private enum ConnectionCredentialStore {
         return String(data: data, encoding: .utf8)
     }
 
-    static func save(password: String, for remoteID: String) {
+    static func save(password: String, for remoteID: String) -> Bool {
         removePassword(for: remoteID)
         let attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -197,7 +197,7 @@ private enum ConnectionCredentialStore {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: Data(password.utf8)
         ]
-        SecItemAdd(attributes as CFDictionary, nil)
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
 
     static func removePassword(for remoteID: String) {
@@ -396,6 +396,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     private var remoteCursorSequence: UInt32?
     private var remoteServiceAvailable = false
     private var videoWasBackgrounded = false
+    private var videoIsForeground = false
     private var videoRecoveryTask: Task<Void, Never>?
     private var videoSettingsTimeoutTask: Task<Void, Never>?
     private var displayResolutionTimeoutTask: Task<Void, Never>?
@@ -462,12 +463,14 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         AppOrientation.resume()
         pictureInPicture.didBecomeActive()
         privacyNotice.didBecomeActive(hasNetworkConsent: hasNetworkConsent)
+        videoIsForeground = true
         refreshRecentConnectionPresenceAfterForeground()
         resumeVideoAfterForeground()
     }
 
     func applicationDidEnterBackground() {
         privacyNotice.didEnterBackground()
+        videoIsForeground = false
         suspendVideoForBackground()
         suspendPresenceMonitoring()
     }
@@ -701,6 +704,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     private func resetConnection() {
+        videoWasBackgrounded = false
         pictureInPicture.endSession()
         clipboardStatus = ""
         controlStatus = ""
@@ -839,15 +843,20 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     func suspendVideoForBackground() {
-        videoWasBackgrounded = true
+        // Only route decoded frames to PiP when a live session is actually
+        // visible. A background transition from the home screen must not arm
+        // the next connection's video path.
+        videoIsForeground = false
+        videoWasBackgrounded = isConnected && sessionVisible
         networkStatistics.resetVideo()
         cancelVideoRecovery()
-    }
 
+    }
     func resumeVideoAfterForeground() {
-        guard videoWasBackgrounded else { return }
+        videoIsForeground = true
+        let needsKeyFrame = videoWasBackgrounded || (isConnected && sessionVisible)
         videoWasBackgrounded = false
-        guard isConnected, sessionVisible else { return }
+        guard needsKeyFrame, isConnected, sessionVisible else { return }
 
         cancelVideoRecovery()
         NSLog("CrossDesk resuming foreground video, requesting key frame")
@@ -905,13 +914,27 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         refreshRecentConnectionPresence()
     }
 
+    private func forgetRememberedPassword(for remoteID: String) {
+        guard !remoteID.isEmpty else { return }
+        ConnectionCredentialStore.removePassword(for: remoteID)
+        guard let index = recentConnections.firstIndex(where: { $0.remoteID == remoteID }),
+              recentConnections[index].remembersPassword else { return }
+        recentConnections[index].remembersPassword = false
+        RecentConnectionStore.save(recentConnections)
+    }
+
+
     private func recordSuccessfulConnectionIfNeeded() {
         guard !connectionRecorded, !activeRemoteID.isEmpty else { return }
         connectionRecorded = true
 
-        if pendingRememberPassword {
+        let remembered = pendingRememberPassword &&
             ConnectionCredentialStore.save(password: password, for: activeRemoteID)
-        } else {
+        if pendingRememberPassword && !remembered {
+            controlStatus = NSLocalizedString("密码未能保存，请在下次连接时重新输入。", comment: "")
+        }
+
+        if !pendingRememberPassword {
             ConnectionCredentialStore.removePassword(for: activeRemoteID)
         }
 
@@ -923,7 +946,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             remoteID: activeRemoteID,
             displayName: title,
             lastConnectedAt: Date(),
-            remembersPassword: pendingRememberPassword,
+            remembersPassword: remembered,
             thumbnailFileName: previous?.thumbnailFileName,
             platform: remoteHostInfoReceived ? remotePlatform : (previous?.platform ?? .unknown),
             alias: previous?.alias ?? "",
@@ -1279,9 +1302,12 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             let message = activeRemoteID.contains(":") ? NSLocalizedString("IP 直连失败，请检查电脑的直连地址和网络。", comment: "") :
                 NSLocalizedString("P2P/TURN 建链失败，请检查网络后重试。", comment: "")
             finishConnection(withError: message)
-        case 5:
-            finishConnection(withError: NSLocalizedString("远程连接已结束。", comment: ""))
+        case 5: finishConnection(withError: NSLocalizedString("远程连接已结束。", comment: ""))
         case 6:
+            // A remembered password that reaches this terminal state is no longer
+            // usable. Remove it so the next attempt opens the password prompt
+            // instead of retrying the same credential indefinitely.
+            forgetRememberedPassword(for: activeRemoteID)
             finishConnection(withError: NSLocalizedString("访问密码错误，请重新输入。", comment: ""))
         case 7:
             if !remoteID.isEmpty {
@@ -1346,6 +1372,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
                    height: Int,
                    captureUptime: TimeInterval) {
         guard hasNetworkConsent, isConnected else { return }
+        guard videoIsForeground || videoWasBackgrounded else { return }
         if videoWasBackgrounded {
             // Feed PiP directly, without publishing background SwiftUI updates.
             if pictureInPicture.display(pixelBuffer) {

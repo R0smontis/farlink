@@ -54,6 +54,7 @@
 @property(nonatomic, copy) void (^occlusionChangedHandler)(NSWindowOcclusionState);
 @property(nonatomic) BOOL windowLayoutPending;
 - (instancetype)initWithWindow:(NSWindow*)window;
+- (void)refreshTitle;
 @end
 
 @interface FarlinkTitlebarControlView : NSView
@@ -262,13 +263,22 @@
   }
 }
 
-- (void)windowDidUpdate:(NSNotification*)notification {
-  NSString *title = _streamWindow.title;
+- (void)refreshTitle {
+  NSString* title = _streamWindow.title;
   if (title && ![_titleLabel.stringValue isEqualToString:title]) {
     _titleLabel.stringValue = title;
     [self setFrameSize:NSMakeSize(_titleLabel.fittingSize.width + 10, self.frame.size.height)];
     self.needsLayout = YES;
   }
+}
+
+- (void)windowDidChangeTitle:(NSNotification*)notification {
+  (void)notification;
+  [self refreshTitle];
+}
+
+- (void)windowDidUpdate:(NSNotification*)notification {
+  [self refreshTitle];
   if (!self.windowLayoutPending) return;
   self.windowLayoutPending = ![self applyWindowLayout];
   [self invalidateVideoSurface];
@@ -909,7 +919,12 @@ bool ConfigureNativeWindowChrome(NSWindow* window,
   window.opaque = YES;
   window.backgroundColor =
       titlebar_transparent ? NSColor.blackColor : NSColor.windowBackgroundColor;
-
+  // Winit keeps the Slint view transparent so the native video surface can sit
+  // below it. Make every exposed client pixel black as well; otherwise AppKit
+  // can reveal its light backing as a one-pixel border during resize/Space
+  // transitions before the Metal drawable is committed.
+  window.contentView.wantsLayer = YES;
+  window.contentView.layer.backgroundColor = NSColor.blackColor.CGColor;
   // Removing FullSizeContentView changes the titlebar's layout guide. Commit
   // the public titlebar-accessory layout before the next frame is presented.
   if (layout_changed) {
@@ -1982,6 +1997,9 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->DetachViews();
     impl_->drawable_ready = std::move(drawable_ready);
     ConfigureStreamWindowChrome(window);
+    NSView* video_parent_view = requested_view.superview;
+    video_parent_view.wantsLayer = YES;
+    video_parent_view.layer.backgroundColor = NSColor.blackColor.CGColor;
     impl_->slint_view = requested_view;
     impl_->slint_view.wantsLayer = YES;
     impl_->slint_view.layer.opaque = NO;
@@ -2291,13 +2309,16 @@ void MacMetalVideoRenderer::SetTitlebarWatchToggleCallback(
 }
 
 void MacMetalVideoRenderer::SetTitlebarWatchState(bool watching, bool enabled) {
-  if (impl_->titlebar_watching == watching &&
-      impl_->titlebar_watch_enabled == enabled) {
-    return;
-  }
-  impl_->titlebar_watching = watching;
-  impl_->titlebar_watch_enabled = enabled;
   @autoreleasepool {
+    if (impl_->title_accessory_controller != nil) {
+      [(CrossDeskStreamTitleView*)impl_->title_accessory_controller.view refreshTitle];
+    }
+    if (impl_->titlebar_watching == watching &&
+        impl_->titlebar_watch_enabled == enabled) {
+      return;
+    }
+    impl_->titlebar_watching = watching;
+    impl_->titlebar_watch_enabled = enabled;
     if (impl_->control_accessory_controller != nil) {
       FarlinkTitlebarControlView* view =
           (FarlinkTitlebarControlView*)impl_->control_accessory_controller.view;

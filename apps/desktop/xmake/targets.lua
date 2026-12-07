@@ -649,6 +649,13 @@ function setup_targets()
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/access_password_test.cpp")
 
+    target("settings_cache_transaction_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/settings_cache_transaction_test.cpp")
+
     -- Disposable LAN test-profile seeder. Drives ONLY the production
     -- identity path (Identity::Load/RegisterPassword/SetPassword/
     -- SaveListenerMode + private_file) so a seeded profile is byte-
@@ -710,6 +717,12 @@ function setup_targets()
         if is_os("windows") then
             add_syslinks("Ws2_32", "Iphlpapi")
         end
+
+    target("device_presence_cache_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/device_presence_cache_test.cpp")
 
     target("lan_media_plan_test")
         set_kind("binary")
