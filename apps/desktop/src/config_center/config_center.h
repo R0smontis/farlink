@@ -284,6 +284,7 @@ class ConfigCenter {
   bool IsEnableSrtp() const;
   std::string GetSignalServerHost() const;
   int GetSignalServerPort() const;
+  std::string GetSignalServerCaCertPath() const;
   std::string GetDefaultServerHost() const;
   int GetDefaultSignalServerPort() const;
   bool IsSelfHosted() const;
@@ -419,6 +420,7 @@ class ConfigCenter {
   // service is never contacted.
   std::string signal_server_host_default_ = "";
   int signal_server_port_ = 0;
+  std::string signal_server_ca_cert_ = "";
   int server_port_default_ = 9099;
   bool enable_self_hosted_ = false;
   bool enable_autostart_ = false;

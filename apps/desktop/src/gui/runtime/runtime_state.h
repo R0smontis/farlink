@@ -172,6 +172,7 @@ struct UserSettingsState {
   std::string file_transfer_save_path_last_;
   char signal_server_ip_self_[256] = "";
   char signal_server_port_self_[6] = "";
+  std::string signal_server_ca_cert_path_;
   std::string selected_current_file_path_;
   bool show_file_browser_ = true;
 };

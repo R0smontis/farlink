@@ -524,6 +524,11 @@ int GuiRuntime::CreateConnectionPeer() {
           sizeof(params_.signal_server_ip) - 1);
   params_.signal_server_ip[sizeof(params_.signal_server_ip) - 1] = '\0';
   params_.signal_server_port = signal_server_port;
+  signal_server_ca_cert_path_ =
+      self_hosted ? config_center_->GetSignalServerCaCertPath() : "";
+  params_.signal_server_ca_cert_path =
+      signal_server_ca_cert_path_.empty() ? nullptr
+                                          : signal_server_ca_cert_path_.c_str();
   // MiniRTC selects the available hardware backend and falls back to software.
   params_.hardware_acceleration = true;
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__)) || defined(__APPLE__)

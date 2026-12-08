@@ -515,6 +515,18 @@ int ConfigCenter::Load() {
   } else {
     signal_server_port_ = 0;
   }
+  const char* signal_server_ca_cert_value =
+      ini_->GetValue(section_, "signal_server_ca_cert", nullptr);
+  if (signal_server_ca_cert_value != nullptr &&
+      strlen(signal_server_ca_cert_value) > 0) {
+    std::filesystem::path ca_path(signal_server_ca_cert_value);
+    if (ca_path.is_relative() && !config_path_.empty()) {
+      ca_path = std::filesystem::path(config_path_).parent_path() / ca_path;
+    }
+    signal_server_ca_cert_ = ca_path.string();
+  } else {
+    signal_server_ca_cert_.clear();
+  }
   enable_autostart_ =
       ini_->GetBoolValue(section_, "enable_autostart", enable_autostart_);
   enable_daemon_ = ini_->GetBoolValue(section_, "enable_daemon", enable_daemon_);
@@ -2304,6 +2316,9 @@ std::string ConfigCenter::GetSignalServerHost() const {
 }
 
 int ConfigCenter::GetSignalServerPort() const { return signal_server_port_; }
+std::string ConfigCenter::GetSignalServerCaCertPath() const {
+  return signal_server_ca_cert_;
+}
 
 std::string ConfigCenter::GetDefaultServerHost() const {
   return signal_server_host_default_;
