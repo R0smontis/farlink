@@ -175,7 +175,7 @@ func (h *Hub) registerClient(c *Client, userID, publicKey string, iceVer, resume
 		replaced = prev
 	}
 	h.clientsByID[userID] = c
-	if publicKey != "" {
+	if publicKey != "" && isHostIdentity(userID) {
 		h.clientsByPub[publicKey] = c
 	}
 	h.mu.Unlock()
@@ -208,7 +208,7 @@ func (h *Hub) unregisterClient(c *Client) {
 		delete(h.clientsByID, userID)
 		becameOffline = true
 	}
-	if pubKey != "" && h.clientsByPub[pubKey] == c {
+	if pubKey != "" && isHostIdentity(userID) && h.clientsByPub[pubKey] == c {
 		delete(h.clientsByPub, pubKey)
 	}
 	for target := range subs {
@@ -352,8 +352,8 @@ func (h *Hub) broadcastPresence(deviceID string, online bool, src *Client) {
 		}
 	}
 	if acctUID > 0 {
-		for _, cl := range h.clientsByID {
-			if cl == src {
+		for uid, cl := range h.clientsByID {
+			if cl == src || !isHostIdentity(uid) {
 				continue
 			}
 			_, _, _, _, _, _, cuid := cl.identity()
@@ -410,7 +410,10 @@ func (h *Hub) NotifyAccountEvent(userID int64, payload map[string]any, extraPubl
 	}
 	targets := make(map[*Client]struct{})
 	h.mu.RLock()
-	for _, cl := range h.clientsByID {
+	for uid, cl := range h.clientsByID {
+		if !isHostIdentity(uid) {
+			continue
+		}
 		_, pk, _, _, _, _, cuid := cl.identity()
 		if cuid == userID && (excludePublicKey == "" || pk != excludePublicKey) {
 			targets[cl] = struct{}{}

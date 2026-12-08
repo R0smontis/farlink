@@ -509,3 +509,91 @@ func TestAccountInviteTOTPAutoMeshAndRealTimeRevocation(t *testing.T) {
 		t.Fatalf("list groups failed: %d %v", code, listGrp)
 	}
 }
+
+func TestIceConfigEmptyServersArrayAndControllerPeerIsolation(t *testing.T) {
+	// 1. BuildIceConfig without STUN/TURN must serialize "servers":[] (never null) for MiniRTC.
+	var emptyCfg config.Config
+	emptyCfg.ApplyDefaults()
+	ice, _ := auth.BuildIceConfig(emptyCfg, "100000001", time.Now())
+	rawIce, err := json.Marshal(ice)
+	if err != nil {
+		t.Fatalf("marshal ice config: %v", err)
+	}
+	var parsedIce map[string]any
+	if err := json.Unmarshal(rawIce, &parsedIce); err != nil {
+		t.Fatalf("unmarshal ice config: %v", err)
+	}
+	if _, ok := parsedIce["servers"].([]any); !ok {
+		t.Fatalf("expected servers to be JSON array [], got %s", string(rawIce))
+	}
+
+	// 2. Opening & closing a C-<id> controller peer with the same Ed25519 key must not
+	// overwrite or evict the main 9-digit host peer from account revocation routing.
+	env := newTestEnv(t)
+	rawInvite, _, err := env.store.CreateInvite("admin", 1, time.Hour, time.Now())
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	code, _ := env.httpJSON("POST", "/api/v1/auth/register", "", map[string]any{
+		"invite_code": rawInvite,
+		"username":    "iso_user",
+		"password":    "StrongPass123!",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("register: %d", code)
+	}
+
+	pubA, privA := genEd25519(t)
+	wsA := env.dialWS()
+	idA, _, _ := deviceKeyLogin(t, wsA, "", pubA, privA)
+
+	pubB, privB := genEd25519(t)
+	wsB := env.dialWS()
+	idB, _, _ := deviceKeyLogin(t, wsB, "", pubB, privB)
+
+	bind := func(id, pub string, priv ed25519.PrivateKey) string {
+		ts := time.Now().Unix()
+		transcript, _ := auth.AccountBindTranscript("iso_user", id, pub, ts)
+		sig := hex.EncodeToString(ed25519.Sign(priv, transcript))
+		c, resp := env.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
+			"username": "iso_user",
+			"password": "StrongPass123!",
+			"device": map[string]any{
+				"device_id":          id,
+				"public_key":         pub,
+				"host_name":          "host-" + id,
+				"platform":           "macos",
+				"timestamp":          ts,
+				"signature":          sig,
+				"auto_trust_enabled": true,
+			},
+		})
+		if c != http.StatusOK {
+			t.Fatalf("login %s failed: %d %v", id, c, resp)
+		}
+		return resp["access_token"].(string)
+	}
+	tokenA := bind(idA, pubA, privA)
+	_ = bind(idB, pubB, privB)
+	_ = readJSON(t, wsA) // drain account_device_joined for B
+
+	// Open a controller peer C-<idB> using pubB, complete device_key login, then close it.
+	wsCtrl := env.dialWS()
+	ctrlID := "C-" + idB
+	_, _, ctrlResp := deviceKeyLogin(t, wsCtrl, ctrlID, pubB, privB)
+	if ctrlResp["type"] != "login" || ctrlResp["status"] != "success" {
+		t.Fatalf("controller login failed: %v", ctrlResp)
+	}
+	_ = wsCtrl.Close()
+	time.Sleep(40 * time.Millisecond)
+
+	// Revoking idB must still push account_device_revoked to wsB!
+	code, _ = env.httpJSON("DELETE", "/api/v1/devices/"+idB, tokenA, nil)
+	if code != http.StatusOK {
+		t.Fatalf("revoke idB failed: %d", code)
+	}
+	revB := readJSON(t, wsB)
+	if revB["type"] != "account_device_revoked" || revB["device_id"] != idB {
+		t.Fatalf("expected account_device_revoked on main wsB after C-peer closed, got %v", revB)
+	}
+}

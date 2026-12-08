@@ -76,7 +76,7 @@ func BuildIceConfig(cfg config.Config, userTag string, now time.Time) (*IceConfi
 	}
 	expiresAt := now.Add(time.Duration(ttl) * time.Second).Unix()
 
-	var servers []IceServerEntry
+	servers := make([]IceServerEntry, 0)
 	var stunURLs []string
 
 	stunHost := strings.TrimSpace(cfg.StunHost)
