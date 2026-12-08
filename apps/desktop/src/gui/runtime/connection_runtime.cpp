@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
+#include <openssl/crypto.h>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -123,9 +125,14 @@ void GuiRuntime::HandleConnectionStatusChange() {
   const auto message =
       BuildDevicePresenceRequest(client_id_, recent_connection_ids_, true, {},
                                  gallery_presence_ids_).dump();
+  if (!device_presence_cache_.PrepareForSnapshot()) {
+    need_to_send_recent_connections_ = true;
+    return;
+  }
   if (PeerSendSignalMessage(peer_, message.data(), message.size()) == 0) {
     next_presence_refresh_at_ = now + kPresenceRefreshInterval;
   } else {
+    device_presence_cache_.CancelSnapshotRequest();
     need_to_send_recent_connections_ = true;
   }
 }
@@ -366,8 +373,22 @@ int GuiRuntime::RequestSingleDevicePresence(const std::string& remote_id,
                      gallery_presence_ids_)
                      .dump();
 
+  if (!device_presence_cache_.PrepareForSnapshot()) {
+    std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
+    if (pending_presence_probe_ && pending_presence_remote_id_ == remote_id) {
+      pending_presence_probe_ = false;
+      pending_presence_result_ready_ = false;
+      pending_presence_online_ = false;
+      pending_presence_remote_id_.clear();
+      pending_presence_password_.clear();
+      pending_presence_remember_password_ = false;
+    }
+    LOG_INFO("Presence probe skipped while another snapshot is pending");
+    return -1;
+  }
   int ret = PeerSendSignalMessage(peer_, s.data(), s.size());
   if (ret != 0) {
+    device_presence_cache_.CancelSnapshotRequest();
     std::lock_guard<std::mutex> lock(pending_presence_probe_mutex_);
     if (pending_presence_remote_id_ == remote_id) {
       pending_presence_probe_ = false;
@@ -464,10 +485,16 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
     platform = props->recent_platform_;
     wake_mac_address = props->recent_wake_mac_address_;
   }
+  auto password = std::array<char, access_password::kMaxLength + 1>{};
+  const bool remember_password = props->remember_password_;
+  if (remember_password)
+    std::memcpy(password.data(), props->remote_password_, password.size());
+  OPENSSL_cleanse(props->remote_password_, sizeof(props->remote_password_));
+  props->remember_password_ = false;
   const auto queued_at = std::chrono::steady_clock::now();
   session_cleanup_tasks_[props->remote_id_] = session_cleanup_queue_.PostTask(
       [props, peer, frame_snapshot, video_width, video_height, platform,
-       wake_mac_address, thumbnail = thumbnail_, queued_at]() mutable {
+       wake_mac_address, remember_password, password, thumbnail = thumbnail_, queued_at]() mutable {
         if (props->peer_events_) props->peer_events_->Deactivate();
         if (peer && !props->lan_session_) {
           LOG_INFO("Background leave connection");
@@ -489,8 +516,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
                                      : props->remote_id_;
           if (thumbnail->SaveToThumbnail(
                   nv12, video_width, video_height, record_id,
-                  props->remote_host_name_,
-                  props->remember_password_ ? props->remote_password_ : "",
+                  props->remote_host_name_, remember_password ? password.data() : "",
                   platform, direct ? &target : nullptr,
                   wake_mac_address) != 0) {
             LOG_ERROR("Failed to save recent connection");
@@ -499,6 +525,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - queued_at).count();
         LOG_INFO("Session cleanup completed in {} ms", elapsed);
+        OPENSSL_cleanse(password.data(), password.size());
       });
 }
 
@@ -889,6 +916,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   int ret = -1;
   auto props = FindRemoteSession(remote_id);
   if (!props || props->closing_) return -1;
+  if (props->credential_record_id_.empty())
+    props->credential_record_id_ = remote_id;
   if (background) {
     // This also covers reusing a foreground connection that is awaiting auth.
     props->wall_managed_ = true;

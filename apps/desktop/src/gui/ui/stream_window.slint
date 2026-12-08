@@ -425,6 +425,10 @@ component CcMenuSurface inherits Rectangle {
     drop-shadow-color: #00000028;
     TouchArea {
         mouse-cursor: MouseCursor.default;
+        // Keep the click-away layer below the whole menu tree. Without a
+        // pointer grab here, a press in an empty menu area can reach the
+        // backdrop and close the menu before a child row handles its click.
+        pointer-event(event) => { }
         scroll-event(event) => { accept }
     }
 }
@@ -818,7 +822,9 @@ export component StreamWindow inherits Window {
     }
     public function open-control-center-at(anchor-x: length) {
         if root.modal-visible { return; }
-        if anchor-x > 0px { root.cc-anchor-x = anchor-x; }
+        // Always replace the anchor, including the fallback 0px value. Keeping
+        // the previous titlebar anchor can place a later open at a stale point.
+        root.cc-anchor-x = anchor-x;
         root.control-center-open = true;
     }
     public function toggle-control-center-at(anchor-x: length) {
@@ -1120,6 +1126,7 @@ export component StreamWindow inherits Window {
         }
         if kind == PointerEventKind.cancel {
             root.cancel-remote-pointer();
+            root.pointer-input(button, kind, x, y);
         } else if kind == PointerEventKind.up {
             if root.remote-button-down(button) {
                 root.set-remote-button(button, false);
@@ -1251,7 +1258,7 @@ export component StreamWindow inherits Window {
     window-surface := Rectangle {
         width: root.width;
         height: root.height;
-        background: root.native-video-enabled ? transparent : black;
+        background: root.native-video-enabled && root.has-frame ? transparent : black;
         border-radius:
             root.custom-titlebar && !root.fullscreen-enabled && !root.window-maximized
                 ? root.window-corner-radius : 0px;
@@ -1468,16 +1475,14 @@ export component StreamWindow inherits Window {
             y: root.titlebar-height;
             width: parent.width;
             height: parent.height - self.y;
-            background: root.native-video-enabled ? transparent : black;
+            background: root.native-video-enabled && root.has-frame ? transparent : black;
             clip: true;
-
             video := Rectangle {
                 y: 0px;
                 height: parent.height;
                 width: parent.width;
-                background: root.native-video-enabled ? transparent : black;
+                background: root.native-video-enabled && root.has-frame ? transparent : black;
                 clip: true;
-
                 frame-image := Image {
                     property <length> inset: root.fullscreen-transitioning ? root.fullscreen-video-inset(root.width, root.height) : 0px;
                     width: parent.width * root.viewing-transform.zoom;
@@ -1623,7 +1628,7 @@ export component StreamWindow inherits Window {
                                 root.ball-dragging = false;
                                 root.ball-drag-pending = false;
                                 if !was-dragging && event.kind == PointerEventKind.up {
-                                    root.control-center-open = !root.control-center-open;
+                                    root.toggle-control-center-at(0px);
                                 }
                             }
                         } else {
@@ -1881,11 +1886,7 @@ export component StreamWindow inherits Window {
                 if root.control-center-open: TouchArea {
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
                     z: 11;
-                    pointer-event(event) => {
-                        if event.kind == PointerEventKind.down {
-                            root.close-control-menus();
-                        }
-                    }
+                    clicked => { root.close-control-menus(); }
                     scroll-event(event) => { accept }
                 }
 

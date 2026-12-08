@@ -1,6 +1,11 @@
 #include "private_file.h"
 
 #include <openssl/rand.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdint>
+
 
 #include <fstream>
 #include <memory>
@@ -21,6 +26,16 @@ namespace {
 void Require(bool ok, const char* error) {
   if (!ok) throw std::runtime_error(error);
 }
+constexpr size_t kMaxPrivateFileSize = 64 * 1024;
+#ifndef _WIN32
+struct FileDescriptor {
+  int value;
+  ~FileDescriptor() {
+    if (value >= 0) ::close(value);
+  }
+};
+#endif
+
 std::string RandomSuffix() {
   unsigned char bytes[16];
   Require(RAND_bytes(bytes, sizeof(bytes)) == 1, "Secure random source unavailable");
@@ -223,10 +238,143 @@ std::string Read(const std::filesystem::path& path) {
               status.st_uid == getuid() && (status.st_mode & 0077) == 0,
           "private file must be owned by this user with mode 0600");
 #endif
-  Require(std::filesystem::file_size(path) <= 64 * 1024, "private file too large");
+  Require(std::filesystem::file_size(path) <= kMaxPrivateFileSize,
+          "private file too large");
   std::ifstream input(path, std::ios::binary);
   Require(input.good(), "Cannot read private file");
   return {std::istreambuf_iterator<char>(input), {}};
+}
+
+std::string ReadLegacyAndRestrict(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const auto parent = path.parent_path().empty()
+                          ? std::filesystem::path(L".")
+                          : path.parent_path();
+  CheckPrivateWindowsPath(parent);
+  auto directory = OpenPrivatePath(parent, READ_CONTROL);
+  BY_HANDLE_FILE_INFORMATION directory_info{};
+  Require(GetFileInformationByHandle(directory.get(), &directory_info) &&
+              (directory_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+              !(directory_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+          "legacy parent must be a private directory");
+
+  auto file = OpenPrivatePath(path, GENERIC_READ | READ_CONTROL | WRITE_DAC);
+  BY_HANDLE_FILE_INFORMATION info{};
+  Require(GetFileType(file.get()) == FILE_TYPE_DISK &&
+              GetFileInformationByHandle(file.get(), &info) &&
+              info.nNumberOfLinks == 1 &&
+              !(info.dwFileAttributes &
+                (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
+          "legacy path must be a single-link regular file");
+  LARGE_INTEGER size{};
+  Require(GetFileSizeEx(file.get(), &size) && size.QuadPart >= 0 &&
+              size.QuadPart <= static_cast<LONGLONG>(kMaxPrivateFileSize),
+          "legacy file too large");
+
+  auto user = CurrentUser();
+  PSID current_user = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR security_descriptor = nullptr;
+  Require(GetSecurityInfo(file.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                          &owner, nullptr, nullptr, nullptr,
+                          &security_descriptor) == ERROR_SUCCESS,
+          "Cannot read legacy file owner");
+  std::unique_ptr<void, decltype(&LocalFree)> security_guard(
+      security_descriptor, LocalFree);
+  Require(owner != nullptr, "Legacy file has no owner");
+  if (EqualSid(owner, current_user)) {
+    auto descriptor = PrivateSecurityDescriptor(false);
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor_guard(descriptor,
+                                                                 LocalFree);
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL acl = nullptr;
+    Require(GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) &&
+                present && acl &&
+                SetSecurityInfo(file.get(), SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION |
+                                    PROTECTED_DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS,
+            "Cannot restrict legacy file permissions");
+  } else {
+    // This accepts only the narrowly recognized elevated legacy ACL and repairs
+    // its owner. The open handle denies delete sharing, pinning file identity.
+    CheckPrivateWindowsPath(path);
+  }
+
+  LARGE_INTEGER beginning{};
+  Require(SetFilePointerEx(file.get(), beginning, nullptr, FILE_BEGIN),
+          "Cannot rewind legacy file");
+  std::string contents;
+  contents.reserve(static_cast<size_t>(size.QuadPart));
+  std::array<char, 4096> buffer{};
+  while (contents.size() < static_cast<size_t>(size.QuadPart)) {
+    const DWORD requested = static_cast<DWORD>(std::min(
+        buffer.size(), static_cast<size_t>(size.QuadPart) - contents.size()));
+    DWORD read = 0;
+    Require(ReadFile(file.get(), buffer.data(), requested, &read, nullptr) &&
+                read > 0,
+            "Cannot read legacy file");
+    contents.append(buffer.data(), read);
+  }
+  char extra = 0;
+  DWORD extra_read = 0;
+  LARGE_INTEGER final_size{};
+  Require(ReadFile(file.get(), &extra, 1, &extra_read, nullptr) &&
+              extra_read == 0 && GetFileSizeEx(file.get(), &final_size) &&
+              final_size.QuadPart == size.QuadPart,
+          "Legacy file changed during read");
+  return contents;
+#else
+  const auto parent = path.parent_path().empty()
+                          ? std::filesystem::path(".")
+                          : path.parent_path();
+  const auto filename = path.filename();
+  Require(!filename.empty() && filename != "." && filename != "..",
+          "Invalid legacy file name");
+  const int directory_fd = open(parent.c_str(),
+                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  Require(directory_fd >= 0, "Cannot open legacy parent directory");
+  FileDescriptor directory{directory_fd};
+  struct stat directory_info {};
+  Require(fstat(directory_fd, &directory_info) == 0 &&
+              S_ISDIR(directory_info.st_mode) &&
+              directory_info.st_uid == getuid() &&
+              (directory_info.st_mode & 0077) == 0,
+          "legacy parent must be a private directory");
+
+  const int file_fd = openat(directory_fd, filename.c_str(),
+                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  Require(file_fd >= 0, "Cannot open legacy file");
+  FileDescriptor file{file_fd};
+  struct stat before {};
+  Require(fstat(file_fd, &before) == 0 && S_ISREG(before.st_mode) &&
+              before.st_nlink == 1 && before.st_uid == getuid() &&
+              before.st_size >= 0 &&
+              static_cast<uint64_t>(before.st_size) <= kMaxPrivateFileSize,
+          "Legacy file has invalid owner, type, or size");
+  Require(fchmod(file_fd, 0600) == 0,
+          "Cannot restrict legacy file permissions");
+
+  std::string contents;
+  contents.reserve(static_cast<size_t>(before.st_size));
+  std::array<char, 4096> buffer{};
+  while (contents.size() <= kMaxPrivateFileSize) {
+    const size_t requested = std::min(buffer.size(),
+                                      kMaxPrivateFileSize + 1 - contents.size());
+    const ssize_t read = ::read(file_fd, buffer.data(), requested);
+    if (read < 0 && errno == EINTR) continue;
+    Require(read >= 0, "Cannot read legacy file");
+    if (read == 0) break;
+    contents.append(buffer.data(), static_cast<size_t>(read));
+    Require(contents.size() <= kMaxPrivateFileSize, "legacy file too large");
+  }
+  struct stat after {};
+  Require(fstat(file_fd, &after) == 0 && after.st_dev == before.st_dev &&
+              after.st_ino == before.st_ino && after.st_size == before.st_size &&
+              contents.size() == static_cast<size_t>(before.st_size),
+          "Legacy file changed during read");
+  return contents;
+#endif
 }
 
 void EnsureDirectory(const std::filesystem::path& directory, bool protect_existing) {

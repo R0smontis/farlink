@@ -25,6 +25,7 @@
 #include "platform/macos/gui/metal_cas_shader_source.h"
 #include "platform/window_drag.h"
 #include "rd_log.h"
+static char kStreamWindowTitleObservationContext;
 
 // Input belongs to the Slint surface and the native window frame.
 @interface CrossDeskDecorationView : NSView
@@ -158,6 +159,10 @@
     // AppKit can move the title accessory to a toolbar window in fullscreen.
     // Keep observing the window that owns the video surface.
     _streamWindow = window;
+    [window addObserver:self
+             forKeyPath:@"title"
+                options:NSKeyValueObservingOptionNew
+                context:&kStreamWindowTitleObservationContext];
     self.windowLayoutPending = YES;
     NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(windowActivationChanged:)
@@ -272,10 +277,21 @@
   }
 }
 
-- (void)windowDidChangeTitle:(NSNotification*)notification {
-  (void)notification;
-  [self refreshTitle];
+- (void)observeValueForKeyPath:(NSString*)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary*)change
+                       context:(void*)context {
+  if (context == &kStreamWindowTitleObservationContext) {
+    if (object == _streamWindow && [keyPath isEqualToString:@"title"])
+      [self refreshTitle];
+    return;
+  }
+  [super observeValueForKeyPath:keyPath
+                       ofObject:object
+                         change:change
+                        context:context];
 }
+
 
 - (void)windowDidUpdate:(NSNotification*)notification {
   [self refreshTitle];
@@ -315,6 +331,10 @@
 }
 
 - (void)dealloc {
+  if (_streamWindow != nil)
+    [_streamWindow removeObserver:self
+                       forKeyPath:@"title"
+                          context:&kStreamWindowTitleObservationContext];
   [[NSNotificationCenter defaultCenter] removeObserver:self];
   [_titlebarBackground removeFromSuperview];
 }

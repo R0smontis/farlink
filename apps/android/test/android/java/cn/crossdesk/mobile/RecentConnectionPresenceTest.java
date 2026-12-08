@@ -44,8 +44,9 @@ public class RecentConnectionPresenceTest {
         RecentConnectionPresence presence=new RecentConnectionPresence();ArrayList<JSONArray> requests=new ArrayList<>();presence.sender=requests::add;
         presence.watch(records("111111111","111111111"),0);presence.setConnected(true,0);assertEquals(1,requests.get(0).length());
         presence.receive(snapshot(device("111111111",true)),1);presence.watch(records("222222222"),2);assertEquals(2,requests.size());assertFalse(presence.isOnline("111111111",2));
-        presence.receive(snapshot(new JSONObject().put("id","222222222").put("online","true")),3);assertFalse(presence.isOnline("222222222",3));
-        presence.receive(snapshot(device("222222222",true)),4);presence.receive(new JSONObject().put("type","presence").put("devices","invalid"),5);assertTrue(presence.isOnline("222222222",5));
-        presence.watch(records(),6);assertEquals(0,requests.get(2).length());assertFalse(presence.isOnline("222222222",6));
+        presence.receive(update("222222222",true),3);assertFalse("A new watch set must wait for its snapshot",presence.isOnline("222222222",3));
+        presence.receive(snapshot(device("222222222",true)),4);assertTrue(presence.isOnline("222222222",4));
+        presence.receive(new JSONObject().put("type","presence").put("devices","invalid"),5);assertFalse("Malformed snapshots invalidate the previous online state",presence.isOnline("222222222",5));
+        presence.receive(snapshot(device("222222222",true)),6);assertTrue(presence.isOnline("222222222",6));presence.watch(records(),7);assertEquals(0,requests.get(2).length());assertFalse(presence.isOnline("222222222",7));
     }
 }

@@ -9,15 +9,20 @@
 
 #import <AppKit/AppKit.h>
 
+#include <cstdint>
+
 namespace crossdesk {
-// The branded cover requires the CrossDesk icon. Black and wallpaper covers
-// need no assets. cover_style carries a PrivacyCoverStyle value; the screen
-// pins the per-display wallpaper and is ignored by the other styles.
+// Custom cover payloads remain local to the native overlay and never enter
+// the session protocol.
 NSView* CreateMacPrivacyCoverView(NSRect frame, NSString* hint, bool allow_local_unlock = true,
                                   bool black_screen = false, int cover_style = 0,
-                                  NSScreen* screen = nil);
+                                  NSScreen* screen = nil,
+                                  std::uint32_t cover_color_rgb = 0,
+                                  NSString* cover_image_path = nil);
 bool UpdateMacPrivacyCoverView(NSView* view, NSString* hint, bool allow_local_unlock,
-                               bool black_screen = false, int cover_style = 0);
+                               bool black_screen = false, int cover_style = 0,
+                               std::uint32_t cover_color_rgb = 0,
+                               NSString* cover_image_path = nil);
 }
 
 #endif

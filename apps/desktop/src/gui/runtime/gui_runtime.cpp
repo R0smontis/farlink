@@ -626,6 +626,38 @@ int GuiRuntime::CreateConnectionPeer() {
   return -1;
 }
 
+void GuiRuntime::HandleRejectedCredentials() {
+  std::vector<std::shared_ptr<RemoteSession>> rejected;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    for (const auto& [_, props] : remote_sessions_)
+      if (props && props->credential_rejected_.exchange(
+                       false, std::memory_order_acq_rel))
+        rejected.push_back(props);
+  }
+  for (const auto& props : rejected) {
+    const auto& record_id = props->credential_record_id_;
+    if (!record_id.empty()) {
+      for (auto& [key, recent] : recent_connections_)
+        if (key == record_id) {
+          recent.password.clear();
+          recent.remember_password = false;
+        }
+      const int result = thumbnail_ ? thumbnail_->ForgetPassword(record_id) : 0;
+      if (result != 0) {
+        LOG_WARN("Could not clear rejected saved password for {}", record_id);
+      } else {
+        reload_recent_connections_ = true;
+      }
+    }
+    std::fill_n(props->remote_password_, sizeof(props->remote_password_), '\0');
+    props->remember_password_ = false;
+    props->password_prompt_reset_pending_.store(true,
+                                                std::memory_order_release);
+    if (props->lan_endpoint_port_ != 0) lan_password_rejected_ = true;
+  }
+}
+
 void GuiRuntime::HandleRecentConnections() {
   if (thumbnail_ && session_cleanup_tasks_.empty()) {
     std::vector<std::shared_ptr<RemoteSession>> sessions;

@@ -129,6 +129,14 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"品牌画面", {"品牌画面", "Branded", "Фирменный", "品牌畫面", "ブランド", "브랜드", "Markenbildschirm", "Personnalisé", "Personalizada", "Personalizada"}},
   {"黑屏", {"黑屏", "Black", "Чёрный", "黑屏", "黒画面", "검은 화면", "Schwarz", "Noir", "Negra", "Preta"}},
   {"桌面壁纸", {"桌面壁纸", "Wallpaper", "Обои", "桌面桌布", "壁紙", "배경 화면", "Hintergrundbild", "Fond d’écran", "Fondo de pantalla", "Papel de parede"}},
+  {"自定义颜色", {"自定义颜色", "Custom color", "Пользовательский цвет", "自訂顏色", "カスタムカラー", "사용자 지정 색상", "Benutzerdefinierte Farbe", "Couleur personnalisée", "Color personalizado", "Cor personalizada"}},
+  {"自定义图片", {"自定义图片", "Custom image", "Пользовательское изображение", "自訂圖片", "カスタム画像", "사용자 지정 이미지", "Benutzerdefiniertes Bild", "Image personnalisée", "Imagen personalizada", "Imagem personalizada"}},
+  {"RGB 色值", {"RGB 色值", "RGB value", "Значение RGB", "RGB 色值", "RGB 値", "RGB 값", "RGB-Wert", "Valeur RGB", "Valor RGB", "Valor RGB"}},
+  {"本机图片", {"本机图片", "Local image", "Локальное изображение", "本機圖片", "ローカル画像", "로컬 이미지", "Lokales Bild", "Image locale", "Imagen local", "Imagem local"}},
+  {"浏览…", {"浏览…", "Browse…", "Обзор…", "瀏覽…", "参照…", "찾아보기…", "Durchsuchen…", "Parcourir…", "Examinar…", "Procurar…"}},
+  {"未选择", {"未选择", "Not selected", "Не выбрано", "未選擇", "未選択", "선택 안 함", "Nicht ausgewählt", "Non sélectionné", "No seleccionado", "Não selecionado"}},
+  {"请输入 6 位十六进制 RGB 色值。", {"请输入 6 位十六进制 RGB 色值。", "Enter a six-digit hexadecimal RGB value.", "Введите шестизначное шестнадцатеричное значение RGB.", "請輸入 6 位十六進位 RGB 色值。", "6 桁の 16 進数 RGB 値を入力してください。", "6자리 16진수 RGB 값을 입력하세요.", "Geben Sie einen sechsstelligen RGB-Hexadezimalwert ein.", "Saisissez une valeur RGB hexadécimale à six chiffres.", "Introduce un valor RGB hexadecimal de seis dígitos.", "Digite um valor RGB hexadecimal de seis dígitos."}},
+  {"请选择有效的本机图片文件。", {"请选择有效的本机图片文件。", "Choose a valid local image file.", "Выберите допустимый локальный файл изображения.", "請選擇有效的本機圖片檔案。", "有効なローカル画像ファイルを選択してください。", "유효한 로컬 이미지 파일을 선택하세요.", "Wählen Sie eine gültige lokale Bilddatei aus.", "Choisissez un fichier image local valide.", "Selecciona un archivo de imagen local válido.", "Escolha um arquivo de imagem local válido."}},
   {"允许被控时解锁隐私屏", {"允许被控时解锁隐私屏", "Allow privacy screen unlock while controlled", "Разрешить разблокировку приватного экрана при удалённом управлении", "允許被控時解鎖隱私屏", "制御中にプライバシー画面のロック解除を許可する", "제어되는 동안 개인 정보 보호 화면 잠금 해제 허용", "Entsperren des Sichtschutzbildschirms während der Steuerung zulassen", "Autoriser le déverrouillage de l'écran de confidentialité pendant le contrôle", "Permitir el desbloqueo de la pantalla de privacidad mientras está controlado", "Permitir desbloqueio da tela de privacidade enquanto controlado"}},
   {"允许远程键盘和鼠标控制", {"允许远程键盘和鼠标控制", "Allow remote keyboard and mouse input", "Разрешить удалённый ввод с клавиатуры и мыши", "允許遠端鍵盤和滑鼠控制", "リモートのキーボードとマウスの入力を許可する", "원격 키보드 및 마우스 입력 허용", "Remote-Tastatur- und Mauseingabe zulassen", "Autoriser la saisie au clavier et à la souris à distance", "Permitir la entrada remota de teclado y mouse", "Permitir entrada remota de teclado e mouse"}},
   {"全屏", {"全屏", "Fullscreen", "На весь экран", "全屏", "フルスクリーン", "전체화면", "Vollbild", "Plein écran", "Pantalla completa", "Tela cheia"}},
@@ -900,6 +908,14 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"privacy_cover_branded", "品牌画面"},
   {"privacy_cover_black", "黑屏"},
   {"privacy_cover_wallpaper", "桌面壁纸"},
+  {"privacy_cover_custom_color", "自定义颜色"},
+  {"privacy_cover_custom_image", "自定义图片"},
+  {"privacy_cover_color", "RGB 色值"},
+  {"privacy_cover_image", "本机图片"},
+  {"privacy_cover_image_browse", "浏览…"},
+  {"privacy_cover_image_unselected", "未选择"},
+  {"privacy_cover_color_invalid", "请输入 6 位十六进制 RGB 色值。"},
+  {"privacy_cover_image_invalid", "请选择有效的本机图片文件。"},
   {"privacy_local_unlock", "允许被控时解锁隐私屏"},
   {"privacy_screen_locked_hint", "隐私屏已开启，本机解锁已禁用"},
   {"privacy_unlocked_title", "隐私屏已被解锁"},
@@ -1419,6 +1435,14 @@ inline constexpr const char* kSlintLiterals[] = {
   X(privacy_cover_branded) \
   X(privacy_cover_black) \
   X(privacy_cover_wallpaper) \
+  X(privacy_cover_custom_color) \
+  X(privacy_cover_custom_image) \
+  X(privacy_cover_color) \
+  X(privacy_cover_image) \
+  X(privacy_cover_image_browse) \
+  X(privacy_cover_image_unselected) \
+  X(privacy_cover_color_invalid) \
+  X(privacy_cover_image_invalid) \
   X(privacy_local_unlock) \
   X(privacy_screen_locked_hint) \
   X(privacy_unlocked_title) \

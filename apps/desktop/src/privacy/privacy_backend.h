@@ -7,6 +7,7 @@
 #ifndef _PRIVACY_BACKEND_H_
 #define _PRIVACY_BACKEND_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -23,6 +24,9 @@ struct PrivacyScreenText {
   // the historical branded cover; ResolvePrivacyCoverStyle() merges this
   // with the legacy black_screen flag for pre-style callers and profiles.
   int cover_style = static_cast<int>(PrivacyCoverStyle::kBranded);
+  // Local-only cover payload. These values never cross the session protocol.
+  std::uint32_t cover_color_rgb = 0x000000u;
+  std::string cover_image_path;
 };
 
 struct PrivacyCapabilities {

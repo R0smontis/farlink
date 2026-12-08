@@ -15,6 +15,10 @@ namespace crossdesk::private_file {
 void EnsureDirectory(const std::filesystem::path& directory,
                      bool protect_existing = false);
 std::string Read(const std::filesystem::path& path);
+// Read an owner-owned legacy file through a pinned handle, restrict its
+// permissions in place, and reject links or files larger than 64 KiB. The
+// parent directory must already be protected with EnsureDirectory().
+std::string ReadLegacyAndRestrict(const std::filesystem::path& path);
 void Write(const std::filesystem::path& path, const std::string& text);
 }
 

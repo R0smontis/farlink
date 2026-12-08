@@ -29,6 +29,8 @@
 #include "rd_log.h"
 #include "features/update/update_session_recovery.h"
 #include "runtime/gui_runtime.h"
+#include "absolute_mouse_position.h"
+
 #include "web_clipboard_protocol.h"
 #ifdef __OHOS__
 #include "platform/harmony/input/system_shortcuts.h"
@@ -48,26 +50,6 @@ namespace {
 #if _WIN32
 constexpr uint32_t kSecureDesktopInputLogIntervalMs = 2000;
 
-bool BuildAbsoluteMousePosition(const std::vector<DisplayInfo> &displays,
-                                int display_index, float normalized_x,
-                                float normalized_y, int *absolute_x_out,
-                                int *absolute_y_out) {
-  if (absolute_x_out == nullptr || absolute_y_out == nullptr ||
-      display_index < 0 || display_index >= static_cast<int>(displays.size())) {
-    return false;
-  }
-
-  const DisplayInfo &display = displays[display_index];
-  if (display.width <= 0 || display.height <= 0) {
-    return false;
-  }
-
-  const float clamped_x = std::clamp(normalized_x, 0.0f, 1.0f);
-  const float clamped_y = std::clamp(normalized_y, 0.0f, 1.0f);
-  *absolute_x_out = static_cast<int>(clamped_x * display.width) + display.left;
-  *absolute_y_out = static_cast<int>(clamped_y * display.height) + display.top;
-  return true;
-}
 
 void LogSecureDesktopInputBlocked(uint32_t *last_tick, const char *side,
                                   const char *stage) {

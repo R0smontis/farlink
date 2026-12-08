@@ -25,6 +25,29 @@ constexpr crossdesk::RelativeMouseMotion::Bounds kBounds{0, 0, 2560, 1600};
 
 int main() {
   bool ok = true;
+  // Absolute mapping and relative clamping share the inclusive endpoint:
+  // normalized 1.0 reaches the last legal point, not the exclusive bound.
+  {
+    const double left = -1280, right = 1280;
+    const double top = 240, bottom = 840;
+    ok &= Expect(crossdesk::MapNormalizedDisplayPoint(0, left, right) == left,
+                 "normalized x=0 must reach the display origin");
+    ok &= Expect(crossdesk::MapNormalizedDisplayPoint(0, top, bottom) == top,
+                 "normalized y=0 must reach the display origin");
+    ok &= Expect(crossdesk::MapNormalizedDisplayPoint(1, left, right) == 1279,
+                 "normalized x=1 must reach the last display point");
+    ok &= Expect(crossdesk::MapNormalizedDisplayPoint(1, top, bottom) == 839,
+                 "normalized y=1 must reach the last display point");
+    ok &= Expect(crossdesk::MapNormalizedDisplayPoint(2, top, bottom) == 839,
+                 "normalized y must clamp at the bottom display point");
+  }
+  {
+    crossdesk::RelativeMouseMotion motion;
+    const crossdesk::RelativeMouseMotion::Bounds bounds{-1280, 240, 1280, 840};
+    const auto event = motion.Update(100000, 100000, -1280, 240, bounds);
+    ok &= Expect(event.point_x == 1279 && event.point_y == 839,
+                 "relative motion must clamp to mixed-origin display bounds");
+  }
 
   // Delta accumulation: N fractional moves must land within sub-pixel
   // tolerance of their exact sum. This is the property FPS look depends on;
@@ -78,8 +101,8 @@ int main() {
     crossdesk::RelativeMouseMotion motion;
     double x = 2559, y = 800;
     auto event = motion.Update(100, 0, x, y, kBounds);
-    ok &= Expect(event.point_x < 2560 && event.point_x >= 2559,
-                 "edge motion must pin the point on the display edge");
+    ok &= Expect(event.point_x == 2559 && event.point_x >= 0,
+                 "edge motion must pin at the last legal display point");
     ok &= Expect(event.delta_x == 100,
                  "edge motion must not clamp the carried delta");
     const double edge = event.point_x;

@@ -36,6 +36,12 @@ std::mutex tasks_mutex;
 std::deque<std::function<void()>> tasks;
 std::mutex capture_mutex;
 MacPrivacyCaptureState capture_state;
+NSString* LocalPrivacyImagePath(const std::string& path) {
+  if (!PrivacyCoverImagePathValid(path)) return nil;
+  return [[NSString alloc] initWithBytes:path.data()
+                                  length:path.size()
+                                encoding:NSUTF8StringEncoding];
+}
 
 void OnMain(std::function<void()> task) {
   {
@@ -238,10 +244,12 @@ class MacPrivacyBackend final : public PrivacyBackend {
           m.id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
           m.bounds = CGDisplayBounds(m.id);
           m.frame = screen.frame;
+          NSString* image_path = LocalPrivacyImagePath(text.cover_image_path);
           NSView* content = CreateMacPrivacyCoverView(
               NSMakeRect(0, 0, m.frame.size.width, m.frame.size.height),
               [NSString stringWithUTF8String:(text.allow_local_unlock ? text.unlock_hint : text.locked_hint).c_str()],
-              text.allow_local_unlock, text.black_screen, text.cover_style, screen);
+              text.allow_local_unlock, text.black_screen, text.cover_style, screen,
+              text.cover_color_rgb, image_path);
           if (!content) {
             state->failure = "Could not load the Farlink privacy screen logo";
             break;
@@ -270,7 +278,8 @@ class MacPrivacyBackend final : public PrivacyBackend {
       for (const auto& monitor : state->monitors) {
         if (!UpdateMacPrivacyCoverView(monitor.cover.contentView,
             [NSString stringWithUTF8String:(text.allow_local_unlock ? text.unlock_hint : text.locked_hint).c_str()],
-            text.allow_local_unlock, text.black_screen, text.cover_style)) {
+            text.allow_local_unlock, text.black_screen, text.cover_style,
+            text.cover_color_rgb, LocalPrivacyImagePath(text.cover_image_path))) {
           state->failure = "Could not load the Farlink privacy screen logo";
           break;
         }

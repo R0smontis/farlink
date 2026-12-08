@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <iterator>
 #include <vector>
 
 #include "../../windows_thread_dpi.h"
@@ -205,13 +206,41 @@ class Windows {
       RECT rect{};
       GetClientRect(hwnd, &rect);
       if (self) {
-        const auto style = static_cast<PrivacyBandCoverStyle>(
-            InterlockedCompareExchange(&self->shared_->cover_style, 0, 0));
-        const wchar_t* hint = style == PrivacyBandCoverStyle::unlock_hint
-            ? self->shared_->unlock_hint : self->shared_->locked_hint;
-        if (!DrawPrivacyCover(dc, rect, PrivacyWindowDpi(hwnd), module, hint, style)) {
+        PrivacyBandCoverStyle style = PrivacyBandCoverStyle::black;
+        LONG color_rgb = 0;
+        wchar_t unlock_hint[128]{};
+        wchar_t locked_hint[128]{};
+        wchar_t image_path[2048]{};
+        bool stable = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+          const LONG before = InterlockedCompareExchange(
+              &self->shared_->cover_sequence, 0, 0);
+          if (before & 1) continue;
+          style = static_cast<PrivacyBandCoverStyle>(InterlockedCompareExchange(
+              &self->shared_->cover_style, 0, 0));
+          color_rgb = InterlockedCompareExchange(&self->shared_->color_rgb, 0, 0);
+          std::copy_n(self->shared_->unlock_hint, std::size(unlock_hint), unlock_hint);
+          std::copy_n(self->shared_->locked_hint, std::size(locked_hint), locked_hint);
+          std::copy_n(self->shared_->image_path, std::size(image_path), image_path);
+          const LONG after = InterlockedCompareExchange(
+              &self->shared_->cover_sequence, 0, 0);
+          if (before == after && !(after & 1)) {
+            stable = true;
+            break;
+          }
+        }
+        if (stable) {
+          const wchar_t* hint = style == PrivacyBandCoverStyle::unlock_hint
+              ? unlock_hint : locked_hint;
+          if (!DrawPrivacyCover(dc, rect, PrivacyWindowDpi(hwnd), module, hint, style,
+                                image_path, color_rgb)) {
+            self->paint_failed_ = true;
+            self->Fail(L"Paint privacy screen");
+          }
+        } else if (!FillRect(dc, &rect,
+                             static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)))) {
           self->paint_failed_ = true;
-          self->Fail(L"Paint privacy screen");
+          self->Fail(L"Paint privacy screen snapshot");
         }
       }
       EndPaint(hwnd, &paint);

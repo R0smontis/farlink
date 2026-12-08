@@ -117,6 +117,10 @@ void GuiRuntime::InitializeLan() {
     events->FlushEarlyData();
   };
   hooks.closed = [this](const std::shared_ptr<lan::Session>& session) {
+    if (!session->incoming && session->error == "InvalidCredentials") {
+      if (auto props = FindRemoteSession(session->key))
+        props->credential_rejected_.store(true, std::memory_order_release);
+    }
     auto events =
         std::static_pointer_cast<PeerEventHandler>(session->callback_owner);
     bool attached = !session->incoming;
@@ -213,6 +217,9 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     props->lan_endpoint_address_ = address;
     props->lan_endpoint_port_ = port;
     props->lan_device_id_ = std::string(saved_device_id);
+    if (!saved_device_id.empty())
+      props->credential_record_id_ =
+          Thumbnail::LanRecordId(std::string(saved_device_id));
     if (!saved_device_id.empty()) {
       props->device_preference_key_ =
           nlohmann::json::array({"lan", saved_device_id}).dump();

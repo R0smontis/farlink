@@ -50,7 +50,9 @@ void PrivacyController::SetText(const PrivacyScreenText& text) {
   if (text_.unlock_hint == text.unlock_hint && text_.locked_hint == text.locked_hint &&
       text_.allow_local_unlock == text.allow_local_unlock &&
       text_.black_screen == text.black_screen &&
-      text_.cover_style == text.cover_style) return;
+      text_.cover_style == text.cover_style &&
+      text_.cover_color_rgb == text.cover_color_rgb &&
+      text_.cover_image_path == text.cover_image_path) return;
   text_ = text;
   text_pending_ = true;
   WakeLocked();

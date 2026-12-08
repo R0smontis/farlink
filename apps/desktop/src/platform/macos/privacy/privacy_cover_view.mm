@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 #include "privacy_cover_style.h"
 #include "privacy_wallpaper_mac.h"
@@ -111,10 +112,13 @@ void DrawUnlockInstructions(NSString* value, NSSize size, CGFloat scale,
 
 @interface CrossDeskPrivacyCoverView : NSView
 @property(nonatomic, strong) NSImage* logo;
+@property(nonatomic, strong) NSImage* customImage;
+@property(nonatomic, copy) NSString* imagePath;
 @property(nonatomic, copy) NSString* unlockHint;
 @property(nonatomic) BOOL allowLocalUnlock;
 @property(nonatomic) BOOL blackScreen;
 @property(nonatomic) int coverStyle;
+@property(nonatomic) std::uint32_t coverColorRgb;
 @property(nonatomic, strong) NSScreen* screen;
 @end
 
@@ -126,6 +130,21 @@ void DrawUnlockInstructions(NSString* value, NSSize size, CGFloat scale,
   const auto style = crossdesk::ResolvePrivacyCoverStyle(self.coverStyle,
                                                          self.blackScreen);
   const CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
+  if (style == PrivacyCoverStyle::kCustomColor) {
+    const CGFloat red = ((self.coverColorRgb >> 16) & 0xff) / 255.0;
+    const CGFloat green = ((self.coverColorRgb >> 8) & 0xff) / 255.0;
+    const CGFloat blue = (self.coverColorRgb & 0xff) / 255.0;
+    [[NSColor colorWithSRGBRed:red green:green blue:blue alpha:1] setFill];
+    NSRectFill(self.bounds);
+    return;
+  }
+  if (style == PrivacyCoverStyle::kCustomImage) {
+    [NSColor.blackColor setFill];
+    NSRectFill(self.bounds);
+    if (self.customImage)
+      crossdesk::DrawMacPrivacyAspectFillImage(self.customImage, self.bounds);
+    return;
+  }
   if (style == PrivacyCoverStyle::kWallpaper) {
     // The discreet cover: nothing but the desktop picture itself. No logo,
     // no hint text; local recovery stays on the undocumented chord alone.
@@ -167,11 +186,40 @@ void DrawUnlockInstructions(NSString* value, NSSize size, CGFloat scale,
 
 namespace crossdesk {
 bool UpdateMacPrivacyCoverView(NSView* view, NSString* hint, bool allow_local_unlock,
-                               bool black_screen, int cover_style) {
+                               bool black_screen, int cover_style,
+                               std::uint32_t cover_color_rgb,
+                               NSString* cover_image_path) {
   auto* cover = static_cast<CrossDeskPrivacyCoverView*>(view);
+  const auto style = ResolvePrivacyCoverStyle(cover_style, black_screen);
   cover.coverStyle = cover_style;
-  const bool branded = ResolvePrivacyCoverStyle(cover_style, black_screen) ==
-      PrivacyCoverStyle::kBranded;
+  cover.coverColorRgb = cover_color_rgb & 0x00ffffffu;
+  if (style == PrivacyCoverStyle::kCustomImage) {
+    NSString* local_path = cover_image_path ?: @"";
+    if (![cover.imagePath isEqualToString:local_path]) {
+      cover.imagePath = local_path;
+      cover.customImage = nil;
+      NSImage* image = [[NSImage alloc] initWithContentsOfFile:local_path];
+      bool image_valid = image.valid;
+      if (image_valid) {
+        for (NSImageRep* rep in image.representations) {
+          if (rep.pixelsWide <= 0 || rep.pixelsHigh <= 0) continue;
+          if (!PrivacyCoverImageDimensionsValid(rep.pixelsWide, rep.pixelsHigh)) {
+            image_valid = false;
+            break;
+          }
+        }
+      }
+      CGImageRef cg_image = image_valid
+          ? [image CGImageForProposedRect:nullptr context:nil hints:nil] : nullptr;
+      if (image_valid && cg_image && PrivacyCoverImageDimensionsValid(
+              CGImageGetWidth(cg_image), CGImageGetHeight(cg_image)))
+        cover.customImage = image;
+    }
+  } else {
+    cover.imagePath = nil;
+    cover.customImage = nil;
+  }
+  const bool branded = style == PrivacyCoverStyle::kBranded;
   if (branded && !cover.logo) {
     cover.logo = LoadPrivacyLogo();
     if (!cover.logo) return false;
@@ -182,12 +230,15 @@ bool UpdateMacPrivacyCoverView(NSView* view, NSString* hint, bool allow_local_un
   cover.needsDisplay = YES;
   return true;
 }
-NSView* CreateMacPrivacyCoverView(NSRect frame, NSString* unlock_hint, bool allow_local_unlock,
-                                  bool black_screen, int cover_style, NSScreen* screen) {
+NSView* CreateMacPrivacyCoverView(NSRect frame, NSString* unlock_hint,
+                                  bool allow_local_unlock, bool black_screen,
+                                  int cover_style, NSScreen* screen,
+                                  std::uint32_t cover_color_rgb,
+                                  NSString* cover_image_path) {
   auto* view = [[CrossDeskPrivacyCoverView alloc] initWithFrame:frame];
   view.screen = screen;
   if (!UpdateMacPrivacyCoverView(view, unlock_hint, allow_local_unlock, black_screen,
-                                 cover_style))
+                                 cover_style, cover_color_rgb, cover_image_path))
     return nil;
   view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   return view;

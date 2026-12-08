@@ -180,6 +180,18 @@ inline int ApplyMainWindowStrings(
   strings.set_privacy_cover_branded(Text(localization::privacy_cover_branded[language]));
   strings.set_privacy_cover_black(Text(localization::privacy_cover_black[language]));
   strings.set_privacy_cover_wallpaper(Text(localization::privacy_cover_wallpaper[language]));
+  strings.set_privacy_cover_custom_color(
+      Text(localization::privacy_cover_custom_color[language]));
+  strings.set_privacy_cover_custom_image(
+      Text(localization::privacy_cover_custom_image[language]));
+  strings.set_privacy_cover_color(
+      Text(localization::privacy_cover_color[language]));
+  strings.set_privacy_cover_image(
+      Text(localization::privacy_cover_image[language]));
+  strings.set_privacy_cover_image_browse(
+      Text(localization::privacy_cover_image_browse[language]));
+  strings.set_privacy_cover_image_unselected(
+      Text(localization::privacy_cover_image_unselected[language]));
   strings.set_privacy_on_connect(Text(localization::privacy_on_connect[language]));
   strings.set_file_save_path(
       Text(localization::file_transfer_save_path[language]));

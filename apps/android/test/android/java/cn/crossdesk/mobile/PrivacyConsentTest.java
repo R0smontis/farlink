@@ -43,6 +43,10 @@ public class PrivacyConsentTest {
         try{var field=MainActivity.class.getDeclaredField(name);field.setAccessible(true);return field.get(activity);}
         catch(Exception error){throw new AssertionError(error);}
     }
+    private static void setField(MainActivity activity,String name,Object value){
+        try{var field=MainActivity.class.getDeclaredField(name);field.setAccessible(true);field.set(activity,value);}
+        catch(Exception error){throw new AssertionError(error);}
+    }
     private static Dialog notice(MainActivity activity){
         Dialog dialog=(Dialog)field(activity,"privacyDialog");assertNotNull("An unconsented visit must prompt",dialog);assertTrue(dialog.isShowing());return dialog;
     }
@@ -102,6 +106,22 @@ public class PrivacyConsentTest {
             assertFalse(original[0].isShowing());
             scenario.moveToState(Lifecycle.State.RESUMED);
             scenario.onActivity(activity->{Dialog next=notice(activity);assertNotSame(original[0],next);assertFalse(action(next,"同意并继续").isEnabled());assertNull(field(activity,"signaling"));});
+        }
+    }
+    @Test public void revokingConsentEndsActiveSessionBeforeReturningToPrivacyPage() throws Exception {
+        try(ActivityScenario<MainActivity> scenario=ActivityScenario.launch(MainActivity.class)){
+            scenario.onActivity(activity->{
+                decline(activity);
+                preferences.edit().putBoolean("networkConsent",true).commit();
+                final NativeSession active=new NativeSession(activity,"127.0.0.1",1,"123456789","test",activity);
+                setField(activity,"session",active);
+                try{
+                    var revoke=MainActivity.class.getDeclaredMethod("revokeNetworkConsent");revoke.setAccessible(true);revoke.invoke(activity);
+                }catch(Exception error){throw new AssertionError(error);}
+                assertFalse(preferences.getBoolean("networkConsent",false));
+                assertTrue("Revoking consent must close the active remote session",active.isClosed());
+                assertNull("Revoking consent must clear the active remote session",field(activity,"session"));
+            });
         }
     }
     @Test public void agreementPersistsAndStopsAutomaticPrompts(){

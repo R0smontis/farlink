@@ -80,7 +80,9 @@ void GuiRuntime::SyncPrivacyScreenSettings() {
                     localization::privacy_screen_locked_hint[language],
                     config_center_->IsPrivacyLocalUnlockAllowed(),
                     config_center_->IsPrivacyBlackScreen(),
-                    config_center_->GetPrivacyCoverStyle()});
+                    config_center_->GetPrivacyCoverStyle(),
+                    config_center_->GetPrivacyCoverColorRgb(),
+                    config_center_->GetPrivacyCoverImagePath()});
 }
 
 void GuiRuntime::HandlePrivacy() {

@@ -22,6 +22,7 @@
  */
 
 #include "features/input/key_mapping.h"
+#include "device_controller/keyboard_converter.h"
 #include "features/input/keyboard_platform_support.h"
 
 #include <iostream>
@@ -145,6 +146,14 @@ void TestCtrlCommandMapping() {
   const auto plain = MapCtrlCommandKey('A', 0x1E, false);
   Expect(plain.key_code == 'A' && plain.scan_code == 0x1E && !plain.extended,
          "ordinary keys keep their original code and metadata");
+  const auto iso_forward = crossdesk::vkCodeToCGKeyCode.find(0xE2);
+  Expect(iso_forward != crossdesk::vkCodeToCGKeyCode.end() &&
+             iso_forward->second == 0x0A,
+         "Windows ISO key maps to macOS section key");
+  const auto iso_reverse = crossdesk::CGKeyCodeToVkCode.find(0x0A);
+  Expect(iso_reverse != crossdesk::CGKeyCodeToVkCode.end() &&
+             iso_reverse->second == 0xE2,
+         "macOS section key maps back to VK_OEM_102");
 }
 
 void TestCtrlCommandAction() {

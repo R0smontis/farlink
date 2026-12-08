@@ -99,6 +99,13 @@ export global UiStrings {
     in-out property <string> privacy-cover-branded: "Branded";
     in-out property <string> privacy-cover-black: "Black";
     in-out property <string> privacy-cover-wallpaper: "Wallpaper";
+    in-out property <string> privacy-cover-custom-color: "Custom color";
+    in-out property <string> privacy-cover-custom-image: "Custom image";
+    in-out property <string> privacy-cover-color: "RGB color";
+    in-out property <string> privacy-cover-color-placeholder: "RRGGBB";
+    in-out property <string> privacy-cover-image: "Local image";
+    in-out property <string> privacy-cover-image-browse: "Browse…";
+    in-out property <string> privacy-cover-image-unselected: "Not selected";
     in-out property <string> privacy-on-connect: "Privacy screen on connect";
     in-out property <string> file-save-path: "File save path";
     in-out property <string> default-desktop: "Desktop";
@@ -683,6 +690,14 @@ export component MainWindow inherits Window {
         root.lan-awaiting-auth = false;
         root.lan-message = "";
     }
+    public function reject-lan-password() {
+        root.lan-access-password = "";
+        root.lan-remember-password = false;
+        root.lan-pending-password = "";
+        root.lan-pending-remember = false;
+        root.lan-awaiting-auth = true;
+    }
+
     function retry-connection() {
         if root.lan-open {
             if root.valid-lan-password-length(root.lan-pending-password) && root.lan-retry-after == 0 {
@@ -797,8 +812,10 @@ export component MainWindow inherits Window {
     in-out property <bool> privacy-local-unlock-allowed: true;
     in property <bool> privacy-black-screen-available: false;
     in-out property <bool> privacy-black-screen: false;
-    // 0 = branded, 1 = black, 2 = wallpaper — mirrors PrivacyCoverStyle.
+    // Mirrors PrivacyCoverStyle; custom color/image values remain local.
     in-out property <int> privacy-cover-index: 0;
+    in-out property <string> privacy-cover-color-rgb: "000000";
+    in-out property <string> privacy-cover-image-path: "";
     in-out property <bool> trusted-devices-only: false;
     in-out property <bool> trusted-devices-open: false;
     in property <[TrustedDeviceEntry]> trusted-devices;
@@ -836,6 +853,7 @@ export component MainWindow inherits Window {
     callback save-self-hosted-settings() -> bool;
     callback cancel-self-hosted-settings;
     callback browse-save-path;
+    callback browse-privacy-cover-image;
     callback import-preferences;
     callback export-preferences;
     callback signal-reconnect-requested;
@@ -3024,14 +3042,48 @@ export component MainWindow inherits Window {
                         }
                         SettingsGroup {
                             title: GalleryStrings.texts[120];
-                            rows: 4 + (root.privacy-black-screen-available ? 1 : 0)
+                            rows: 4 + (root.privacy-black-screen-available
+                                ? 1 + (root.privacy-cover-index == 3 ? 1 : 0)
+                                    + (root.privacy-cover-index == 4 ? 1 : 0)
+                                : 0)
                                 + (root.mac-permission-settings-visible ? 1 : 0)
                                 + (root.portable-service-settings-visible ? 1 : 0);
                             SettingsToggleRow { label: UiStrings.privacy-on-connect; checked <=> root.privacy-on-connect-enabled; enabled: root.privacy-setting-available; }
                             if root.privacy-black-screen-available: SettingsRow {
                                 label: UiStrings.privacy-cover-style; enabled: root.privacy-setting-available;
                                 label-reserve: privacy-cover-select.width + 32px;
-                                privacy-cover-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 120px; enabled: root.privacy-setting-available; model: [UiStrings.privacy-cover-branded, UiStrings.privacy-cover-black, UiStrings.privacy-cover-wallpaper]; current-index <=> root.privacy-cover-index; }
+                                privacy-cover-select := SettingsSelect { x: parent.width - self.width - 12px; y: 4px; width: 120px; enabled: root.privacy-setting-available; model: [UiStrings.privacy-cover-branded, UiStrings.privacy-cover-black, UiStrings.privacy-cover-wallpaper, UiStrings.privacy-cover-custom-color, UiStrings.privacy-cover-custom-image]; current-index <=> root.privacy-cover-index; }
+                            }
+                            if root.privacy-black-screen-available && root.privacy-cover-index == 3: SettingsRow {
+                                label: UiStrings.privacy-cover-color; enabled: root.privacy-setting-available;
+                                label-reserve: 128px;
+                                RoundedLineEdit {
+                                    x: parent.width - 104px; y: 3px; width: 92px; height: 30px;
+                                    text <=> root.privacy-cover-color-rgb;
+                                    placeholder-text: UiStrings.privacy-cover-color-placeholder;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: UiStrings.privacy-cover-color;
+                                    enabled: root.privacy-setting-available;
+                                }
+                            }
+                            if root.privacy-black-screen-available && root.privacy-cover-index == 4: SettingsRow {
+                                label: UiStrings.privacy-cover-image; enabled: root.privacy-setting-available;
+                                label-reserve: 274px;
+                                Text {
+                                    x: parent.width - 262px; width: 150px; height: parent.height;
+                                    text: root.privacy-cover-image-path == ""
+                                        ? UiStrings.privacy-cover-image-unselected
+                                        : root.privacy-cover-image-path;
+                                    font-size: 11px; color: WorkbenchStyle.muted;
+                                    overflow: elide; vertical-alignment: center;
+                                }
+                                SettingsButton {
+                                    x: parent.width - self.width - 12px; y: 4px;
+                                    width: 88px; height: 28px;
+                                    text: UiStrings.privacy-cover-image-browse;
+                                    enabled: root.privacy-setting-available;
+                                    clicked => { root.browse-privacy-cover-image(); }
+                                }
                             }
                             SettingsToggleRow { label: UiStrings.privacy-local-unlock; checked <=> root.privacy-local-unlock-allowed; enabled: root.privacy-setting-available; }
                             SettingsToggleRow { label: TrustStrings.only; checked <=> root.trusted-devices-only; }

@@ -522,6 +522,28 @@ int ConfigCenter::Load() {
   privacy_local_unlock_allowed_.store(
       ini_->GetBoolValue(section_, "privacy_local_unlock_allowed", true));
   privacy_black_screen_.store(ini_->GetBoolValue(section_, "privacy_black_screen", false));
+  const long stored_cover_color =
+      ini_->GetLongValue(section_, "privacy_cover_color_rgb", 0);
+  if (stored_cover_color < 0 || stored_cover_color > 0x00ffffff) {
+    privacy_cover_color_rgb_.store(0);
+    if (ini_->GetValue(section_, "privacy_cover_color_rgb", nullptr)) {
+      ini_->SetLongValue(section_, "privacy_cover_color_rgb", 0);
+      persist_config_migration = true;
+    }
+  } else {
+    privacy_cover_color_rgb_.store(static_cast<std::uint32_t>(stored_cover_color));
+  }
+  const char* image_path_value =
+      ini_->GetValue(section_, "privacy_cover_image_path", nullptr);
+  const std::string image_path = image_path_value ? image_path_value : "";
+  if (image_path.empty() || PrivacyCoverImagePathValid(image_path)) {
+    privacy_cover_image_path_ = image_path;
+  } else {
+    privacy_cover_image_path_.clear();
+    ini_->SetValue(section_, "privacy_cover_image_path", "");
+    persist_config_migration = true;
+    LOG_WARN("Ignoring invalid local privacy cover image path");
+  }
   {
     // The style key is authoritative once recognized. Profiles written before
     // the style existed only carry privacy_black_screen, which migrates to
@@ -533,8 +555,14 @@ int ConfigCenter::Load() {
       LOG_WARN("Unknown privacy_cover_style '{}', keeping migrated default",
                style_value);
     }
-    const PrivacyCoverStyle loaded =
+    PrivacyCoverStyle loaded =
         MigratePrivacyCoverStyle(style_value, privacy_black_screen_.load());
+    if (loaded == PrivacyCoverStyle::kCustomImage && privacy_cover_image_path_.empty()) {
+      LOG_WARN("Invalid local privacy cover image selection; using black cover");
+      loaded = PrivacyCoverStyle::kBlack;
+      ini_->SetValue(section_, "privacy_cover_style", "black");
+      persist_config_migration = true;
+    }
     privacy_cover_style_.store(static_cast<int>(loaded));
     privacy_black_screen_.store(loaded == PrivacyCoverStyle::kBlack);
   }
@@ -912,6 +940,10 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "privacy_cover_style",
                 PrivacyCoverStyleToString(
                     static_cast<PrivacyCoverStyle>(privacy_cover_style_.load())));
+  ini_->SetLongValue(section_, "privacy_cover_color_rgb",
+                     static_cast<long>(privacy_cover_color_rgb_.load()));
+  ini_->SetValue(section_, "privacy_cover_image_path",
+                 privacy_cover_image_path_.c_str());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
@@ -1404,8 +1436,10 @@ int ConfigCenter::SetPrivacyBlackScreen(bool enabled) {
 int ConfigCenter::SetPrivacyCoverStyle(int style) {
   std::lock_guard lock(preferences_mutex_);
   if (!PrivacyCoverStyleValid(style)) return -1;
-  if (privacy_cover_style_.load() == style) return 0;
   const auto value = static_cast<PrivacyCoverStyle>(style);
+  if (value == PrivacyCoverStyle::kCustomImage && privacy_cover_image_path_.empty())
+    return -1;
+  if (privacy_cover_style_.load() == style) return 0;
   const bool black = value == PrivacyCoverStyle::kBlack;
   if (StoreValues({{"privacy_cover_style", PrivacyCoverStyleToString(value)},
                    {"privacy_black_screen", black ? "true" : "false"}}) != 0)
@@ -1414,6 +1448,33 @@ int ConfigCenter::SetPrivacyCoverStyle(int style) {
   privacy_black_screen_.store(black);
   LOG_INFO("Privacy cover style: {}", PrivacyCoverStyleToString(value));
   return 0;
+}
+
+int ConfigCenter::SetPrivacyCoverColorRgb(std::uint32_t color_rgb) {
+  if (color_rgb > 0x00ffffffu) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  if (privacy_cover_color_rgb_.load() == color_rgb) return 0;
+  if (StoreValues({{"privacy_cover_color_rgb", std::to_string(color_rgb)}}) != 0)
+    return -1;
+  privacy_cover_color_rgb_.store(color_rgb);
+  return 0;
+}
+
+int ConfigCenter::SetPrivacyCoverImagePath(const std::string& path) {
+  if (!path.empty() && !PrivacyCoverImagePathValid(path)) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  if (path.empty() && privacy_cover_style_.load() ==
+                          static_cast<int>(PrivacyCoverStyle::kCustomImage))
+    return -1;
+  if (privacy_cover_image_path_ == path) return 0;
+  if (StoreValues({{"privacy_cover_image_path", path}}) != 0) return -1;
+  privacy_cover_image_path_ = path;
+  return 0;
+}
+
+std::string ConfigCenter::GetPrivacyCoverImagePath() const {
+  std::lock_guard lock(preferences_mutex_);
+  return privacy_cover_image_path_;
 }
 
 int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
@@ -2445,15 +2506,22 @@ bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
     codec.BooleanField("save_remote_previews", save_remote_previews_);
     codec.BooleanField("pause_video_when_minimized", pause_video_when_minimized_);
     if (codec.Importing()) {
+      // Portable preferences intentionally carry only the built-in cover
+      // choice. Local colors and paths must never leave this device.
       const auto cover = prefs::Integer(codec.Member("privacy_cover_style"), 0, 2,
                                         "Invalid privacy cover style");
-      codec.Write("privacy_cover_style", PrivacyCoverStyleToString(static_cast<PrivacyCoverStyle>(cover)));
+      codec.Write("privacy_cover_style", PrivacyCoverStyleToString(
+          static_cast<PrivacyCoverStyle>(cover)));
       const bool black = cover == static_cast<int>(PrivacyCoverStyle::kBlack);
       codec.Write("privacy_black_screen", black ? "true" : "false");
       codec.Publish(privacy_cover_style_, cover);
       codec.Publish(privacy_black_screen_, black);
     } else {
-      codec.Output()["privacy_cover_style"] = GetPrivacyCoverStyle();
+      const int cover_style = GetPrivacyCoverStyle();
+      codec.Output()["privacy_cover_style"] = cover_style <=
+              static_cast<int>(PrivacyCoverStyle::kWallpaper)
+          ? cover_style
+          : static_cast<int>(PrivacyCoverStyle::kBranded);
     }
     codec.IntegerField("video_encode_format", video_encode_format_, 0,
                        static_cast<int>(VIDEO_ENCODE_FORMAT::H265));

@@ -1,11 +1,19 @@
 import Foundation
 
-/// Serialize writes and deletions so an in-flight capture cannot recreate a
-/// preview after a clear/revocation has finished.
+/// Serialize writes and deletions, and invalidate captures queued before a
+/// clear or per-file removal so they cannot recreate a deleted preview.
 final class ThumbnailFileStore {
     let directory: URL
     private let queue = DispatchQueue(label: "cn.farlink.mobile.thumbnails",
                                      qos: .utility)
+    private let stateLock = NSLock()
+    private var allGeneration: UInt64 = 0
+    private var fileGenerations: [String: UInt64] = [:]
+
+    private struct Token {
+        let all: UInt64
+        let file: UInt64
+    }
 
     init(directory: URL) {
         self.directory = directory
@@ -15,11 +23,42 @@ final class ThumbnailFileStore {
         directory.appendingPathComponent(fileName, isDirectory: false)
     }
 
+    private func token(for fileName: String) -> Token {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return Token(all: allGeneration,
+                     file: fileGenerations[fileName, default: 0])
+    }
+
+    private func isCurrent(_ token: Token, fileName: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return token.all == allGeneration &&
+            token.file == fileGenerations[fileName, default: 0]
+    }
+
+    private func invalidate(fileName: String) {
+        stateLock.lock()
+        fileGenerations[fileName, default: 0] &+= 1
+        stateLock.unlock()
+    }
+
+    private func invalidateAll() {
+        stateLock.lock()
+        allGeneration &+= 1
+        stateLock.unlock()
+    }
+
     func save(fileName: String, makeData: @escaping () -> Data?,
               completion: @escaping (String?) -> Void) {
+        let token = token(for: fileName)
         queue.async {
             let saved: String? = autoreleasepool {
-                guard let data = makeData() else { return nil }
+                guard self.isCurrent(token, fileName: fileName),
+                      let data = makeData(),
+                      self.isCurrent(token, fileName: fileName) else {
+                    return nil
+                }
                 do {
                     try FileManager.default.createDirectory(at: self.directory,
                                                             withIntermediateDirectories: true)
@@ -38,15 +77,17 @@ final class ThumbnailFileStore {
                     return nil
                 }
             }
-            completion(saved)
+            completion(self.isCurrent(token, fileName: fileName) ? saved : nil)
         }
     }
 
     func remove(fileName: String) {
+        invalidate(fileName: fileName)
         queue.async { try? FileManager.default.removeItem(at: self.url(for: fileName)) }
     }
 
     func removeAll(completion: @escaping (Bool) -> Void) {
+        invalidateAll()
         queue.async {
             do {
                 if FileManager.default.fileExists(atPath: self.directory.path) {

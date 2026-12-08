@@ -548,6 +548,10 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
                                     0, 0, 0, 0);
   }
   for (CGDirectDisplayID display_id : display_ids) {
+    // CGDisplayBounds is the global Core Graphics/AppKit point rectangle:
+    // origins may be negative or non-zero on a multi-display desktop. Keep
+    // this geometry in DisplayInfo for input injection; it is not the raster
+    // size used by ScreenCaptureKit below.
     CGRect bounds = CGDisplayBounds(display_id);
     bool is_primary = CGDisplayIsMain(display_id);
 

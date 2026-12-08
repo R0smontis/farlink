@@ -18,12 +18,22 @@
 namespace crossdesk {
 namespace {
 PrivacyBandCoverStyle CoverStyle(const PrivacyScreenText& text) {
-  // The Windows band cover has no wallpaper imitation of its own; the
-  // discreet style falls back to the branded cover here while the black
-  // style maps cleanly through.
   const auto style = ResolvePrivacyCoverStyle(text.cover_style, text.black_screen);
-  if (style == PrivacyCoverStyle::kBlack) return PrivacyBandCoverStyle::black;
-  return text.allow_local_unlock ? PrivacyBandCoverStyle::unlock_hint : PrivacyBandCoverStyle::branded;
+  switch (style) {
+    case PrivacyCoverStyle::kBlack:
+      return PrivacyBandCoverStyle::black;
+    case PrivacyCoverStyle::kCustomColor:
+      return PrivacyBandCoverStyle::custom_color;
+    case PrivacyCoverStyle::kCustomImage:
+      return PrivacyBandCoverStyle::custom_image;
+    case PrivacyCoverStyle::kWallpaper:
+      // The high-band broker cannot safely read the desktop wallpaper while
+      // preserving its isolated process contract; retain the branded cover.
+    case PrivacyCoverStyle::kBranded:
+    default:
+      return text.allow_local_unlock ? PrivacyBandCoverStyle::unlock_hint
+                                     : PrivacyBandCoverStyle::branded;
+  }
 }
 
 struct ScopedHandle {
@@ -176,6 +186,14 @@ bool PrivacyBandGuard::Start(const PrivacyScreenText& text,
                            text.locked_hint.c_str(), -1, shared_->locked_hint,
                            static_cast<int>(std::size(shared_->locked_hint))))
     return Failed("Encode locked privacy screen text", error);
+  if (text.cover_style == static_cast<int>(PrivacyCoverStyle::kCustomImage) &&
+      (!PrivacyCoverImagePathValid(text.cover_image_path) ||
+       !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            text.cover_image_path.c_str(), -1,
+                            shared_->image_path,
+                            static_cast<int>(std::size(shared_->image_path)))))
+    return Failed("Encode privacy screen image path", error);
+  shared_->color_rgb = static_cast<LONG>(PrivacyCoverColorRgb(text.cover_color_rgb));
   shared_->cover_style = static_cast<LONG>(CoverStyle(text));
   shared_->parent_pid = GetCurrentProcessId();
   HANDLE handles[] = {parent.value, stop_, ready_, mapping_};
@@ -324,8 +342,28 @@ bool PrivacyBandGuard::Windows(std::vector<PrivacyBandWindow>& windows,
 }
 
 void PrivacyBandGuard::UpdateCoverStyle(const PrivacyScreenText& text) {
-  const LONG style = static_cast<LONG>(CoverStyle(text));
-  if (!shared_ || InterlockedExchange(&shared_->cover_style, style) == style) return;
+  if (!shared_) return;
+  const auto style = ResolvePrivacyCoverStyle(text.cover_style, text.black_screen);
+  if (style == PrivacyCoverStyle::kCustomImage &&
+      !PrivacyCoverImagePathValid(text.cover_image_path)) return;
+  wchar_t unlock_hint[128]{};
+  wchar_t locked_hint[128]{};
+  wchar_t image_path[2048]{};
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.unlock_hint.c_str(), -1,
+                           unlock_hint, static_cast<int>(std::size(unlock_hint))) ||
+      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.locked_hint.c_str(), -1,
+                           locked_hint, static_cast<int>(std::size(locked_hint))) ||
+      (style == PrivacyCoverStyle::kCustomImage &&
+       !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.cover_image_path.c_str(), -1,
+                            image_path, static_cast<int>(std::size(image_path)))))
+    return;
+  InterlockedIncrement(&shared_->cover_sequence);
+  std::copy_n(unlock_hint, std::size(unlock_hint), shared_->unlock_hint);
+  std::copy_n(locked_hint, std::size(locked_hint), shared_->locked_hint);
+  std::copy_n(image_path, std::size(image_path), shared_->image_path);
+  shared_->color_rgb = static_cast<LONG>(PrivacyCoverColorRgb(text.cover_color_rgb));
+  shared_->cover_style = static_cast<LONG>(CoverStyle(text));
+  InterlockedIncrement(&shared_->cover_sequence);
   std::vector<PrivacyBandWindow> windows;
   std::string error;
   if (Windows(windows, error))

@@ -11,6 +11,7 @@
 #include <minirtc.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstddef>
 #include <filesystem>
 #include <initializer_list>
@@ -183,6 +184,8 @@ class ConfigCenter {
   // style is a PrivacyCoverStyle value passed as int. Unknown values are
   // rejected; kBlack keeps the legacy privacy_black_screen key in sync.
   int SetPrivacyCoverStyle(int style);
+  int SetPrivacyCoverColorRgb(std::uint32_t color_rgb);
+  int SetPrivacyCoverImagePath(const std::string& path);
   int SetTrustedDevicesOnly(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
@@ -290,6 +293,8 @@ class ConfigCenter {
   bool IsPrivacyLocalUnlockAllowed() const;
   bool IsPrivacyBlackScreen() const { return privacy_black_screen_.load(); }
   int GetPrivacyCoverStyle() const { return privacy_cover_style_.load(); }
+  std::uint32_t GetPrivacyCoverColorRgb() const { return privacy_cover_color_rgb_.load(); }
+  std::string GetPrivacyCoverImagePath() const;
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -422,6 +427,9 @@ class ConfigCenter {
   std::atomic<bool> privacy_local_unlock_allowed_{true};
   std::atomic<bool> privacy_black_screen_{false};
   std::atomic<int> privacy_cover_style_{0};  // PrivacyCoverStyle::kBranded
+  // These remain in this local config only; portable/shared settings omit them.
+  std::atomic<std::uint32_t> privacy_cover_color_rgb_{0};
+  std::string privacy_cover_image_path_;
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

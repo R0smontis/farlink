@@ -22,6 +22,7 @@
 #include "latest_frame_worker.h"
 #include "video_picture.h"
 #include "video_timing.h"
+#include "rd_log.h"
 
 namespace {
 using namespace crossdesk;
@@ -88,7 +89,7 @@ struct Session {
       }};
 
   void Event(int type, const char* data, size_t size) {
-    if (stopping || size > 1024 * 1024) return;
+    if (stopping || !owner || !data || size > 1024 * 1024) return;
     Environment scope;
     if (!scope.env) return;
     jbyteArray bytes = scope.env->NewByteArray(static_cast<jsize>(size));
@@ -108,6 +109,7 @@ struct Session {
   void Surface(JNIEnv* env, jobject surface) {
     std::lock_guard<std::mutex> lock(render_mutex);
     ++video_generation;
+    surface_ready = false;
     renderer.Clear();
     DetachDecoderSurface();
     if (window) ANativeWindow_release(window);
@@ -115,23 +117,30 @@ struct Session {
     surface_ready = window != nullptr;
     width = height = 0;
   }
-  ~Session() {
-    // API calls and destruction share the Java RTC executor. Release any
-    // delivered input even when queued Java key-up events were cancelled.
-    if (controller) {
-      for (int key : pressed_keys) {
-        RemoteAction action{}; action.type = keyboard;
-        action.k = {static_cast<size_t>(key), 0, false, key_up};
-        Send(kKeyboardStream, action.to_json());
-      }
-      for (int button = 0; button < 3; ++button) {
-        if (!(pressed_buttons & (1u << button))) continue;
-        RemoteAction action{}; action.type = mouse;
-        action.m = {pointer_x, pointer_y, 0, static_cast<MouseFlag>(2 + button * 2)};
-        Send(kMouseStream, action.to_json());
-      }
+  void ReleaseInput() {
+    if (!controller) return;
+    for (int key : pressed_keys) {
+      RemoteAction action{}; action.type = keyboard;
+      action.k = {static_cast<size_t>(key), 0, false, key_up};
+      const auto data = action.to_json();
+      MiniRtcSendReliableDataFrame(controller, data.data(), data.size(), kKeyboardStream);
     }
+    for (int button = 0; button < 3; ++button) {
+      if (!(pressed_buttons & (1u << button))) continue;
+      RemoteAction action{}; action.type = mouse;
+      action.m = {pointer_x, pointer_y, 0, static_cast<MouseFlag>(2 + button * 2)};
+      const auto data = action.to_json();
+      MiniRtcSendReliableDataFrame(controller, data.data(), data.size(), kMouseStream);
+    }
+    pressed_keys.clear();
+    pressed_buttons = 0;
+  }
+  ~Session() {
+    // Stop callbacks before releasing input or tearing down peers. The peer
+    // handles remain valid until MiniRtcDestroyPeer returns, so the final
+    // releases can still be queued without using the normal stopping guard.
     stopping = true;
+    ReleaseInput();
     renderer.Stop();
     if (controller) {
       if (remote.find(':') != std::string::npos) direct.Stop();
@@ -139,6 +148,7 @@ struct Session {
       MiniRtcDestroyPeer(&controller);
     }
     if (identity) MiniRtcDestroyPeer(&identity);
+    mobile_controller::DeviceTrustIdentity::ClearSecret(identity_login);
     Environment scope;
     Surface(scope.env, nullptr);
     if (scope.env) scope.env->DeleteGlobalRef(owner);
@@ -147,6 +157,7 @@ struct Session {
 
 void Signal(MiniRtcSignalStatus status, const char*, size_t, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping) return;
   if (!ctx->controller && status == MiniRtcSignalStatus::MiniRtcSignalConnected &&
       !ctx->owner->stopping && ctx->owner->identity) {
     // Report after every identity login, including reconnects. The server
@@ -162,7 +173,7 @@ void Signal(MiniRtcSignalStatus status, const char*, size_t, void* user) {
 }
 void SignalMessage(const char* data, size_t size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
-  if (ctx->controller || !data || !size || size > 1024 * 1024) return;
+  if (!ctx || !ctx->owner || ctx->owner->stopping || ctx->controller || !data || !size || size > 1024 * 1024) return;
   const auto generation = ctx->owner->signal_generation.load();
   auto message = json::parse(data, data + size, nullptr, false);
   if (!message.is_object() || !message.contains("type") || !message["type"].is_string()) return;
@@ -174,11 +185,13 @@ void SignalMessage(const char* data, size_t size, void* user) {
 }
 void Connection(MiniRtcConnectionStatus status, const char*, size_t, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping) return;
   if (ctx->controller && !ctx->owner->direct.Status(status)) ctx->owner->Event(2, {{"status", status}});
 }
 void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
              const MiniRtcNetTrafficStats* stats, const char*, size_t, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping) return;
   if (!ctx->controller && mode == MiniRtcTraversalUnknown && id && size) {
     ctx->owner->Event(3, id, size);
   } else if (ctx->controller && stats) {
@@ -188,7 +201,7 @@ void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
 void Data(const char* data, size_t size, const char*, size_t,
           const char* stream, size_t stream_size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
-  if (!ctx->controller || !data || !stream || size > kMaxClipboardBytes) return;
+  if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !stream || size > kMaxClipboardBytes) return;
   const std::string name(stream, stream_size);
   if (name == kFileStream) { ctx->owner->files.Receive(data, size); return; }
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
@@ -210,8 +223,8 @@ void Data(const char* data, size_t size, const char*, size_t,
 void Audio(const char* data, size_t size, const char*, size_t,
            const char*, size_t, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !size || size > 23040) return;
   auto* s = ctx->owner;
-  if (!ctx->controller || s->stopping || !data || !size || size > 23040) return;
   Environment scope;
   if (!scope.env) return;
   auto bytes = scope.env->NewByteArray(size);
@@ -224,10 +237,10 @@ void Audio(const char* data, size_t size, const char*, size_t,
 void Video(const MiniRtcVideoFrame* frame, const char*, size_t,
            const char* stream, size_t stream_size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !frame || !stream) return;
   auto* s = ctx->owner;
   const auto generation = s->video_generation.load();
-  if (!ctx->controller || s->stopping || !s->surface_ready || !frame || !stream ||
-      std::string(stream, stream_size) != MakeDisplayStreamId(s->display.load())) return;
+  if (!s->surface_ready || std::string(stream, stream_size) != MakeDisplayStreamId(s->display.load())) return;
   auto picture = VideoPicture::RetainOrCopy(*frame, generation);
   if (picture) s->renderer.Submit(std::move(*picture));
 }
@@ -332,6 +345,7 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
     env->DeleteLocalRef(cls);
     s->host = String(env, host); s->port = port;
     s->identity_login = String(env, identity); s->log_path = String(env, log_path);
+    crossdesk::InitLogger(s->log_path);
     auto seed = String(env, trust_key);
     struct Clean { std::string& value; ~Clean() { mobile_controller::DeviceTrustIdentity::ClearSecret(value); } } clean{seed};
     s->trust = std::make_unique<mobile_controller::DeviceTrustIdentity>(seed);
@@ -351,6 +365,9 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
     auto params = Parameters(s.get(), false);
     s->identity = MiniRtcCreatePeer(&params);
     if (!s->identity || MiniRtcInit(s->identity) != 0) return 0;
+    // MiniRTC copies user_id during Init; do not retain the ID@password login
+    // in the bridge after the peer has taken ownership of its credentials.
+    mobile_controller::DeviceTrustIdentity::ClearSecret(s->identity_login);
     return reinterpret_cast<jlong>(s.release());
   } catch (const std::exception&) { return 0; }
 }
@@ -361,7 +378,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(directEndpoint)(JNIEnv* env, jcl
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
     JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password) {
   auto* s = From(handle);
-  if (!s || s->controller) return false;
+  if (!s || s->stopping || s->controller) return false;
   s->controller_login = "C-" + String(env, identity);
   s->remote = String(env, remote);
   auto params = Parameters(s, true);
@@ -380,7 +397,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   return MiniRtcJoinConnection(s->controller, join.c_str()) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jbyteArray preferences) {
-  auto* s = From(handle); if (!s || !s->controller) return;
+  auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   auto action = MakeHostInformation("CrossDesk Android", {}, true, "1.6.0", HostPlatform::Android);
   action.i.supports_video_codec_status = true;
   if (preferences && env->GetArrayLength(preferences) <= 65536) {
@@ -394,7 +411,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong 
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
     JNIEnv*, jclass, jlong handle, jfloat x, jfloat y, jint flag, jint wheel) {
-  auto* s = From(handle); if (!s || flag < 0 || flag > 8) return;
+  auto* s = From(handle); if (!s || s->stopping || !s->controller || flag < 0 || flag > 8) return;
   RemoteAction action{}; action.type = mouse;
   action.m = {std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f), wheel, static_cast<MouseFlag>(flag)};
   s->pointer_x = action.m.x; s->pointer_y = action.m.y;
@@ -405,14 +422,14 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
   s->Send(kMouseStream, action.to_json());
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nKey)(JNIEnv*, jclass, jlong handle, jint key, jboolean down) {
-  auto* s = From(handle); if (!s) return;
+  auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   RemoteAction action{}; action.type = keyboard;
   action.k = {static_cast<size_t>(key), 0, false, down ? key_down : key_up};
   if (down) s->pressed_keys.insert(key); else s->pressed_keys.erase(key);
   s->Send(kKeyboardStream, action.to_json());
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nText)(JNIEnv* env, jclass, jlong handle, jbyteArray bytes) {
-  auto* s = From(handle); if (!s || !bytes) return;
+  auto* s = From(handle); if (!s || s->stopping || !s->controller || !bytes) return;
   const auto size = env->GetArrayLength(bytes);
   if (size <= 0 || static_cast<size_t>(size) > kMaxTextInputBytes) return;
   RemoteAction action{}; action.type = text_input;
@@ -424,7 +441,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nText)(JNIEnv* env, jclass, jlong h
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nControl)(
     JNIEnv*, jclass, jlong handle, jint type, jint value) {
-  auto* s = From(handle); if (!s) return;
+  auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   RemoteAction action{};
   if (type == display_id && value >= 0 && value < 8) {
     { std::lock_guard<std::mutex> lock(s->render_mutex); s->display = value; ++s->video_generation; s->renderer.Clear(); s->DetachDecoderSurface(); s->width = s->height = 0; }
@@ -467,7 +484,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
       MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nFileDirectory)(JNIEnv* env, jclass, jlong handle, jstring directory) {
-  auto* s = From(handle); if (s) s->files.SetDirectory(String(env, directory));
+  auto* s = From(handle); if (s && !s->stopping) s->files.SetDirectory(String(env, directory));
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass, jlong handle, jstring path, jbyteArray name) {
   auto* s = From(handle);
@@ -515,10 +532,12 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nClipboard)(
       s->controller, bytes.data(), bytes.size(), kClipboardStream, id.data(), id.size()) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSurface)(JNIEnv* env, jclass, jlong handle, jobject surface) {
-  if (auto* s = From(handle)) {
-    s->Surface(env, surface);
-    if (surface && s->controller && !s->stopping)
-      MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(s->display.load()).c_str());
-  }
+  auto* s = From(handle);
+  if (!s || s->stopping) return;
+  s->Surface(env, surface);
+  if (surface && s->surface_ready && s->controller)
+    MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(s->display.load()).c_str());
 }
-extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDestroy)(JNIEnv*, jclass, jlong handle) { delete From(handle); }
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDestroy)(JNIEnv*, jclass, jlong handle) {
+  if (handle) delete From(handle);
+}

@@ -130,54 +130,59 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
       j["status"] == "failed" && j.contains("transmission_id") &&
       j["transmission_id"].is_string()) {
     const auto props = runtime->FindRemoteSession(j["transmission_id"].get<std::string>());
-    if (props && !props->closing_) props->connection_auth_.Rejected(j);
+    if (props && !props->closing_) {
+      props->connection_auth_.Rejected(j);
+      if (props->connection_auth_.Get().incorrect_password)
+        props->credential_rejected_.store(true, std::memory_order_release);
+    }
   } else if (type == "presence") {
-    // A full snapshot is authoritative. Remove entries from the previous
-    // snapshot first so an omitted device cannot remain online until TTL.
-    if (j.contains("devices") && j["devices"].is_array()) {
-      // A valid full snapshot replaces the previous state entirely.
-      runtime->device_presence_cache_.BeginSnapshot();
-      for (auto& dev : j["devices"]) {
-        if (!dev.is_object()) {
-          continue;
-        }
-        if (!dev.contains("id") || !dev["id"].is_string()) {
-          continue;
-        }
-        if (!dev.contains("online") || !dev["online"].is_boolean()) {
-          continue;
-        }
-        std::string id = dev["id"].get<std::string>();
-        bool online = dev["online"].get<bool>();
-        runtime->device_presence_cache_.SetOnline(id, online);
-        {
-          std::lock_guard<std::mutex> lock(
-              runtime->pending_presence_probe_mutex_);
-          if (runtime->pending_presence_probe_ &&
-              runtime->pending_presence_remote_id_ == id) {
-            runtime->pending_presence_result_ready_ = true;
-            runtime->pending_presence_online_ = online;
-          }
-        }
+    // Only a full snapshot answering a request prepared on this live signal
+    // session can establish presence. Delayed responses from a previous
+    // subscription are rejected before they can re-enable deltas.
+    if (!j.contains("devices") || !j["devices"].is_array()) return;
+    const auto snapshot = runtime->device_presence_cache_.BeginResponseSnapshot();
+    if (!snapshot) return;
+    bool probe_online = false;
+    std::string probe_id;
+    {
+      std::lock_guard<std::mutex> lock(runtime->pending_presence_probe_mutex_);
+      if (runtime->pending_presence_probe_)
+        probe_id = runtime->pending_presence_remote_id_;
+    }
+    for (auto& dev : j["devices"]) {
+      if (!dev.is_object() || !dev.contains("id") ||
+          !dev["id"].is_string() || !dev.contains("online") ||
+          !dev["online"].is_boolean())
+        continue;
+      const std::string id = dev["id"].get<std::string>();
+      const bool online = dev["online"].get<bool>();
+      if (!runtime->device_presence_cache_.SetSnapshotOnline(snapshot, id,
+                                                              online))
+        continue;
+      if (!probe_id.empty() && probe_id == id) probe_online = online;
+    }
+    if (!runtime->device_presence_cache_.EndSnapshot(snapshot)) return;
+    {
+      std::lock_guard<std::mutex> lock(runtime->pending_presence_probe_mutex_);
+      if (runtime->pending_presence_probe_ &&
+          runtime->pending_presence_remote_id_ == probe_id) {
+        runtime->pending_presence_result_ready_ = true;
+        runtime->pending_presence_online_ = probe_online;
       }
-      runtime->device_presence_cache_.EndSnapshot();
     }
   } else if (type == "presence_update" &&
              runtime->device_presence_cache_.HasSnapshot()) {
     if (j.contains("id") && j["id"].is_string() && j.contains("online") &&
         j["online"].is_boolean()) {
-      std::string id = j["id"].get<std::string>();
-      bool online = j["online"].get<bool>();
-      if (!id.empty()) {
-        runtime->device_presence_cache_.SetOnline(id, online);
-        {
-          std::lock_guard<std::mutex> lock(
-              runtime->pending_presence_probe_mutex_);
-          if (runtime->pending_presence_probe_ &&
-              runtime->pending_presence_remote_id_ == id) {
-            runtime->pending_presence_result_ready_ = true;
-            runtime->pending_presence_online_ = online;
-          }
+      const std::string id = j["id"].get<std::string>();
+      const bool online = j["online"].get<bool>();
+      if (runtime->device_presence_cache_.SetDeltaOnline(id, online)) {
+        std::lock_guard<std::mutex> lock(
+            runtime->pending_presence_probe_mutex_);
+        if (runtime->pending_presence_probe_ &&
+            runtime->pending_presence_remote_id_ == id) {
+          runtime->pending_presence_result_ready_ = true;
+          runtime->pending_presence_online_ = online;
         }
       }
     }

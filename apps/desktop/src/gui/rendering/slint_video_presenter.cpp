@@ -54,13 +54,15 @@ VideoRenderSize FitVideoToRenderArea(int source_width, int source_height,
   const double scale =
       std::min({1.0, static_cast<double>(area_width) / source_width,
                 static_cast<double>(area_height) / source_height});
-  int width = std::max(2, static_cast<int>(std::floor(source_width * scale)));
-  int height = std::max(2, static_cast<int>(std::floor(source_height * scale)));
-
-  width &= ~1;
-  height &= ~1;
-  return {std::min(width, source_width & ~1),
-          std::min(height, source_height & ~1)};
+  const int max_width = std::min(area_width & ~1, source_width & ~1);
+  const int max_height = std::min(area_height & ~1, source_height & ~1);
+  const int width = std::min(
+      max_width, std::max(2, 2 * static_cast<int>(std::lround(
+                                   source_width * scale / 2.0))));
+  const int height = std::min(
+      max_height, std::max(2, 2 * static_cast<int>(std::lround(
+                                    source_height * scale / 2.0))));
+  return {width, height};
 }
 
 }  // namespace

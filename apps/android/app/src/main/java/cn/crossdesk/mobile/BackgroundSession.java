@@ -53,7 +53,7 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void signalingEnded(String reason) {
         signaling = null; signalState = -1; identity = "";
     }
-    @Override public void passwordRejected() { finish(L10n.tr("远端访问密码已失效，请重新连接")); }
+    @Override public void passwordRejected() { new RecentConnections(context).forgetPassword(host + ":" + port, remote); finish(L10n.tr("远端访问密码已失效，请重新连接")); }
     @Override public void connected() { /* Already connected before the service takes ownership. */ }
     @Override public void status(String message) { if (view != null) view.status(message); }
     @Override public void signaling(int state, String id) {

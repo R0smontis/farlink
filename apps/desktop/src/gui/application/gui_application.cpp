@@ -2060,6 +2060,12 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_privacy_on_connect_enabled(
       config_center_->IsEnablePrivacyScreen());
   main->set_privacy_local_unlock_allowed(config_center_->IsPrivacyLocalUnlockAllowed());
+  std::array<char, 7> cover_color_text{};
+  std::snprintf(cover_color_text.data(), cover_color_text.size(), "%06X",
+                static_cast<unsigned>(config_center_->GetPrivacyCoverColorRgb()));
+  main->set_privacy_cover_color_rgb(UiText(cover_color_text.data()));
+  main->set_privacy_cover_image_path(
+      UiText(config_center_->GetPrivacyCoverImagePath()));
 #if defined(_WIN32) || defined(__APPLE__)
   main->set_privacy_black_screen_available(true);
   main->set_privacy_black_screen(config_center_->IsPrivacyBlackScreen());
@@ -2481,6 +2487,13 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       main->set_file_save_path(folder);
     }
   });
+  main->on_browse_privacy_cover_image([this, main] {
+    OpenFileDialog(
+        std::string(localization::privacy_cover_image[localization_language_index_]),
+        [main](std::string path) {
+          if (!path.empty()) main->set_privacy_cover_image_path(UiText(path));
+        });
+  });
   main->on_import_preferences([this, gallery_window] { TransferPortablePreferences(true, gallery_window); });
   main->on_export_preferences([this, gallery_window] { TransferPortablePreferences(false, gallery_window); });
   BindTrustedDeviceCallbacks(gallery_window);
@@ -2651,8 +2664,13 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     CheckPortableWindowsService();
     portable_service_install_state_.store(PortableServiceInstallState::idle,
                                           std::memory_order_release);
-    show_portable_service_install_window_ = true;
-    ShowMainWindow();
+    // CheckPortableWindowsService leaves the dialog closed when the service
+    // is already current. Keep the settings action useful for suppressed or
+    // repair-required states without reopening a completed installation.
+    if (!portable_service_installed_ && !portable_service_query_failed_) {
+      show_portable_service_install_window_ = true;
+      ShowMainWindow();
+    }
 #endif
   });
   main->on_install_portable_service([this, main] {
@@ -3365,6 +3383,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_pointer_input([this, &view](slint::PointerEventButton button,
                                   slint::PointerEventKind kind, float x,
                                   float y) {
+    if (kind == slint::PointerEventKind::Cancel) {
+      ReleasePressedPointerInput(true);
+      return;
+    }
     if (view.window->get_pointer_released() || !AcceptStreamInput(view)) return;
     SendPointerInput(static_cast<int>(button), static_cast<int>(kind), x, y);
   });
@@ -3458,6 +3480,11 @@ void GuiApplication::Tick() {
 #endif
   TickLan(ui_->main->get_lan_mode() && ui_->main->window().is_visible() &&
           !ui_->main->window().is_minimized());
+  HandleRejectedCredentials();
+  if (lan_password_rejected_) {
+    ui_->main->invoke_reject_lan_password();
+    lan_password_rejected_ = false;
+  }
   TickControllerTrust();
   TickSettingsSync();
   if (LanAvailable()) {
@@ -4557,6 +4584,9 @@ void GuiApplication::SyncConnectionDialog() {
     ui_->connection_password_initialized = false;
     return;
   }
+  if (props->password_prompt_reset_pending_.exchange(
+          false, std::memory_order_acq_rel))
+    ui_->connection_password_initialized = false;
 
   if (ui_->connection_dialog_gallery != gallery_dialog ||
       ui_->connection_dialog_remote_id != props->remote_id_)
@@ -4722,6 +4752,26 @@ void GuiApplication::SyncPlatformDialogs() {
   const bool permissions_pending = migration_running ||
       mac_permission_migration_failed_ || !mac_screen_recording_permission_granted_ ||
       !mac_accessibility_permission_granted_;
+  // Once both TCC permissions are granted, forget the app-owned dismissal.
+  // This keeps a later revocation visible after restart without ever issuing
+  // a TCC request or treating the app dialog as an authorization result.
+  if (!permissions_pending && mac_permission_dialog_dismissed_) {
+    mac_permission_dialog_requested_ = false;
+    mac_permission_dialog_dismissed_ = false;
+    if (config_center_->SetMacPermissionPromptDismissed(false) != 0)
+      LOG_WARN("Could not clear macOS permission prompt state");
+    show_request_permission_window_ = false;
+  } else if (!permissions_pending) {
+    mac_permission_dialog_requested_ = false;
+    show_request_permission_window_ = false;
+  } else if (permissions_pending && !mac_permission_dialog_dismissed_ &&
+             config_center_->IsMacPermissionPromptDismissed()) {
+    // RefreshMacPermissionStatus() clears the in-memory dismissal when a
+    // previously granted TCC permission is revoked. Mirror that transition
+    // to config.ini so the app-owned guidance remains visible after restart.
+    if (config_center_->SetMacPermissionPromptDismissed(false) != 0)
+      LOG_WARN("Could not persist macOS permission prompt reset");
+  }
   show_request_permission_window_ = !mac_permission_dialog_dismissed_ &&
       (mac_permission_dialog_requested_ || permissions_pending);
   ui_->main->set_mac_permission_settings_visible(true);
@@ -7332,6 +7382,43 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
     main->set_settings_tab(1);
     return false;
   }
+  const bool privacy_cover_available = main->get_privacy_black_screen_available();
+  const int privacy_cover_style = std::clamp(main->get_privacy_cover_index(), 0, 4);
+  std::uint32_t privacy_cover_color_rgb = config_center_->GetPrivacyCoverColorRgb();
+  const std::string privacy_cover_image_path(main->get_privacy_cover_image_path());
+  if (privacy_cover_available) {
+    const auto entered_color = ParsePrivacyCoverColorRgb(
+        std::string(main->get_privacy_cover_color_rgb()));
+    if (entered_color) {
+      privacy_cover_color_rgb = *entered_color;
+    } else if (privacy_cover_style ==
+               static_cast<int>(PrivacyCoverStyle::kCustomColor)) {
+      main->set_settings_save_error(UiText(
+          localization::privacy_cover_color_invalid[localization_language_index_]));
+      return false;
+    }
+    if (!privacy_cover_image_path.empty() &&
+        !PrivacyCoverImagePathValid(privacy_cover_image_path)) {
+      main->set_settings_save_error(UiText(
+          localization::privacy_cover_image_invalid[localization_language_index_]));
+      return false;
+    }
+    if (privacy_cover_style ==
+        static_cast<int>(PrivacyCoverStyle::kCustomImage)) {
+      if (privacy_cover_image_path.empty()) {
+        main->set_settings_save_error(UiText(
+            localization::privacy_cover_image_invalid[localization_language_index_]));
+        return false;
+      }
+      std::error_code image_error;
+      if (!std::filesystem::is_regular_file(
+              PathFromUtf8(privacy_cover_image_path), image_error) || image_error) {
+        main->set_settings_save_error(UiText(
+            localization::privacy_cover_image_invalid[localization_language_index_]));
+        return false;
+      }
+    }
+  }
   if ((has_endpoint && config_center_->SetServerEndpoint(
           std::string(main->get_server_host()), *ParsePort(main->get_server_port())) != 0) ||
       config_center_->SetSelfHosted(main->get_self_hosted_enabled()) != 0) {
@@ -7351,16 +7438,24 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
         localization::Literal("无法保存隐私屏解锁设置，请重试。", localization_language_index_)));
     return false;
   }
-  if (main->get_privacy_black_screen_available()) {
+  if (privacy_cover_available) {
     // The cover selector is authoritative. SetPrivacyCoverStyle itself keeps
-    // the legacy black-screen boolean in sync, so pre-style consumers and
-    // profiles resolve to the identical cover; the black-screen toggle the
-    // selector replaced is no longer independently editable in the UI.
-    const int cover = std::clamp(main->get_privacy_cover_index(), 0, 2);
-    if (config_center_->SetPrivacyCoverStyle(cover) != 0) {
+    // the legacy black-screen boolean in sync; custom payloads stay local.
+    const auto save_cover_error = [&] {
       main->set_settings_save_error(UiText(
           localization::Literal("保存失败，请重试", localization_language_index_)));
       return false;
+    };
+    const int cover = privacy_cover_style;
+    if (cover == static_cast<int>(PrivacyCoverStyle::kCustomImage)) {
+      if (config_center_->SetPrivacyCoverImagePath(privacy_cover_image_path) != 0 ||
+          config_center_->SetPrivacyCoverColorRgb(privacy_cover_color_rgb) != 0 ||
+          config_center_->SetPrivacyCoverStyle(cover) != 0)
+        return save_cover_error();
+    } else if (config_center_->SetPrivacyCoverStyle(cover) != 0 ||
+               config_center_->SetPrivacyCoverColorRgb(privacy_cover_color_rgb) != 0 ||
+               config_center_->SetPrivacyCoverImagePath(privacy_cover_image_path) != 0) {
+      return save_cover_error();
     }
   }
   if (config_center_->SetDesktopRealtimeRateControl(main->get_desktop_realtime_rate_control()) != 0) {

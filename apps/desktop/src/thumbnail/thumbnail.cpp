@@ -1,8 +1,6 @@
 #include "thumbnail.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "common/access_password.h"
 
 #include <openssl/aes.h>
 #include <openssl/crypto.h>
@@ -10,19 +8,17 @@
 #include <openssl/rand.h>
 
 #include <algorithm>
-#include <chrono>
+#include <array>
 #include <cmath>
-#include <nlohmann/json.hpp>
-#include <fstream>
 #include <iomanip>
-#include <iostream>
-#include <map>
 #include <memory>
-#include <sstream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "libyuv.h"
+#include "private_file.h"
 #include "rd_log.h"
 #include "network/lan/wake_on_lan.h"
 
@@ -34,6 +30,115 @@
 
 namespace crossdesk {
 namespace {
+constexpr char kPasswordPrefix[] = "v3:";
+constexpr char kPasswordAad[] = "farlink.recent-password.v3";
+constexpr std::size_t kPasswordNonceSize = 12;
+constexpr std::size_t kPasswordTagSize = 16;
+
+void Wipe(std::string& value) {
+  if (!value.empty()) OPENSSL_cleanse(value.data(), value.size());
+  value.clear();
+}
+
+bool IsPasswordV3(const std::string& value) {
+  return value.rfind(kPasswordPrefix, 0) == 0;
+}
+
+std::string PasswordCiphertext(const std::string& password,
+                               const unsigned char* key) {
+  if (password.empty()) return {};
+  unsigned char nonce[kPasswordNonceSize];
+  unsigned char tag[kPasswordTagSize];
+  if (RAND_bytes(nonce, sizeof(nonce)) != 1) return {};
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return {};
+  std::vector<unsigned char> ciphertext(password.size());
+  int length = 0;
+  int total = 0;
+  bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), nullptr, nullptr, nullptr) == 1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), nullptr) == 1 &&
+      EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nonce) == 1 &&
+      EVP_EncryptUpdate(ctx, nullptr, &length,
+                        reinterpret_cast<const unsigned char*>(kPasswordAad),
+                        sizeof(kPasswordAad) - 1) == 1 &&
+      EVP_EncryptUpdate(ctx, ciphertext.data(), &length,
+                        reinterpret_cast<const unsigned char*>(password.data()),
+                        static_cast<int>(password.size())) == 1;
+  if (ok) total = length;
+  if (ok && EVP_EncryptFinal_ex(ctx, ciphertext.data() + total, &length) == 1)
+    total += length;
+  else ok = false;
+  if (ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag) != 1)
+    ok = false;
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) return {};
+  std::vector<unsigned char> encoded;
+  encoded.insert(encoded.end(), nonce, nonce + sizeof(nonce));
+  encoded.insert(encoded.end(), tag, tag + sizeof(tag));
+  encoded.insert(encoded.end(), ciphertext.begin(), ciphertext.begin() + total);
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result = std::string(kPasswordPrefix);
+  result.reserve(result.size() + encoded.size() * 2);
+  for (const auto byte : encoded) {
+    result.push_back(hex[byte >> 4]);
+    result.push_back(hex[byte & 0x0f]);
+  }
+  OPENSSL_cleanse(encoded.data(), encoded.size());
+  return result;
+}
+
+std::string PasswordPlaintext(const std::string& encoded,
+                              const unsigned char* key) {
+  constexpr std::size_t prefix_size = sizeof(kPasswordPrefix) - 1;
+  if (!IsPasswordV3(encoded) || encoded.size() <= prefix_size) return {};
+  const std::size_t hex_size = encoded.size() - prefix_size;
+  if ((hex_size & 1) != 0 ||
+      hex_size > 2 * (kPasswordNonceSize + kPasswordTagSize +
+                      access_password::kMaxLength))
+    return {};
+  std::vector<unsigned char> bytes(hex_size / 2);
+  size_t length = 0;
+  if (OPENSSL_hexstr2buf_ex(bytes.data(), bytes.size(), &length,
+                            encoded.c_str() + prefix_size, '\0') != 1 ||
+      length != bytes.size() ||
+      length < kPasswordNonceSize + kPasswordTagSize)
+    return {};
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return {};
+  const auto* nonce = bytes.data();
+  const auto* tag = nonce + kPasswordNonceSize;
+  const auto* ciphertext = tag + kPasswordTagSize;
+  const auto ciphertext_size = length - kPasswordNonceSize - kPasswordTagSize;
+  std::string result(ciphertext_size, '\0');
+  int written = 0;
+  bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), nullptr, nullptr,
+                               nullptr) == 1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, kPasswordNonceSize,
+                          nullptr) == 1 &&
+      EVP_DecryptInit_ex(ctx, nullptr, nullptr, key, nonce) == 1 &&
+      EVP_DecryptUpdate(ctx, nullptr, &written,
+                        reinterpret_cast<const unsigned char*>(kPasswordAad),
+                        sizeof(kPasswordAad) - 1) == 1 &&
+      EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char*>(result.data()),
+                        &written, ciphertext,
+                        static_cast<int>(ciphertext_size)) == 1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, kPasswordTagSize,
+                          const_cast<unsigned char*>(tag)) == 1;
+  int final_length = 0;
+  if (ok && EVP_DecryptFinal_ex(
+                ctx, reinterpret_cast<unsigned char*>(result.data()) + written,
+                &final_length) != 1)
+    ok = false;
+  EVP_CIPHER_CTX_free(ctx);
+  OPENSSL_cleanse(bytes.data(), bytes.size());
+  if (!ok) {
+    Wipe(result);
+    return {};
+  }
+  result.resize(static_cast<size_t>(written + final_length));
+  return result;
+}
+
 
 // Keep enough detail for high-DPI cards, independently of the display used
 // when the session closes. Preserve the source aspect ratio without bars.
@@ -62,8 +167,8 @@ bool ScaleNv12ToABGR(const char* src, int src_w, int src_h, int dst_w,
                         dst_h, libyuv::kFilterBox) != 0)
     return false;
   return libyuv::I420ToABGR(y_fit.data(), dst_w, u_fit.data(), dst_cw,
-                           v_fit.data(), dst_cw, dst_rgba, dst_w * 4,
-                           dst_w, dst_h) == 0;
+                            v_fit.data(), dst_cw, dst_rgba, dst_w * 4,
+                            dst_w, dst_h) == 0;
 }
 
 }  // namespace
@@ -73,9 +178,10 @@ Thumbnail::Thumbnail(std::string save_path) {
     save_path_ = save_path;
   }
 
-  RAND_bytes(aes128_key_, sizeof(aes128_key_));
-  RAND_bytes(aes128_iv_, sizeof(aes128_iv_));
-  std::filesystem::create_directories(save_path_);
+  if (RAND_bytes(aes128_key_, sizeof(aes128_key_)) != 1 ||
+      RAND_bytes(aes128_iv_, sizeof(aes128_iv_)) != 1)
+    throw std::runtime_error("Secure random source unavailable");
+  private_file::EnsureDirectory(save_path_, true);
 }
 
 Thumbnail::Thumbnail(std::string save_path, unsigned char* aes128_key,
@@ -86,7 +192,7 @@ Thumbnail::Thumbnail(std::string save_path, unsigned char* aes128_key,
 
   std::memcpy(aes128_key_, aes128_key, sizeof(aes128_key_));
   std::memcpy(aes128_iv_, aes128_iv, sizeof(aes128_iv_));
-  std::filesystem::create_directories(save_path_);
+  private_file::EnsureDirectory(save_path_, true);
 }
 
 namespace {
@@ -149,12 +255,14 @@ std::string Thumbnail::PairedContactRecordId(const std::string& public_key) {
 }
 
 bool Thumbnail::WriteRecord(const RecentConnection& connection) {
+  if (connection.remember_password && !connection.auto_paired &&
+      !access_password::Valid(connection.password))
+    return false;
   const auto password = connection.remember_password && !connection.auto_paired
-      ? AES_encrypt(connection.password, aes128_key_, aes128_iv_) : "";
+      ? PasswordCiphertext(connection.password, aes128_key_) : "";
   if (connection.remember_password && !connection.auto_paired && password.empty()) return false;
   const auto path =
       std::filesystem::path(save_path_) / (connection.remote_id + ".json");
-  const auto temporary = path.string() + ".tmp";
   nlohmann::json record = {
       {"version", 2},
       {"kind", connection.auto_paired
@@ -177,32 +285,29 @@ bool Thumbnail::WriteRecord(const RecentConnection& connection) {
   }
   if (!connection.wake_mac_address.empty())
     record["wake_mac_address"] = connection.wake_mac_address;
-  std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-  output << record.dump();
-  output.close();
-  if (!output) return false;
-  std::error_code error;
-#ifdef _WIN32
-  // Windows rename does not replace an existing destination.
-  if (!MoveFileExW(std::filesystem::path(temporary).c_str(), path.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    std::filesystem::remove(temporary, error);
+  try {
+    private_file::EnsureDirectory(save_path_, true);
+    private_file::Write(path, record.dump());
+  } catch (const std::exception& error) {
+    LOG_ERROR("Failed to persist recent connection: {}", error.what());
     return false;
   }
-#else
-  std::filesystem::rename(temporary, path, error);
-  if (error) {
-    std::filesystem::remove(temporary, error);
-    return false;
-  }
-#endif
   return true;
 }
 
 bool Thumbnail::ReadRecord(const std::filesystem::path& path,
                            RecentConnection* connection) const {
-  std::ifstream input(path, std::ios::binary);
-  const auto record = nlohmann::json::parse(input, nullptr, false);
+  std::string contents;
+  try {
+    contents = private_file::Read(path);
+  } catch (const std::exception&) {
+    try {
+      contents = private_file::ReadLegacyAndRestrict(path);
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+  const auto record = nlohmann::json::parse(contents, nullptr, false);
   if (!record.is_object()) return false;
   try {
     connection->remote_id = record.value("remote_id", "");
@@ -248,8 +353,19 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
     if (path.stem() != connection->remote_id) return false;
     connection->remote_host_name = record.value("host_name", "");
     const auto password = record.value("password", "");
-    connection->password =
-        password.empty() ? "" : AES_decrypt(password, aes128_key_, aes128_iv_);
+    if (password.empty()) {
+      connection->password.clear();
+    } else if (IsPasswordV3(password)) {
+      connection->password = PasswordPlaintext(password, aes128_key_);
+      if (connection->password.empty() ||
+          !access_password::Valid(connection->password))
+        return false;
+    } else {
+      connection->password = AES_decrypt(password, aes128_key_, aes128_iv_);
+      if (connection->password.empty() ||
+          !access_password::Valid(connection->password))
+        return false;
+    }
     connection->remember_password = !connection->password.empty();
     connection->wake_mac_address.clear();
     const auto wake_mac = record.value("wake_mac_address", "");
@@ -328,6 +444,26 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
     std::filesystem::remove(image, error);
     if (error) return -1;
   }
+  return 0;
+
+}
+
+int Thumbnail::ForgetPassword(const std::string& remote_id) {
+  std::lock_guard lock(mutex_);
+  if (!IsRemoteId(remote_id) && !IsLanRecordId(remote_id)) return -1;
+  const auto path = std::filesystem::path(save_path_) / (remote_id + ".json");
+  std::error_code error;
+  if (!std::filesystem::exists(path, error)) return error ? -1 : 0;
+  RecentConnection connection;
+  if (!ReadRecord(path, &connection)) return -1;
+  if (connection.auto_paired) return 0;
+  if (!connection.remember_password && connection.password.empty()) return 0;
+  const auto modified = std::filesystem::last_write_time(path, error);
+  if (error) return -1;
+  connection.password.clear();
+  connection.remember_password = false;
+  if (!WriteRecord(connection)) return -1;
+  std::filesystem::last_write_time(path, modified, error);
   return 0;
 }
 
@@ -621,115 +757,44 @@ int Thumbnail::DeleteAllFilesInDirectory() {
   return -1;
 }
 
-std::string Thumbnail::AES_encrypt(const std::string& plaintext,
-                                   unsigned char* key, unsigned char* iv) {
-  EVP_CIPHER_CTX* ctx;
-  int len;
-  int ciphertext_len;
-  int ret = 0;
-  std::vector<unsigned char> ciphertext(plaintext.size() + AES_BLOCK_SIZE);
-
-  ctx = EVP_CIPHER_CTX_new();
-  if (!ctx) {
-    LOG_ERROR("Error in EVP_CIPHER_CTX_new");
-    return {};
-  }
-
-  ret = EVP_EncryptInit_ex(ctx, EVP_aes_128_cbc(), NULL, key, iv);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptInit_ex");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ret = EVP_EncryptUpdate(
-      ctx, ciphertext.data(), &len,
-      reinterpret_cast<const unsigned char*>(plaintext.data()),
-      (int)plaintext.size());
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptUpdate");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ciphertext_len = len;
-  ret = EVP_EncryptFinal_ex(ctx, ciphertext.data() + len, &len);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_EncryptFinal_ex");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ciphertext_len += len;
-
-  unsigned char hex_str[256];
-  size_t hex_str_len = 0;
-  ret = OPENSSL_buf2hexstr_ex((char*)hex_str, sizeof(hex_str), &hex_str_len,
-                              ciphertext.data(), ciphertext_len, '\0');
-  if (1 != ret) {
-    LOG_ERROR("Error in OPENSSL_buf2hexstr_ex");
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  EVP_CIPHER_CTX_free(ctx);
-
-  std::string str(reinterpret_cast<char*>(hex_str), hex_str_len);
-  return str;
-}
 
 std::string Thumbnail::AES_decrypt(const std::string& ciphertext,
                                    const unsigned char* key, const unsigned char* iv) {
-  unsigned char ciphertext_buf[256];
-  size_t ciphertext_buf_len = 0;
-  unsigned char plaintext[256];
+  std::array<unsigned char, 256> ciphertext_buf{};
+  std::size_t ciphertext_buf_len = 0;
+  std::array<unsigned char, 256> plaintext{};
   int plaintext_len = 0;
   int plaintext_final_len = 0;
-  EVP_CIPHER_CTX* ctx;
-  int ret = 0;
-
-  ret = OPENSSL_hexstr2buf_ex(ciphertext_buf, sizeof(ciphertext_buf),
-                              &ciphertext_buf_len, ciphertext.c_str(), '\0');
-  if (1 != ret) {
-    LOG_ERROR("Error in OPENSSL_hexstr2buf_ex");
+  const auto clear_buffers = [&] {
+    OPENSSL_cleanse(ciphertext_buf.data(), ciphertext_buf.size());
+    OPENSSL_cleanse(plaintext.data(), plaintext.size());
+  };
+  if (OPENSSL_hexstr2buf_ex(ciphertext_buf.data(), ciphertext_buf.size(),
+                            &ciphertext_buf_len, ciphertext.c_str(), '\0') != 1 ||
+      ciphertext_buf_len == 0 || ciphertext_buf_len % AES_BLOCK_SIZE != 0) {
+    clear_buffers();
     return {};
   }
-
-  ctx = EVP_CIPHER_CTX_new();
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
   if (!ctx) {
-    LOG_ERROR("Error in EVP_CIPHER_CTX_new");
+    clear_buffers();
     return {};
   }
-
-  ret = EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), NULL, key, iv);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_DecryptInit_ex");
-
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ret = EVP_DecryptUpdate(ctx, plaintext, &plaintext_len, ciphertext_buf,
-                          (int)ciphertext_buf_len);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_DecryptUpdate");
-
-    EVP_CIPHER_CTX_free(ctx);
-    return {};
-  }
-
-  ret =
-      EVP_DecryptFinal_ex(ctx, plaintext + plaintext_len, &plaintext_final_len);
-  if (1 != ret) {
-    LOG_ERROR("Error in EVP_DecryptFinal_ex");
-
-    EVP_CIPHER_CTX_free(ctx);
+  bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, key, iv) == 1 &&
+      EVP_DecryptUpdate(ctx, plaintext.data(), &plaintext_len,
+                        ciphertext_buf.data(),
+                        static_cast<int>(ciphertext_buf_len)) == 1 &&
+      EVP_DecryptFinal_ex(ctx, plaintext.data() + plaintext_len,
+                          &plaintext_final_len) == 1;
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    clear_buffers();
     return {};
   }
   plaintext_len += plaintext_final_len;
-
-  EVP_CIPHER_CTX_free(ctx);
-
-  return std::string(reinterpret_cast<char*>(plaintext), plaintext_len);
+  std::string result(reinterpret_cast<const char*>(plaintext.data()),
+                     static_cast<std::size_t>(plaintext_len));
+  clear_buffers();
+  return result;
 }
 }  // namespace crossdesk

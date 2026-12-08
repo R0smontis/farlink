@@ -232,7 +232,8 @@ std::map<int, int> CGKeyCodeToVkCode = {
     {0x2B, 0xBC},  // , (Comma)
     {0x2F, 0xBE},  // . (Period)
     {0x2C, 0xBF},  // / (Slash)
-    {0x2A, 0xDC},  // \ (Backslash)
+    {0x2A, 0xDC},  // \\ (Backslash)
+    {0x0A, 0xE2},  // ISO section / VK_OEM_102
     {0x21, 0xDB},  // [ (Left Bracket)
     {0x1E, 0xDD},  // ] (Right Bracket)
     {0x1B, 0xBD},  // - (Minus)

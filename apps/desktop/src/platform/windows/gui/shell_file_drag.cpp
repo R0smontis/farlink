@@ -71,6 +71,7 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT_PTR kExportTimerId = 0x464C4452;  // "FLDR"
 constexpr UINT kDestroyHelperMessage = WM_APP + 0x4C44;
 constexpr UINT kExportPollMs = 10;
+constexpr UINT kMaxDropPaths = 64;
 constexpr wchar_t kHelperClass[] = L"CrossDeskShellFileDropHelper";
 constexpr wchar_t kOleDropTargetProperty[] = L"OleDropTargetInterface";
 constexpr int kMaxElementWalk = 16;
@@ -215,12 +216,12 @@ bool ReadHDropPaths(IDataObject* data, std::vector<std::string>* paths) {
   if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal) {
     const HDROP drop = reinterpret_cast<HDROP>(medium.hGlobal);
     const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-    if (count > 0) {
+    if (count > 0 && count <= kMaxDropPaths) {
       ok = true;
       paths->reserve(count);
       for (UINT index = 0; index < count; ++index) {
         const UINT length = DragQueryFileW(drop, index, nullptr, 0);
-        if (!length) {
+        if (!length || length >= 32767) {
           ok = false;
           break;
         }
@@ -1050,7 +1051,12 @@ class DropState : public std::enable_shared_from_this<DropState> {
     if (!ToViewLogical(view_, point, &x, &y)) return S_OK;
     drag_secondary_ = (keys & MK_RBUTTON) != 0 ||
                       (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    const bool accepted = callbacks->accepts(x, y);
+    bool accepted = false;
+    try {
+      accepted = callbacks->accepts(x, y);
+    } catch (...) {
+      accepted = false;
+    }
     if (shutdown_ || !accepted) return S_OK;
     drop_active_ = true;
     *effect = DROPEFFECT_COPY;
@@ -1074,8 +1080,15 @@ class DropState : public std::enable_shared_from_this<DropState> {
     }
     float x = 0.0f;
     float y = 0.0f;
-    const bool accepted = ToViewLogical(view_, point, &x, &y) &&
-                          callbacks->accepts(x, y) && !shutdown_;
+    bool accepted = ToViewLogical(view_, point, &x, &y);
+    if (accepted) {
+      try {
+        accepted = callbacks->accepts(x, y);
+      } catch (...) {
+        accepted = false;
+      }
+    }
+    accepted = accepted && !shutdown_;
     drop_active_ = accepted;
     if (accepted) *effect = DROPEFFECT_COPY;
     return S_OK;
@@ -1102,9 +1115,15 @@ class DropState : public std::enable_shared_from_this<DropState> {
     float x = 0.0f;
     float y = 0.0f;
     if (!ToViewLogical(view_, point, &x, &y)) return S_OK;
-    if (!callbacks->accepts || !callbacks->accepts(x, y) || shutdown_) {
-      return S_OK;
+    bool accepted = false;
+    if (callbacks->accepts) {
+      try {
+        accepted = callbacks->accepts(x, y);
+      } catch (...) {
+        accepted = false;
+      }
     }
+    if (!accepted || shutdown_) return S_OK;
 
     const bool secondary =
         drag_secondary_ || (keys & MK_RBUTTON) != 0 ||
@@ -1117,12 +1136,14 @@ class DropState : public std::enable_shared_from_this<DropState> {
       if (choice == MenuChoice::Cancel) return S_OK;
       operation = choice == MenuChoice::Move ? Operation::Move : Operation::Copy;
     }
-    if (shutdown_) return S_OK;
-
     // The shell must never delete the source before the remote side confirms
     // the final write, even when the user chose Move.
     *effect = DROPEFFECT_COPY;
-    callbacks->dropped(std::move(paths), x, y, operation);
+    try {
+      callbacks->dropped(std::move(paths), x, y, operation);
+    } catch (...) {
+      LOG_WARN("Windows shell file drag: drop callback failed");
+    }
     return S_OK;
   }
 
@@ -1131,12 +1152,15 @@ class DropState : public std::enable_shared_from_this<DropState> {
     drag_has_files_ = false;
   }
 
- private:
   bool CanChooseMove() {
     auto callbacks = callbacks_;
     if (!callbacks) return false;
     if (!callbacks->can_choose_move) return true;  // embedders/tests without policy
-    return callbacks->can_choose_move();
+    try {
+      return callbacks->can_choose_move();
+    } catch (...) {
+      return false;
+    }
   }
 
   void Tick() {
@@ -1207,7 +1231,10 @@ class DropState : public std::enable_shared_from_this<DropState> {
     bool chinese = false;
     if (callbacks) {
       chinese = callbacks->chinese;
-      can_move = !callbacks->can_choose_move || callbacks->can_choose_move();
+      // Policy callbacks are supplied by the UI layer. Treat a throwing or
+      // unavailable policy as copy-only rather than unwinding the OLE drag
+      // callback on the shell thread.
+      can_move = CanChooseMove();
     }
     if (shutdown_ || generation_ != generation) return;
 

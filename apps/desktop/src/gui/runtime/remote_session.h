@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <string>
 #include <vector>
+#include <openssl/crypto.h>
 
 #include <remote_action.h>
 #include <input_wire.h>
@@ -91,6 +92,7 @@ struct FileTransferState {
 // Runtime state for one connected or connecting remote endpoint. It groups the
 // connection, media, input, window and transfer data that share one lifetime.
 struct RemoteSession {
+  ~RemoteSession() { OPENSSL_cleanse(remote_password_, sizeof(remote_password_)); }
   // Wall membership, stream-window visibility and input ownership are separate.
   std::atomic<bool> wall_managed_{false};
   std::atomic<bool> preview_subscription_supported_{false};
@@ -224,6 +226,11 @@ struct RemoteSession {
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;
+  // Credential rejection is published by transport callbacks and consumed on
+  // the UI thread before session teardown can remove this record.
+  std::atomic<bool> credential_rejected_{false};
+  std::atomic<bool> password_prompt_reset_pending_{false};
+  std::string credential_record_id_;
   char remote_password_[access_password::kMaxLength + 1] = "";
   ConnectionAuthState connection_auth_;
   // Reused across frames by the decode callback thread when a CPU NV12

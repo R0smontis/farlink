@@ -15,7 +15,14 @@ struct RemotePrivacyStatus: Decodable {
 struct RemotePrivacyScreen {
     private(set) var desktopAvailable = true
     private(set) var snapshot: RemotePrivacyStatus?
-    var unlockNotice = false
+    private(set) var unlockNotice = false
+    /// The host-unlock notice is modal: remote input stays blocked until the user
+    /// acknowledges it or the host reports that privacy is locked again.
+    var remoteInputAllowed: Bool { !unlockNotice }
+
+    mutating func acknowledgeUnlockNotice() {
+        unlockNotice = false
+    }
     private(set) var pending = false
     private(set) var requestID: UInt32 = 0
     private var requestRevision: UInt32 = 0

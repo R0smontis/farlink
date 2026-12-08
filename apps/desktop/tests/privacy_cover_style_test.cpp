@@ -21,6 +21,7 @@
 
 #ifdef CROSSDESK_TEST_CONFIG_CENTER
 #include "config_center.h"
+#include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
 #ifdef _WIN32
@@ -40,6 +41,10 @@ using crossdesk::PrivacyCoverStyleFromString;
 using crossdesk::PrivacyCoverStyleToString;
 using crossdesk::PrivacyCoverStyleValid;
 using crossdesk::ResolvePrivacyCoverStyle;
+using crossdesk::PrivacyCoverColorRgb;
+using crossdesk::PrivacyCoverImageDimensionsValid;
+using crossdesk::PrivacyCoverImagePathValid;
+using crossdesk::ParsePrivacyCoverColorRgb;
 
 int failures = 0;
 
@@ -59,6 +64,10 @@ void TestStringRoundTrip() {
          "black parses to kBlack");
   Expect(PrivacyCoverStyleFromString("wallpaper") == PrivacyCoverStyle::kWallpaper,
          "wallpaper parses to kWallpaper");
+  Expect(PrivacyCoverStyleFromString("custom-color") == PrivacyCoverStyle::kCustomColor,
+         "custom-color parses to kCustomColor");
+  Expect(PrivacyCoverStyleFromString("custom-image") == PrivacyCoverStyle::kCustomImage,
+         "custom-image parses to kCustomImage");
   Expect(std::string(PrivacyCoverStyleToString(PrivacyCoverStyle::kBranded)) == "branded",
          "kBranded formats as branded");
   Expect(std::string(PrivacyCoverStyleToString(PrivacyCoverStyle::kBlack)) == "black",
@@ -66,7 +75,8 @@ void TestStringRoundTrip() {
   Expect(std::string(PrivacyCoverStyleToString(PrivacyCoverStyle::kWallpaper)) == "wallpaper",
          "kWallpaper formats as wallpaper");
   for (auto style : {PrivacyCoverStyle::kBranded, PrivacyCoverStyle::kBlack,
-                     PrivacyCoverStyle::kWallpaper}) {
+                     PrivacyCoverStyle::kWallpaper, PrivacyCoverStyle::kCustomColor,
+                     PrivacyCoverStyle::kCustomImage}) {
     Expect(PrivacyCoverStyleFromString(PrivacyCoverStyleToString(style)) == style,
            "every style survives the string round-trip");
   }
@@ -75,10 +85,64 @@ void TestStringRoundTrip() {
   Expect(PrivacyCoverStyleFromString("neon-pink") == PrivacyCoverStyle::kBranded,
          "unknown strings fall back to branded");
   Expect(PrivacyCoverStyleValid(0) && PrivacyCoverStyleValid(1) &&
-             PrivacyCoverStyleValid(2),
-         "0..2 are valid style values");
-  Expect(!PrivacyCoverStyleValid(3) && !PrivacyCoverStyleValid(-1),
+             PrivacyCoverStyleValid(2) && PrivacyCoverStyleValid(3) &&
+             PrivacyCoverStyleValid(4),
+         "0..4 are valid style values");
+  Expect(!PrivacyCoverStyleValid(5) && !PrivacyCoverStyleValid(-1),
          "out-of-range style values are rejected");
+  Expect(ResolvePrivacyCoverStyle(3, true) == PrivacyCoverStyle::kCustomColor &&
+             ResolvePrivacyCoverStyle(4, true) == PrivacyCoverStyle::kCustomImage,
+         "explicit custom styles override a stale legacy black flag");
+  Expect(MigratePrivacyCoverStyle("custom-color", false) ==
+             PrivacyCoverStyle::kCustomColor &&
+             MigratePrivacyCoverStyle("custom-image", false) ==
+             PrivacyCoverStyle::kCustomImage,
+         "custom cover styles migrate from persisted profile strings");
+}
+
+void TestLocalCoverPayloadValidation() {
+  Expect(PrivacyCoverImagePathValid("/tmp/privacy cover.png"),
+         "local image paths may contain spaces");
+  Expect(PrivacyCoverImagePathValid("/tmp/隐私屏幕.png"),
+         "valid UTF-8 local image paths are accepted");
+  Expect(PrivacyCoverImagePathValid("/tmp/dir://privacy.png"),
+         "URI-like text within a local path does not make it a remote URI");
+  Expect(!PrivacyCoverImagePathValid(""), "empty image paths are rejected");
+  Expect(!PrivacyCoverImagePathValid("file:///tmp/privacy.png"),
+         "image URIs are rejected in favor of local paths");
+  Expect(!PrivacyCoverImagePathValid("https://example.invalid/privacy.png"),
+         "network image URLs are rejected");
+  Expect(!PrivacyCoverImagePathValid(std::string("/tmp/a\0b.png", 12)),
+         "embedded NUL is rejected");
+  Expect(!PrivacyCoverImagePathValid("/tmp/a\nb.png"),
+         "control characters are rejected");
+  Expect(!PrivacyCoverImagePathValid(std::string("/tmp/\xff.png", 10)),
+         "invalid UTF-8 paths are rejected");
+  Expect(PrivacyCoverImagePathValid(std::string(2047, 'x')),
+         "paths fitting Windows' 2048-wide-character IPC field are accepted");
+  Expect(!PrivacyCoverImagePathValid(std::string(2048, 'x')),
+         "paths too long for the Windows IPC field are rejected");
+  std::string supplementary_path;
+  for (int i = 0; i < 1024; ++i) supplementary_path += "\xf0\x9f\x98\x80";
+  Expect(!PrivacyCoverImagePathValid(supplementary_path),
+         "UTF-16 surrogate pairs count against the Windows path capacity");
+  Expect(!PrivacyCoverImagePathValid(std::string(32 * 1024 + 1, 'x')),
+         "oversized image paths are rejected");
+  Expect(PrivacyCoverColorRgb(0xff123456u) == 0x00123456u,
+         "custom RGB color discards unrelated high bits");
+  Expect(ParsePrivacyCoverColorRgb("1a2B3c") == 0x001a2b3cu,
+         "six-digit RGB accepts mixed-case hexadecimal input");
+  Expect(!ParsePrivacyCoverColorRgb("12345") &&
+             !ParsePrivacyCoverColorRgb("1234567") &&
+             !ParsePrivacyCoverColorRgb("12G456") &&
+             !ParsePrivacyCoverColorRgb("#123456"),
+         "RGB input rejects wrong lengths and non-hex characters");
+  Expect(PrivacyCoverImageDimensionsValid(3840, 2160),
+         "ordinary desktop image dimensions are accepted");
+  Expect(!PrivacyCoverImageDimensionsValid(0, 100) &&
+             !PrivacyCoverImageDimensionsValid(32769, 10) &&
+             !PrivacyCoverImageDimensionsValid(8193, 8193),
+         "empty, over-dimension and over-budget images are rejected");
 }
 
 void TestLegacyMigration() {
@@ -298,6 +362,52 @@ void TestConfigPersistence(const std::string& config) {
     Expect(reader.GetPrivacyCoverStyle() == static_cast<int>(PrivacyCoverStyle::kBlack),
            "unknown style string must not clobber the migrated black default");
   }
+  // Local image and color choices round-trip through config.ini but remain
+  // absent from portable preferences.
+  fs::remove(config);
+  const std::string image_path = "/tmp/privacy cover-隐私屏.png";
+  {
+    ConfigCenter writer(config);
+    Expect(writer.SetPrivacyCoverImagePath(image_path) == 0,
+           "valid local image path is saved");
+    Expect(writer.SetPrivacyCoverColorRgb(0x001a2b3cu) == 0,
+           "24-bit RGB color is saved");
+    Expect(writer.SetPrivacyCoverStyle(static_cast<int>(PrivacyCoverStyle::kCustomImage)) == 0,
+           "custom image style requires and accepts a local path");
+    Expect(writer.SetPrivacyCoverColorRgb(0x01000000u) != 0,
+           "RGB values outside 0xRRGGBB are rejected");
+    Expect(writer.SetPrivacyCoverImagePath("https://example.invalid/image.png") != 0,
+           "remote image URLs are rejected by ConfigCenter");
+    Expect(writer.SetPrivacyCoverImagePath(std::string(2048, 'x')) != 0,
+           "image paths too long for the Windows IPC field are rejected");
+
+    std::string portable;
+    std::string error;
+    Expect(writer.ExportPortablePreferences(portable, error),
+           "portable preferences export succeeds with a local custom cover");
+    const auto document = nlohmann::json::parse(portable, nullptr, false);
+    Expect(!document.is_discarded() && document.contains("preferences"),
+           "portable export remains valid JSON");
+    if (!document.is_discarded() && document.contains("preferences")) {
+      const auto& preferences = document["preferences"];
+      Expect(preferences["privacy_cover_style"] ==
+                 static_cast<int>(PrivacyCoverStyle::kBranded),
+             "custom styles are not exported as portable cover choices");
+      Expect(!preferences.contains("privacy_cover_color_rgb") &&
+                 !preferences.contains("privacy_cover_image_path"),
+             "local cover color and path are excluded from portable settings");
+    }
+  }
+  {
+    ConfigCenter reader(config);
+    Expect(reader.GetPrivacyCoverColorRgb() == 0x001a2b3cu,
+           "custom RGB color survives a ConfigCenter reload");
+    Expect(reader.GetPrivacyCoverImagePath() == image_path,
+           "local UTF-8 image path survives a ConfigCenter reload");
+    Expect(reader.GetPrivacyCoverStyle() ==
+               static_cast<int>(PrivacyCoverStyle::kCustomImage),
+           "custom image style survives a ConfigCenter reload");
+  }
 }
 #endif  // CROSSDESK_TEST_CONFIG_CENTER
 
@@ -307,6 +417,7 @@ int main() {
   TestStringRoundTrip();
   TestLegacyMigration();
   TestAspectFill();
+  TestLocalCoverPayloadValidation();
 
 #ifdef CROSSDESK_TEST_CONFIG_CENTER
   namespace fs = std::filesystem;

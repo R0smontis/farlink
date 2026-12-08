@@ -104,11 +104,26 @@ void GuiRuntime::RefreshMacPermissionStatus(bool force) {
   const bool old_screen_recording_granted =
       mac_screen_recording_permission_granted_;
   const bool old_accessibility_granted = mac_accessibility_permission_granted_;
+  const bool had_permission_status = mac_permission_status_initialized_;
 
   mac_screen_recording_permission_granted_ = CheckScreenRecordingPermission();
   mac_accessibility_permission_granted_ = CheckAccessibilityPermission();
   mac_permission_last_check_tick_ = now;
   mac_permission_status_initialized_ = true;
+
+  const bool permission_revoked = had_permission_status &&
+      ((old_screen_recording_granted &&
+        !mac_screen_recording_permission_granted_) ||
+       (old_accessibility_granted &&
+        !mac_accessibility_permission_granted_));
+  if (permission_revoked) {
+    mac_permission_dialog_dismissed_ = false;
+    mac_permission_dialog_requested_ = false;
+  } else if (mac_screen_recording_permission_granted_ &&
+             mac_accessibility_permission_granted_) {
+    mac_permission_dialog_requested_ = false;
+    show_request_permission_window_ = false;
+  }
 
   if (old_screen_recording_granted !=
           mac_screen_recording_permission_granted_ ||

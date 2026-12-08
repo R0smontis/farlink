@@ -54,11 +54,11 @@ inline bool NormalizeCursorPosition(
   if (display_id < 0) return false;
 
   const auto& display = displays[display_id];
-  // Screen coordinates describe a continuous rectangle with an exclusive
-  // right/bottom edge. Use its full extent so feedback is the exact inverse of
-  // normalized input instead of accumulating a one-pixel edge convention.
-  const double horizontal_extent = std::max(display.width, 1);
-  const double vertical_extent = std::max(display.height, 1);
+  // Screen coordinates are integer physical pixels. Use the same inclusive
+  // endpoint convention as BuildAbsoluteMousePosition so a host sample and
+  // the next absolute hand-off do not move the pointer back one pixel.
+  const double horizontal_extent = std::max(display.width - 1, 1);
+  const double vertical_extent = std::max(display.height - 1, 1);
   state->position_valid = true;
   state->x = static_cast<float>(std::clamp(
       (screen_x - display.left) / horizontal_extent, 0.0, 1.0));

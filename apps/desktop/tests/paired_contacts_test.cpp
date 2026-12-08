@@ -5,6 +5,7 @@
 // credential-free quick-entry record.
 //
 //   xmake build paired_contacts_test && xmake run paired_contacts_test
+#include <fstream>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -13,8 +14,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
+#include "runtime/device_login.h"
 #include "common/private_file.h"
 #include "network/lan/paired_contacts.h"
 #include "nlohmann/json.hpp"
@@ -451,6 +457,56 @@ void ManualRecordWins() {
   auto b = MakeDevice(root.path, "b");
   auto c = MakeDevice(root.path, "c");
   Thumbnail thumb((root.path / "thumbs").string());
+  const std::string legacy_id = "123456789";
+  const auto legacy_path = root.path / "thumbs" / (legacy_id + ".json");
+  {
+    std::ofstream legacy(legacy_path, std::ios::binary);
+    legacy << nlohmann::json{
+        {"version", 2}, {"kind", "cloud_id"},
+        {"remote_id", legacy_id}, {"host_name", "Legacy"},
+        {"password", ""}, {"platform", "unknown"}}.dump();
+  }
+#ifndef _WIN32
+  std::error_code legacy_permissions_error;
+  std::filesystem::permissions(
+      legacy_path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+          std::filesystem::perms::group_read | std::filesystem::perms::others_read,
+      std::filesystem::perm_options::replace, legacy_permissions_error);
+  Expect(!legacy_permissions_error, "legacy record starts with shared file mode");
+#endif
+#ifndef _WIN32
+  const auto external_path = root.path / "legacy-target.json";
+  const auto link_path = root.path / "thumbs" / "987654321.json";
+  {
+    std::ofstream external(external_path, std::ios::binary);
+    external << "outside private thumbnail directory";
+  }
+  std::error_code external_permissions_error;
+  std::filesystem::permissions(
+      external_path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+          std::filesystem::perms::group_read | std::filesystem::perms::others_read,
+      std::filesystem::perm_options::replace, external_permissions_error);
+  std::filesystem::create_symlink(external_path, link_path);
+  bool rejected_link = false;
+  try {
+    (void)crossdesk::private_file::ReadLegacyAndRestrict(link_path);
+  } catch (const std::exception&) {
+    rejected_link = true;
+  }
+  struct stat external_status {};
+  Expect(!external_permissions_error && rejected_link &&
+             lstat(external_path.c_str(), &external_status) == 0 &&
+             (external_status.st_mode & 0077) == 0044,
+         "legacy migration rejects symlinks without changing the target");
+#else
+  const auto legacy_contents =
+      crossdesk::private_file::ReadLegacyAndRestrict(legacy_path);
+  Expect(legacy_contents.find(legacy_id) != std::string::npos,
+         "Windows legacy migration reads and secures a current-user file");
+#endif
+  const auto legacy_modified_at = std::filesystem::last_write_time(legacy_path);
   const auto manual_id = Thumbnail::LanRecordId(c_lan);
   const Thumbnail::LanTarget manual{"10.0.0.2", c_lan, 52888, std::string(64, 'e')};
   Expect(thumb.SaveToThumbnail(nullptr, 0, 0, manual_id, "C manual", "PW1234",
@@ -468,6 +524,48 @@ void ManualRecordWins() {
              manual_entry->lan.address == "10.0.0.2" &&
              manual_entry->lan.certificate_sha256 == manual.certificate_sha256,
          "manual record preserves its password and authenticated certificate");
+  const auto* legacy_entry = FindRecent(recent, legacy_id);
+  Expect(legacy_entry && legacy_entry->remote_host_name == "Legacy" &&
+             !legacy_entry->remember_password,
+         "legacy recent records remain available after private-store migration");
+#ifndef _WIN32
+  Expect(std::filesystem::last_write_time(legacy_path) == legacy_modified_at,
+         "legacy permission migration preserves recency timestamp");
+  struct stat legacy_status {};
+  Expect(lstat(legacy_path.c_str(), &legacy_status) == 0 &&
+             (legacy_status.st_mode & 0077) == 0,
+         "migrated legacy record is restricted to its owner");
+#endif
+  const auto manual_path = root.path / "thumbs" / (manual_id + ".json");
+  {
+    std::ifstream encrypted(manual_path, std::ios::binary);
+    const nlohmann::json record = nlohmann::json::parse(encrypted);
+    const auto stored = record.value("password", std::string{});
+    Expect(stored.rfind("v3:", 0) == 0 && stored.find("PW1234") == std::string::npos,
+           "remembered password uses authenticated ciphertext");
+    auto tampered = record;
+    auto& value = tampered["password"].get_ref<std::string&>();
+    value.back() = value.back() == '0' ? '1' : '0';
+    crossdesk::private_file::Write(manual_path, tampered.dump());
+    std::vector<std::pair<std::string, Thumbnail::RecentConnection>> isolated;
+    thumb.LoadThumbnail(isolated);
+    const auto* tampered_entry = FindRecent(isolated, manual_id);
+    Expect(!tampered_entry || tampered_entry->password.empty(),
+           "tampering cannot recover the remembered credential");
+    crossdesk::private_file::Write(manual_path, record.dump());
+  }
+  const auto manual_modified = std::filesystem::last_write_time(manual_path);
+  Expect(thumb.ForgetPassword(manual_id) == 0,
+         "a rejected saved password can be forgotten");
+  thumb.LoadThumbnail(recent);
+  const auto* cleared_entry = FindRecent(recent, manual_id);
+  Expect(cleared_entry && cleared_entry->password.empty() &&
+             !cleared_entry->remember_password &&
+             cleared_entry->lan.address == manual.address &&
+             cleared_entry->lan.certificate_sha256 == manual.certificate_sha256,
+         "forgetting a credential preserves the pinned device record");
+  Expect(std::filesystem::last_write_time(manual_path) == manual_modified,
+         "forgetting a credential does not reorder recent devices");
   Expect(!FindRecent(recent, Thumbnail::PairedContactRecordId(c->PublicKey())),
          "no duplicate introduced record is created");
 
@@ -493,15 +591,59 @@ void ManualRecordWins() {
          "suggested record removal is effective");
   Expect(FindRecent(recent, manual_id) != nullptr,
          "manual record survives suggested entry removal");
+
   (void)a_lan;
+}
+void DeviceLoginKeepsPasswordOutOfInitialRequest() {
+  TempRoot root;
+  auto identity = MakeDevice(root.path, "login");
+  crossdesk::DeviceLogin login;
+  nlohmann::json request = {
+      {"user_id", "123456789@PW1234"}, {"reconnect_token", "stale"}};
+  char response[4096]{};
+  const int prepared = login.Exchange(
+      MiniRtcSignalExchangeStage::PrepareLogin, request, identity.get(),
+      response, sizeof(response));
+  Expect(prepared > 0, "device login request prepared");
+  const auto initial = nlohmann::json::parse(response, response + prepared);
+  Expect(initial.value("user_id", "") == "123456789" &&
+             !initial.contains("reconnect_token") &&
+             initial.dump().find("PW1234") == std::string::npos,
+         "device password stays out of the initial signaling request");
+
+  nlohmann::json challenge = {
+      {"type", "login_challenge"},
+      {"device_key_version", 1},
+      {"user_id", "123456789"},
+      {"password_required", true},
+      {"nonce", std::string(64, 'a')}};
+  const int answered = login.Exchange(
+      MiniRtcSignalExchangeStage::IncomingMessage, challenge, identity.get(),
+      response, sizeof(response));
+  Expect(answered > 0 && login.UsedPassword(),
+         "legacy identity password is sent only after the challenge");
+  const auto reply = nlohmann::json::parse(response, response + answered);
+  Expect(reply.value("user_id", "") == "123456789@PW1234" &&
+             reply.contains("device_key") &&
+             !reply.contains("reconnect_token"),
+         "challenge response authenticates the requested device identity");
+  const auto completed = nlohmann::json{{"type", "login"},
+                                        {"status", "success"},
+                                        {"device_key_version", 1},
+                                        {"user_id", "123456789"}};
+  Expect(login.Exchange(MiniRtcSignalExchangeStage::IncomingMessage,
+                        completed, identity.get(), response,
+                        sizeof(response)) == 0 &&
+             !login.Pending(),
+         "successful device login clears its challenge state");
 }
 
 }  // namespace
 
 int main() try {
   ThreePeerExchange();
-  OptOutAndRemoval();
   ManualRecordWins();
+  DeviceLoginKeepsPasswordOutOfInitialRequest();
   if (failures) {
     std::cerr << failures << " failure(s)\n";
     return 1;

@@ -66,6 +66,11 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   stream->on_switch_display([&](int index) { selected_display = index; });
   std::string shortcut;
   stream->on_send_shortcut([&](slint::SharedString text) { shortcut = text; });
+  bool swap_enabled = false;
+  stream->on_choose_keyboard_ctrl_cmd_swap([&](bool enabled) {
+    swap_enabled = enabled;
+    stream->set_keyboard_ctrl_cmd_swap(enabled);
+  });
   int video_changes = 0;
   stream->on_change_video_settings([&](int quality, int rate, int policy) {
     stream->set_video_quality_index(quality);
@@ -95,6 +100,13 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     screen.Click(840, top + 79, 4);
     if (!Check(selected_display == 1 && !stream->get_control_center_open(),
                "Display selection must survive live refresh and close the menu")) return false;
+    open_menu(203);
+    screen.Click(770, top + 273, 4);
+    if (!Check(swap_enabled == (repeat == 0) && stream->get_control_center_open(),
+               "Ctrl/Command mapping preference must toggle without closing the menu")) return false;
+    screen.Click(770, top + 301, 4);
+    if (!Check(shortcut == "Ctrl+Alt+Del" && !stream->get_control_center_open(),
+               "Ctrl+Alt+Del must dispatch and close the menu")) return false;
     open_menu(203);
     screen.Click(770, top + 329, 4);
     if (!Check(shortcut == "Win+L" && !stream->get_control_center_open(),

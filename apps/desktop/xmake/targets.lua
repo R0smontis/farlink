@@ -635,10 +635,12 @@ function setup_targets()
         add_defines("FMT_CONSTEVAL=")
         add_deps("thumbnail")
         add_packages("nlohmann_json", "openssl3", "libyuv")
-        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "apps/desktop/src/common", "libs/wire/include")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "apps/desktop/src/common",
+            "deps/submodules/minirtc/src/api", "libs/wire/include")
         add_files("apps/desktop/tests/paired_contacts_test.cpp", "apps/desktop/src/network/lan/paired_contacts.cpp",
             "apps/desktop/src/network/lan/wake_on_lan.cpp", "apps/desktop/src/gui/runtime/trusted_devices.cpp",
-            "apps/desktop/src/gui/runtime/device_identity_store.cpp")
+            "apps/desktop/src/gui/runtime/device_identity_store.cpp",
+            "apps/desktop/src/gui/runtime/device_login.cpp")
         if is_os("windows") then
             add_syslinks("Advapi32", "Ws2_32", "Iphlpapi")
         end
@@ -1312,7 +1314,7 @@ function setup_targets()
             add_files("apps/desktop/src/platform/windows/privacy/band_module/privacy_cover_renderer.cpp")
             add_files("apps/desktop/resources/windows/farlink_privacy_window.rc",
                 {defines = windows_resource_defines})
-            add_syslinks("user32", "gdi32", "dwmapi")
+            add_syslinks("user32", "gdi32", "dwmapi", "ole32", "windowscodecs")
 
         target("farlink_privacy_cursor_helper")
             set_kind("binary")
@@ -1434,7 +1436,7 @@ function setup_targets()
     target("thumbnail")
         set_kind("object")
         add_packages("libyuv", "openssl3", "nlohmann_json")
-        add_deps("rd_log", "desktop_common")
+        add_deps("rd_log", "desktop_common", "private_file")
         add_files("apps/desktop/src/thumbnail/*.cpp")
         -- thumbnail.cpp persists/validates wake_mac_address through
         -- network/lan/wake_on_lan.h (W4A); implementation links via the main

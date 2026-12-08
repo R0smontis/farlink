@@ -67,6 +67,35 @@ enum PrivacyTests {
                    "Relaunch after withdrawal must show the policy")
             relaunched.setNetworkConsent(true)
             expect(!relaunched.savesThumbnails, "Re-consent must not re-enable screenshots")
+        } else if test == "input_gate" {
+            func status(revision: UInt32, localUnlockRevision: UInt32,
+                        state: Int, overlayActive: Bool) -> Data {
+                Data("""
+                {"type":10,"privacy_status":{"state":\(state),"supported":true,"input_block_supported":true,"overlay_active":\(overlayActive),"input_blocked":false,"remote_paused":false,"revision":\(revision),"reason":"","local_unlock_revision":\(localUnlockRevision)}}
+                """.utf8)
+            }
+            var privacy = RemotePrivacyScreen()
+            expect(privacy.remoteInputAllowed,
+                   "Remote input is allowed before a local emergency unlock")
+            privacy.receive(status(revision: 1, localUnlockRevision: 0,
+                                   state: 1, overlayActive: false), at: 1)
+            privacy.receive(status(revision: 2, localUnlockRevision: 1,
+                                   state: 1, overlayActive: false), at: 2)
+            expect(privacy.unlockNotice,
+                   "A local emergency unlock must show the host-unlock notice")
+            expect(!privacy.remoteInputAllowed,
+                   "A local emergency unlock must block remote input")
+            privacy.acknowledgeUnlockNotice()
+            expect(!privacy.unlockNotice && privacy.remoteInputAllowed,
+                   "Acknowledging the notice resumes control, matching desktop")
+            privacy.receive(status(revision: 3, localUnlockRevision: 2,
+                                   state: 1, overlayActive: false), at: 3)
+            expect(!privacy.remoteInputAllowed,
+                   "A later emergency unlock blocks remote input again")
+            privacy.receive(status(revision: 4, localUnlockRevision: 2,
+                                   state: 3, overlayActive: true), at: 4)
+            expect(privacy.remoteInputAllowed,
+                   "A host relock clears the notice and restores remote input")
         } else if test == "notice_lifecycle" {
             var notice = PrivacyNoticeState(hasNetworkConsent: false)
             expect(notice.isVisible, "No consent must prompt on cold launch")
@@ -104,7 +133,8 @@ enum PrivacyTests {
                 wait(finishCapture)
                 return Data("sensitive frame".utf8)
             }) { fileName in
-                expect(fileName == "remote.jpg", "Capture must exercise the real write path")
+                expect(fileName == nil,
+                       "Cleared or removed captures must not report a saved file")
             }
             wait(started)
             if test == "clear" {
@@ -144,7 +174,8 @@ enum PrivacyTests {
         subprocess.run([
             "xcrun", "swiftc", "-swift-version", "5",
             str(source / "PrivacyPreferences.swift"),
-            str(source / "ThumbnailFileStore.swift"), str(harness),
+            str(source / "ThumbnailFileStore.swift"),
+            str(source / "RemotePrivacyScreen.swift"), str(harness),
             "-o", str(cls.binary),
         ], check=True, capture_output=True, text=True)
 
@@ -161,6 +192,8 @@ enum PrivacyTests {
 
     def test_notice_on_each_unconsented_visit(self):
         self.run_case("notice_lifecycle")
+    def test_remote_input_is_gated_by_emergency_unlock(self):
+        self.run_case("input_gate")
 
     def test_clear_wins_over_in_flight_capture(self):
         self.run_case("clear")

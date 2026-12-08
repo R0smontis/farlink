@@ -66,6 +66,8 @@ class Thumbnail {
                       HostPlatform platform = HostPlatform::Unknown,
                       const LanTarget* lan = nullptr,
                       std::string_view wake_mac_address = {});
+  // Forget only the saved credential while preserving device metadata and recency.
+  int ForgetPassword(const std::string& remote_id);
 
   // Create or refresh a credential-free quick-connect entry for an introduced
   // identity. Returns 1 when written, 0 when an existing manual record for the
@@ -118,8 +120,6 @@ class Thumbnail {
   std::vector<std::filesystem::path> FindThumbnailPath(
       const std::filesystem::path& directory);
 
-  std::string AES_encrypt(const std::string& plaintext, unsigned char* key,
-                          unsigned char* iv);
 
   static std::string AES_decrypt(const std::string& ciphertext,
                                  const unsigned char* key, const unsigned char* iv);
@@ -131,8 +131,6 @@ class Thumbnail {
 
   unsigned char aes128_key_[16];
   unsigned char aes128_iv_[16];
-  unsigned char ciphertext_[64];
-  unsigned char decryptedtext_[64];
 };
 }  // namespace crossdesk
 #endif

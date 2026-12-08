@@ -130,9 +130,13 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   }
 
   const DisplayInfo& display_info = display_info_list_[display_index];
-  if (display_info.width <= 0 || display_info.height <= 0) {
+  const double display_width =
+      static_cast<double>(display_info.right) - display_info.left;
+  const double display_height =
+      static_cast<double>(display_info.bottom) - display_info.top;
+  if (display_width <= 0 || display_height <= 0) {
     LOG_WARN("Mouse command skipped, invalid display geometry: {}x{}",
-             display_info.width, display_info.height);
+             display_width, display_height);
     return -1;
   }
 
@@ -165,17 +169,18 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         static_cast<double>(display_info.top),
         static_cast<double>(display_info.right),
         static_cast<double>(display_info.bottom)};
-    // Wire deltas are fractions of this display's width/height — the same
-    // resolution-independent unit the absolute path uses — so injection
-    // multiplies by the display size in points. Nothing here depends on the
-    // encoded stream's pixel dimensions: resolution adaptation can resize
-    // the video mid-session and sensitivity does not move. The conversion
-    // runs before the accumulator, which keeps sub-point remainders
-    // lossless across events.
+    // Wire deltas are fractions of this display's inclusive point extent —
+    // the same resolution-independent unit the absolute path uses. The
+    // final legal point is one point before Core Graphics' exclusive
+    // right/bottom edge, so use width - 1 and height - 1 here as well.
+    // Nothing depends on encoded stream pixels: resolution adaptation can
+    // resize the video mid-session without changing input sensitivity.
     const double width_pt =
-        static_cast<double>(display_info.right) - display_info.left;
+        InclusiveDisplayExtent(static_cast<double>(display_info.left),
+                               static_cast<double>(display_info.right));
     const double height_pt =
-        static_cast<double>(display_info.bottom) - display_info.top;
+        InclusiveDisplayExtent(static_cast<double>(display_info.top),
+                               static_cast<double>(display_info.bottom));
     const auto motion = relative_motion_.Update(
         remote_action.m.dx * width_pt, remote_action.m.dy * height_pt,
         base_x, base_y, bounds);
@@ -223,20 +228,16 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       std::clamp(static_cast<double>(remote_action.m.x), 0.0, 1.0);
   const double normalized_y =
       std::clamp(static_cast<double>(remote_action.m.y), 0.0, 1.0);
-  // Keep the coordinate continuous until it reaches Core Graphics. This
-  // avoids turning a one-pixel rounding error into a visible offset when the
-  // client zooms the remote image. The upper bound remains just inside the
-  // display because CG display rectangles use an exclusive right/bottom edge.
-  const double max_x = std::nextafter(static_cast<double>(display_info.right),
-                                      static_cast<double>(display_info.left));
-  const double max_y = std::nextafter(static_cast<double>(display_info.bottom),
-                                      static_cast<double>(display_info.top));
-  const double mouse_pos_x = std::clamp(
-      display_info.left + normalized_x * display_info.width,
-      static_cast<double>(display_info.left), max_x);
-  const double mouse_pos_y = std::clamp(
-      display_info.top + normalized_y * display_info.height,
-      static_cast<double>(display_info.top), max_y);
+  // Core Graphics bounds are global point rectangles with exclusive
+  // right/bottom edges. Map wire [0,1] to the last legal point (width - 1 /
+  // height - 1), retaining the selected display's global origin. This is
+  // independent of ScreenCaptureKit and encoded raster dimensions.
+  const double mouse_pos_x = MapNormalizedDisplayPoint(
+      normalized_x, static_cast<double>(display_info.left),
+      static_cast<double>(display_info.right));
+  const double mouse_pos_y = MapNormalizedDisplayPoint(
+      normalized_y, static_cast<double>(display_info.top),
+      static_cast<double>(display_info.bottom));
   CGPoint mouse_point = CGPointMake(mouse_pos_x, mouse_pos_y);
   double effective_pos_x = mouse_pos_x;
   double effective_pos_y = mouse_pos_y;

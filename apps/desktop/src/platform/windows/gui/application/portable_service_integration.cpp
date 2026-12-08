@@ -105,21 +105,26 @@ void GuiApplication::CheckPortableWindowsService() {
       &error);
   portable_service_installed_ = registration == ServiceRegistrationState::current;
   portable_service_needs_repair_ =
-      registration == ServiceRegistrationState::repair_required ||
+      registration == ServiceRegistrationState::repair_required;
+  portable_service_query_failed_ =
       registration == ServiceRegistrationState::query_failed;
-  if (registration == ServiceRegistrationState::query_failed) {
+  if (portable_service_query_failed_) {
     LOG_WARN("Could not validate portable service registration, error={}", error);
-  }
-  // Suppressing an optional first-install prompt must never hide a broken
-  // registration left behind by a portable upgrade.
-  if (portable_service_installed_ ||
-      (!portable_service_needs_repair_ && portable_service_prompt_suppressed_)) {
+    portable_service_install_state_.store(PortableServiceInstallState::idle,
+                                          std::memory_order_relaxed);
+    show_portable_service_install_window_ = false;
     return;
   }
+  // A query failure is an unknown state, not evidence of a missing or broken
+  // service. Keep the install UI closed until a later explicit settings check.
+  if (portable_service_installed_ ||
+      (!portable_service_needs_repair_ && portable_service_prompt_suppressed_))
+    return;
 
   portable_service_install_state_.store(PortableServiceInstallState::idle,
                                         std::memory_order_relaxed);
   show_portable_service_install_window_ = true;
+
   if (portable_service_needs_repair_) {
     portable_service_do_not_remind_ = false;
     ShowMainWindow();

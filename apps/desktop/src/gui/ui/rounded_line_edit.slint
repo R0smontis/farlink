@@ -10,6 +10,7 @@ export component RoundedLineEdit inherits Rectangle {
     in property <string> placeholder-text;
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
+    accessible-role: AccessibleRole.text;
     in property <length> font-size: 12px;
     in property <color> normal-outline-color: UiSurface.edge;
     in property <float> tint-opacity: 1;
@@ -29,6 +30,7 @@ export component RoundedLineEdit inherits Rectangle {
         placeholder-text: root.placeholder-text;
         input-type: root.input-type;
         enabled: root.enabled;
+        accessible-label: root.accessible-label;
         font-size: root.font-size;
         accepted => { root.accepted(); }
         edited => { root.edited(); }

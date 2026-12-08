@@ -99,6 +99,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::vector<std::string> ConnectedControllers();
   std::unique_ptr<lan::SessionManager> lan_;
   std::string lan_error_;
+  bool lan_password_rejected_ = false;
   std::shared_ptr<lan::Session> lan_connecting_;
   // One-shot flag armed by the --view-only launch option. The first LAN
   // connection created through ConnectLan consumes it and starts with input
@@ -134,6 +135,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   int ForceSignalReconnect();
 
   void HandleRecentConnections();
+  void HandleRejectedCredentials();
   void UpdateLanPresenceTargets();
   void HandleConnectionStatusChange();
   void HandlePendingRejoins();

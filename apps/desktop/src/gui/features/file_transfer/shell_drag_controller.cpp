@@ -643,14 +643,6 @@ struct Controller::Impl {
           ++it;
         }
       }
-      for (auto it = tombstones.begin(); it != tombstones.end();) {
-        if (it->first.handler == handler &&
-            (remote.empty() || it->first.remote == remote)) {
-          it = tombstones.erase(it);
-        } else {
-          ++it;
-        }
-      }
     }
     for (const auto& gesture : cancelled) {
       CancelSessions(gesture);
@@ -1230,19 +1222,28 @@ struct Controller::Impl {
       EraseGesture(gesture, true, false);
       return;
     }
+    fs::path staging;
+    if (!CreateStagingDirectory(gesture->id, &staging)) {
+      ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
+                           "staging_unavailable");
+      EraseGesture(gesture, true, false);
+      return;
+    }
     auto receiver = MakeReceiver(gesture);
     if (!receiver) {
+      RemoveDirectory(staging);
       ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
                            "busy");
       EraseGesture(gesture, true, false);
       return;
     }
-    receiver->SetDirectory(destination);
+    receiver->SetDirectory(staging);
     std::vector<uint32_t> ids;
     for (const auto& file : gesture->files) ids.push_back(file.id);
     for (const auto id : ids) {
-      if (!receiver->ReserveDirectory(id, destination)) {
+      if (!receiver->ReserveDirectory(id, staging)) {
         receiver->Cancel();
+        RemoveDirectory(staging);
         ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
                              "destination_unavailable");
         EraseGesture(gesture, true, false);
@@ -1250,27 +1251,45 @@ struct Controller::Impl {
       }
     }
     bool aborted = false;
+    bool inactive = false;
     {
       std::lock_guard lock(mutex);
-      if (!ActiveLocked(gesture) || gesture->cancelled) return;
-      gesture->receiver = std::move(receiver);
-      gesture->destination = destination;
-      gesture->pending_receive.clear();
-      for (const auto id : ids) {
-        if (incoming_routes.count(
-                HostKey{gesture->handler, gesture->remote, id})) {
-          aborted = true;
-          break;
-        }
-        gesture->pending_receive.insert(id);
-        RegisterRouteLocked(gesture, true, id);
+      if (!ActiveLocked(gesture) || gesture->cancelled) {
+        inactive = true;
+      } else {
+        gesture->receiver = std::move(receiver);
+        gesture->staging = staging;
+        gesture->destination = destination;
+        gesture->pending_receive.clear();
       }
-      if (!aborted) gesture->reply_sent = true;
+    }
+    if (inactive) {
+      receiver->Cancel();
+      RemoveDirectory(staging);
+      return;
+    }
+    {
+      std::lock_guard lock(mutex);
+      if (!ActiveLocked(gesture) || gesture->cancelled) {
+        aborted = true;
+      }
+      if (!aborted) {
+        for (const auto id : ids) {
+          if (incoming_routes.count(
+                  HostKey{gesture->handler, gesture->remote, id})) {
+            aborted = true;
+            break;
+          }
+          gesture->pending_receive.insert(id);
+          RegisterRouteLocked(gesture, true, id);
+        }
+        if (!aborted) gesture->reply_sent = true;
+      }
     }
     if (aborted) {
       ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
                            "busy");
-      EraseGesture(gesture, true, false);
+      EraseGesture(gesture, true, true);
       return;
     }
     Message reply;
@@ -1278,7 +1297,7 @@ struct Controller::Impl {
     reply.id = gesture->id;
     reply.ok = true;
     if (!SendControl(gesture->handler, gesture->remote, reply)) {
-      EraseGesture(gesture, true, false);
+      EraseGesture(gesture, true, true);
     }
   }
 
@@ -1732,7 +1751,10 @@ struct Controller::Impl {
             error = "missing_received_file";
             break;
           }
-          staged.push_back({found->second, file.name});
+          // Session::SafeName may normalize names for a different platform
+          // (for example Windows-invalid punctuation). Publish the actual
+          // received basename rather than reintroducing the wire spelling.
+          staged.push_back({found->second, ""});
         }
       }
       gesture->finalize_running = true;
@@ -1825,12 +1847,39 @@ struct Controller::Impl {
   void FinishHostImport(const std::shared_ptr<Gesture>& gesture) {
     bool ok = false;
     std::string error;
+    fs::path destination;
+    std::vector<StagedFile> staged;
     {
       std::lock_guard lock(mutex);
       if (!ActiveLocked(gesture) || gesture->result_sent) return;
       ok = !gesture->failed && gesture->pending_receive.empty();
       error = gesture->error;
+      destination = gesture->destination;
+      if (ok && (gesture->files.size() != gesture->published.size() ||
+                 destination.empty())) {
+        ok = false;
+        error = "missing_received_file";
+      }
+      if (ok) {
+        staged.reserve(gesture->files.size());
+        for (const auto& file : gesture->files) {
+          const auto found = gesture->published.find(file.id);
+          if (found == gesture->published.end()) {
+            ok = false;
+            error = "missing_received_file";
+            break;
+          }
+          staged.push_back({found->second, ""});
+        }
+      }
       gesture->result_sent = true;
+    }
+    if (ok) {
+      const auto placement = PlaceStagedFiles(staged, destination);
+      if (!placement.ok) {
+        ok = false;
+        error = placement.error.empty() ? "destination_failed" : placement.error;
+      }
     }
     Message result;
     result.kind = MessageKind::kDropResult;
@@ -1839,7 +1888,7 @@ struct Controller::Impl {
     if (!ok) result.error = error.empty() ? "receive_failed" : error;
     SendControl(gesture->handler, gesture->remote, result);
     CancelReceiver(gesture);
-    EraseGesture(gesture, true, false);
+    EraseGesture(gesture, true, true);
   }
 
   // ---- state helpers ------------------------------------------------------
@@ -2042,10 +2091,11 @@ struct Controller::Impl {
     }
     for (const auto& gesture : *output) {
       for (const auto id : GestureFileIds(*gesture)) {
-        outgoing_routes.erase(
-            HostKey{gesture->handler, gesture->remote, id});
-        incoming_routes.erase(
-            HostKey{gesture->handler, gesture->remote, id});
+        const HostKey key{gesture->handler, gesture->remote, id};
+        const bool incoming = IsReceiver(gesture->kind);
+        (incoming ? incoming_routes : outgoing_routes).erase(key);
+        RememberTombstoneLocked(gesture->handler, gesture->remote, id,
+                                incoming);
       }
     }
   }

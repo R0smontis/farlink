@@ -2,25 +2,14 @@
 #include "features/settings/settings_cache_transaction.h"
 
 #include <cerrno>
-#include <chrono>
-#include <cstddef>
-#include <cstdio>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <stdexcept>
 #include <system_error>
-#include <thread>
-
-#if defined(_WIN32)
-#include <io.h>
-#include <windows.h>
-#else
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -29,6 +18,7 @@
 #endif
 
 #include "localization.h"
+#include "common/private_file.h"
 #include "network/lan/lan_identity.h"
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
@@ -131,56 +121,6 @@ void CopyString(char (&destination)[Size], const char *source) {
   }
 }
 
-std::filesystem::path TemporaryPathFor(
-    const std::filesystem::path &target) {
-  const auto timestamp = std::chrono::steady_clock::now()
-                             .time_since_epoch()
-                             .count();
-  const auto thread_id =
-      std::hash<std::thread::id>{}(std::this_thread::get_id());
-  std::filesystem::path temporary = target;
-  temporary += ".tmp-" + std::to_string(timestamp) + "-" +
-               std::to_string(thread_id);
-  return temporary;
-}
-
-bool FlushFileToDisk(FILE *file) {
-  if (!file || std::fflush(file) != 0) {
-    return false;
-  }
-#if defined(_WIN32)
-  return _commit(_fileno(file)) == 0;
-#else
-  return fsync(fileno(file)) == 0;
-#endif
-}
-
-bool ReplaceFileAtomically(const std::filesystem::path &temporary,
-                           const std::filesystem::path &target) {
-#if defined(_WIN32)
-  return MoveFileExW(temporary.c_str(), target.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-  if (::rename(temporary.c_str(), target.c_str()) != 0) {
-    return false;
-  }
-
-  const std::filesystem::path parent = target.parent_path().empty()
-                                           ? std::filesystem::path(".")
-                                           : target.parent_path();
-  int directory_flags = O_RDONLY;
-#if defined(O_DIRECTORY)
-  directory_flags |= O_DIRECTORY;
-#endif
-  const int directory = open(parent.c_str(), directory_flags);
-  if (directory >= 0) {
-    const bool synced = fsync(directory) == 0;
-    close(directory);
-    return synced;
-  }
-  return false;
-#endif
-}
 bool RemoveFileDurably(const std::filesystem::path &target) {
   std::error_code ec;
   const auto status = std::filesystem::symlink_status(target, ec);
@@ -210,67 +150,6 @@ bool RemoveFileDurably(const std::filesystem::path &target) {
 #endif
 }
 
-bool WriteFileAtomically(const std::filesystem::path &target,
-                         const void *data, size_t size) {
-  std::error_code ec;
-  const std::filesystem::path parent = target.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      return false;
-    }
-#if defined(__linux__) && !defined(__OHOS__)
-    if (!RestrictCachePermissions(parent, true)) return false;
-#endif
-  }
-
-#if defined(__linux__) && !defined(__OHOS__)
-  // Never adopt another user's file or replace a link while saving credentials.
-  struct stat previous {};
-  if (lstat(target.c_str(), &previous) == 0) {
-    if (!S_ISREG(previous.st_mode) || previous.st_uid != geteuid()) return false;
-  } else if (errno != ENOENT) {
-    return false;
-  }
-#endif
-
-  const std::filesystem::path temporary = TemporaryPathFor(target);
-#if defined(_WIN32)
-  FILE *file = _wfopen(temporary.c_str(), L"wb");
-#elif defined(__linux__) && !defined(__OHOS__)
-  // Set permissions before writing any secret, including under umask(0000).
-  // Exclusive creation also prevents following/reusing a pre-existing temp file.
-  const int fd = open(temporary.c_str(),
-                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (fd < 0) return false;
-  if (fchmod(fd, 0600) != 0) {
-    close(fd);
-    std::filesystem::remove(temporary, ec);
-    return false;
-  }
-  FILE *file = fdopen(fd, "wb");
-  if (!file) {
-    close(fd);
-    std::filesystem::remove(temporary, ec);
-    return false;
-  }
-#else
-  FILE *file = std::fopen(temporary.c_str(), "wb");
-#endif
-  if (!file) {
-    return false;
-  }
-
-  const bool written = std::fwrite(data, 1, size, file) == size;
-  const bool flushed = written && FlushFileToDisk(file);
-  const bool closed = std::fclose(file) == 0;
-  if (!written || !flushed || !closed ||
-      !ReplaceFileAtomically(temporary, target)) {
-    std::filesystem::remove(temporary, ec);
-    return false;
-  }
-  return true;
-}
 
 } // namespace
 
@@ -334,13 +213,27 @@ int SettingsManager::SaveLocked() {
 
   const auto target = std::filesystem::path(owner_.cache_path_) /
                       credential_cache::kCacheName;
+  try {
+    private_file::EnsureDirectory(owner_.cache_path_, true);
+  } catch (const std::exception &error) {
+    cache_ = pending_cache;
+    LOG_ERROR("Cannot protect credential cache directory: {}", error.what());
+    return -1;
+  }
   const auto result = settings_detail::PersistAndPublish(
       &cache_, sizeof(cache_),
       had_previous_cache ? &previous_cache : nullptr,
       had_previous_cache ? sizeof(previous_cache) : 0,
       had_previous_cache,
       [&](const void *data, size_t size) {
-        return WriteFileAtomically(target, data, size);
+        try {
+          private_file::Write(
+              target, std::string(static_cast<const char *>(data), size));
+          return true;
+        } catch (const std::exception &error) {
+          LOG_ERROR("Cannot persist private credential cache: {}", error.what());
+          return false;
+        }
       },
       [&] { return RemoveFileDurably(target); },
       [&] { return owner_.PublishSharedIdentity(); });
@@ -445,7 +338,12 @@ std::optional<std::string> SettingsManager::ChangedActivePassword(std::string_vi
 
 int SettingsManager::Load() {
   std::unique_lock<std::mutex> lock(cache_mutex_);
-
+  try {
+    private_file::EnsureDirectory(owner_.cache_path_, true);
+  } catch (const std::exception &error) {
+    LOG_ERROR("Cannot protect credential cache directory: {}", error.what());
+    throw;
+  }
 #if defined(__linux__) && !defined(__OHOS__)
   // Migrate all generations in place, even when only v3 is used. A chmod
   // failure must not turn a readable identity into a missing/invalid cache.

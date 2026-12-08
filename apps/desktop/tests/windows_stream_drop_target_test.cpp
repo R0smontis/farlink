@@ -41,14 +41,15 @@ bool DropAndRestore(HWND window, const std::filesystem::path& file) {
           if (op != Operation::Copy || paths.size() != 1) return;
           const auto& path = paths.front();
           if (std::filesystem::equivalent(std::u8string(path.begin(), path.end()), file)) ++copies;
-        }, false, [] { return false; }});
+        }, false, []() -> bool { throw 1; }});
     auto* target = registered();
     if (!bridge || !target || target == original) return Fail("Bridge did not take over the stream target");
     DWORD effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
     POINTL point{};
-    if (FAILED(target->DragEnter(files.Get(), MK_LBUTTON, point, &effect)) || effect != DROPEFFECT_COPY ||
-        FAILED(target->Drop(files.Get(), 0, point, &effect)) || effect != DROPEFFECT_COPY || copies != 1)
-      return Fail("Explorer file drop was not delivered exactly once as a copy");
+    if (FAILED(target->DragEnter(files.Get(), MK_RBUTTON, point, &effect)) || effect != DROPEFFECT_COPY ||
+        FAILED(target->Drop(files.Get(), MK_RBUTTON, point, &effect)) || effect != DROPEFFECT_COPY ||
+        copies != 1 || !std::filesystem::exists(file))
+      return Fail("Throwing move policy did not fall back to copy while retaining the source");
     bridge.reset();
     if (registered() != original) return Fail("Native Winit drop target was not restored");
   }

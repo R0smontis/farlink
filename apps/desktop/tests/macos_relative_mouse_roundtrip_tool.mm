@@ -12,9 +12,9 @@
 // in well under three seconds.
 //
 // The wire unit is resolution independent: dx/dy are fractions of the
-// display width/height, so the expected travel in points is exactly
-// sum(norm) x display points per axis, with no dependence on the backing
-// pixel density or the encoded stream size.
+// selected display's inclusive point extent (width - 1 / height - 1), so the
+// expected travel in points has no dependence on backing pixel density or the
+// encoded stream size.
 
 #include "mouse/mouse_controller.h"
 
@@ -74,12 +74,14 @@ int main() {
 
   // Deterministic sweep pattern: 10 sweeps of 100 fractional steps each,
   // alternating direction per sweep. Each step is a few ten-thousandths of
-  // the display extent — the shape of real game-mode input — and the
-  // expectation in points is sum(norm) x display points exactly. The walk
-  // stays well inside the display, so clamping never interferes and any
-  // lost or merged motion directly unbalances the endpoint.
-  const double width_pt = bounds.size.width;
-  const double height_pt = bounds.size.height;
+  // the inclusive display point extent — the same width - 1 / height - 1
+  // convention used by absolute and relative injection. The walk stays well
+  // inside the display, so clamping never interferes and any lost or merged
+  // motion directly unbalances the endpoint.
+  const double width_pt =
+      static_cast<double>(info.right - info.left - 1);
+  const double height_pt =
+      static_cast<double>(info.bottom - info.top - 1);
   double expected_dx = 0, expected_dy = 0;
   unsigned state = 0x12345678u;
   constexpr int kMoves = 1000;

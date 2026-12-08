@@ -27,7 +27,7 @@ final class RecentConnectionPresence {
         }
         if(watched.equals(next))return;
         watched.clear();watched.addAll(next);
-        online.keySet().retainAll(watched);updatedAt.keySet().retainAll(watched);
+        online.clear();updatedAt.clear();awaitingSnapshot=true;
         refresh(now);changed.run();
     }
     void setConnected(boolean value,long now){
@@ -45,20 +45,26 @@ final class RecentConnectionPresence {
         boolean snapshot="presence".equals(message.optString("type"));
         Map<String,Boolean> values=new HashMap<>();
         if(snapshot){
-            JSONArray devices=message.optJSONArray("devices");if(devices==null)return;
-            for(int i=0;i<devices.length();i++){JSONObject device=devices.optJSONObject(i);if(device!=null)read(device,values);}
+            JSONArray devices=message.optJSONArray("devices");if(devices==null){invalidateSnapshot();return;}
+            for(int i=0;i<devices.length();i++){JSONObject device=devices.optJSONObject(i);if(device==null||!read(device,values)){invalidateSnapshot();return;}}
         }else{
-            if(!"presence_update".equals(message.optString("type"))||awaitingSnapshot)return;
-            read(message,values);
+            if(!"presence_update".equals(message.optString("type"))||awaitingSnapshot||!read(message,values))return;
         }
         Map<String,Boolean> previous=new HashMap<>(online);
         if(snapshot){online.clear();updatedAt.clear();awaitingSnapshot=false;}
         for(var entry:values.entrySet()){online.put(entry.getKey(),entry.getValue());updatedAt.put(entry.getKey(),now);}
         if(!previous.equals(online))changed.run();
     }
-    private void read(JSONObject device,Map<String,Boolean> values){
+    private boolean read(JSONObject device,Map<String,Boolean> values){
         Object id=device.opt("id"),value=device.opt("online");
-        if(id instanceof String&&watched.contains(id)&&value instanceof Boolean)values.put((String)id,(Boolean)value);
+        if(!(id instanceof String)||((String)id).isEmpty()||!(value instanceof Boolean))return false;
+        if(watched.contains(id))values.put((String)id,(Boolean)value);
+        return true;
+    }
+    private void invalidateSnapshot(){
+        boolean wasChanged=!online.isEmpty()||!updatedAt.isEmpty()||!awaitingSnapshot;
+        online.clear();updatedAt.clear();awaitingSnapshot=true;
+        if(wasChanged)changed.run();
     }
     private void refresh(long now){
         if(!connected)return;

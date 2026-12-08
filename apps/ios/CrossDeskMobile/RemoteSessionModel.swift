@@ -111,7 +111,12 @@ private enum RecentConnectionStore {
                                                            from: data) else {
             return []
         }
-        return connections.sorted { $0.lastConnectedAt > $1.lastConnectedAt }
+        return connections.enumerated().sorted { lhs, rhs in
+            if lhs.element.lastConnectedAt != rhs.element.lastConnectedAt {
+                return lhs.element.lastConnectedAt > rhs.element.lastConnectedAt
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     static func save(_ connections: [RecentConnection]) {
@@ -404,6 +409,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     private var presenceProbeGeneration: UInt64 = 0
     @Published private(set) var signalConnected = false
     @Published private(set) var signalHasError = false
+    private var presenceWatchedIDs: Set<String> = []
     private var presenceIsForeground = false
     private var awaitingPresenceSnapshot = true
     private var presenceUpdatedAt: [String: ContinuousClock.Instant] = [:]
@@ -789,8 +795,15 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
 
     private func refreshRecentConnectionPresence() {
         guard hasNetworkConsent, signalConnected, presenceIsForeground else { return }
+        let identifiers = recentDeviceIDs
+        if Set(identifiers) != presenceWatchedIDs {
+            presenceWatchedIDs = Set(identifiers)
+            // A changed subscription must not accept deltas or snapshots from
+            // the previous device set. The bridge epoch drops those callbacks.
+            invalidatePresence()
+        }
         lastPresenceRefreshAt = presenceClock.now
-        bridge.requestPresence(remoteIDs: recentDeviceIDs,
+        bridge.requestPresence(remoteIDs: identifiers,
                                subscribe: true)
     }
 
@@ -1164,7 +1177,8 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     func sendSecureAttention() {
-        guard hasNetworkConsent, isConnected, remotePlatform == .windows else { return }
+        guard hasNetworkConsent, isConnected, privacyScreen.remoteInputAllowed,
+              remotePlatform == .windows else { return }
         guard remoteServiceAvailable else {
             controlStatus = NSLocalizedString("Ctrl+Alt+Del 需要远端启用 Windows 系统服务", comment: "")
             return
@@ -1181,7 +1195,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     /// Validate the full edit before deleting anything at the remote caret.
     /// Corrections and dictation revisions share the ordered keyboard stream.
     func sendSystemTextEdit(deleting count: Int, inserting text: String) -> Bool {
-        guard hasNetworkConsent, isConnected else { return false }
+        guard hasNetworkConsent, isConnected, privacyScreen.remoteInputAllowed else { return false }
         guard (0...16 * 1024).contains(count), text.utf8.count <= 16 * 1024, !text.unicodeScalars.contains(where: { $0.value == 0 }) else {
             keyboardInputStatus = NSLocalizedString("单次输入最多 16 KiB，且不能包含空字符", comment: "")
             return false
@@ -1211,7 +1225,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     func sendKeyChord(_ keyCode: UInt, modifiers: [UInt]) {
-        guard hasNetworkConsent, isConnected, !privacyScreen.unlockNotice else { return }
+        guard hasNetworkConsent, isConnected, privacyScreen.remoteInputAllowed else { return }
         bridge.sendKeyChord(keyCode, modifiers: RemoteShortcut.modifierKeys.filter(modifiers.contains).map { NSNumber(value: $0) })
     }
 
@@ -1222,7 +1236,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func clearKeyboardInputStatus() { keyboardInputStatus = "" }
 
     func sendShortcut(_ item: RemoteShortcut) {
-        guard hasNetworkConsent, isConnected, !privacyScreen.unlockNotice,
+        guard hasNetworkConsent, isConnected, privacyScreen.remoteInputAllowed,
               item.platform == remotePlatform.rawValue else { return }
         keyboardInputStatus = ""
         if item.service {
@@ -1234,7 +1248,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     func sendKeyState(_ keyCode: UInt, isDown: Bool) {
-        guard hasNetworkConsent, isConnected else { return }
+        guard hasNetworkConsent, isConnected, privacyScreen.remoteInputAllowed else { return }
         bridge.sendWindowsKeyCode(keyCode, isDown: isDown)
     }
 

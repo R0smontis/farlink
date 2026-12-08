@@ -309,11 +309,11 @@ void CheckAssetSelectionAndSecurity() {
 
 void CheckSessionRecoveryAndHostReconnect() {
   using namespace crossdesk::updates;
-  const auto manifest_path =
-      std::filesystem::temp_directory_path() / "farlink_recovery_manifest_test.json";
+  const auto manifest_dir =
+      std::filesystem::temp_directory_path() / "farlink_recovery_manifest_test";
+  const auto manifest_path = manifest_dir / "manifest.json";
   std::error_code ec;
-  std::filesystem::remove(manifest_path, ec);
-
+  std::filesystem::remove_all(manifest_dir, ec);
   RecoveryManifest manifest;
   manifest.created_epoch_sec = 1'700'000'000;
   manifest.target_version = "v1.8.0";
@@ -346,6 +346,7 @@ void CheckSessionRecoveryAndHostReconnect() {
   Require(!ConsumeRecoveryManifest(manifest_path, 1'700'000'250).has_value() &&
               !std::filesystem::exists(manifest_path),
           "Expired recovery manifests must be discarded and deleted");
+  std::filesystem::remove_all(manifest_dir, ec);
 
   // Host restart notice wire serialization & bounds clamping.
   const auto notice_wire = BuildHostRestartingMessage(4000, 90000);

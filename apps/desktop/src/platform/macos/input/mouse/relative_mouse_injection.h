@@ -20,11 +20,24 @@ enum class RelativeDragState { none, left, right, other };
 // behaviour is unit-testable.
 //
 // Deltas arrive already converted into host display points (the host
-// multiplies the resolution-independent wire fraction by the display size,
-// see remote_action.h). The wire preserves sub-pixel fractions and so does
-// this accumulator: integer rounding applies only to the residual carry,
-// never to the sum, so N fractional moves cannot drift from their expected
-// total.
+// multiplies the resolution-independent wire fraction by the display's
+// inclusive point extent, see remote_action.h). The wire preserves sub-pixel
+// fractions and so does this accumulator: integer rounding applies only to
+// the residual carry, never to the sum, so N fractional moves cannot drift
+// from their expected total.
+// The wire's normalized endpoint 1.0 denotes the last addressable display
+// point, not the exclusive Core Graphics right/bottom edge. Keeping this
+// conversion in the platform-input helper makes absolute and relative paths
+// share the same endpoint convention without involving capture pixels.
+inline double InclusiveDisplayExtent(double origin, double exclusive_end) {
+  return std::max(0.0, exclusive_end - origin - 1.0);
+}
+
+inline double MapNormalizedDisplayPoint(double normalized, double origin,
+                                       double exclusive_end) {
+  const double extent = InclusiveDisplayExtent(origin, exclusive_end);
+  return origin + std::clamp(normalized, 0.0, 1.0) * extent;
+}
 class RelativeMouseMotion {
  public:
   struct Event {
@@ -39,10 +52,10 @@ class RelativeMouseMotion {
     int64_t delta_y = 0;
   };
 
-  // Clamp keeps the injected cursor point inside the display it is relative
-  // to. Display bounds are exclusive on the right/bottom edge, matching the
-  // absolute injection path. Clamping applies to the point only, never to
-  // the delta fields.
+  // Clamp the injected point to the legal display points. `right` and
+  // `bottom` are the exclusive Core Graphics rectangle edges, while the
+  // final addressable point is one point before each edge (also for a
+  // display whose origin is negative). The delta fields remain unclamped.
   struct Bounds {
     double left = 0;
     double top = 0;
@@ -67,16 +80,14 @@ class RelativeMouseMotion {
     event.delta_y = static_cast<int64_t>(std::llround(carry_y_));
     carry_x_ -= static_cast<double>(event.delta_x);
     carry_y_ -= static_cast<double>(event.delta_y);
-    const double max_x =
-        std::nextafter(bounds.right, bounds.left);
-    const double max_y =
-        std::nextafter(bounds.bottom, bounds.top);
+    const double max_x = bounds.left +
+                         InclusiveDisplayExtent(bounds.left, bounds.right);
+    const double max_y = bounds.top +
+                         InclusiveDisplayExtent(bounds.top, bounds.bottom);
     const double target_x = current_x + static_cast<double>(event.delta_x);
     const double target_y = current_y + static_cast<double>(event.delta_y);
-    event.point_x =
-        std::clamp(target_x, bounds.left, std::max(max_x, bounds.left));
-    event.point_y =
-        std::clamp(target_y, bounds.top, std::max(max_y, bounds.top));
+    event.point_x = std::clamp(target_x, bounds.left, max_x);
+    event.point_y = std::clamp(target_y, bounds.top, max_y);
     return event;
   }
 

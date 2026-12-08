@@ -129,11 +129,13 @@ struct RemoteSessionView: View {
                                                            offset: offset)
                         },
                         move: { x, y in
+                            guard session.privacyScreen.remoteInputAllowed else { return }
                             mouseInput.position(x: x, y: y)
                             cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
                             session.bridge.sendPointer(x: x, y: y, action: .move)
                         },
                         leftDown: { x, y in
+                            guard session.privacyScreen.remoteInputAllowed else { return }
                             mouseInput.position(x: x, y: y)
                             mouseInput.setGestureLeft(true)
                         },
@@ -142,11 +144,13 @@ struct RemoteSessionView: View {
                             mouseInput.setGestureLeft(false)
                         },
                         rightClick: { x, y in
+                            guard session.privacyScreen.remoteInputAllowed else { return }
                             systemKeyboardContext.remoteFocusWillChange()
                             session.bridge.sendPointer(x: x, y: y, action: .rightDown)
                             session.bridge.sendPointer(x: x, y: y, action: .rightUp)
                         },
                         scroll: { x, y, dx, dy in
+                            guard session.privacyScreen.remoteInputAllowed else { return }
                             mouseInput.position(x: x, y: y)
                             cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
                             session.bridge.sendScrollX(x, y: y,
@@ -224,6 +228,7 @@ struct RemoteSessionView: View {
         }
         .onAppear {
             mouseInput.send = { x, y, flag, wheel in
+                guard session.privacyScreen.remoteInputAllowed || flag == 2 || flag == 4 else { return }
                 cursorPosition = CGPoint(x: CGFloat(x), y: CGFloat(y))
                 if flag == 1 || flag == 3 { systemKeyboardContext.remoteFocusWillChange() }
                 switch flag {
@@ -295,7 +300,7 @@ struct RemoteSessionView: View {
             }
         }
         .fullScreenCover(isPresented: $shortcutManagerVisible, onDismiss: {
-            if session.isConnected && scenePhase == .active && !session.privacyScreen.unlockNotice {
+            if session.isConnected && scenePhase == .active && session.privacyScreen.remoteInputAllowed {
                 keyboardMode = .shortcuts
                 keyboardInputVisible = true
             }
@@ -317,7 +322,7 @@ struct RemoteSessionView: View {
                 }.padding(24)
                 Divider()
                 HStack(spacing: 0) {
-                    Button(NSLocalizedString("确认", comment: "")) { session.privacyScreen.unlockNotice = false }
+                    Button(NSLocalizedString("确认", comment: "")) { session.privacyScreen.acknowledgeUnlockNotice() }
                         .frame(maxWidth: .infinity, minHeight: 48)
                     Divider().frame(height: 48)
                     Button(NSLocalizedString("锁定", comment: "")) { session.lockPrivacyScreen() }
