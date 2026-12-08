@@ -76,12 +76,14 @@ if is_plat("iphoneos") then
     -- MiniRTC patches the TLS socket layout. Both static archives must use its recipe.
     includes(path.join(source_dir, "deps/submodules/minirtc/thirdparty/websocketpp"))
     includes(path.join(source_dir, "libs/controller/mobile_direct.lua"))
-    add_requires("asio 1.32.0", "websocketpp 0.8.2", {system = false})
+    add_requires("asio 1.32.0", "websocketpp 0.8.2", "spdlog 1.14.1", {system = false})
     target("crossdesk_mobile_trust")
         add_mobile_direct_connection(source_dir)
         set_kind("static")
-        add_packages("nlohmann_json", "openssl3")
+        add_packages("nlohmann_json", "openssl3", "spdlog")
+        add_includedirs(path.join(source_dir, "apps/desktop/src/log"))
         add_includedirs(path.join(source_dir, "libs/controller/include"))
+        add_files(path.join(source_dir, "apps/desktop/src/log/rd_log.cpp"))
         add_files(path.join(source_dir, "libs/controller/src/mobile_device_trust.cpp"))
     target_end()
 end
