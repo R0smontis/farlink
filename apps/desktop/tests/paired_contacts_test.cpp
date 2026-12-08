@@ -599,17 +599,24 @@ void DeviceLoginKeepsPasswordOutOfInitialRequest() {
   auto identity = MakeDevice(root.path, "login");
   crossdesk::DeviceLogin login;
   nlohmann::json request = {
-      {"user_id", "123456789@PW1234"}, {"reconnect_token", "stale"}};
+      {"type", "login"},
+      {"user_id", "123456789@PW1234"},
+      {"session_resume_version", 1},
+      {"ice_config_version", 1},
+      {"reconnect_token", "stale"}};
   char response[4096]{};
   const int prepared = login.Exchange(
       MiniRtcSignalExchangeStage::PrepareLogin, request, identity.get(),
       response, sizeof(response));
   Expect(prepared > 0, "device login request prepared");
   const auto initial = nlohmann::json::parse(response, response + prepared);
-  Expect(initial.value("user_id", "") == "123456789" &&
+  Expect(initial.value("type", "") == "login" &&
+             initial.value("session_resume_version", 0) == 1 &&
+             initial.value("ice_config_version", 0) == 1 &&
+             initial.value("user_id", "") == "123456789" &&
              !initial.contains("reconnect_token") &&
              initial.dump().find("PW1234") == std::string::npos,
-         "device password stays out of the initial signaling request");
+         "device password stays out of the initial signaling request while preserving login metadata");
 
   nlohmann::json challenge = {
       {"type", "login_challenge"},
@@ -623,7 +630,10 @@ void DeviceLoginKeepsPasswordOutOfInitialRequest() {
   Expect(answered > 0 && login.UsedPassword(),
          "legacy identity password is sent only after the challenge");
   const auto reply = nlohmann::json::parse(response, response + answered);
-  Expect(reply.value("user_id", "") == "123456789@PW1234" &&
+  Expect(reply.value("type", "") == "login" &&
+             reply.value("session_resume_version", 0) == 1 &&
+             reply.value("ice_config_version", 0) == 1 &&
+             reply.value("user_id", "") == "123456789@PW1234" &&
              reply.contains("device_key") &&
              !reply.contains("reconnect_token"),
          "challenge response authenticates the requested device identity");

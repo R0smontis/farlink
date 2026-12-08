@@ -31,20 +31,24 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
     phase_ = Phase::Idle;
     used_password_ = false;
     Wipe(password_);
-    request_.clear();
+    request_ = nlohmann::json::object();
     std::string login = message.at("user_id").get<std::string>();
     if (!identity) {
       Wipe(login);
       return -1;  // Never fall back when local key storage fails.
+    }
+    for (auto it = message.begin(); it != message.end(); ++it) {
+      if (it.key() == "user_id" || it.key() == "password" ||
+          it.key() == "reconnect_token" || it.key() == "reconnect_version") {
+        continue;
+      }
+      request_[it.key()] = it.value();
     }
     const auto at = login.find('@');
     request_["user_id"] = login.substr(0, at);
     if (at != std::string::npos) password_ = login.substr(at + 1);
     Wipe(login);
     request_["device_key"] = { {"version", 1}, {"public_key", identity->PublicKey()} };
-    request_.erase("password");
-    request_.erase("reconnect_token");
-    request_.erase("reconnect_version");
     phase_ = Phase::AwaitingChallenge;
     const int result = output(request_);
     if (result < 0) {
