@@ -1,0 +1,150 @@
+import { FlatSurface, UiSurface, SurfaceSeparator } from "ui_surface.slint";
+import { UiRadius } from "ui_radius.slint";
+import { WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
+
+export component StatusDetailPopover inherits FlatSurface {
+    in property <bool> signal-connected: false;
+    in property <bool> signal-reconnecting: false;
+    in property <bool> signal-tls-error: false;
+    in property <string> signal-status-text: "";
+    in property <bool> lan-listening: false;
+    in property <string> lan-address: "";
+    in property <bool> trusted-only: false;
+    in property <bool> account-auto-trust: true;
+    in property <bool> account-signed-in: false;
+    in property <int> controller-count: 0;
+
+    callback reconnect-signal();
+    callback open-trusted-devices();
+    callback open-controllers();
+    callback close();
+
+    width: 280px;
+    height: content.preferred-height;
+    background: white;
+    outline-color: UiSurface.edge;
+    border-radius: UiRadius.surface;
+
+    content := VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // Row 1: Signal status
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 8px; height: 8px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: root.signal-tls-error || root.signal-reconnecting ? #d6932b
+                    : root.signal-connected ? WorkbenchStyle.success : #d65252;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+                Text {
+                    text: "信令连接";
+                    font-size: 11px;
+                    color: WorkbenchStyle.muted;
+                }
+                Text {
+                    text: root.signal-status-text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: WorkbenchStyle.text;
+                    overflow: elide;
+                }
+            }
+            if !root.signal-connected: WorkbenchButton {
+                width: 60px; height: 26px;
+                text: "重连";
+                text-size: 11px;
+                text-color: WorkbenchStyle.accent;
+                clicked => { root.reconnect-signal(); }
+            }
+        }
+
+        SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+
+        // Row 2: LAN Listener
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 8px; height: 8px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: root.lan-listening ? WorkbenchStyle.success : #b4bece;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+                Text {
+                    text: "局域网直连";
+                    font-size: 11px;
+                    color: WorkbenchStyle.muted;
+                }
+                Text {
+                    text: root.lan-listening ? (root.lan-address != "" ? root.lan-address : "已就绪") : "未监听";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: WorkbenchStyle.text;
+                    overflow: elide;
+                }
+            }
+        }
+
+        SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+
+        // Row 3: Trust policy
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+                Text {
+                    text: "访问安全";
+                    font-size: 11px;
+                    color: WorkbenchStyle.muted;
+                }
+                Text {
+                    text: root.trusted-only ? "仅允许可信设备" : "密码验证";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: WorkbenchStyle.text;
+                    overflow: elide;
+                }
+            }
+            WorkbenchButton {
+                width: 68px; height: 26px;
+                text: "管理";
+                text-size: 11px;
+                clicked => { root.close(); root.open-trusted-devices(); }
+            }
+        }
+
+        if root.controller-count > 0: VerticalLayout {
+            spacing: 8px;
+            SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "正在被 " + root.controller-count + " 台设备控制";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #8a4b08;
+                    vertical-alignment: center;
+                }
+                WorkbenchButton {
+                    width: 60px; height: 26px;
+                    text: "查看";
+                    text-size: 11px;
+                    clicked => { root.close(); root.open-controllers(); }
+                }
+            }
+        }
+    }
+}

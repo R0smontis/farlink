@@ -78,7 +78,10 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
       Require(IsHex(legacy_key.value, 32));
     } else Require(!saved.contains("private_key"));
     for (const auto& row : saved.at("devices")) {
-      Device device{row.at("public_key"), row.at("name"), row.at("device_id")};
+      const auto src = row.value("source", std::string("manual")) == "account"
+                           ? Source::Account
+                           : Source::Manual;
+      Device device{row.at("public_key"), row.at("name"), row.at("device_id"), src};
       Require(IsHex(device.public_key, 32) && Label(device.name) && Label(device.device_id));
       Require(devices_.emplace(device.public_key, device).second);
     }
@@ -269,9 +272,13 @@ const char* TrustedDevices::ProofFailureReason(ProofFailure failure) {
   return "invalid_proof";
 }
 
-bool TrustedDevices::Contains(const std::string& public_key) const {
+bool TrustedDevices::Contains(const std::string& public_key,
+                              bool allow_account_trust) const {
   std::lock_guard lock(mutex_);
-  return devices_.count(public_key) != 0;
+  const auto it = devices_.find(public_key);
+  if (it == devices_.end()) return false;
+  if (it->second.source == Source::Account && !allow_account_trust) return false;
+  return true;
 }
 std::vector<TrustedDevices::Device> TrustedDevices::List() const {
   std::lock_guard lock(mutex_);
@@ -282,7 +289,12 @@ std::vector<TrustedDevices::Device> TrustedDevices::List() const {
 void TrustedDevices::Save(const std::map<std::string, Device>& devices) const {
   nlohmann::json saved{{"version", 2}, {"devices", nlohmann::json::array()}};
   for (const auto& [key, device] : devices)
-    saved["devices"].push_back({{"public_key", key}, {"name", device.name}, {"device_id", device.device_id}});
+    saved["devices"].push_back({
+        {"public_key", key},
+        {"name", device.name},
+        {"device_id", device.device_id},
+        {"source", device.source == Source::Account ? "account" : "manual"},
+    });
   const auto text = saved.dump(2);
   Require(text.size() <= 64 * 1024);
   private_file::Write(path_, text);
@@ -305,6 +317,76 @@ void TrustedDevices::Remove(const std::string& public_key) {
   next.erase(public_key);
   Save(next);
   devices_.swap(next);
+}
+bool TrustedDevices::UpsertAccountDevice(const Device& raw) {
+  if (!IsHex(raw.public_key, 32) || !Label(raw.name) || !Label(raw.device_id)) {
+    return false;
+  }
+  if (raw.public_key == public_key_) return false;
+  Device device = raw;
+  device.source = Source::Account;
+  std::lock_guard lock(mutex_);
+  const auto existing = devices_.find(device.public_key);
+  // Never downgrade or overwrite a manually paired device with an account entry.
+  if (existing != devices_.end() && existing->second.source == Source::Manual) {
+    return false;
+  }
+  if (existing != devices_.end() && existing->second == device) return false;
+  if (existing == devices_.end() && devices_.size() >= kMaxTrustedDevices) {
+    return false;
+  }
+  auto next = devices_;
+  next[device.public_key] = std::move(device);
+  Save(next);
+  devices_.swap(next);
+  return true;
+}
+bool TrustedDevices::RemoveAccountDevice(const std::string& public_key) {
+  std::lock_guard lock(mutex_);
+  const auto it = devices_.find(public_key);
+  if (it == devices_.end() || it->second.source != Source::Account) return false;
+  auto next = devices_;
+  next.erase(public_key);
+  Save(next);
+  devices_.swap(next);
+  return true;
+}
+bool TrustedDevices::ReconcileAccountDevices(const std::vector<Device>& account_devices) {
+  std::lock_guard lock(mutex_);
+  std::map<std::string, Device> next;
+  for (const auto& [key, existing] : devices_) {
+    if (existing.source == Source::Manual) {
+      next.emplace(key, existing);
+    }
+  }
+  for (const auto& raw : account_devices) {
+    if (!IsHex(raw.public_key, 32) || !Label(raw.name) || !Label(raw.device_id)) {
+      continue;
+    }
+    if (raw.public_key == public_key_) continue;
+    if (next.find(raw.public_key) != next.end()) continue;  // preserve Manual
+    if (next.size() >= kMaxTrustedDevices) break;
+    Device item = raw;
+    item.source = Source::Account;
+    next.emplace(item.public_key, std::move(item));
+  }
+  if (next == devices_) return false;
+  Save(next);
+  devices_.swap(next);
+  return true;
+}
+bool TrustedDevices::ClearAccountDevices() {
+  std::lock_guard lock(mutex_);
+  std::map<std::string, Device> next;
+  for (const auto& [key, existing] : devices_) {
+    if (existing.source == Source::Manual) {
+      next.emplace(key, existing);
+    }
+  }
+  if (next == devices_) return false;
+  Save(next);
+  devices_.swap(next);
+  return true;
 }
 void TrustedDevices::Replace(const std::vector<Device>& devices) {
   Require(devices.size() <= kMaxTrustedDevices);

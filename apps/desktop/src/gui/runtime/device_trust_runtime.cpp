@@ -23,9 +23,11 @@ bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
   }
 #endif
   if (!config_center_ || !config_center_->IsTrustedDevicesOnly()) return true;
+  const bool allow_account = config_center_->IsAccountAutoTrustEnabled();
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(id);
-  return it != controller_trust_.end() && it->second.IsTrusted(trusted_devices_.get());
+  return it != controller_trust_.end() &&
+         it->second.IsTrusted(trusted_devices_.get(), allow_account);
 }
 
 bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* events) {
@@ -37,7 +39,10 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
   // in the same application session must not restart the challenge or timeout.
   if (previous != controller_trust_.end() && previous->second.events == events) {
     auto& state = previous->second;
-    const bool allowed = !required || state.IsTrusted(trusted_devices_.get());
+    const bool allow_account =
+        !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+    const bool allowed =
+        !required || state.IsTrusted(trusted_devices_.get(), allow_account);
     state.pending = !allowed;
     return allowed;
   }
@@ -161,12 +166,13 @@ void GuiRuntime::TickControllerTrust() {
   std::vector<Action> actions;
   const auto now = std::chrono::steady_clock::now();
   const bool required = config_center_->IsTrustedDevicesOnly();
+  const bool allow_account = config_center_->IsAccountAutoTrustEnabled();
   {
     std::lock_guard lock(controller_trust_mutex_);
     for (auto& [id, state] : controller_trust_) {
       if (managed_host_frontend_ && state.events == peer_events_.get()) continue;
       if (state.closing) continue;
-      const bool trusted = state.IsTrusted(trusted_devices_.get());
+      const bool trusted = state.IsTrusted(trusted_devices_.get(), allow_account);
       if (required && (state.invalid || (state.verified && !trusted) ||
                        (!state.verified && now >= state.deadline))) {
         const char* reason = state.invalid
@@ -247,5 +253,76 @@ bool GuiRuntime::RemoveTrustedDevice(const std::string& public_key) {
   NoteTrustedDevicesChanged();
   TickControllerTrust();
   return PublishSharedIdentity();
+}
+void GuiRuntime::DisconnectControllerByPublicKey(const std::string& public_key,
+                                                 const char* reason) {
+  if (public_key.empty()) return;
+  std::vector<std::pair<std::string, PeerEventHandler*>> victims;
+  {
+    std::lock_guard lock(controller_trust_mutex_);
+    for (auto& [id, state] : controller_trust_) {
+      if (state.closing || !state.verified) continue;
+      if (state.verified->public_key == public_key) {
+        state.invalid = true;
+        state.closing = true;
+        state.failure_reason = reason;
+        victims.emplace_back(id, state.events);
+      }
+    }
+  }
+  for (const auto& [id, raw_events] : victims) {
+    const auto events = ControllerEvents(id);
+    if (!events || events.get() != raw_events) continue;
+    auto callback = events->EnterCallback();
+    if (!callback) continue;
+    LOG_WARN("Disconnecting controller {}; reason={}", id, reason ? reason : "revoked");
+    transfers_.Cancel(events.get(), id);
+    remote_input_.Disconnect(id);
+    CloseServerController(id);
+  }
+}
+bool GuiRuntime::RevokeAccountTrustedDevice(const std::string& public_key) {
+  if (!trusted_devices_) return false;
+  bool changed = false;
+  try {
+    changed = trusted_devices_->RemoveAccountDevice(public_key);
+  } catch (const std::exception& error) {
+    LOG_ERROR("Cannot remove account-trusted device: {}", error.what());
+    return false;
+  }
+  // Real-time revocation always terminates any active session authenticated by
+  // this revoked account peer, even when trusted_devices_only is disabled.
+  DisconnectControllerByPublicKey(public_key, "account_device_revoked");
+  if (changed) {
+    NoteTrustedDevicesChanged();
+    TickControllerTrust();
+    return PublishSharedIdentity();
+  }
+  return true;
+}
+bool GuiRuntime::RevokeAllAccountTrustedDevices() {
+  if (!trusted_devices_) return false;
+  std::vector<std::string> account_keys;
+  for (const auto& dev : trusted_devices_->List()) {
+    if (dev.source == TrustedDevices::Source::Account) {
+      account_keys.push_back(dev.public_key);
+    }
+  }
+  bool changed = false;
+  try {
+    changed = trusted_devices_->ClearAccountDevices();
+  } catch (const std::exception& error) {
+    LOG_ERROR("Cannot clear account-trusted devices: {}", error.what());
+    return false;
+  }
+  for (const auto& key : account_keys) {
+    DisconnectControllerByPublicKey(key, "account_signed_out");
+  }
+  if (changed) {
+    NoteTrustedDevicesChanged();
+    TickControllerTrust();
+    return PublishSharedIdentity();
+  }
+  return true;
 }
 }  // namespace crossdesk

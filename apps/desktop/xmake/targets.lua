@@ -726,6 +726,21 @@ function setup_targets()
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/device_presence_cache_test.cpp")
 
+    target("account_trust_sync_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "apps/desktop/src/common")
+        add_files("apps/desktop/tests/account_trust_sync_test.cpp",
+            "apps/desktop/src/gui/runtime/trusted_devices.cpp",
+            "apps/desktop/src/gui/runtime/device_identity_store.cpp",
+            "apps/desktop/src/gui/runtime/account_session_store.cpp",
+            "apps/desktop/src/common/private_file.cpp")
+        add_packages("openssl3", "nlohmann_json")
+        if is_os("windows") then
+            add_syslinks("Advapi32")
+        end
+
     target("lan_media_plan_test")
         set_kind("binary")
         set_default(false)

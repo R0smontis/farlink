@@ -30,6 +30,7 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
   if (stage == MiniRtcSignalExchangeStage::PrepareLogin) {
     phase_ = Phase::Idle;
     used_password_ = false;
+    capabilities_ = {};
     Wipe(password_);
     request_ = nlohmann::json::object();
     std::string login = message.at("user_id").get<std::string>();
@@ -113,6 +114,7 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
         phase_ = Phase::Idle;
         return -1;
       }
+      capabilities_ = ParseServerCapabilities(message);
     }
     Wipe(password_);
     request_.clear();

@@ -11,6 +11,7 @@
 #include <string>
 
 #include "minirtc.h"
+#include "runtime/account_sync_types.h"
 
 namespace crossdesk {
 class TrustedDevices;
@@ -23,12 +24,14 @@ class DeviceLogin {
                const TrustedDevices* identity, char* response, size_t capacity);
   bool Pending() const { return phase_ != Phase::Idle; }
   bool UsedPassword() const { return used_password_; }
+  const ServerCapabilities& Capabilities() const { return capabilities_; }
  private:
   enum class Phase { Idle, AwaitingChallenge, AwaitingResult };
   nlohmann::json request_;
   std::string password_;
   Phase phase_ = Phase::Idle;
   bool used_password_ = false;
+  ServerCapabilities capabilities_;
 };
 }  // namespace crossdesk
 

@@ -413,7 +413,8 @@ ui::TrustedDeviceEntry TrustRow(const TrustedDevices::Device& device,
   auto id = device.device_id;
   if (id.rfind("C-", 0) == 0) id.erase(0, 2);
   return {UiText(remote), UiText(device.public_key),
-      UiText(device.name.empty() ? id : device.name), UiText(id), {}};
+      UiText(device.name.empty() ? id : device.name), UiText(id), {},
+      device.source == TrustedDevices::Source::Account};
 }
 
 std::string FormatPeerId(const char* id) {
@@ -1425,6 +1426,9 @@ struct GuiApplication::SlintUi {
       std::make_shared<slint::VectorModel<ui::TrustedDeviceEntry>>();
   std::shared_ptr<slint::VectorModel<ui::TrustedDeviceEntry>> trust_candidate_model =
       std::make_shared<slint::VectorModel<ui::TrustedDeviceEntry>>();
+  std::string account_state_signature;
+  std::shared_ptr<slint::VectorModel<ui::AccountDeviceEntry>> account_device_model =
+      std::make_shared<slint::VectorModel<ui::AccountDeviceEntry>>();
   std::string connection_dialog_remote_id;
   bool connection_password_initialized = false;
   bool connection_dialog_gallery = false;
@@ -1520,6 +1524,7 @@ int GuiApplication::Run(bool login_launch) {
   }
 #endif
   InitializeTrustedDevices(path_manager_->GetConfigPath() / "trusted-devices");
+  LoadAccountSession();
 #ifdef __APPLE__
   StartMacPermissionMigration(false);
 #endif
@@ -2497,6 +2502,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_import_preferences([this, gallery_window] { TransferPortablePreferences(true, gallery_window); });
   main->on_export_preferences([this, gallery_window] { TransferPortablePreferences(false, gallery_window); });
   BindTrustedDeviceCallbacks(gallery_window);
+  BindAccountCallbacks(gallery_window);
   main->on_save_settings([this, main] {
     return SaveSettingsFromUi(main->get_gallery_mode());
   });
@@ -3486,6 +3492,10 @@ void GuiApplication::Tick() {
     lan_password_rejected_ = false;
   }
   TickControllerTrust();
+  if (HandleAccountEvents()) {
+    SyncTrustedDevices();
+  }
+  SyncAccountState();
   TickSettingsSync();
   if (LanAvailable()) {
     const auto address = lan_->identity().settings().value("address", "");
@@ -6713,6 +6723,98 @@ void GuiApplication::SyncTrustedDevices() {
     for (auto& window : {ui_->main, ui_->wall})
       window->set_trusted_devices_error(UiText(localization::Literal(
           "无法读取设备身份或可信列表，请修复后再启用。", localization_language_index_)));
+  }
+}
+
+void GuiApplication::BindAccountCallbacks(bool gallery_window) {
+  const auto main = ui_->Window(gallery_window);
+  main->on_account_login([this](slint::SharedString username,
+                                slint::SharedString password,
+                                slint::SharedString totp) {
+    StartAccountLogin(std::string(username), std::string(password),
+                      std::string(totp));
+  });
+  main->on_account_register([this](slint::SharedString invite_code,
+                                   slint::SharedString username,
+                                   slint::SharedString password) {
+    StartAccountRegister(std::string(invite_code), std::string(username),
+                         std::string(password));
+  });
+  main->on_account_sync([this] { StartAccountSync(); });
+  main->on_account_logout([this] { StartAccountLogout(); });
+  main->on_account_revoke_device([this](slint::SharedString device_id) {
+    StartAccountRevokeDevice(std::string(device_id));
+  });
+  main->on_account_toggle_auto_trust([this](bool enabled) {
+    StartAccountSetHostAutoTrust(enabled);
+  });
+  main->on_account_dismiss_notice([this] { DismissAccountNotification(); });
+}
+
+void GuiApplication::SyncAccountState() {
+  if (!ui_) return;
+  const bool signed_in = IsAccountSignedIn();
+  const bool busy = IsAccountBusy();
+  const std::string username = AccountUsername();
+  const std::string error = AccountError();
+  const bool totp_required = AccountTotpRequired();
+  const bool auto_trust = config_center_ ? config_center_->IsAccountAutoTrustEnabled() : true;
+  const auto devices = AccountSyncedDevices();
+  const auto notice = ActiveAccountNotification();
+
+  std::string local_pub;
+  if (trusted_devices_) local_pub = trusted_devices_->PublicKey();
+  std::string local_id = client_id_;
+  if (local_id.rfind("C-", 0) == 0) local_id.erase(0, 2);
+
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<ui::AccountDeviceEntry> rows;
+  rows.reserve(devices.size());
+  std::string sig = std::string(signed_in ? "1" : "0") + (busy ? "1" : "0") +
+                    (totp_required ? "1" : "0") + (auto_trust ? "1" : "0") +
+                    "|" + username + "|" + error + "|" +
+                    (notice ? (notice->device_id + ":" + notice->device_name) : "");
+  for (const auto& dev : devices) {
+    const bool is_local = (!local_pub.empty() && dev.public_key == local_pub) ||
+                          (!local_id.empty() && dev.device_id == local_id);
+    bool online = is_local || dev.online;
+    if (!is_local) {
+      if (const auto cached = IdPresence(dev.device_id, nullptr, now); cached.has_value()) {
+        online = *cached;
+      }
+    }
+    const std::string display = dev.DisplayName();
+    rows.push_back({
+        UiText(dev.device_id),
+        UiText(dev.public_key),
+        UiText(display),
+        UiText(dev.platform),
+        online,
+        dev.auto_trust_enabled,
+        is_local,
+    });
+    sig += "|" + dev.device_id + ":" + display + ":" + dev.platform + ":" +
+           (online ? "1" : "0") + (dev.auto_trust_enabled ? "1" : "0") +
+           (is_local ? "1" : "0");
+  }
+  if (sig == ui_->account_state_signature) return;
+  ui_->account_state_signature = std::move(sig);
+  ui_->account_device_model->set_vector(std::move(rows));
+  for (auto& window : {ui_->main, ui_->wall}) {
+    window->set_account_signed_in(signed_in);
+    window->set_account_busy(busy);
+    window->set_account_username(UiText(username));
+    window->set_account_error(UiText(error));
+    window->set_account_totp_required(totp_required);
+    window->set_account_auto_trust_enabled(auto_trust);
+    window->set_account_devices(ui_->account_device_model);
+    if (notice) {
+      window->set_account_notice_device_id(UiText(notice->device_id));
+      window->set_account_notice_device_name(UiText(notice->device_name));
+    } else {
+      window->set_account_notice_device_id("");
+      window->set_account_notice_device_name("");
+    }
   }
 }
 

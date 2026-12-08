@@ -122,9 +122,15 @@ void GuiRuntime::HandleConnectionStatusChange() {
     return;
   }
   last_presence_request_attempt_at_ = now;
+  auto extra_ids = gallery_presence_ids_;
+  for (const auto& d : AccountSyncedDevices()) {
+    if (!d.device_id.empty() && d.device_id != client_id_) {
+      extra_ids.push_back(d.device_id);
+    }
+  }
   const auto message =
       BuildDevicePresenceRequest(client_id_, recent_connection_ids_, true, {},
-                                 gallery_presence_ids_).dump();
+                                 extra_ids).dump();
   if (!device_presence_cache_.PrepareForSnapshot()) {
     need_to_send_recent_connections_ = true;
     return;
@@ -368,9 +374,15 @@ int GuiRuntime::RequestSingleDevicePresence(const std::string& remote_id,
     pending_presence_remember_password_ = remember_password;
   }
 
+  auto probe_extra_ids = gallery_presence_ids_;
+  for (const auto& d : AccountSyncedDevices()) {
+    if (!d.device_id.empty() && d.device_id != client_id_) {
+      probe_extra_ids.push_back(d.device_id);
+    }
+  }
   const auto s = BuildDevicePresenceRequest(
                      client_id_, recent_connection_ids_, false, remote_id,
-                     gallery_presence_ids_)
+                     probe_extra_ids)
                      .dump();
 
   if (!device_presence_cache_.PrepareForSnapshot()) {

@@ -46,6 +46,9 @@
 #include "runtime/peer_transport.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/trusted_devices.h"
+#include "runtime/account_session_store.h"
+#include "runtime/account_sync_client.h"
+#include "runtime/account_sync_types.h"
 #ifdef __APPLE__
 #include "platform/macos/gui/runtime/mac_permission_migration.h"
 #endif
@@ -331,13 +334,59 @@ class GuiRuntime : protected gui_detail::GuiState {
     const char* failure_reason = nullptr;
     std::chrono::steady_clock::time_point deadline{}, next_challenge{};
     bool pending = false, invalid = false, closing = false, capable = false;
-    bool IsTrusted(const TrustedDevices* devices) const {
+    bool IsTrusted(const TrustedDevices* devices,
+                   bool allow_account_trust = true) const {
       return devices && !invalid && !closing && verified &&
-             devices->Contains(verified->public_key);
+             devices->Contains(verified->public_key, allow_account_trust);
     }
   };
   std::mutex controller_trust_mutex_;
   std::map<std::string, ControllerTrust> controller_trust_;
+  void DisconnectControllerByPublicKey(const std::string& public_key,
+                                       const char* reason);
+  bool RevokeAccountTrustedDevice(const std::string& public_key);
+  bool RevokeAllAccountTrustedDevices();
+  // Account Sync & Auto-Mesh runtime (Phase 3).
+  void SetServerCapabilities(const ServerCapabilities& caps);
+  ServerCapabilities GetServerCapabilities() const;
+  void LoadAccountSession();
+  void EnqueueAccountServerEvent(AccountServerEvent event);
+  bool HandleAccountEvents();
+  void StartAccountLogin(const std::string& username, const std::string& password,
+                         const std::string& totp_code);
+  void StartAccountRegister(const std::string& invite_code,
+                            const std::string& username,
+                            const std::string& password);
+  void StartAccountSync();
+  void StartAccountLogout();
+  void StartAccountRevokeDevice(const std::string& device_id);
+  void StartAccountSetHostAutoTrust(bool enabled);
+  void StartAccountCreateGroup(const std::string& name);
+  void StartAccountDeleteGroup(const std::string& group_id);
+  void DismissAccountNotification();
+  bool IsAccountSignedIn() const;
+  bool IsAccountBusy() const;
+  std::string AccountUsername() const;
+  std::string AccountError() const;
+  bool AccountTotpRequired() const;
+  std::vector<AccountDevice> AccountSyncedDevices() const;
+  std::vector<AccountGroup> AccountSyncedGroups() const;
+  std::optional<AccountNotification> ActiveAccountNotification() const;
+  AccountEndpoint CurrentAccountEndpoint() const;
+  void ApplyAccountTrustMeshLocked();
+
+  mutable std::mutex server_capabilities_mutex_;
+  ServerCapabilities server_capabilities_;
+  std::unique_ptr<AccountSessionStore> account_session_store_;
+  mutable std::mutex account_state_mutex_;
+  std::optional<AccountSession> account_session_;
+  std::deque<AccountServerEvent> pending_account_events_;
+  std::optional<AccountNotification> account_notification_;
+  std::atomic<bool> account_busy_{false};
+  std::atomic<bool> account_ui_dirty_{false};
+  std::string account_last_error_;
+  bool account_totp_required_ = false;
+  std::vector<std::future<void>> account_tasks_;
   void SetControllerPrivacySupport(const std::string& remote_id, bool supported);
   // Caller holds connection_status_mutex_ exclusively. Turns privacy off when
   // any connected controller lacks support, or on for the first automatic one.

@@ -279,19 +279,14 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   int selected_group = -1;
   main->on_recent_group_selected([&](int index) { selected_group = index; });
   screen.Settle();
-  const auto filter_closed = screen.Region(width - 170, 302, 140, 70);
-  screen.Click(width - 90, 276);
-  if (!Check(screen.Region(width - 170, 302, 140, 70) != filter_closed,
-             "Group filter must reveal its contents while the pointer stays on the trigger")) return false;
-  screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(screen.Region(width - 170, 302, 140, 70) == filter_closed,
-             "Escape must dismiss the group filter")) return false;
-  screen.Click(width - 90, 276);
-  screen.Click(width - 90, 371, 4);
+  // SplitHome exposes groups directly in the left sidebar (no dropdown needed).
+  // Click "Lab" (index 2) in the sidebar group section.
+  screen.Click(100, 310, 4);
   if (!Check(selected_group == 2 && main->get_recent_group_index() == 2,
-             "Group selection must survive a held click")) return false;
-  screen.Click(width - 38, 20);
-  screen.Click(width - 78, 56, 4);
+             "Sidebar group selection must apply on click")) return false;
+  // Open sidebar bottom-left application menu and click Settings (top item).
+  screen.Click(175, height - 29);
+  screen.Click(70, height - 151, 4);
   if (!Check(main->get_settings_open(), "Application menu must open settings on click")) return false;
   const float settings_y = (height - 446) / 2;
   const float settings_tab_step =
@@ -329,8 +324,9 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   main->set_settings_session_active(false);
   screen.Click(width / 2 + 32, settings_y + 412);
   if (!Check(!main->get_settings_open(), "Settings Cancel must close the dialog immediately")) return false;
-  screen.Click(width - 38, 20);
-  screen.Click(width - 78, 98, 4);
+  // Re-open sidebar bottom-left application menu and click About (second item).
+  screen.Click(175, height - 29);
+  screen.Click(70, height - 114, 4);
   if (!Check(main->get_about_open(), "About must open directly from the application menu")) return false;
   screen.Key(slint::platform::key_codes::Escape);
   return Check(!main->get_about_open(), "Escape must dismiss About");
@@ -524,36 +520,39 @@ bool VerifyPasswordCopy(RenderTestPlatform& platform) {
   auto& screen = *platform.adapter;
   const float width = main->get_minimum_window_width();
   main->window().set_size(slint::LogicalSize({width, main->get_minimum_window_height()}));
+  main->set_local_info_open(true);
   main->show();
   std::vector<bool> modes;
   main->on_copy_local_password([&](bool lan) { modes.push_back(lan); return true; });
-  const float copy_x = width / 2 - 150;
-  screen.Click(copy_x, 216);
+  const float copy_x = width - 153.0f;
+  const float eye_x = width - 119.0f;
+  const float row_y = 217.0f;
+  screen.Click(copy_x, row_y);
   if (!Check(modes.empty(), "An unavailable password must not copy")) return false;
 
   main->set_local_password("Long ID password!");
   main->set_password_visible(false);
   screen.Settle(2);
-  const auto before = screen.Region(int(width / 2) - 120, 238, 240, 42);
+  const auto before = screen.Region(int(copy_x) - 16, int(row_y) - 16, 32, 32);
   if (!Check(modes.empty(), "Changing password or visibility must not copy")) return false;
-  screen.Click(copy_x, 216);
+  screen.Click(copy_x, row_y);
   if (!Check(modes == std::vector<bool>{false} &&
-                 before != screen.Region(int(width / 2) - 120, 238, 240, 42),
+                 before != screen.Region(int(copy_x) - 16, int(row_y) - 16, 32, 32),
              "Copy must work while masked and visibly acknowledge success")) return false;
 
   main->set_password_change_pending(true);
-  screen.Click(copy_x, 216);
+  screen.Click(copy_x, row_y);
   if (!Check(modes == std::vector<bool>{false}, "Password rotation must block stale copies")) return false;
   main->set_local_password("The newly applied ID password!");
   main->set_password_change_pending(false);
   main->set_password_visible(true);
-  screen.Click(copy_x, 216);
+  screen.Click(copy_x, row_y);
   if (!Check(modes == std::vector<bool>{false, false}, "The visible password remains copyable")) return false;
 
   main->set_lan_new_password("A distinct LAN password!");
   main->set_lan_mode(true);
-  screen.Click(width / 2 - 114, 216);  // Hide the LAN password.
-  screen.Click(copy_x, 216);
+  screen.Click(eye_x, row_y);  // Hide the LAN password.
+  screen.Click(copy_x, row_y);
   return Check(modes == std::vector<bool>{false, false, true},
                "Copy must select the active credential and ignore the visibility button");
 }

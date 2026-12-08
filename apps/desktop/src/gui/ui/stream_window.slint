@@ -577,6 +577,17 @@ export component StreamWindow inherits Window {
         root.view-pan-x = 0px;
         root.view-pan-y = 0px;
     }
+    // Fullscreen top HotZoneOverlay state (05-界面结构.md §4)
+    private property <bool> hotzone-open: false;
+    private property <bool> hotzone-hovered: false;
+    hotzone-hide-timer := Timer {
+        interval: 1200ms;
+        running: root.hotzone-open && !root.hotzone-hovered;
+        triggered => {
+            root.hotzone-open = false;
+            self.running = false;
+        }
+    }
     in property <bool> game-mouse-available: false;
     in property <bool> game-mouse-active: false;
     callback toggle-game-mouse;
@@ -995,6 +1006,10 @@ export component StreamWindow inherits Window {
     changed selected-display => { root.cc-submenu = -1; root.cc-sub3 = 0; root.reset-view(); }
     changed fullscreen-enabled => {
         root.control-center-open = false;
+        if !root.fullscreen-enabled {
+            root.hotzone-open = false;
+            root.hotzone-hovered = false;
+        }
     }
 
     private property <bool> awaiting-control-hover;
@@ -1246,7 +1261,16 @@ export component StreamWindow inherits Window {
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
-        return over-ball || over-watch || over-overlay || over-file-panel;
+        let over-hotzone = root.fullscreen-enabled && !root.modal-visible
+            && (pointer-y <= 10px
+                || (root.hotzone-open && pointer-y <= 52px
+                    && pointer-x >= (video.width - 420px) / 2
+                    && pointer-x <= (video.width + 420px) / 2));
+        let over-view-toolbar = !root.mouse-control-enabled && !root.modal-visible
+            && pointer-y >= video.height - 58px && pointer-y <= video.height - 12px
+            && pointer-x >= (video.width - 320px) / 2
+            && pointer-x <= (video.width + 320px) / 2;
+        return over-ball || over-watch || over-overlay || over-file-panel || over-hotzone || over-view-toolbar;
     }
 
     // Current display label for row 0 ("显示屏 1 (Built-in Retina Display)")
@@ -3374,6 +3398,210 @@ export component StreamWindow inherits Window {
                                     Text { text: round(entry.progress * 100) + "%  " + entry.speed; color: #6a717c; font-size: ImGuiFontStyle.small; }
                                     Text { text: entry.size; color: #6a717c; font-size: ImGuiFontStyle.small; horizontal-alignment: right; }
                                 }
+                            }
+                        }
+                    }
+                }
+                // Fullscreen Top HotZoneOverlay (05-界面结构.md §4)
+                if root.fullscreen-enabled && !root.modal-visible: TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 10px;
+                    z: 14;
+                    changed has-hover => {
+                        if self.has-hover {
+                            root.hotzone-open = true;
+                            root.hotzone-hovered = true;
+                        } else {
+                            root.hotzone-hovered = false;
+                        }
+                    }
+                }
+                if root.fullscreen-enabled && root.hotzone-open && !root.modal-visible: FlatSurface {
+                    x: (parent.width - self.width) / 2;
+                    y: 10px;
+                    width: min(parent.width - 32px, hotzone-row.preferred-width);
+                    height: 36px;
+                    background: CcTheme.surface;
+                    outline-color: CcTheme.border;
+                    border-radius: 18px;
+                    z: 15;
+
+                    hotzone-pill-touch := TouchArea {
+                        changed has-hover => { root.hotzone-hovered = self.has-hover; }
+                        scroll-event(event) => { accept }
+                    }
+
+                    hotzone-row := HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            text: root.session-title;
+                            color: CcTheme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            max-width: 180px;
+                        }
+
+                        SurfaceSeparator {
+                            width: 1px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            vertical: true;
+                            outline-color: CcTheme.separator;
+                        }
+
+                        if !root.watch-mode-locked: Rectangle {
+                            width: hz-watch-txt.preferred-width + 16px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: hz-watch-touch.has-hover ? CcTheme.hover : transparent;
+                            hz-watch-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.toggle-watch-mode(); }
+                            }
+                            hz-watch-txt := Text {
+                                text: root.watch-toggle-label;
+                                color: CcTheme.text;
+                                font-size: 11px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: hz-exit-txt.preferred-width + 16px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: hz-exit-touch.has-hover ? CcTheme.hover : transparent;
+                            hz-exit-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.hotzone-open = false; root.toggle-fullscreen(); }
+                            }
+                            hz-exit-txt := Text {
+                                text: StreamStrings.exit-fullscreen;
+                                color: CcTheme.text;
+                                font-size: 11px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: hz-disc-txt.preferred-width + 16px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: hz-disc-touch.has-hover ? #fee2e2 : transparent;
+                            hz-disc-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.hotzone-open = false; root.disconnect(); }
+                            }
+                            hz-disc-txt := Text {
+                                text: StreamStrings.disconnect;
+                                color: CcTheme.danger;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Watch-Mode Floating ViewModeToolbarView (05-界面结构.md §4)
+                if !root.mouse-control-enabled && !root.modal-visible: FlatSurface {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 16px;
+                    width: min(parent.width - 32px, view-tb-row.preferred-width);
+                    height: 36px;
+                    background: CcTheme.surface;
+                    outline-color: CcTheme.border;
+                    border-radius: 18px;
+                    z: 13;
+
+                    TouchArea { scroll-event(event) => { accept } }
+
+                    view-tb-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 26px; height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: zout-touch.has-hover ? CcTheme.hover : transparent;
+                            zout-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.zoom-at(root.view-zoom / 1.25, video.width / 2, video.height / 2); }
+                            }
+                            Text {
+                                text: "−"; color: CcTheme.text; font-size: 14px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48px; height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: zreset-touch.has-hover ? CcTheme.hover : transparent;
+                            zreset-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.reset-view(); }
+                            }
+                            Text {
+                                text: round(root.view-zoom * 100) + "%";
+                                color: CcTheme.text; font-size: 11px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 26px; height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: zin-touch.has-hover ? CcTheme.hover : transparent;
+                            zin-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.zoom-at(root.view-zoom * 1.25, video.width / 2, video.height / 2); }
+                            }
+                            Text {
+                                text: "+"; color: CcTheme.text; font-size: 14px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                        }
+
+                        if !root.watch-mode-locked: SurfaceSeparator {
+                            width: 1px; height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            vertical: true; outline-color: CcTheme.separator;
+                        }
+
+                        if !root.watch-mode-locked: Rectangle {
+                            width: ret-ctrl-txt.preferred-width + 16px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: ret-ctrl-touch.has-hover ? #dbeafe : #eff6ff;
+                            ret-ctrl-touch := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.toggle-watch-mode(); }
+                            }
+                            ret-ctrl-txt := Text {
+                                text: "返回控制";
+                                color: #1d4ed8; font-size: 11px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
                             }
                         }
                     }

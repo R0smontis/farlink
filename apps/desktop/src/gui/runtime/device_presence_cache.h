@@ -20,9 +20,14 @@ class DevicePresenceCache {
 public:
   using Clock = std::chrono::steady_clock;
   using SnapshotToken = std::uint64_t;
+  struct Metadata {
+    bool online = false;
+    int64_t last_seen = 0;
+    std::string platform;
+    std::string version;
+  };
   static constexpr auto kMaxAge = std::chrono::seconds(60);
   static constexpr auto kSnapshotRequestTimeout = std::chrono::seconds(5);
-
   // A signal status transition starts a new presence session. The cache is
   // intentionally empty until a snapshot for that session is committed; a
   // repeated Connected callback is only a heartbeat.
@@ -82,12 +87,15 @@ public:
 
   bool SetSnapshotOnline(SnapshotToken token, const std::string& device_id,
                          bool online,
-                         Clock::time_point now = Clock::now()) {
+                         Clock::time_point now = Clock::now(),
+                         int64_t last_seen = 0,
+                         std::string platform = {},
+                         std::string version = {}) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!signal_connected_ || device_id.empty() || token == 0 ||
         token != active_snapshot_ || snapshot_received_)
       return false;
-    cache_[device_id] = {online, now};
+    cache_[device_id] = {online, now, last_seen, std::move(platform), std::move(version)};
     return true;
   }
 
@@ -119,11 +127,19 @@ public:
   // Deltas are accepted only after the current snapshot has committed. The
   // return value prevents stale updates from completing a one-shot probe.
   bool SetDeltaOnline(const std::string& device_id, bool online,
-                      Clock::time_point now = Clock::now()) {
+                      Clock::time_point now = Clock::now(),
+                      int64_t last_seen = 0,
+                      std::string platform = {},
+                      std::string version = {}) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!signal_connected_ || device_id.empty() || !snapshot_received_)
       return false;
-    cache_[device_id] = {online, now};
+    auto& slot = cache_[device_id];
+    slot.online = online;
+    slot.updated_at = now;
+    if (last_seen > 0) slot.last_seen = last_seen;
+    if (!platform.empty()) slot.platform = std::move(platform);
+    if (!version.empty()) slot.version = std::move(version);
     return true;
   }
 
@@ -145,6 +161,20 @@ public:
       return std::nullopt;
     }
     return it->second.online;
+  }
+
+  std::optional<Metadata> GetMetadata(const std::string& device_id,
+                                      Clock::time_point now = Clock::now()) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = cache_.find(device_id);
+    if (!signal_connected_ || !snapshot_received_ || it == cache_.end())
+      return std::nullopt;
+    if (now - it->second.updated_at >= kMaxAge) {
+      cache_.erase(it);
+      return std::nullopt;
+    }
+    return Metadata{it->second.online, it->second.last_seen,
+                    it->second.platform, it->second.version};
   }
 
   bool IsOnline(const std::string& device_id,
@@ -172,8 +202,11 @@ private:
   }
 
   struct Entry {
-    bool online;
-    Clock::time_point updated_at;
+    bool online = false;
+    Clock::time_point updated_at{};
+    int64_t last_seen = 0;
+    std::string platform;
+    std::string version;
   };
   bool signal_connected_ = false;
   bool snapshot_received_ = false;

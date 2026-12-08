@@ -1,4 +1,4 @@
-import { SettingsDialog, SettingsButton } from "settings_controls.slint";
+import { SettingsDialog, SettingsButton, SettingsToggleRow } from "settings_controls.slint";
 import { WorkbenchStyle } from "workbench_controls.slint";
 import { ScrollView } from "std-widgets.slint";
 import { FlatSurface, UiSurface } from "ui_surface.slint";
@@ -11,8 +11,8 @@ export struct TrustedDeviceEntry {
     display-name: string,
     device-id: string,
     fingerprint: string,
+    source-account: bool,
 }
-
 export global TrustStrings {
     in property <string> title: "Trusted devices";
     in property <string> only: "Only allow trusted devices";
@@ -31,6 +31,10 @@ export global TrustStrings {
     in property <string> show-fingerprint: "View fingerprint";
     in property <string> hide-fingerprint: "Hide fingerprint";
     in property <string> close: "Close";
+    in property <string> account-auto-trust: "同账号设备自动互信";
+    in property <string> account-badge: "同账号";
+    in property <string> manual-section: "手动配对";
+    in property <string> account-section: "同账号互信";
 }
 
 component FingerprintBlock inherits Rectangle {
@@ -62,10 +66,27 @@ component DeviceRow inherits FlatSurface {
             spacing: 6px;
             VerticalLayout {
                 spacing: 2px; horizontal-stretch: 1; min-width: 0px;
-                Text {
-                    text: root.device.display-name;
-                    font-size: root.confirming ? 13px : 12px; font-weight: root.confirming ? 600 : 500;
-                    color: WorkbenchStyle.text; overflow: elide;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: root.device.display-name;
+                        font-size: root.confirming ? 13px : 12px; font-weight: root.confirming ? 600 : 500;
+                        color: WorkbenchStyle.text; overflow: elide;
+                    }
+                    if root.device.source-account: Rectangle {
+                        height: 16px;
+                        width: badge-txt.preferred-width + 10px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px;
+                        background: #e6efff;
+                        badge-txt := Text {
+                            text: TrustStrings.account-badge;
+                            font-size: 10px; font-weight: 500;
+                            color: WorkbenchStyle.accent;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
                 }
                 Text {
                     text: "ID: " + (root.device.device-id == "" ? "—" : root.device.device-id);
@@ -113,10 +134,13 @@ export component TrustedDevicesDialog inherits Rectangle {
     in property <string> notice;
     in property <string> copy-error;
     in property <string> copy-notice;
+    in property <bool> account-signed-in: false;
+    in property <bool> account-auto-trust: true;
     in-out property <string> pairing-input;
     private property <bool> local-fingerprint-open: false;
     callback close;
     callback action(string, string, string);
+    callback toggle-account-auto-trust(bool);
     background: #15223835;
     TouchArea { }
     forward-focus: focus;
@@ -178,6 +202,18 @@ export component TrustedDevicesDialog inherits Rectangle {
                         if root.notice != "": Text {
                             text: root.notice; color: #28734a; font-size: 11px; wrap: word-wrap;
                         }
+                    }
+                }
+                if root.account-signed-in: FlatSurface {
+                    height: 44px; background: white;
+                    outline-color: UiSurface.edge; border-radius: UiRadius.control;
+                    SettingsToggleRow {
+                        x: 12px; width: parent.width - 24px; height: parent.height;
+                        label: TrustStrings.account-auto-trust;
+                        divider: false;
+                        checked: root.account-auto-trust;
+                        toggle-on-click: false;
+                        clicked => { root.toggle-account-auto-trust(!root.account-auto-trust); }
                     }
                 }
                 VerticalLayout {

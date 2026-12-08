@@ -96,9 +96,14 @@ int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const c
   if (stage == MiniRtcSignalExchangeStage::IncomingMessage &&
       !handler->device_login_.Pending()) return 0;
   try {
-    return handler->device_login_.Exchange(stage,
+    const bool was_pending = handler->device_login_.Pending();
+    const int rc = handler->device_login_.Exchange(stage,
         nlohmann::json::parse(message, message + size),
         handler->owner_.trusted_devices_.get(), response, capacity);
+    if (was_pending && !handler->device_login_.Pending() && rc >= 0) {
+      handler->owner_.SetServerCapabilities(handler->device_login_.Capabilities());
+    }
+    return rc;
   } catch (const std::exception&) {
     LOG_ERROR("Device login protocol or identity unavailable");
     return -1;
@@ -156,8 +161,12 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
         continue;
       const std::string id = dev["id"].get<std::string>();
       const bool online = dev["online"].get<bool>();
-      if (!runtime->device_presence_cache_.SetSnapshotOnline(snapshot, id,
-                                                              online))
+      const int64_t last_seen = dev.value("last_seen", static_cast<int64_t>(0));
+      const std::string platform = dev.value("platform", std::string{});
+      const std::string version = dev.value("version", std::string{});
+      if (!runtime->device_presence_cache_.SetSnapshotOnline(
+              snapshot, id, online, DevicePresenceCache::Clock::now(),
+              last_seen, platform, version))
         continue;
       if (!probe_id.empty() && probe_id == id) probe_online = online;
     }
@@ -176,7 +185,12 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
         j["online"].is_boolean()) {
       const std::string id = j["id"].get<std::string>();
       const bool online = j["online"].get<bool>();
-      if (runtime->device_presence_cache_.SetDeltaOnline(id, online)) {
+      const int64_t last_seen = j.value("last_seen", static_cast<int64_t>(0));
+      const std::string platform = j.value("platform", std::string{});
+      const std::string version = j.value("version", std::string{});
+      if (runtime->device_presence_cache_.SetDeltaOnline(
+              id, online, DevicePresenceCache::Clock::now(), last_seen,
+              platform, version)) {
         std::lock_guard<std::mutex> lock(
             runtime->pending_presence_probe_mutex_);
         if (runtime->pending_presence_probe_ &&
@@ -219,6 +233,12 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     runtime->password_change_result_uncertain_ = runtime->password_change_recovery_ &&
                                                 !runtime->password_change_succeeded_;
     runtime->password_change_result_ready_ = true;
+  } else if (type == "account_device_joined" ||
+             type == "account_device_updated" ||
+             type == "account_device_revoked") {
+    if (auto event = ParseAccountServerEvent(j)) {
+      runtime->EnqueueAccountServerEvent(std::move(*event));
+    }
   }
 }
 

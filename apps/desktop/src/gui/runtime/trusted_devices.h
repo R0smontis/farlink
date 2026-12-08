@@ -23,11 +23,13 @@ namespace crossdesk {
 
 class TrustedDevices {
  public:
+  enum class Source { Manual, Account };
   struct Device {
     std::string public_key, name, device_id;
+    Source source = Source::Manual;
     bool operator==(const Device& other) const {
       return public_key == other.public_key && name == other.name &&
-             device_id == other.device_id;
+             device_id == other.device_id && source == other.source;
     }
   };
   enum class ProofFailure {
@@ -63,15 +65,21 @@ class TrustedDevices {
   static constexpr size_t kMaxPairingInfoSize = 2048;
   std::string PairingInfo(const std::string& device_id, const std::string& name) const;
   static std::optional<Device> ParsePairingInfo(std::string_view text);
-  bool Contains(const std::string& public_key) const;
+  bool Contains(const std::string& public_key,
+                bool allow_account_trust = true) const;
   std::vector<Device> List() const;
   // Call only after a local add action for a verified peer or valid pairing info.
   void Add(const Device& device);
   void Remove(const std::string& public_key);
+  // Account Auto-Mesh helpers: strictly isolated to Source::Account entries.
+  // Manual pairings are never modified or removed by account sync or sign-out.
+  bool UpsertAccountDevice(const Device& device);
+  bool RemoveAccountDevice(const std::string& public_key);
+  bool ReconcileAccountDevices(const std::vector<Device>& account_devices);
+  bool ClearAccountDevices();
   // Replace a complete snapshot from the authenticated machine host.
   // Validation and persistence finish before the in-memory list changes.
   void Replace(const std::vector<Device>& devices);
-
  private:
   void Save(const std::map<std::string, Device>& devices) const;
   std::filesystem::path path_;

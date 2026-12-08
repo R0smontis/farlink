@@ -66,6 +66,7 @@ private:
   bool MinimizeMainWindowToTray();
   void BindMainCallbacks(bool gallery_window = false);
   void BindTrustedDeviceCallbacks(bool gallery_window = false);
+  void BindAccountCallbacks(bool gallery_window = false);
   void BindStreamCallbacks(StreamView& view);
   void BeginStreamSettingsSync(StreamView& view, bool push);
   void SyncStreamSettingsSync(StreamView& view);
@@ -135,6 +136,7 @@ private:
   bool AcceptStreamInput(StreamView& view);
   void SyncIncomingControllers();
   void SyncTrustedDevices();
+  void SyncAccountState();
   void SyncFileTransferNotifications();
   void SyncClipboardFileNotification();
   void OpenFileManager(const std::string& remote);

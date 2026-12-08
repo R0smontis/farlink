@@ -582,6 +582,8 @@ int ConfigCenter::Load() {
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
+  account_auto_trust_enabled_.store(
+      ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
   save_remote_previews_.store(
       ini_->GetBoolValue(section_, "save_remote_previews", true));
   pause_video_when_minimized_.store(
@@ -958,6 +960,8 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "privacy_cover_image_path",
                  privacy_cover_image_path_.c_str());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  ini_->SetBoolValue(section_, "account_auto_trust_enabled",
+                     account_auto_trust_enabled_.load());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
   ini_->SetBoolValue(section_, "pause_video_when_minimized",
@@ -1016,6 +1020,8 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   host.SetBoolValue(section_, "nvenc_single_pass", realtime_rc);
   host.SetLongValue(section_, "video_encode_format", static_cast<long>(video_encode_format_));
   host.SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  host.SetBoolValue(section_, "account_auto_trust_enabled",
+                    account_auto_trust_enabled_.load());
   host.SetBoolValue(section_, "enable_privacy_screen", false);
   host.SetBoolValue(section_, "save_remote_previews", false);
   host.SetBoolValue(section_, "enable_ip_direct", false);
@@ -1045,6 +1051,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
       section_, "disable_receiver_padding_probing",
       kDefaultDisableReceiverPaddingProbing);
   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
+  const bool account_auto_trust =
+      host.GetBoolValue(section_, "account_auto_trust_enabled", true);
   MiniRtcSignalServerAddress address{};
   if (!IsValidTurnModeValue(turn) || codec < 0 || codec > static_cast<long>(VIDEO_ENCODE_FORMAT::H265) ||
       (self_hosted && (port < 1 || port > 65535 ||
@@ -1057,7 +1065,9 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
                    {"relay_start_bitrate_bps", std::to_string(relay_bps)},
                    {"disable_receiver_padding_probing",
                     disable_receiver_padding_probing ? "true" : "false"},
-                   {"trusted_devices_only", trusted ? "true" : "false"}}) != 0) return -1;
+                   {"trusted_devices_only", trusted ? "true" : "false"},
+                   {"account_auto_trust_enabled",
+                    account_auto_trust ? "true" : "false"}}) != 0) return -1;
   enable_self_hosted_ = self_hosted;
   signal_server_host_ = server;
   signal_server_port_ = static_cast<int>(port);
@@ -1068,6 +1078,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
   desktop_realtime_rate_control_.store(realtime_rc);
   video_encode_format_ = static_cast<VIDEO_ENCODE_FORMAT>(codec);
   trusted_devices_only_.store(trusted);
+  account_auto_trust_enabled_.store(account_auto_trust);
   return 0;
 }
 
@@ -1496,6 +1507,16 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
   return 0;
 }
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
+int ConfigCenter::SetAccountAutoTrustEnabled(bool enabled) {
+  if (StoreValues({{"account_auto_trust_enabled",
+                    enabled ? "true" : "false"}}) != 0)
+    return -1;
+  account_auto_trust_enabled_.store(enabled);
+  return 0;
+}
+bool ConfigCenter::IsAccountAutoTrustEnabled() const {
+  return account_auto_trust_enabled_.load();
+}
 
 int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
   std::lock_guard lock(preferences_mutex_);

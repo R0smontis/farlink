@@ -54,11 +54,13 @@ bool RecentBadgeShowsOnline(slint::Window &window) {
       static_cast<float>(snapshot->height()) / logical.height;
   const int snapshot_width = static_cast<int>(snapshot->width());
   const int snapshot_height = static_cast<int>(snapshot->height());
-  const int left = std::max(0, static_cast<int>(28.0f * scale_x));
-  const int right = std::min(snapshot_width, static_cast<int>(72.0f * scale_x));
-  const int top = std::max(0, static_cast<int>(304.0f * scale_y));
+  // In SplitHome vertical DeviceListView, the first row sits at y=114..178
+  // and its online badge sits right of the thumbnail/name near x=310..520.
+  const int left = std::max(0, static_cast<int>(300.0f * scale_x));
+  const int right = std::min(snapshot_width, static_cast<int>(540.0f * scale_x));
+  const int top = std::max(0, static_cast<int>(116.0f * scale_y));
   const int bottom =
-      std::min(snapshot_height, static_cast<int>(336.0f * scale_y));
+      std::min(snapshot_height, static_cast<int>(160.0f * scale_y));
   const auto *pixels = snapshot->begin();
   for (int y = top; y < bottom; ++y) {
     for (int x = left; x < right; ++x) {
@@ -652,11 +654,14 @@ bool VerifyMainWindowGeometry() {
     crossdesk::gallery::WindowState placement;
     const float width = component->get_minimum_window_width();
     const float height = component->get_minimum_window_height();
-    if (width != 640.0f || height != 472.0f) return false;
+    if (width != 760.0f || height != 500.0f) return false;
     if (restore) {
       placement.BeginRestore();
       placement.PrepareForShow(window, false, slint::LogicalSize({width, height}),
                                std::nullopt);
+    } else {
+      // SplitHome is resizable (preferred 920x580, min 760x500); anchor at minimum size.
+      window.set_size(slint::LogicalSize({width, height}));
     }
     window.show();
     bool stable = true;
@@ -715,47 +720,56 @@ bool VerifyWorkbenchActions() {
   window->on_connect_requested([&](slint::SharedString id) {
     if (id == "987 654 321") ++connections;
   });
-  click(width / 2 - 48, 150);
-  click(width / 2 - 118, 216);
-  click(width / 2 - 80, 216);
-  click(width / 2 - 42, 216);
+  const float height = window->get_minimum_window_height();
+  // Copy local ID via toolbar local-pill copy button, then open LocalIdentityPopover
+  // via the key button and exercise visibility, refresh, and edit password actions.
+  click(width - 136, 26);
+  click(width - 106, 26);
+  if (!window->get_local_info_open()) return false;
+  click(width - 119, 217);
+  click(width - 85, 217);
+  click(width - 51, 217);
   if (copies != 1 || visibility_changes != 1 || refreshes != 1 ||
       !window->get_reset_password_open()) return false;
   window->set_reset_password_open(false);
+  window->set_local_info_open(true);
   window->set_password_change_pending(true);
-  click(width / 2 - 80, 216);
-  click(width / 2 - 42, 216);
+  click(width - 85, 217);
+  click(width - 51, 217);
   if (refreshes != 1 || window->get_reset_password_open()) return false;
-  click(width * 0.75f - 6, 216);
+  window->set_local_info_open(false);
+  // Quick Connect button in right pane (x=width-74, y=82).
+  click(width - 74, 82);
   // Space activates the focused primary button; pending state blocks repeats.
   window->window().dispatch_key_press_event(" ");
   window->window().dispatch_key_release_event(" ");
   if (connections != 2) return false;
   window->set_connection_pending(true);
-  click(width * 0.75f - 6, 216);
+  click(width - 74, 82);
   if (connections != 2) return false;
   window->set_connection_pending(false);
-  click(width - 38, 20);
-  click(width - 78, 56);
+  // Open Settings from sidebar bottom settings gear button (x=135, y=height-29).
+  click(135, height - 29);
   if (!window->get_settings_open()) return false;
   // Both tabs must remain at the same position, including with a save error.
+  const float settings_y = (height - 446.0f) / 2.0f;
   const float settings_tab_step =
       (std::min(400.0f, width - 40.0f) - 56.0f) / 3.0f;
   const auto settings_tab_x = [&](int index) {
     return width / 2 + (index - 1) * settings_tab_step;
   };
-  click(settings_tab_x(1), 89);
+  click(settings_tab_x(1), settings_y + 76);
   if (window->get_settings_tab() != 1) return false;
-  click(settings_tab_x(0), 89);
+  click(settings_tab_x(0), settings_y + 76);
   if (window->get_settings_tab() != 0) return false;
-  click(settings_tab_x(1), 89);
+  click(settings_tab_x(1), settings_y + 76);
   window->set_gallery_settings_error("Unable to save settings. Please try again.");
-  click(settings_tab_x(0), 89);
+  click(settings_tab_x(0), settings_y + 76);
   if (window->get_settings_tab() != 0) return false;
   window->set_gallery_settings_error("");
   window->set_settings_open(false);
-  // DeskHub follows the ID/IP mode switch when direct IP connections are enabled.
-  click(window->get_ip_direct_enabled() ? 204 : 60, 20);
+  // DeskHub ("设备墙") sits directly in the SplitHome sidebar.
+  click(100, window->get_ip_direct_enabled() ? 218 : 181);
   if (!gallery_opened) return false;
   crossdesk::ui::RecentConnection device{};
   device.remote_id = "987654321";
@@ -768,7 +782,7 @@ bool VerifyWorkbenchActions() {
   window->on_recent_connect([&](slint::SharedString id) {
     recent_connected = id == "987654321";
   });
-  click(100, 344);
+  click(340, 146);
   if (!recent_connected) return false;
   bool password_submitted = false, cancelled = false;
   const std::string long_password = " passphrase! " + std::string(51, 'Z');
@@ -779,13 +793,13 @@ bool VerifyWorkbenchActions() {
   window->set_connection_password(slint::SharedString(long_password));
   window->set_connection_password_required(true);
   window->set_connection_dialog_open(true);
-  click(width / 2 + 62, 312);
-  click(width / 2 - 62, 312);
+  const float prompt_pw_btn_y = height / 2.0f + 82.0f;
+  click(width / 2 + 62, prompt_pw_btn_y);
+  click(width / 2 - 62, prompt_pw_btn_y);
   if (!password_submitted || !cancelled) return false;
   window->set_connection_dialog_open(false);
 
-  // Generic failures show exactly Retry and Cancel, never the password field.
-  // A retry in flight disables Retry so repeated clicks cannot stack sessions.
+  // Generic failures show ConnectErrorAlertView (probable causes + Retry & Cancel).
   bool retried = false;
   window->on_connection_retry([&] { retried = true; });
   window->set_connection_password("");
@@ -798,7 +812,8 @@ bool VerifyWorkbenchActions() {
     std::cerr << "Failure dialog state was not classified as a failure\n";
     return false;
   }
-  click(width / 2 + 62, 278);
+  const float prompt_fail_btn_y = height / 2.0f + 98.0f;
+  click(width / 2 + 62, prompt_fail_btn_y);
   if (!retried) {
     std::cerr << "Failure Retry button did not invoke its callback\n";
     return false;
@@ -806,8 +821,8 @@ bool VerifyWorkbenchActions() {
   window->set_connection_retrying(true);
   retried = false;
   cancelled = false;
-  click(width / 2 + 62, 278);
-  click(width / 2 - 62, 278);
+  click(width / 2 + 62, prompt_fail_btn_y);
+  click(width / 2 - 62, prompt_fail_btn_y);
   if (retried || !cancelled) {
     std::cerr << "Failure Retry must be disabled during teardown; Cancel must work\n";
     return false;
@@ -815,7 +830,7 @@ bool VerifyWorkbenchActions() {
   window->set_connection_retrying(false);
   window->set_connection_retry_after(1);
   retried = false;
-  click(width / 2 + 62, 278);
+  click(width / 2 + 62, prompt_fail_btn_y);
   if (retried) {
     std::cerr << "Failure Retry must stay disabled during the auth cooldown\n";
     return false;
@@ -832,13 +847,13 @@ bool VerifyWorkbenchActions() {
   window->invoke_request_lan_connection_credential("192.0.2.1:52888", slint::SharedString(long_password), "");
   window->set_lan_message("AuthenticationRateLimited");
   window->set_lan_retry_after(1);
-  click(width / 2 + 62, 278);
+  click(width / 2 + 62, prompt_fail_btn_y);
   if (!window->get_lan_failed() || lan_attempts != 1) {
     std::cerr << "LAN throttling must keep the failure dialog open until the cooldown expires\n";
     return false;
   }
   window->set_lan_retry_after(0);
-  click(width / 2 + 62, 278);
+  click(width / 2 + 62, prompt_fail_btn_y);
   if (lan_attempts != 2 || !same_credential) {
     std::cerr << "LAN retry must reuse the submitted credential and its remember choice\n";
     return false;
@@ -848,7 +863,7 @@ bool VerifyWorkbenchActions() {
     std::cerr << "A rejected LAN password must reopen authentication with an empty field\n";
     return false;
   }
-  click(width / 2 - 62, 312);
+  click(width / 2 - 62, prompt_pw_btn_y);
   if (window->get_lan_open()) return false;
 
   // Rounded frames must preserve editor focus, text bindings and Enter actions.
@@ -865,7 +880,7 @@ bool VerifyWorkbenchActions() {
   });
   window->set_alias_input("");
   window->set_alias_open(true);
-  click(width / 2, 238);
+  click(width / 2, height / 2.0f);
   type("Office\n");
   if (!renamed || window->get_alias_open()) {
     std::cerr << "Alias editor did not accept the typed name; text="
@@ -1032,7 +1047,7 @@ bool VerifyRecentPresenceTransition() {
     connect_requested = id == "987654321";
   });
   const auto point =
-      slint::LogicalPosition(slint::Point<float>{100.0f, 344.0f});
+      slint::LogicalPosition(slint::Point<float>{340.0f, 146.0f});
   window->window().dispatch_pointer_press_event(point,
                                                 slint::PointerEventButton::Left);
   window->window().dispatch_pointer_release_event(point,

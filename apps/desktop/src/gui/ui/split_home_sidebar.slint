@@ -1,0 +1,426 @@
+import { SurfaceSeparator, FlatSurface, UiSurface } from "ui_surface.slint";
+import { UiRadius } from "ui_radius.slint";
+import { WorkbenchStyle } from "workbench_controls.slint";
+import { FontAwesomeIcons } from "common.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export struct SidebarGroupItem {
+    id: string,
+    name: string,
+    count: int,
+}
+
+component SidebarNavRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <int> count: -1;
+    in property <bool> active: false;
+    in property <bool> accent-dot: false;
+    callback clicked;
+
+    height: 34px;
+    border-radius: UiRadius.control;
+    background: root.active ? #e6efff : touch.has-hover ? #e9edf4 : transparent;
+    animate background { duration: 100ms; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: stretch;
+
+        Text {
+            width: 15px;
+            text: root.icon;
+            font-family: "Font Awesome 6 Free";
+            font-weight: 900;
+            font-size: 12px;
+            color: root.active ? WorkbenchStyle.accent : #5c6a80;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? WorkbenchStyle.accent : WorkbenchStyle.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.accent-dot: Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: WorkbenchStyle.accent;
+        }
+
+        if root.count >= 0: Text {
+            text: "" + root.count;
+            font-size: 11px;
+            font-weight: 500;
+            color: root.active ? WorkbenchStyle.accent : WorkbenchStyle.muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SplitHomeSidebar inherits Rectangle {
+    // Active nav keys: "all", "account", "lan", "recent", or "group:<index>"
+    in property <string> active-nav: "all";
+    in property <bool> ip-direct-enabled: true;
+    in property <bool> lan-mode: false;
+    in property <int> all-count: 0;
+    in property <int> account-device-count: 0;
+    in property <int> recent-count: 0;
+    in property <[string]> recent-groups;
+    in property <int> recent-group-index: 0;
+
+    // Account state
+    in property <bool> account-signed-in: false;
+    in property <bool> account-busy: false;
+    in property <string> account-username: "";
+
+    // Connection health (status-as-entry)
+    in property <color> status-dot-color: WorkbenchStyle.success;
+    in property <string> status-label: "";
+    in property <bool> status-popover-open: false;
+    in property <bool> has-update: false;
+
+    // Localized short labels
+    in property <string> label-sign-in: "登录账号";
+    in property <string> label-synced: "已同步";
+    in property <string> label-all: "全部设备";
+    in property <string> label-my-devices: "我的设备";
+    in property <string> label-lan: "局域网";
+    in property <string> label-recent: "最近连接";
+    in property <string> label-groups: "分组";
+    in property <string> label-deskhub: "设备墙";
+    in property <string> label-settings: "设置";
+
+    callback select-nav(string);
+    callback select-group(int);
+    callback open-account();
+    callback sync-account();
+    callback open-deskhub();
+    callback toggle-status-popover();
+    callback open-settings();
+    callback toggle-menu();
+
+    width: 204px;
+    background: #f3f5f9;
+
+    // Right hairline border
+    SurfaceSeparator {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        vertical: true;
+        outline-color: UiSurface.separator;
+    }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 1px;
+        height: parent.height;
+        padding: 12px;
+        spacing: 10px;
+
+        // Top: Account Entry Card
+        FlatSurface {
+            height: 48px;
+            border-radius: UiRadius.surface;
+            background: account-touch.has-hover ? #ffffff : #fafbfd;
+            outline-color: UiSurface.edge;
+
+            account-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-account(); }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 9px;
+                alignment: stretch;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: root.account-signed-in ? WorkbenchStyle.accent : #dce5f4;
+                    Text {
+                        text: root.account-signed-in ? FontAwesomeIcons.user : FontAwesomeIcons.user;
+                        font-family: "Font Awesome 6 Free";
+                        font-weight: 900;
+                        font-size: 12px;
+                        color: root.account-signed-in ? white : #536685;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 1px;
+
+                    Text {
+                        text: root.account-signed-in ? root.account-username : root.label-sign-in;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                        overflow: elide;
+                    }
+
+                    if root.account-signed-in: HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 2.5px;
+                            background: WorkbenchStyle.success;
+                        }
+                        Text {
+                            text: root.account-busy ? "…" : root.label-synced;
+                            font-size: 10px;
+                            color: WorkbenchStyle.muted;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.account-signed-in: Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: UiRadius.control;
+                    background: sync-touch.has-hover ? #e6efff : transparent;
+                    sync-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !root.account-busy;
+                        clicked => { root.sync-account(); }
+                    }
+                    Text {
+                        text: FontAwesomeIcons.rotate;
+                        font-family: "Font Awesome 6 Free";
+                        font-weight: 900;
+                        font-size: 11px;
+                        color: WorkbenchStyle.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Middle: Primary Navigation & Groups
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: as-needed;
+            viewport-width: self.visible-width;
+            viewport-height: nav-list.preferred-height;
+
+            nav-list := VerticalLayout {
+                width: parent.visible-width;
+                spacing: 3px;
+                alignment: start;
+
+                SidebarNavRow {
+                    icon: FontAwesomeIcons.display;
+                    label: root.label-all;
+                    count: root.all-count;
+                    active: !root.lan-mode && root.active-nav == "all";
+                    clicked => { root.select-nav("all"); }
+                }
+
+                if root.account-signed-in || root.account-device-count > 0: SidebarNavRow {
+                    icon: FontAwesomeIcons.laptop;
+                    label: root.label-my-devices;
+                    count: root.account-device-count;
+                    active: !root.lan-mode && root.active-nav == "account";
+                    clicked => { root.select-nav("account"); }
+                }
+
+                if root.ip-direct-enabled: SidebarNavRow {
+                    icon: FontAwesomeIcons.network-wired;
+                    label: root.label-lan;
+                    active: root.lan-mode;
+                    clicked => { root.select-nav("lan"); }
+                }
+
+                SidebarNavRow {
+                    icon: FontAwesomeIcons.clock;
+                    label: root.label-recent;
+                    count: root.recent-count;
+                    active: !root.lan-mode && root.active-nav == "recent";
+                    clicked => { root.select-nav("recent"); }
+                }
+
+                Rectangle { height: 6px; }
+                SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+                Rectangle { height: 4px; }
+
+                SidebarNavRow {
+                    icon: FontAwesomeIcons.table-cells-large;
+                    label: root.label-deskhub;
+                    active: false;
+                    clicked => { root.open-deskhub(); }
+                }
+
+                if !root.lan-mode && root.recent-groups.length > 1: VerticalLayout {
+                    spacing: 2px;
+                    Rectangle { height: 6px; }
+                    Text {
+                        text: root.label-groups;
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.muted;
+                    }
+                    for group-name[idx] in root.recent-groups: Rectangle {
+                        height: idx == 0 ? 0px : 30px;
+                        visible: idx > 0;
+                        if idx > 0: SidebarNavRow {
+                            width: parent.width;
+                            height: 30px;
+                            icon: FontAwesomeIcons.folder;
+                            label: group-name;
+                            active: !root.lan-mode && root.active-nav == "group" && root.recent-group-index == idx;
+                            clicked => { root.select-group(idx); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom: Status-as-Entry + Settings + Menu
+        SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
+
+        HorizontalLayout {
+            height: 34px;
+            spacing: 6px;
+
+            // Clickable Status-as-Entry pill (opens StatusDetailPopover)
+            FlatSurface {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: 34px;
+                border-radius: UiRadius.control;
+                background: root.status-popover-open ? #e6efff : status-touch.has-hover ? #ffffff : #fafbfd;
+                outline-color: root.status-popover-open ? WorkbenchStyle.accent : UiSurface.edge;
+
+                status-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-status-popover(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 8px;
+                    spacing: 7px;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 3.5px;
+                        background: root.status-dot-color;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.status-label;
+                        font-size: 11px;
+                        font-weight: 500;
+                        color: WorkbenchStyle.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.status-popover-open ? FontAwesomeIcons.angle-down : FontAwesomeIcons.angle-up;
+                        font-family: "Font Awesome 6 Free";
+                        font-weight: 900;
+                        font-size: 10px;
+                        color: WorkbenchStyle.muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Settings button
+            FlatSurface {
+                width: 34px;
+                height: 34px;
+                border-radius: UiRadius.control;
+                background: settings-touch.has-hover ? #ffffff : #fafbfd;
+                outline-color: UiSurface.edge;
+
+                settings-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-settings(); }
+                }
+
+                Text {
+                    text: FontAwesomeIcons.gear;
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 13px;
+                    color: #4f5f76;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Menu button (with update indicator dot)
+            FlatSurface {
+                width: 34px;
+                height: 34px;
+                border-radius: UiRadius.control;
+                background: menu-touch.has-hover ? #ffffff : #fafbfd;
+                outline-color: UiSurface.edge;
+
+                menu-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-menu(); }
+                }
+
+                Text {
+                    text: FontAwesomeIcons.bars;
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 13px;
+                    color: #4f5f76;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                if root.has-update: Rectangle {
+                    x: parent.width - 9px;
+                    y: 5px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: WorkbenchStyle.accent;
+                }
+            }
+        }
+    }
+}
