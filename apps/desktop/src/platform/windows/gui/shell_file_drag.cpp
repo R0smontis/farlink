@@ -55,6 +55,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>

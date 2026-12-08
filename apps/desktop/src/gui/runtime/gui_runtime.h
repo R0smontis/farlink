@@ -8,6 +8,8 @@
 #define _GUI_RUNTIME_H_
 
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <functional>
 #include <cstdint>
 #include <deque>
@@ -15,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
