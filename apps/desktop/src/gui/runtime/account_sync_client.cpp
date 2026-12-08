@@ -4,6 +4,7 @@
 
 #include "runtime/account_sync_client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <utility>
@@ -145,9 +146,10 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
   }
 
   auto dispatch = [&](auto& client) {
-    client.set_connection_timeout(std::max(1, endpoint.timeout_seconds), 0);
-    client.set_read_timeout(std::max(1, endpoint.timeout_seconds), 0);
-    client.set_write_timeout(std::max(1, endpoint.timeout_seconds), 0);
+    const int timeout_s = (std::max)(1, endpoint.timeout_seconds);
+    client.set_connection_timeout(timeout_s, 0);
+    client.set_read_timeout(timeout_s, 0);
+    client.set_write_timeout(timeout_s, 0);
     httplib::Result r;
     if (method == "GET") {
       r = client.Get(path, headers);

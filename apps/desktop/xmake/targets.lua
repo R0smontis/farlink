@@ -1650,6 +1650,9 @@ function setup_targets()
         add_defines("FMT_CONSTEVAL=")
         add_packages("slint", {public = true})
         add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
+        if not is_os("macosx") then
+            add_packages("cpp-httplib")
+        end
         add_defines("ASIO_STANDALONE")
         add_files("apps/desktop/src/network/lan/*.cpp")
         if is_config("CROSSDESK_PORTABLE", true) then
