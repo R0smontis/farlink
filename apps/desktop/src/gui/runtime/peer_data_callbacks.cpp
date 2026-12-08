@@ -391,26 +391,45 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
 
   if (remote_action.type == ControlType::video_settings_status) {
+    MiniRtcPeerPtr* target_peer = nullptr;
+    VideoSettings applied{};
+    bool sync_local_peer = false;
     if (auto props = runtime->FindRemoteSession(remote_id)) {
       if (source_id != props->control_data_label_) return;
-      std::lock_guard lock(props->video_settings_mutex_);
-      if (!props->video_settings_supported_) return;
-      if (remote_action.vs.accepted &&
-          static_cast<int32_t>(remote_action.vs.request_id -
-                               props->applied_video_settings_.request_id) >= 0) {
-        props->applied_video_settings_ = remote_action.vs;
+      {
+        std::lock_guard lock(props->video_settings_mutex_);
+        if (!props->video_settings_supported_) return;
+        if (remote_action.vs.accepted &&
+            static_cast<int32_t>(remote_action.vs.request_id -
+                                 props->applied_video_settings_.request_id) >= 0) {
+          props->applied_video_settings_ = remote_action.vs;
+          applied = remote_action.vs;
+          sync_local_peer = applied.frame_rate > 0;
+        }
+        if (remote_action.vs.request_id == props->video_settings_.request_id) {
+          props->video_settings_pending_ = false;
+          props->video_settings_failed_ = !remote_action.vs.accepted;
+          if (remote_action.vs.accepted) {
+            props->video_settings_ = remote_action.vs;
+            props->applied_video_settings_ = remote_action.vs;
+          } else {
+            const auto request_id = props->video_settings_.request_id;
+            props->video_settings_ = props->applied_video_settings_;
+            props->video_settings_.request_id = request_id;
+          }
+        }
       }
-      if (remote_action.vs.request_id != props->video_settings_.request_id) return;
-      props->video_settings_pending_ = false;
-      props->video_settings_failed_ = !remote_action.vs.accepted;
-      if (remote_action.vs.accepted) {
-        props->video_settings_ = remote_action.vs;
-        props->applied_video_settings_ = remote_action.vs;
-      } else {
-        const auto request_id = props->video_settings_.request_id;
-        props->video_settings_ = props->applied_video_settings_;
-        props->video_settings_.request_id = request_id;
+      if (sync_local_peer) {
+        target_peer = handler->IsDirect() ? handler->DirectPeer() : props->peer_;
       }
+    }
+    if (sync_local_peer && target_peer != nullptr) {
+      const int effective_preference = crossdesk::EffectiveDegradationPreference(
+          applied.frame_rate, applied.adaptive_resolution);
+      MiniRtcUpdateVideoSettings(
+          target_peer, wire_id.data(), wire_id.size(),
+          static_cast<MiniRtcVideoQuality>(applied.quality), applied.frame_rate,
+          static_cast<MiniRtcVideoDegradationPreference>(effective_preference));
     }
     return;
   }
