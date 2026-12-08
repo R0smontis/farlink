@@ -374,6 +374,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::optional<AccountNotification> ActiveAccountNotification() const;
   AccountEndpoint CurrentAccountEndpoint() const;
   void ApplyAccountTrustMeshLocked();
+  void PushAccountTask(std::future<void> task);
+  void DrainAccountTasks();
 
   mutable std::mutex server_capabilities_mutex_;
   ServerCapabilities server_capabilities_;
@@ -386,6 +388,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::atomic<bool> account_ui_dirty_{false};
   std::string account_last_error_;
   bool account_totp_required_ = false;
+  std::mutex account_tasks_mutex_;
   std::vector<std::future<void>> account_tasks_;
   void SetControllerPrivacySupport(const std::string& remote_id, bool supported);
   // Caller holds connection_status_mutex_ exclusively. Turns privacy off when

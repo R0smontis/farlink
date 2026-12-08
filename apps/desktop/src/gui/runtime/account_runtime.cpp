@@ -49,11 +49,33 @@ ServerCapabilities GuiRuntime::GetServerCapabilities() const {
 AccountEndpoint GuiRuntime::CurrentAccountEndpoint() const {
   AccountEndpoint ep;
   if (!config_center_) return ep;
-  ep.host = config_center_->GetSignalServerHost();
-  ep.port = config_center_->GetSignalServerPort();
-  ep.ca_cert_path = config_center_->GetSignalServerCaCertPath();
+  const bool self_hosted = config_center_->IsSelfHosted();
+  if (self_hosted) {
+    ep.host = config_center_->GetSignalServerHost();
+    ep.port = config_center_->GetSignalServerPort();
+    ep.ca_cert_path = config_center_->GetSignalServerCaCertPath();
+  } else {
+    ep.host = config_center_->GetDefaultServerHost();
+    ep.port = config_center_->GetDefaultSignalServerPort();
+  }
   ep.use_tls = true;
   return ep;
+}
+
+void GuiRuntime::PushAccountTask(std::future<void> task) {
+  std::lock_guard lock(account_tasks_mutex_);
+  account_tasks_.push_back(std::move(task));
+}
+
+void GuiRuntime::DrainAccountTasks() {
+  std::vector<std::future<void>> tasks;
+  {
+    std::lock_guard lock(account_tasks_mutex_);
+    tasks.swap(account_tasks_);
+  }
+  for (auto& f : tasks) {
+    if (f.valid()) f.wait();
+  }
 }
 
 void GuiRuntime::LoadAccountSession() {
@@ -61,7 +83,11 @@ void GuiRuntime::LoadAccountSession() {
   const std::filesystem::path dir = path_manager_->GetConfigPath();
   if (dir.empty()) return;
   account_session_store_ = std::make_unique<AccountSessionStore>(dir);
-  auto loaded = account_session_store_->Load();
+  std::string load_error;
+  auto loaded = account_session_store_->Load(&load_error);
+  if (!load_error.empty()) {
+    LOG_WARN("Failed to load account session store: {}", load_error);
+  }
   {
     std::lock_guard lock(account_state_mutex_);
     account_session_ = std::move(loaded);
@@ -117,16 +143,20 @@ void GuiRuntime::EnqueueAccountServerEvent(AccountServerEvent event) {
 }
 
 bool GuiRuntime::HandleAccountEvents() {
-  // Prune finished background tasks.
-  account_tasks_.erase(
-      std::remove_if(account_tasks_.begin(), account_tasks_.end(),
-                     [](const std::future<void>& f) {
-                       return !f.valid() ||
-                              f.wait_for(std::chrono::seconds(0)) ==
-                                  std::future_status::ready;
-                     }),
-      account_tasks_.end());
-
+  // Prune finished background tasks without holding the mutex across destruction.
+  std::vector<std::future<void>> finished;
+  {
+    std::lock_guard lock(account_tasks_mutex_);
+    for (auto it = account_tasks_.begin(); it != account_tasks_.end();) {
+      if (!it->valid() ||
+          it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        finished.push_back(std::move(*it));
+        it = account_tasks_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   std::deque<AccountServerEvent> batch;
   {
     std::lock_guard lock(account_state_mutex_);
@@ -253,7 +283,7 @@ void GuiRuntime::StartAccountLogin(const std::string& username,
     account_totp_required_ = false;
   }
 
-  account_tasks_.push_back(std::async(std::launch::async, [this, ep, username,
+  PushAccountTask(std::async(std::launch::async, [this, ep, username,
                                                            password, totp_code,
                                                            device_id, pub_key,
                                                            host_name, platform,
@@ -306,22 +336,68 @@ void GuiRuntime::StartAccountRegister(const std::string& invite_code,
                                       const std::string& password) {
   if (account_busy_.exchange(true, std::memory_order_acq_rel)) return;
   const AccountEndpoint ep = CurrentAccountEndpoint();
+  const std::string device_id = client_id_;
+  const std::string pub_key = trusted_devices_ ? trusted_devices_->PublicKey() : "";
+  const std::string host_name = GetHostName();
+  const std::string platform = CurrentPlatformLabel();
+  const bool auto_trust =
+      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
   {
     std::lock_guard lock(account_state_mutex_);
     account_last_error_.clear();
     account_totp_required_ = false;
   }
-  account_tasks_.push_back(std::async(std::launch::async, [this, ep, invite_code,
-                                                           username, password]() {
+  PushAccountTask(std::async(std::launch::async, [this, ep, invite_code,
+                                                  username, password,
+                                                  device_id, pub_key,
+                                                  host_name, platform,
+                                                  auto_trust]() {
     const auto err = AccountSyncClient::Register(ep, invite_code, username, password);
-    if (err.Ok()) {
+    if (!err.Ok()) {
+      {
+        std::lock_guard lock(account_state_mutex_);
+        account_last_error_ = FormatApiErrorMessage(err);
+      }
       account_busy_.store(false, std::memory_order_release);
-      StartAccountLogin(username, password, "");
+      account_ui_dirty_.store(true, std::memory_order_release);
       return;
     }
-    {
+
+    AccountLoginParams params;
+    params.username = username;
+    params.password = password;
+    params.device_id = device_id;
+    params.public_key = pub_key;
+    params.host_name = host_name;
+    params.platform = platform;
+    params.auto_trust_enabled = auto_trust;
+    if (trusted_devices_) {
+      params.sign_transcript = [this](std::string_view transcript) {
+        return trusted_devices_->Sign(transcript);
+      };
+    }
+    auto res = AccountSyncClient::Login(ep, params);
+    if (res.error.Ok()) {
+      auto devs = AccountSyncClient::ListDevices(ep, res.session.access_token);
+      if (devs.error.Ok()) res.session.devices = std::move(devs.devices);
+      auto grps = AccountSyncClient::ListGroups(ep, res.session.access_token);
+      if (grps.error.Ok()) res.session.groups = std::move(grps.groups);
+      {
+        std::lock_guard lock(account_state_mutex_);
+        account_session_ = std::move(res.session);
+        account_last_error_.clear();
+        account_totp_required_ = false;
+        if (account_session_store_) {
+          account_session_store_->Save(*account_session_);
+        }
+        ApplyAccountTrustMeshLocked();
+      }
+      PublishSharedIdentity();
+      need_to_send_recent_connections_.store(true, std::memory_order_release);
+    } else {
       std::lock_guard lock(account_state_mutex_);
-      account_last_error_ = FormatApiErrorMessage(err);
+      account_totp_required_ = res.error.totp_required;
+      account_last_error_ = FormatApiErrorMessage(res.error);
     }
     account_busy_.store(false, std::memory_order_release);
     account_ui_dirty_.store(true, std::memory_order_release);
@@ -338,7 +414,7 @@ void GuiRuntime::StartAccountSync() {
   if (account_busy_.exchange(true, std::memory_order_acq_rel)) return;
   const AccountEndpoint ep = CurrentAccountEndpoint();
 
-  account_tasks_.push_back(std::async(std::launch::async, [this, ep, snapshot]() mutable {
+  PushAccountTask(std::async(std::launch::async, [this, ep, snapshot]() mutable {
     auto devs = AccountSyncClient::ListDevices(ep, snapshot.access_token);
     if (devs.error.http_status == 401 && !snapshot.refresh_token.empty()) {
       auto refreshed = AccountSyncClient::Refresh(ep, snapshot);
@@ -363,8 +439,12 @@ void GuiRuntime::StartAccountSync() {
       PublishSharedIdentity();
       need_to_send_recent_connections_.store(true, std::memory_order_release);
     } else if (devs.error.http_status == 401) {
+      LOG_WARN("Account sync rejected with HTTP 401; session expired");
       std::lock_guard lock(account_state_mutex_);
       account_last_error_ = "session_expired";
+    } else {
+      LOG_WARN("Account sync failed (http={}, code={}): {}",
+               devs.error.http_status, devs.error.code, devs.error.message);
     }
     account_busy_.store(false, std::memory_order_release);
     account_ui_dirty_.store(true, std::memory_order_release);
@@ -387,7 +467,7 @@ void GuiRuntime::StartAccountLogout() {
 
   if (!token.empty()) {
     const AccountEndpoint ep = CurrentAccountEndpoint();
-    account_tasks_.push_back(std::async(std::launch::async, [ep, token]() {
+    PushAccountTask(std::async(std::launch::async, [ep, token]() {
       (void)AccountSyncClient::Logout(ep, token, true);
     }));
   }
@@ -409,7 +489,7 @@ void GuiRuntime::StartAccountRevokeDevice(const std::string& device_id) {
     }
   }
   const AccountEndpoint ep = CurrentAccountEndpoint();
-  account_tasks_.push_back(std::async(std::launch::async,
+  PushAccountTask(std::async(std::launch::async,
                                       [this, ep, token, device_id, target_pub]() {
     const auto err = AccountSyncClient::RevokeDevice(ep, token, device_id);
     if (err.Ok()) {
@@ -457,7 +537,7 @@ void GuiRuntime::StartAccountSetHostAutoTrust(bool enabled) {
 
   if (!token.empty() && !bound_id.empty()) {
     const AccountEndpoint ep = CurrentAccountEndpoint();
-    account_tasks_.push_back(std::async(std::launch::async,
+    PushAccountTask(std::async(std::launch::async,
                                         [ep, token, bound_id, enabled]() {
       AccountDevicePatch patch;
       patch.auto_trust_enabled = enabled;
@@ -475,7 +555,7 @@ void GuiRuntime::StartAccountCreateGroup(const std::string& name) {
     token = account_session_->access_token;
   }
   const AccountEndpoint ep = CurrentAccountEndpoint();
-  account_tasks_.push_back(std::async(std::launch::async, [this, ep, token, name]() {
+  PushAccountTask(std::async(std::launch::async, [this, ep, token, name]() {
     auto res = AccountSyncClient::CreateGroup(ep, token, name, 0);
     if (res.error.Ok() && !res.group.id.empty()) {
       std::lock_guard lock(account_state_mutex_);
@@ -499,7 +579,7 @@ void GuiRuntime::StartAccountDeleteGroup(const std::string& group_id) {
     token = account_session_->access_token;
   }
   const AccountEndpoint ep = CurrentAccountEndpoint();
-  account_tasks_.push_back(std::async(std::launch::async,
+  PushAccountTask(std::async(std::launch::async,
                                       [this, ep, token, group_id]() {
     const auto err = AccountSyncClient::DeleteGroup(ep, token, group_id);
     if (err.Ok()) {

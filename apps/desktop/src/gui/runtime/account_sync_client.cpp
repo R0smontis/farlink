@@ -203,8 +203,8 @@ AccountApiError ParseApiResponse(const RawHttpResponse& raw,
         if (j.contains("message") && j["message"].is_string()) {
           err.message = j["message"].get<std::string>();
         }
-        err.retry_after = j.value("retry_after", 0);
-        err.totp_required = j.value("totp_required", false);
+        err.retry_after = JsonInt(j, "retry_after", 0);
+        err.totp_required = JsonBool(j, "totp_required", false);
       }
       if (parsed_out) *parsed_out = std::move(j);
     }
@@ -222,8 +222,8 @@ AccountApiError AccountSyncClient::Register(const AccountEndpoint& endpoint,
                                             const std::string& username,
                                             const std::string& password) {
   const nlohmann::json body = {
-      {"invite_code", invite_code},
-      {"username", username},
+      {"invite_code", TrimAscii(invite_code)},
+      {"username", TrimAscii(username)},
       {"password", password},
   };
   const auto raw =
@@ -234,8 +234,9 @@ AccountApiError AccountSyncClient::Register(const AccountEndpoint& endpoint,
 AccountSessionResult AccountSyncClient::Login(const AccountEndpoint& endpoint,
                                               const AccountLoginParams& params) {
   AccountSessionResult out;
+  const std::string trimmed_username = TrimAscii(params.username);
   nlohmann::json body = {
-      {"username", params.username},
+      {"username", trimmed_username},
       {"password", params.password},
   };
   if (!params.totp_code.empty()) {
@@ -247,7 +248,7 @@ AccountSessionResult AccountSyncClient::Login(const AccountEndpoint& endpoint,
                            std::chrono::system_clock::now().time_since_epoch())
                            .count();
     const std::string transcript = BuildAccountBindTranscript(
-        params.username, params.device_id, params.public_key, ts);
+        trimmed_username, params.device_id, params.public_key, ts);
     const std::string sig = params.sign_transcript(transcript);
     if (sig.empty()) {
       out.error.code = "sign_failed";
@@ -273,20 +274,23 @@ AccountSessionResult AccountSyncClient::Login(const AccountEndpoint& endpoint,
 
   out.session.server_host = endpoint.host;
   out.session.server_port = endpoint.port;
-  out.session.access_token = parsed.value("access_token", "");
-  out.session.refresh_token = parsed.value("refresh_token", "");
-  out.session.access_expires_at =
-      parsed.value("access_expires_at", static_cast<int64_t>(0));
-  out.session.refresh_expires_at =
-      parsed.value("refresh_expires_at", static_cast<int64_t>(0));
+  out.session.access_token = JsonString(parsed, "access_token");
+  out.session.refresh_token = JsonString(parsed, "refresh_token");
+  out.session.access_expires_at = JsonInt64(parsed, "access_expires_at", 0);
+  out.session.refresh_expires_at = JsonInt64(parsed, "refresh_expires_at", 0);
   out.session.bound_device_id = params.device_id;
   if (parsed.contains("user") && parsed["user"].is_object()) {
     const auto& u = parsed["user"];
-    out.session.username = u.value("username", params.username);
-    out.session.role = u.value("role", "user");
-    out.session.totp_enabled = u.value("totp_enabled", false);
+    out.session.username = JsonString(u, "username", trimmed_username);
+    std::string role = JsonString(u, "role");
+    if (role.empty()) {
+      role = JsonBool(u, "is_admin", false) ? "admin" : "user";
+    }
+    out.session.role = std::move(role);
+    out.session.totp_enabled = JsonBool(u, "totp_enabled", false);
   } else {
-    out.session.username = params.username;
+    out.session.username = trimmed_username;
+    out.session.role = "user";
   }
   return out;
 }
@@ -302,12 +306,10 @@ AccountSessionResult AccountSyncClient::Refresh(const AccountEndpoint& endpoint,
   out.error = ParseApiResponse(raw, &parsed);
   if (!out.error.Ok() || !parsed.is_object()) return out;
 
-  out.session.access_token = parsed.value("access_token", "");
-  out.session.refresh_token = parsed.value("refresh_token", "");
-  out.session.access_expires_at =
-      parsed.value("access_expires_at", static_cast<int64_t>(0));
-  out.session.refresh_expires_at =
-      parsed.value("refresh_expires_at", static_cast<int64_t>(0));
+  out.session.access_token = JsonString(parsed, "access_token");
+  out.session.refresh_token = JsonString(parsed, "refresh_token");
+  out.session.access_expires_at = JsonInt64(parsed, "access_expires_at", 0);
+  out.session.refresh_expires_at = JsonInt64(parsed, "refresh_expires_at", 0);
   return out;
 }
 
@@ -456,8 +458,8 @@ AccountTotpResult AccountSyncClient::SetupTotp(const AccountEndpoint& endpoint,
                                       access_token, "{}");
   out.error = ParseApiResponse(raw, &parsed);
   if (!out.error.Ok() || !parsed.is_object()) return out;
-  out.setup.secret = parsed.value("secret", "");
-  out.setup.otpauth_uri = parsed.value("otpauth_uri", "");
+  out.setup.secret = JsonString(parsed, "secret");
+  out.setup.otpauth_uri = JsonString(parsed, "otpauth_uri");
   return out;
 }
 

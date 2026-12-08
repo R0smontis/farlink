@@ -153,8 +153,10 @@ bool GuiRuntime::PairedContactsPeerIdentityVerified(const std::string& id,
            it->second.handshake.peer_verified();
   }
   const auto verified = VerifiedController(id);
+  const bool allow_account =
+      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
   return verified && trusted_devices_ &&
-         trusted_devices_->Contains(verified->public_key);
+         trusted_devices_->Contains(verified->public_key, allow_account);
 }
 
 bool GuiRuntime::HandlePairedContactsChallenge(
@@ -211,7 +213,9 @@ bool GuiRuntime::HandlePairedContactsOptOut(
              std::string_view signature) {
         if (!trusted_devices_) return false;
         const std::string key(public_key);
-        if (!trusted_devices_->Contains(key)) return false;
+        const bool allow_account =
+            !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+        if (!trusted_devices_->Contains(key, allow_account)) return false;
         return TrustedDevices::VerifySignature(
             key, transcript, std::string(signature));
       };
@@ -225,7 +229,10 @@ bool GuiRuntime::HandlePairedContactsOptOut(
   std::string expected_key;
   if (!controller_side) {
     const auto verified = VerifiedController(id);
-    if (!verified || !trusted_devices_->Contains(verified->public_key))
+    const bool allow_account =
+        !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+    if (!verified ||
+        !trusted_devices_->Contains(verified->public_key, allow_account))
       return true;
     expected_key = verified->public_key;
   }
@@ -310,7 +317,9 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
              std::string_view signature) {
         if (!trusted_devices_) return false;
         const std::string key(public_key);
-        if (!trusted_devices_->Contains(key)) return false;
+        const bool allow_account =
+            !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+        if (!trusted_devices_->Contains(key, allow_account)) return false;
         return TrustedDevices::VerifySignature(
             key, transcript, std::string(signature));
       };
@@ -321,7 +330,10 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
     LOG_DEBUG("Rejected paired contacts from {}: {}", id, error);
     return true;
   }
-  if (!trusted_devices_->Contains(bundle->sender_public_key)) return true;
+  const bool allow_account =
+      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+  if (!trusted_devices_->Contains(bundle->sender_public_key, allow_account))
+    return true;
   if (!FreshTimestamp(bundle->issued_at, kMaxContactAgeSeconds)) return true;
   // The host uses its persistent LAN ID on the wire. A controller uses a
   // random ID assigned by this host for this connection. Bind its trust proof

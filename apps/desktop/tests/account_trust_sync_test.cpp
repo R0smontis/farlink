@@ -229,6 +229,41 @@ int main() {
            "SetDeltaOnline must update online/last_seen without wiping platform");
   }
 
+  // 6. Go server wire compatibility: integer group id, JSON nulls, username trimming.
+  {
+    const std::string trimmed = BuildAccountBindTranscript(
+        "  Alice  ", " 999888777 ", peer_b.PublicKey(), 1765200000);
+    Expect(trimmed == "[\"farlink.account-bind.v1\",\"alice\",\"999888777\",\"" +
+                          LowerAscii(peer_b.PublicKey()) + "\",\"1765200000\"]",
+           "BuildAccountBindTranscript must trim whitespace before lowercasing");
+
+    const nlohmann::json go_group = {
+        {"id", 42},
+        {"name", "Lab"},
+        {"sort_order", 2},
+        {"created_at", 1765200000},
+        {"updated_at", nullptr},
+    };
+    const auto parsed_group = AccountGroupFromJson(go_group);
+    Expect(parsed_group.id == "42" && parsed_group.name == "Lab" &&
+               parsed_group.sort_order == 2 && parsed_group.updated_at == 0,
+           "AccountGroupFromJson must accept integer id and null timestamps");
+
+    const nlohmann::json null_device = {
+        {"device_id", "123456789"},
+        {"public_key", peer_c.PublicKey()},
+        {"alias", nullptr},
+        {"host_name", nullptr},
+        {"platform", "macos"},
+        {"groups", nullptr},
+        {"auto_trust_enabled", nullptr},
+    };
+    const auto parsed_dev = AccountDeviceFromJson(null_device);
+    Expect(parsed_dev.device_id == "123456789" && parsed_dev.alias.empty() &&
+               parsed_dev.auto_trust_enabled,
+           "AccountDeviceFromJson must tolerate JSON null fields without throwing");
+  }
+
   std::error_code ec;
   std::filesystem::remove_all(dir_a, ec);
   std::filesystem::remove_all(dir_b, ec);

@@ -121,8 +121,10 @@ std::string GuiRuntime::VerifiedPortForwardConsentKey(
   // stranger's word.
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(remote_id);
+  const bool allow_account =
+      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
   if (it == controller_trust_.end() ||
-      !it->second.IsTrusted(trusted_devices_.get()))
+      !it->second.IsTrusted(trusted_devices_.get(), allow_account))
     return {};
   return "trusted/" + it->second.verified->public_key;
 }
@@ -278,7 +280,9 @@ bool GuiRuntime::SetHostPortForwardConsent(
     return false;
   }
   const auto public_key = device_key.substr(prefix.size());
-  if (!trusted_devices_ || !trusted_devices_->Contains(public_key)) {
+  const bool allow_account =
+      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
+  if (!trusted_devices_ || !trusted_devices_->Contains(public_key, allow_account)) {
     if (error)
       *error = "no trusted device with this public key is pinned locally";
     return false;

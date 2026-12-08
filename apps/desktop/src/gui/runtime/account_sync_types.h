@@ -105,12 +105,68 @@ struct AccountNotification {
   bool can_revoke = false;
 };
 
+inline std::string TrimAscii(std::string_view input) {
+  size_t start = 0;
+  while (start < input.size() &&
+         std::isspace(static_cast<unsigned char>(input[start]))) {
+    ++start;
+  }
+  size_t end = input.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(input[end - 1]))) {
+    --end;
+  }
+  return std::string(input.substr(start, end - start));
+}
+
 inline std::string LowerAscii(std::string_view input) {
   std::string out(input);
   std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
   return out;
+}
+
+inline std::string JsonString(const nlohmann::json& j, const char* key,
+                              std::string fallback = {}) {
+  if (!j.is_object()) return fallback;
+  const auto it = j.find(key);
+  if (it == j.end() || !it->is_string()) return fallback;
+  return it->get<std::string>();
+}
+
+inline std::string JsonStringOrInt64(const nlohmann::json& j, const char* key,
+                                     std::string fallback = {}) {
+  if (!j.is_object()) return fallback;
+  const auto it = j.find(key);
+  if (it == j.end()) return fallback;
+  if (it->is_string()) return it->get<std::string>();
+  if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+  if (it->is_number_unsigned()) return std::to_string(it->get<uint64_t>());
+  return fallback;
+}
+
+inline bool JsonBool(const nlohmann::json& j, const char* key,
+                     bool fallback = false) {
+  if (!j.is_object()) return fallback;
+  const auto it = j.find(key);
+  if (it == j.end() || !it->is_boolean()) return fallback;
+  return it->get<bool>();
+}
+
+inline int JsonInt(const nlohmann::json& j, const char* key, int fallback = 0) {
+  if (!j.is_object()) return fallback;
+  const auto it = j.find(key);
+  if (it == j.end() || !it->is_number_integer()) return fallback;
+  return it->get<int>();
+}
+
+inline int64_t JsonInt64(const nlohmann::json& j, const char* key,
+                         int64_t fallback = 0) {
+  if (!j.is_object()) return fallback;
+  const auto it = j.find(key);
+  if (it == j.end() || !it->is_number_integer()) return fallback;
+  return it->get<int64_t>();
 }
 
 // Canonical Ed25519 transcript matching src/server/internal/auth/ed25519.go:
@@ -121,9 +177,9 @@ inline std::string BuildAccountBindTranscript(std::string_view username,
                                               int64_t timestamp_sec) {
   const nlohmann::json arr = nlohmann::json::array({
       "farlink.account-bind.v1",
-      LowerAscii(username),
-      std::string(device_id),
-      LowerAscii(public_key),
+      LowerAscii(TrimAscii(username)),
+      TrimAscii(device_id),
+      LowerAscii(TrimAscii(public_key)),
       std::to_string(timestamp_sec),
   });
   return arr.dump();
@@ -132,11 +188,11 @@ inline std::string BuildAccountBindTranscript(std::string_view username,
 inline AccountDevice AccountDeviceFromJson(const nlohmann::json& j) {
   AccountDevice d;
   if (!j.is_object()) return d;
-  d.device_id = j.value("device_id", "");
-  d.public_key = LowerAscii(j.value("public_key", ""));
-  d.alias = j.value("alias", "");
-  d.host_name = j.value("host_name", "");
-  d.platform = j.value("platform", "");
+  d.device_id = JsonString(j, "device_id");
+  d.public_key = LowerAscii(JsonString(j, "public_key"));
+  d.alias = JsonString(j, "alias");
+  d.host_name = JsonString(j, "host_name");
+  d.platform = JsonString(j, "platform");
   if (j.contains("groups") && j["groups"].is_array()) {
     for (const auto& g : j["groups"]) {
       if (g.is_string() && !g.get<std::string>().empty()) {
@@ -144,11 +200,11 @@ inline AccountDevice AccountDeviceFromJson(const nlohmann::json& j) {
       }
     }
   }
-  d.auto_trust_enabled = j.value("auto_trust_enabled", true);
-  d.online = j.value("online", false);
-  d.last_seen = j.value("last_seen", static_cast<int64_t>(0));
-  d.created_at = j.value("created_at", static_cast<int64_t>(0));
-  d.updated_at = j.value("updated_at", static_cast<int64_t>(0));
+  d.auto_trust_enabled = JsonBool(j, "auto_trust_enabled", true);
+  d.online = JsonBool(j, "online", false);
+  d.last_seen = JsonInt64(j, "last_seen", 0);
+  d.created_at = JsonInt64(j, "created_at", 0);
+  d.updated_at = JsonInt64(j, "updated_at", 0);
   return d;
 }
 
@@ -171,11 +227,11 @@ inline nlohmann::json AccountDeviceToJson(const AccountDevice& d) {
 inline AccountGroup AccountGroupFromJson(const nlohmann::json& j) {
   AccountGroup g;
   if (!j.is_object()) return g;
-  g.id = j.value("id", "");
-  g.name = j.value("name", "");
-  g.sort_order = j.value("sort_order", 0);
-  g.created_at = j.value("created_at", static_cast<int64_t>(0));
-  g.updated_at = j.value("updated_at", static_cast<int64_t>(0));
+  g.id = JsonStringOrInt64(j, "id");
+  g.name = JsonString(j, "name");
+  g.sort_order = JsonInt(j, "sort_order", 0);
+  g.created_at = JsonInt64(j, "created_at", 0);
+  g.updated_at = JsonInt64(j, "updated_at", 0);
   return g;
 }
 
@@ -202,7 +258,7 @@ inline std::optional<AccountServerEvent> ParseAccountServerEvent(
     ev.device = AccountDeviceFromJson(j["device"]);
     ev.device_id = ev.device.device_id;
     ev.public_key = ev.device.public_key;
-    ev.timestamp = j.value("joined_at", static_cast<int64_t>(0));
+    ev.timestamp = JsonInt64(j, "joined_at", 0);
     return ev.device_id.empty() ? std::nullopt : std::optional(ev);
   }
   if (type == "account_device_updated") {
@@ -215,9 +271,9 @@ inline std::optional<AccountServerEvent> ParseAccountServerEvent(
   }
   if (type == "account_device_revoked") {
     ev.kind = AccountServerEvent::Kind::DeviceRevoked;
-    ev.device_id = j.value("device_id", "");
-    ev.public_key = LowerAscii(j.value("public_key", ""));
-    ev.reason = j.value("reason", "revoked");
+    ev.device_id = JsonString(j, "device_id");
+    ev.public_key = LowerAscii(JsonString(j, "public_key"));
+    ev.reason = JsonString(j, "reason", "revoked");
     if (ev.device_id.empty() && ev.public_key.empty()) return std::nullopt;
     return ev;
   }
@@ -227,8 +283,8 @@ inline std::optional<AccountServerEvent> ParseAccountServerEvent(
 inline ServerCapabilities ParseServerCapabilities(const nlohmann::json& login_reply) {
   ServerCapabilities caps;
   if (!login_reply.is_object()) return caps;
-  caps.presence_version = login_reply.value("presence_version", 1);
-  caps.account_api = login_reply.value("account_api", false);
+  caps.presence_version = JsonInt(login_reply, "presence_version", 1);
+  caps.account_api = JsonBool(login_reply, "account_api", false);
   if (caps.presence_version >= 2) caps.presence_v2 = true;
   if (login_reply.contains("capabilities") && login_reply["capabilities"].is_array()) {
     for (const auto& entry : login_reply["capabilities"]) {

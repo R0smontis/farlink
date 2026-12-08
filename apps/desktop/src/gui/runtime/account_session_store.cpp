@@ -19,24 +19,28 @@ constexpr size_t kMaxSessionFileBytes = 512 * 1024;
 AccountSessionStore::AccountSessionStore(const std::filesystem::path& directory)
     : path_(directory / "account_session.json") {}
 
-std::optional<AccountSession> AccountSessionStore::Load() const {
+std::optional<AccountSession> AccountSessionStore::Load(
+    std::string* error_out) const {
   try {
     if (!std::filesystem::exists(path_)) return std::nullopt;
     const std::string raw = private_file::Read(path_);
     if (raw.empty() || raw.size() > kMaxSessionFileBytes) return std::nullopt;
     const auto j = nlohmann::json::parse(raw);
-    if (!j.is_object() || j.value("version", 0) != 1) return std::nullopt;
+    if (!j.is_object() || JsonInt(j, "version", 0) != 1) return std::nullopt;
     AccountSession s;
-    s.username = j.value("username", "");
-    s.role = j.value("role", "user");
-    s.totp_enabled = j.value("totp_enabled", false);
-    s.server_host = j.value("server_host", "");
-    s.server_port = j.value("server_port", 0);
-    s.access_token = j.value("access_token", "");
-    s.refresh_token = j.value("refresh_token", "");
-    s.access_expires_at = j.value("access_expires_at", static_cast<int64_t>(0));
-    s.refresh_expires_at = j.value("refresh_expires_at", static_cast<int64_t>(0));
-    s.bound_device_id = j.value("bound_device_id", "");
+    s.username = JsonString(j, "username");
+    s.role = JsonString(j, "role");
+    if (s.role.empty()) {
+      s.role = JsonBool(j, "is_admin", false) ? "admin" : "user";
+    }
+    s.totp_enabled = JsonBool(j, "totp_enabled", false);
+    s.server_host = JsonString(j, "server_host");
+    s.server_port = JsonInt(j, "server_port", 0);
+    s.access_token = JsonString(j, "access_token");
+    s.refresh_token = JsonString(j, "refresh_token");
+    s.access_expires_at = JsonInt64(j, "access_expires_at", 0);
+    s.refresh_expires_at = JsonInt64(j, "refresh_expires_at", 0);
+    s.bound_device_id = JsonString(j, "bound_device_id");
     if (j.contains("devices") && j["devices"].is_array()) {
       for (const auto& item : j["devices"]) {
         auto d = AccountDeviceFromJson(item);
@@ -51,7 +55,8 @@ std::optional<AccountSession> AccountSessionStore::Load() const {
     }
     if (!s.IsSignedIn()) return std::nullopt;
     return s;
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
+    if (error_out) *error_out = e.what();
     return std::nullopt;
   }
 }

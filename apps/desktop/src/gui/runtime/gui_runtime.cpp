@@ -80,6 +80,7 @@ GuiRuntime::~GuiRuntime() {
     automation_closing_ = true;
     automation_tasks_.clear();
   }
+  DrainAccountTasks();
   remote_input_.Stop();
 #if _WIN32
   windows_rdp_handoff_allowed_->store(false, std::memory_order_relaxed);

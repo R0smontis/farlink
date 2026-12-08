@@ -18,7 +18,7 @@ class AccountSessionStore {
  public:
   explicit AccountSessionStore(const std::filesystem::path& directory);
 
-  std::optional<AccountSession> Load() const;
+  std::optional<AccountSession> Load(std::string* error_out = nullptr) const;
   bool Save(const AccountSession& session) const;
   bool Clear() const;
   const std::filesystem::path& Path() const { return path_; }
