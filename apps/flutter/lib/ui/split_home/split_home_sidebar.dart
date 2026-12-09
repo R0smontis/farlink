@@ -46,6 +46,63 @@ class SplitHomeSidebar extends ConsumerWidget {
         ? ref.watch(homeSelectedDeviceProvider)?.id
         : null;
 
+    final leading = <Widget>[
+      _SectionTreeHeader(
+        key: const ValueKey('my-devices'),
+        icon: LucideIcons.monitorSmartphone,
+        label: '我的设备',
+        expanded: state.myDevicesExpanded,
+        onTap: ctrl.toggleMyDevicesExpanded,
+      ),
+      if (state.myDevicesExpanded) const SizedBox(height: 2),
+    ];
+    final trailing = <Widget>[
+      if (state.myDevicesExpanded)
+        _SidebarNavRow(
+          key: const ValueKey('all-devices'),
+          leading: _FourDotAllDevicesIcon(
+            primary: tokens.tileBlue,
+            secondary: tokens.tileBlue.withValues(alpha: 0.45),
+          ),
+          label: '全部设备',
+          selected: state.section == HomeSection.allDevices,
+          onTap: () => ctrl.selectSection(HomeSection.allDevices),
+        ),
+      const SizedBox(height: 14),
+      _SectionTreeHeader(
+        key: const ValueKey('remote-assist'),
+        icon: LucideIcons.scan,
+        label: '远程协助',
+        expanded: state.remoteAssistExpanded,
+        onTap: ctrl.toggleRemoteAssistExpanded,
+      ),
+      if (state.remoteAssistExpanded) ...[
+        const SizedBox(height: 2),
+        _SidebarNavRow(
+          key: const ValueKey('start-assist'),
+          leading: _SmallTileIcon(
+            color: tokens.tileBlue,
+            icon: LucideIcons.radio,
+          ),
+          label: '开始协助',
+          selected: state.section == HomeSection.remoteAssist,
+          onTap: () => ctrl.selectSection(HomeSection.remoteAssist),
+        ),
+        _SidebarNavRow(
+          key: const ValueKey('favorites'),
+          leading: _SmallTileIcon(
+            color: tokens.tileBlue,
+            icon: LucideIcons.bookmark,
+          ),
+          label: '收藏设备',
+          selected: state.section == HomeSection.favorites,
+          onTap: () => ctrl.selectSection(HomeSection.favorites),
+        ),
+      ],
+    ];
+    final trailingStart = leading.length + devices.length;
+    Map<String, int>? indices;
+
     return Container(
       width: 224,
       color: tokens.sidebarBg,
@@ -59,65 +116,45 @@ class SplitHomeSidebar extends ConsumerWidget {
             ),
           ),
           Expanded(
-            child: ListView(
+            child: ListView.builder(
               padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: [
-                // Section 1: 我的设备
-                _SectionTreeHeader(
-                  icon: LucideIcons.monitorSmartphone,
-                  label: '我的设备',
-                  expanded: state.myDevicesExpanded,
-                  onTap: ctrl.toggleMyDevicesExpanded,
-                ),
-                if (state.myDevicesExpanded) ...[
-                  const SizedBox(height: 2),
-                  for (final d in devices)
-                    _SidebarDeviceRow(
-                      device: d,
-                      selected: state.section == HomeSection.deviceDetail &&
-                          selectedDevId == d.id,
-                      onTap: () => ctrl.selectDevice(d.id),
-                    ),
-                  _SidebarNavRow(
-                    leading: _FourDotAllDevicesIcon(
-                      primary: tokens.tileBlue,
-                      secondary: tokens.tileBlue.withValues(alpha: 0.45),
-                    ),
-                    label: '全部设备',
-                    selected: state.section == HomeSection.allDevices,
-                    onTap: () => ctrl.selectSection(HomeSection.allDevices),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                // Section 2: 远程协助
-                _SectionTreeHeader(
-                  icon: LucideIcons.scan,
-                  label: '远程协助',
-                  expanded: state.remoteAssistExpanded,
-                  onTap: ctrl.toggleRemoteAssistExpanded,
-                ),
-                if (state.remoteAssistExpanded) ...[
-                  const SizedBox(height: 2),
-                  _SidebarNavRow(
-                    leading: _SmallTileIcon(
-                      color: tokens.tileBlue,
-                      icon: LucideIcons.radio,
-                    ),
-                    label: '开始协助',
-                    selected: state.section == HomeSection.remoteAssist,
-                    onTap: () => ctrl.selectSection(HomeSection.remoteAssist),
-                  ),
-                  _SidebarNavRow(
-                    leading: _SmallTileIcon(
-                      color: tokens.tileBlue,
-                      icon: LucideIcons.bookmark,
-                    ),
-                    label: '收藏设备',
-                    selected: state.section == HomeSection.favorites,
-                    onTap: () => ctrl.selectSection(HomeSection.favorites),
-                  ),
-                ],
-              ],
+              itemCount: trailingStart + trailing.length,
+              findChildIndexCallback: (key) {
+                if (key is _SidebarDeviceKey) {
+                  final oldIndex = key.index;
+                  // Presence and selection changes normally leave order intact.
+                  if (oldIndex < devices.length &&
+                      devices[oldIndex].id == key.value) {
+                    return leading.length + oldIndex;
+                  }
+                  final index = (indices ??= {
+                    for (var i = 0; i < devices.length; i++) devices[i].id: i,
+                  })[key.value];
+                  return index == null ? null : leading.length + index;
+                }
+                final before = leading.indexWhere(
+                  (widget) => widget.key == key,
+                );
+                if (before != -1) return before;
+                final after = trailing.indexWhere(
+                  (widget) => widget.key == key,
+                );
+                return after == -1 ? null : trailingStart + after;
+              },
+              itemBuilder: (context, index) {
+                if (index < leading.length) return leading[index];
+                if (index >= trailingStart) {
+                  return trailing[index - trailingStart];
+                }
+                final deviceIndex = index - leading.length;
+                final d = devices[deviceIndex];
+                return _SidebarDeviceRow(
+                  key: _SidebarDeviceKey(d.id, deviceIndex),
+                  device: d,
+                  selected: selectedDevId == d.id,
+                  onTap: () => ctrl.selectDevice(d.id),
+                );
+              },
             ),
           ),
           // Unified Windows-style sidebar-bottom Settings entry across desktop platforms (`13-win-settings-general.png`).
@@ -135,8 +172,16 @@ class SplitHomeSidebar extends ConsumerWidget {
   }
 }
 
+// Only the inherited value (device ID) is part of equality; the old index
+// lets same-order updates locate a mounted row without scanning the list.
+class _SidebarDeviceKey extends ValueKey<String> {
+  const _SidebarDeviceKey(super.value, this.index);
+  final int index;
+}
+
 class _SectionTreeHeader extends StatefulWidget {
   const _SectionTreeHeader({
+    super.key,
     required this.icon,
     required this.label,
     required this.expanded,
@@ -202,6 +247,7 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
 
 class _SidebarDeviceRow extends StatefulWidget {
   const _SidebarDeviceRow({
+    super.key,
     required this.device,
     required this.selected,
     required this.onTap,
@@ -293,6 +339,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
 
 class _SidebarNavRow extends StatefulWidget {
   const _SidebarNavRow({
+    super.key,
     required this.leading,
     required this.label,
     required this.selected,
