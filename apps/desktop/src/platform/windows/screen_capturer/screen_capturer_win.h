@@ -100,7 +100,8 @@ class ScreenCapturerWin : public ScreenCapturer {
   cb_desktop_data cb_orig_;
 
   std::unordered_map<void*, size_t> handle_to_canonical_index_;
-  std::unordered_map<std::string, std::string> stream_id_alias_;
+  // Backend wire IDs and legacy output names map to canonical slots.
+  std::unordered_map<std::string, size_t> stream_id_alias_;
   std::mutex alias_mutex_;
   std::vector<DisplayInfo> canonical_displays_;
   std::vector<int> backend_to_canonical_;

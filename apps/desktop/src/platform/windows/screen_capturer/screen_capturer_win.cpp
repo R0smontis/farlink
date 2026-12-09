@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <display_stream_id.h>
 #include "captured_nv12_frame.h"
 #include "captured_cursor_state.h"
+#include "captured_display_slot.h"
 #include "capture_backend_policy.h"
 #include "display_presence.h"
 #include "display_label.h"
@@ -503,26 +505,24 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
     void* frame_monitor = nullptr;
     {
       std::lock_guard<std::mutex> lock(alias_mutex_);
-      auto it = stream_id_alias_.find(raw_stream_id);
+      const auto it = stream_id_alias_.find(raw_stream_id);
+      std::optional<size_t> alias;
       if (it != stream_id_alias_.end()) {
-        mapped_stream_id = it->second;
-      } else {
+        alias = it->second;
+      } else if (!replacement_display_name_.empty()) {
         // During IDD takeover, never relabel a late frame from the old output
         // as the virtual display's stream.
-        if (!replacement_display_name_.empty()) return;
-        // Unknown backend labels are presentation data, not wire IDs.
-        // Resolve them through the selected logical display instead.
-        mapped_stream_id.clear();
+        return;
       }
-      mapped_stream_id = ResolveDisplayStreamId(
-          mapped_stream_id.c_str(), canonical_displays_.size(),
+      // Unknown backend labels fall back to the selected logical display.
+      // Keep the validated slot for the matching cursor handle as well.
+      const auto slot = ResolveCapturedDisplaySlot(
+          alias, canonical_displays_.size(),
           monitor_index_.load(std::memory_order_relaxed));
-      if (current_frame_has_cursor) {
-        for (size_t index = 0; index < canonical_displays_.size(); ++index) {
-          if (mapped_stream_id == MakeDisplayStreamId(index)) {
-            frame_monitor = canonical_displays_[index].handle;
-            break;
-          }
+      if (slot) {
+        mapped_stream_id = MakeDisplayStreamId(*slot);
+        if (current_frame_has_cursor) {
+          frame_monitor = canonical_displays_[*slot].handle;
         }
       }
     }
@@ -1023,10 +1023,10 @@ void ScreenCapturerWin::BuildCanonicalFromImpl() {
       di.name = stream_id;
     }
     handle_to_canonical_index_[di.handle] = i;
-    stream_id_alias_[stream_id] = stream_id;
+    stream_id_alias_[stream_id] = i;
     if (name_counts[di.name] == 1) {
       // Compatibility with an older WGC plugin that reports display names.
-      stream_id_alias_[di.name] = stream_id;
+      stream_id_alias_[di.name] = i;
     }
   }
 }
@@ -1044,9 +1044,9 @@ void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
     const int i = BindVirtualDisplayToStream(current, replacement_display_name_,
         replacement_display_slot_, &canonical_displays_, &backend_to_canonical_);
     if (i >= 0) {
-      const auto stream = MakeDisplayStreamId(replacement_display_slot_);
-      stream_id_alias_[MakeDisplayStreamId(i)] = stream;
-      stream_id_alias_[current[i].name] = stream;
+      const auto slot = static_cast<size_t>(replacement_display_slot_);
+      stream_id_alias_[MakeDisplayStreamId(i)] = slot;
+      stream_id_alias_[current[i].name] = slot;
       if (current[i].handle)
         handle_to_canonical_index_[current[i].handle] = replacement_display_slot_;
       monitor_index_.store(replacement_display_slot_, std::memory_order_relaxed);
@@ -1115,9 +1115,9 @@ void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
         MakeDisplayStreamId(current_index);
     const std::string stable_stream_id =
         MakeDisplayStreamId(static_cast<size_t>(canonical_index));
-    stream_id_alias_[backend_stream_id] = stable_stream_id;
+    stream_id_alias_[backend_stream_id] = static_cast<size_t>(canonical_index);
     if (!di.name.empty() && name_counts[di.name] == 1) {
-      stream_id_alias_[di.name] = stable_stream_id;
+      stream_id_alias_[di.name] = static_cast<size_t>(canonical_index);
     }
     if (di.handle)
       handle_to_canonical_index_[di.handle] =
