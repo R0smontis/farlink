@@ -804,7 +804,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _ffi?.disconnect(id);
       await FarlinkNativeBridge.unregisterVideoTexture(id);
     }
-    if (!mounted || state.activeSessionId != id) return;
+    // The same peer ID can belong to another mobile attempt by the time
+    // this close is acknowledged. Only the retiring attempt may clear it.
+    if (!mounted ||
+        state.activeSessionId != id ||
+        (attempt != null && _nextAttempt != attempt)) {
+      return;
+    }
     if (state.smallWindowMode) {
       await setSmallWindowMode(false);
     }

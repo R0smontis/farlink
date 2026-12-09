@@ -24,9 +24,14 @@ class _FakeMobile {
           latestAttempt = attempt;
           return (textures[attempt] = Completer<int>()).future;
         case 'mobileDisconnect':
-          await disconnect?.future;
+          final attempt = call.arguments['attempt'] as int;
+          disconnectAttempts.add(attempt);
+          await (attemptDisconnects[attempt] ?? disconnect)?.future;
           return null;
         case 'mobileCommand':
+          if (call.arguments['action'] == 'releaseInput') {
+            releasedAttempts.add(call.arguments['attempt'] as int);
+          }
           return true;
         case 'mobileStop':
           stops++;
@@ -46,6 +51,9 @@ class _FakeMobile {
   final WidgetTester tester;
   final startup = Completer<Map<String, dynamic>>();
   final textures = <int, Completer<int>>{};
+  final attemptDisconnects = <int, Completer<void>>{};
+  final disconnectAttempts = <int>[];
+  final releasedAttempts = <int>[];
   Completer<void>? disconnect;
   int latestAttempt = 0;
   int publications = 0;
@@ -272,4 +280,221 @@ void main() {
       },
     );
   }
+
+  for (final platform in ['android', 'ios']) {
+    testWidgets(
+      '$platform delayed close cannot remove the next view for the same peer',
+      (tester) async {
+        final mobile = await _connectedMobile(tester, platform);
+        final old = mobile.latestAttempt;
+        final closeAck = mobile.attemptDisconnects[old] = Completer<void>();
+
+        // Repeatedly clicking the real terminal-view button can return home
+        // before the first asynchronous platform close acknowledgement.
+        await mobile.notice({'status': 'disconnected'});
+        await tester.pumpAndSettle();
+        final back = find.text('返回列表');
+        expect(back, findsOneWidget);
+        await tester.tap(back);
+        await tester.pumpAndSettle();
+        expect(back, findsOneWidget);
+        await tester.tap(back);
+        await tester.pumpAndSettle();
+        expect(find.byType(ControlDeviceView), findsNothing);
+        expect(mobile.disconnectAttempts, [old]);
+
+        final connected = mobile.controller.connectById(
+          remoteId: 'same-peer',
+          password: 'synthetic',
+        );
+        await tester.pump();
+        final next = mobile.latestAttempt;
+        expect(next, old + 1);
+
+        // No reordered platform replies are required: the old close ack can
+        // arrive before the second registration result.
+        closeAck.complete();
+        await tester.pumpAndSettle();
+        final afterOldAck = mobile.current;
+        await _finishMobileRegistration(mobile, next, 32);
+        await connected;
+        await tester.pumpAndSettle();
+
+        expect(afterOldAck.activeSessionId, 'same-peer');
+        expect(afterOldAck.activeTextureId, isNull);
+        expect(tester.widget<Texture>(find.byType(Texture)).textureId, 32);
+        expect(mobile.disconnectAttempts, [old]);
+        await mobile.dispose();
+      },
+    );
+
+    for (final nextPeer in ['same-peer', 'different-peer']) {
+      testWidgets(
+        '$platform connected $nextPeer replacement survives old close',
+        (tester) async {
+          final mobile = await _connectedMobile(tester, platform);
+          final old = mobile.latestAttempt;
+          final closeAck = mobile.attemptDisconnects[old] = Completer<void>();
+          mobile.controller.sendMouse(actionFlag: 1, normX: .5, normY: .5);
+          await tester.pump();
+          final closing = mobile.controller.disconnectActiveSession();
+          await tester.pump();
+          await mobile.controller.disconnectActiveSession();
+          expect(mobile.disconnectAttempts, [old]);
+          expect(mobile.releasedAttempts, [old]);
+
+          final replacement = mobile.controller.connectById(
+            remoteId: nextPeer,
+            password: 'synthetic',
+          );
+          await tester.pump();
+          final next = mobile.latestAttempt;
+          await _finishMobileRegistration(mobile, next, 32);
+          await replacement;
+          await tester.pumpAndSettle();
+          expect(tester.widget<Texture>(find.byType(Texture)).textureId, 32);
+
+          closeAck.complete();
+          await closing;
+          await tester.pumpAndSettle();
+
+          expect(mobile.current.activeSessionId, nextPeer);
+          expect(tester.widget<Texture>(find.byType(Texture)).textureId, 32);
+          expect(mobile.disconnectAttempts, [old]);
+          expect(mobile.releasedAttempts, [old]);
+          await mobile.dispose();
+        },
+      );
+    }
+
+    for (final replacementOutcome in ['failed', 'rejected', 'cancelled']) {
+      testWidgets(
+        '$platform old close cannot retire a $replacementOutcome replacement',
+        (tester) async {
+          final mobile = await _connectedMobile(tester, platform);
+          final old = mobile.latestAttempt;
+          final closeAck = mobile.attemptDisconnects[old] = Completer<void>();
+          final closing = mobile.controller.disconnectActiveSession();
+          await tester.pump();
+          await mobile.controller.disconnectActiveSession();
+          final replacement = mobile.controller.connectById(
+            remoteId: 'same-peer',
+            password: 'synthetic',
+          );
+          await tester.pump();
+          final next = mobile.latestAttempt;
+          expect(next, old + 1);
+          final cancel = replacementOutcome == 'cancelled';
+          Completer<void>? replacementAck;
+          Future<void>? replacementClose;
+
+          switch (replacementOutcome) {
+            case 'failed':
+              mobile.textures[next]!.completeError(
+                PlatformException(code: 'synthetic_registration_failure'),
+              );
+              await replacement;
+            case 'rejected':
+              await mobile.notice({
+                'status': 'failed',
+                'credentialRejected': true,
+              }, attempt: next);
+              mobile.textures[next]!.complete(32);
+              await replacement;
+            case 'cancelled':
+              replacementAck = mobile.attemptDisconnects[next] =
+                  Completer<void>();
+              replacementClose = mobile.controller.disconnectActiveSession();
+              await tester.pump();
+          }
+          await tester.pumpAndSettle();
+
+          closeAck.complete();
+          await closing;
+          await tester.pumpAndSettle();
+          final afterOldAck = mobile.current;
+          final hadTextureAfterOldAck = find
+              .byType(Texture)
+              .evaluate()
+              .isNotEmpty;
+
+          if (cancel) {
+            // Complete the replacement's own close and then its stale
+            // outstanding registration. All mock operations retire cleanly.
+            replacementAck!.complete();
+            await replacementClose;
+            mobile.textures[next]!.complete(32);
+            await replacement;
+            await tester.pumpAndSettle();
+            expect(mobile.current.activeSessionId, isNull);
+            expect(mobile.current.activeTextureId, isNull);
+          } else {
+            expect(mobile.current.activeSession?.isFailed, isTrue);
+            expect(
+              mobile.current.activeSession?.credentialRejected,
+              replacementOutcome == 'rejected',
+            );
+          }
+          expect(afterOldAck.activeSessionId, 'same-peer');
+          expect(hadTextureAfterOldAck, isFalse);
+          expect(find.byType(Texture), findsNothing);
+          expect(mobile.disconnectAttempts, cancel ? [old, next] : [old]);
+          await mobile.dispose();
+        },
+      );
+    }
+
+    testWidgets(
+      '$platform ordinary acknowledged close still removes the active texture',
+      (tester) async {
+        final mobile = await _connectedMobile(tester, platform);
+        final current = mobile.latestAttempt;
+        final ack = mobile.attemptDisconnects[current] = Completer<void>();
+        final closing = mobile.controller.disconnectActiveSession();
+        await tester.pump();
+        expect(mobile.disconnectAttempts, [current]);
+        ack.complete();
+        await closing;
+        await tester.pumpAndSettle();
+        expect(mobile.current.activeSessionId, isNull);
+        expect(mobile.current.activeTextureId, isNull);
+        expect(find.byType(Texture), findsNothing);
+        expect(find.byType(ControlDeviceView), findsNothing);
+        await mobile.dispose();
+      },
+    );
+  }
+}
+
+Future<_FakeMobile> _connectedMobile(
+  WidgetTester tester,
+  String platform,
+) async {
+  final mobile = _FakeMobile(tester, platform);
+  mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
+  await mobile.mount();
+  await tester.pumpAndSettle();
+  final connecting = mobile.controller.connectById(
+    remoteId: 'same-peer',
+    password: 'synthetic',
+  );
+  await tester.pump();
+  await _finishMobileRegistration(mobile, mobile.latestAttempt, 12);
+  await connecting;
+  await tester.pumpAndSettle();
+  expect(tester.widget<Texture>(find.byType(Texture)).textureId, 12);
+  return mobile;
+}
+
+Future<void> _finishMobileRegistration(
+  _FakeMobile mobile,
+  int attempt,
+  int texture,
+) async {
+  await mobile.notice({
+    'status': 'connected',
+    'width': 640,
+    'height': 480,
+  }, attempt: attempt);
+  mobile.textures[attempt]!.complete(texture);
 }
