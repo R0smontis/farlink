@@ -1,15 +1,121 @@
 #include "latest_frame_worker.h"
 #include "video_timing.h"
 #include "video_picture.h"
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <future>
 #include <memory>
+#include <type_traits>
 #include <vector>
+
+namespace {
+
+using crossdesk::android_controller::LatestFrameWorker;
+using crossdesk::android_controller::VideoPicture;
+
+struct MediaCodecOwner {
+  int id = 0;
+  int retains = 0;
+  int releases = 0;
+  int consumed = 0;
+  int detached = 0;
+  void* window = nullptr;
+};
+
+std::optional<VideoPicture> TakeMediaCodecPicture(MediaCodecOwner& owner) {
+  MiniRtcNativeVideoFrame native{};
+  native.struct_size = sizeof(native);
+  native.type = MiniRtcNativeVideoFrameAndroidMediaCodec;
+  native.width = native.height = 2;
+  native.owner = &owner;
+  native.retain = [](void* ptr) { ++static_cast<MediaCodecOwner*>(ptr)->retains; };
+  native.release = [](void* ptr) { ++static_cast<MediaCodecOwner*>(ptr)->releases; };
+  native.payload.android_media_codec.render = [](void* ptr, void* window) {
+    auto& owner = *static_cast<MediaCodecOwner*>(ptr);
+    if (window) {
+      assert(owner.consumed == 0);
+      ++owner.consumed;
+    } else {
+      assert(owner.window && owner.consumed == 1 && owner.releases == 0);
+      ++owner.detached;
+    }
+    owner.window = window;
+    return 0;
+  };
+  MiniRtcVideoFrame source{};
+  source.width = source.height = 2;
+  source.native_frame = &native;
+  return VideoPicture::RetainOrCopy(source, 4);
+}
+
+void CheckMediaCodecOwnership() {
+  using namespace std::chrono_literals;
+  std::array<MediaCodecOwner, 5> owners{};
+  for (size_t i = 0; i < owners.size(); ++i) {
+    owners[i].id = static_cast<int>(i);
+  }
+
+  int surface_handle = 0;
+  std::promise<void> started, resume, finished;
+  auto can_resume = resume.get_future();
+  std::optional<VideoPicture> consumed_token;
+  LatestFrameWorker<VideoPicture> worker([&](VideoPicture picture) {
+    assert(picture.IsSurface());
+    auto& owner = *static_cast<MediaCodecOwner*>(picture.native_owner.get());
+    assert(picture.RenderSurface(&surface_handle) == 0);
+    // Mirrors the production handoff holding the most recent consumed token
+    // so it can detach before the old ANativeWindow is released.
+    consumed_token = std::move(picture);
+    assert(!picture.native_owner);
+    if (owner.id == 0) {
+      started.set_value();
+      can_resume.wait();
+    } else {
+      assert(owner.id == 4);
+      finished.set_value();
+    }
+  });
+
+  auto submit = [&](MediaCodecOwner& owner) {
+    auto frame = TakeMediaCodecPicture(owner);
+    assert(frame && owner.retains == 1 && owner.releases == 0);
+    assert(worker.Submit(std::move(*frame)));
+    assert(!frame->native_owner);
+  };
+  submit(owners[0]);
+  assert(started.get_future().wait_for(2s) == std::future_status::ready);
+
+  submit(owners[1]);
+  submit(owners[2]);
+  assert(owners[1].releases == 1 && owners[1].consumed == 0);
+  submit(owners[3]);
+  assert(owners[2].releases == 1 && owners[2].consumed == 0);
+  worker.Clear(); // Rendering reset discards the pending native lease.
+  assert(owners[3].releases == 1 && owners[3].consumed == 0);
+  submit(owners[4]);
+  resume.set_value();
+  assert(finished.get_future().wait_for(2s) == std::future_status::ready);
+  worker.Stop();
+  assert(owners[0].consumed == 1 && owners[0].releases == 1);
+  assert(owners[0].detached == 0);
+  assert(owners[4].consumed == 1 && owners[4].releases == 0);
+  assert(consumed_token->RenderSurface(nullptr) == 0);
+  consumed_token.reset();
+  assert(owners[4].window == nullptr && owners[4].detached == 1);
+  for (const auto& owner : owners) {
+    assert(owner.retains == 1 && owner.releases == 1);
+  }
+}
+
+}  // namespace
 
 int main() {
   using namespace crossdesk::android_controller;
   using namespace std::chrono_literals;
+  static_assert(std::is_move_constructible_v<VideoPicture>);
+  static_assert(!std::is_copy_constructible_v<VideoPicture>);
+  CheckMediaCodecOwnership();
   assert(VideoLatencyMilliseconds(1'000'000, 1'020'000, 1'050'000) == 50);
   // Reproduce a valid frame delayed in the local decode/Surface queue.
   // The old submission-time five-second cutoff hid both of these samples.

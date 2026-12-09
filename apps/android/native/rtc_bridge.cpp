@@ -246,6 +246,8 @@ void Video(const MiniRtcVideoFrame* frame, const char*, size_t,
 }
 void RenderVideo(Session* s, VideoPicture picture) {
   const auto w = picture.width, h = picture.height;
+  const auto captured_us = picture.captured_us;
+  const auto received_us = picture.received_us;
   std::lock_guard<std::mutex> lock(s->render_mutex);
   if (s->stopping || !s->window || picture.generation != s->video_generation) return;
   const bool size_changed = s->width != w || s->height != h;
@@ -253,7 +255,7 @@ void RenderVideo(Session* s, VideoPicture picture) {
     if (picture.RenderSurface(s->window) != 0) return;
     // Keep a consumed token to detach the codec before Surface destruction,
     // monitor switching, or CPU rendering after a software fallback.
-    s->surface_picture = picture;
+    s->surface_picture = std::move(picture);
   } else {
     const bool was_surface = s->surface_picture.has_value();
     s->DetachDecoderSurface();
@@ -273,7 +275,7 @@ void RenderVideo(Session* s, VideoPicture picture) {
   // Measure through display submission, using MiniRTC's calibrated capture clock.
   const auto now = MiniRtcGetSystemTimeMicros(s->controller);
   const double latency = android_controller::VideoLatencyMilliseconds(
-      picture.captured_us, picture.received_us, now);
+      captured_us, received_us, now);
   Environment scope;
   if (scope.env) {
     scope.env->CallVoidMethod(s->owner, s->frame_method, static_cast<jlong>(++s->frame_id), latency, static_cast<jint>(w), static_cast<jint>(h));

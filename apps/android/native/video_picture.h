@@ -19,7 +19,10 @@ struct VideoPicture {
   uint32_t width, height;
   uint64_t captured_us, received_us, generation;
   std::vector<uint8_t> pixels;
-  std::shared_ptr<void> native_owner;
+  // A single lease travels from the decoder callback to the latest-frame
+  // worker, then (for MediaCodec) to the retained Surface detach token.
+  using NativeOwner = std::unique_ptr<void, void (*)(void*)>;
+  NativeOwner native_owner{nullptr, nullptr};
   MiniRtcCpuNv12Frame planes{};
   MiniRtcAndroidMediaCodecFrame media_codec{};
 
@@ -39,14 +42,14 @@ struct VideoPicture {
     if (!w || !h || w > 8192 || h > 8192 || (w & 1) || (h & 1) ||
         static_cast<uint64_t>(w) * h > 33554432) return std::nullopt;
     VideoPicture result{w, h, frame.captured_timestamp, frame.received_timestamp,
-                        generation, {}, {}, {}, {}};
+                        generation, {}, {nullptr, nullptr}, {}, {}};
     const auto* native = frame.native_frame;
     const bool valid_native = native && native->struct_size >= sizeof(*native) &&
         native->width == w && native->height == h && native->owner;
     if (valid_native && native->type == MiniRtcNativeVideoFrameAndroidMediaCodec &&
         native->retain && native->release && native->payload.android_media_codec.render) {
       native->retain(native->owner);
-      result.native_owner = std::shared_ptr<void>(native->owner, native->release);
+      result.native_owner = NativeOwner(native->owner, native->release);
       result.media_codec = native->payload.android_media_codec;
       return result;
     }
@@ -56,7 +59,7 @@ struct VideoPicture {
       if (planes.y_plane && planes.uv_plane && planes.y_stride >= w &&
           planes.uv_stride >= w && planes.y_stride <= INT_MAX && planes.uv_stride <= INT_MAX) {
         native->retain(native->owner);
-        result.native_owner = std::shared_ptr<void>(native->owner, native->release);
+        result.native_owner = NativeOwner(native->owner, native->release);
         result.planes = planes;
         return result;
       }
