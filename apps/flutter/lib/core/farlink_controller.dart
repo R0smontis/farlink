@@ -222,10 +222,22 @@ class FarlinkAppState {
 }
 
 class FarlinkController extends StateNotifier<FarlinkAppState> {
-  FarlinkController({bool autoStartCore = true})
-    : super(const FarlinkAppState()) {
+  FarlinkController({
+    bool autoStartCore = true,
+    @visibleForTesting String? mobilePlatformForTesting,
+  }) : assert(
+         mobilePlatformForTesting == null ||
+             mobilePlatformForTesting == 'android' ||
+             mobilePlatformForTesting == 'ios',
+       ),
+       _mobilePlatform =
+           mobilePlatformForTesting ??
+           (FarlinkNativeBridge.isMobile
+               ? (Platform.isAndroid ? 'android' : 'ios')
+               : null),
+       super(const FarlinkAppState()) {
     if (autoStartCore) {
-      if (FarlinkNativeBridge.isMobile) {
+      if (_mobilePlatform != null) {
         FarlinkNativeBridge.setMobileEventHandler(_onMobileEvent);
         unawaited(_startMobile());
       } else {
@@ -240,6 +252,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   int _toastSeq = 0;
   bool _userNavigated = false;
 
+  final String? _mobilePlatform;
   bool _mobileReady = false;
   int _nextAttempt = 0;
   int? _mobileAttempt;
@@ -273,7 +286,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         coreLoaded: _mobileReady,
         coreError: error,
         local: LocalDeviceState(
-          platform: Platform.isAndroid ? 'android' : 'ios',
+          platform: _mobilePlatform ?? 'ios',
           deviceId: _mobileDeviceId,
           signalStatus: _mobileSignal,
           signalConnected: _mobileSignal == 'connected',
@@ -294,12 +307,26 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _publishMobileLocal();
       return;
     }
-    final session = state.activeSession;
+    final attempt = _mobileAttempt;
     if (method != 'mobileSession' ||
-        args['attempt'] != _mobileAttempt ||
-        session == null) {
+        attempt == null ||
+        args['attempt'] != attempt) {
       return;
     }
+    final session = state.activeSession;
+    if (session == null) return;
+    // These exact native notices repeat even when their displayed values
+    // haven't changed. Don't suppress connection events or mixed payloads.
+    final repeatedPrivacy =
+        _mobilePlatform == 'android' &&
+        args.length == 3 &&
+        args['privacyAvailable'] == session.privacyAvailable &&
+        args['privacyActive'] == session.privacyActive;
+    final repeatedFps =
+        _mobilePlatform == 'ios' &&
+        args.length == 2 &&
+        args['fps'] == session.fps;
+    if (repeatedPrivacy || repeatedFps) return;
     final status = args['status'] as String?;
     final name = (args['displayName'] as String?)?.trim() ?? '';
     if (status == 'closed' || status == 'disconnected' || status == 'failed') {
@@ -1368,7 +1395,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void dispose() {
     _tickTimer?.cancel();
     releaseSessionInput();
-    if (FarlinkNativeBridge.isMobile) {
+    if (_mobilePlatform != null) {
       FarlinkNativeBridge.setMobileEventHandler(null);
       unawaited(FarlinkNativeBridge.stopMobile().catchError((Object _) {}));
     }
