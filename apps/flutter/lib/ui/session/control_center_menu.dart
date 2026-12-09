@@ -959,30 +959,26 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           row(
             '发送系统快捷键到被控端',
-            () => ctrl.updateSessionUiStub(
-              sendSystemShortcuts: !session.sendSystemShortcuts,
-            ),
-            checked: session.sendSystemShortcuts,
-            subtitle: '开启时，系统快捷键（如 Command+Tab）将传给被控端。可通过「配置快捷键」配置例外的按键。',
+            null,
+            inlineTag: '未接入',
+            subtitle: '系统保留的组合键由本机处理，不能在此配置转发。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           divider(),
           row(
             '配置快捷键',
-            () {
-              widget.onClose();
-              ctrl.emitToast('快捷键配置功能后端待接入');
-            },
+            null,
             icon: LucideIcons.keyboard,
+            inlineTag: '未接入',
+            subtitle: '暂不支持自定义会话快捷键。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           row(
             '配置 Windows 按键映射',
-            () {
-              widget.onClose();
-              ctrl.emitToast('Windows 按键映射功能后端待接入');
-            },
+            null,
             icon: LucideIcons.arrowLeftRight,
+            inlineTag: '未接入',
+            subtitle: '暂不支持自定义 Windows 按键映射。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           divider(),
