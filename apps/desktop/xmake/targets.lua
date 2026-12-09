@@ -342,6 +342,25 @@ function setup_targets()
         add_files("apps/desktop/tests/captured_nv12_frame_test.cpp",
             "apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
 
+    -- Manual native check: starts real desktop capture only with --run.
+    if is_os("windows") then
+        target("windows_gdi_capture_lifecycle_probe")
+            set_kind("binary")
+            set_default(false)
+            add_deps("rd_log")
+            add_packages("libyuv")
+            add_defines("UNICODE", "_UNICODE")
+            add_includedirs("apps/desktop/src/common",
+                "apps/desktop/src/screen_capturer",
+                "apps/desktop/src/platform/windows/screen_capturer",
+                "deps/submodules/minirtc/src/api", "libs/wire/include")
+            add_files("apps/desktop/tests/windows_gdi_capture_lifecycle_probe.cpp",
+                "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_gdi.cpp",
+                "apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
+            add_syslinks("User32", "Gdi32")
+        target_end()
+    end
+
     -- Deterministic unit test for the HUD effective output FPS estimator.
     target("display_fps_test")
         set_kind("binary")
