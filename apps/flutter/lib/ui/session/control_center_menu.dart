@@ -26,7 +26,6 @@ enum _Group {
 }
 
 enum _SubGroup {
-  resolutions,
   customBitrate,
   opacity,
   privacyMode,
@@ -52,32 +51,11 @@ double _submenuWidth(_Group group) => switch (group) {
 };
 
 double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
-  _SubGroup.resolutions => 188,
   _SubGroup.customBitrate => 268,
   _SubGroup.opacity => 218,
   _SubGroup.privacyMode => 196,
   _SubGroup.mouseMode => 286,
 };
-
-const _standardResolutions = [
-  '1920×1080',
-  '1680×1050',
-  '1600×1024',
-  '1600×900',
-  '1440×1080',
-  '1440×900',
-  '1366×768',
-  '1360×768',
-  '1280×1024',
-  '1280×960',
-  '1280×800',
-  '1280×768',
-  '1280×720',
-  '1176×664',
-  '1152×864',
-  '1024×768',
-  '800×600',
-];
 
 class _ControlMenuLayout extends MultiChildLayoutDelegate {
   _ControlMenuLayout(
@@ -334,12 +312,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final fullscreenLabel = state.fullscreen ? '退出全屏幕' : '进入全屏幕';
     final navigatorContext = Navigator.of(context).context;
     final container = ProviderScope.containerOf(context, listen: false);
-    final localSize = MediaQuery.sizeOf(context);
-    final localW = localSize.width.round();
-    final localH = localSize.height.round();
-    final remoteRes = session.width > 0 && session.height > 0
-        ? '${session.width}×${session.height}'
-        : '1920×1080';
 
     void openSessionTool(bool displayModes) {
       widget.onClose();
@@ -347,6 +319,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         navigatorContext,
         remoteId: session.remoteId,
         displayModes: displayModes,
+        selectedDisplay: displayModes ? session.selectedDisplay : null,
       );
     }
 
@@ -571,38 +544,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
     List<Widget> subItems(_SubGroup subGroup, bool sideBySide) =>
         switch (subGroup) {
-          _SubGroup.resolutions => [
-            for (final res in _standardResolutions)
-              row(
-                res,
-                () {
-                  final parts = res.split('×');
-                  final w = int.tryParse(parts[0]);
-                  final h = int.tryParse(parts[1]);
-                  if (w != null && h != null) {
-                    FarlinkCoreFfi.activeInstance?.sessionTool(
-                      session.remoteId,
-                      {'op': 'set_display_mode', 'width': w, 'height': h},
-                    );
-                  }
-                  ctrl.updateSessionUiStub(
-                    resolutionMode: 2,
-                    selectedResolution: res,
-                  );
-                },
-                checked:
-                    session.resolutionMode == 2 &&
-                    session.selectedResolution == res,
-              ),
-            if (interactive) ...[
-              divider(),
-              row(
-                '系统分辨率管理…',
-                () => openSessionTool(true),
-                icon: LucideIcons.monitor,
-              ),
-            ],
-          ],
           _SubGroup.customBitrate => [
             row(
               '启用自定义码率',
@@ -741,28 +682,17 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               ),
             divider(),
           ],
-          row(
-            '跟随当前显示屏（$localW×$localH）',
-            () => ctrl.updateSessionUiStub(
-              resolutionMode: 1,
-              selectedResolution: '$localW×$localH',
-            ),
-            checked: session.resolutionMode == 1,
-            onHover: sideBySide ? _dismissSubGroup : null,
+          section(
+            session.width > 0 && session.height > 0
+                ? '当前画面：${session.width} × ${session.height}'
+                : '当前画面尺寸未知',
           ),
           row(
-            '跟随被控端（$remoteRes）',
-            () => ctrl.updateSessionUiStub(
-              resolutionMode: 0,
-              selectedResolution: remoteRes,
-            ),
-            checked: session.resolutionMode == 0,
+            '系统分辨率管理…',
+            interactive && coreLoaded ? () => openSessionTool(true) : null,
+            inlineTag: interactive && coreLoaded ? null : '不可用',
+            icon: LucideIcons.monitor,
             onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          subGroupRow(
-            '其他分辨率',
-            _SubGroup.resolutions,
-            checked: session.resolutionMode == 2 ? true : null,
           ),
           divider(),
           for (final (pct, suffix) in const [
