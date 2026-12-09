@@ -46,5 +46,12 @@ foreach(FARLINK_RUNTIME_DLL IN LISTS FARLINK_CORE_RUNTIME_DLLS)
     VERBATIM)
 endforeach()
 
+# Opt-in portable conversion/buffer regression and CPU benchmark.
+add_executable(farlink_native_texture_test EXCLUDE_FROM_ALL
+  "tests/farlink_native_texture_test.cpp"
+)
+apply_standard_settings(farlink_native_texture_test)
+target_include_directories(farlink_native_texture_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

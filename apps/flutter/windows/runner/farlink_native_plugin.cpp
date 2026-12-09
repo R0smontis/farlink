@@ -5,7 +5,6 @@
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -13,9 +12,9 @@
 #include <new>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "farlink_core.h"
+#include "farlink_native_pixel_frame.h"
 
 namespace {
 constexpr char kNativeChannel[] = "cn.farlink.app/native";
@@ -24,51 +23,15 @@ constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
 using VideoCallbackSetter =
     void(__cdecl*)(FarlinkCore*, FarlinkVideoFrameCallback, void*);
 
-struct PixelFrame {
-  size_t width = 0;
-  size_t height = 0;
-  std::vector<uint8_t> rgba;
-};
+using farlink::windows_runner::NativePixelFrame;
 
 struct PixelBufferLease {
-  std::shared_ptr<const PixelFrame> frame;
+  std::shared_ptr<const NativePixelFrame> frame;
   FlutterDesktopPixelBuffer buffer{};
 };
 
 void ReleasePixelBuffer(void* context) {
   delete static_cast<PixelBufferLease*>(context);
-}
-
-uint8_t ClampByte(int value) {
-  return static_cast<uint8_t>(value < 0 ? 0 : value > 255 ? 255 : value);
-}
-
-// Flutter uploads kFlutterDesktopPixelBufferTexture as GL_RGBA, not BGRA.
-// The ABI provides contiguous studio-range NV12 planes with the same stride.
-bool ConvertNv12ToRgba(const uint8_t* nv12, size_t width, size_t height,
-                       size_t pixel_count, uint8_t* rgba) {
-  if (!nv12 || !rgba) return false;
-  const uint8_t* y_plane = nv12;
-  const uint8_t* uv_plane = nv12 + pixel_count;
-  for (size_t row = 0; row < height; ++row) {
-    const uint8_t* y_row = y_plane + row * width;
-    const uint8_t* uv_row = uv_plane + (row / 2) * width;
-    uint8_t* dst = rgba + row * width * 4;
-    for (size_t col = 0; col < width; col += 2) {
-      const int u = static_cast<int>(uv_row[col]) - 128;
-      const int v = static_cast<int>(uv_row[col + 1]) - 128;
-      for (size_t dx = 0; dx < 2; ++dx) {
-        const int y = std::max(0, static_cast<int>(y_row[col + dx]) - 16);
-        const int c = 298 * y;
-        dst[(col + dx) * 4] = ClampByte((c + 409 * v + 128) >> 8);
-        dst[(col + dx) * 4 + 1] =
-            ClampByte((c - 100 * u - 208 * v + 128) >> 8);
-        dst[(col + dx) * 4 + 2] = ClampByte((c + 516 * u + 128) >> 8);
-        dst[(col + dx) * 4 + 3] = 255;
-      }
-    }
-  }
-  return true;
 }
 
 class VideoTextureState final {
@@ -93,7 +56,7 @@ class VideoTextureState final {
     auto* lease = new (std::nothrow) PixelBufferLease;
     if (!lease) return nullptr;
     lease->frame = latest_frame_;
-    lease->buffer.buffer = lease->frame->rgba.data();
+    lease->buffer.buffer = lease->frame->pixels();
     lease->buffer.width = lease->frame->width;
     lease->buffer.height = lease->frame->height;
     lease->buffer.release_callback = ReleasePixelBuffer;
@@ -123,10 +86,10 @@ class VideoTextureState final {
     std::lock_guard lock(mutex_);
     if (!active_ || !registrar_) return;
 
-    std::shared_ptr<PixelFrame> writable;
+    std::shared_ptr<NativePixelFrame> writable;
     for (auto& frame : frame_pool_) {
       if (!frame) {
-        frame = std::make_shared<PixelFrame>();
+        frame = std::make_shared<NativePixelFrame>();
         writable = frame;
         break;
       }
@@ -136,13 +99,7 @@ class VideoTextureState final {
         break;
       }
     }
-    if (!writable) return;
-    if (writable->rgba.size() != rgba_size) {
-      writable->rgba.resize(rgba_size);
-    }
-    if (!ConvertNv12ToRgba(nv12, w, h, pixels, writable->rgba.data())) return;
-    writable->width = w;
-    writable->height = h;
+    if (!writable || !writable->WriteNv12(nv12, w, h)) return;
     latest_frame_ = std::move(writable);
 
     // Serialize against Deactivate(): after it returns no producer can touch
@@ -156,8 +113,8 @@ class VideoTextureState final {
   const std::string remote_id_;
   int64_t texture_id_ = -1;
   bool active_ = true;
-  std::array<std::shared_ptr<PixelFrame>, 3> frame_pool_{};
-  std::shared_ptr<PixelFrame> latest_frame_;
+  std::array<std::shared_ptr<NativePixelFrame>, 3> frame_pool_{};
+  std::shared_ptr<NativePixelFrame> latest_frame_;
 };
 
 class VideoRegistrationRegistry final {
