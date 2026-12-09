@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -7,6 +9,9 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
+
+const _deviceCardHeight = 62.0;
+const _deviceCardGap = 10.0;
 
 /// All Devices page faithfully matching `06-all-devices.png`:
 /// - Dismissible `#F8F8F8` info banner with blue `i` badge
@@ -49,8 +54,6 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       }),
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    final tokens = FarlinkTokens.of(context);
-
     final lan = local.lanEndpoint;
     final localEntry = DeviceEntry(
       id: local.deviceId.isNotEmpty ? local.deviceId : 'local',
@@ -76,136 +79,181 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
         if (d.platform == 'ios' || d.platform == 'android') (d, false),
     ];
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(38, 22, 38, 36),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (!bannerDismissed) ...[
-                Container(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
-                  decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: tokens.border),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Match the old centered 760px column with at least 38px gutters.
+        final gutters = math.max(38.0, (constraints.maxWidth - 760) / 2);
+        return CustomScrollView(
+          semanticChildCount:
+              (_computersExpanded ? computers.length : 0) +
+              (_mobileExpanded ? mobiles.length : 0),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(gutters, 22, gutters, 36),
+              sliver: SliverMainAxisGroup(
+                slivers: [
+                  if (!bannerDismissed) ...[
+                    SliverToBoxAdapter(
+                      key: const ValueKey('add-device-banner'),
+                      child: _AddDeviceBanner(
+                        onDismiss: ctrl.dismissAddDeviceBanner,
+                      ),
+                    ),
+                    const SliverToBoxAdapter(child: SizedBox(height: 24)),
+                  ],
+                  SliverToBoxAdapter(
+                    key: const ValueKey('computers-header'),
+                    child: _CollapsibleGroupHeader(
+                      title: '电脑',
+                      count: computers.length,
+                      expanded: _computersExpanded,
+                      onTap: () => setState(
+                        () => _computersExpanded = !_computersExpanded,
+                      ),
+                    ),
                   ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        width: 20,
-                        height: 20,
-                        margin: const EdgeInsets.only(top: 1),
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: tokens.brandBlue,
-                        ),
-                        child: const Center(
-                          child: Text(
-                            'i',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFFFFFFFF),
-                            ),
-                          ),
-                        ),
+                  if (_computersExpanded) ...[
+                    const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                    _deviceCards(computers, key: const ValueKey('computers')),
+                  ],
+                  if (mobiles.isNotEmpty) ...[
+                    const SliverToBoxAdapter(child: SizedBox(height: 14)),
+                    SliverToBoxAdapter(
+                      key: const ValueKey('mobiles-header'),
+                      child: _CollapsibleGroupHeader(
+                        title: '手机/平板',
+                        count: mobiles.length,
+                        expanded: _mobileExpanded,
+                        onTap: () =>
+                            setState(() => _mobileExpanded = !_mobileExpanded),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '添加你的其他设备',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: tokens.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              '用其他设备安装客户端后，登录同一账号或开启局域网直连即可开始远程控制与文件传输。',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: tokens.textSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      GestureDetector(
-                        onTap: ctrl.dismissAddDeviceBanner,
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Padding(
-                            padding: const EdgeInsets.all(4),
-                            child: Icon(
-                              LucideIcons.x,
-                              size: 14,
-                              color: tokens.textMuted,
-                            ),
-                          ),
-                        ),
+                    ),
+                    if (_mobileExpanded) ...[
+                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      _deviceCards(
+                        mobiles,
+                        key: const ValueKey('mobiles'),
+                        semanticIndexOffset: _computersExpanded
+                            ? computers.length
+                            : 0,
                       ),
                     ],
-                  ),
-                ),
-                const SizedBox(height: 24),
-              ],
-
-              // Section: 电脑
-              _CollapsibleGroupHeader(
-                title: '电脑',
-                count: computers.length,
-                expanded: _computersExpanded,
-                onTap: () =>
-                    setState(() => _computersExpanded = !_computersExpanded),
-              ),
-              if (_computersExpanded) ...[
-                const SizedBox(height: 10),
-                for (final (device, isLocal) in computers)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: AllDevicesCardRow(
-                      device: device,
-                      isLocal: isLocal,
-                      onInfo: () => widget.onShowDeviceInfo(device, isLocal),
-                      onOpen: isLocal ? null : () => widget.onOpenDevice(device),
-                    ),
-                  ),
-              ],
-
-              if (mobiles.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                _CollapsibleGroupHeader(
-                  title: '手机/平板',
-                  count: mobiles.length,
-                  expanded: _mobileExpanded,
-                  onTap: () =>
-                      setState(() => _mobileExpanded = !_mobileExpanded),
-                ),
-                if (_mobileExpanded) ...[
-                  const SizedBox(height: 10),
-                  for (final (device, isLocal) in mobiles)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: AllDevicesCardRow(
-                        device: device,
-                        isLocal: isLocal,
-                        onInfo: () => widget.onShowDeviceInfo(device, isLocal),
-                        onOpen: () => widget.onOpenDevice(device),
-                      ),
-                    ),
+                  ],
                 ],
-              ],
-            ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _deviceCards(
+    List<(DeviceEntry, bool)> devices, {
+    required Key key,
+    int semanticIndexOffset = 0,
+  }) {
+    // Preserve mounted card state if the device changes order. The local row
+    // is distinct even when a recent record has the same device ID.
+    Map<(bool, String), int>? indices;
+    return SliverFixedExtentList.builder(
+      key: key,
+      itemCount: devices.length,
+      itemExtent: _deviceCardHeight + _deviceCardGap,
+      semanticIndexOffset: semanticIndexOffset,
+      findChildIndexCallback: (key) {
+        if (key is! ValueKey<(bool, String)>) return null;
+        return (indices ??= {
+          for (var i = 0; i < devices.length; i++)
+            (devices[i].$2, devices[i].$1.id): i,
+        })[key.value];
+      },
+      itemBuilder: (context, index) {
+        final (device, isLocal) = devices[index];
+        return Padding(
+          key: ValueKey((isLocal, device.id)),
+          padding: const EdgeInsets.only(bottom: _deviceCardGap),
+          child: AllDevicesCardRow(
+            device: device,
+            isLocal: isLocal,
+            onInfo: () => widget.onShowDeviceInfo(device, isLocal),
+            onOpen: isLocal ? null : () => widget.onOpenDevice(device),
           ),
-        ),
+        );
+      },
+    );
+  }
+}
+
+class _AddDeviceBanner extends StatelessWidget {
+  const _AddDeviceBanner({required this.onDismiss});
+
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
+      decoration: BoxDecoration(
+        color: tokens.cardBg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: tokens.border),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 20,
+            height: 20,
+            margin: const EdgeInsets.only(top: 1),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: tokens.brandBlue,
+            ),
+            child: const Center(
+              child: Text(
+                'i',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFFFFFFF),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '添加你的其他设备',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  '用其他设备安装客户端后，登录同一账号或开启局域网直连即可开始远程控制与文件传输。',
+                  style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          GestureDetector(
+            onTap: onDismiss,
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(LucideIcons.x, size: 14, color: tokens.textMuted),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -292,7 +340,7 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
         onTap: widget.onOpen,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 100),
-          height: 62,
+          height: _deviceCardHeight,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
             color: _hovered && widget.onOpen != null
