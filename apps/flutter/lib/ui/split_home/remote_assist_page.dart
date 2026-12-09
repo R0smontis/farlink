@@ -29,16 +29,12 @@ class RemoteAssistPage extends ConsumerStatefulWidget {
 class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
   final _partnerCtrl = TextEditingController();
   final _historyPopoverCtrl = ShadPopoverController();
-  final _verifyPopoverCtrl = ShadPopoverController();
   bool _showPassword = true;
-
-  static const _verifyModes = ['仅使用临时验证码', '使用固定访问密码', '两者皆可'];
 
   @override
   void dispose() {
     _partnerCtrl.dispose();
     _historyPopoverCtrl.dispose();
-    _verifyPopoverCtrl.dispose();
     super.dispose();
   }
 
@@ -145,119 +141,18 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
                               ],
                             ),
                           ),
-                          // Right: 验证方式 + 临时码 + 眼睛/齿轮 + 复制并分享
+                          // Right: 访问密码 + 眼睛/齿轮 + 复制并分享
                           Expanded(
                             flex: 6,
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Row(
-                                  children: [
-                                    Text(
-                                      '验证方式：',
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        color: tokens.textSecondary,
-                                      ),
-                                    ),
-                                    ShadPopover(
-                                      controller: _verifyPopoverCtrl,
-                                      anchor: const ShadAnchorAuto(
-                                        offset: Offset(0, 4),
-                                      ),
-                                      popover: (_) => Container(
-                                        width: 170,
-                                        padding: const EdgeInsets.symmetric(
-                                          vertical: 4,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: tokens.workspaceBg,
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                          border: Border.all(
-                                            color: tokens.border,
-                                          ),
-                                        ),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            for (
-                                              var i = 0;
-                                              i < _verifyModes.length;
-                                              i++
-                                            )
-                                              GestureDetector(
-                                                onTap: () {
-                                                  ctrl.setVerifyMode(i);
-                                                  _verifyPopoverCtrl.hide();
-                                                },
-                                                child: Container(
-                                                  height: 30,
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 10,
-                                                      ),
-                                                  alignment:
-                                                      Alignment.centerLeft,
-                                                  child: Text(
-                                                    _verifyModes[i],
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          state.verifyModeIndex ==
-                                                              i
-                                                          ? FontWeight.w600
-                                                          : FontWeight.w400,
-                                                      color:
-                                                          state.verifyModeIndex ==
-                                                              i
-                                                          ? tokens.brandBlue
-                                                          : tokens.textPrimary,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                      ),
-                                      child: GestureDetector(
-                                        onTap: _verifyPopoverCtrl.toggle,
-                                        child: MouseRegion(
-                                          cursor: SystemMouseCursors.click,
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Text(
-                                                _verifyModes[state
-                                                    .verifyModeIndex],
-                                                style: TextStyle(
-                                                  fontSize: 12.5,
-                                                  fontWeight: FontWeight.w500,
-                                                  color: tokens.textPrimary,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Container(
-                                                width: 18,
-                                                height: 18,
-                                                decoration: BoxDecoration(
-                                                  color: tokens.softButtonBg,
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
-                                                ),
-                                                child: Icon(
-                                                  LucideIcons.chevronsUpDown,
-                                                  size: 11,
-                                                  color: tokens.textSecondary,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                                Text(
+                                  '访问密码',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: tokens.textSecondary,
+                                  ),
                                 ),
                                 const SizedBox(height: 10),
                                 Row(
@@ -306,14 +201,6 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
                                       },
                                     ),
                                   ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '每次远控结束刷新',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: tokens.textMuted,
-                                  ),
                                 ),
                               ],
                             ),

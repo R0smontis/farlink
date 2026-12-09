@@ -29,7 +29,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   // Security tab local UI-stub states (backend pending)
   bool _allowSameAccount = true;
-  int _assistConnectMode = 0; // 0=验证码连接, 1=仅受信任设备, 2=弹窗确认连接
   bool _allowFileTransferInAssist = true;
   bool _clientLockEnabled = false;
   bool _clientLockExpanded = false;
@@ -359,8 +358,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
-    const assistMethods = ['验证码连接', '仅受信任设备', '弹窗确认连接'];
-    const verifyOptions = ['仅使用临时验证码', '固定密码与临时验证码', '仅使用固定密码'];
     const lockTimeouts = ['不自动锁定', '5 分钟', '15 分钟', '30 分钟'];
 
     return Column(
@@ -409,7 +406,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '远程协助连接本设备的方式',
+                          '远程协助验证',
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w500,
@@ -418,7 +415,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '通过本机【设备 ID】和【设备验证码】即可发起远程协助',
+                          '当前版本不支持选择密码类型或开启连接前弹窗确认。',
                           style: TextStyle(
                             fontSize: 12,
                             color: tokens.textMuted,
@@ -426,33 +423,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                       ],
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  _WinDropdownButton(
-                    items: assistMethods,
-                    selectedIndex: _assistConnectMode,
-                    onSelected: (i) => setState(() => _assistConnectMode = i),
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '验证码连接',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                  ),
-                  _WinDropdownButton(
-                    items: verifyOptions,
-                    selectedIndex: state.verifyModeIndex,
-                    onSelected: ctrl.setVerifyMode,
                   ),
                 ],
               ),
