@@ -7,12 +7,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <vector>
 
 namespace {
 
 using farlink::windows_runner::ConvertNv12ToRgba;
+using farlink::windows_runner::FindWritablePixelFrameSlot;
 using farlink::windows_runner::NativePixelFrame;
 
 #ifdef _MSC_VER
@@ -154,6 +156,72 @@ void CheckFrameStorage() {
 
 }
 
+void CheckWritableSlotSelection() {
+  std::array<std::shared_ptr<NativePixelFrame>, 3> frames{};
+  std::shared_ptr<NativePixelFrame> latest;
+  std::mutex mutex;
+  std::lock_guard lock(mutex);
+  const std::array<uint8_t, 6> small{{16, 16, 16, 16, 128, 128}};
+  std::array<uint8_t, 24> wide{};
+  wide.fill(128);
+  std::fill_n(wide.begin(), 16, 82);
+  auto newer = wide;
+  std::fill_n(newer.begin(), 16, 172);
+  constexpr size_t kSmallBytes = 16;
+  constexpr size_t kWideBytes = 64;
+  const auto choose = [&](size_t bytes) {
+    return FindWritablePixelFrameSlot(frames, latest, bytes);
+  };
+
+  Check(choose(kSmallBytes) == 0, "cold selection preserves stock slot order");
+  frames[0] = std::make_shared<NativePixelFrame>();
+  Check(frames[0]->WriteNv12(small.data(), 2, 2), "warm small first slot");
+  latest = frames[0];
+  std::shared_ptr<const NativePixelFrame> held_small = latest;
+  Check(choose(kWideBytes) == 1, "initial resize bypasses a leased slot");
+  frames[1] = std::make_shared<NativePixelFrame>();
+  Check(frames[1]->WriteNv12(wide.data(), 8, 2), "warm wide second slot");
+  latest = frames[1];
+  held_small.reset();
+
+  int growth_attempts = 0;
+  const auto reject_growth = [&](size_t size) {
+    Check(size == kWideBytes, "fallback attempts exact growth");
+    ++growth_attempts;
+    return std::unique_ptr<uint8_t[]>{};
+  };
+  Check(choose(kWideBytes) == 1, "already sized unleased latest beats small slot");
+  Check(latest->WriteNv12(newer.data(), 8, 2, reject_growth) &&
+            growth_attempts == 0,
+        "reuse publishes even when growth would fail");
+  std::array<uint8_t, kWideBytes> expected{};
+  ConvertNv12ToRgba(newer.data(), 8, 2, expected.data());
+  Check(std::memcmp(latest->pixels(), expected.data(), expected.size()) == 0,
+        "the selected backing has the same complete RGBA output");
+
+  std::shared_ptr<const NativePixelFrame> held_wide = latest;
+  Check(choose(kWideBytes) == 0, "leased latest is ineligible, keep stock fallback");
+  Check(!frames[0]->WriteNv12(wide.data(), 8, 2, reject_growth) &&
+            growth_attempts == 1 && frames[0]->width == 2 &&
+            latest == frames[1] &&
+            std::memcmp(held_wide->pixels(), expected.data(), expected.size()) == 0,
+        "failed fallback grow leaves old slots and latest unchanged");
+  Check(frames[0]->WriteNv12(wide.data(), 8, 2), "retry fallback grow");
+  latest = frames[0];
+  std::shared_ptr<const NativePixelFrame> held_first = latest;
+  Check(choose(kWideBytes) == 2, "only cold third slot remains writable");
+  frames[2] = std::make_shared<NativePixelFrame>();
+  Check(frames[2]->WriteNv12(wide.data(), 8, 2), "warm third slot");
+  latest = frames[2];
+  std::shared_ptr<const NativePixelFrame> held_third = latest;
+  Check(held_third == frames[2] && choose(kWideBytes) == frames.size(),
+        "all leased means no writable slot");
+  held_wide.reset();
+  Check(choose(kWideBytes) == 1, "released lease restores that slot's eligibility");
+  held_first.reset();
+  Check(choose(kWideBytes) == 0, "multiple warm choices retain first-slot order");
+}
+
 void Benchmark(size_t width, size_t height, int repetitions) {
   using Clock = std::chrono::steady_clock;
   using Converter = void (*)(const uint8_t*, size_t, size_t, uint8_t*);
@@ -194,6 +262,7 @@ void Benchmark(size_t width, size_t height, int repetitions) {
 int main(int argc, char** argv) {
   CheckConversion();
   CheckFrameStorage();
+  CheckWritableSlotSelection();
   if (argc > 1 && std::strcmp(argv[1], "--exhaustive") == 0) {
     CheckEveryCodeTriple();
   }

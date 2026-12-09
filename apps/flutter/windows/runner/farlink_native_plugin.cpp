@@ -23,6 +23,7 @@ constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
 using VideoCallbackSetter =
     void(__cdecl*)(FarlinkCore*, FarlinkVideoFrameCallback, void*);
 
+using farlink::windows_runner::FindWritablePixelFrameSlot;
 using farlink::windows_runner::NativePixelFrame;
 
 struct PixelBufferLease {
@@ -86,20 +87,13 @@ class VideoTextureState final {
     std::lock_guard lock(mutex_);
     if (!active_ || !registrar_) return;
 
-    std::shared_ptr<NativePixelFrame> writable;
-    for (auto& frame : frame_pool_) {
-      if (!frame) {
-        frame = std::make_shared<NativePixelFrame>();
-        writable = frame;
-        break;
-      }
-      const long owners = frame == latest_frame_ ? 2 : 1;
-      if (frame.use_count() <= owners) {
-        writable = frame;
-        break;
-      }
-    }
-    if (!writable || !writable->WriteNv12(nv12, w, h)) return;
+    const size_t slot =
+        FindWritablePixelFrameSlot(frame_pool_, latest_frame_, rgba_size);
+    if (slot == frame_pool_.size()) return;
+    auto& frame = frame_pool_[slot];
+    if (!frame) frame = std::make_shared<NativePixelFrame>();
+    auto writable = frame;
+    if (!writable->WriteNv12(nv12, w, h)) return;
     latest_frame_ = std::move(writable);
 
     // Serialize against Deactivate(): after it returns no producer can touch

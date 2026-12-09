@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,7 @@ struct NativePixelFrame {
 
   uint8_t* pixels() { return pixels_.get(); }
   const uint8_t* pixels() const { return pixels_.get(); }
+  bool HasRgbaCapacity(size_t bytes) const { return capacity_ >= bytes; }
 
   bool WriteNv12(const uint8_t* src, size_t w, size_t h) {
     return WriteNv12(src, w, h, [](size_t bytes) {
@@ -46,5 +48,22 @@ struct NativePixelFrame {
   std::unique_ptr<uint8_t[]> pixels_;
   size_t capacity_ = 0;
 };
+
+// Hold the same publication/raster-acquire lock from selection through write.
+// Existing leases may release while locked; new ones cannot appear.
+// Examine references only: copying a shared_ptr would change eligibility.
+template <size_t SlotCount>
+size_t FindWritablePixelFrameSlot(
+    const std::array<std::shared_ptr<NativePixelFrame>, SlotCount>& frames,
+    const std::shared_ptr<NativePixelFrame>& latest, size_t rgba_bytes) {
+  size_t first = SlotCount;
+  for (size_t i = 0; i < SlotCount; ++i) {
+    const auto& frame = frames[i];
+    if (frame && frame.use_count() > (frame == latest ? 2 : 1)) continue;
+    if (first == SlotCount) first = i;
+    if (frame && frame->HasRgbaCapacity(rgba_bytes)) return i;
+  }
+  return first;
+}
 
 }  // namespace farlink::windows_runner
