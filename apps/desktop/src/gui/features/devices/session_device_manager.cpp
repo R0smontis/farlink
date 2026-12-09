@@ -66,6 +66,9 @@ constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioMonoFrameBytes = 960;    // 10 ms s16 mono
 constexpr int kAudioStereoFrameBytes = 1920;  // 10 ms s16 stereo
 constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
+// Capture cadence counters are consumed only by the LOG_DEBUG report. Skip
+// their capture-thread synchronization and timing when that report is absent.
+constexpr bool kLogCaptureCadence = SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG;
 
 // Decoded audio frame channel count: exactly one frame is pushed per
 // callback, so 1920 bytes is unambiguously stereo (two batched mono frames
@@ -280,7 +283,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 
   last_frame_time_ = {};
   next_frame_deadline_ = {};
-  ResetCaptureMetrics();
+  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
   // Capture at the highest supported frame-rate tier so high-rate viewers are
   // never starved. ScreenCaptureKit only produces frames up to the display's
   // actual refresh and content changes, and MiniRTC admits frames per viewer
@@ -298,14 +301,19 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                        const char *display_name,
                        const MiniRtcNativeVideoFrame *native_frame) {
         const auto now_time = std::chrono::steady_clock::now();
-        bool from_secure_desktop = false;
 #ifdef _WIN32
         owner_.host_capture_tick_ = SDL_GetTicks();
-        from_secure_desktop =
-            ScreenCapturerWin::CurrentFrameIsFromSecureDesktop();
 #endif
-        const uint64_t capture_generation =
-            RecordCaptureCadence(now_time, fps, from_secure_desktop);
+        uint64_t capture_generation = 0;
+        if constexpr (kLogCaptureCadence) {
+          bool from_secure_desktop = false;
+#ifdef _WIN32
+          from_secure_desktop =
+              ScreenCapturerWin::CurrentFrameIsFromSecureDesktop();
+#endif
+          capture_generation =
+              RecordCaptureCadence(now_time, fps, from_secure_desktop);
+        }
         // Host screen locked: keep the capture stream alive (tearing down
         // and re-enumerating ScreenCaptureKit costs seconds and can disturb
         // replayd) but forward nothing — encode and send both skip. The
@@ -314,9 +322,11 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         // short one the explicit one-shot IDR flag below covers the resume.
         if (host_screen_locked_.load(std::memory_order_relaxed)) return;
         if (!ShouldSendCapturedFrame(now_time, fps)) {
-          std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
-          if (capture_generation == capture_metrics_generation_)
-            ++capture_rate_drops_;
+          if constexpr (kLogCaptureCadence) {
+            std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
+            if (capture_generation == capture_metrics_generation_)
+              ++capture_rate_drops_;
+          }
           return;
         }
 
@@ -370,7 +380,9 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         frame.height = height;
 
         frame.native_frame = native_frame;
-        const auto send_started = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point send_started;
+        if constexpr (kLogCaptureCadence)
+          send_started = std::chrono::steady_clock::now();
         uint64_t send_errors = 0;
         for (const std::string &remote_id : connected_remote_ids) {
           if (owner_.managed_host_frontend_ && remote_id.rfind("lan/", 0) != 0) continue;
@@ -378,21 +390,22 @@ int SessionDeviceManager::InitializeScreenCapturer() {
           if (!owner_.DisplayResolutionsReadyForCapture(remote_id)) continue;
           if (!owner_.preview_subscriptions_.ShouldSend(remote_id, now_time,
                                                         stream_id)) continue;
-          if (owner_.WithController(
+          const int send_result = owner_.WithController(
                   remote_id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
                     if (resumed_after_gap || stream_changed || force_keyframe)
                       MiniRtcRequestVideoKeyFrame(peer, stream_id.c_str());
                     frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
                     return PeerSendVideoFrameToPeer(peer, &frame, stream_id.c_str(),
                                                 wire.data(), wire.size());
-                  }) != 0)
-            ++send_errors;
+                  });
+          if constexpr (kLogCaptureCadence)
+            send_errors += send_result != 0;
         }
-        const auto send_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - send_started)
-                .count();
-        {
+        if constexpr (kLogCaptureCadence) {
+          const auto send_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - send_started)
+                  .count();
           std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
           // A callback already forwarding during stop/restart belongs to its
           // original window, not the new capture session.
@@ -467,7 +480,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   screen_sharing_power_.SetSharing(true);
   // Start may reuse the initialized backend after a disconnected interval.
   // Begin a new measurement window before it can deliver its first callback.
-  ResetCaptureMetrics();
+  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
   SetTrueColorEnabled(owner_.config_center_->IsVideoTrueColor444());
   const int ret = screen_capturer_->Start(show_cursor);
   if (ret != 0) {
@@ -489,7 +502,7 @@ int SessionDeviceManager::StopScreenCapturer() {
   }
   // Discard the final partial window and callback timestamp after stopping the
   // backend; a late completion cannot contribute to the next generation.
-  ResetCaptureMetrics();
+  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);
   return 0;
