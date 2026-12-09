@@ -1,0 +1,578 @@
+package cn.crossdesk.mobile;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+import io.flutter.view.TextureRegistry;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Flutter presentation over the production Android outgoing-session implementation. */
+public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
+    private static final int DEFAULT_SIGNAL_PORT = 9092;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService credentials = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink credentials"));
+    private Context context;
+    private TextureRegistry textures;
+    private MethodChannel channel;
+    private SharedPreferences preferences;
+    private SecretStore secrets;
+    private NativeSession signaling;
+    private Viewer viewer;
+    private String host = "", deviceId = "", signalStatus = "closed";
+    private int port = DEFAULT_SIGNAL_PORT;
+    private long signalGeneration, lastAttempt;
+    private boolean started, foreground = true, focused;
+
+    @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
+        context = binding.getApplicationContext();
+        textures = binding.getTextureRegistry();
+        preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        secrets = new SecretStore(context);
+        L10n.initialize(context);
+        channel = new MethodChannel(binding.getBinaryMessenger(), "cn.farlink.app/native");
+        channel.setMethodCallHandler(this);
+    }
+
+    @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        stop();
+        channel.setMethodCallHandler(null);
+        channel = null;
+        textures = null;
+        credentials.shutdown();
+        context = null;
+    }
+
+    @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        try {
+            switch (call.method) {
+                case "mobileStart":
+                    System.loadLibrary("crossdesk_android");
+                    if (!started) {
+                        host = preferences.getString("host", "");
+                        port = host.isEmpty() ? DEFAULT_SIGNAL_PORT : preferences.getInt("port", DEFAULT_SIGNAL_PORT);
+                        if (port < 1 || port > 65535) port = DEFAULT_SIGNAL_PORT;
+                        started = true;
+                    }
+                    result.success(Map.of("host", host, "port", port));
+                    ensureSignaling();
+                    break;
+                case "mobileConfigure": {
+                    requireStarted();
+                    Map<?, ?> args = arguments(call);
+                    String nextHost = string(args, "host").trim();
+                    int nextPort = nextHost.isEmpty() ? DEFAULT_SIGNAL_PORT : integer(args, "port", 1, 65535);
+                    if (nextHost.getBytes(StandardCharsets.UTF_8).length > 255 || nextHost.contains("@") ||
+                            nextHost.chars().anyMatch(ch -> ch <= 32 || ch == 127))
+                        throw new IllegalArgumentException("Invalid signaling address");
+                    if (!preferences.edit().putString("host", nextHost).putInt("port", nextPort).commit()) {
+                        result.error("settings_store", "Could not save signaling settings", null);
+                        return;
+                    }
+                    if (viewer != null && !viewer.direct) viewer.finish("disconnected", "configuration_changed", false);
+                    stopSignaling();
+                    host = nextHost;
+                    port = nextPort;
+                    result.success(true);
+                    ensureSignaling();
+                    break;
+                }
+                case "mobileConnect":
+                    requireStarted();
+                    connect(arguments(call), result);
+                    break;
+                case "mobileDisconnect": {
+                    long attempt = whole(arguments(call), "attempt", 1, Long.MAX_VALUE);
+                    if (viewer != null && viewer.attempt == attempt) viewer.finish("closed", "cancelled", false);
+                    lastAttempt = Math.max(lastAttempt, attempt);
+                    result.success(null);
+                    break;
+                }
+                case "mobileStop":
+                    stop();
+                    result.success(null);
+                    break;
+                case "mobileCommand": {
+                    Map<?, ?> args = arguments(call);
+                    long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
+                    if (viewer == null || viewer.attempt != attempt) result.success(false);
+                    else viewer.command(string(args, "action"), args, result);
+                    break;
+                }
+                default:
+                    result.notImplemented();
+            }
+        } catch (IllegalArgumentException error) {
+            result.error("invalid_arguments", error.getMessage(), null);
+        } catch (IllegalStateException error) {
+            result.error("native_state", "The Android viewer is not ready", null);
+        } catch (LinkageError error) {
+            result.error("native_unavailable", "The arm64 Android RTC library could not be loaded", null);
+        }
+    }
+
+    private void requireStarted() {
+        if (!started) throw new IllegalStateException("mobileStart is required");
+    }
+
+    public void setWindowFocused(boolean value) {
+        focused = value;
+        if (!value && viewer != null) viewer.releaseInput();
+    }
+
+    public void setForeground(boolean value) {
+        foreground = value;
+        if (viewer == null) return;
+        if (!value) viewer.releaseInput();
+        if (viewer.session != null) {
+            viewer.session.control(2, value && viewer.audioEnabled ? 1 : 0);
+            if (value) viewer.attachSurface();
+            else viewer.session.surface(null);
+        }
+    }
+
+    public void stop() {
+        if (viewer != null) viewer.finish("closed", "cancelled", false);
+        stopSignaling();
+        started = false;
+        lastAttempt = 0;
+    }
+
+    private void emit(String method, Map<String, Object> args) {
+        if (channel != null) channel.invokeMethod(method, args);
+    }
+
+    private void publishSignal(String status, String id) {
+        signalStatus = status;
+        deviceId = id.split("@", 2)[0];
+        emit("mobileSignal", Map.of("status", status, "deviceId", deviceId));
+    }
+
+    private void stopSignaling() {
+        ++signalGeneration;
+        if (signaling != null) signaling.close();
+        signaling = null;
+        publishSignal("closed", "");
+    }
+
+    private void ensureSignaling() {
+        if (host.isEmpty()) {
+            publishSignal("closed", "");
+            return;
+        }
+        if (signaling != null && !signaling.isClosed()) {
+            publishSignal(signalStatus, deviceId);
+            return;
+        }
+        long generation = ++signalGeneration;
+        publishSignal("connecting", "");
+        signaling = new NativeSession(context, host, port, "", "", new Listener() {
+            @Override public void signaling(int state, String id) {
+                if (generation != signalGeneration || !started) return;
+                String status = switch (state) {
+                    case 0 -> "connecting";
+                    case 1 -> "connected";
+                    case 4 -> "reconnecting";
+                    case 2, 6 -> "failed";
+                    default -> "closed";
+                };
+                publishSignal(status, id);
+                if (state == 1 && viewer != null && !viewer.direct && viewer.session != null)
+                    viewer.session.connectAs(deviceId);
+            }
+            @Override public void signalingEnded(String reason) {
+                if (generation != signalGeneration || !started) return;
+                publishSignal("failed", deviceId);
+                if (viewer != null && !viewer.direct && !viewer.ready)
+                    viewer.finish("failed", "signaling_failed", false);
+            }
+        });
+        signaling.start();
+    }
+
+    private void connect(Map<?, ?> args, MethodChannel.Result result) {
+        long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
+        if (attempt <= lastAttempt) {
+            result.error("stale_attempt", "This connection attempt was cancelled or superseded", null);
+            return;
+        }
+        String address = string(args, "host").trim();
+        String remote = string(args, "remoteId").replace(" ", "");
+        boolean direct = !address.isEmpty();
+        if (direct == !remote.isEmpty()) throw new IllegalArgumentException("Supply either a LAN address or a device ID");
+        if (direct) {
+            int directPort = integer(args, "port", 1, 65535);
+            if (address.startsWith("[") && address.endsWith("]")) address = address.substring(1, address.length() - 1);
+            remote = NativeSession.directEndpoint((address.contains(":") ? "[" + address + "]" : address) + ":" + directPort);
+            if (remote.isEmpty()) throw new IllegalArgumentException("Invalid LAN endpoint");
+        } else {
+            if (host.isEmpty()) {
+                result.error("signal_not_configured", "Configure a signaling server before connecting by device ID", null);
+                return;
+            }
+            if (remote.length() > 128 || remote.contains(":") || remote.contains("@") ||
+                    remote.chars().anyMatch(ch -> ch <= 32 || ch == 127))
+                throw new IllegalArgumentException("Invalid device ID");
+        }
+        String password = string(args, "password");
+        if (password.length() > 128 || password.contains("@") || password.indexOf('\0') >= 0)
+            throw new IllegalArgumentException("Invalid access password");
+        boolean viewOnly = bool(args, "viewOnly");
+        boolean remember = bool(args, "rememberPassword");
+        if (viewer != null) viewer.finish("closed", "superseded", false);
+        lastAttempt = attempt;
+        viewer = new Viewer(attempt, direct, remote, password, viewOnly, remember, result);
+        viewer.begin();
+    }
+
+    private final class Viewer extends Listener implements TextureRegistry.SurfaceProducer.Callback {
+        final long attempt;
+        final boolean direct, viewOnlyLocked, remember;
+        final String remote, credentialScope;
+        final Set<Integer> keys = new HashSet<>();
+        final RemoteVideoSettings videoSettings = new RemoteVideoSettings(1);
+        NativeSession session;
+        TextureRegistry.SurfaceProducer producer;
+        MethodChannel.Result connectionResult, qualityResult, privacyResult;
+        Runnable qualityTimeout, privacyTimeout;
+        String password;
+        JSONArray displays = new JSONArray();
+        int selectedDisplay, buttons;
+        float pointerX = .5f, pointerY = .5f;
+        double wheelRemainder;
+        boolean watchOnly, ready, audioEnabled, desiredPrivacy;
+
+        Viewer(long attempt, boolean direct, String remote, String password, boolean viewOnly, boolean remember, MethodChannel.Result result) {
+            this.attempt = attempt;
+            this.direct = direct;
+            this.remote = remote;
+            this.password = password;
+            this.watchOnly = this.viewOnlyLocked = viewOnly;
+            this.remember = remember;
+            connectionResult = result;
+            credentialScope = "remote-password:" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port + ":" + remote;
+        }
+
+        boolean current() { return viewer == this; }
+
+        void event(Map<String, Object> args) {
+            java.util.HashMap<String, Object> value = new java.util.HashMap<>(args);
+            value.put("attempt", attempt);
+            emit("mobileSession", value);
+        }
+
+        void begin() {
+            event(Map.of("status", "connecting"));
+            credentials.execute(() -> {
+                String resolved;
+                try { resolved = password.isEmpty() ? secrets.get(credentialScope) : password; }
+                catch (Exception error) {
+                    main.post(() -> { if (current()) finish("failed", "credential_store", false); });
+                    return;
+                }
+                main.post(() -> {
+                    if (!current()) return;
+                    password = resolved;
+                    try {
+                        producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
+                        producer.setSize(1280, 720);
+                        producer.setCallback(this);
+                        session = new NativeSession(context, host, port, remote, resolved, this);
+                        session.start();
+                        attachSurface();
+                        if (!direct) {
+                            ensureSignaling();
+                            if (signalStatus.equals("connected") && !deviceId.isEmpty()) session.connectAs(deviceId);
+                        }
+                    } catch (IllegalStateException | LinkageError error) {
+                        finish("failed", "native_unavailable", false);
+                    }
+                });
+            });
+        }
+
+        void attachSurface() {
+            if (current() && foreground && producer != null && session != null)
+                session.surface(producer.getSurface());
+        }
+        @Override public void onSurfaceAvailable() { attachSurface(); }
+        @Override public void onSurfaceCleanup() {
+            releaseInput();
+            if (session != null) session.surface(null);
+        }
+        @Override public void status(String message) {
+            if (current() && !ready) event(Map.of("status", "connecting"));
+        }
+        @Override public void connected() {
+            if (!current() || ready) return;
+            session.control(2, foreground && audioEnabled ? 1 : 0);
+            credentials.execute(() -> {
+                try {
+                    if (remember) { if (!password.isEmpty()) secrets.put(credentialScope, password); }
+                    else secrets.remove(credentialScope);
+                } catch (Exception error) {
+                    main.post(() -> { if (current()) finish("failed", "credential_store", false); });
+                    return;
+                } finally { password = ""; }
+                main.post(() -> {
+                    if (!current()) return;
+                    ready = true;
+                    event(Map.of("status", "connected"));
+                    if (connectionResult != null) {
+                        connectionResult.success(producer.id());
+                        connectionResult = null;
+                    }
+                });
+            });
+        }
+        @Override public void ended(String reason) {
+            if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false);
+        }
+        @Override public void passwordRejected() {
+            if (!current()) return;
+            credentials.execute(() -> secrets.remove(credentialScope));
+            finish("failed", "credential_rejected", true);
+        }
+        @Override public void videoSize(int width, int height) {
+            if (!current() || producer == null || width <= 0 || height <= 0) return;
+            if (producer.getWidth() != width || producer.getHeight() != height) {
+                producer.setSize(width, height);
+                attachSurface();
+            }
+            event(Map.of("width", width, "height", height));
+        }
+        @Override public void statistics(RemoteNetworkStatistics.Snapshot value) {
+            if (!current() || !ready) return;
+            if (value.report != null && (value.report.mode == 0 || value.report.mode == 1))
+                event(Map.of("fps", value.fps, "traversal", value.report.mode == 0 ? "direct" : "relay"));
+            else event(Map.of("fps", value.fps));
+        }
+        @Override public void data(JSONObject message) {
+            if (!current()) return;
+            JSONObject info = message.optJSONObject("host_info");
+            if (info != null) {
+                JSONArray list = info.optJSONArray("displays");
+                if (list != null) displays = list;
+                videoSettings.setSupported(info.optBoolean("supports_video_settings", false));
+                event(Map.of("displayName", info.optString("host_name", ""),
+                        "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length())));
+            }
+            if (message.optInt("type", -1) == 12) {
+                JSONObject settings = message.optJSONObject("video_settings");
+                if (settings == null) return;
+                videoSettings.receive(message);
+                if (qualityResult != null && !videoSettings.pending && settings.optLong("request_id", -1) == videoSettings.requestId)
+                    completeQuality(!videoSettings.failed);
+            }
+        }
+        @Override public void privacyChanged() {
+            if (!current() || session == null) return;
+            RemotePrivacyScreen privacy = session.privacyScreen;
+            long now = SystemClock.elapsedRealtime();
+            event(Map.of("privacyAvailable", privacy.fresh(now) && privacy.desktopAvailable && privacy.supported,
+                    "privacyActive", privacy.enabled(now)));
+            if (privacyResult != null && !privacy.pending)
+                completePrivacy(privacy.fresh(now) && privacy.enabled(now) == desiredPrivacy && privacy.failure.isEmpty());
+        }
+
+        void releaseInput() {
+            if (session != null) {
+                for (int code : keys) session.key(code, false);
+                for (int button = 0; button < 3; ++button)
+                    if ((buttons & (1 << button)) != 0) session.pointer(pointerX, pointerY, 2 + button * 2, 0);
+            }
+            keys.clear();
+            buttons = 0;
+            wheelRemainder = 0;
+        }
+
+        void command(String action, Map<?, ?> args, MethodChannel.Result result) {
+            if (action.equals("releaseInput")) { releaseInput(); result.success(true); return; }
+            if (action.equals("watchOnly")) {
+                boolean enabled = bool(args, "enabled");
+                if (!enabled && viewOnlyLocked) { result.success(false); return; }
+                if (enabled) releaseInput();
+                watchOnly = enabled;
+                result.success(true);
+                return;
+            }
+            if (!ready || session == null || session.isClosed()) { result.success(false); return; }
+            boolean canInput = !watchOnly && !viewOnlyLocked && foreground && focused;
+            switch (action) {
+                case "mouse": {
+                    if (!canInput) { result.success(false); return; }
+                    int flag = integer(args, "flag", 0, 8);
+                    double x = decimal(args, "x"), y = decimal(args, "y"), wheel = decimal(args, "wheel");
+                    if (x < 0 || x > 1 || y < 0 || y > 1 || Math.abs(wheel) > Integer.MAX_VALUE)
+                        throw new IllegalArgumentException("Invalid pointer coordinates");
+                    pointerX = (float)x;
+                    pointerY = (float)y;
+                    int amount = 0;
+                    if (flag == 7 || flag == 8) {
+                        double total = wheelRemainder + wheel;
+                        amount = (int)total;
+                        wheelRemainder = total - amount;
+                        if (amount == 0) { result.success(true); return; }
+                    }
+                    if (flag >= 1 && flag <= 6) {
+                        int bit = 1 << ((flag - 1) / 2);
+                        if ((flag & 1) != 0) buttons |= bit;
+                        else buttons &= ~bit;
+                    }
+                    session.pointer(pointerX, pointerY, flag, amount);
+                    result.success(true);
+                    return;
+                }
+                case "key": {
+                    if (!canInput) { result.success(false); return; }
+                    int code = integer(args, "code", 1, 255);
+                    boolean down = bool(args, "down");
+                    if (down ? keys.add(code) : keys.remove(code)) session.key(code, down);
+                    result.success(true);
+                    return;
+                }
+                case "text":
+                    result.success(canInput && session.textEdit(0, string(args, "text")));
+                    return;
+                case "display": {
+                    int index = integer(args, "index", 0, 7);
+                    if (index >= displays.length()) { result.success(false); return; }
+                    releaseInput();
+                    selectedDisplay = index;
+                    session.control(4, index);
+                    JSONObject display = displays.optJSONObject(index);
+                    String name = display == null ? displays.optString(index, "") : display.optString("name", "");
+                    event(Map.of("displayName", name));
+                    result.success(true);
+                    return;
+                }
+                case "quality": {
+                    if (args.get("bitrate") != null || args.get("trueColor") != null || qualityResult != null) {
+                        result.success(false);
+                        return;
+                    }
+                    int quality = videoSettings.selection.quality, fps = videoSettings.selection.frameRate;
+                    if (args.get("preset") != null) {
+                        int preset = integer(args, "preset", 0, 4);
+                        quality = preset <= 2 ? 2 : preset == 3 ? 1 : 0;
+                    }
+                    if (args.get("fps") != null) fps = integer(args, "fps", 1, 240);
+                    if ((fps != 30 && fps != 60) || args.get("preset") == null && args.get("fps") == null) {
+                        result.success(false);
+                        return;
+                    }
+                    RemoteVideoSettings.Values value = new RemoteVideoSettings.Values(quality, fps, videoSettings.selection.preference);
+                    long request = videoSettings.begin(value);
+                    if (request < 0) { result.success(false); return; }
+                    qualityResult = result;
+                    qualityTimeout = () -> { videoSettings.expire(request); completeQuality(false); };
+                    main.postDelayed(qualityTimeout, 5000);
+                    session.videoSettings(value, request);
+                    return;
+                }
+                case "audio":
+                    audioEnabled = bool(args, "enabled");
+                    session.control(2, foreground && audioEnabled ? 1 : 0);
+                    result.success(true);
+                    return;
+                case "privacy": {
+                    if (!canInput || privacyResult != null) { result.success(false); return; }
+                    RemotePrivacyScreen privacy = session.privacyScreen;
+                    desiredPrivacy = bool(args, "enabled");
+                    long now = SystemClock.elapsedRealtime();
+                    if (!privacy.fresh(now) || !privacy.canToggle(now)) { result.success(false); return; }
+                    if (privacy.enabled(now) == desiredPrivacy) { result.success(true); return; }
+                    privacyResult = result;
+                    privacyTimeout = () -> completePrivacy(false);
+                    main.postDelayed(privacyTimeout, 16000);
+                    session.togglePrivacy();
+                    return;
+                }
+                default:
+                    result.success(false);
+            }
+        }
+
+        void completeQuality(boolean accepted) {
+            if (qualityTimeout != null) main.removeCallbacks(qualityTimeout);
+            qualityTimeout = null;
+            if (qualityResult != null) qualityResult.success(accepted);
+            qualityResult = null;
+        }
+        void completePrivacy(boolean accepted) {
+            if (privacyTimeout != null) main.removeCallbacks(privacyTimeout);
+            privacyTimeout = null;
+            if (privacyResult != null) privacyResult.success(accepted);
+            privacyResult = null;
+        }
+        void finish(String status, String code, boolean rejected) {
+            if (!current()) return;
+            releaseInput();
+            if (session != null) session.close();
+            session = null;
+            if (producer != null) {
+                producer.setCallback(null);
+                producer.release();
+                producer = null;
+            }
+            password = "";
+            completeQuality(false);
+            completePrivacy(false);
+            if (connectionResult != null) {
+                connectionResult.error(code, rejected ? "The remote access password was rejected" : "The remote connection did not complete", null);
+                connectionResult = null;
+            }
+            event(Map.of("status", status, "credentialRejected", rejected));
+            viewer = null;
+        }
+    }
+
+    private abstract static class Listener implements NativeSession.Listener {
+        @Override public void status(String message) { }
+        @Override public void connected() { }
+        @Override public void ended(String reason) { }
+        @Override public void data(JSONObject message) { }
+        @Override public void videoSize(int width, int height) { }
+        @Override public void clipboard(String text) { }
+        @Override public void statistics(RemoteNetworkStatistics.Snapshot value) { }
+    }
+
+    private static Map<?, ?> arguments(MethodCall call) {
+        if (call.arguments instanceof Map<?, ?> args) return args;
+        throw new IllegalArgumentException("Expected method arguments");
+    }
+    private static String string(Map<?, ?> args, String key) {
+        if (args.get(key) instanceof String value) return value;
+        throw new IllegalArgumentException("Expected " + key + " string");
+    }
+    private static boolean bool(Map<?, ?> args, String key) {
+        if (args.get(key) instanceof Boolean value) return value;
+        throw new IllegalArgumentException("Expected " + key + " boolean");
+    }
+    private static long whole(Map<?, ?> args, String key, long min, long max) {
+        if (args.get(key) instanceof Number number) {
+            long value = number.longValue();
+            if (Double.isFinite(number.doubleValue()) && number.doubleValue() == (double)value && value >= min && value <= max)
+                return value;
+        }
+        throw new IllegalArgumentException("Invalid " + key + " integer");
+    }
+    private static int integer(Map<?, ?> args, String key, int min, int max) {
+        return (int)whole(args, key, min, max);
+    }
+    private static double decimal(Map<?, ?> args, String key) {
+        if (args.get(key) instanceof Number value && Double.isFinite(value.doubleValue())) return value.doubleValue();
+        throw new IllegalArgumentException("Invalid " + key + " number");
+    }
+}

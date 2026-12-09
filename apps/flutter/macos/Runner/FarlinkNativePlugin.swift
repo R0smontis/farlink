@@ -1,0 +1,241 @@
+import Cocoa
+import CoreVideo
+import FlutterMacOS
+
+// MARK: - Zero-Copy CVPixelBuffer FlutterTexture
+
+private typealias FarlinkVideoFrameCallbackC = @convention(c) (
+  UnsafeMutableRawPointer?,
+  UnsafePointer<CChar>?,
+  Int32,
+  Int32,
+  UnsafePointer<UInt8>?,
+  Int,
+  UnsafeMutableRawPointer?,
+  UInt64
+) -> Void
+
+private typealias FarlinkSetVideoCallbackC = @convention(c) (
+  UnsafeMutableRawPointer?,
+  FarlinkVideoFrameCallbackC?,
+  UnsafeMutableRawPointer?
+) -> Void
+
+final class FarlinkVideoTexture: NSObject, FlutterTexture {
+  private let lock = NSLock()
+  private var latestBuffer: CVPixelBuffer?
+  private weak var registry: FlutterTextureRegistry?
+  var textureId: Int64 = -1
+
+  init(registry: FlutterTextureRegistry) {
+    self.registry = registry
+    super.init()
+  }
+
+  func submitNativePixelBuffer(_ rawPtr: UnsafeMutableRawPointer) {
+    let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeUnretainedValue()
+    lock.lock()
+    latestBuffer = pixelBuffer
+    lock.unlock()
+    notifyFrameReady()
+  }
+
+  func submitNv12(data: UnsafePointer<UInt8>, size: Int, width: Int, height: Int) {
+    guard width > 0, height > 0 else { return }
+    let ySize = width * height
+    let uvSize = ySize / 2
+    guard size >= ySize + uvSize else { return }
+
+    var pb: CVPixelBuffer?
+    let attrs: [CFString: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey: [:],
+      kCVPixelBufferMetalCompatibilityKey: true,
+    ]
+    let status = CVPixelBufferCreate(
+      kCFAllocatorDefault,
+      width,
+      height,
+      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      attrs as CFDictionary,
+      &pb
+    )
+    guard status == kCVReturnSuccess, let buffer = pb else { return }
+
+    CVPixelBufferLockBaseAddress(buffer, [])
+    if let yDest = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
+      let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+      for row in 0..<height {
+        memcpy(yDest.advanced(by: row * stride), data.advanced(by: row * width), width)
+      }
+    }
+    if let uvDest = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+      let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+      let uvSrc = data.advanced(by: ySize)
+      for row in 0..<(height / 2) {
+        memcpy(uvDest.advanced(by: row * stride), uvSrc.advanced(by: row * width), width)
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+
+    lock.lock()
+    latestBuffer = buffer
+    lock.unlock()
+    notifyFrameReady()
+  }
+
+  private func notifyFrameReady() {
+    let tid = textureId
+    guard tid >= 0 else { return }
+    DispatchQueue.main.async { [weak self] in
+      self?.registry?.textureFrameAvailable(tid)
+    }
+  }
+
+  func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
+    lock.lock()
+    let pb = latestBuffer
+    lock.unlock()
+    guard let buffer = pb else { return nil }
+    return Unmanaged.passRetained(buffer)
+  }
+}
+
+// MARK: - FarlinkNativePlugin
+
+final class FarlinkNativePlugin: NSObject, FlutterPlugin {
+  private let channel: FlutterMethodChannel
+  private weak var window: NSWindow?
+  private let textureRegistry: FlutterTextureRegistry
+  private let texturesLock = NSLock()
+  private var textures: [String: FarlinkVideoTexture] = [:]
+  private var savedNormalFrame: NSRect?
+  private var savedMinSize: NSSize?
+  private static var sharedForCallback: FarlinkNativePlugin?
+
+  init(channel: FlutterMethodChannel, window: NSWindow?, registry: FlutterTextureRegistry) {
+    self.channel = channel
+    self.window = window
+    self.textureRegistry = registry
+    super.init()
+    FarlinkNativePlugin.sharedForCallback = self
+  }
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "cn.farlink.app/native",
+      binaryMessenger: registrar.messenger
+    )
+    let instance = FarlinkNativePlugin(
+      channel: channel,
+      window: registrar.view?.window,
+      registry: registrar.textures
+    )
+    registrar.addMethodCallDelegate(instance, channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    switch call.method {
+    case "registerVideoTexture":
+      guard let remoteId = args["remoteId"] as? String,
+            let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
+            let setterAddr = (args["videoCallbackSetterAddress"] as? NSNumber)?.int64Value,
+            let core = UnsafeMutableRawPointer(bitPattern: Int(coreAddr)),
+            let setter = UnsafeMutableRawPointer(bitPattern: Int(setterAddr)) else {
+        result(nil)
+        return
+      }
+      let texId = registerTexture(remoteId: remoteId, core: core, setter: setter)
+      result(texId)
+
+    case "unregisterVideoTexture":
+      if let remoteId = args["remoteId"] as? String {
+        unregisterTexture(remoteId: remoteId)
+      }
+      result(nil)
+
+    case "setSmallWindowMode":
+      let enabled = args["enabled"] as? Bool ?? false
+      let opacity = (args["opacity"] as? NSNumber)?.doubleValue ?? 1.0
+      applySmallWindowMode(enabled: enabled, opacity: CGFloat(opacity))
+      result(nil)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+
+  private func registerTexture(remoteId: String, core: UnsafeMutableRawPointer,
+                               setter: UnsafeMutableRawPointer) -> Int64 {
+    texturesLock.lock()
+    let existing = textures[remoteId]
+    texturesLock.unlock()
+    if let existing {
+      return existing.textureId
+    }
+    let tex = FarlinkVideoTexture(registry: textureRegistry)
+    let tid = textureRegistry.register(tex)
+    tex.textureId = tid
+    texturesLock.lock()
+    textures[remoteId] = tex
+    texturesLock.unlock()
+
+    let setCb = unsafeBitCast(setter, to: FarlinkSetVideoCallbackC.self)
+    let callback: FarlinkVideoFrameCallbackC = { _, cId, w, h, nv12, nv12Size, nativeBuf, _ in
+      guard let plugin = FarlinkNativePlugin.sharedForCallback, let cId else { return }
+      let id = String(cString: cId)
+      plugin.texturesLock.lock()
+      let target = plugin.textures[id]
+      plugin.texturesLock.unlock()
+      guard let target else { return }
+      if let nativeBuf {
+        target.submitNativePixelBuffer(nativeBuf)
+      } else if let nv12 = nv12, nv12Size > 0 {
+        target.submitNv12(data: nv12, size: nv12Size, width: Int(w), height: Int(h))
+      }
+    }
+    setCb(core, callback, nil)
+    return tid
+  }
+
+  private func unregisterTexture(remoteId: String) {
+    texturesLock.lock()
+    let removed = textures.removeValue(forKey: remoteId)
+    texturesLock.unlock()
+    guard let tex = removed else { return }
+    textureRegistry.unregisterTexture(tex.textureId)
+  }
+
+  private func applySmallWindowMode(enabled: Bool, opacity: CGFloat) {
+    guard let win = window ?? NSApp.keyWindow else { return }
+    if enabled {
+      if savedNormalFrame == nil {
+        savedNormalFrame = win.frame
+        savedMinSize = win.minSize
+        win.minSize = NSSize(width: 440, height: 276)
+      }
+      win.level = .floating
+      win.alphaValue = opacity
+      let targetSize = NSSize(width: 440, height: 276)
+      if win.frame.width > 520 {
+        let origin = NSPoint(
+          x: win.frame.maxX - targetSize.width,
+          y: win.frame.maxY - targetSize.height
+        )
+        win.setFrame(NSRect(origin: origin, size: targetSize), display: true, animate: true)
+      }
+    } else {
+      win.level = .normal
+      win.alphaValue = 1.0
+      if let minimum = savedMinSize {
+        win.minSize = minimum
+        savedMinSize = nil
+      }
+      if let restore = savedNormalFrame {
+        win.setFrame(restore, display: true, animate: true)
+        savedNormalFrame = nil
+      }
+    }
+  }
+}

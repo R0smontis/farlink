@@ -73,8 +73,8 @@ bool ConvertNv12ToRgba(const uint8_t* nv12, size_t width, size_t height,
 
 class VideoTextureState final {
  public:
-  explicit VideoTextureState(flutter::TextureRegistrar* registrar)
-      : registrar_(registrar) {}
+  VideoTextureState(flutter::TextureRegistrar* registrar, std::string remote_id)
+      : registrar_(registrar), remote_id_(std::move(remote_id)) {}
 
   void SetTextureId(int64_t texture_id) {
     std::lock_guard lock(mutex_);
@@ -101,9 +101,10 @@ class VideoTextureState final {
     return &lease->buffer;
   }
 
-  void Submit(const uint8_t* nv12, size_t nv12_size, int32_t width,
-              int32_t height) {
-    if (!nv12 || width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+  void Submit(const char* remote_id, const uint8_t* nv12, size_t nv12_size,
+              int32_t width, int32_t height) {
+    if (!remote_id || remote_id_ != remote_id || !nv12 ||
+        width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
         width > 16384 || height > 16384) {
       return;
     }
@@ -152,6 +153,7 @@ class VideoTextureState final {
  private:
   std::mutex mutex_;
   flutter::TextureRegistrar* registrar_ = nullptr;
+  const std::string remote_id_;
   int64_t texture_id_ = -1;
   bool active_ = true;
   std::array<std::shared_ptr<PixelFrame>, 3> frame_pool_{};
@@ -189,13 +191,13 @@ class VideoRegistrationRegistry final {
   std::unordered_map<uintptr_t, std::shared_ptr<VideoTextureState>> states_;
 };
 
-void __cdecl OnVideoFrame(void* user_data, const char* /* remote_id */,
+void __cdecl OnVideoFrame(void* user_data, const char* remote_id,
                           int32_t width, int32_t height,
                           const uint8_t* nv12_data, size_t nv12_size,
                           void* /* native_pixel_buffer */, uint64_t /* sequence */) {
   auto state = VideoRegistrationRegistry::Instance().Find(
       reinterpret_cast<uintptr_t>(user_data));
-  if (state) state->Submit(nv12_data, nv12_size, width, height);
+  if (state) state->Submit(remote_id, nv12_data, nv12_size, width, height);
 }
 
 const flutter::EncodableValue* FindValue(const flutter::EncodableMap& map,
@@ -318,7 +320,7 @@ int64_t FarlinkNativePlugin::RegisterVideoTexture(
   auto registration = std::make_shared<VideoRegistration>();
   registration->core = core;
   registration->setter = setter;
-  registration->state = std::make_shared<VideoTextureState>(texture_registrar_);
+  registration->state = std::make_shared<VideoTextureState>(texture_registrar_, remote_id);
   registration->texture = std::make_shared<flutter::TextureVariant>(
       std::in_place_type<flutter::PixelBufferTexture>,
       [state = registration->state](size_t /* width */, size_t /* height */) {

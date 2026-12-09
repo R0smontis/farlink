@@ -1,0 +1,10 @@
+// Reuse the production iOS native archive, trust store, wire and TLS configuration.
+FARLINK_SOURCE_ROOT = $(PROJECT_DIR)/../../..
+FARLINK_NATIVE_IOS = $(PROJECT_DIR)/../../ios
+ARCHS = arm64
+IPHONEOS_DEPLOYMENT_TARGET = 16.0
+CLANG_CXX_LANGUAGE_STANDARD = c++17
+HEADER_SEARCH_PATHS = $(inherited) "$(FARLINK_NATIVE_IOS)/CrossDeskMobile/Bridge" "$(FARLINK_SOURCE_ROOT)/deps/submodules/minirtc/src/api" "$(FARLINK_SOURCE_ROOT)/libs/wire/include"
+FRAMEWORK_SEARCH_PATHS = $(inherited) "$(BUILT_PRODUCTS_DIR)"
+OTHER_LDFLAGS = $(inherited) "$(FARLINK_NATIVE_IOS)/Vendor/$(PLATFORM_NAME)/$(CONFIGURATION)/libCrossDeskMiniRTC.a" -framework OpenSSL -liconv -lresolv -lc++ -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Security -framework SystemConfiguration -framework CoreFoundation -framework Foundation -framework AVFoundation
+ENABLE_USER_SCRIPT_SANDBOXING = NO

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <display_stream_id.h>
@@ -101,6 +102,10 @@ struct RTCState {
   std::string log_path;
   std::unordered_map<uint32_t, IncomingFile> incoming_files;
   std::unordered_map<uint32_t, OutgoingFile> outgoing_files;
+  std::unordered_set<NSUInteger> pressed_keys;
+  std::unordered_set<int> pressed_buttons;
+  float pointer_x = 0;
+  float pointer_y = 0;
 };
 
 std::atomic<uint32_t> g_next_file_id{1};
@@ -380,7 +385,7 @@ void DispatchMain(dispatch_block_t block) {
 - (void)resetVideoDelivery;
 - (void)notifyVideoSettings:(crossdesk::VideoSettings)settings
                 generation:(uint64_t)generation;
-- (void)handleAudio:(const char *)data size:(size_t)size;
+- (void)handleAudio:(const char *)data size:(size_t)size generation:(uint64_t)generation;
 - (void)handleData:(const char *)data
               size:(size_t)size
           sourceID:(const char *)sourceID
@@ -397,6 +402,7 @@ void DispatchMain(dispatch_block_t block) {
 - (void)destroyIdentityPeer;
 - (void)reportIdentityStorageStatus:(OSStatus)status;
 - (void)destroyControllerPeer;
+- (void)releaseInputOnRTCQueue;
 @end
 
 namespace {
@@ -420,7 +426,7 @@ void OnAudioBuffer(const char *data, size_t size, const char *, size_t,
   CrossDeskRTCBridge *owner = context ? context->owner : nil;
   if (owner && context->role == PeerRole::Controller && data && size > 0 &&
       [owner isControllerGenerationActive:context->generation]) {
-    [owner handleAudio:data size:size];
+    [owner handleAudio:data size:size generation:context->generation];
   }
 }
 
@@ -547,6 +553,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   std::atomic<uint64_t> _signalGeneration;
   std::atomic<uint64_t> _presenceGeneration;
   std::atomic<uint64_t> _networkingGeneration;
+  std::atomic<bool> _watchOnly;
 }
 
 + (nullable NSString *)directEndpoint:(NSString *)input {
@@ -593,6 +600,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     _signalGeneration.store(0);
     _presenceGeneration.store(0);
     _networkingGeneration.store(0);
+    _watchOnly.store(false);
   }
   return self;
 }
@@ -624,7 +632,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
   const char *host_c_string = trimmed.UTF8String;
   const std::string host_value = host_c_string ? host_c_string : "";
-  if (host_value.empty() || signalPort <= 0) return;
+  if ((!host_value.empty() && (signalPort <= 0 || signalPort > 65535)) ||
+      (host_value.empty() && signalPort != 0)) return;
 
   NSString *cache = NSSearchPathForDirectoriesInDomains(
                         NSCachesDirectory, NSUserDomainMask, YES)
@@ -673,6 +682,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                         role:PeerRole::Identity generation:self->_identityGeneration.load()];
       return;
     }
+    // Farlink intentionally has no public default server; LAN still needs trust.
+    if (host_value.empty()) return;
 
     NSString *cached = nil;
     OSStatus load_status = LoadIdentityCredential(
@@ -903,6 +914,33 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   });
 }
 
+- (void)setWatchOnly:(BOOL)enabled {
+  _watchOnly.store(enabled);
+  if (enabled) [self releaseInput];
+}
+
+- (void)releaseInput {
+  const uint64_t generation = _activeControllerGeneration.load();
+  dispatch_async(_rtcQueue, ^{
+    if ([self isControllerGenerationActive:generation]) [self releaseInputOnRTCQueue];
+  });
+}
+
+- (void)releaseInputOnRTCQueue {
+  if (_state->controller_peer) {
+    for (NSUInteger code : _state->pressed_keys) {
+      const auto message = KeyJSON(code, false);
+      MiniRtcSendReliableDataFrame(_state->controller_peer, message.data(), message.size(), kKeyboardStream);
+    }
+    for (int flag : _state->pressed_buttons) {
+      const auto message = MouseJSON(_state->pointer_x, _state->pointer_y, 0, flag + 1);
+      MiniRtcSendReliableDataFrame(_state->controller_peer, message.data(), message.size(), kMouseStream);
+    }
+  }
+  _state->pressed_keys.clear();
+  _state->pressed_buttons.clear();
+}
+
 - (void)requestKeyFrame {
   dispatch_async(_rtcQueue, ^{
     if (self->_state->controller_peer) {
@@ -963,7 +1001,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   // A whole chord shares one RTC task and can never spill into a new session.
   dispatch_async(_rtcQueue, ^{
     if (![self isControllerGenerationActive:generation] ||
-        !self->_state->controller_peer) return;
+        !self->_state->controller_peer || self->_watchOnly.load()) return;
     for (const auto& message : messages) {
       MiniRtcSendReliableDataFrame(self->_state->controller_peer,
                                   message.data(), message.size(), kKeyboardStream);
@@ -979,6 +1017,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   dispatch_async(_rtcQueue, ^{
     if (![self isControllerGenerationActive:generation] ||
         !self->_state->controller_peer) return;
+    if (self->_watchOnly.load()) return;
     for (unsigned char character : bytes) {
       KeyMapping mapping = MapASCII(character);
       if (!mapping.valid) continue;
@@ -1143,6 +1182,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   const uint64_t generation = _activeControllerGeneration.load();
   dispatch_async(_rtcQueue, ^{
     if (![self isControllerGenerationActive:generation]) return;
+    if (self->_watchOnly.load()) return;
     RemoteAction action{};
     action.type = ControlType::privacy_command;
     action.pc = {lock ? crossdesk::PrivacyCommandFlag::lock
@@ -1194,6 +1234,22 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   dispatch_async(_rtcQueue, ^{
     if (![self isControllerGenerationActive:generation] ||
         !self->_state->controller_peer) return;
+    const bool input = owned_stream == kMouseStream || owned_stream == kKeyboardStream;
+    if (input) {
+      if (self->_watchOnly.load()) return;
+      RemoteAction action{};
+      if (!action.from_json(owned_message)) return;
+      if (action.type == ControlType::keyboard) {
+        if (action.k.flag == KeyFlag::key_down) self->_state->pressed_keys.insert(action.k.key_value);
+        else self->_state->pressed_keys.erase(action.k.key_value);
+      } else if (action.type == ControlType::mouse) {
+        self->_state->pointer_x = action.m.x;
+        self->_state->pointer_y = action.m.y;
+        const int flag = static_cast<int>(action.m.flag);
+        if (flag == 1 || flag == 3 || flag == 5) self->_state->pressed_buttons.insert(flag);
+        else if (flag == 2 || flag == 4 || flag == 6) self->_state->pressed_buttons.erase(flag - 1);
+      }
+    }
     if (reliable) {
       MiniRtcSendReliableDataFrame(self->_state->controller_peer,
                             owned_message.data(), owned_message.size(),
@@ -1313,6 +1369,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 
 - (void)destroyControllerPeer {
   _activeControllerGeneration.store(0);
+  [self releaseInputOnRTCQueue];
   if (_state->controller_peer) {
     _state->direct.Stop();
     if (!_state->transmission_id.empty()) {
@@ -1802,10 +1859,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   if (pending_buffer) CVPixelBufferRelease(pending_buffer);
 }
 
-- (void)handleAudio:(const char *)data size:(size_t)size {
+- (void)handleAudio:(const char *)data size:(size_t)size generation:(uint64_t)generation {
   if (!data || size < sizeof(int16_t) || size % sizeof(int16_t) != 0) return;
   NSData *pcm = [NSData dataWithBytes:data length:size];
   DispatchMain(^{
+    if (![self isControllerGenerationActive:generation]) return;
     id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
     if ([delegate respondsToSelector:
             @selector(rtcBridge:didReceiveAudioPCM:)]) {

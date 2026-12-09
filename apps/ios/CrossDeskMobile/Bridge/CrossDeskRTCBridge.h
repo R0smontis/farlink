@@ -178,6 +178,9 @@ typedef struct {
 // Close both session and signaling peers, including automatic reconnection.
 - (void)stopNetworking;
 - (void)requestKeyFrame;
+// Defaults to NO for the existing native UI. Releases are sent before teardown.
+- (void)setWatchOnly:(BOOL)enabled;
+- (void)releaseInput;
 
 - (void)sendPointerAtX:(float)x
                      y:(float)y

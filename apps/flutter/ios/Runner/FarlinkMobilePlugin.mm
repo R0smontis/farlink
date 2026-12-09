@@ -1,0 +1,471 @@
+#import "FarlinkMobilePlugin.h"
+#import "CrossDeskRTCBridge.h"
+#import <AVFoundation/AVFoundation.h>
+#import <Security/Security.h>
+#import <UIKit/UIKit.h>
+#include <cmath>
+
+@interface FarlinkVideoTexture : NSObject <FlutterTexture>
+- (void)update:(CVPixelBufferRef)buffer;
+@end
+@implementation FarlinkVideoTexture {
+  NSLock *_lock;
+  CVPixelBufferRef _buffer;
+}
+- (instancetype)init { if ((self = [super init])) _lock = [NSLock new]; return self; }
+- (void)update:(CVPixelBufferRef)buffer {
+  if (buffer) CVPixelBufferRetain(buffer);
+  [_lock lock];
+  CVPixelBufferRef old = _buffer;
+  _buffer = buffer;
+  [_lock unlock];
+  if (old) CVPixelBufferRelease(old);
+}
+- (CVPixelBufferRef)copyPixelBuffer {
+  [_lock lock];
+  CVPixelBufferRef buffer = _buffer;
+  if (buffer) CVPixelBufferRetain(buffer);
+  [_lock unlock];
+  return buffer;
+}
+- (void)dealloc { if (_buffer) CVPixelBufferRelease(_buffer); }
+@end
+
+static NSMutableDictionary *PasswordQuery(NSString *account) {
+  return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"cn.farlink.mobile.saved-password",
+            (__bridge id)kSecAttrAccount: account,
+            (__bridge id)kSecAttrSynchronizable: @NO} mutableCopy];
+}
+static OSStatus ReadPassword(NSString *account, NSString **password) {
+  NSMutableDictionary *query = PasswordQuery(account);
+  query[(__bridge id)kSecReturnData] = @YES;
+  query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+  CFTypeRef result = nullptr;
+  OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+  id value = CFBridgingRelease(result);
+  if (status == errSecSuccess) {
+    *password = [value isKindOfClass:NSData.class] ? [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding] : nil;
+    if (!*password) return errSecDecode;
+  }
+  return status;
+}
+static OSStatus StorePassword(NSString *account, NSString *password) {
+  NSMutableDictionary *query = PasswordQuery(account);
+  NSDictionary *values = @{(__bridge id)kSecValueData: [password dataUsingEncoding:NSUTF8StringEncoding],
+      (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
+  OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
+  if (status == errSecItemNotFound) {
+    [query addEntriesFromDictionary:values];
+    status = SecItemAdd((__bridge CFDictionaryRef)query, nullptr);
+  }
+  return status;
+}
+static FlutterError *Failure(NSString *code, NSString *message) {
+  return [FlutterError errorWithCode:code message:message details:nil];
+}
+static NSNumber *Number(NSDictionary *args, NSString *key) {
+  id value = args[key];
+  return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+static NSString *Text(NSDictionary *args, NSString *key) {
+  id value = args[key];
+  return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+@interface FarlinkMobilePlugin () <CrossDeskRTCBridgeDelegate>
+@end
+@implementation FarlinkMobilePlugin {
+  FlutterMethodChannel *_channel;
+  NSObject<FlutterTextureRegistry> *_textures;
+  CrossDeskRTCBridge *_bridge;
+  FarlinkVideoTexture *_texture;
+  int64_t _textureID;
+  NSNumber *_attempt;
+  NSString *_signalHost;
+  NSInteger _signalPort;
+  NSString *_deviceID;
+  NSString *_signalStatus;
+  NSString *_target;
+  NSString *_credentialAccount;
+  NSString *_pendingPassword;
+  BOOL _remember;
+  BOOL _connected;
+  BOOL _watchOnly;
+  BOOL _viewOnlyLocked;
+  BOOL _supportsText;
+  BOOL _supportsQuality;
+  BOOL _privacyAvailable;
+  BOOL _privacyActive;
+  NSTimeInterval _privacyTime;
+  NSInteger _quality;
+  NSInteger _fps;
+  uint32_t _requestID;
+  NSArray<NSString *> *_displayNames;
+  NSInteger _selectedDisplay;
+  NSInteger _width;
+  NSInteger _height;
+  NSUInteger _frames;
+  NSTimeInterval _frameStart;
+  AVAudioEngine *_audioEngine;
+  AVAudioPlayerNode *_audioPlayer;
+  AVAudioFormat *_audioFormat;
+  BOOL _audioEnabled;
+  NSUInteger _queuedAudio;
+  NSUInteger _audioGeneration;
+}
++ (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+  FarlinkMobilePlugin *plugin = [FarlinkMobilePlugin new];
+  plugin->_channel = [FlutterMethodChannel methodChannelWithName:@"cn.farlink.app/native" binaryMessenger:registrar.messenger];
+  plugin->_textures = registrar.textures;
+  plugin->_textureID = -1;
+  [registrar addMethodCallDelegate:plugin channel:plugin->_channel];
+  [registrar addApplicationDelegate:plugin];
+  [NSNotificationCenter.defaultCenter addObserver:plugin selector:@selector(releaseInput) name:UIApplicationWillResignActiveNotification object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:plugin selector:@selector(recoverVideo) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+- (void)emitSignal {
+  [_channel invokeMethod:@"mobileSignal" arguments:@{@"status": _signalStatus ?: @"closed", @"deviceId": _deviceID ?: @""}];
+}
+- (void)emitSession:(NSDictionary *)values {
+  if (!_attempt) return;
+  NSMutableDictionary *event = [values mutableCopy];
+  event[@"attempt"] = _attempt;
+  [_channel invokeMethod:@"mobileSession" arguments:event];
+}
+- (void)start {
+  if (_bridge) { [self emitSignal]; return; }
+  NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"crossdesk.mobile.custom-signal-server"];
+  _signalHost = [Text(saved, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSInteger port = [Number(saved, @"port") integerValue];
+  if (!_signalHost.length || port < 1 || port > 65535) { _signalHost = @""; port = 9092; }
+  _signalPort = port;
+  _deviceID = @"";
+  _signalStatus = _signalHost.length ? @"connecting" : @"closed";
+  _bridge = [CrossDeskRTCBridge new];
+  _bridge.delegate = self;
+  [_bridge configureWithSignalHost:_signalHost signalPort:_signalHost.length ? _signalPort : 0];
+  [self emitSignal];
+}
+- (void)releaseInput { [_bridge releaseInput]; }
+- (void)recoverVideo { if (_connected) [_bridge requestKeyFrame]; }
+- (void)stopAudio {
+  _audioGeneration++;
+  _audioEnabled = NO;
+  [_audioPlayer stop];
+  [_audioEngine stop];
+  _audioPlayer = nil;
+  _audioEngine = nil;
+  _audioFormat = nil;
+  _queuedAudio = 0;
+  [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+}
+- (BOOL)enableAudio {
+  NSError *error = nil;
+  AVAudioSession *session = AVAudioSession.sharedInstance;
+  if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:AVAudioSessionCategoryOptionMixWithOthers error:&error] ||
+      ![session setActive:YES error:&error]) return NO;
+  _audioEngine = [AVAudioEngine new];
+  _audioPlayer = [AVAudioPlayerNode new];
+  _audioFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+  [_audioEngine attachNode:_audioPlayer];
+  [_audioEngine connect:_audioPlayer to:_audioEngine.mainMixerNode format:_audioFormat];
+  if (![_audioEngine startAndReturnError:&error]) { [self stopAudio]; return NO; }
+  [_audioPlayer play];
+  _audioEnabled = YES;
+  return YES;
+}
+- (void)endSession:(BOOL)notify {
+  if (!_attempt) return;
+  if (notify) [self emitSession:@{@"status": @"closed"}];
+  [_bridge disconnect]; // Native teardown releases every successfully sent pressed edge.
+  [self stopAudio];
+  _attempt = nil;
+  _connected = NO;
+  _pendingPassword = nil;
+  _credentialAccount = nil;
+  _supportsText = NO;
+  _supportsQuality = NO;
+  _privacyAvailable = NO;
+  if (_textureID >= 0) [_textures unregisterTexture:_textureID];
+  [_texture update:nil];
+  _texture = nil;
+  _textureID = -1;
+}
+- (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result {
+  NSAssert(NSThread.isMainThread, @"Flutter runner state is main-queue owned");
+  NSDictionary *args = [call.arguments isKindOfClass:NSDictionary.class] ? call.arguments : @{};
+  if ([call.method isEqualToString:@"mobileStart"]) {
+    [self start];
+    result(@{@"host": _signalHost, @"port": @(_signalPort)});
+  } else if ([call.method isEqualToString:@"mobileConfigure"]) {
+    [self start];
+    NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger port = [Number(args, @"port") integerValue];
+    if (host.length && (port < 1 || port > 65535 || [host lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= 256 || [host containsString:@"\0"])) { result(@NO); return; }
+    [self endSession:YES];
+    _signalHost = host;
+    _signalPort = host.length ? port : 9092;
+    _deviceID = @"";
+    _signalStatus = host.length ? @"connecting" : @"closed";
+    if (host.length) [NSUserDefaults.standardUserDefaults setObject:@{@"host": host, @"port": @(port)} forKey:@"crossdesk.mobile.custom-signal-server"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"crossdesk.mobile.custom-signal-server"];
+    [_bridge configureWithSignalHost:host signalPort:host.length ? port : 0];
+    [self emitSignal];
+    result(@YES);
+  } else if ([call.method isEqualToString:@"mobileConnect"]) {
+    [self start];
+    NSNumber *attempt = Number(args, @"attempt");
+    NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *remote = [Text(args, @"remoteId") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger port = [Number(args, @"port") integerValue];
+    if (!attempt || attempt.longLongValue < 1 || (!host.length && !remote.length)) { result(Failure(@"arguments", @"Missing connection target or attempt")); return; }
+    NSString *target = remote;
+    if (host.length) {
+      if (port < 1 || port > 65535) { result(Failure(@"arguments", @"Invalid LAN port")); return; }
+      NSString *address = host;
+      if ([host containsString:@":"] && ![host hasPrefix:@"["]) address = [NSString stringWithFormat:@"[%@]", host];
+      target = [CrossDeskRTCBridge directEndpoint:[NSString stringWithFormat:@"%@:%ld", address, (long)port]];
+      if (!target) { result(Failure(@"arguments", @"Invalid LAN address")); return; }
+    } else if (!_signalHost.length) { result(Failure(@"signal_unconfigured", @"Configure a signaling server before connecting by device ID")); return; }
+    if ([target containsString:@"\0"] || [target containsString:@"@"] || [target lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) { result(Failure(@"arguments", @"Invalid remote ID")); return; }
+    [self endSession:YES];
+    _attempt = attempt;
+    _target = target;
+    _credentialAccount = [NSString stringWithFormat:@"flutter.v1|%@|%ld|%@", host.length ? @"LAN" : _signalHost, host.length ? 0L : (long)_signalPort, target];
+    NSString *password = Text(args, @"password");
+    _remember = [Number(args, @"rememberPassword") boolValue];
+    if (_remember && !password.length) {
+      NSString *stored = nil;
+      OSStatus status = ReadPassword(_credentialAccount, &stored);
+      if (status != errSecSuccess && status != errSecItemNotFound) { [self endSession:NO]; result(Failure(@"keychain", @"Saved password unavailable; unlock this device and retry")); return; }
+      password = stored ?: @"";
+    }
+    _pendingPassword = password;
+    _watchOnly = [Number(args, @"viewOnly") boolValue];
+    _viewOnlyLocked = _watchOnly;
+    _quality = 2;
+    _fps = 60;
+    _displayNames = @[];
+    _selectedDisplay = 0;
+    _width = _height = 0;
+    _frames = 0;
+    _frameStart = NSProcessInfo.processInfo.systemUptime;
+    _privacyTime = 0;
+    _privacyActive = NO;
+    _texture = [FarlinkVideoTexture new];
+    _textureID = [_textures registerTexture:_texture];
+    if (_textureID < 0) { [self endSession:NO]; result(Failure(@"texture", @"Unable to register video texture")); return; }
+    [_bridge setWatchOnly:_watchOnly];
+    [self emitSession:@{@"status": @"connecting", @"privacyAvailable": @NO, @"privacyActive": @NO}];
+    [_bridge connectToRemoteID:target password:password displayResolutions:NSData.data];
+    result(@(_textureID));
+  } else if ([call.method isEqualToString:@"mobileDisconnect"]) {
+    if ([_attempt isEqual:Number(args, @"attempt")]) [self endSession:YES];
+    result(nil);
+  } else if ([call.method isEqualToString:@"mobileStop"]) {
+    [self endSession:YES];
+    _bridge.delegate = nil;
+    [_bridge stopNetworking];
+    _bridge = nil;
+    _deviceID = @"";
+    _signalStatus = @"closed";
+    [self emitSignal];
+    result(nil);
+  } else if ([call.method isEqualToString:@"mobileCommand"]) {
+    result(@([self command:args]));
+  } else result(FlutterMethodNotImplemented);
+}
+- (BOOL)command:(NSDictionary *)args {
+  if (!_attempt || ![_attempt isEqual:Number(args, @"attempt")]) return NO;
+  NSString *action = Text(args, @"action");
+  if ([action isEqualToString:@"releaseInput"]) { [self releaseInput]; return YES; }
+  if ([action isEqualToString:@"watchOnly"]) {
+    NSNumber *enabled = Number(args, @"enabled");
+    if (!enabled || (_viewOnlyLocked && !enabled.boolValue)) return NO;
+    _watchOnly = enabled.boolValue;
+    [_bridge setWatchOnly:_watchOnly];
+    return YES;
+  }
+  if (!_connected) return NO;
+  if ([action isEqualToString:@"mouse"]) {
+    NSNumber *flag = Number(args, @"flag"), *x = Number(args, @"x"), *y = Number(args, @"y"), *wheel = Number(args, @"wheel");
+    if (_watchOnly || !flag || !x || !y || !std::isfinite(x.doubleValue) || !std::isfinite(y.doubleValue) || x.doubleValue < 0 || x.doubleValue > 1 || y.doubleValue < 0 || y.doubleValue > 1 || flag.integerValue < 0 || flag.integerValue > 8) return NO;
+    if (flag.integerValue <= 6) [_bridge sendPointerAtX:x.floatValue y:y.floatValue action:(CrossDeskPointerAction)flag.integerValue];
+    else {
+      if (!wheel || !std::isfinite(wheel.doubleValue) || wheel.doubleValue == 0) return NO;
+      NSInteger delta = wheel.doubleValue > 0 ? 1 : -1;
+      [_bridge sendScrollX:x.floatValue y:y.floatValue deltaX:flag.integerValue == 8 ? delta : 0 deltaY:flag.integerValue == 7 ? delta : 0];
+    }
+    return YES;
+  }
+  if ([action isEqualToString:@"key"]) {
+    NSNumber *code = Number(args, @"code"), *down = Number(args, @"down");
+    if (_watchOnly || !code || !down || code.integerValue < 1 || code.integerValue > 255) return NO;
+    [_bridge sendWindowsKeyCode:code.unsignedIntegerValue isDown:down.boolValue];
+    return YES;
+  }
+  if ([action isEqualToString:@"text"]) {
+    NSString *text = Text(args, @"text");
+    if (_watchOnly || !_supportsText || !text.length || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 16384 || [text containsString:@"\0"]) return NO;
+    [_bridge sendCommittedText:text];
+    return YES;
+  }
+  if ([action isEqualToString:@"display"]) {
+    NSNumber *index = Number(args, @"index");
+    if (!index || index.integerValue < 0 || index.integerValue >= MIN(8, _displayNames.count)) return NO;
+    [self releaseInput];
+    _selectedDisplay = index.integerValue;
+    [_texture update:nil];
+    [_bridge switchToDisplay:_selectedDisplay];
+    [self emitSession:@{@"displayName": _displayNames[_selectedDisplay]}];
+    return YES;
+  }
+  if ([action isEqualToString:@"quality"]) {
+    if (!_supportsQuality || args[@"bitrate"] || args[@"trueColor"]) return NO;
+    NSNumber *preset = Number(args, @"preset"), *fps = Number(args, @"fps");
+    if ((!preset && !fps) || (preset && (preset.integerValue < 0 || preset.integerValue > 4)) || (fps && fps.integerValue != 30 && fps.integerValue != 60)) return NO;
+    if (preset) _quality = preset.integerValue <= 2 ? 2 : preset.integerValue == 3 ? 1 : 0;
+    if (fps) _fps = fps.integerValue;
+    [_bridge sendVideoSettingsWithQuality:_quality frameRate:_fps preference:1 requestID:++_requestID];
+    return YES;
+  }
+  if ([action isEqualToString:@"audio"]) {
+    NSNumber *enabled = Number(args, @"enabled");
+    if (!enabled) return NO;
+    if (enabled.boolValue && !_audioEnabled && ![self enableAudio]) return NO;
+    if (!enabled.boolValue) [self stopAudio];
+    [_bridge setAudioEnabled:enabled.boolValue];
+    return YES;
+  }
+  if ([action isEqualToString:@"privacy"]) {
+    NSNumber *enabled = Number(args, @"enabled");
+    if (_watchOnly || !enabled || !_privacyAvailable || NSProcessInfo.processInfo.systemUptime - _privacyTime > 5) return NO;
+    [_bridge sendPrivacyCommand:enabled.boolValue lock:NO blockLocalInput:YES requestID:++_requestID];
+    return YES;
+  }
+  return NO;
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeSignalState:(CrossDeskSignalState)state {
+  if (bridge != _bridge) return;
+  switch (state) {
+    case CrossDeskSignalStateConnecting: _signalStatus = @"connecting"; break;
+    case CrossDeskSignalStateConnected: _signalStatus = @"connected"; break;
+    case CrossDeskSignalStateReconnecting: _signalStatus = @"reconnecting"; break;
+    case CrossDeskSignalStateClosed: case CrossDeskSignalStateServerClosed: _signalStatus = @"closed"; break;
+    default: _signalStatus = @"failed"; break;
+  }
+  [self emitSignal];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didProvisionIdentity:(NSString *)identity {
+  if (bridge != _bridge) return;
+  _deviceID = [[identity componentsSeparatedByString:@"@"] firstObject];
+  [self emitSignal];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeIdentityStorageError:(BOOL)hasError {
+  if (bridge != _bridge || !hasError) return;
+  _signalStatus = @"failed";
+  [self emitSignal];
+  if (_attempt) { [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; }
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeConnectionState:(CrossDeskConnectionState)state remoteID:(NSString *)remoteID {
+  if (bridge != _bridge || !_attempt || (remoteID.length && ![remoteID isEqualToString:_target])) return;
+  if (state == CrossDeskConnectionStateConnected) {
+    _connected = YES;
+    if (_remember && _pendingPassword.length) {
+      if (StorePassword(_credentialAccount, _pendingPassword) != errSecSuccess) {
+        [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; return;
+      }
+    } else if (!_remember) {
+      OSStatus status = SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
+      if (status != errSecSuccess && status != errSecItemNotFound) {
+        [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; return;
+      }
+    }
+    _pendingPassword = nil;
+    [_bridge setAudioEnabled:NO];
+    [self emitSession:@{@"status": @"connected"}];
+  } else if (state == CrossDeskConnectionStateConnecting || state == CrossDeskConnectionStateGathering) {
+    [self emitSession:@{@"status": @"connecting"}];
+  } else {
+    BOOL rejected = state == CrossDeskConnectionStateIncorrectPassword;
+    if (rejected && _credentialAccount) SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
+    NSString *status = state == CrossDeskConnectionStateClosed ? @"closed" : state == CrossDeskConnectionStateDisconnected ? @"disconnected" : @"failed";
+    [self emitSession:@{@"status": status, @"credentialRejected": @(rejected)}];
+    [self endSession:NO];
+  }
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceivePixelBuffer:(CVPixelBufferRef)pixelBuffer width:(NSInteger)width height:(NSInteger)height captureUptime:(NSTimeInterval)captureUptime {
+  if (bridge != _bridge || !_attempt || !_connected || !_texture) return;
+  [_texture update:pixelBuffer];
+  [_textures textureFrameAvailable:_textureID];
+  if (_width != width || _height != height) {
+    _width = width; _height = height;
+    [self emitSession:@{@"width": @(width), @"height": @(height)}];
+  }
+  _frames++;
+  NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  if (now - _frameStart >= 1) {
+    [self emitSession:@{@"fps": @((NSInteger)llround(_frames / (now - _frameStart)))}];
+    _frames = 0; _frameStart = now;
+    if (_privacyAvailable && now - _privacyTime > 5) { _privacyAvailable = NO; [self emitSession:@{@"privacyAvailable": @NO}]; }
+  }
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
+  if (bridge != _bridge || !_attempt) return;
+  _displayNames = displayNames;
+  _supportsQuality = supportsVideoSettings;
+  _supportsText = supportsTextInput;
+  NSMutableDictionary *values = [@{@"platform": platform, @"displayCount": @(displayNames.count)} mutableCopy];
+  if (_selectedDisplay < displayNames.count) values[@"displayName"] = displayNames[_selectedDisplay];
+  [self emitSession:values];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveAudioPCM:(NSData *)pcmData {
+  if (bridge != _bridge || !_attempt || !_connected || !_audioEnabled || !_audioEngine.isRunning || _queuedAudio >= 80 || pcmData.length % 2) return;
+  AVAudioFrameCount count = (AVAudioFrameCount)(pcmData.length / 2);
+  AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_audioFormat frameCapacity:count];
+  if (!buffer || !count) return;
+  buffer.frameLength = count;
+  const uint8_t *bytes = (const uint8_t *)pcmData.bytes;
+  for (AVAudioFrameCount i = 0; i < count; ++i) {
+    int16_t sample;
+    memcpy(&sample, bytes + i * sizeof(sample), sizeof(sample));
+    buffer.floatChannelData[0][i] = sample / 32768.0f;
+  }
+  _queuedAudio++;
+  NSUInteger generation = _audioGeneration;
+  __weak FarlinkMobilePlugin *weakSelf = self;
+  [_audioPlayer scheduleBuffer:buffer completionHandler:^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+      FarlinkMobilePlugin *owner = weakSelf;
+      if (owner && owner->_audioGeneration == generation && owner->_queuedAudio) owner->_queuedAudio--;
+    });
+  }];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceivePrivacyStatus:(NSData *)data {
+  if (bridge != _bridge || !_attempt) return;
+  NSDictionary *envelope = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![envelope isKindOfClass:NSDictionary.class]) return;
+  NSDictionary *status = envelope[@"privacy_status"];
+  if (![status isKindOfClass:NSDictionary.class]) return;
+  _privacyTime = NSProcessInfo.processInfo.systemUptime;
+  _privacyAvailable = [Number(status, @"supported") boolValue];
+  NSInteger state = [Number(status, @"state") integerValue];
+  _privacyActive = [Number(status, @"overlay_active") boolValue] || [Number(status, @"remote_paused") boolValue] || state == 2 || state == 3 || state == 4;
+  [self emitSession:@{@"privacyAvailable": @(_privacyAvailable), @"privacyActive": @(_privacyActive)}];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didUpdateNetworkStats:(CrossDeskNetworkStats)stats localDecoder:(NSString *)decoder localEndpoint:(NSString *)localEndpoint remoteEndpoint:(NSString *)remoteEndpoint {
+  if (bridge != _bridge || !_attempt) return;
+  NSString *traversal = stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
+  [self emitSession:@{@"traversal": traversal}];
+}
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+  [self endSession:NO];
+  _bridge.delegate = nil;
+  [_bridge stopNetworking];
+  _bridge = nil;
+  [_channel setMethodCallHandler:nil];
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+@end
