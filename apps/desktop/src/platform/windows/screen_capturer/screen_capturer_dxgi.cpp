@@ -716,6 +716,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
           // Pointer-only updates reuse the clean desktop already on the
           // device. No new acquire and no full-screen readback is involved.
           if (gpu_frames_) {
+            // This redraw supersedes the cached frame. Release our reference
+            // before asking the pool for a slot; encoder-owned slots remain
+            // protected and the CPU fallback uses the clean desktop.
+            cached_gpu.Reset();
             const auto& display = display_info_list_[cached_monitor];
             bool drawn = false;
             auto gpu = gpu_frames_->RecaptureWithCursor(
@@ -741,6 +745,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
             cached_cursor_embedded = cursor.already_embedded;
             have_frame = true;
           } else if (gpu_frames_) {
+            // Removing a drawn cursor also supersedes the cached image.
+            cached_gpu.Reset();
             auto gpu = gpu_frames_->Recapture();
             if (gpu) {
               cached_gpu = gpu;
