@@ -695,18 +695,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           divider(),
-          for (final (pct, suffix) in const [
-            (100, '（推荐）'),
-            (125, ''),
-            (150, ''),
-            (175, ''),
-          ])
-            row(
-              '缩放 $pct%$suffix',
-              () => ctrl.updateSessionUiStub(displayScalePercent: pct),
-              checked: session.displayScalePercent == pct,
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
+          row(
+            '主机显示缩放',
+            null,
+            inlineTag: '未接入',
+            onHover: sideBySide ? _dismissSubGroup : null,
+          ),
           divider(),
           row(
             '切换使用超级屏',

@@ -348,7 +348,11 @@ void main() {
       await tester.tap(find.text('创建虚拟屏幕'));
       await tester.pumpAndSettle();
       expect(ctrl.state, same(beforeVirtualClick));
-      expect(find.text('缩放 100%（推荐）'), findsOneWidget);
+      expect(find.text('缩放 100%（推荐）'), findsNothing);
+      expect(find.text('未接入'), findsOneWidget);
+      await tester.tap(find.text('主机显示缩放'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('当前画面：2560 × 1440'), findsOneWidget);
       expect(find.text('其他分辨率'), findsNothing);
       expect(find.text('1920×1080'), findsNothing);
