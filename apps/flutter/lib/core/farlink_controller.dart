@@ -106,11 +106,20 @@ class FarlinkAppState {
     return devices.first;
   }
 
-  RemoteSessionState? get activeSession {
+  RemoteSessionState? get activeSession => _resolveActiveSession();
+
+  // Input routing only uses the session ID, status and view-only flags, which
+  // the native row owns. Don't copy UI preferences per input event. Keep the
+  // same fallback when no native row exists (mobile or a pending desktop row).
+  RemoteSessionState? get _activeInputSession =>
+      _resolveActiveSession(mergeUiOverrides: false);
+
+  RemoteSessionState? _resolveActiveSession({bool mergeUiOverrides = true}) {
     final id = activeSessionId;
     if (id == null) return null;
     for (final s in snapshot.sessions) {
       if (s.remoteId == id) {
+        if (!mergeUiOverrides) return s;
         final ov = sessionOverrides[id];
         if (ov == null) return s;
         return s.copyWith(
@@ -1248,7 +1257,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     double dy = 0,
     double wheelY = 0,
   }) {
-    final s = state.activeSession;
+    final s = state._activeInputSession;
     if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
     _pointerX = normX;
     _pointerY = normY;
@@ -1281,7 +1290,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void sendKey({required int keyCode, required bool isDown}) {
-    final s = state.activeSession;
+    final s = state._activeInputSession;
     if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
     if (isDown ? !_pressedKeys.add(keyCode) : !_pressedKeys.remove(keyCode)) {
       return;
@@ -1305,7 +1314,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (_pressedKeys.isEmpty && _pressedButtons.isEmpty) return;
     if (_mobileAttempt case final attempt?) {
       unawaited(_runMobileCommand(attempt, 'releaseInput', const {}));
-    } else if (state.activeSession case final session?) {
+    } else if (state._activeInputSession case final session?) {
       for (final key in _pressedKeys) {
         _ffi?.sendKey(remoteId: session.remoteId, keyCode: key, isDown: false);
       }
