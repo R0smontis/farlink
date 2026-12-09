@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "core_video_bridge.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <thread>
+#include <type_traits>
+
+namespace {
+
+using crossdesk::core_detail::CoreVideoBridge;
+using SubmitResult = CoreVideoBridge::SubmitResult;
+using ExpectedCallback = void (*)(void*, const char*, int32_t, int32_t,
+                                  const uint8_t*, size_t, void*, uint64_t);
+static_assert(FARLINK_CORE_ABI_VERSION == 2);
+static_assert(std::is_same_v<FarlinkVideoFrameCallback, ExpectedCallback>);
+
+void Check(bool ok, const char* reason) {
+  if (ok) return;
+  std::fprintf(stderr, "FAIL: %s\n", reason);
+  std::exit(1);
+}
+
+struct Gate {
+  void Enter() {
+    std::unique_lock lock(mutex);
+    inside = true;
+    changed.notify_all();
+    Check(changed.wait_for(lock, std::chrono::seconds(3), [&] { return leave; }),
+          "release producer while it holds borrowed pixels");
+  }
+  void Wait() {
+    std::unique_lock lock(mutex);
+    Check(changed.wait_for(lock, std::chrono::seconds(3), [&] { return inside; }),
+          "producer reached gated callback/readback");
+  }
+  void Open() {
+    std::lock_guard lock(mutex);
+    leave = true;
+    changed.notify_all();
+  }
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool inside = false;
+  bool leave = false;
+};
+
+// Real strided CPU input contract: Y and UV have different pitches and
+// separate allocations. copy_to_nv12 is also the shape of GPU readback.
+struct NativeSource {
+  std::array<uint8_t, 8 * 4> y{};
+  std::array<uint8_t, 6 * 2> uv{};
+  size_t copies = 0;
+  const uint8_t* dest = nullptr;
+  Gate* copy_gate = nullptr;
+  bool fail = false;
+
+  explicit NativeSource(uint8_t value) {
+    y.fill(0xef);
+    uv.fill(0xf1);
+    for (size_t i = 0; i < 4; ++i)
+      std::fill_n(y.data() + i * 8, 4, value);
+    for (size_t i = 0; i < 2; ++i)
+      std::fill_n(uv.data() + i * 6, 4, value + 1);
+  }
+
+  static int Copy(void* owner, uint8_t* out, size_t len) {
+    auto& source = *static_cast<NativeSource*>(owner);
+    ++source.copies;
+    source.dest = out;
+    if (source.copy_gate) source.copy_gate->Enter();
+    if (len != 24) return -1;
+    // Failure can partially write output; old snapshot must still be valid.
+    if (source.fail) {
+      out[0] = 0xf8;
+      return -1;
+    }
+    for (size_t i = 0; i < 4; ++i)
+      std::copy_n(source.y.data() + i * 8, 4, out + i * 4);
+    for (size_t i = 0; i < 2; ++i)
+      std::copy_n(source.uv.data() + i * 6, 4, out + 16 + i * 4);
+    return 0;
+  }
+
+  MiniRtcNativeVideoFrame Descriptor(
+      MiniRtcNativeVideoFrameType type = MiniRtcNativeVideoFrameCpuNv12) {
+    MiniRtcNativeVideoFrame frame{};
+    frame.struct_size = sizeof(frame);
+    frame.type = type;
+    frame.owner = this;
+    frame.width = frame.height = 4;
+    if (type == MiniRtcNativeVideoFrameCpuNv12)
+      frame.payload.cpu_nv12 = {y.data(), uv.data(), 8, 6};
+    frame.copy_to_nv12 = &Copy;
+    return frame;
+  }
+};
+
+using Callback = std::function<std::remove_pointer_t<ExpectedCallback>>;
+
+void Dispatch(void* context, const char* id, int32_t w, int32_t h,
+              const uint8_t* data, size_t size, void* native, uint64_t seq) {
+  (*static_cast<Callback*>(context))(context, id, w, h, data, size, native, seq);
+}
+
+struct Harness {
+  Callback callback;
+  std::shared_ptr<std::mutex> callback_mutex = std::make_shared<std::mutex>();
+  std::shared_ptr<FarlinkVideoFrameCallback> function =
+      std::make_shared<FarlinkVideoFrameCallback>(&Dispatch);
+  std::shared_ptr<void*> context = std::make_shared<void*>(&callback);
+  CoreVideoBridge bridge{"default", callback_mutex, function, context};
+};
+
+bool PackedMatches(const uint8_t* pixels, size_t size, uint8_t value) {
+  return pixels && size == 24 &&
+         std::all_of(pixels, pixels + 16, [&](auto x) { return x == value; }) &&
+         std::all_of(pixels + 16, pixels + 24, [&](auto x) { return x == value + 1; });
+}
+
+void CheckLatest(const Harness& test, uint8_t value) {
+  int w = 0, h = 0;
+  std::vector<uint8_t> latest;
+  Check(test.bridge.CopyLatestNv12({}, &latest, &w, &h) && w == 4 && h == 4 &&
+            PackedMatches(latest.data(), latest.size(), value),
+        "snapshot values and dimensions");
+}
+
+void TestNativeDeliveryAndSnapshot() {
+  Harness test;
+  NativeSource cpu(50);
+  unsigned seen = 0;
+  uint64_t last_seq = 0;
+  test.callback = [&](void*, const char* id, int32_t w, int32_t h,
+                      const uint8_t* pixels, size_t size, void* native, uint64_t seq) {
+    Check(std::string_view(id) == "default" && w == 4 && h == 4 &&
+              pixels == cpu.dest && PackedMatches(pixels, size, 50) &&
+              !native && seq == ++last_seq,
+          "ABI callback receives packed readback pointer without extra staging");
+    // Synchronous snapshot must see the published frame without deadlocking.
+    CheckLatest(test, 50);
+    ++seen;
+  };
+  Check(test.bridge.SubmitNativeFrame({}, cpu.Descriptor(), {}) ==
+            SubmitResult::submitted && cpu.copies == 1 && seen == 1,
+        "padded software decoder input accepted and materialized once");
+  cpu.y.fill(0);
+  cpu.uv.fill(0);
+  CheckLatest(test, 50);
+
+  NativeSource fail(77);
+  fail.fail = true;
+  Check(test.bridge.SubmitNativeFrame({}, fail.Descriptor(), {}) ==
+            SubmitResult::dropped && fail.copies == 1 && seen == 1,
+        "failed CPU readback does not trigger dispatcher retry");
+  CheckLatest(test, 50);
+
+  MiniRtcNativeVideoFrame native{};
+  native.type = MiniRtcNativeVideoFrameCVPixelBuffer;
+  native.width = native.height = 4;
+  native.payload.cv_pixel_buffer = &cpu;
+  test.callback = [&](void*, const char* id, int32_t w, int32_t h,
+                      const uint8_t* pixels, size_t size, void* obj, uint64_t seq) {
+    Check(std::string_view(id) == "apple" && w == 4 && h == 4 && !pixels &&
+              size == 0 && obj == &cpu && seq == 2,
+          "Apple passes the original borrowed CVPixelBuffer through ABI 2");
+    ++seen;
+  };
+  Check(test.bridge.SubmitNativeFrame("apple", native, {}) ==
+            SubmitResult::submitted && seen == 2, "unchanged Apple native path");
+  CheckLatest(test, 50);
+  test.bridge.SetSelectedStream("selected");
+  Check(!test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
+        "previous stream can't become the new stream snapshot");
+}
+
+void TestConcurrentCallbackLease() {
+  Harness test;
+  Gate callback_gate;
+  NativeSource first(11), second(21);
+  test.callback = [&](void*, const char*, int32_t, int32_t, const uint8_t* data,
+                      size_t size, void*, uint64_t seq) {
+    if (seq == 1) {
+      callback_gate.Enter();
+      Check(PackedMatches(data, size, 11),
+            "callback buffer survives subsequent native/packed submissions");
+    } else if (seq == 2) {
+      Check(data != first.dest && PackedMatches(data, size, 21),
+            "second native frame uses independent storage");
+    } else {
+      Check(PackedMatches(data, size, 31), "previously packed ABI path intact");
+    }
+  };
+  std::thread worker([&] {
+    Check(test.bridge.SubmitNativeFrame(
+              "session", first.Descriptor(MiniRtcNativeVideoFrameD3D11Nv12), {}) ==
+              SubmitResult::submitted, "submit borrowed native frame from worker");
+  });
+  callback_gate.Wait();
+  Check(test.bridge.SubmitNativeFrame("session", second.Descriptor(), {}) ==
+            SubmitResult::submitted, "producer is not held by another ABI callback");
+  CheckLatest(test, 21);
+  std::array<uint8_t, 24> packed{};
+  std::fill_n(packed.data(), 16, 31);
+  std::fill_n(packed.data() + 16, 8, 32);
+  Check(test.bridge.SubmitCachedNv12("session", packed.data(), packed.size(),
+                                    4, 4, {}) == SubmitResult::submitted,
+        "accept cached packed frame");
+  test.bridge.DiscardStream("session");
+  Check(!test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
+        "latest snapshot cleared with callback still reading");
+  callback_gate.Open();
+  worker.join();
+}
+
+void TestDiscardDuringReadback() {
+  Harness test;
+  Gate gate;
+  NativeSource source(8);
+  source.copy_gate = &gate;
+  test.callback = [](void*, const char*, int32_t, int32_t, const uint8_t*, size_t,
+                     void*, uint64_t) { Check(false, "discarded input not delivered"); };
+  std::thread producer([&] {
+    Check(test.bridge.SubmitNativeFrame({}, source.Descriptor(), {}) ==
+              SubmitResult::dropped, "discarded in-flight readback not published");
+  });
+  gate.Wait();
+  test.bridge.DiscardStream({});
+  gate.Open();
+  producer.join();
+  Check(source.copies == 1 &&
+            !test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
+        "native work cannot resurrect a discarded snapshot");
+}
+
+}  // namespace
+
+int main() {
+  TestNativeDeliveryAndSnapshot();
+  TestConcurrentCallbackLease();
+  TestDiscardDuringReadback();
+  std::puts("core_video_bridge_test passed");
+}

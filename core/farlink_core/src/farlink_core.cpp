@@ -23,6 +23,7 @@
 
 #include "common/filesystem_utf8.h"
 #include "config_center.h"
+#include "core_video_bridge.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
 #include "network/lan/wake_on_lan.h"
@@ -97,137 +98,6 @@ const char* TraversalModeName(MiniRtcTraversalMode mode) {
     default: return "unknown";
   }
 }
-
-// Bridge VideoRenderer attached to each active RemoteSession so Flutter's
-// native plugin receives zero-copy CVPixelBufferRef (macOS/iOS) or NV12
-// directly off MiniRTC's decode thread without touching Slint.
-class CoreVideoBridge final : public VideoRenderer {
- public:
-  CoreVideoBridge(std::string remote_id,
-                  std::shared_ptr<std::mutex> cb_mutex,
-                  std::shared_ptr<FarlinkVideoFrameCallback> cb_fn,
-                  std::shared_ptr<void*> cb_user_data)
-      : remote_id_(std::move(remote_id)),
-        cb_mutex_(std::move(cb_mutex)),
-        cb_fn_(std::move(cb_fn)),
-        cb_user_data_(std::move(cb_user_data)) {}
-
-  bool IsReady() const override { return true; }
-  bool IsActive() const override { return true; }
-  bool PresentsIndependently() const override { return true; }
-
-  bool SetSelectedStream(std::string remote_id) override {
-    std::lock_guard lock(frame_mutex_);
-    remote_id_ = std::move(remote_id);
-    return true;
-  }
-
-  void DiscardStream(std::string_view) override {
-    std::lock_guard lock(frame_mutex_);
-    latest_nv12_.clear();
-    latest_w_ = 0;
-    latest_h_ = 0;
-  }
-
-  SubmitResult SubmitNativeFrame(std::string_view remote_id,
-                                 const MiniRtcNativeVideoFrame& frame,
-                                 VideoLatencyFrame) override {
-    if (frame.width == 0 || frame.height == 0 || frame.width > 16384 ||
-        frame.height > 16384 || (frame.width & 1) || (frame.height & 1)) {
-      return SubmitResult::failed;
-    }
-    if (frame.type == MiniRtcNativeVideoFrameCpuNv12) {
-      // The receive dispatcher already packs CPU planes for renderers that
-      // do not consume the strided descriptor directly.
-      return SubmitResult::failed;
-    }
-    if (frame.type != MiniRtcNativeVideoFrameCVPixelBuffer) {
-      if (!frame.owner || !frame.copy_to_nv12) return SubmitResult::failed;
-      const auto size = static_cast<size_t>(frame.width) * frame.height * 3 / 2;
-      std::lock_guard lock(native_copy_mutex_);
-      native_copy_.resize(size);
-      if (frame.copy_to_nv12(frame.owner, native_copy_.data(), size) != 0) {
-        return SubmitResult::failed;
-      }
-      return SubmitNv12(remote_id, native_copy_.data(), size,
-                        static_cast<int>(frame.width),
-                        static_cast<int>(frame.height), {});
-    }
-    void* native_buf = frame.payload.cv_pixel_buffer;
-    if (!native_buf) return SubmitResult::failed;
-    const uint64_t seq = ++sequence_;
-    FarlinkVideoFrameCallback fn = nullptr;
-    void* ud = nullptr;
-    {
-      std::lock_guard lock(*cb_mutex_);
-      fn = *cb_fn_;
-      ud = *cb_user_data_;
-    }
-    if (fn) {
-      std::string id(remote_id.empty() ? remote_id_ : std::string(remote_id));
-      fn(ud, id.c_str(), static_cast<int32_t>(frame.width),
-         static_cast<int32_t>(frame.height), nullptr, 0, native_buf, seq);
-      return SubmitResult::submitted;
-    }
-    return SubmitResult::dropped;
-  }
-
-  SubmitResult SubmitNv12(std::string_view remote_id, const uint8_t* data,
-                          size_t size, int width, int height,
-                          VideoLatencyFrame) override {
-    if (!data || size == 0 || width <= 0 || height <= 0) {
-      return SubmitResult::failed;
-    }
-    {
-      std::lock_guard lock(frame_mutex_);
-      latest_nv12_.assign(data, data + size);
-      latest_w_ = width;
-      latest_h_ = height;
-    }
-    const uint64_t seq = ++sequence_;
-    FarlinkVideoFrameCallback fn = nullptr;
-    void* ud = nullptr;
-    {
-      std::lock_guard lock(*cb_mutex_);
-      fn = *cb_fn_;
-      ud = *cb_user_data_;
-    }
-    if (fn) {
-      std::string id(remote_id.empty() ? remote_id_ : std::string(remote_id));
-      fn(ud, id.c_str(), width, height, data, size, nullptr, seq);
-    }
-    return SubmitResult::submitted;
-  }
-
-  SubmitResult SubmitCachedNv12(std::string_view remote_id, const uint8_t* data,
-                                size_t size, int width, int height,
-                                VideoLatencyFrame timing) override {
-    return SubmitNv12(remote_id, data, size, width, height, timing);
-  }
-
-  bool CopyLatestNv12(std::string_view, std::vector<unsigned char>* output,
-                      int* width, int* height) const override {
-    std::lock_guard lock(frame_mutex_);
-    if (latest_nv12_.empty()) return false;
-    if (output) *output = latest_nv12_;
-    if (width) *width = latest_w_;
-    if (height) *height = latest_h_;
-    return true;
-  }
-
- private:
-  std::string remote_id_;
-  std::shared_ptr<std::mutex> cb_mutex_;
-  std::shared_ptr<FarlinkVideoFrameCallback> cb_fn_;
-  std::shared_ptr<void*> cb_user_data_;
-  std::mutex native_copy_mutex_;
-  std::vector<uint8_t> native_copy_;
-  mutable std::mutex frame_mutex_;
-  std::vector<unsigned char> latest_nv12_;
-  int latest_w_ = 0;
-  int latest_h_ = 0;
-  std::atomic<uint64_t> sequence_{0};
-};
 
 }  // namespace
 
@@ -1175,7 +1045,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void AttachVideoBridge(RemoteSession& session) {
     if (!session.GetVideoRenderer()) {
-      auto bridge = std::make_shared<CoreVideoBridge>(
+      auto bridge = std::make_shared<core_detail::CoreVideoBridge>(
           session.remote_id_, video_cb_mutex_, video_cb_fn_,
           video_cb_user_data_);
       session.SetVideoRenderer(std::move(bridge));
