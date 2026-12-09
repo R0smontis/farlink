@@ -840,13 +840,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             divider(),
             row(
               '真彩',
-              () {
-                ctrl.setSessionQuality(trueColor: true);
-                if (session.hdrEnabled) {
-                  ctrl.updateSessionUiStub(hdrEnabled: false);
-                }
-              },
+              () => ctrl.setSessionQuality(trueColor: true),
               inlineTag: '4:4:4',
+              subtitle: '勾选状态仅表示连接配置，未验证实际输出。',
               checked: session.trueColor,
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
@@ -859,15 +855,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             divider(),
             row(
               'HDR',
-              () {
-                final next = !session.hdrEnabled;
-                ctrl.updateSessionUiStub(hdrEnabled: next);
-                if (next && session.trueColor) {
-                  ctrl.setSessionQuality(trueColor: false);
-                }
-                ctrl.emitToast(next ? 'HDR 已开启（UI 预览，后端待接入）' : 'HDR 已关闭');
-              },
-              checked: session.hdrEnabled,
+              null,
+              inlineTag: '未接入',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             divider(),

@@ -957,7 +957,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       );
       return;
     }
-    final rc = _ffi?.sessionSetQuality(
+    final rc = sendSessionQualityRequest(
       remoteId: s.remoteId,
       qualityPreset: qualityPreset ?? -1,
       targetFps: targetFps ?? -1,
@@ -965,7 +965,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       trueColor: trueColor == null ? -1 : (trueColor ? 1 : 0),
     );
     if (rc != null && rc != 0) {
-      emitToast('无法应用画质设置', isError: true);
+      // The core also uses -2 for invalid quality/FPS, so only identify a
+      // true-color rejection when no other setting was sent.
+      final trueColorOnly =
+          trueColor != null &&
+          qualityPreset == null &&
+          targetFps == null &&
+          bitrateCapBps == null;
+      emitToast(
+        rc == -2 && trueColorOnly ? '当前连接不能切换真彩，此次未保存' : '无法应用画质设置',
+        isError: true,
+      );
       return;
     }
     _updateSessionOverride(
@@ -985,6 +995,21 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     if (_ffi != null) _pullSnapshot(force: true);
   }
+
+  @protected
+  int? sendSessionQualityRequest({
+    required String remoteId,
+    required int qualityPreset,
+    required int targetFps,
+    required int bitrateCapBps,
+    required int trueColor,
+  }) => _ffi?.sessionSetQuality(
+    remoteId: remoteId,
+    qualityPreset: qualityPreset,
+    targetFps: targetFps,
+    bitrateCapBps: bitrateCapBps,
+    trueColor: trueColor,
+  );
 
   void selectSessionDisplay(int index) {
     final s = state.activeSession;
