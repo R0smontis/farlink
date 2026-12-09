@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart' show CaptureSleepProtection;
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/signaling_binding_dialog.dart';
@@ -22,7 +23,6 @@ class SettingsPage extends ConsumerStatefulWidget {
 class _SettingsPageState extends ConsumerState<SettingsPage> {
   // General tab local UI-stub states (backend pending)
   bool _autoLaunch = true;
-  bool _preventSleep = true;
   bool _autoUpdate = true;
   bool _dragFloatWindow = true;
   bool _clipboardAssistDetect = true;
@@ -281,12 +281,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _WinCard(
           isDark: isDark,
           children: [
-            _WinSwitchRow(
-              icon: LucideIcons.monitor,
-              title: '防止电脑休眠',
-              subtitle: '休眠将导致电脑无法远程控制（强烈推荐开启）',
-              value: _preventSleep,
-              onChanged: (v) => setState(() => _preventSleep = v),
+            _CaptureSleepProtectionRow(
+              status: state.snapshot.coreLoaded && !state.mobileViewer
+                  ? local.captureSleepProtection
+                  : CaptureSleepProtection.unsupported,
             ),
           ],
         ),
@@ -934,6 +932,53 @@ class _WinCard extends StatelessWidget {
               ),
             children[i],
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _CaptureSleepProtectionRow extends StatelessWidget {
+  const _CaptureSleepProtectionRow({required this.status});
+
+  final CaptureSleepProtection status;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final detail = switch (status) {
+      CaptureSleepProtection.notRequested => '本客户端当前未请求阻止系统休眠。',
+      CaptureSleepProtection.requestAccepted =>
+        '系统已接受本次采集的休眠保护请求。实际休眠仍由系统决定。',
+      CaptureSleepProtection.requestUnconfirmed => '本客户端未能确认系统接受休眠保护请求。',
+      CaptureSleepProtection.unsupported => '当前客户端无法报告休眠保护请求状态。',
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Row(
+        children: [
+          Icon(LucideIcons.monitor, size: 18, color: tokens.textPrimary),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '桌面采集的休眠保护',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  detail,
+                  style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );

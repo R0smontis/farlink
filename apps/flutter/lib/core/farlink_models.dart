@@ -1,5 +1,19 @@
 import 'dart:convert';
 
+enum CaptureSleepProtection {
+  unsupported,
+  notRequested,
+  requestAccepted,
+  requestUnconfirmed;
+
+  static CaptureSleepProtection fromCore(Object? raw) => switch (raw) {
+    'not_requested' => notRequested,
+    'request_accepted' => requestAccepted,
+    'request_unconfirmed' => requestUnconfirmed,
+    _ => unsupported,
+  };
+}
+
 class LocalDeviceState {
   const LocalDeviceState({
     this.deviceId = '',
@@ -24,6 +38,7 @@ class LocalDeviceState {
     this.lanPassword = '',
     this.shareLanWakeMac,
     this.fingerprint = '',
+    this.captureSleepProtection = CaptureSleepProtection.unsupported,
   });
 
   final String deviceId;
@@ -50,6 +65,7 @@ class LocalDeviceState {
   // Null is an unsupported or older native core, not a disabled preference.
   final bool? shareLanWakeMac;
   final String fingerprint;
+  final CaptureSleepProtection captureSleepProtection;
 
   factory LocalDeviceState.fromJson(Map<String, dynamic> j) {
     final receivePath = j['file_transfer_save_path'];
@@ -79,6 +95,9 @@ class LocalDeviceState {
         _ => null,
       },
       fingerprint: j['fingerprint'] as String? ?? '',
+      captureSleepProtection: CaptureSleepProtection.fromCore(
+        j['capture_sleep_protection'],
+      ),
     );
   }
 }

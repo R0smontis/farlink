@@ -65,6 +65,9 @@ public:
   int EnsureCaptureReady();
   int StartScreenCapturer();
   int StopScreenCapturer();
+  CaptureSleepProtection SystemSleepProtection() const {
+    return screen_sharing_power_.SystemSleepProtection();
+  }
   void SetTrueColorEnabled(bool enabled);
   // UI thread: the shared capture-cursor policy resolved from controller
   // requests and forced-embedded viewers. The next capture start and any live

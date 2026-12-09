@@ -15,6 +15,12 @@
 
 namespace crossdesk {
 
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+constexpr bool kCanObserveSystemSleepRequest = true;
+#else
+constexpr bool kCanObserveSystemSleepRequest = false;
+#endif
+
 #if defined(__linux__) && !defined(__OHOS__)
 namespace {
 
@@ -89,9 +95,12 @@ struct ScreenSharingPower::Impl {
     request = INVALID_HANDLE_VALUE;
     display = system = false;
   }
+
+  bool SystemRequestAccepted() const { return system; }
 #elif defined(__APPLE__)
   IOPMAssertionID display = kIOPMNullAssertionID;
   IOPMAssertionID system = kIOPMNullAssertionID;
+  bool system_acknowledged = false;
 
   void Start() {
     const auto reason = CFSTR("Farlink is sharing the desktop");
@@ -111,6 +120,8 @@ struct ScreenSharingPower::Impl {
     result = IOPMAssertionCreateWithName(
         kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
         reason, &system);
+    system_acknowledged = result == kIOReturnSuccess &&
+                          system != kIOPMNullAssertionID;
     if (result != kIOReturnSuccess)
       LOG_WARN("Cannot prevent system idle sleep: {}", result);
     result = IOPMAssertionCreateWithName(
@@ -124,13 +135,17 @@ struct ScreenSharingPower::Impl {
     if (display != kIOPMNullAssertionID) IOPMAssertionRelease(display);
     if (system != kIOPMNullAssertionID) IOPMAssertionRelease(system);
     display = system = kIOPMNullAssertionID;
+    system_acknowledged = false;
   }
+
+  bool SystemRequestAccepted() const { return system_acknowledged; }
 #elif defined(__linux__) && !defined(__OHOS__)
   BusConnection session;
   dbus_uint32_t cookie = 0;
   bool desktop_inhibited = false;
   bool gnome = false;
   int sleep_fd = -1;
+  bool sleep_reply = false;
 
   bool InhibitDesktop(bool use_gnome) {
     const char* service = use_gnome ? "org.gnome.SessionManager"
@@ -195,8 +210,9 @@ struct ScreenSharingPower::Impl {
     auto reply = Call(system_bus.get(), message.get());
     // get_args duplicates the returned fd with CLOEXEC. Holding this fd keeps
     // the inhibitor alive independently of the reply or D-Bus connection.
-    if (!reply || !dbus_message_get_args(reply.get(), nullptr, DBUS_TYPE_UNIX_FD,
-                                        &sleep_fd, DBUS_TYPE_INVALID))
+    sleep_reply = reply && dbus_message_get_args(
+        reply.get(), nullptr, DBUS_TYPE_UNIX_FD, &sleep_fd, DBUS_TYPE_INVALID);
+    if (!sleep_reply)
       LOG_WARN("Cannot inhibit system sleep while sharing the screen");
   }
 
@@ -229,6 +245,12 @@ struct ScreenSharingPower::Impl {
     desktop_inhibited = false;
     gnome = false;
     cookie = 0;
+    sleep_reply = false;
+  }
+
+  bool SystemRequestAccepted() const {
+    return LinuxSystemSleepRequestAccepted(desktop_inhibited, gnome,
+                                            sleep_reply, sleep_fd);
   }
 #else
   void Start() {
@@ -236,10 +258,14 @@ struct ScreenSharingPower::Impl {
       LOG_WARN("Cannot prevent display idle sleep: {}", SDL_GetError());
   }
   void Stop() { SDL_EnableScreenSaver(); }
+  bool SystemRequestAccepted() const { return false; }
 #endif
 };
 
-ScreenSharingPower::ScreenSharingPower() : impl_(std::make_unique<Impl>()) {}
+ScreenSharingPower::ScreenSharingPower()
+    : impl_(std::make_unique<Impl>()),
+      system_sleep_protection_(ClassifyCaptureSleepProtection(
+          kCanObserveSystemSleepRequest, false, false)) {}
 
 ScreenSharingPower::~ScreenSharingPower() { SetSharing(false); }
 
@@ -248,9 +274,14 @@ void ScreenSharingPower::SetSharing(bool sharing) {
   sharing_ = sharing;
   if (sharing) {
     impl_->Start();
+    system_sleep_protection_.store(ClassifyCaptureSleepProtection(
+        kCanObserveSystemSleepRequest, true, impl_->SystemRequestAccepted()),
+        std::memory_order_relaxed);
     LOG_INFO("Requested display and system idle-sleep inhibition for screen sharing");
   } else {
     impl_->Stop();
+    system_sleep_protection_.store(ClassifyCaptureSleepProtection(
+        kCanObserveSystemSleepRequest, false, false), std::memory_order_relaxed);
     LOG_INFO("Released screen sharing power inhibitors");
   }
 }

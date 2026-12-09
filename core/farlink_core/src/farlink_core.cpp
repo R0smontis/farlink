@@ -926,6 +926,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["lan_port"] =
         LanAvailable() ? lan_->identity().settings().value("port", 52888) : 52888;
     local["lan_password"] = LanAvailable() ? lan_->access_password() : "";
+    if (started_ && !managed_host_frontend_ && !unattended_host_) {
+      local["capture_sleep_protection"] =
+          CaptureSleepProtectionCode(devices_.SystemSleepProtection());
+    }
     local["fingerprint"] = trusted_devices_ ? trusted_devices_->Fingerprint() : "";
     root["local"] = std::move(local);
 
