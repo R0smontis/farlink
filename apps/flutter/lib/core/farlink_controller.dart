@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
+import 'session_safety_capabilities.dart';
 import 'native_bridge.dart';
 import 'signaling_binding.dart';
 
@@ -1145,29 +1146,38 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void setHostMute(bool muted) {
     final s = state.activeSession;
     if (s == null) return;
-    _ffi?.sessionSetHostMute(s.remoteId, muted);
-    _updateSessionOverride(s.remoteId, (cur) => cur.copyWith(hostMute: muted));
+    final ffi = _ffi;
+    if (ffi == null ||
+        !s.canRequestHostMute(
+          desktopCoreLoaded: state.snapshot.coreLoaded && !state.mobileViewer,
+        )) {
+      emitToast('当前会话不支持请求被控端静音', isError: true);
+      return;
+    }
+    if (ffi.sessionSetHostMute(s.remoteId, muted) != 0) {
+      emitToast('无法发送被控端静音请求', isError: true);
+      return;
+    }
+    // The peer does not acknowledge the audio device state. Reflect only the
+    // request published by the core, never an optimistic or confirmed mute.
+    _pullSnapshot(force: true);
   }
 
   void setPrivacyScreen(bool enabled) {
     final s = state.activeSession;
     if (s == null) return;
+    if (!s.canRequestPrivacy(coreLoaded: state.snapshot.coreLoaded)) {
+      emitToast('当前会话不支持切换防窥模式', isError: true);
+      return;
+    }
     if (state.mobileViewer) {
       unawaited(
         _mobileSetting(s, 'privacy', {'enabled': enabled}, (cur) => cur),
       );
       return;
     }
-    final result = _ffi?.sessionSetPrivacy(s.remoteId, enabled);
-    if (result != null && result != 0) {
+    if (_ffi?.sessionSetPrivacy(s.remoteId, enabled) != 0) {
       emitToast('无法切换被控端防窥模式', isError: true);
-      return;
-    }
-    if (_ffi == null) {
-      _updateSessionOverride(
-        s.remoteId,
-        (cur) => cur.copyWith(privacyActive: enabled),
-      );
     }
   }
 

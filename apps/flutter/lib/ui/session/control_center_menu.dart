@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/session_safety_capabilities.dart';
 import '../../core/farlink_ffi.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/file_transfer_dialog.dart';
@@ -318,6 +319,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final mobile = state.mobileViewer;
     final isMacHost = defaultTargetPlatform == TargetPlatform.macOS;
     final coreLoaded = state.snapshot.coreLoaded;
+    final desktopCoreLoaded = coreLoaded && !mobile;
+    final hasPrivacyReport = session.hasPrivacyReport(coreLoaded: coreLoaded);
+    final canRequestPrivacy = session.canRequestPrivacy(coreLoaded: coreLoaded);
+    final hasHostMuteChannel = session.hasHostMuteRequestChannel(
+      desktopCoreLoaded: desktopCoreLoaded,
+    );
+    final canRequestHostMute = session.canRequestHostMute(
+      desktopCoreLoaded: desktopCoreLoaded,
+    );
     final watch = session.watchOnly;
     final interactive =
         !mobile && session.isConnected && !watch && !session.viewOnlyLocked;
@@ -668,18 +678,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           _SubGroup.privacyMode => [
             row(
               '不启用',
-              !session.watchOnly && (session.privacyAvailable || !coreLoaded)
-                  ? () => ctrl.setPrivacyScreen(false)
-                  : null,
-              checked: !session.privacyActive,
+              canRequestPrivacy ? () => ctrl.setPrivacyScreen(false) : null,
+              checked: hasPrivacyReport && !session.privacyActive,
             ),
             row(
               '启用防窥屏',
-              !session.watchOnly && (session.privacyAvailable || !coreLoaded)
-                  ? () => ctrl.setPrivacyScreen(true)
-                  : null,
-              checked: session.privacyActive,
-              subtitle: '开启后隐藏被控端显示器画面，防止旁人窥视。',
+              canRequestPrivacy ? () => ctrl.setPrivacyScreen(true) : null,
+              checked: hasPrivacyReport && session.privacyActive,
+              subtitle: hasPrivacyReport ? '状态以被控端报告为准。' : '未收到可用的防窥状态。',
             ),
           ],
           _SubGroup.mouseMode => [
@@ -964,24 +970,21 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           row(
-            '被控端静音运行',
-            !watch && (session.hostMuteSupported || !coreLoaded)
+            '请求被控端静音',
+            canRequestHostMute
                 ? () => ctrl.setHostMute(!session.hostMute)
                 : null,
-            checked: session.hostMute,
-            subtitle: '开启后会将被控端设置为静音，控制端仍能播放被控端声音。',
+            checked: hasHostMuteChannel && session.hostMute,
+            subtitle: hasHostMuteChannel ? '实际静音状态未回传。' : '当前会话不支持此请求。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
-          row(
-            '远程结束后，恢复被控端声音设置',
-            session.hostMute
-                ? () => ctrl.updateSessionUiStub(
-                    restoreHostAudioOnExit: !session.restoreHostAudioOnExit,
-                  )
-                : null,
-            checked: session.restoreHostAudioOnExit,
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
+          if (hasHostMuteChannel)
+            row(
+              '结束后恢复原静音状态',
+              null,
+              subtitle: '最后一个静音请求结束后，被控端会尝试恢复。此行为不可单独设置。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           divider(),
           subGroupRow(
             '被控端防窥模式',

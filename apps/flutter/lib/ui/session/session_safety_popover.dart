@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
 
 /// ⑩ 安全状态浮层 (`Control.StateDetailView` / `24-cc-safety-status.png` in 05-界面结构.md).
@@ -52,20 +53,26 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final coreLoaded = state.snapshot.coreLoaded;
-    final canPrivacy =
-        !session.watchOnly && (session.privacyAvailable || !coreLoaded);
-    final canHostMute =
-        !session.watchOnly && (session.hostMuteSupported || !coreLoaded);
-    final allProtected =
-        session.privacyActive && session.hostMute && session.autoLockScreen;
+    final desktopCoreLoaded = coreLoaded && !state.mobileViewer;
+    final canPrivacy = session.canRequestPrivacy(coreLoaded: coreLoaded);
+    final canHostMute = session.canRequestHostMute(
+      desktopCoreLoaded: desktopCoreLoaded,
+    );
+    final hasHostMuteChannel = session.hasHostMuteRequestChannel(
+      desktopCoreLoaded: desktopCoreLoaded,
+    );
+    final hasPrivacyReport = session.hasPrivacyReport(coreLoaded: coreLoaded);
+    final privacyReportedActive = session.reportsPrivacyActive(
+      coreLoaded: coreLoaded,
+    );
 
-    final badgeBg = allProtected
+    final badgeBg = privacyReportedActive
         ? (isDark ? const Color(0xFF133322) : const Color(0xFFECFDF5))
         : (isDark ? const Color(0xFF3A2812) : const Color(0xFFFFF4E6));
-    final badgeBorder = allProtected
+    final badgeBorder = privacyReportedActive
         ? (isDark ? const Color(0xFF235C3E) : const Color(0xFFA7F3D0))
         : (isDark ? const Color(0xFF6B471C) : const Color(0xFFF5D0A9));
-    final badgeFg = allProtected
+    final badgeFg = privacyReportedActive
         ? (isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D))
         : (isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706));
 
@@ -162,7 +169,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
-                                        allProtected
+                                        privacyReportedActive
                                             ? LucideIcons.shieldCheck
                                             : LucideIcons.shieldAlert,
                                         size: 13,
@@ -170,7 +177,9 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                       ),
                                       const SizedBox(width: 4),
                                       Text(
-                                        allProtected ? '已防护' : '需关注',
+                                        privacyReportedActive
+                                            ? '已报告防窥'
+                                            : '防窥未确认',
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w500,
@@ -187,9 +196,11 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                           _SafetyRow(
                             icon: LucideIcons.eyeOff,
                             title: '防窥模式',
-                            subtitle: session.privacyActive
-                                ? '已开启防窥保护，旁人不可见'
-                                : '被控端屏幕未防护，旁人可见',
+                            subtitle: privacyReportedActive
+                                ? '被控端报告防窥已开启'
+                                : hasPrivacyReport
+                                ? '被控端未报告防窥开启'
+                                : '未收到可用的防窥状态',
                             trailing: ShadPopover(
                               controller: _privacyPopoverCtrl,
                               anchor: const ShadAnchorAuto(
@@ -217,7 +228,9 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                   children: [
                                     _DropdownItem(
                                       label: '不启用',
-                                      selected: !session.privacyActive,
+                                      selected:
+                                          hasPrivacyReport &&
+                                          !privacyReportedActive,
                                       onTap: () {
                                         _privacyPopoverCtrl.hide();
                                         if (canPrivacy) {
@@ -232,7 +245,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                     ),
                                     _DropdownItem(
                                       label: '已开启',
-                                      selected: session.privacyActive,
+                                      selected: privacyReportedActive,
                                       onTap: () {
                                         _privacyPopoverCtrl.hide();
                                         if (canPrivacy) {
@@ -249,9 +262,13 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                 ),
                               ),
                               child: GestureDetector(
-                                onTap: _privacyPopoverCtrl.toggle,
+                                onTap: canPrivacy
+                                    ? _privacyPopoverCtrl.toggle
+                                    : null,
                                 child: MouseRegion(
-                                  cursor: SystemMouseCursors.click,
+                                  cursor: canPrivacy
+                                      ? SystemMouseCursors.click
+                                      : SystemMouseCursors.basic,
                                   child: Padding(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 4,
@@ -261,9 +278,11 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          session.privacyActive
-                                              ? '已开启'
-                                              : '不启用',
+                                          privacyReportedActive
+                                              ? '已报告开启'
+                                              : hasPrivacyReport
+                                              ? '未开启'
+                                              : '不可用',
                                           style: TextStyle(
                                             fontSize: 13,
                                             color: canPrivacy
@@ -271,12 +290,14 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                                 : tokens.textMuted,
                                           ),
                                         ),
-                                        const SizedBox(width: 4),
-                                        Icon(
-                                          LucideIcons.chevronsUpDown,
-                                          size: 13,
-                                          color: tokens.textMuted,
-                                        ),
+                                        if (canPrivacy) ...[
+                                          const SizedBox(width: 4),
+                                          Icon(
+                                            LucideIcons.chevronsUpDown,
+                                            size: 13,
+                                            color: tokens.textMuted,
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
@@ -292,9 +313,11 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                           _SafetyRow(
                             icon: LucideIcons.volumeX,
                             title: '被控静音',
-                            subtitle: session.hostMute ? '被控端已静音' : '已外放',
+                            subtitle: hasHostMuteChannel
+                                ? (session.hostMute ? '已请求静音，实际状态未确认' : '未请求静音')
+                                : '当前会话不支持此请求',
                             trailing: ShadSwitch(
-                              value: session.hostMute,
+                              value: hasHostMuteChannel && session.hostMute,
                               enabled: canHostMute,
                               onChanged: ctrl.setHostMute,
                             ),

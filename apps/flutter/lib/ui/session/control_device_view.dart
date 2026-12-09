@@ -10,6 +10,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/session_safety_capabilities.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
@@ -285,9 +286,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                   displayCount: s.displayCount,
                   watchOnly: s.watchOnly,
                   viewOnlyLocked: s.viewOnlyLocked,
-                  privacyActive: s.privacyActive,
-                  hostMute: s.hostMute,
-                  autoLockScreen: s.autoLockScreen,
+                  privacyReportedActive: s.reportsPrivacyActive(
+                    coreLoaded: value.snapshot.coreLoaded,
+                  ),
                   microphoneEnabled: s.microphoneEnabled,
                 ),
         );
@@ -493,10 +494,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                             traversal: session.traversal,
                             onOpenNetwork: ctrl.toggleStatsOverlay,
                             displayNumber: session.selectedDisplay + 1,
-                            safetyProtected:
-                                session.privacyActive &&
-                                session.hostMute &&
-                                session.autoLockScreen,
+                            safetyProtected: session.privacyReportedActive,
                             microphoneEnabled: session.microphoneEnabled,
                             onOpenSafety: _openSafetyPopover,
                             onToggleMicrophone: () {
