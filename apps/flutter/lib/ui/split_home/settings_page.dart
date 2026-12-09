@@ -23,7 +23,6 @@ class SettingsPage extends ConsumerStatefulWidget {
 class _SettingsPageState extends ConsumerState<SettingsPage> {
   // General tab local UI-stub states (backend pending)
   bool _autoLaunch = true;
-  bool _allowWol = true;
   bool _preventSleep = true;
   bool _autoUpdate = true;
   bool _dragFloatWindow = true;
@@ -80,6 +79,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _portCtrl.dispose();
     _receivePathCtrl.dispose();
     super.dispose();
+  }
+
+  bool _wakeSharingSaving = false;
+
+  Future<void> _saveWakeSharing(FarlinkController ctrl, bool enabled) async {
+    if (_wakeSharingSaving) return;
+    setState(() => _wakeSharingSaving = true);
+    try {
+      await ctrl.setShareLanWakeMac(enabled);
+    } finally {
+      if (mounted) setState(() => _wakeSharingSaving = false);
+    }
   }
 
   Future<void> _openReceiveDirectory(FarlinkController ctrl) async {
@@ -268,6 +279,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    final wakeSharing = local.shareLanWakeMac;
+    final wakeSharingSupported =
+        state.snapshot.coreLoaded && !state.mobileViewer && wakeSharing != null;
     final currentPath = _receivePathCtrl.text.trim().isNotEmpty
         ? _receivePathCtrl.text.trim()
         : '默认下载目录';
@@ -286,12 +300,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
             _WinSwitchRow(
               indentWithoutIcon: true,
-              title: '允许通过远程开机启动',
-              subtitle: '协助配置本设备进行远程开机',
-              linkLabel: '开始协助',
-              onLinkTap: () => ctrl.emitToast('远程开机配置向导后端待接入'),
-              value: _allowWol,
-              onChanged: (v) => setState(() => _allowWol = v),
+              title: '向直连设备提供本机唤醒地址',
+              subtitle: wakeSharingSupported
+                  ? '仅影响以后通过局域网直连提供的地址，不会清除已保存的地址或修改网卡和 BIOS 设置。'
+                  : '当前核心不支持设置唤醒地址分享。',
+              linkLabel: wakeSharingSupported && wakeSharing == false
+                  ? '恢复默认（开启）'
+                  : null,
+              onLinkTap: wakeSharingSupported && !_wakeSharingSaving
+                  ? () => _saveWakeSharing(ctrl, true)
+                  : null,
+              value: wakeSharingSupported && wakeSharing == true,
+              enabled: wakeSharingSupported && !_wakeSharingSaving,
+              onChanged: (v) => _saveWakeSharing(ctrl, v),
             ),
           ],
         ),

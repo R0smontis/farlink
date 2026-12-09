@@ -79,6 +79,55 @@ void TestInitialSignalingBinding(const fs::path& dir) {
          cannot_write.GetSignalServerPort() == 0, "failed save altered in-memory settings");
 }
 
+void TestLanWakeMacSharing(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto path = dir / "config.ini";
+  ConfigCenter fresh(path.string());
+  Expect(fresh.ShareLanWakeMac(), "new profile changed the existing wake MAC default");
+
+  Write(path, "[Settings]\nunrelated_future_key=keep-me\n");
+  ConfigCenter legacy(path.string());
+  Expect(legacy.ShareLanWakeMac(), "old profile without wake policy was opted out");
+  Expect(legacy.SetShareLanWakeMac(false) == 0 && !legacy.ShareLanWakeMac() &&
+         Read(path).find("keep-me") != std::string::npos,
+         "did not persist wake privacy preference or preserve unrelated settings");
+  ConfigCenter reopened(path.string());
+  Expect(!reopened.ShareLanWakeMac(), "wake privacy preference did not survive restart");
+
+  std::string portable, error;
+  Expect(fresh.ExportPortablePreferences(portable, error) &&
+         !Json::parse(portable).at("preferences").contains("share_lan_wake_mac") &&
+         reopened.ImportPortablePreferences(portable, error) &&
+         !reopened.ShareLanWakeMac(),
+         "export/import must not transfer or overwrite local Wake MAC sharing");
+  Expect(reopened.SetShareLanWakeMac(true) == 0 &&
+         ConfigCenter(path.string()).ShareLanWakeMac(),
+         "reset to the historical wake MAC preference was not persisted");
+
+  Write(path, "[Settings]\nshare_lan_wake_mac=not-a-boolean\n");
+  Expect(!ConfigCenter(path.string()).ShareLanWakeMac(),
+         "malformed explicit disclosure setting should fail closed");
+  const auto invalid_path = dir / "invalid.ini";
+  Write(invalid_path, "[WrongSection]\nshare_lan_wake_mac=false\n");
+  ConfigCenter invalid(invalid_path.string());
+  const auto invalid_bytes = Read(invalid_path);
+  Expect(!invalid.ShareLanWakeMac() && invalid.SetShareLanWakeMac(true) != 0 &&
+         !invalid.ShareLanWakeMac() && Read(invalid_path) == invalid_bytes,
+         "unreadable profile must not disclose or be overwritten");
+
+  const auto blocked = dir / "blocked";
+  fs::create_directory(blocked);
+  ConfigCenter cannot_write((blocked / "config.ini").string());
+  Expect(cannot_write.SetShareLanWakeMac(false) == 0, "could not set fixture preference");
+  fs::rename(blocked, dir / "old-blocked");
+  Write(blocked, "not a directory");
+  Expect(cannot_write.SetShareLanWakeMac(true) != 0 && !cannot_write.ShareLanWakeMac(),
+         "failed commit must keep false in memory");
+  const auto original = dir / "old-blocked" / "config.ini";
+  Expect(!ConfigCenter(original.string()).ShareLanWakeMac(),
+         "failed commit unexpectedly rewrote previous persisted state");
+}
+
 void TestMigrationAndFiles(const fs::path& dir) {
   fs::create_directory(dir);
   const auto path = dir / "config.ini";
@@ -381,6 +430,7 @@ int main() {
   try {
     TempDirectory temp;
     TestInitialSignalingBinding(temp.path / "binding");
+    TestLanWakeMacSharing(temp.path / "wake-sharing");
     TestMigrationAndFiles(temp.path / "migrate");
     TestInvalidAndAtomic(temp.path / "invalid");
     TestPeerExchange(temp.path / "peer");

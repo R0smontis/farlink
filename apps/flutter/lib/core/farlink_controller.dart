@@ -927,6 +927,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     });
   }
 
+  Future<bool> setShareLanWakeMac(bool enabled) async {
+    final snapshot = state.snapshot;
+    if (state.mobileViewer ||
+        !snapshot.coreLoaded ||
+        snapshot.local.shareLanWakeMac == null) {
+      return false;
+    }
+    return updateSettings({'share_lan_wake_mac': enabled});
+  }
+
   Future<bool> updateSettings(Map<String, dynamic> patch) async {
     if (state.mobileViewer) {
       return _configureMobile(

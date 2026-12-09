@@ -22,6 +22,7 @@ class LocalDeviceState {
     this.lanAddress = '',
     this.lanPort = 52888,
     this.lanPassword = '',
+    this.shareLanWakeMac,
     this.fingerprint = '',
   });
 
@@ -45,6 +46,8 @@ class LocalDeviceState {
   final String lanAddress;
   final int lanPort;
   final String lanPassword;
+  // Null is an unsupported or older native core, not a disabled preference.
+  final bool? shareLanWakeMac;
   final String fingerprint;
 
   factory LocalDeviceState.fromJson(Map<String, dynamic> j) {
@@ -69,6 +72,10 @@ class LocalDeviceState {
       lanAddress: j['lan_address'] as String? ?? '',
       lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
       lanPassword: j['lan_password'] as String? ?? '',
+      shareLanWakeMac: switch (j['share_lan_wake_mac']) {
+        final bool value => value,
+        _ => null,
+      },
       fingerprint: j['fingerprint'] as String? ?? '',
     );
   }

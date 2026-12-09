@@ -359,6 +359,7 @@ int ConfigCenter::Load() {
     writable_ = false;
     trusted_devices_only_.store(true);
     flutter_remote_assist_allowed_ = false;
+    share_lan_wake_mac_.store(false);
     discover_paired_shortcuts_.store(false);
     LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
     return -1;
@@ -584,6 +585,11 @@ int ConfigCenter::Load() {
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
   flutter_remote_assist_allowed_ = ini_->GetBoolValue(section_, "flutter_remote_assist_allowed", true);
+  // Profiles predating the preference keep the original direct-LAN behavior.
+  // A malformed explicit value cannot accidentally opt a host into sharing.
+  const char* share_lan_wake_mac = ini_->GetValue(section_, "share_lan_wake_mac", nullptr);
+  share_lan_wake_mac_.store(!share_lan_wake_mac ||
+                           std::string_view(share_lan_wake_mac) == "true");
   account_auto_trust_enabled_.store(
       ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
   save_remote_previews_.store(
@@ -904,6 +910,7 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "enable_ip_direct", enable_ip_direct_);
   ini_->SetBoolValue(section_, "prefer_fast_lan_route", prefer_fast_lan_route_);
   ini_->SetBoolValue(section_, "discover_paired_shortcuts", DiscoverPairedShortcuts());
+  ini_->SetBoolValue(section_, "share_lan_wake_mac", ShareLanWakeMac());
   ini_->SetBoolValue(section_, "show_network_overlay", show_network_overlay_);
   ini_->SetBoolValue(section_, "mac_permission_prompt_dismissed",
                     mac_permission_prompt_dismissed_);
@@ -1529,6 +1536,13 @@ int ConfigCenter::SetFlutterRemoteAssistAllowed(bool enabled) {
   if (StoreValues({{"flutter_remote_assist_allowed", enabled ? "true" : "false"}}) != 0)
     return -1;
   flutter_remote_assist_allowed_ = enabled;
+  return 0;
+}
+int ConfigCenter::SetShareLanWakeMac(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"share_lan_wake_mac", enabled ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  share_lan_wake_mac_.store(enabled);
   return 0;
 }
 int ConfigCenter::SetAccountAutoTrustEnabled(bool enabled) {

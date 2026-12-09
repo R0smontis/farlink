@@ -190,6 +190,7 @@ class ConfigCenter {
   int SetPrivacyCoverImagePath(const std::string& path);
   int SetTrustedDevicesOnly(bool enabled);
   int SetFlutterRemoteAssistAllowed(bool enabled);
+  int SetShareLanWakeMac(bool enabled);
   int SetAccountAutoTrustEnabled(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
@@ -302,6 +303,7 @@ class ConfigCenter {
   std::string GetPrivacyCoverImagePath() const;
   bool IsTrustedDevicesOnly() const;
   bool IsFlutterRemoteAssistAllowed() const { return flutter_remote_assist_allowed_.load(); }
+  bool ShareLanWakeMac() const { return share_lan_wake_mac_.load(); }
   bool IsAccountAutoTrustEnabled() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -440,6 +442,7 @@ class ConfigCenter {
   std::string privacy_cover_image_path_;
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> flutter_remote_assist_allowed_{true};
+  std::atomic<bool> share_lan_wake_mac_{true};
   std::atomic<bool> account_auto_trust_enabled_{true};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

@@ -824,6 +824,14 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (const auto field = j.find("bind_signaling_server"); field != j.end())
       return j.size() == 1 ? BindSignalingServer(*field) : -2;
 
+    if (const auto field = j.find("share_lan_wake_mac"); field != j.end()) {
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+      if (!CanSetLanWakeMacSharing() ||
+          config_center_->SetShareLanWakeMac(field->get<bool>()) != 0) return -1;
+      BumpVersion();
+      return 0;
+    }
+
     if (const auto field = j.find("allow_remote_assist"); field != j.end()) {
       if (!field->is_boolean()) return -2;
       const bool allowed = field->get<bool>();
@@ -908,6 +916,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["save_remote_previews"] = config_center_ && config_center_->IsSaveRemotePreviews();
     local["privacy_on_connect"] = config_center_ && config_center_->IsEnablePrivacyScreen();
     local["file_transfer_save_path"] = config_center_ ? config_center_->GetFileTransferSavePath() : "";
+    if (CanSetLanWakeMacSharing()) {
+      local["share_lan_wake_mac"] = config_center_->ShareLanWakeMac();
+    }
     local["lan_available"] = LanAvailable();
     local["lan_listening"] = LanAvailable() ? lan_->listening() : false;
     local["lan_address"] =
@@ -1099,6 +1110,14 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
  private:
+  bool CanSetLanWakeMacSharing() const {
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+    return started_ && config_center_;
+#else
+    return false;
+#endif
+  }
+
   bool InteractiveSessionReady(const std::shared_ptr<RemoteSession>& session) {
     if (!started_ || unattended_host_ || !session) return false;
     std::shared_lock lock(remote_sessions_mutex_);

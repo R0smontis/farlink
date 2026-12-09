@@ -742,8 +742,11 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     bool include_wake_mac) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
-  if (include_wake_mac) {
-    if (const auto mac = lan::GetPrimaryLocalMacAddress()) {
+  // Both initial and refreshed host info go through this gate. This does not
+  // change power or network settings, nor retract addresses already shared.
+  if (include_wake_mac && config_center_ && config_center_->ShareLanWakeMac()) {
+    if (const auto mac = lan::GetPrimaryLocalMacAddress();
+        mac && config_center_->ShareLanWakeMac()) {
       const std::string formatted = lan::FormatMacAddress(*mac);
       std::memcpy(action.i.mac_address, formatted.c_str(), formatted.size() + 1);
     }
