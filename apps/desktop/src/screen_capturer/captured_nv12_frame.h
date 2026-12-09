@@ -19,6 +19,11 @@
 namespace crossdesk {
 
 class CapturedNv12Frame;
+struct CapturedNv12FrameReleaser {
+  void operator()(CapturedNv12Frame* frame) const;
+};
+using OwnedCapturedNv12Frame =
+    std::unique_ptr<CapturedNv12Frame, CapturedNv12FrameReleaser>;
 
 // Owns the pixels behind captured native frames. A frame may outlive the
 // capture callback while MiniRTC waits for its asynchronous encoder, so capture
@@ -33,7 +38,13 @@ class CapturedNv12FramePool final
   CapturedNv12Frame* CopyFrom(const uint8_t* data, size_t size,
                               uint32_t width, uint32_t height);
 
+  // Convert BGRA bytes (libyuv ARGB) directly into the storage retained by
+  // the encoder. No subsequent capture may modify a published frame.
+  OwnedCapturedNv12Frame ConvertFromArgb(const uint8_t* data, int stride,
+                                         int width, int height);
+
  private:
+  OwnedCapturedNv12Frame Allocate(size_t size, uint32_t width, uint32_t height);
   explicit CapturedNv12FramePool(size_t max_cached_buffers);
   void Recycle(std::vector<uint8_t> storage);
 

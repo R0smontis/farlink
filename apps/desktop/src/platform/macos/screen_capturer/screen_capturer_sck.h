@@ -83,8 +83,8 @@ class ScreenCapturerSck : public ScreenCapturer {
   //
   //   - SetVirtualDisplayEnabled(true) before Init() requests creation of
   //     a virtual display when capture starts on a headless host (zero
-  //     active physical displays) OR when the controller explicitly
-  //     requested one.
+  //     active displays); the presence check is repeated at the next
+  //     capture start until a virtual display is actually acquired.
   //   - SetVirtualDisplaySpec() configures the desired logical resolution
   //     and HiDPI mode. Ignored once the display has been created (macOS
   //     27.x cannot reconfigure).
@@ -110,16 +110,9 @@ class ScreenCapturerSck : public ScreenCapturer {
   // display if policy says we need one. Failure is logged but never
   // blocks capture — physical-display capture is the fallback.
   void MaybeProvisionVirtualDisplay();
-  // Count active physical (non-virtual) displays. Used to detect headless
-  // operation. Excludes our own virtual display if active.
-  uint32_t CountActivePhysicalDisplays() const;
-
   bool virtual_display_enabled_ = false;
   MacVirtualDisplaySpec virtual_display_spec_;
   MacVirtualDisplayProvisioner virtual_display_;
-  // Set once the provisioner has been asked to create the display. We
-  // never re-ask because reconfigure is unreliable on macOS 27.x.
-  bool virtual_display_provisioned_ = false;
 };
 }  // namespace crossdesk
 #endif

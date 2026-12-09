@@ -30,7 +30,10 @@
 #include "platform/linux/screen_capturer/screen_capturer_linux.h"
 #endif
 #ifdef __APPLE__
+#include <string_view>
+
 #include "platform/macos/screen_capturer/screen_capturer_sck.h"
+#include "platform/macos/virtual_display/mac_virtual_display_policy.h"
 #endif
 #ifdef _WIN32
 #include <nlohmann/json.hpp>
@@ -256,15 +259,18 @@ int SessionDeviceManager::InitializeScreenCapturer() {
   // mac_virtual_display.h for the platform defect details.
   if (auto mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_)) {
     const char* env = std::getenv("FARLINK_MAC_VIRTUAL_DISPLAY");
-    const bool enabled = env && env[0] == '1';
+    const bool enabled = env && std::string_view(env) == "1";
     mac->SetVirtualDisplayEnabled(enabled);
     if (enabled) {
       crossdesk::MacVirtualDisplaySpec spec;
-      spec.width = 1920;
-      spec.height = 1080;
-      spec.refresh_rate = 60.0;
-      spec.hi_dpi = false;
-      spec.name = "Farlink Virtual Display";
+      if (const char* mode = std::getenv("FARLINK_MAC_VIRTUAL_DISPLAY_MODE")) {
+        if (!mac_virtual_display_policy::ParseLogicalMode(mode, spec.width,
+                                                         spec.height)) {
+          LOG_WARN("Invalid FARLINK_MAC_VIRTUAL_DISPLAY_MODE: expected an even "
+                   "WIDTHxHEIGHT in 800x600..5120x2880; virtual display disabled");
+          mac->SetVirtualDisplayEnabled(false);
+        }
+      }
       mac->SetVirtualDisplaySpec(spec);
     }
   }

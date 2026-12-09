@@ -20,7 +20,10 @@
 #define CROSSDESK_MAC_VIRTUAL_DISPLAY_POLICY_H_
 
 #include <algorithm>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace crossdesk {
 namespace mac_virtual_display_policy {
@@ -51,6 +54,40 @@ inline constexpr double kSupportedRefreshRates[] = {30.0, 60.0, 120.0};
 inline constexpr size_t kSupportedRefreshRateCount =
     sizeof(kSupportedRefreshRates) / sizeof(kSupportedRefreshRates[0]);
 inline constexpr double kDefaultRefreshRate = 60.0;
+
+// Host opt-in configuration is applied only at creation. Reject misspellings,
+// overflow and out-of-envelope sizes instead of silently creating a different
+// display that may remain in WindowServer until logout.
+inline bool ParseLogicalMode(std::string_view mode, uint32_t& width,
+                             uint32_t& height) {
+  const auto sep = mode.find('x');
+  if (sep == std::string_view::npos || sep == 0 || sep + 1 == mode.size())
+    return false;
+  const char* start = mode.data();
+  const char* end = start + mode.size();
+  uint32_t w = 0, h = 0;
+  const auto wp = std::from_chars(start, start + sep, w);
+  const auto hp = std::from_chars(start + sep + 1, end, h);
+  if (wp.ec != std::errc{} || wp.ptr != start + sep ||
+      hp.ec != std::errc{} || hp.ptr != end ||
+      w < kMinWidth || w > kMaxWidth || h < kMinHeight || h > kMaxHeight ||
+      w != AlignEvenDown(w) || h != AlignEvenDown(h))
+    return false;
+  width = w;
+  height = h;
+  return true;
+}
+
+// Evaluate on each capture start until a display is actually owned. A prior
+// headful session must not suppress a later headless session. The probe must
+// return an optional count; a failed probe is never proof of a headless host.
+template <class Probe>
+inline bool ShouldAcquireOnCaptureStart(bool enabled, bool owns_display,
+                                        Probe probe_active_count) {
+  if (!enabled || owns_display) return false;
+  const auto count = probe_active_count();
+  return count && *count == 0;
+}
 
 struct ClampResult {
   uint32_t width = 0;

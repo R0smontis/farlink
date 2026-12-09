@@ -12,21 +12,20 @@
 #include <new>
 #include <utility>
 
+#include "libyuv.h"
+
 namespace crossdesk {
 namespace {
 
 bool GetNv12Size(uint32_t width, uint32_t height, size_t* size) {
-  if (!size || width == 0 || height == 0 || (width & 1U) != 0 ||
-      (height & 1U) != 0 ||
-      static_cast<size_t>(width) >
-          std::numeric_limits<size_t>::max() / height) {
+  if (!size || width == 0 || height == 0 || (width & 1U) || (height & 1U)) {
     return false;
   }
-  const size_t pixels = static_cast<size_t>(width) * height;
-  if (pixels > std::numeric_limits<size_t>::max() / 3U * 2U) {
+  // cb_desktop_data's byte count is an int even on 64-bit hosts.
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
+  if (pixels > static_cast<uint64_t>((std::numeric_limits<int>::max)()) * 2 / 3)
     return false;
-  }
-  *size = pixels * 3U / 2U;
+  *size = static_cast<size_t>(pixels + pixels / 2);
   return true;
 }
 
@@ -39,7 +38,10 @@ std::shared_ptr<CapturedNv12FramePool> CapturedNv12FramePool::Create(
 }
 
 CapturedNv12FramePool::CapturedNv12FramePool(size_t max_cached_buffers)
-    : max_cached_buffers_(max_cached_buffers) {}
+    : max_cached_buffers_(max_cached_buffers) {
+  // Returning an encoder-owned buffer from its destructor must not allocate.
+  free_buffers_.reserve(max_cached_buffers_);
+}
 
 CapturedNv12Frame* CapturedNv12FramePool::CopyFrom(const uint8_t* data,
                                                    size_t size,
@@ -51,6 +53,30 @@ CapturedNv12Frame* CapturedNv12FramePool::CopyFrom(const uint8_t* data,
     return nullptr;
   }
 
+  auto frame = Allocate(required_size, width, height);
+  if (frame) std::memcpy(frame->storage_.data(), data, required_size);
+  return frame.release();
+}
+
+OwnedCapturedNv12Frame CapturedNv12FramePool::ConvertFromArgb(
+    const uint8_t* data, int stride, int width, int height) {
+  size_t required_size = 0;
+  if (!data || width <= 0 || height <= 0 ||
+      width > (std::numeric_limits<int>::max)() / 4 || stride < width * 4 ||
+      !GetNv12Size(width, height, &required_size)) {
+    return {};
+  }
+  auto frame = Allocate(required_size, width, height);
+  if (!frame) return {};
+  auto* y = frame->storage_.data();
+  auto* uv = y + static_cast<size_t>(width) * height;
+  if (libyuv::ARGBToNV12(data, stride, y, width, uv, width, width, height) != 0)
+    return {};
+  return frame;
+}
+
+OwnedCapturedNv12Frame CapturedNv12FramePool::Allocate(
+    size_t required_size, uint32_t width, uint32_t height) {
   std::vector<uint8_t> storage;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -78,9 +104,8 @@ CapturedNv12Frame* CapturedNv12FramePool::CopyFrom(const uint8_t* data,
 
   try {
     storage.resize(required_size);
-    std::memcpy(storage.data(), data, required_size);
-    return new CapturedNv12Frame(shared_from_this(), std::move(storage), width,
-                                 height);
+    return OwnedCapturedNv12Frame(new CapturedNv12Frame(
+        shared_from_this(), std::move(storage), width, height));
   } catch (...) {
     return nullptr;
   }
@@ -132,6 +157,10 @@ CapturedNv12Frame::~CapturedNv12Frame() {
   if (pool_) {
     pool_->Recycle(std::move(storage_));
   }
+}
+
+void CapturedNv12FrameReleaser::operator()(CapturedNv12Frame* frame) const {
+  frame->Release();
 }
 
 void CapturedNv12Frame::AddRef() {

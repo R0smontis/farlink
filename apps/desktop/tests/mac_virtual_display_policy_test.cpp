@@ -20,6 +20,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 #include "mac_virtual_display_policy.h"
 
@@ -180,6 +181,48 @@ void TestSpecForControllerViewport() {
   EXPECT_EQ(hi.height, kMaxHeight / 2);
 }
 
+void TestHostLogicalMode() {
+  using crossdesk::mac_virtual_display_policy::ParseLogicalMode;
+  uint32_t w = 0, h = 0;
+  EXPECT_TRUE(ParseLogicalMode("800x600", w, h));
+  EXPECT_EQ(w, 800);
+  EXPECT_EQ(h, 600);
+  EXPECT_TRUE(ParseLogicalMode("5120x2880", w, h));
+  EXPECT_EQ(w, 5120);
+  EXPECT_EQ(h, 2880);
+  EXPECT_TRUE(ParseLogicalMode("2560x1440", w, h));
+  EXPECT_EQ(w, 2560);
+  EXPECT_EQ(h, 1440);
+  for (const char* invalid : {"", "2560", "x1080", "1920x", "0x0",
+                              "799x600", "800x598", "5122x2880", "5120x2882",
+                              "1921x1080", "1920x1081", " 1920x1080",
+                              "1920x1080@60", "-1920x1080", "1920xx1080",
+                              "999999999999999999x1080"}) {
+    EXPECT_FALSE(ParseLogicalMode(invalid, w, h));
+    EXPECT_EQ(w, 2560);
+    EXPECT_EQ(h, 1440);
+  }
+}
+
+void TestHostAcquisitionOnSuccessiveStarts() {
+  using crossdesk::mac_virtual_display_policy::ShouldAcquireOnCaptureStart;
+  int probe_count = 0;
+  std::optional<uint32_t> displays = 1;
+  auto probe = [&] { ++probe_count; return displays; };
+  EXPECT_FALSE(ShouldAcquireOnCaptureStart(false, false, probe));
+  EXPECT_EQ(probe_count, 0);
+  EXPECT_FALSE(ShouldAcquireOnCaptureStart(true, false, probe)); // headful
+  displays.reset(); // WindowServer query failed; do not create.
+  EXPECT_FALSE(ShouldAcquireOnCaptureStart(true, false, probe));
+  displays = 0; // Next capture starts after the monitor was unplugged.
+  EXPECT_TRUE(ShouldAcquireOnCaptureStart(true, false, probe));
+  EXPECT_EQ(probe_count, 3);
+  // Failed acquisition can retry, but successful ownership survives Stop.
+  EXPECT_TRUE(ShouldAcquireOnCaptureStart(true, false, probe));
+  EXPECT_FALSE(ShouldAcquireOnCaptureStart(true, true, probe));
+  EXPECT_EQ(probe_count, 4);
+}
+
 // ── Lifecycle state machine ─────────────────────────────────────────────
 LifecycleInput MakeInput(LifecycleState state, LifecycleEvent event,
                          uint32_t active_sessions, uint32_t physical_displays,
@@ -290,6 +333,8 @@ int main() {
   TestClampSpecHiDpi();
   TestClampSpecRefreshSnap();
   TestSpecForControllerViewport();
+  TestHostLogicalMode();
+  TestHostAcquisitionOnSuccessiveStarts();
   TestLifecycleHeadlessAutoCreate();
   TestLifecycleNoCreateWhenPhysicalPresent();
   TestLifecycleExplicitRequestOverridesPhysical();

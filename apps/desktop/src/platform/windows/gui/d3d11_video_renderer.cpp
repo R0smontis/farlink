@@ -27,6 +27,7 @@
 
 #include "platform/common/gui/native_video_frame_ref.h"
 #include "platform/common/gui/opengl_video_renderer.h"
+#include "platform/windows/gui/d3d11_cpu_frame.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -231,7 +232,7 @@ struct WglInteropProcs {
 struct QueuedFrame {
   std::string remote_id;
   NativeVideoFrameRef native;
-  std::vector<uint8_t> cpu_nv12;
+  D3D11CpuFrame cpu_nv12;
   int width = 0;
   int height = 0;
   uint64_t sequence = 0;
@@ -241,7 +242,7 @@ struct QueuedFrame {
   void Reset() {
     remote_id.clear();
     native.Reset();
-    cpu_nv12.clear();
+    cpu_nv12.reset();
     width = 0;
     height = 0;
     sequence = 0;
@@ -410,6 +411,7 @@ struct WindowsD3D11VideoRenderer::Impl {
   ComPtr<ID3D11ShaderResourceView> cpu_uv_srv;
   int cpu_tex_w = 0;
   int cpu_tex_h = 0;
+  D3D11CpuUploadCache cpu_upload;
 
   // Frame handoff between decode thread, UI thread, and video render thread.
   mutable std::mutex frame_mutex;
@@ -433,6 +435,7 @@ struct WindowsD3D11VideoRenderer::Impl {
   bool notified_first_frame = false;
 
   void ReleaseVideoDeviceResources() {
+    cpu_upload.Reset();
     srv_cache.clear();
     srv_cache_w = 0;
     srv_cache_h = 0;
@@ -759,8 +762,10 @@ struct WindowsD3D11VideoRenderer::Impl {
       if (native_tex) {
         draw_video = GetOrCreateNativeSrvs(native_tex, frame.width,
                                            frame.height, is_bgra, &srv0, &srv1);
-      } else if (!frame.cpu_nv12.empty()) {
-        if (UploadCpuNv12(frame.cpu_nv12.data(), frame.width, frame.height)) {
+      } else if (frame.cpu_nv12) {
+        if (cpu_upload.Ensure(frame.cpu_nv12, [&](const uint8_t* bytes) {
+              return UploadCpuNv12(bytes, frame.width, frame.height);
+            })) {
           srv0 = cpu_y_srv.Get();
           srv1 = cpu_uv_srv.Get();
           draw_video = true;
@@ -1463,7 +1468,7 @@ VideoRenderer::SubmitResult WindowsD3D11VideoRenderer::SubmitNv12(
     return SubmitResult::failed;
   }
 
-  std::vector<uint8_t> copy(data, data + required);
+  auto copy = std::make_shared<const std::vector<uint8_t>>(data, data + required);
   {
     std::lock_guard lock(impl_->frame_mutex);
     if (impl_->selected_stream != remote_id) {
@@ -1542,7 +1547,7 @@ VideoRenderer::SubmitResult WindowsD3D11VideoRenderer::SubmitNativeFrame(
     timing.MarkStage(VideoFrameStage::accepted);
     impl_->pending_frame.remote_id.assign(remote_id);
     impl_->pending_frame.native = std::move(retained);
-    impl_->pending_frame.cpu_nv12.clear();
+    impl_->pending_frame.cpu_nv12.reset();
     impl_->pending_frame.width = static_cast<int>(validated->width);
     impl_->pending_frame.height = static_cast<int>(validated->height);
     impl_->pending_frame.sequence = impl_->next_sequence++;
@@ -1564,7 +1569,7 @@ bool WindowsD3D11VideoRenderer::CopyLatestNv12(
   }
 
   NativeVideoFrameRef native;
-  std::vector<uint8_t> cpu_copy;
+  D3D11CpuFrame cpu_snapshot;
   int frame_w = 0;
   int frame_h = 0;
   {
@@ -1585,7 +1590,7 @@ bool WindowsD3D11VideoRenderer::CopyLatestNv12(
     if (src->native) {
       native = src->native;
     } else {
-      cpu_copy = src->cpu_nv12;
+      cpu_snapshot = src->cpu_nv12;
     }
   }
 
@@ -1603,11 +1608,11 @@ bool WindowsD3D11VideoRenderer::CopyLatestNv12(
     return true;
   }
 
-  if (cpu_copy.size() < required) {
+  if (!cpu_snapshot || cpu_snapshot->size() < required) {
     return false;
   }
-  output->assign(cpu_copy.begin(),
-                 cpu_copy.begin() + static_cast<ptrdiff_t>(required));
+  output->assign(cpu_snapshot->begin(),
+                 cpu_snapshot->begin() + static_cast<ptrdiff_t>(required));
   *width = frame_w;
   *height = frame_h;
   return true;

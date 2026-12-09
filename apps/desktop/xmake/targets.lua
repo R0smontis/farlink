@@ -313,6 +313,25 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
         add_files("apps/desktop/tests/inter_present_gap_test.cpp")
 
+    -- CPU frame residency for the D3D11 video plane; no Windows SDK required.
+    target("d3d11_cpu_frame_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/d3d11_cpu_frame_test.cpp")
+
+    -- Packed CPU capture buffers outlive the callback when the asynchronous
+    -- encoder retains them. Exercise ownership and conversion without DXGI/GDI.
+    target("captured_nv12_frame_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("libyuv")
+        add_includedirs("apps/desktop/src/screen_capturer",
+            "deps/submodules/minirtc/src/api",
+            "deps/submodules/minirtc/src/frame")
+        add_files("apps/desktop/tests/captured_nv12_frame_test.cpp",
+            "apps/desktop/src/screen_capturer/captured_nv12_frame.cpp")
+
     -- Deterministic unit test for the HUD effective output FPS estimator.
     target("display_fps_test")
         set_kind("binary")

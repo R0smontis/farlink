@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "captured_nv12_frame.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
 
@@ -66,9 +67,7 @@ class ScreenCapturerGdi : public ScreenCapturer {
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;
 
-  unsigned char* nv12_frame_ = nullptr;
-  int nv12_width_ = 0;
-  int nv12_height_ = 0;
+  std::shared_ptr<CapturedNv12FramePool> cpu_frames_;
 };
 }  // namespace crossdesk
 

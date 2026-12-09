@@ -2,6 +2,9 @@
 
 #include <CoreGraphics/CoreGraphics.h>
 
+#include <optional>
+
+#include "../virtual_display/mac_virtual_display_policy.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -111,44 +114,26 @@ void ScreenCapturerSck::CleanUp() {}
 
 // ── Virtual display lifecycle ───────────────────────────────────────────
 
-uint32_t ScreenCapturerSck::CountActivePhysicalDisplays() const {
-  CGDirectDisplayID ids[32] = {0};
-  uint32_t n = 0;
-  if (CGGetActiveDisplayList(32, ids, &n) != kCGErrorSuccess) {
-    return 0;
-  }
-  // Count displays that are NOT ours. Virtual displays created by other
-  // processes cannot easily be distinguished from physical ones, but our
-  // own can be excluded by id. For headless-detection purposes, an
-  // approximation is acceptable: any display counts as presence.
-  const uint32_t own_id = virtual_display_.display_id();
-  uint32_t physical = 0;
-  for (uint32_t i = 0; i < n; ++i) {
-    if (own_id != 0 && ids[i] == own_id) continue;
-    ++physical;
-  }
-  return physical;
-}
-
 void ScreenCapturerSck::MaybeProvisionVirtualDisplay() {
-  if (!virtual_display_enabled_) return;
-  if (virtual_display_provisioned_) return;
+  const auto count_active_displays = []() -> std::optional<uint32_t> {
+    uint32_t count = 0;
+    const auto status = CGGetActiveDisplayList(0, nullptr, &count);
+    if (status != kCGErrorSuccess) {
+      LOG_WARN("macOS virtual display: cannot determine active display count "
+               "(CGError {}), skipping creation", static_cast<int>(status));
+      return std::nullopt;
+    }
+    return count;
+  };
+  if (!mac_virtual_display_policy::ShouldAcquireOnCaptureStart(
+          virtual_display_enabled_, virtual_display_.active(),
+          count_active_displays)) {
+    return;
+  }
   if (!MacVirtualDisplay::IsRuntimeSupported()) {
     LOG_WARN(
         "macOS virtual display: CGVirtualDisplay runtime unavailable on "
         "this macOS build — feature disabled");
-    return;
-  }
-
-  const uint32_t physical = CountActivePhysicalDisplays();
-  if (physical > 0) {
-    LOG_INFO(
-        "macOS virtual display: {} physical display(s) present, skipping "
-        "creation",
-        physical);
-    // Mark as provisioned so we don't re-check on every Start. A session
-    // that starts headful stays headful from the capturer's perspective.
-    virtual_display_provisioned_ = true;
     return;
   }
 
@@ -159,7 +144,6 @@ void ScreenCapturerSck::MaybeProvisionVirtualDisplay() {
     LOG_WARN("macOS virtual display: acquire failed — {}", error);
     return;
   }
-  virtual_display_provisioned_ = true;
   LOG_INFO(
       "macOS virtual display: provisioned id=0x{:x} logical={}x{}@{}Hz "
       "hi_dpi={}",

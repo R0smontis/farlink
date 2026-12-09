@@ -146,7 +146,13 @@ The fork extends upstream CrossDesk across these independent areas:
   cross-platform tests in `clipboard_image_wire_test` / `clipboard_image_mac_test`.
 - **Opt-in macOS virtual display (W3C)** — a runtime-resolved RAII wrapper for Apple's
   private `CGVirtualDisplay` SPI enables headless capture provisioning behind
-  `FARLINK_MAC_VIRTUAL_DISPLAY=1`. The integration honestly reports two macOS 27.x
+  `FARLINK_MAC_VIRTUAL_DISPLAY=1`. Optionally set
+  `FARLINK_MAC_VIRTUAL_DISPLAY_MODE=2560x1440` on the host before launching
+  Farlink (default 1920x1080 at 60 Hz; even logical dimensions from 800x600
+  through 5120x2880). Invalid explicit modes skip provisioning, not regular
+  capture. Each new capture start rechecks for a headless desktop until a
+  display is created; an enumeration error never counts as headless.
+  The integration honestly reports two macOS 27.x
   platform defects verified on 27.2.1: teardown does not remove the display from
   WindowServer (leaked displays persist until logout) and mode switching after creation
   is immutable; the policy layer therefore provisions the correct resolution at creation

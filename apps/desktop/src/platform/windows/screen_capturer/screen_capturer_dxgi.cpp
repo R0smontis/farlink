@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,11 @@ ScreenCapturerDxgi::~ScreenCapturerDxgi() {
 }
 
 int ScreenCapturerDxgi::Init(const int fps, cb_desktop_data cb) {
+  try {
+    cpu_frames_ = CapturedNv12FramePool::Create();
+  } catch (const std::bad_alloc&) {
+    return -1;
+  }
   fps_ = fps;
   callback_ = cb;
   if (!callback_) {
@@ -99,12 +105,7 @@ int ScreenCapturerDxgi::Destroy() {
   scrgb_normalizer_.reset();
   d3d_context_.Reset();
   d3d_device_.Reset();
-  if (nv12_frame_) {
-    delete[] nv12_frame_;
-    nv12_frame_ = nullptr;
-    nv12_width_ = 0;
-    nv12_height_ = 0;
-  }
+  cpu_frames_.reset();
   return 0;
 }
 
@@ -505,18 +506,18 @@ ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
   return scrgb_normalizer_->Convert(source, plan);
 }
 
-bool ScreenCapturerDxgi::ConvertFrame(int frame_monitor, const FrameCursor& cursor,
-                                      bool* cursor_embedded,
-                                      CursorFrameCompositor& compositor) {
+OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
+    int frame_monitor, const FrameCursor& cursor, bool* cursor_embedded,
+    CursorFrameCompositor& compositor) {
   *cursor_embedded = false;
-  if (!staging_) return false;
+  if (!staging_) return {};
   D3D11_TEXTURE2D_DESC src_desc{};
   staging_->GetDesc(&src_desc);
   D3D11_MAPPED_SUBRESOURCE mapped{};
   const HRESULT hr =
       d3d_context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr)) {
-    return false;
+    return {};
   }
 
   auto pixels = static_cast<const uint8_t*>(mapped.pData);
@@ -546,7 +547,7 @@ bool ScreenCapturerDxgi::ConvertFrame(int frame_monitor, const FrameCursor& curs
                            rotated_width * 4, logical_width, logical_height,
                            rotation) != 0) {
       d3d_context_->Unmap(staging_.Get(), 0);
-      return false;
+      return {};
     }
     pixels = rotated_frame_.data();
     stride = rotated_width * 4;
@@ -556,7 +557,7 @@ bool ScreenCapturerDxgi::ConvertFrame(int frame_monitor, const FrameCursor& curs
   int even_height = logical_height & ~1;
   if (even_width <= 0 || even_height <= 0) {
     d3d_context_->Unmap(staging_.Get(), 0);
-    return false;
+    return {};
   }
 
   *cursor_embedded = cursor.already_embedded;
@@ -571,22 +572,10 @@ bool ScreenCapturerDxgi::ConvertFrame(int frame_monitor, const FrameCursor& curs
     }
   }
 
-  int nv12_size = even_width * even_height * 3 / 2;
-  if (!nv12_frame_ || nv12_width_ != even_width ||
-      nv12_height_ != even_height) {
-    delete[] nv12_frame_;
-    nv12_frame_ = new unsigned char[nv12_size];
-    nv12_width_ = even_width;
-    nv12_height_ = even_height;
-  }
-
-  const int converted =
-      libyuv::ARGBToNV12(pixels, stride, nv12_frame_, even_width,
-                         nv12_frame_ + even_width * even_height, even_width,
-                         even_width, even_height);
-
+  auto frame = cpu_frames_->ConvertFromArgb(pixels, stride, even_width,
+                                             even_height);
   d3d_context_->Unmap(staging_.Get(), 0);
-  return converted == 0;
+  return frame;
 }
 
 void ScreenCapturerDxgi::CaptureLoop() {
@@ -596,6 +585,9 @@ void ScreenCapturerDxgi::CaptureLoop() {
   bool cached_frame_valid = false;
   bool cached_cursor_embedded = false;
   FrameCursor cached_cursor;
+  // Static replays borrow the last immutable frame. A new conversion acquires
+  // independent storage even if MiniRTC still retains an earlier descriptor.
+  OwnedCapturedNv12Frame cached_cpu;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> cached_gpu;
   bool cached_gpu_has_cursor = false;
   // True while staging_ holds the latest desktop present, which happens after
@@ -607,9 +599,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const auto* frame = cached_gpu->Descriptor();
       callback_(nullptr, frame->width * frame->height * 3 / 2, frame->width,
                 frame->height, stream_id.c_str(), frame);
-    } else {
-      callback_(nv12_frame_, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
-                nv12_height_, stream_id.c_str(), nullptr);
+    } else if (cached_cpu) {
+      const auto* frame = cached_cpu->Descriptor();
+      callback_(nullptr, static_cast<int>(cached_cpu->Size()), frame->width,
+                frame->height, stream_id.c_str(), frame);
     }
   };
   std::chrono::steady_clock::time_point last_delivery{};
@@ -621,6 +614,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
   while (running_) {
     if (paused_) {
       cached_gpu.Reset();
+      cached_cpu.reset();
       cached_gpu_has_cursor = false;
       staging_current = false;
       cached_frame_valid = false;
@@ -635,6 +629,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (cached_generation != duplication_generation_) {
       // A switched or lost output may never deliver another present.
       cached_gpu.Reset();
+      cached_cpu.reset();
       cached_gpu_has_cursor = false;
       staging_current = false;
       cached_frame_valid = false;
@@ -699,8 +694,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
         }
         cached_gpu.Reset();
         cached_gpu_has_cursor = false;
-        return ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
-                            cursor_compositor) != 0;
+        cached_cpu.reset();
+        cached_cpu = ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
+                                  cursor_compositor);
+        return static_cast<bool>(cached_cpu);
       };
       if (needs_conversion) {
         bool have_frame = false;
@@ -714,6 +711,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
                 cursor.info, display.left, display.top, &drawn);
             if (gpu) {
               cached_gpu = gpu;
+              cached_cpu.reset();
               cached_gpu_has_cursor = drawn;
               cached_cursor_embedded = cursor.already_embedded || drawn;
               have_frame = true;
@@ -735,6 +733,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
             auto gpu = gpu_frames_->Recapture();
             if (gpu) {
               cached_gpu = gpu;
+              cached_cpu.reset();
               cached_gpu_has_cursor = false;
               cached_cursor_embedded = cursor.already_embedded;
               have_frame = true;
@@ -862,6 +861,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     const auto cursor = read_cursor();
+    cached_cpu.reset();
     cached_gpu.Reset();
     cached_gpu_has_cursor = false;
     bool cursor_embedded = cursor.already_embedded;
@@ -889,9 +889,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
       }
     }
     if (!converted) {
-      converted = StageTexture(desktop_bgra.Get()) &&
-                  ConvertFrame(frame_monitor, cursor, &cursor_embedded,
-                               cursor_compositor);
+      if (StageTexture(desktop_bgra.Get()))
+        cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
+                                  cursor_compositor);
+      converted = static_cast<bool>(cached_cpu);
       staging_current = converted;
     }
     if (!converted) cached_frame_valid = false;

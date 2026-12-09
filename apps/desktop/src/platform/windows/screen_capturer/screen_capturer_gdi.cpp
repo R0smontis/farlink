@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -9,7 +11,6 @@
 #include "captured_cursor_state.h"
 #include "cursor_draw.h"
 #include "display_label.h"
-#include "libyuv.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -45,6 +46,11 @@ void ScreenCapturerGdi::EnumerateDisplays() {
 }
 
 int ScreenCapturerGdi::Init(const int fps, cb_desktop_data cb) {
+  try {
+    cpu_frames_ = CapturedNv12FramePool::Create();
+  } catch (const std::bad_alloc&) {
+    return -1;
+  }
   fps_ = fps;
   callback_ = cb;
   if (!callback_) {
@@ -63,12 +69,7 @@ int ScreenCapturerGdi::Init(const int fps, cb_desktop_data cb) {
 
 int ScreenCapturerGdi::Destroy() {
   Stop();
-  if (nv12_frame_) {
-    delete[] nv12_frame_;
-    nv12_frame_ = nullptr;
-    nv12_width_ = 0;
-    nv12_height_ = 0;
-  }
+  cpu_frames_.reset();
   return 0;
 }
 
@@ -155,7 +156,8 @@ void ScreenCapturerGdi::CaptureLoop() {
     int top = di.top;
     int width = di.width & ~1;
     int height = di.height & ~1;
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || width > (std::numeric_limits<int>::max)() / 4 ||
+        height <= 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
       continue;
     }
@@ -211,24 +213,13 @@ void ScreenCapturerGdi::CaptureLoop() {
     }
     GdiFlush();
 
-    int stride_argb = width * 4;
-    int nv12_size = width * height * 3 / 2;
-    if (!nv12_frame_ || nv12_width_ != width || nv12_height_ != height) {
-      delete[] nv12_frame_;
-      nv12_frame_ = new unsigned char[nv12_size];
-      nv12_width_ = width;
-      nv12_height_ = height;
-    }
-
-    libyuv::ARGBToNV12(static_cast<const uint8_t*>(bits), stride_argb,
-                       nv12_frame_, width, nv12_frame_ + width * height, width,
-                       width, height);
-
-    if (callback_) {
+    auto frame = cpu_frames_->ConvertFromArgb(
+        static_cast<const uint8_t*>(bits), width * 4, width, height);
+    if (frame && callback_) {
       CapturedCursorFrameScope cursor_scope(cursor_embedded);
       const std::string stream_id = MakeDisplayStreamId(idx);
-      callback_(nv12_frame_, nv12_size, width, height, stream_id.c_str(),
-                nullptr);
+      callback_(nullptr, static_cast<int>(frame->Size()), width, height,
+                stream_id.c_str(), frame->Descriptor());
     }
 
     SelectObject(mem_dc, old);

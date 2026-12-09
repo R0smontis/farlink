@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "display_color_state.h"
+#include "captured_nv12_frame.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
 #include "stable_display_slots.h"
@@ -72,8 +73,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   ID3D11Texture2D* NormalizeScRgbFrame(int monitor_index,
                                        ID3D11Texture2D* source);
   void RefreshDisplayColorState(int monitor_index);
-  bool ConvertFrame(int frame_monitor, const FrameCursor& cursor,
-                    bool* cursor_embedded, CursorFrameCompositor& compositor);
+  OwnedCapturedNv12Frame ConvertFrame(int frame_monitor, const FrameCursor& cursor,
+                                      bool* cursor_embedded,
+                                      CursorFrameCompositor& compositor);
   void ReleaseDuplication();
   HRESULT ReleaseAcquiredFrame();
 
@@ -114,9 +116,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   cb_desktop_data callback_ = nullptr;
   std::mutex switch_mutex_;
 
-  unsigned char* nv12_frame_ = nullptr;
-  int nv12_width_ = 0;
-  int nv12_height_ = 0;
+  std::shared_ptr<CapturedNv12FramePool> cpu_frames_;
   std::vector<uint8_t> rotated_frame_;
 };
 }  // namespace crossdesk
