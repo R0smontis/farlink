@@ -170,6 +170,8 @@ class ConfigCenter {
   int SetForceRelay(bool force_relay);
   int SetServerHost(const std::string& signal_server_host);
   int SetServerPort(int signal_server_port);
+  // Flutter onboarding only; all three settings commit or none do.
+  int BindInitialServerEndpoint(const std::string& host, int port);
   int SetServerEndpoint(const std::string& address, int port);
   int SetSelfHosted(bool enable_self_hosted);
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))

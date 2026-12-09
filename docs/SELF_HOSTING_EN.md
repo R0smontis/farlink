@@ -68,6 +68,14 @@ Back up existing persistent data and keep the existing certificates and ports. I
 
 For a self-signed deployment, complete the [certificate trust steps](#3-trust-the-tls-certificate) on both clients before checking their connection status.
 
+**Quick setup (Flutter desktop, first use).** The local Farlink server CLI can print a pasteable address without starting or contacting a server. Give it the public signaling URL your clients actually use, including the external port and reverse-proxy path if applicable:
+
+```sh
+farlink-server bind-link --endpoint 'wss://signal.example.com:9099/rtc'
+```
+
+In **Settings → Network** on each new client, paste the output into the signaling server binding control, check its host, port and path, then confirm. With no port the command uses 443. The link contains no invite, password or certificate and does not connect to a remote desktop. Existing profiles can use the manual settings below; clients that accept secure URLs can paste the complete output into **Server Address** (its explicit port wins). No server upgrade is needed to use the address, and normal certificate checks still apply.
+
 1. Disconnect existing sessions and open **☰ → Settings**.
 2. Scroll down and click **Edit** in the **Self-Hosted Config** row.
 3. Enter **Server Address** and **Signal Service Port**, then confirm. The address accepts a hostname or IP (such as `my-server.example.com`), a signaling path (such as `my-server.example.com/signal-path`), or an `https://` / `wss://` URL. An explicit URL port takes precedence; otherwise the separate signaling port is used. Connections always use WSS. Paths must be routed to the signaling WebSocket service by your reverse proxy; an ordinary web page is not a signaling endpoint.

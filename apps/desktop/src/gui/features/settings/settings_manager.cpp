@@ -438,6 +438,13 @@ int SettingsManager::Load() {
   return 0;
 }
 
+bool SettingsManager::HasSignalingCredentials() const {
+  std::lock_guard lock(cache_mutex_);
+  return cache_.self_hosted_id[0] || cache_.client_id_with_password[0] ||
+         cache_.pending_identity[0] || cache_.pending_request_id[0] ||
+         owner_.self_hosted_id_[0] || owner_.client_id_with_password_[0];
+}
+
 bool SettingsManager::LoadCachedSelfHostedIdentity() {
   std::lock_guard<std::mutex> lock(cache_mutex_);
   if (cache_.self_hosted_id[0] == '\0') {

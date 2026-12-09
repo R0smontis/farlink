@@ -1,3 +1,4 @@
+#include "signaling_binding.h"  // Winsock must precede Windows headers.
 #include "farlink_core.h"
 
 #include <SDL3/SDL.h>
@@ -750,10 +751,77 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
   }
 
+  // Called synchronously from the desktop UI, just like Tick/UpdateSettingsJson.
+  // Never switch an existing upstream: callback-visible account/host credentials
+  // are not all endpoint-scoped. LAN transport and existing settings stay intact.
+  bool CanBindFreshSignalingProfile() {
+    if (!started_ || stopping_ || !account_session_store_ ||
+        !config_center_->GetDefaultServerHost().empty() ||
+        !config_center_->GetSignalServerCaCertPath().empty() ||
+        signal_connected_ || signal_rebuild_pending_ || connection_peer_cleanup_.valid() ||
+        !pending_reconnects_.empty() || !cloud_watch_requests_.empty() ||
+        !session_cleanup_tasks_.empty() || !controller_cleanup_tasks_.empty() ||
+        !thumbnail_ || reload_recent_connections_ || !recent_connection_ids_.empty() ||
+        client_id_[0] || connection_login_identity_[0] || settings_.HasSignalingCredentials() ||
+        HasActiveSession() || IsAccountBusy()) return false;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      if (!remote_sessions_.empty() || !lan_controllers_.empty()) return false;
+    }
+    {
+      std::lock_guard lock(controller_trust_mutex_);
+      if (!controller_trust_.empty()) return false;
+    }
+    {
+      std::lock_guard lock(pending_presence_probe_mutex_);
+      if (pending_presence_probe_ || pending_presence_result_ready_) return false;
+    }
+    {
+      std::lock_guard lock(password_change_mutex_);
+      if (password_change_pending_ || password_change_result_ready_ || password_change_recovery_ ||
+          credential_recovery_in_progress_ || credential_recovery_attempt_pending_ ||
+          credential_recovery_action_ != CredentialRecoveryAction::Idle) return false;
+    }
+    {
+      std::lock_guard lock(account_state_mutex_);
+      if (account_session_ || account_totp_required_ || !pending_account_events_.empty()) return false;
+    }
+    // Even an unreadable/older session file must not be silently carried across.
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(account_session_store_->Path(), ec);
+    return status.type() == std::filesystem::file_type::not_found &&
+           (!ec || ec == std::errc::no_such_file_or_directory);
+  }
+
+  int BindSignalingServer(const nlohmann::json& binding) {
+    if (!binding.is_object() || binding.size() != 2 ||
+        !binding.contains("host") || !binding["host"].is_string() ||
+        !binding.contains("port") || !binding["port"].is_number_unsigned()) return -2;
+    const auto value = binding["port"].get<uint64_t>();
+    if (value < 1 || value > 65535) return -2;
+    const int port = static_cast<int>(value);
+    const auto& host = binding["host"].get_ref<const std::string&>();
+    if (!signaling_binding::ValidEndpoint(host, port)) return -2;
+    const auto decision = signaling_binding::Classify(config_center_->GetSignalServerHost(),
+        config_center_->GetSignalServerPort(), config_center_->IsSelfHosted(), host, port);
+    if (decision == signaling_binding::Decision::AlreadyBound) return 0; // Don't reconnect.
+    if (decision != signaling_binding::Decision::FirstUse || !CanBindFreshSignalingProfile())
+      return -3;
+    if (config_center_->BindInitialServerEndpoint(host, port) != 0) return -1;
+    enable_self_hosted_ = true;
+    CloseConnectionPeer();  // The factory-default peer has no upstream.
+    signal_rebuild_pending_ = true;
+    BumpVersion();
+    return 0;
+  }
+
   int UpdateSettingsJson(const std::string& patch_str) {
     if (!config_center_) return -1;
     auto j = nlohmann::json::parse(patch_str, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return -2;
+
+    if (const auto field = j.find("bind_signaling_server"); field != j.end())
+      return j.size() == 1 ? BindSignalingServer(*field) : -2;
 
     if (const auto field = j.find("allow_remote_assist"); field != j.end()) {
       if (!field->is_boolean()) return -2;
@@ -808,6 +876,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::string BuildSnapshotJson() {
     nlohmann::json root;
     root["abi_version"] = FARLINK_CORE_ABI_VERSION;
+    root["can_bind_signaling_server"] = true;
     root["state_version"] = StateVersion();
 
     // Local device info

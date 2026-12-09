@@ -1268,6 +1268,22 @@ int ConfigCenter::SetServerHost(const std::string& host) {
   return 0;
 }
 
+int ConfigCenter::BindInitialServerEndpoint(const std::string& host, int port) {
+  std::lock_guard lock(preferences_mutex_);
+  if (enable_self_hosted_ || !signal_server_host_.empty() || signal_server_port_ != 0 ||
+      !signal_server_ca_cert_.empty() || !signal_server_host_default_.empty()) return -1;
+  MiniRtcSignalServerAddress parsed{};
+  if (port < 1 || port > 65535 ||
+      MiniRtcParseSignalServerAddress(host.data(), host.size(), &parsed) != 0 ||
+      parsed.port || std::string(parsed.host) + parsed.target != host) return -1;
+  if (StoreValues({{"signal_server_host", host}, {"signal_server_port", std::to_string(port)},
+                   {"enable_self_hosted", "true"}}) != 0) return -1;
+  signal_server_host_ = host;
+  signal_server_port_ = port;
+  enable_self_hosted_ = true;
+  return 0;
+}
+
 int ConfigCenter::SetServerEndpoint(const std::string& host, int port) {
   MiniRtcSignalServerAddress address{};
   if (MiniRtcParseSignalServerAddress(host.data(), host.size(), &address) != 0) return -1;

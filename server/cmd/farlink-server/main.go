@@ -31,6 +31,11 @@ func main() {
 		runUser(os.Args[2:])
 	case "invite":
 		runInvite(os.Args[2:])
+	case "bind-link":
+		if err := runBindLink(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
 	case "version":
 		fmt.Println(config.ServerVersion)
 	default:
@@ -46,6 +51,7 @@ Commands:
   serve   [--config config.json] [--listen :9099] [--db farlink-server.db] [--cert cert.pem --key key.pem]
   user    add|list|disable|enable|reset-password [--db farlink-server.db] ...
   invite  create|list [--db farlink-server.db] ...
+  bind-link --endpoint wss://signal.example.com:9099[/path]   (print client settings; offline)
   version`)
 }
 

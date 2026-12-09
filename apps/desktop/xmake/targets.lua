@@ -849,6 +849,14 @@ function setup_targets()
         add_deps("config_center")
         add_files("apps/desktop/tests/config_cursor_mode_roundtrip_test.cpp")
 
+    target("signaling_binding_test")
+        set_kind("binary")
+        set_default(false)
+        add_files("apps/desktop/tests/signaling_binding_test.cpp")
+        if is_os("windows") then
+            add_syslinks("ws2_32")
+        end
+
     target("config_portable_preferences_test")
         set_kind("binary")
         set_default(false)

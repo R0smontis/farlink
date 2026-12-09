@@ -49,6 +49,36 @@ struct TempDirectory {
   }
 };
 
+void TestInitialSignalingBinding(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto path = dir / "config.ini";
+  ConfigCenter fresh(path.string());
+  Expect(fresh.BindInitialServerEndpoint("example.test:9443", 443) != 0 &&
+         !fresh.IsSelfHosted() && fresh.GetSignalServerHost().empty(),
+         "normalized binding rejects an embedded port without partial writes");
+  Expect(fresh.BindInitialServerEndpoint("example.test/proxy/rtc", 9443) == 0,
+         "first-use binding failed");
+  ConfigCenter reopened(path.string());
+  Expect(reopened.IsSelfHosted() && reopened.GetSignalServerHost() == "example.test/proxy/rtc" &&
+         reopened.GetSignalServerPort() == 9443, "first-use binding was not saved in full");
+  const auto before = Read(path);
+  Expect(reopened.BindInitialServerEndpoint("other.test", 443) != 0 && Read(path) == before,
+         "initial binding must not replace saved settings");
+  Expect(reopened.SetSelfHosted(false) == 0 &&
+         reopened.BindInitialServerEndpoint("other.test", 443) != 0 &&
+         reopened.SetServerEndpoint("wss://manual.test:1234/other", 443) == 0 &&
+         reopened.SetSelfHosted(true) == 0 && reopened.GetSignalServerPort() == 1234,
+         "disabled existing profiles must use the unchanged manual settings path");
+  const auto blocked = dir / "blocked";
+  fs::create_directories(blocked);
+  ConfigCenter cannot_write((blocked / "config.ini").string());
+  fs::rename(blocked, dir / "moved");
+  Write(blocked, "not a directory");
+  Expect(cannot_write.BindInitialServerEndpoint("example.test", 443) != 0 &&
+         !cannot_write.IsSelfHosted() && cannot_write.GetSignalServerHost().empty() &&
+         cannot_write.GetSignalServerPort() == 0, "failed save altered in-memory settings");
+}
+
 void TestMigrationAndFiles(const fs::path& dir) {
   fs::create_directory(dir);
   const auto path = dir / "config.ini";
@@ -350,6 +380,7 @@ void TestRoundtripProperty(const fs::path& dir) {
 int main() {
   try {
     TempDirectory temp;
+    TestInitialSignalingBinding(temp.path / "binding");
     TestMigrationAndFiles(temp.path / "migrate");
     TestInvalidAndAtomic(temp.path / "invalid");
     TestPeerExchange(temp.path / "peer");
