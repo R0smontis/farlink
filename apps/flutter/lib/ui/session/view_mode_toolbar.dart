@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -9,7 +10,7 @@ import '../../theme/farlink_theme.dart';
 class ViewModeToolbar extends StatelessWidget {
   const ViewModeToolbar({
     super.key,
-    required this.zoomScale,
+    required this.zoomPercent,
     required this.viewOnlyLocked,
     required this.smallWindowMode,
     required this.showSmallWindow,
@@ -23,7 +24,7 @@ class ViewModeToolbar extends StatelessWidget {
     required this.onReturnToControl,
   });
 
-  final double zoomScale;
+  final ValueListenable<int> zoomPercent;
   final bool viewOnlyLocked;
   final bool smallWindowMode;
   final bool showSmallWindow;
@@ -119,12 +120,15 @@ class ViewModeToolbar extends StatelessWidget {
             height: 26,
             padding: const EdgeInsets.symmetric(horizontal: 6),
             onPressed: onZoomReset,
-            child: Text(
-              '${(zoomScale * 100).round()}%',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: tokens.textPrimary,
+            child: ValueListenableBuilder<int>(
+              valueListenable: zoomPercent,
+              builder: (_, percent, _) => Text(
+                '$percent%',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: tokens.textPrimary,
+                ),
               ),
             ),
           ),

@@ -36,6 +36,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   final _transformCtrl = TransformationController();
   final _focusNode = FocusNode();
   double _zoomScale = 1.0;
+  final _zoomPercent = ValueNotifier(100);
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
@@ -184,14 +185,23 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     _clockTick?.cancel();
     _elapsed.dispose();
     _transformCtrl.dispose();
+    _zoomPercent.dispose();
     _annotations.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
+  void _updateZoomScale(double scale) {
+    if (_zoomScale == scale) return;
+    // Gesture geometry already comes from _transformCtrl. Only the
+    // integer percentage in the watching toolbar needs a widget update.
+    _zoomScale = scale;
+    _zoomPercent.value = (scale * 100).round();
+  }
+
   void _setZoom(double scale) {
     final clamped = scale.clamp(0.5, 4.0);
-    setState(() => _zoomScale = clamped);
+    _updateZoomScale(clamped);
     _transformCtrl.value = Matrix4.diagonal3Values(clamped, clamped, 1.0);
   }
 
@@ -429,7 +439,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       mobileInsets: mobileInsets,
                       pointerEpoch: pointerEpoch,
                       transformController: _transformCtrl,
-                      onScaleChanged: (s) => setState(() => _zoomScale = s),
+                      onScaleChanged: _updateZoomScale,
                       onPointerEvent: (flag, nx, ny, wheel) {
                         if (!mounted || pointerEpoch != _pointerEpoch) return;
                         ctrl.sendMouse(
@@ -548,7 +558,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                     right: 0,
                     child: Center(
                       child: ViewModeToolbar(
-                        zoomScale: _zoomScale,
+                        zoomPercent: _zoomPercent,
                         viewOnlyLocked: session.viewOnlyLocked,
                         showSmallWindow: !state.mobileViewer,
                         smallWindowMode: state.smallWindowMode,
