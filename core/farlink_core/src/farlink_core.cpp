@@ -418,7 +418,12 @@ class FarlinkCoreEngine : public GuiRuntime {
     action.type = ControlType::display_id;
     action.d = display_index;
     if (SendSessionAction(*session, action) != 0) return -1;
+    const bool display_changed = session->selected_display_ != display_index;
     session->selected_display_ = display_index;
+    // The same normalized point can map to a different desktop location.
+    // Let the next binary scroll use its existing reliable pointer sync.
+    if (display_changed)
+      session->last_pointer_synced_.store(false, std::memory_order_relaxed);
     session->preview_needs_sync_ = true;
     if (!session->device_preference_key_.empty())
       config_center_->SetSelectedDisplay(session->device_preference_key_, display_index);
