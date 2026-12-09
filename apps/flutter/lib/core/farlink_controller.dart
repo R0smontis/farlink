@@ -125,7 +125,6 @@ class FarlinkAppState {
         return s.copyWith(
           cursorMode: ov.cursorMode,
           useMacShortcuts: ov.useMacShortcuts,
-          secureRelayOnce: ov.secureRelayOnce,
           autoLockScreen: ov.autoLockScreen,
           resolutionMode: ov.resolutionMode,
           selectedResolution: ov.selectedResolution,
@@ -1180,17 +1179,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       s.remoteId,
       (cur) => cur.copyWith(autoLockScreen: enabled),
     );
-  }
-
-  // TODO(backend): Wire one-time secure relay fallback to MiniRTC transport.
-  void setSecureRelayOnce(bool enabled) {
-    final s = state.activeSession;
-    if (s == null) return;
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(secureRelayOnce: enabled),
-    );
-    emitToast(enabled ? '已开启安全中转连接（仅本次远控生效）' : '已关闭安全中转连接');
   }
 
   // TODO(backend): Wire resolution/scale, HDR, auto-unlock,

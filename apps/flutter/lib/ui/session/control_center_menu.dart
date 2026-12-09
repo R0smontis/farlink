@@ -862,9 +862,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             divider(),
             row(
               '使用安全中转连接',
-              () => ctrl.setSecureRelayOnce(!session.secureRelayOnce),
-              checked: session.secureRelayOnce,
-              subtitle: '画面卡顿时，可提升流畅度，仅本次远控生效。',
+              null,
+              inlineTag: '不可切换',
+              subtitle: '当前会话不能切换中转；实际连接方式见网络状态。',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
           ],
