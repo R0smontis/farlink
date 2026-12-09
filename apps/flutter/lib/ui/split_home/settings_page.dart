@@ -5,7 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/signaling_binding_dialog.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
 /// `14-win-settings-security.png` + `04-settings-keyboard.png` / `05-settings-network.png`).
@@ -127,6 +129,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     });
   }
 
+  Future<void> _importBinding(FarlinkController ctrl) async {
+    final endpoint = await showShadDialog<SignalingBinding>(
+      context: context,
+      builder: (_) => const SignalingBindingDialog(),
+    );
+    if (!mounted || endpoint == null) return;
+    final ok = await ctrl.bindSignalingServer(endpoint);
+    if (!mounted || !ok) return;
+    setState(() {
+      _selfHosted = true;
+      _hostCtrl.text = endpoint.serverHost;
+      _portCtrl.text = '${endpoint.port}';
+      _error = null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(farlinkControllerProvider);
@@ -233,7 +251,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   0 => _buildGeneralTab(tokens, state, ctrl, isDark),
                   1 => _buildSecurityTab(tokens, state, ctrl, isDark),
                   2 => _buildKeyboardTab(tokens, ctrl, isDark),
-                  _ => _buildNetworkTab(tokens, ctrl, isDark),
+                  _ => _buildNetworkTab(tokens, state, ctrl, isDark),
                 },
               ],
             ),
@@ -861,6 +879,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   Widget _buildNetworkTab(
     FarlinkTokens tokens,
+    FarlinkAppState state,
     FarlinkController ctrl,
     bool isDark,
   ) {
@@ -941,6 +960,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               value: _selfHosted,
               onChanged: (v) => setState(() => _selfHosted = v),
             ),
+            if (state.snapshot.canBindSignalingServer && !state.mobileViewer)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(48, 4, 16, 10),
+                  child: ShadButton.outline(
+                    size: ShadButtonSize.sm,
+                    onPressed: () => _importBinding(ctrl),
+                    child: const Text('粘贴绑定地址'),
+                  ),
+                ),
+              ),
+            if (!_selfHosted && state.snapshot.local.selfHosted)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(48, 4, 16, 10),
+                  child: ShadButton(
+                    size: ShadButtonSize.sm,
+                    onPressed: () => _saveSelfHosted(ctrl),
+                    child: const Text('保存服务器设置'),
+                  ),
+                ),
+              ),
             if (_selfHosted)
               Padding(
                 padding: const EdgeInsets.fromLTRB(48, 12, 16, 14),

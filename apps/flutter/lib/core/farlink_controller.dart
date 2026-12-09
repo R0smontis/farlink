@@ -9,6 +9,7 @@ import 'package:window_manager/window_manager.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'native_bridge.dart';
+import 'signaling_binding.dart';
 
 enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites, settings }
 
@@ -846,6 +847,44 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _ffi?.openPermissionSettings(kind);
   }
 
+  /// First-use only. A guarded native operation rechecks eligibility at the
+  /// write boundary, including incoming sessions not in the Flutter snapshot.
+  Future<bool> bindSignalingServer(SignalingBinding endpoint) async {
+    final snapshot = state.snapshot;
+    final local = snapshot.local;
+    if (!snapshot.canBindSignalingServer || state.mobileViewer) {
+      emitToast('此客户端不支持快捷绑定，请使用手动设置', isError: true);
+      return false;
+    }
+    if (local.selfHosted &&
+        local.serverHost == endpoint.serverHost &&
+        local.serverPort == endpoint.port) {
+      emitToast('已绑定此服务器，无需重新连接');
+      return true;
+    }
+    if (local.serverHost.isNotEmpty || local.selfHosted) {
+      emitToast('已有服务器配置，快捷绑定不会覆盖它', isError: true);
+      return false;
+    }
+    if (snapshot.account.signedIn ||
+        snapshot.account.busy ||
+        snapshot.account.totpRequired) {
+      emitToast('请在账号操作结束并退出账号后绑定', isError: true);
+      return false;
+    }
+    if (snapshot.sessions.any((s) => !s.isFailed) ||
+        state.activeSession?.isFailed == false) {
+      emitToast('请在远控会话结束后绑定', isError: true);
+      return false;
+    }
+    return updateSettings({
+      'bind_signaling_server': {
+        'host': endpoint.serverHost,
+        'port': endpoint.port,
+      },
+    });
+  }
+
   Future<bool> updateSettings(Map<String, dynamic> patch) async {
     if (state.mobileViewer) {
       return _configureMobile(
@@ -855,7 +894,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     final rc = _ffi?.updateSettingsJson(jsonEncode(patch)) ?? -1;
     if (rc != 0) {
-      emitToast('无法保存设置', isError: true);
+      emitToast(
+        rc == -3 && patch.containsKey('bind_signaling_server')
+            ? '当前有会话、账号或已保存的服务器身份，无法快捷绑定'
+            : '无法保存设置',
+        isError: true,
+      );
       return false;
     }
     emitToast('设置已保存');

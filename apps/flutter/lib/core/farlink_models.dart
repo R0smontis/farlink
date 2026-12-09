@@ -535,6 +535,7 @@ class CoreSnapshot {
     this.abiVersion = 1,
     this.stateVersion = 0,
     this.coreLoaded = false,
+    this.canBindSignalingServer = false,
     this.coreError = '',
     this.local = const LocalDeviceState(),
     this.permissions = const PermissionState(),
@@ -547,6 +548,7 @@ class CoreSnapshot {
   final int abiVersion;
   final int stateVersion;
   final bool coreLoaded;
+  final bool canBindSignalingServer;
   final String coreError;
   final LocalDeviceState local;
   final PermissionState permissions;
@@ -608,6 +610,7 @@ class CoreSnapshot {
       abiVersion: (j['abi_version'] as num?)?.toInt() ?? 1,
       stateVersion: (j['state_version'] as num?)?.toInt() ?? 0,
       coreLoaded: true,
+      canBindSignalingServer: j['can_bind_signaling_server'] == true,
       local: LocalDeviceState.fromJson(
         j['local'] as Map<String, dynamic>? ?? const {},
       ),
