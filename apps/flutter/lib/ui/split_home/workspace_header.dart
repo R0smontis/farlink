@@ -246,11 +246,16 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       );
     }
 
+    if (state.section == HomeSection.settings) {
+      return const SizedBox.shrink();
+    }
+
     final title = switch (state.section) {
       HomeSection.allDevices => '全部设备',
       HomeSection.remoteAssist => '远程协助',
       HomeSection.favorites => '收藏设备',
       HomeSection.deviceDetail => '我的设备',
+      HomeSection.settings => '设置',
     };
     return Text(
       title,

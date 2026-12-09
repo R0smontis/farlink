@@ -18,6 +18,7 @@ import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'remote_key_code.dart';
 import 'session_network_panel.dart';
+import 'session_safety_popover.dart';
 import 'view_mode_toolbar.dart';
 import 'view_annotations.dart';
 
@@ -38,6 +39,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
   Rect? _menuAnchor;
+  Rect? _safetyAnchor;
   bool _menuFromBall = false;
   double _trafficLightCenter = 16;
   final _annotations = ViewAnnotations();
@@ -96,7 +98,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     _connectedClock.stop();
     _connectedClock.reset();
     _elapsed.value = Duration.zero;
-    if (connected && defaultTargetPlatform == TargetPlatform.windows) {
+    if (connected && !ref.read(farlinkControllerProvider).mobileViewer) {
       _connectedClock.start();
       _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
         _elapsed.value = _connectedClock.elapsed;
@@ -133,6 +135,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     final button = anchor.findRenderObject()! as RenderBox;
     ref.read(farlinkControllerProvider.notifier).releaseSessionInput();
     setState(() {
+      _safetyAnchor = null;
       _menuAnchor =
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
       _menuFromBall = fromBall;
@@ -141,6 +144,23 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
 
   void _closeControlCenter() {
     setState(() => _menuAnchor = null);
+    _focusNode.requestFocus();
+  }
+
+  void _openSafetyPopover(BuildContext anchor) {
+    final surface =
+        _surfaceKey.currentContext!.findRenderObject()! as RenderBox;
+    final button = anchor.findRenderObject()! as RenderBox;
+    ref.read(farlinkControllerProvider.notifier).releaseSessionInput();
+    setState(() {
+      _menuAnchor = null;
+      _safetyAnchor =
+          button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
+    });
+  }
+
+  void _closeSafetyPopover() {
+    setState(() => _safetyAnchor = null);
     _focusNode.requestFocus();
   }
 
@@ -280,18 +300,21 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
         }
       },
       onKeyEvent: (_, event) {
-        if (_menuAnchor != null &&
+        if ((_menuAnchor != null || _safetyAnchor != null) &&
             event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.escape) {
-          _closeControlCenter();
+          if (_menuAnchor != null) _closeControlCenter();
+          if (_safetyAnchor != null) _closeSafetyPopover();
           return KeyEventResult.handled;
         }
         if (_menuAnchor == null &&
+            _safetyAnchor == null &&
             _handleLocalShortcut(event, ctrl, state, session) ==
                 KeyEventResult.handled) {
           return KeyEventResult.handled;
         }
         if (_menuAnchor != null ||
+            _safetyAnchor != null ||
             session.watchOnly ||
             session.viewOnlyLocked) {
           return KeyEventResult.ignored;
@@ -394,6 +417,31 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                             traversal: session.traversal,
                             onOpenNetwork: ctrl.toggleStatsOverlay,
                             displayNumber: session.selectedDisplay + 1,
+                            virtualScreenActive: session.virtualScreenActive,
+                            safetyProtected:
+                                session.privacyActive &&
+                                session.hostMute &&
+                                session.autoLockScreen,
+                            microphoneEnabled: session.microphoneEnabled,
+                            onOpenSafety: _openSafetyPopover,
+                            onAddVirtualScreen: () {
+                              final next = !session.virtualScreenActive;
+                              ctrl.updateSessionUiStub(
+                                virtualScreenActive: next,
+                              );
+                              ctrl.emitToast(
+                                next
+                                    ? '已创建虚拟屏（UI 预览，后端待接入）'
+                                    : '已关闭虚拟屏预览',
+                              );
+                            },
+                            onToggleMicrophone: () {
+                              final next = !session.microphoneEnabled;
+                              ctrl.updateSessionUiStub(microphoneEnabled: next);
+                              ctrl.emitToast(
+                                next ? '已开启麦克风（UI 预览，后端待接入）' : '已关闭麦克风',
+                              );
+                            },
                             onSwitchDisplay:
                                 session.displayCount > 1 && session.isConnected
                                 ? () => ctrl.selectSessionDisplay(
@@ -487,6 +535,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                           color: tokens.textPrimary,
                         ),
                       ),
+                    ),
+                  ),
+                if (_safetyAnchor case final anchor?)
+                  Positioned.fill(
+                    child: SessionSafetyPopover(
+                      anchor: anchor,
+                      onClose: _closeSafetyPopover,
                     ),
                   ),
                 if (_menuAnchor case final anchor?)
@@ -834,6 +889,12 @@ class _SessionTopBar extends StatelessWidget {
     required this.onOpenMenu,
     required this.onOpenNetwork,
     required this.displayNumber,
+    required this.virtualScreenActive,
+    required this.safetyProtected,
+    required this.microphoneEnabled,
+    required this.onOpenSafety,
+    required this.onAddVirtualScreen,
+    required this.onToggleMicrophone,
     required this.onSwitchDisplay,
     required this.windowsTitleBar,
     required this.duration,
@@ -856,6 +917,12 @@ class _SessionTopBar extends StatelessWidget {
   final void Function(BuildContext) onOpenMenu;
   final VoidCallback onOpenNetwork;
   final int displayNumber;
+  final bool virtualScreenActive;
+  final bool safetyProtected;
+  final bool microphoneEnabled;
+  final void Function(BuildContext) onOpenSafety;
+  final VoidCallback onAddVirtualScreen;
+  final VoidCallback onToggleMicrophone;
   final VoidCallback? onSwitchDisplay;
   final bool windowsTitleBar;
   final ValueListenable<Duration> duration;
@@ -897,25 +964,90 @@ class _SessionTopBar extends StatelessWidget {
                 ? DragToMoveArea(child: _title(tokens))
                 : _title(tokens),
           ),
-          const SizedBox(width: 8),
-          if (windowsTitleBar)
-            ShadButton.ghost(
-              size: ShadButtonSize.sm,
+          if (!mobile) ...[
+            const SizedBox(width: 6),
+            Builder(
+              builder: (btnCtx) => Semantics(
+                label: '安全状态',
+                button: true,
+                child: ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  width: 24,
+                  height: 24,
+                  padding: EdgeInsets.zero,
+                  onPressed: () => onOpenSafety(btnCtx),
+                  child: Icon(
+                    safetyProtected
+                        ? LucideIcons.shieldCheck
+                        : LucideIcons.shieldAlert,
+                    size: 14,
+                    color: safetyProtected
+                        ? tokens.onlineGreen
+                        : tokens.warning,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Container(
               height: 26,
               padding: const EdgeInsets.symmetric(horizontal: 6),
-              onPressed: onSwitchDisplay,
+              decoration: BoxDecoration(
+                color: tokens.cardBg,
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: tokens.border),
+              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(LucideIcons.monitor, size: 13),
-                  const SizedBox(width: 5),
-                  Text(
-                    '显示屏 $displayNumber',
-                    style: TextStyle(color: tokens.textPrimary, fontSize: 12),
+                  ShadButton.ghost(
+                    size: ShadButtonSize.sm,
+                    height: 22,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    onPressed: onSwitchDisplay,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          virtualScreenActive
+                              ? LucideIcons.sparkles
+                              : LucideIcons.monitor,
+                          size: 13,
+                          color: virtualScreenActive
+                              ? tokens.brandBlue
+                              : tokens.textPrimary,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          virtualScreenActive
+                              ? '超级屏'
+                              : '显示屏 $displayNumber',
+                          style: TextStyle(
+                            color: tokens.textPrimary,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
             ),
+            const SizedBox(width: 2),
+            ShadButton.ghost(
+              size: ShadButtonSize.sm,
+              width: 24,
+              height: 24,
+              padding: EdgeInsets.zero,
+              onPressed: onAddVirtualScreen,
+              child: Icon(
+                LucideIcons.plus,
+                size: 14,
+                color: tokens.textSecondary,
+              ),
+            ),
+          ],
+          const SizedBox(width: 6),
           ShadButton.ghost(
             size: ShadButtonSize.sm,
             height: mobile ? 48 : 24,
@@ -931,7 +1063,8 @@ class _SessionTopBar extends StatelessWidget {
               }, style: const TextStyle(fontSize: 10)),
             ),
           ),
-          if (windowsTitleBar)
+          if (!mobile) ...[
+            const SizedBox(width: 6),
             ValueListenableBuilder<Duration>(
               valueListenable: duration,
               builder: (_, value, _) {
@@ -951,6 +1084,7 @@ class _SessionTopBar extends StatelessWidget {
                 );
               },
             ),
+          ],
           Expanded(
             child: windowsTitleBar
                 ? const DragToMoveArea(child: SizedBox.expand())
@@ -980,6 +1114,25 @@ class _SessionTopBar extends StatelessWidget {
                 padding: EdgeInsets.zero,
                 onPressed: onSendText,
                 child: const Icon(LucideIcons.keyboard, size: 16),
+              ),
+            ),
+          if (!mobile)
+            Semantics(
+              label: microphoneEnabled ? '关闭麦克风' : '开启麦克风',
+              button: true,
+              child: ShadButton.ghost(
+                size: ShadButtonSize.sm,
+                width: 26,
+                height: 26,
+                padding: EdgeInsets.zero,
+                onPressed: onToggleMicrophone,
+                child: Icon(
+                  microphoneEnabled ? LucideIcons.mic : LucideIcons.micOff,
+                  size: 14,
+                  color: microphoneEnabled
+                      ? tokens.brandBlue
+                      : tokens.textSecondary,
+                ),
               ),
             ),
           if (showMenuButton)

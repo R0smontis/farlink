@@ -6,7 +6,9 @@ import 'package:farlink_app/ui/dialogs/connect_dialogs.dart';
 import 'package:farlink_app/ui/dialogs/connect_error_dialog.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:farlink_app/ui/session/remote_key_code.dart';
+import 'package:farlink_app/ui/session/session_safety_popover.dart';
 import 'package:farlink_app/ui/session/view_annotations.dart';
+import 'package:farlink_app/ui/split_home/settings_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
@@ -288,31 +290,104 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
       expect(find.text('原画'), findsOneWidget);
+      expect(find.text('真彩'), findsOneWidget);
+      expect(find.text('HDR'), findsOneWidget);
+      expect(find.text('使用安全中转连接'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       final main = tester.getRect(find.text('画质'));
       final flyout = tester.getRect(find.text('高清'));
       expect(flyout.right < main.left || flyout.left > main.right, isTrue);
-      expect(tester.getRect(find.text('真彩模式 4:4:4')).bottom, lessThan(680));
+      expect(tester.getRect(find.text('真彩')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
       expect(ctrl.state.activeSession?.qualityPreset, 2);
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+
+      // Level 3 custom bitrate flyout + 0-500 Mbps dialog
+      await tester.tap(find.text('自定义'));
       await tester.pumpAndSettle();
-      expect(find.byType(ControlCenterMenu), findsNothing);
-      await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('画质'));
-      await tester.pumpAndSettle();
+      expect(find.text('启用自定义码率'), findsOneWidget);
       await tester.tap(find.text('输入码率上限'));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(EditableText), '121');
+      await tester.enterText(find.byType(EditableText), '501');
       await tester.tap(find.text('应用'));
       await tester.pumpAndSettle();
-      expect(find.text('请输入 0–120 的整数（0 为自动）'), findsOneWidget);
+      expect(find.text('请输入 0–500 的整数（0 为自动）'), findsOneWidget);
       await tester.enterText(find.byType(EditableText), '37');
       await tester.tap(find.text('应用'));
       await tester.pumpAndSettle();
       expect(ctrl.state.activeSession?.bitrateCapBps, 37000000);
+
+      // Re-open Control Center: verify Tools omits WoW & Display has Virtual Screen
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工具'));
+      await tester.pumpAndSettle();
+      expect(find.text('游戏排队提醒工具'), findsNothing);
+      expect(find.text('文件传输'), findsOneWidget);
+      expect(find.text('端口映射'), findsOneWidget);
+      expect(find.text('启用观看模式'), findsOneWidget);
+      expect(find.text('显示工具栏'), findsOneWidget);
+
+      await tester.tap(find.text('显示屏 1 (2560×1440)'));
+      await tester.pumpAndSettle();
+      expect(find.text('切换使用超级屏'), findsOneWidget);
+      expect(find.text('创建虚拟屏幕'), findsOneWidget);
+      expect(find.text('缩放 100%（推荐）'), findsOneWidget);
+      await tester.tap(find.text('其他分辨率'));
+      await tester.pumpAndSettle();
+      expect(find.text('1920×1080'), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(ControlCenterMenu), findsNothing);
+
+      // Top bar security shield opens Safety Status popover
+      await tester.tap(find.byIcon(LucideIcons.shieldAlert));
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionSafetyPopover), findsOneWidget);
+      expect(find.text('安全状态'), findsOneWidget);
+      expect(find.text('防窥模式'), findsOneWidget);
+      expect(find.text('被控静音'), findsOneWidget);
+      expect(find.text('自动锁屏'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Sidebar bottom opens unified Windows-style Settings page with 4 tabs',
+    (tester) async {
+      tester.view.physicalSize = const Size(1120, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _TestFarlinkController(_sampleHomeState());
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsPage), findsOneWidget);
+      expect(find.text('开机自动启动'), findsOneWidget);
+      expect(find.text('传输文件存储路径'), findsOneWidget);
+
+      await tester.tap(find.text('安全'));
+      await tester.pumpAndSettle();
+      expect(find.text('允许同账号控制本设备'), findsOneWidget);
+      expect(find.text('客户端锁定'), findsOneWidget);
+
+      await tester.tap(find.text('键盘'));
+      await tester.pumpAndSettle();
+      expect(find.text('仅控制端响应的快捷键'), findsOneWidget);
+      expect(find.text('功能快捷键'), findsOneWidget);
+
+      await tester.tap(find.text('网络'));
+      await tester.pumpAndSettle();
+      expect(find.text('代理设置'), findsOneWidget);
+      expect(find.text('使用自建信令服务器'), findsOneWidget);
     },
   );
 

@@ -304,6 +304,16 @@ class RemoteSessionState {
     this.useMacShortcuts = true,
     this.secureRelayOnce = false,
     this.autoLockScreen = false,
+    this.resolutionMode = 0,
+    this.selectedResolution = '',
+    this.displayScalePercent = 100,
+    this.virtualScreenActive = false,
+    this.hdrEnabled = false,
+    this.autoUnlockHost = false,
+    this.twoFactorUnlock = false,
+    this.restoreHostAudioOnExit = true,
+    this.sendSystemShortcuts = true,
+    this.microphoneEnabled = false,
   });
 
   final String remoteId;
@@ -343,6 +353,17 @@ class RemoteSessionState {
   final bool useMacShortcuts;
   final bool secureRelayOnce;
   final bool autoLockScreen;
+  // UI-only / pending backend integration fields
+  final int resolutionMode;
+  final String selectedResolution;
+  final int displayScalePercent;
+  final bool virtualScreenActive;
+  final bool hdrEnabled;
+  final bool autoUnlockHost;
+  final bool twoFactorUnlock;
+  final bool restoreHostAudioOnExit;
+  final bool sendSystemShortcuts;
+  final bool microphoneEnabled;
 
   bool get isConnected => status == 'connected';
   bool get isConnecting => status == 'connecting';
@@ -379,6 +400,16 @@ class RemoteSessionState {
     bool? useMacShortcuts,
     bool? secureRelayOnce,
     bool? autoLockScreen,
+    int? resolutionMode,
+    String? selectedResolution,
+    int? displayScalePercent,
+    bool? virtualScreenActive,
+    bool? hdrEnabled,
+    bool? autoUnlockHost,
+    bool? twoFactorUnlock,
+    bool? restoreHostAudioOnExit,
+    bool? sendSystemShortcuts,
+    bool? microphoneEnabled,
   }) {
     return RemoteSessionState(
       remoteId: remoteId,
@@ -418,6 +449,17 @@ class RemoteSessionState {
       useMacShortcuts: useMacShortcuts ?? this.useMacShortcuts,
       secureRelayOnce: secureRelayOnce ?? this.secureRelayOnce,
       autoLockScreen: autoLockScreen ?? this.autoLockScreen,
+      resolutionMode: resolutionMode ?? this.resolutionMode,
+      selectedResolution: selectedResolution ?? this.selectedResolution,
+      displayScalePercent: displayScalePercent ?? this.displayScalePercent,
+      virtualScreenActive: virtualScreenActive ?? this.virtualScreenActive,
+      hdrEnabled: hdrEnabled ?? this.hdrEnabled,
+      autoUnlockHost: autoUnlockHost ?? this.autoUnlockHost,
+      twoFactorUnlock: twoFactorUnlock ?? this.twoFactorUnlock,
+      restoreHostAudioOnExit:
+          restoreHostAudioOnExit ?? this.restoreHostAudioOnExit,
+      sendSystemShortcuts: sendSystemShortcuts ?? this.sendSystemShortcuts,
+      microphoneEnabled: microphoneEnabled ?? this.microphoneEnabled,
     );
   }
 

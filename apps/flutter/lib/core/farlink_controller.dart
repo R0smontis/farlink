@@ -10,7 +10,7 @@ import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'native_bridge.dart';
 
-enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites }
+enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites, settings }
 
 enum FarlinkThemeMode { system, light, dark }
 
@@ -50,6 +50,7 @@ class FarlinkAppState {
   const FarlinkAppState({
     this.snapshot = const CoreSnapshot(),
     this.section = HomeSection.deviceDetail,
+    this.settingsTab = 0,
     this.selectedDeviceId,
     this.myDevicesExpanded = true,
     this.remoteAssistExpanded = true,
@@ -71,6 +72,7 @@ class FarlinkAppState {
 
   final CoreSnapshot snapshot;
   final HomeSection section;
+  final int settingsTab;
   final String? selectedDeviceId;
   final bool myDevicesExpanded;
   final bool remoteAssistExpanded;
@@ -115,6 +117,16 @@ class FarlinkAppState {
           useMacShortcuts: ov.useMacShortcuts,
           secureRelayOnce: ov.secureRelayOnce,
           autoLockScreen: ov.autoLockScreen,
+          resolutionMode: ov.resolutionMode,
+          selectedResolution: ov.selectedResolution,
+          displayScalePercent: ov.displayScalePercent,
+          virtualScreenActive: ov.virtualScreenActive,
+          hdrEnabled: ov.hdrEnabled,
+          autoUnlockHost: ov.autoUnlockHost,
+          twoFactorUnlock: ov.twoFactorUnlock,
+          restoreHostAudioOnExit: ov.restoreHostAudioOnExit,
+          sendSystemShortcuts: ov.sendSystemShortcuts,
+          microphoneEnabled: ov.microphoneEnabled,
         );
       }
     }
@@ -124,6 +136,7 @@ class FarlinkAppState {
   FarlinkAppState copyWith({
     CoreSnapshot? snapshot,
     HomeSection? section,
+    int? settingsTab,
     String? selectedDeviceId,
     bool? myDevicesExpanded,
     bool? remoteAssistExpanded,
@@ -148,6 +161,7 @@ class FarlinkAppState {
     return FarlinkAppState(
       snapshot: snapshot ?? this.snapshot,
       section: section ?? this.section,
+      settingsTab: settingsTab ?? this.settingsTab,
       selectedDeviceId: selectedDeviceId ?? this.selectedDeviceId,
       myDevicesExpanded: myDevicesExpanded ?? this.myDevicesExpanded,
       remoteAssistExpanded: remoteAssistExpanded ?? this.remoteAssistExpanded,
@@ -456,6 +470,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void selectSection(HomeSection section) {
     _userNavigated = true;
     state = state.copyWith(section: section);
+  }
+
+  void openSettings({int tab = 0}) {
+    _userNavigated = true;
+    state = state.copyWith(section: HomeSection.settings, settingsTab: tab);
+  }
+
+  void setSettingsTab(int tab) {
+    state = state.copyWith(settingsTab: tab);
   }
 
   void toggleMyDevicesExpanded() {
@@ -1026,7 +1049,70 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       return;
     }
     final result = _ffi?.sessionSetPrivacy(s.remoteId, enabled);
-    if (result != null && result != 0) emitToast('无法切换被控端防窥模式', isError: true);
+    if (result != null && result != 0) {
+      emitToast('无法切换被控端防窥模式', isError: true);
+      return;
+    }
+    if (_ffi == null) {
+      _updateSessionOverride(
+        s.remoteId,
+        (cur) => cur.copyWith(privacyActive: enabled),
+      );
+    }
+  }
+
+  // TODO(backend): Wire auto-lock screen on disconnect to core session policy.
+  void setAutoLockScreen(bool enabled) {
+    final s = state.activeSession;
+    if (s == null) return;
+    _updateSessionOverride(
+      s.remoteId,
+      (cur) => cur.copyWith(autoLockScreen: enabled),
+    );
+  }
+
+  // TODO(backend): Wire one-time secure relay fallback to MiniRTC transport.
+  void setSecureRelayOnce(bool enabled) {
+    final s = state.activeSession;
+    if (s == null) return;
+    _updateSessionOverride(
+      s.remoteId,
+      (cur) => cur.copyWith(secureRelayOnce: enabled),
+    );
+    emitToast(enabled ? '已开启安全中转连接（仅本次远控生效）' : '已关闭安全中转连接');
+  }
+
+  // TODO(backend): Wire virtual screen, resolution/scale, HDR, auto-unlock,
+  // 2FA, shortcut pass-through, and microphone to core/native channels.
+  void updateSessionUiStub({
+    int? resolutionMode,
+    String? selectedResolution,
+    int? displayScalePercent,
+    bool? virtualScreenActive,
+    bool? hdrEnabled,
+    bool? autoUnlockHost,
+    bool? twoFactorUnlock,
+    bool? restoreHostAudioOnExit,
+    bool? sendSystemShortcuts,
+    bool? microphoneEnabled,
+  }) {
+    final s = state.activeSession;
+    if (s == null) return;
+    _updateSessionOverride(
+      s.remoteId,
+      (cur) => cur.copyWith(
+        resolutionMode: resolutionMode,
+        selectedResolution: selectedResolution,
+        displayScalePercent: displayScalePercent,
+        virtualScreenActive: virtualScreenActive,
+        hdrEnabled: hdrEnabled,
+        autoUnlockHost: autoUnlockHost,
+        twoFactorUnlock: twoFactorUnlock,
+        restoreHostAudioOnExit: restoreHostAudioOnExit,
+        sendSystemShortcuts: sendSystemShortcuts,
+        microphoneEnabled: microphoneEnabled,
+      ),
+    );
   }
 
   void toggleStatsOverlay() {

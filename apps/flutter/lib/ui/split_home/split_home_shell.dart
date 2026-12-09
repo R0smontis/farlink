@@ -15,6 +15,7 @@ import 'all_devices_page.dart';
 import 'device_home_page.dart';
 import 'favorites_page.dart';
 import 'remote_assist_page.dart';
+import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 import 'workspace_header.dart';
 
@@ -356,10 +357,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
   }
 
   void _openSettingsDialog({int initialTab = 0}) {
-    showShadDialog<void>(
-      context: context,
-      builder: (_) => SettingsDialog(initialTab: initialTab),
-    );
+    ref.read(farlinkControllerProvider.notifier).openSettings(tab: initialTab);
   }
 
   void _maybeShowErrorDialog(ConnectErrorReport? error) {
@@ -453,6 +451,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
           onShowDeviceInfo: (d) => _showDeviceInfoDialog(d, false),
         );
+      case HomeSection.settings:
+        body = SettingsPage(initialTab: state.settingsTab);
     }
 
     final workspace = Expanded(

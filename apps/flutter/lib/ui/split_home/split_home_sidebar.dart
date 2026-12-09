@@ -105,19 +105,12 @@ class SplitHomeSidebar extends ConsumerWidget {
               ],
             ),
           ),
-          // Windows/Linux places Settings cleanly at sidebar bottom (`12-win-home.png`);
-          // macOS keeps the bottom clean whitespace (`01-home.png`).
-          if (!Platform.isMacOS)
+          // Unified Windows-style sidebar-bottom Settings entry across desktop platforms (`13-win-settings-general.png`).
+          if (!state.mobileViewer)
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
-              child: _SidebarNavRow(
-                leading: Icon(
-                  LucideIcons.settings,
-                  size: 16,
-                  color: tokens.textSecondary,
-                ),
-                label: '设置',
-                selected: false,
+              child: _SidebarSettingsRow(
+                selected: state.section == HomeSection.settings,
                 onTap: onOpenSettings,
               ),
             ),
@@ -344,6 +337,84 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarSettingsRow extends StatefulWidget {
+  const _SidebarSettingsRow({
+    required this.selected,
+    required this.onTap,
+  });
+
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarSettingsRow> createState() => _SidebarSettingsRowState();
+}
+
+class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 90),
+          height: 36,
+          padding: const EdgeInsets.only(left: 4, right: 10),
+          decoration: BoxDecoration(
+            color: widget.selected
+                ? tokens.sidebarSelectedBg
+                : _hovered
+                ? tokens.sidebarHoverBg
+                : const Color(0x00000000),
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 3,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: widget.selected
+                      ? tokens.brandBlue
+                      : const Color(0x00000000),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 9),
+              Icon(
+                LucideIcons.settings,
+                size: 16,
+                color: widget.selected
+                    ? tokens.textPrimary
+                    : tokens.textSecondary,
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  '设置',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight:
+                        widget.selected ? FontWeight.w500 : FontWeight.w400,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
