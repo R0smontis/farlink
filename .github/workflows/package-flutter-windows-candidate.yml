@@ -44,11 +44,11 @@ jobs:
       - name: Build Slint-free core and Flutter app
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=n --USE_CUDA=n
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
           xmake b -y farlink_core
           Push-Location apps/flutter
           try {
-            flutter pub get
+            flutter pub get --enforce-lockfile
             flutter build windows --release --no-pub
           } finally { Pop-Location }
       - name: Check and package the candidate bundle
@@ -63,8 +63,8 @@ jobs:
           $archive = Join-Path $output.FullName 'farlink-flutter-windows-x64-candidate.zip'
           Compress-Archive -Path "$app/*" -DestinationPath $archive
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -Encoding utf8NoBOM "$output/SHA256SUMS"
-          $env:GITHUB_SHA | Set-Content -Encoding utf8NoBOM "$output/SOURCE_COMMIT"
+          [IO.File]::WriteAllText("$output/SHA256SUMS", "$hash  $([IO.Path]::GetFileName($archive))`n")
+          [IO.File]::WriteAllText("$output/SOURCE_COMMIT", "$env:GITHUB_SHA`n")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: farlink-flutter-windows-x64-candidate
