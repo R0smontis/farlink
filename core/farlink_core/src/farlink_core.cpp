@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <set>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "common/filesystem_utf8.h"
 #include "config_center.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
@@ -327,13 +329,19 @@ class FarlinkCoreEngine : public GuiRuntime {
     HandlePendingRejoins();
     HandlePendingPresenceProbe();
     HandlePresenceProbeTimeout();
+    HandleDisplayResolutionChanges();
     HandlePrivacy();
     HandleCursorModes();
     devices_.UpdateInteractions();
     PollPortForward();
+    transfers_.Poll();
     TickPairedContacts();
     if (!controlled_remote_id_.empty()) keyboard_.SendHeartbeat(false);
     HandleSessionCleanup();
+    std::erase_if(file_transfer_grants_, [](const auto& entry) {
+      const auto session = entry.second.session.lock();
+      return !session || session->closing_;
+    });
     if (!dismissed_sessions_.empty()) {
       std::unique_lock lock(remote_sessions_mutex_);
       std::erase_if(dismissed_sessions_, [&](const auto& id) {
@@ -640,6 +648,204 @@ class FarlinkCoreEngine : public GuiRuntime {
     return 0;
   }
 
+  std::string SessionTool(const std::string& remote_id, const std::string& request) {
+    using Json = nlohmann::json;
+    const auto reply = [](bool ok, const std::string& error = {}) {
+      return Json{{"ok", ok}, {"error", error}}.dump();
+    };
+    if (request.size() > 4096) return reply(false, "invalid_request");
+    const auto command = Json::parse(request, nullptr, false);
+    if (!command.is_object() || !command.contains("op") || !command["op"].is_string())
+      return reply(false, "invalid_request");
+    const auto& op = command["op"].get_ref<const std::string&>();
+    const auto integer = [&](const char* key, int max) {
+      const auto value = command.find(key);
+      if (value == command.end() || !value->is_number_integer() || *value < 1 || *value > max)
+        return 0;
+      return value->get<int>();
+    };
+    auto session = FindRemoteSession(remote_id);
+    if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "ports") {
+      const auto snapshot = PortForwardSnapshot(remote_id);
+      Json rules = Json::array();
+      for (const auto& rule : snapshot.engine.rules)
+        rules.push_back({{"local_port", rule.local_port}, {"remote_port", rule.remote_port}});
+      return Json{{"ok", true}, {"admitted", PortForwardClientActive(remote_id)},
+          {"rules", std::move(rules)}, {"active_connections", snapshot.engine.open_streams},
+          {"error", snapshot.engine.last_error}}.dump();
+    }
+    if (op == "add_port" || op == "remove_port") {
+      const auto local = integer("local_port", 65535);
+      if (!local) return reply(false, "invalid_port");
+      if (op == "remove_port")
+        return RemovePortForwardRule(remote_id, local, true)
+            ? reply(true) : reply(false, "port_rule_not_found");
+      const auto remote = integer("remote_port", 65535);
+      if (!remote) return reply(false, "invalid_port");
+      std::string error;
+      return reply(AddPortForwardRule(remote_id, local, remote, true, &error), error);
+    }
+    if (op == "lock_windows") {
+      if (session->remote_platform_atomic_.load() != HostPlatform::Windows)
+        return reply(false, "unsupported");
+      RemoteAction action{};
+      action.type = ControlType::service_command;
+      action.c.flag = ServiceCommandFlag::lock_workstation;
+      return SendSessionAction(*session, action) == 0 ? reply(true) : reply(false, "send_failed");
+    }
+    if (op != "display_modes" && op != "set_display_mode")
+      return reply(false, "unsupported");
+    RemoteAction action{};
+    action.type = ControlType::display_resolution;
+    {
+      std::lock_guard lock(session->display_resolution_mutex_);
+      auto& resolution = session->display_resolution_;
+      resolution.Expire(SDL_GetTicks());
+      const auto display = std::find_if(resolution.displays.begin(), resolution.displays.end(),
+          [&](const auto& current) { return current.display_id == session->selected_display_; });
+      if (display == resolution.displays.end()) return reply(false, "display_unavailable");
+      if (op == "display_modes") {
+        Json modes = Json::array();
+        for (const auto& mode : display->modes) modes.push_back({mode.width, mode.height});
+        return Json{{"ok", true}, {"modes", std::move(modes)},
+            {"current", {display->current.width, display->current.height}},
+            {"pending", resolution.pending}, {"failed", resolution.failed}}.dump();
+      }
+      const DisplayResolution target{integer("width", 32768), integer("height", 32768)};
+      const DisplayResolutionChange change{display->display_id, display->display_key, target};
+      if (resolution.pending) return reply(false, "display_busy");
+      if (!SupportsDisplayResolution(*display, change)) return reply(false, "invalid_display_mode");
+      if (display->current == target) return reply(true);
+      if (!resolution.Begin(change, SDL_GetTicks())) return reply(false, "invalid_display_mode");
+      action.resolution_change = resolution.requested;
+    }
+    if (SendSessionAction(*session, action) == 0) return reply(true);
+    std::lock_guard lock(session->display_resolution_mutex_);
+    auto& state = session->display_resolution_;
+    if (state.requested.request_id == action.resolution_change.request_id) {
+      state.pending = false;
+      state.failed = true;
+    }
+    return reply(false, "send_failed");
+  }
+
+  std::string FileTransferCommand(const std::string& remote_id,
+                                  const std::string& command_json) {
+    using Json = nlohmann::json;
+    const auto failure = [](const char* error) {
+      return Json{{"ok", false}, {"error", error}}.dump();
+    };
+    if (command_json.size() > 65536) return failure("invalid_request");
+    const auto command = Json::parse(command_json, nullptr, false);
+    if (!command.is_object() || !command.contains("op") ||
+        !command["op"].is_string()) return failure("invalid_request");
+    const auto op = command["op"].get<std::string>();
+    const auto session = FindRemoteSession(remote_id);
+    if (op == "poll") {
+      const bool authorized = FileTransferGranted(remote_id, session);
+      Json result{{"ok", true}, {"connected", InteractiveSessionReady(session)},
+                  {"authorized", authorized},
+                  {"browser_supported", transfers_.BrowserSupported(remote_id)},
+                  {"generation", transfers_.browser().Generation(remote_id)},
+                  {"tasks", Json::array()}, {"events", Json::array()}};
+      for (const auto& info : transfers_.BrowserTransfers(remote_id)) {
+        using Status = FileTransferState::FileTransferStatus;
+        const char* status = "failed";
+        switch (info.status) {
+          case Status::Queued: status = "queued"; break;
+          case Status::Sending: status = "sending"; break;
+          case Status::Receiving: status = "receiving"; break;
+          case Status::Completed: status = "completed"; break;
+          case Status::Failed: status = "failed"; break;
+          case Status::Cancelling: status = "cancelling"; break;
+          case Status::Cancelled: status = "cancelled"; break;
+        }
+        result["tasks"].push_back({{"id", info.file_id}, {"name", info.file_name},
+            {"size", info.file_size}, {"transferred", info.sent_bytes},
+            {"rate_bps", info.rate_bps}, {"receiving", info.receiving},
+            {"status", status}});
+      }
+      if (authorized) {
+        for (auto& event : transfers_.browser().TakeEvents(remote_id))
+          result["events"].push_back({{"id", event.id}, {"result", std::move(event.result)}});
+      }
+      return result.dump(-1, ' ', false, Json::error_handler_t::replace);
+    }
+    if (!InteractiveSessionReady(session)) return failure("session_not_allowed");
+    if (op == "open") {
+      if (!transfers_.OpenBrowser(remote_id)) return failure("session_not_allowed");
+      std::shared_lock lock(remote_sessions_mutex_);
+      file_transfer_grants_[remote_id] = {session, session->peer_events_,
+          transfers_.browser().Generation(remote_id)};
+      return Json{{"ok", true}}.dump();
+    }
+    if (!FileTransferGranted(remote_id, session)) return failure("consent_required");
+    const auto text = [&](const char* key) {
+      const auto found = command.find(key);
+      return found != command.end() && found->is_string() &&
+          found->get_ref<const std::string&>().size() <= 4096 &&
+          found->get_ref<const std::string&>().find('\0') == std::string::npos;
+    };
+    if (op == "list") {
+      if (!text("path") || !command.contains("local") ||
+          !command["local"].is_boolean()) return failure("invalid_request");
+      const bool local = command["local"].get<bool>();
+      if (!local && !transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
+      const auto id = transfers_.browser().List(remote_id, command["path"].get<std::string>(), local);
+      return Json{{"ok", true}, {"id", id}}.dump();
+    }
+    if (op == "cancel_list" || op == "cancel") {
+      const auto id = command.find("id");
+      if (id == command.end() || !id->is_number_unsigned() ||
+          id->get<uint64_t>() == 0 || id->get<uint64_t>() > UINT32_MAX)
+        return failure("invalid_request");
+      const auto file_id = id->get<uint32_t>();
+      if (op == "cancel_list") {
+        transfers_.browser().CancelList(remote_id, file_id);
+      } else {
+        const auto tasks = transfers_.BrowserTransfers(remote_id);
+        const auto task = std::find_if(tasks.begin(), tasks.end(),
+            [file_id](const auto& info) { return info.file_id == file_id; });
+        if (task == tasks.end()) return failure("already_finished");
+        using Status = FileTransferState::FileTransferStatus;
+        if (task->status != Status::Queued && task->status != Status::Sending &&
+            task->status != Status::Receiving) return failure("already_finished");
+        if (task->receiving && !transfers_.BrowserSupported(remote_id))
+          return failure("receive_cancel_unsupported");
+        transfers_.CancelBrowserTransfer(remote_id, file_id);
+      }
+      return Json{{"ok", true}}.dump();
+    }
+    if (op == "send") {
+      if (!text("path")) return failure("invalid_request");
+      return transfers_.ProcessSelectedFile(command["path"].get<std::string>(),
+          session, session->file_label_, remote_id)
+          ? Json{{"ok", true}}.dump() : failure("file_unreadable");
+    }
+    if (op == "copy") {
+      if (!transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
+      if (!text("destination") || command["destination"].get_ref<const std::string&>().empty() ||
+          !command.contains("paths") || !command["paths"].is_array() ||
+          command["paths"].empty() || command["paths"].size() > 256 ||
+          !command.contains("download") || !command["download"].is_boolean())
+        return failure("invalid_request");
+      std::vector<std::string> paths;
+      paths.reserve(command["paths"].size());
+      for (const auto& path : command["paths"]) {
+        if (!path.is_string()) return failure("invalid_request");
+        const auto& value = path.get_ref<const std::string&>();
+        if (value.empty() || value.size() > 4096 || value.find('\0') != std::string::npos)
+          return failure("invalid_request");
+        paths.push_back(value);
+      }
+      transfers_.browser().Copy(remote_id, paths,
+          command["destination"].get<std::string>(), command["download"].get<bool>());
+      return Json{{"ok", true}}.dump();
+    }
+    return failure("unsupported");
+  }
+
   void SendMouse(const std::string& remote_id, int action_flag,
                  float norm_x, float norm_y, float dx, float dy,
                  float wheel_y) {
@@ -705,19 +911,25 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (j.contains("save_remote_previews") &&
         j["save_remote_previews"].is_boolean()) {
       const bool v = j["save_remote_previews"].get<bool>();
-      config_center_->SetSaveRemotePreviews(v);
+      if (config_center_->SetSaveRemotePreviews(v) != 0) return -1;
       if (thumbnail_) thumbnail_->SetSavePreviews(v);
     }
     if (j.contains("privacy_on_connect") &&
         j["privacy_on_connect"].is_boolean()) {
-      config_center_->SetPrivacyScreen(
-          j["privacy_on_connect"].get<bool>());
+      if (config_center_->SetPrivacyScreen(j["privacy_on_connect"].get<bool>()) != 0) return -1;
       SyncPrivacyScreenSettings();
     }
     if (j.contains("trusted_devices_only") &&
         j["trusted_devices_only"].is_boolean()) {
-      config_center_->SetTrustedDevicesOnly(
-          j["trusted_devices_only"].get<bool>());
+      if (config_center_->SetTrustedDevicesOnly(j["trusted_devices_only"].get<bool>()) != 0) return -1;
+    }
+    if (const auto path = j.find("file_transfer_save_path"); path != j.end()) {
+      if (!path->is_string()) return -2;
+      const auto& value = path->get_ref<const std::string&>();
+      std::error_code ec;
+      if (!value.empty() && !std::filesystem::is_directory(PathFromUtf8(value), ec))
+        return -2;
+      if (config_center_->SetFileTransferSavePath(value) != 0) return -1;
     }
     BumpVersion();
     return 0;
@@ -753,6 +965,9 @@ class FarlinkCoreEngine : public GuiRuntime {
         config_center_ ? config_center_->GetSignalServerPort() : 0;
     local["trusted_devices_only"] =
         config_center_ ? config_center_->IsTrustedDevicesOnly() : false;
+    local["save_remote_previews"] = config_center_ && config_center_->IsSaveRemotePreviews();
+    local["privacy_on_connect"] = config_center_ && config_center_->IsEnablePrivacyScreen();
+    local["file_transfer_save_path"] = config_center_ ? config_center_->GetFileTransferSavePath() : "";
     local["lan_available"] = LanAvailable();
     local["lan_listening"] = LanAvailable() ? lan_->listening() : false;
     local["lan_address"] =
@@ -882,6 +1097,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         }
         sj["status"] = ConnectionStatusName(s->connection_status_.load());
         sj["traversal"] = TraversalModeName(s->traversal_mode_.load());
+        if (s->net_traffic_stats_.HasRecentReport()) {
+          const auto stats = s->net_traffic_stats_.Load();
+          sj["rtt_ms"] = stats.rtt_ms;
+          sj["video_bitrate_bps"] = stats.video_inbound_stats.bitrate;
+          sj["video_loss"] = stats.video_inbound_stats.loss_rate;
+          sj["encrypted"] = stats.srtp_active;
+        }
         const auto received = s->received_video_stats_.Get();
         sj["width"] = received.width;
         sj["height"] = received.height;
@@ -927,6 +1149,26 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
  private:
+  bool InteractiveSessionReady(const std::shared_ptr<RemoteSession>& session) {
+    if (!started_ || unattended_host_ || !session) return false;
+    std::shared_lock lock(remote_sessions_mutex_);
+    return !session->closing_ && session->connection_established_ &&
+        session->connection_status_ == MiniRtcConnectionConnected &&
+        !session->watch_only_ && !session->view_only_locked_ &&
+        session->peer_ && session->peer_events_ && session->peer_events_->IsActive() &&
+        session->peer_events_->DataAllowed();
+  }
+
+  bool FileTransferGranted(const std::string& remote_id,
+                           const std::shared_ptr<RemoteSession>& session) {
+    if (!InteractiveSessionReady(session)) return false;
+    const auto grant = file_transfer_grants_.find(remote_id);
+    if (grant == file_transfer_grants_.end() || grant->second.session.lock() != session ||
+        grant->second.generation != transfers_.browser().Generation(remote_id)) return false;
+    std::shared_lock lock(remote_sessions_mutex_);
+    return grant->second.peer.lock() == session->peer_events_;
+  }
+
   void BumpVersion() {
     state_version_.fetch_add(1, std::memory_order_release);
   }
@@ -1022,6 +1264,12 @@ class FarlinkCoreEngine : public GuiRuntime {
   bool signal_rebuild_pending_ = false;
   std::unordered_map<std::string, bool> cloud_watch_requests_;
   std::set<std::string> dismissed_sessions_;
+  struct FileTransferGrant {
+    std::weak_ptr<RemoteSession> session;
+    std::weak_ptr<PeerEventHandler> peer;
+    uint64_t generation;
+  };
+  std::unordered_map<std::string, FileTransferGrant> file_transfer_grants_;
   std::atomic<uint64_t> state_version_{1};
   std::chrono::steady_clock::time_point last_bump_{};
 
@@ -1232,6 +1480,18 @@ int32_t farlink_core_session_set_privacy(FarlinkCore* core,
                                          int32_t enabled) {
   if (!core || !core->engine || !remote_id) return -1;
   return core->engine->SessionSetPrivacy(remote_id, enabled != 0);
+}
+
+char* farlink_core_files_command_json(FarlinkCore* core, const char* remote_id,
+                                      const char* command_json) {
+  if (!core || !core->engine || !remote_id || !command_json) return nullptr;
+  return crossdesk::DuplicateString(core->engine->FileTransferCommand(remote_id, command_json));
+}
+
+char* farlink_core_session_tool_json(FarlinkCore* core, const char* remote_id,
+                                    const char* command_json) {
+  if (!core || !core->engine || !remote_id || !command_json) return nullptr;
+  return crossdesk::DuplicateString(core->engine->SessionTool(remote_id, command_json));
 }
 
 void farlink_core_set_video_callback(FarlinkCore* core,

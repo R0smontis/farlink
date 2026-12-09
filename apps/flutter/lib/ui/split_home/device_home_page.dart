@@ -19,6 +19,8 @@ class DeviceHomePage extends ConsumerWidget {
     required this.device,
     required this.onEnterDesktop,
     required this.onWatchMode,
+    required this.onFileTransfer,
+    required this.onPortForward,
     required this.onOpenMoreTools,
     required this.onAddQuickLaunch,
   });
@@ -26,6 +28,8 @@ class DeviceHomePage extends ConsumerWidget {
   final DeviceEntry device;
   final VoidCallback onEnterDesktop;
   final VoidCallback onWatchMode;
+  final VoidCallback onFileTransfer;
+  final VoidCallback onPortForward;
   final VoidCallback onOpenMoreTools;
   final VoidCallback onAddQuickLaunch;
 
@@ -34,7 +38,7 @@ class DeviceHomePage extends ConsumerWidget {
     final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final isOnline = device.online || device.lan || device.connected;
+    final isOnline = device.online || device.connected;
     final quickItems = state.quickLaunchByDevice[device.id] ?? const [];
 
     return SingleChildScrollView(
@@ -60,7 +64,10 @@ class DeviceHomePage extends ConsumerWidget {
                         device: device,
                         isOnline: isOnline,
                         onEnterDesktop: onEnterDesktop,
-                        onWake: device.wakeMac.isNotEmpty
+                        onWake:
+                            device.presenceKnown &&
+                                !isOnline &&
+                                device.wakeMac.isNotEmpty
                             ? () => ctrl.wakeDevice(device.wakeMac)
                             : null,
                       ),
@@ -76,9 +83,7 @@ class DeviceHomePage extends ConsumerWidget {
                               tokens.toolbarBottomBg,
                             ],
                           ),
-                          border: Border(
-                            top: BorderSide(color: tokens.border),
-                          ),
+                          border: Border(top: BorderSide(color: tokens.border)),
                         ),
                         child: Row(
                           children: [
@@ -86,7 +91,7 @@ class DeviceHomePage extends ConsumerWidget {
                               child: _ToolbarSegmentButton(
                                 icon: LucideIcons.folderSync,
                                 label: '文件传输',
-                                onTap: onEnterDesktop,
+                                onTap: onFileTransfer,
                               ),
                             ),
                             _VerticalHairline(color: tokens.separator),
@@ -102,7 +107,7 @@ class DeviceHomePage extends ConsumerWidget {
                               child: _ToolbarSegmentButton(
                                 icon: LucideIcons.cable,
                                 label: '端口映射',
-                                onTap: onOpenMoreTools,
+                                onTap: onPortForward,
                               ),
                             ),
                             _VerticalHairline(color: tokens.separator),
@@ -143,10 +148,7 @@ class DeviceHomePage extends ConsumerWidget {
               ),
               const SizedBox(height: 14),
               if (quickItems.isEmpty)
-                _DashedAddTile(
-                  height: 162,
-                  onTap: onAddQuickLaunch,
-                )
+                _DashedAddTile(height: 162, onTap: onAddQuickLaunch)
               else
                 Wrap(
                   spacing: 12,
@@ -224,7 +226,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   opacity: _hovered ? 0.58 : 0.72,
                   child: Image.file(
                     thumbFile,
-                    fit: BoxFit.cover,
+                    fit: BoxFit.contain,
                     errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                   ),
                 ),
@@ -248,9 +250,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 left: 16,
                 top: 14,
                 child: Text(
-                  widget.device.lan
-                      ? widget.device.endpoint
-                      : widget.device.id,
+                  widget.device.lan ? widget.device.endpoint : widget.device.id,
                   style: const TextStyle(
                     fontSize: 11.5,
                     color: Color(0x77FFFFFF),
@@ -425,7 +425,9 @@ class _DashedAddTileState extends State<_DashedAddTile> {
         onTap: widget.onTap,
         child: CustomPaint(
           painter: _DashedRRectPainter(
-            color: _hovered ? tokens.brandBlue.withValues(alpha: 0.5) : tokens.dashedBorder,
+            color: _hovered
+                ? tokens.brandBlue.withValues(alpha: 0.5)
+                : tokens.dashedBorder,
             radius: 10,
           ),
           child: SizedBox(
@@ -504,7 +506,11 @@ class _QuickLaunchTile extends StatelessWidget {
                   const Spacer(),
                   GestureDetector(
                     onTap: onRemove,
-                    child: Icon(LucideIcons.x, size: 13, color: tokens.textMuted),
+                    child: Icon(
+                      LucideIcons.x,
+                      size: 13,
+                      color: tokens.textMuted,
+                    ),
                   ),
                 ],
               ),

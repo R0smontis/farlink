@@ -1,12 +1,16 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_ffi.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/file_transfer_dialog.dart';
+import '../dialogs/session_tools_dialog.dart';
 
 enum _Group {
   display,
@@ -19,18 +23,106 @@ enum _Group {
   more,
 }
 
+enum _MenuPanel { main, submenu }
+
+const _menuMargin = 8.0;
+const _menuGap = 4.0;
+const _mainWidth = 198.0;
+const _qualityWidth = 248.0;
+
+double _submenuWidth(_Group group) => switch (group) {
+  _Group.display || _Group.peripherals => 164,
+  _Group.window => 176,
+  _Group.audio || _Group.security || _Group.tools || _Group.more => 190,
+  _Group.quality => _qualityWidth,
+};
+
+class _ControlMenuLayout extends MultiChildLayoutDelegate {
+  _ControlMenuLayout(this.anchor, this.fromBall, this.mainWidth, this.subWidth);
+
+  final Rect anchor;
+  final bool fromBall;
+  final double mainWidth;
+  final double subWidth;
+
+  @override
+  void performLayout(Size size) {
+    const margin = _menuMargin;
+    const gap = _menuGap;
+    final maxHeight = size.height - 2 * margin;
+    final main = layoutChild(
+      _MenuPanel.main,
+      BoxConstraints.tightFor(width: mainWidth).copyWith(maxHeight: maxHeight),
+    );
+    final fromLeft = fromBall && anchor.center.dx < size.width / 2;
+    final preferredLeft = fromLeft
+        ? anchor.right + margin
+        : fromBall
+        ? anchor.left - main.width - margin
+        : anchor.right - main.width;
+    var left = preferredLeft.clamp(margin, size.width - main.width - margin);
+    final preferredTop = fromBall ? anchor.top : anchor.bottom + gap;
+    final top = preferredTop.clamp(margin, size.height - main.height - margin);
+
+    if (hasChild(_MenuPanel.submenu)) {
+      final sub = layoutChild(
+        _MenuPanel.submenu,
+        BoxConstraints.tightFor(width: subWidth).copyWith(maxHeight: maxHeight),
+      );
+      final placeRight =
+          left + main.width + gap + sub.width + margin <= size.width ||
+          left - gap - sub.width < margin &&
+              left < (size.width - main.width) / 2;
+      left = placeRight
+          ? math.min(left, size.width - main.width - sub.width - gap - margin)
+          : math.max(left, margin + sub.width + gap);
+      positionChild(
+        _MenuPanel.submenu,
+        Offset(
+          placeRight ? left + main.width + gap : left - sub.width - gap,
+          math.min(top, size.height - sub.height - margin),
+        ),
+      );
+    }
+    positionChild(_MenuPanel.main, Offset(left, top));
+  }
+
+  @override
+  bool shouldRelayout(_ControlMenuLayout oldDelegate) =>
+      anchor != oldDelegate.anchor ||
+      fromBall != oldDelegate.fromBall ||
+      mainWidth != oldDelegate.mainWidth ||
+      subWidth != oldDelegate.subWidth;
+}
+
 class ControlCenterMenu extends ConsumerStatefulWidget {
   const ControlCenterMenu({
     super.key,
     required this.anchor,
     required this.onClose,
     required this.onZoom,
+    required this.actualSize,
+    required this.onActualSize,
+    required this.pinnedToolbar,
+    required this.onTogglePinnedToolbar,
+    required this.fullscreenBallHidden,
+    required this.onToggleFullscreenBall,
+    required this.swapCtrlCommand,
+    required this.onToggleCtrlCommand,
     this.fromBall = false,
   });
 
   final Rect anchor;
   final VoidCallback onClose;
   final ValueChanged<double> onZoom;
+  final bool actualSize;
+  final ValueChanged<bool> onActualSize;
+  final bool pinnedToolbar;
+  final VoidCallback onTogglePinnedToolbar;
+  final bool fullscreenBallHidden;
+  final VoidCallback onToggleFullscreenBall;
+  final bool swapCtrlCommand;
+  final VoidCallback onToggleCtrlCommand;
   final bool fromBall;
 
   @override
@@ -39,7 +131,6 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
 
 class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   _Group? _group;
-  double _rowOffset = 0;
   final _menuFocus = FocusNode();
 
   @override
@@ -66,6 +157,59 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final mobile = state.mobileViewer;
     final fullscreenLabel = state.fullscreen ? '退出全屏' : '全屏';
     final watch = session.watchOnly;
+    final interactive =
+        !mobile && session.isConnected && !watch && !session.viewOnlyLocked;
+    final crossPlatformKeys =
+        interactive &&
+        (defaultTargetPlatform == TargetPlatform.macOS &&
+                session.platform == 'windows' ||
+            defaultTargetPlatform == TargetPlatform.windows &&
+                session.platform == 'macos');
+    final navigatorContext = Navigator.of(context).context;
+    final container = ProviderScope.containerOf(context, listen: false);
+
+    void openSessionTool(bool displayModes) {
+      widget.onClose();
+      showSessionToolsDialog(
+        navigatorContext,
+        remoteId: session.remoteId,
+        displayModes: displayModes,
+      );
+    }
+
+    Future<void> lockWindows() async {
+      widget.onClose();
+      final confirmed = await showShadDialog<bool>(
+        context: navigatorContext,
+        builder: (dialog) => ShadDialog.alert(
+          title: const Text('锁定被控端？'),
+          actions: [
+            ShadButton.outline(
+              onPressed: () => Navigator.of(dialog).pop(false),
+              child: const Text('取消'),
+            ),
+            ShadButton(
+              onPressed: () => Navigator.of(dialog).pop(true),
+              child: const Text('锁定'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !navigatorContext.mounted) return;
+      if (container.read(farlinkControllerProvider).activeSessionId !=
+          session.remoteId) {
+        return;
+      }
+      final result = FarlinkCoreFfi.activeInstance?.sessionTool(
+        session.remoteId,
+        {'op': 'lock_windows'},
+      );
+      ctrl.emitToast(
+        result?['ok'] == true ? '已发送锁屏请求' : '无法锁定被控端',
+        isError: result?['ok'] != true,
+      );
+    }
+
     final groups = {
       _Group.display: (
         '显示屏 ${session.selectedDisplay + 1}',
@@ -168,6 +312,56 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         style: TextStyle(fontSize: 11, color: tokens.textMuted),
       ),
     );
+
+    Widget choices(
+      List<(String, bool, VoidCallback)> options,
+      double minWidth,
+    ) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            const gap = 4.0;
+            final columns = ((constraints.maxWidth + gap) / (minWidth + gap))
+                .floor()
+                .clamp(1, options.length);
+            final width =
+                (constraints.maxWidth - (columns - 1) * gap) / columns;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final (label, selected, action) in options)
+                  Semantics(
+                    selected: selected,
+                    child: ShadButton.ghost(
+                      width: width,
+                      height: mobile ? 48 : 27,
+                      padding: const EdgeInsets.symmetric(horizontal: 3),
+                      backgroundColor: selected
+                          ? tokens.sidebarSelectedBg
+                          : tokens.cardBg,
+                      hoverBackgroundColor: tokens.sidebarHoverBg,
+                      pressedBackgroundColor: tokens.sidebarSelectedBg,
+                      foregroundColor: tokens.textPrimary,
+                      onPressed: action,
+                      child: Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      );
+    }
+
     Widget slider(
       String label,
       double value,
@@ -204,40 +398,50 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             () => display(index),
             checked: session.selectedDisplay == index,
           ),
+        if (interactive) ...[
+          divider(),
+          row('显示分辨率', () => openSessionTool(true), icon: LucideIcons.monitor),
+        ],
       ],
       _Group.quality => [
         section('清晰度'),
-        for (final (index, label) in const [
-          (0, '原画'),
-          (1, '超清'),
-          (2, '高清'),
-          (3, '标清'),
-          (4, '省流'),
-        ])
-          if (!mobile || index >= 2)
-            row(
-              label,
-              () => ctrl.setSessionQuality(qualityPreset: index),
-              checked: session.qualityPreset == index,
-            ),
+        choices([
+          for (final (index, label) in const [
+            (0, '原画'),
+            (1, '超清'),
+            (2, '高清'),
+            (3, '标清'),
+            (4, '省流'),
+          ])
+            if (!mobile || index >= 2)
+              (
+                label,
+                session.qualityPreset == index,
+                () => ctrl.setSessionQuality(qualityPreset: index),
+              ),
+        ], 40),
         divider(),
         section('帧率'),
-        for (final fps
-            in mobile ? const [30, 60] : const [30, 60, 90, 120, 144])
-          row(
-            '$fps 帧',
-            () => ctrl.setSessionQuality(targetFps: fps),
-            checked: session.targetFps == fps,
-          ),
+        choices([
+          for (final fps
+              in mobile ? const [30, 60] : const [30, 60, 90, 120, 144])
+            (
+              '$fps 帧',
+              session.targetFps == fps,
+              () => ctrl.setSessionQuality(targetFps: fps),
+            ),
+        ], 54),
         if (!mobile) ...[
           divider(),
           section('码率上限'),
-          for (final mbps in [0, 10, 20, 50, 100])
-            row(
-              mbps == 0 ? '自动' : '$mbps Mbps',
-              () => ctrl.setSessionQuality(bitrateCapBps: mbps * 1000000),
-              checked: session.bitrateCapBps == mbps * 1000000,
-            ),
+          choices([
+            for (final mbps in const [0, 10, 20, 50, 100])
+              (
+                mbps == 0 ? '自动' : '$mbps Mbps',
+                session.bitrateCapBps == mbps * 1000000,
+                () => ctrl.setSessionQuality(bitrateCapBps: mbps * 1000000),
+              ),
+          ], 76),
           slider(
             '自定义码率',
             session.bitrateCapBps / 1000000,
@@ -246,6 +450,20 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             (v) => ctrl.setSessionQuality(bitrateCapBps: v.round() * 1000000),
             ' Mbps',
           ),
+          row('输入码率上限', () async {
+            final initial = (session.bitrateCapBps / 1000000).round();
+            widget.onClose();
+            final result = await showShadDialog<int>(
+              context: navigatorContext,
+              builder: (_) => _BitrateInput(initial: initial),
+            );
+            if (result != null &&
+                navigatorContext.mounted &&
+                container.read(farlinkControllerProvider).activeSessionId ==
+                    session.remoteId) {
+              ctrl.setSessionQuality(bitrateCapBps: result * 1000000);
+            }
+          }, icon: LucideIcons.pencil),
           row('真彩模式 4:4:4', null, checked: session.trueColor),
         ],
       ],
@@ -255,10 +473,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           session.viewOnlyLocked ? null : () => ctrl.setWatchOnly(!watch),
           checked: watch,
         ),
+        row(
+          '自适应',
+          () => widget.onActualSize(false),
+          checked: !widget.actualSize,
+        ),
+        row(
+          '实际大小 1:1',
+          () => widget.onActualSize(true),
+          checked: widget.actualSize,
+        ),
         if (watch) ...[
           row('放大', () => widget.onZoom(1.25)),
           row('缩小', () => widget.onZoom(0.8)),
-          row('自适应', () => widget.onZoom(0)),
         ],
         if (!mobile) ...[
           divider(),
@@ -310,8 +537,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               : null,
           checked: session.privacyActive,
         ),
+        if (interactive && session.platform == 'windows')
+          row('锁定被控端', lockWindows, icon: LucideIcons.lock),
       ],
       _Group.peripherals => [
+        if (crossPlatformKeys) ...[
+          section('键盘'),
+          row(
+            '交换 Ctrl 和 Command',
+            widget.onToggleCtrlCommand,
+            checked: widget.swapCtrlCommand,
+          ),
+          divider(),
+        ],
         section('鼠标类型'),
         for (final (index, label) in const [
           (0, '智能鼠标'),
@@ -325,10 +563,43 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
       ],
       _Group.tools => [
+        if (interactive) ...[
+          row('文件传输', () {
+            widget.onClose();
+            showFileTransferDialog(
+              navigatorContext,
+              controller: ctrl,
+              session: session,
+            );
+          }, icon: LucideIcons.folderSync),
+          row('端口映射', () => openSessionTool(false), icon: LucideIcons.cable),
+        ],
+        row(
+          '启用观看模式',
+          session.viewOnlyLocked
+              ? null
+              : () {
+                  widget.onClose();
+                  ctrl.setWatchOnly(!watch);
+                },
+          checked: watch,
+        ),
+        if (state.fullscreen)
+          row(
+            '固定工具栏',
+            widget.onTogglePinnedToolbar,
+            checked: widget.pinnedToolbar,
+          ),
         row('显示网络状态', ctrl.toggleStatsOverlay, checked: state.showStatsOverlay),
         row('复制全部网络信息', copyStats, icon: LucideIcons.copy),
       ],
       _Group.more => [
+        if (!mobile)
+          row(
+            '全屏时隐藏悬浮球',
+            widget.onToggleFullscreenBall,
+            checked: widget.fullscreenBallHidden,
+          ),
         row('复制会话诊断信息', () {
           Clipboard.setData(
             ClipboardData(
@@ -342,44 +613,20 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        const margin = 8.0;
-        const gap = 4.0;
-        final width = math.min(286.0, constraints.maxWidth - 2 * margin);
-        final subWidth = math.min(272.0, constraints.maxWidth - 2 * margin);
-        final sideBySide =
-            !mobile &&
-            constraints.maxWidth >= width + subWidth + gap + 2 * margin;
-        if (width <= 0 || constraints.maxHeight <= 2 * margin) {
+        final width = constraints.maxWidth;
+        final height = constraints.maxHeight;
+        if (width <= 2 * _menuMargin || height <= 2 * _menuMargin) {
           return const SizedBox.shrink();
         }
-        final anchor = widget.anchor;
-        var left =
-            (widget.fromBall && anchor.center.dx < constraints.maxWidth / 2
-                    ? anchor.right + margin
-                    : widget.fromBall
-                    ? anchor.left - width - margin
-                    : anchor.right - width)
-                .clamp(margin, constraints.maxWidth - width - margin)
-                .toDouble();
-        final top = (widget.fromBall ? anchor.top : anchor.bottom + gap)
-            .clamp(
-              margin,
-              math.max(
-                margin,
-                constraints.maxHeight - (mobile ? 500 : 347) - margin,
-              ),
-            )
-            .toDouble();
-        if (sideBySide &&
-            left < subWidth + gap + margin &&
-            left + width + gap + subWidth + margin > constraints.maxWidth) {
-          left = margin;
-        }
-        final flyLeft =
-            left + width + gap + subWidth + margin <= constraints.maxWidth
-            ? left + width + gap
-            : left - gap - subWidth;
-        Widget surface(List<Widget> children, double maxHeight) => DecoratedBox(
+        final sideBySide =
+            !mobile &&
+            width >= _mainWidth + _qualityWidth + _menuGap + 2 * _menuMargin;
+        final active = _group;
+        final mainWidth = math.min(
+          mobile || !sideBySide ? _qualityWidth : _mainWidth,
+          width - 2 * _menuMargin,
+        );
+        Widget surface(List<Widget> children) => DecoratedBox(
           decoration: BoxDecoration(
             color: tokens.workspaceBg,
             borderRadius: BorderRadius.circular(10),
@@ -394,24 +641,23 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           child: Listener(
             behavior: HitTestBehavior.opaque,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight),
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: children,
-                ),
+            child: SingleChildScrollView(
+              key: ValueKey(!sideBySide ? active : null),
+              primary: false,
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: children,
               ),
             ),
           ),
         );
-        Widget groupRow(_Group group, double offset) {
-          void open() => setState(() {
-            _group = group;
-            _rowOffset = offset;
-          });
+        Widget groupRow(_Group group) {
+          void open() {
+            if (_group != group) setState(() => _group = group);
+          }
+
           final (label, icon) = groups[group]!;
           return row(
             label,
@@ -427,11 +673,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           if (_group != null) setState(() => _group = null);
         }
 
-        final active = _group;
-        final subTop = math.max(
-          margin,
-          math.min(top + _rowOffset, constraints.maxHeight - 320 - margin),
-        );
         return Focus(
           focusNode: _menuFocus,
           onKeyEvent: (_, event) {
@@ -451,73 +692,134 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   excludeFromSemantics: true,
                 ),
               ),
-              Positioned(
-                left: left,
-                top: top,
-                width: width,
-                child: surface([
-                  if (active != null && !sideBySide) ...[
-                    row('返回', dismissGroup, icon: LucideIcons.chevronLeft),
-                    divider(),
-                    ...items(active),
-                  ] else ...[
-                    groupRow(_Group.display, 0),
-                    row(
-                      '切换下一个屏幕',
-                      session.displayCount > 1
-                          ? () => display(
-                              (session.selectedDisplay + 1) %
-                                  session.displayCount,
-                            )
-                          : null,
-                      icon: LucideIcons.repeat,
-                      onHover: sideBySide ? dismissGroup : null,
-                    ),
-                    divider(),
-                    for (final group in groups.keys.skip(1))
-                      groupRow(
-                        group,
-                        65.0 + (groups.keys.toList().indexOf(group) - 1) * 28,
-                      ),
-                    if (!mobile) ...[
-                      divider(),
-                      row(
-                        fullscreenLabel,
-                        fullscreen,
-                        icon: state.fullscreen
-                            ? LucideIcons.minimize2
-                            : LucideIcons.maximize2,
-                        onHover: sideBySide ? dismissGroup : null,
-                      ),
-                    ],
-                    divider(),
-                    row(
-                      '退出远控',
-                      () {
-                        widget.onClose();
-                        ctrl.disconnectActiveSession();
-                      },
-                      icon: LucideIcons.logOut,
-                      danger: true,
-                      onHover: sideBySide ? dismissGroup : null,
-                    ),
-                  ],
-                ], constraints.maxHeight - top - margin),
-              ),
-              if (active != null && sideBySide)
-                Positioned(
-                  left: flyLeft,
-                  top: subTop,
-                  width: subWidth,
-                  child: surface(
-                    items(active),
-                    constraints.maxHeight - subTop - margin,
-                  ),
+              CustomMultiChildLayout(
+                delegate: _ControlMenuLayout(
+                  widget.anchor,
+                  widget.fromBall,
+                  mainWidth,
+                  active == null ? 0 : _submenuWidth(active),
                 ),
+                children: [
+                  LayoutId(
+                    id: _MenuPanel.main,
+                    child: surface([
+                      if (active != null && !sideBySide) ...[
+                        row('返回', dismissGroup, icon: LucideIcons.chevronLeft),
+                        divider(),
+                        ...items(active),
+                      ] else ...[
+                        groupRow(_Group.display),
+                        row(
+                          '切换下一个屏幕',
+                          session.displayCount > 1
+                              ? () => display(
+                                  (session.selectedDisplay + 1) %
+                                      session.displayCount,
+                                )
+                              : null,
+                          icon: LucideIcons.repeat,
+                          onHover: sideBySide ? dismissGroup : null,
+                        ),
+                        divider(),
+                        for (final group in groups.keys.skip(1))
+                          groupRow(group),
+                        if (!mobile) ...[
+                          divider(),
+                          row(
+                            fullscreenLabel,
+                            fullscreen,
+                            icon: state.fullscreen
+                                ? LucideIcons.minimize2
+                                : LucideIcons.maximize2,
+                            onHover: sideBySide ? dismissGroup : null,
+                          ),
+                        ],
+                        divider(),
+                        row(
+                          '退出远控',
+                          () {
+                            widget.onClose();
+                            ctrl.disconnectActiveSession();
+                          },
+                          icon: LucideIcons.logOut,
+                          danger: true,
+                          onHover: sideBySide ? dismissGroup : null,
+                        ),
+                      ],
+                    ]),
+                  ),
+                  if (active != null && sideBySide)
+                    LayoutId(
+                      id: _MenuPanel.submenu,
+                      child: KeyedSubtree(
+                        key: ValueKey(active),
+                        child: surface(items(active)),
+                      ),
+                    ),
+                ],
+              ),
             ],
           ),
         );
       },
     );
   }
+}
+
+class _BitrateInput extends StatefulWidget {
+  const _BitrateInput({required this.initial});
+  final int initial;
+
+  @override
+  State<_BitrateInput> createState() => _BitrateInputState();
+}
+
+class _BitrateInputState extends State<_BitrateInput> {
+  late final _value = TextEditingController(text: '${widget.initial}');
+  bool _invalid = false;
+
+  void _submit() {
+    final value = int.tryParse(_value.text.trim());
+    if (value == null || value < 0 || value > 120) {
+      setState(() => _invalid = true);
+      return;
+    }
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  void dispose() {
+    _value.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ShadDialog(
+    title: const Text('码率上限（Mbps）'),
+    actions: [
+      ShadButton.outline(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('取消'),
+      ),
+      ShadButton(onPressed: _submit, child: const Text('应用')),
+    ],
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ShadInput(
+          controller: _value,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          onSubmitted: (_) => _submit(),
+        ),
+        if (_invalid)
+          Text(
+            '请输入 0–120 的整数（0 为自动）',
+            style: TextStyle(color: FarlinkTokens.of(context).danger),
+          ),
+      ],
+    ),
+  );
 }

@@ -6,6 +6,7 @@ import 'package:farlink_app/ui/dialogs/connect_dialogs.dart';
 import 'package:farlink_app/ui/dialogs/connect_error_dialog.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:farlink_app/ui/session/remote_key_code.dart';
+import 'package:farlink_app/ui/session/view_annotations.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
@@ -277,9 +278,12 @@ void main() {
           child: const FarlinkApp(),
         ),
       );
-      await tester.tap(find.byIcon(LucideIcons.slidersHorizontal));
+      expect(find.text('断开'), findsNothing);
+      expect(find.text('控制中心'), findsOneWidget);
+      await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
       expect(find.text('原画'), findsNothing);
+      expect(find.text('退出远控'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
@@ -288,12 +292,27 @@ void main() {
       final main = tester.getRect(find.text('画质'));
       final flyout = tester.getRect(find.text('高清'));
       expect(flyout.right < main.left || flyout.left > main.right, isTrue);
+      expect(tester.getRect(find.text('真彩模式 4:4:4')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
       expect(ctrl.state.activeSession?.qualityPreset, 2);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(find.byType(ControlCenterMenu), findsNothing);
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('输入码率上限'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText), '121');
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      expect(find.text('请输入 0–120 的整数（0 为自动）'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText), '37');
+      await tester.tap(find.text('应用'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.activeSession?.bitrateCapBps, 37000000);
     },
   );
 
@@ -332,7 +351,7 @@ void main() {
       );
       await gesture.up();
       expect(ctrl.mouseFlags, [3, 4]);
-      await tester.tap(find.byIcon(LucideIcons.slidersHorizontal));
+      await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
@@ -343,6 +362,97 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('窗口'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Actual size uses one physical pixel per source pixel', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 960);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    const session = RemoteSessionState(
+      remoteId: 'test',
+      displayName: '屏幕',
+      status: 'connected',
+      width: 1920,
+      height: 1080,
+    );
+    final ctrl = _TestFarlinkController(
+      const FarlinkAppState(
+        activeSessionId: 'test',
+        activeTextureId: 9,
+        sessionOverrides: {'test': session},
+      ),
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+        child: const FarlinkApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final texture = find.byType(Texture);
+    expect(tester.getRect(texture).width, 640);
+    await tester.tap(find.text('控制中心'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('窗口'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('实际大小 1:1'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(texture).width, 960);
+    await tester.tap(find.text('自适应'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(texture).width, 640);
+  });
+
+  testWidgets(
+    'Watching annotation draws locally and never sends pointer input',
+    (tester) async {
+      const session = RemoteSessionState(
+        remoteId: 'test',
+        displayName: '屏幕',
+        status: 'connected',
+        width: 1920,
+        height: 1080,
+        watchOnly: true,
+        viewOnlyLocked: true,
+      );
+      final ctrl = _TestFarlinkController(
+        const FarlinkAppState(
+          activeSessionId: 'test',
+          activeTextureId: 9,
+          sessionOverrides: {'test': session},
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('观看模式'), findsOneWidget);
+      expect(find.text('只读观看'), findsNothing);
+      await tester.tap(find.byIcon(LucideIcons.pencil));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(LucideIcons.eraser), findsOneWidget);
+      final surface = find.byType(ViewAnnotationSurface);
+      final model = tester.widget<ViewAnnotationSurface>(surface).model;
+      var paints = 0;
+      void changed() => paints++;
+      model.addListener(changed);
+      await tester.drag(surface, const Offset(48, 35));
+      await tester.pumpAndSettle();
+      expect(ctrl.mouseFlags, isEmpty);
+      expect(paints, greaterThan(1));
+      final drawn = paints;
+      await tester.tap(find.byIcon(LucideIcons.eraser));
+      expect(paints, drawn + 1);
+      model.removeListener(changed);
+      await tester.tap(find.byIcon(LucideIcons.pencil));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(LucideIcons.eraser), findsNothing);
     },
   );
 

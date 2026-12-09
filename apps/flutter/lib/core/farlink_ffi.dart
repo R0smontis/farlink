@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -149,6 +150,160 @@ typedef _SendKeyNative =
 typedef _SendKeyDart =
     void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, int, int);
 
+typedef _FilesCommandNative =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _FilesCommandDart =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+
+class FarlinkFileTransferException implements Exception {
+  const FarlinkFileTransferException(this.code);
+  final String code;
+  @override
+  String toString() => code;
+}
+
+class FarlinkFileTransferTask {
+  const FarlinkFileTransferTask({
+    required this.id,
+    required this.name,
+    required this.size,
+    required this.transferred,
+    required this.rateBps,
+    required this.receiving,
+    required this.status,
+  });
+  factory FarlinkFileTransferTask.fromJson(Map<String, dynamic> json) =>
+      FarlinkFileTransferTask(
+        id: (json['id'] as num).toInt(),
+        name: json['name'] as String,
+        size: (json['size'] as num).toInt(),
+        transferred: (json['transferred'] as num).toInt(),
+        rateBps: (json['rate_bps'] as num).toInt(),
+        receiving: json['receiving'] as bool,
+        status: json['status'] as String,
+      );
+  final int id;
+  final String name;
+  final int size;
+  final int transferred;
+  final int rateBps;
+  final bool receiving;
+  final String status;
+  bool get canCancel =>
+      status == 'queued' || status == 'sending' || status == 'receiving';
+}
+
+class FarlinkFileBrowserEvent {
+  const FarlinkFileBrowserEvent({required this.id, required this.result});
+  final int id;
+  final Map<String, dynamic> result;
+}
+
+class FarlinkFileTransferSnapshot {
+  const FarlinkFileTransferSnapshot({
+    required this.connected,
+    required this.authorized,
+    required this.browserSupported,
+    required this.generation,
+    required this.tasks,
+    required this.events,
+  });
+  factory FarlinkFileTransferSnapshot.fromJson(Map<String, dynamic> json) =>
+      FarlinkFileTransferSnapshot(
+        connected: json['connected'] as bool,
+        authorized: json['authorized'] as bool,
+        browserSupported: json['browser_supported'] as bool,
+        generation: (json['generation'] as num).toInt(),
+        tasks: (json['tasks'] as List<dynamic>)
+            .map(
+              (task) => FarlinkFileTransferTask.fromJson(
+                task as Map<String, dynamic>,
+              ),
+            )
+            .toList(),
+        events: (json['events'] as List<dynamic>)
+            .map(
+              (event) => FarlinkFileBrowserEvent(
+                id: (event['id'] as num).toInt(),
+                result: event['result'] as Map<String, dynamic>,
+              ),
+            )
+            .toList(),
+      );
+  final bool connected;
+  final bool authorized;
+  final bool browserSupported;
+  final int generation;
+  final List<FarlinkFileTransferTask> tasks;
+  final List<FarlinkFileBrowserEvent> events;
+}
+
+/// Connection-scoped production file engine. `open` must follow explicit local
+/// consent: compatible peers may then browse this user's disk until disconnect.
+abstract interface class FarlinkFileTransferClient {
+  void open();
+  FarlinkFileTransferSnapshot poll();
+  int list(String path, {required bool local});
+  void cancelList(int id);
+  void send(String path);
+  void copy(List<String> paths, String destination, {required bool download});
+  void cancel(int id);
+}
+
+class _FfiFileTransfers implements FarlinkFileTransferClient {
+  const _FfiFileTransfers(this.core, this.remoteId);
+  final FarlinkCoreFfi core;
+  final String remoteId;
+
+  Map<String, dynamic> _command(
+    String op, [
+    Map<String, dynamic> fields = const {},
+  ]) => core._fileTransferCommand(remoteId, {'op': op, ...fields});
+
+  @override
+  void open() {
+    _command('open');
+  }
+
+  @override
+  FarlinkFileTransferSnapshot poll() =>
+      FarlinkFileTransferSnapshot.fromJson(_command('poll'));
+  @override
+  int list(String path, {required bool local}) =>
+      (_command('list', {'path': path, 'local': local})['id'] as num).toInt();
+  @override
+  void cancelList(int id) {
+    _command('cancel_list', {'id': id});
+  }
+
+  @override
+  void send(String path) {
+    _command('send', {'path': path});
+  }
+
+  @override
+  void copy(List<String> paths, String destination, {required bool download}) {
+    _command('copy', {
+      'paths': paths,
+      'destination': destination,
+      'download': download,
+    });
+  }
+
+  @override
+  void cancel(int id) {
+    _command('cancel', {'id': id});
+  }
+}
+
 /// Direct `dart:ffi` bridge to `libfarlink_core` across macOS, Windows,
 /// Linux, Android, and iOS.
 class FarlinkCoreFfi {
@@ -276,6 +431,74 @@ class FarlinkCoreFfi {
   final DynamicLibrary _lib;
   Pointer<FarlinkCoreOpaque>? _handle;
 
+  static FarlinkCoreFfi? _activeInstance;
+
+  /// Borrow the controller's running desktop core; never start a second engine.
+  static FarlinkCoreFfi? get activeInstance => _activeInstance;
+
+  late final _FilesCommandDart _filesCommand = _lib
+      .lookupFunction<_FilesCommandNative, _FilesCommandDart>(
+        'farlink_core_files_command_json',
+      );
+
+  FarlinkFileTransferClient? fileTransfers(String remoteId) =>
+      _handle != null && _lib.providesSymbol('farlink_core_files_command_json')
+      ? _FfiFileTransfers(this, remoteId)
+      : null;
+
+  late final _FilesCommandDart _sessionTool = _lib
+      .lookupFunction<_FilesCommandNative, _FilesCommandDart>(
+        'farlink_core_session_tool_json',
+      );
+
+  Map<String, dynamic>? sessionTool(
+    String remoteId,
+    Map<String, dynamic> command,
+  ) {
+    if (_handle == null ||
+        !_lib.providesSymbol('farlink_core_session_tool_json')) {
+      return null;
+    }
+    return _jsonSessionCommand(_sessionTool, remoteId, command);
+  }
+
+  Map<String, dynamic> _fileTransferCommand(
+    String remoteId,
+    Map<String, dynamic> command,
+  ) {
+    final result = _jsonSessionCommand(_filesCommand, remoteId, command);
+    if (result == null) {
+      throw const FarlinkFileTransferException('core_unavailable');
+    }
+    if (result['ok'] != true) {
+      throw FarlinkFileTransferException(result['error'] as String);
+    }
+    return result;
+  }
+
+  Map<String, dynamic>? _jsonSessionCommand(
+    _FilesCommandDart send,
+    String remoteId,
+    Map<String, dynamic> command,
+  ) {
+    final h = _handle;
+    if (h == null) return null;
+    final id = remoteId.toNativeUtf8();
+    final request = jsonEncode(command).toNativeUtf8();
+    try {
+      final reply = send(h, id, request);
+      if (reply == nullptr) return null;
+      try {
+        return jsonDecode(reply.toDartString()) as Map<String, dynamic>;
+      } finally {
+        _freeString(reply);
+      }
+    } finally {
+      malloc.free(id);
+      malloc.free(request);
+    }
+  }
+
   final _AbiVersionDart _abiVersion;
   int abiVersion() => _abiVersion();
   final _CreateDart _create;
@@ -369,7 +592,9 @@ class FarlinkCoreFfi {
     } finally {
       malloc.free(verPtr);
     }
-    return _start(_handle!);
+    final result = _start(_handle!);
+    if (result == 0) _activeInstance = this;
+    return result;
   }
 
   void tick({bool lanVisible = false}) {
@@ -616,6 +841,7 @@ class FarlinkCoreFfi {
     final h = _handle;
     if (h != null) {
       _handle = null;
+      if (identical(_activeInstance, this)) _activeInstance = null;
       _destroy(h);
     }
   }

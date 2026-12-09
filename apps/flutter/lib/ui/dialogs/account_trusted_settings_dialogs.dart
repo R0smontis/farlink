@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -414,14 +416,48 @@ class _SettingsDialogState extends ConsumerState<SettingsDialog> {
       .snapshot
       .local
       .trustedDevicesOnly;
-  bool _autostart = true;
-  bool _savePreviews = true;
-  bool _privacyOnConnect = false;
+  late final _receivePath = TextEditingController(
+    text: ref
+        .read(farlinkControllerProvider)
+        .snapshot
+        .local
+        .fileTransferSavePath,
+  );
+  late bool _savePreviews = ref
+      .read(farlinkControllerProvider)
+      .snapshot
+      .local
+      .saveRemotePreviews;
+  late bool _privacyOnConnect = ref
+      .read(farlinkControllerProvider)
+      .snapshot
+      .local
+      .privacyOnConnect;
+  String? _error;
+
+  Future<void> _openReceiveDirectory() async {
+    final path = _receivePath.text.trim();
+    if (path.isEmpty || !await Directory(path).exists()) {
+      if (mounted) setState(() => _error = '接收目录不存在');
+      return;
+    }
+    final (program, args) = Platform.isWindows
+        ? ('explorer.exe', [path])
+        : Platform.isMacOS
+        ? ('open', [path])
+        : ('xdg-open', [path]);
+    try {
+      await Process.start(program, args, mode: ProcessStartMode.detached);
+    } on ProcessException {
+      if (mounted) setState(() => _error = '无法打开接收目录');
+    }
+  }
 
   @override
   void dispose() {
     _hostCtrl.dispose();
     _portCtrl.dispose();
+    _receivePath.dispose();
     super.dispose();
   }
 
@@ -449,14 +485,45 @@ class _SettingsDialogState extends ConsumerState<SettingsDialog> {
         ShadButton(
           size: ShadButtonSize.sm,
           onPressed: () async {
-            final saved = await ctrl.updateSettings({
-              'self_hosted': _selfHosted,
-              'server_host': _hostCtrl.text.trim(),
-              'server_port': int.tryParse(_portCtrl.text.trim()) ?? 9092,
-              'trusted_devices_only': _trustedOnly,
-              'save_remote_previews': _savePreviews,
-              'privacy_on_connect': _privacyOnConnect,
-            });
+            final old = state.snapshot.local;
+            final host = _hostCtrl.text.trim();
+            final port = int.tryParse(_portCtrl.text.trim());
+            if (_selfHosted &&
+                (host.isEmpty || port == null || port < 1 || port > 65535)) {
+              setState(() => _error = '请填写信令地址和有效端口');
+              return;
+            }
+            final path = _receivePath.text.trim();
+            if (!state.mobileViewer &&
+                path.isNotEmpty &&
+                !await Directory(path).exists()) {
+              if (mounted) setState(() => _error = '接收目录不存在');
+              return;
+            }
+            if (!context.mounted) return;
+            final endpointChanged =
+                _selfHosted != old.selfHosted ||
+                _selfHosted &&
+                    (host != old.serverHost || port != old.serverPort);
+            final patch = <String, dynamic>{
+              if (endpointChanged) ...{
+                'self_hosted': _selfHosted,
+                'server_host': host,
+                'server_port': port ?? 9092,
+              },
+              if (!state.mobileViewer) ...{
+                if (_trustedOnly != old.trustedDevicesOnly)
+                  'trusted_devices_only': _trustedOnly,
+                if (_savePreviews != old.saveRemotePreviews)
+                  'save_remote_previews': _savePreviews,
+                if (_privacyOnConnect != old.privacyOnConnect)
+                  'privacy_on_connect': _privacyOnConnect,
+                if (path != old.fileTransferSavePath)
+                  'file_transfer_save_path': path,
+              },
+            };
+            final saved = patch.isEmpty || await ctrl.updateSettings(patch);
+            if (!saved && mounted) setState(() => _error = '无法保存设置');
             if (saved && context.mounted) Navigator.of(context).pop();
           },
           child: const Text('保存'),
@@ -468,6 +535,8 @@ class _SettingsDialogState extends ConsumerState<SettingsDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (_error case final error?)
+              Text(error, style: TextStyle(color: tokens.danger)),
             // Centered 4-icon tab bar (`02-settings-general.png`)
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -554,14 +623,38 @@ class _SettingsDialogState extends ConsumerState<SettingsDialog> {
   }
 
   Widget _buildGeneralTab(FarlinkTokens tokens) {
+    final mobile = ref.watch(
+      farlinkControllerProvider.select((value) => value.mobileViewer),
+    );
+    if (mobile) return const SizedBox.shrink();
     return Column(
       children: [
         _SettingsCard(
           children: [
-            _SettingsSwitchRow(
-              title: '开机自启动',
-              value: _autostart,
-              onChanged: (v) => setState(() => _autostart = v),
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('文件接收目录'),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ShadInput(
+                          controller: _receivePath,
+                          placeholder: const Text('默认目录'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      ShadButton.ghost(
+                        onPressed: _openReceiveDirectory,
+                        child: const Text('打开'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
             _SettingsSwitchRow(
               title: '保存远端桌面预览图',
@@ -615,9 +708,8 @@ class _SettingsDialogState extends ConsumerState<SettingsDialog> {
 
   Widget _buildKeyboardTab(FarlinkTokens tokens) {
     const shortcuts = [
-      ('退出游戏鼠标捕获', ['⌃', '⌥', 'G']),
       ('切换全屏显示', ['⌃', '⌥', '↵']),
-      ('切换下一块显示器', ['⌃', '⌥', 'Tab']),
+      ('切换下一块显示器', ['⌃', '⌥', 'N']),
       ('切换观看 / 操作模式', ['⌃', '⌥', 'V']),
     ];
 

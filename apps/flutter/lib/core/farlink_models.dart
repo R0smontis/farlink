@@ -14,6 +14,9 @@ class LocalDeviceState {
     this.serverPort = 0,
     this.trustedDevicesOnly = false,
     this.allowRemoteAssist = false,
+    this.saveRemotePreviews = true,
+    this.privacyOnConnect = false,
+    this.fileTransferSavePath = '',
     this.lanAvailable = false,
     this.lanListening = false,
     this.lanAddress = '',
@@ -34,6 +37,9 @@ class LocalDeviceState {
   final int serverPort;
   final bool trustedDevicesOnly;
   final bool allowRemoteAssist;
+  final bool saveRemotePreviews;
+  final bool privacyOnConnect;
+  final String fileTransferSavePath;
   final bool lanAvailable;
   final bool lanListening;
   final String lanAddress;
@@ -55,6 +61,9 @@ class LocalDeviceState {
       serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
       trustedDevicesOnly: j['trusted_devices_only'] as bool? ?? false,
       allowRemoteAssist: j['allow_remote_assist'] as bool? ?? false,
+      saveRemotePreviews: j['save_remote_previews'] as bool? ?? true,
+      privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,
+      fileTransferSavePath: j['file_transfer_save_path'] as String? ?? '',
       lanAvailable: j['lan_available'] as bool? ?? false,
       lanListening: j['lan_listening'] as bool? ?? false,
       lanAddress: j['lan_address'] as String? ?? '',
@@ -268,6 +277,7 @@ class RemoteSessionState {
     this.width = 0,
     this.height = 0,
     this.fps = 0,
+    this.network = const SessionNetworkStats(),
     this.watchOnly = false,
     this.viewOnlyLocked = false,
     this.mouseControl = true,
@@ -306,6 +316,7 @@ class RemoteSessionState {
   final int width;
   final int height;
   final int fps;
+  final SessionNetworkStats network;
   final bool watchOnly;
   final bool viewOnlyLocked;
   final bool mouseControl;
@@ -345,6 +356,7 @@ class RemoteSessionState {
     int? width,
     int? height,
     int? fps,
+    SessionNetworkStats? network,
     int? displayCount,
     bool? privacyAvailable,
     bool? credentialRejected,
@@ -379,6 +391,7 @@ class RemoteSessionState {
       width: width ?? this.width,
       height: height ?? this.height,
       fps: fps ?? this.fps,
+      network: network ?? this.network,
       watchOnly: watchOnly ?? this.watchOnly,
       viewOnlyLocked: viewOnlyLocked,
       mouseControl: mouseControl,
@@ -420,6 +433,7 @@ class RemoteSessionState {
       width: (j['width'] as num?)?.toInt() ?? 0,
       height: (j['height'] as num?)?.toInt() ?? 0,
       fps: (j['fps'] as num?)?.toInt() ?? 0,
+      network: SessionNetworkStats.fromJson(j),
       watchOnly: j['watch_only'] as bool? ?? false,
       viewOnlyLocked: j['view_only_locked'] as bool? ?? false,
       mouseControl: j['mouse_control'] as bool? ?? true,
@@ -443,6 +457,35 @@ class RemoteSessionState {
       platform: j['platform'] as String? ?? 'unknown',
     );
   }
+}
+
+class SessionNetworkStats {
+  const SessionNetworkStats({
+    this.rttMs,
+    this.videoBitrateBps,
+    this.videoLoss,
+    this.encrypted,
+  });
+
+  factory SessionNetworkStats.fromJson(Map<String, dynamic> json) {
+    double? nonNegative(String key) {
+      final value = (json[key] as num?)?.toDouble();
+      return value != null && value.isFinite && value >= 0 ? value : null;
+    }
+
+    final loss = nonNegative('video_loss');
+    return SessionNetworkStats(
+      rttMs: nonNegative('rtt_ms'),
+      videoBitrateBps: nonNegative('video_bitrate_bps')?.toInt(),
+      videoLoss: loss != null && loss <= 1 ? loss : null,
+      encrypted: json['encrypted'] as bool?,
+    );
+  }
+
+  final double? rttMs;
+  final int? videoBitrateBps;
+  final double? videoLoss;
+  final bool? encrypted;
 }
 
 class CoreSnapshot {

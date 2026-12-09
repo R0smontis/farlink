@@ -354,9 +354,19 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) {
             if (!current() || !ready) return;
-            if (value.report != null && (value.report.mode == 0 || value.report.mode == 1))
-                event(Map.of("fps", value.fps, "traversal", value.report.mode == 0 ? "direct" : "relay"));
-            else event(Map.of("fps", value.fps));
+            Map<String, Object> stats = new java.util.HashMap<>();
+            stats.put("fps", value.fps);
+            stats.put("rtt_ms", Double.isFinite(value.rtt) ? value.rtt : null);
+            if (value.report != null) {
+                stats.put("traversal", value.report.mode == 0 ? "direct" : value.report.mode == 1 ? "relay" : "unknown");
+                stats.put("encrypted", value.report.srtp);
+                RemoteNetworkStatistics.Traffic video = value.report.traffic[0];
+                if (video != null) {
+                    stats.put("video_bitrate_bps", video.inbound);
+                    if (Double.isFinite(video.loss)) stats.put("video_loss", video.loss);
+                }
+            }
+            event(stats);
         }
         @Override public void data(JSONObject message) {
             if (!current()) return;

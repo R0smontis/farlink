@@ -457,7 +457,9 @@ static NSString *Text(NSDictionary *args, NSString *key) {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didUpdateNetworkStats:(CrossDeskNetworkStats)stats localDecoder:(NSString *)decoder localEndpoint:(NSString *)localEndpoint remoteEndpoint:(NSString *)remoteEndpoint {
   if (bridge != _bridge || !_attempt) return;
   NSString *traversal = stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
-  [self emitSession:@{@"traversal": traversal}];
+  [self emitSession:@{@"traversal": traversal, @"rtt_ms": @(stats.rttMilliseconds),
+      @"video_bitrate_bps": @(stats.video.inboundBitrate), @"video_loss": @(stats.video.lossRate),
+      @"encrypted": @(stats.srtpActive)}];
 }
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
   [NSNotificationCenter.defaultCenter removeObserver:self];

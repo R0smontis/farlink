@@ -11,14 +11,18 @@ class MoreToolsDialog extends StatelessWidget {
   const MoreToolsDialog({
     super.key,
     required this.device,
-    required this.onEnterDesktop,
+    required this.onFileTransfer,
+    required this.onPortForward,
+    required this.onPrivacySession,
     required this.onWatchMode,
     required this.onWake,
     required this.onCopyEndpoint,
   });
 
   final DeviceEntry device;
-  final VoidCallback onEnterDesktop;
+  final VoidCallback onFileTransfer;
+  final VoidCallback onPortForward;
+  final VoidCallback onPrivacySession;
   final VoidCallback onWatchMode;
   final VoidCallback onWake;
   final VoidCallback onCopyEndpoint;
@@ -49,7 +53,7 @@ class MoreToolsDialog extends StatelessWidget {
                 tinted: true,
                 onTap: () {
                   Navigator.of(context).pop();
-                  onEnterDesktop();
+                  onFileTransfer();
                 },
               ),
               _MoreToolRow(
@@ -67,16 +71,16 @@ class MoreToolsDialog extends StatelessWidget {
                 tinted: true,
                 onTap: () {
                   Navigator.of(context).pop();
-                  onEnterDesktop();
+                  onPortForward();
                 },
               ),
               _MoreToolRow(
                 icon: LucideIcons.eyeOff,
-                label: '隐私屏连接',
+                label: '连接后开启防窥',
                 tinted: true,
                 onTap: () {
                   Navigator.of(context).pop();
-                  onEnterDesktop();
+                  onPrivacySession();
                 },
               ),
               const SizedBox(height: 6),
@@ -133,7 +137,9 @@ class _MoreToolRowState extends State<_MoreToolRow> {
     final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
     final bg = widget.tinted
         ? (_hovered ? tokens.keycapBg : tokens.cardBg)
-        : (_hovered && widget.enabled ? tokens.cardHoverBg : tokens.workspaceBg);
+        : (_hovered && widget.enabled
+              ? tokens.cardHoverBg
+              : tokens.workspaceBg);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),

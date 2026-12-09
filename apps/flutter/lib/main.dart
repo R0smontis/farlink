@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -6,7 +7,10 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'core/farlink_controller.dart';
+import 'core/farlink_models.dart';
 import 'theme/farlink_theme.dart';
+import 'ui/dialogs/file_transfer_dialog.dart';
+import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
 import 'ui/split_home/split_home_shell.dart';
 
@@ -66,9 +70,67 @@ class _FarlinkRootHost extends ConsumerStatefulWidget {
 class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
   int _lastToastId = 0;
 
+  void _openRequestedTool(RemoteSessionState? session) {
+    final pending = ref.read(sessionToolIntentProvider.notifier);
+    final tool = pending.state;
+    if (tool == null) return;
+    if (session == null || session.isFailed) {
+      pending.state = null;
+      return;
+    }
+    if (!session.isConnected) return;
+    if (tool == SessionToolIntent.privacy &&
+        !session.privacyAvailable &&
+        !session.watchOnly) {
+      return;
+    }
+    pending.state = null;
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (session.watchOnly || session.viewOnlyLocked) {
+      ctrl.emitToast('仅观看会话不能使用此工具', isError: true);
+      return;
+    }
+    switch (tool) {
+      case SessionToolIntent.files:
+        unawaited(
+          showFileTransferDialog(context, controller: ctrl, session: session),
+        );
+      case SessionToolIntent.ports:
+        unawaited(
+          showSessionToolsDialog(
+            context,
+            remoteId: session.remoteId,
+            displayModes: false,
+          ),
+        );
+      case SessionToolIntent.privacy:
+        ctrl.setPrivacyScreen(true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(farlinkControllerProvider);
+    ref.listen(
+      farlinkControllerProvider.select((value) {
+        final s = value.activeSession;
+        return (s?.remoteId, s?.status, s?.privacyAvailable, s?.watchOnly);
+      }),
+      (_, _) =>
+          _openRequestedTool(ref.read(farlinkControllerProvider).activeSession),
+    );
+    if (Platform.isWindows) {
+      ref.listen(
+        farlinkControllerProvider.select(
+          (value) => value.activeSessionId != null && !value.smallWindowMode,
+        ),
+        (_, inSession) {
+          windowManager.setTitleBarStyle(
+            inSession ? TitleBarStyle.hidden : TitleBarStyle.normal,
+          );
+        },
+      );
+    }
     final toast = state.latestToast;
     if (toast != null && toast.id != _lastToastId) {
       _lastToastId = toast.id;

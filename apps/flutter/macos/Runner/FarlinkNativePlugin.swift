@@ -154,6 +154,16 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
       }
       result(nil)
 
+    case "trafficLightCenter":
+      guard let window = window ?? NSApp.keyWindow,
+            let close = window.standardWindowButton(.closeButton),
+            let content = window.contentView else {
+        result(nil)
+        return
+      }
+      let center = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: content)
+      result(Double(content.isFlipped ? center.y - content.bounds.minY : content.bounds.maxY - center.y))
+
     case "setSmallWindowMode":
       let enabled = args["enabled"] as? Bool ?? false
       let opacity = (args["opacity"] as? NSNumber)?.doubleValue ?? 1.0

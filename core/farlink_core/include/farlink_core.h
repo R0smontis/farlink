@@ -112,6 +112,25 @@ FARLINK_CORE_API int32_t farlink_core_session_set_host_mute(
 FARLINK_CORE_API int32_t farlink_core_session_set_privacy(
     FarlinkCore* core, const char* remote_id, int32_t enabled);
 
+// Isolated file-transfer command group. Call on the same UI thread as tick.
+// `open` is a LOCAL, explicit connection-scoped consent action: it uses the
+// production FileTransferManager::OpenBrowser policy, never an IPC/service
+// permission bypass. Other operations require that grant and the same live
+// authenticated, non-watch-only session. Closing a dialog does not revoke the
+// connection's browser grant; disconnecting does.
+// Commands: open, poll, list(path, local), cancel_list(id),
+// send(path; legacy regular files), copy(paths, destination, download), cancel(id).
+// poll returns capabilities, transfer progress and drained browser events.
+// Returns JSON {ok:bool, ...}, or NULL for an invalid core. Free the result with
+// farlink_core_free_string. Additive/optional symbol within ABI 2.
+FARLINK_CORE_API char* farlink_core_files_command_json(
+    FarlinkCore* core, const char* remote_id, const char* command_json);
+
+// Desktop session tools. Commands use the live session and its existing
+// host authorization. Release replies via farlink_core_free_string.
+FARLINK_CORE_API char* farlink_core_session_tool_json(
+    FarlinkCore* core, const char* remote_id, const char* command_json);
+
 // Zero-copy video & fast-path input
 FARLINK_CORE_API void farlink_core_set_video_callback(
     FarlinkCore* core, FarlinkVideoFrameCallback cb, void* user_data);

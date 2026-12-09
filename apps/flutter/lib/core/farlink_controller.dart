@@ -14,6 +14,12 @@ enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites }
 
 enum FarlinkThemeMode { system, light, dark }
 
+enum SessionToolIntent { files, ports, privacy }
+
+final sessionToolIntentProvider = StateProvider<SessionToolIntent?>(
+  (ref) => null,
+);
+
 class QuickLaunchItem {
   const QuickLaunchItem({
     required this.id,
@@ -267,6 +273,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         privacyAvailable: args['privacyAvailable'] as bool?,
         privacyActive: args['privacyActive'] as bool?,
         fps: (args['fps'] as num?)?.toInt(),
+        network: args.containsKey('rtt_ms')
+            ? SessionNetworkStats.fromJson(args)
+            : null,
       ),
     );
   }
@@ -1162,7 +1171,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       'relay' => '中转',
       _ => '—',
     };
-    return '$route · ${s.width}×${s.height} · ${s.fps > 0 ? '${s.fps} fps' : '—'}';
+    final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '—';
+    final frames = s.fps > 0 ? '${s.fps} fps' : '—';
+    return [
+      '$route · $format · $frames',
+      if (s.network.rttMs case final rtt?) '${rtt.toStringAsFixed(1)} ms',
+      if (s.network.videoBitrateBps case final bps?)
+        '${(bps / 1000000).toStringAsFixed(1)} Mbps',
+      if (s.network.videoLoss case final loss?)
+        '丢包 ${(loss * 100).toStringAsFixed(1)}%',
+    ].join(' · ');
   }
 
   void _updateSessionOverride(

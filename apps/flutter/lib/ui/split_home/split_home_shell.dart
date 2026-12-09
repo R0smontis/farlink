@@ -56,6 +56,26 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
         );
   }
 
+  Future<void> _connectTool(DeviceEntry device, SessionToolIntent tool) async {
+    final state = ref.read(farlinkControllerProvider);
+    if (state.mobileViewer) {
+      ref
+          .read(farlinkControllerProvider.notifier)
+          .emitToast('此工具仅支持桌面端', isError: true);
+      return;
+    }
+    final pending = ref.read(sessionToolIntentProvider.notifier);
+    pending.state = tool;
+    final provider = ProviderScope.containerOf(context, listen: false);
+    try {
+      await _connectDevice(device);
+    } finally {
+      if (provider.read(farlinkControllerProvider).activeSessionId == null) {
+        pending.state = null;
+      }
+    }
+  }
+
   Future<void> _connectDevice(
     DeviceEntry device, {
     bool viewOnly = false,
@@ -162,7 +182,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
       context: context,
       builder: (_) => MoreToolsDialog(
         device: device,
-        onEnterDesktop: () => _connectDevice(device, viewOnly: false),
+        onFileTransfer: () => _connectTool(device, SessionToolIntent.files),
+        onPortForward: () => _connectTool(device, SessionToolIntent.ports),
+        onPrivacySession: () => _connectTool(device, SessionToolIntent.privacy),
         onWatchMode: () => _connectDevice(device, viewOnly: true),
         onWake: () => ctrl.wakeDevice(device.wakeMac),
         onCopyEndpoint: () {
@@ -400,6 +422,10 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
             onEnterDesktop: () =>
                 _connectDevice(selectedDevice, viewOnly: false),
             onWatchMode: () => _connectDevice(selectedDevice, viewOnly: true),
+            onFileTransfer: () =>
+                _connectTool(selectedDevice, SessionToolIntent.files),
+            onPortForward: () =>
+                _connectTool(selectedDevice, SessionToolIntent.ports),
             onOpenMoreTools: () => _openMoreTools(selectedDevice),
             onAddQuickLaunch: () => _openAddQuickLaunch(selectedDevice),
           );

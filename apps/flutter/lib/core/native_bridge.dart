@@ -89,6 +89,15 @@ class FarlinkNativeBridge {
     });
   }
 
+  static Future<double?> trafficLightCenter() async {
+    if (!Platform.isMacOS) return null;
+    try {
+      return await _channel.invokeMethod<double>('trafficLightCenter');
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   static Future<void> setSmallWindowMode({
     required bool enabled,
     required double opacity,

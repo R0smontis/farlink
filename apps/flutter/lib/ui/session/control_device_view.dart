@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
@@ -6,15 +7,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'remote_key_code.dart';
+import 'session_network_panel.dart';
 import 'view_mode_toolbar.dart';
+import 'view_annotations.dart';
 
 /// ② 会话窗口 (`ControlDeviceWindowController` + `RemoteFrameViewController`
 /// + `HotZoneOverlay` + SmallWindow top bar/error view in 05-界面结构.md).
@@ -34,6 +39,93 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   final _surfaceKey = GlobalKey();
   Rect? _menuAnchor;
   bool _menuFromBall = false;
+  double _trafficLightCenter = 16;
+  final _annotations = ViewAnnotations();
+  bool _actualSize = false;
+  bool _annotating = false;
+  bool _pinToolbar = false;
+  bool _hideFullscreenBall = false;
+  bool _swapCtrlCommand = false;
+  final _localShortcutKeys = <PhysicalKeyboardKey>{};
+
+  KeyEventResult _handleLocalShortcut(
+    KeyEvent event,
+    FarlinkController ctrl,
+    FarlinkAppState state,
+    RemoteSessionState session,
+  ) {
+    if (_localShortcutKeys.contains(event.physicalKey)) {
+      if (event is KeyUpEvent) _localShortcutKeys.remove(event.physicalKey);
+      return KeyEventResult.handled;
+    }
+    if (event is! KeyDownEvent || state.mobileViewer) {
+      return KeyEventResult.ignored;
+    }
+    final keys = HardwareKeyboard.instance;
+    if (!keys.isControlPressed ||
+        !keys.isAltPressed ||
+        keys.isMetaPressed ||
+        keys.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.enter) {
+      unawaited(ctrl.setFullscreen(!state.fullscreen));
+    } else if (key == LogicalKeyboardKey.keyN &&
+        session.isConnected &&
+        session.displayCount > 1) {
+      ctrl.selectSessionDisplay(
+        (session.selectedDisplay + 1) % session.displayCount,
+      );
+    } else if (key == LogicalKeyboardKey.keyV && !session.viewOnlyLocked) {
+      ctrl.setWatchOnly(!session.watchOnly);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    _localShortcutKeys.add(event.physicalKey);
+    return KeyEventResult.handled;
+  }
+
+  final _elapsed = ValueNotifier(Duration.zero);
+  final _connectedClock = Stopwatch();
+  Timer? _clockTick;
+
+  void _setClockRunning(bool connected) {
+    _clockTick?.cancel();
+    _clockTick = null;
+    _connectedClock.stop();
+    _connectedClock.reset();
+    _elapsed.value = Duration.zero;
+    if (connected && defaultTargetPlatform == TargetPlatform.windows) {
+      _connectedClock.start();
+      _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
+        _elapsed.value = _connectedClock.elapsed;
+      });
+    }
+  }
+
+  void _setActualSize(bool enabled) {
+    _setZoom(1);
+    setState(() => _actualSize = enabled);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _setClockRunning(
+      ref.read(farlinkControllerProvider).activeSession?.isConnected == true,
+    );
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      unawaited(_alignWithTrafficLights());
+    }
+  }
+
+  Future<void> _alignWithTrafficLights() async {
+    final center = await FarlinkNativeBridge.trafficLightCenter();
+    if (mounted && center != null && center != _trafficLightCenter) {
+      setState(() => _trafficLightCenter = center);
+    }
+  }
 
   void _openControlCenter(BuildContext anchor, {bool fromBall = false}) {
     final surface =
@@ -64,7 +156,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   @override
   void dispose() {
     _hotZoneHideTimer?.cancel();
+    _clockTick?.cancel();
+    _elapsed.dispose();
     _transformCtrl.dispose();
+    _annotations.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -143,19 +238,46 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     final session = state.activeSession;
     final tokens = FarlinkTokens.of(context);
     if (session == null) return const SizedBox.shrink();
+    ref.listen(
+      farlinkControllerProvider.select(
+        (value) => value.activeSession?.isConnected,
+      ),
+      (_, connected) => _setClockRunning(connected == true),
+    );
+    ref.listen(
+      farlinkControllerProvider.select(
+        (value) => value.activeSession?.watchOnly,
+      ),
+      (_, watchOnly) {
+        if (watchOnly != true && _annotating) {
+          setState(() => _annotating = false);
+        }
+      },
+    );
 
-    final showTopBar = !state.fullscreen || _hotZoneVisible;
-    final barHeight = state.smallWindowMode
+    final showTopBar = !state.fullscreen || _hotZoneVisible || _pinToolbar;
+    final macTitleBar =
+        defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
+    final windowsTitleBar =
+        defaultTargetPlatform == TargetPlatform.windows && !state.fullscreen;
+    final barHeight = macTitleBar
+        ? 2 * _trafficLightCenter + 1
+        : state.smallWindowMode
         ? 32.0
         : state.mobileViewer
         ? 48.0
+        : windowsTitleBar
+        ? kWindowCaptionHeight
         : 38.0;
 
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
       onFocusChange: (focused) {
-        if (!focused) ctrl.releaseSessionInput();
+        if (!focused) {
+          ctrl.releaseSessionInput();
+          _localShortcutKeys.clear();
+        }
       },
       onKeyEvent: (_, event) {
         if (_menuAnchor != null &&
@@ -164,13 +286,27 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
           _closeControlCenter();
           return KeyEventResult.handled;
         }
+        if (_menuAnchor == null &&
+            _handleLocalShortcut(event, ctrl, state, session) ==
+                KeyEventResult.handled) {
+          return KeyEventResult.handled;
+        }
         if (_menuAnchor != null ||
             session.watchOnly ||
             session.viewOnlyLocked) {
           return KeyEventResult.ignored;
         }
         if (event is KeyDownEvent || event is KeyUpEvent) {
-          final code = remoteKeyCode(event.physicalKey);
+          var code = remoteKeyCode(event.physicalKey);
+          if (_swapCtrlCommand) {
+            code = switch (code) {
+              0xa2 => 0x5b,
+              0xa3 => 0x5c,
+              0x5b => 0xa2,
+              0x5c => 0xa3,
+              _ => code,
+            };
+          }
           if (code == null) return KeyEventResult.ignored;
           ctrl.sendKey(keyCode: code, isDown: event is KeyDownEvent);
           return KeyEventResult.handled;
@@ -180,179 +316,204 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
       child: ColoredBox(
         color: const Color(0xFF0A0B0E),
         child: SafeArea(
-          child: Stack(
-            key: _surfaceKey,
-            fit: StackFit.expand,
-            children: [
-              // Video surface with zoom/pan & pointer dispatch
-              Positioned.fill(
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    top: state.fullscreen ? 0 : barHeight,
-                  ),
-                  child: _VideoViewport(
-                    textureId: state.activeTextureId,
-                    status: session.status,
-                    sourceWidth: session.width,
-                    sourceHeight: session.height,
-                    credentialRejected: session.credentialRejected,
-                    displayName: session.displayName,
-                    watchOnly: session.watchOnly,
-                    smallWindowMode: state.smallWindowMode,
-                    transformController: _transformCtrl,
-                    onScaleChanged: (s) => setState(() => _zoomScale = s),
-                    onPointerEvent: (flag, nx, ny, wheel) => ctrl.sendMouse(
-                      actionFlag: flag,
-                      normX: nx,
-                      normY: ny,
-                      wheelY: wheel,
+          child: LayoutBuilder(
+            builder: (context, constraints) => Stack(
+              key: _surfaceKey,
+              fit: StackFit.expand,
+              children: [
+                // Video surface with zoom/pan & pointer dispatch
+                Positioned.fill(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      top: state.fullscreen ? 0 : barHeight,
                     ),
-                    onReconnect: () => _reconnect(ctrl, session),
-                    onDisconnect: ctrl.disconnectActiveSession,
+                    child: _VideoViewport(
+                      textureId: state.activeTextureId,
+                      status: session.status,
+                      sourceWidth: session.width,
+                      sourceHeight: session.height,
+                      credentialRejected: session.credentialRejected,
+                      displayName: session.displayName,
+                      watchOnly: session.watchOnly,
+                      actualSize: _actualSize,
+                      annotating: _annotating,
+                      annotations: _annotations,
+                      smallWindowMode: state.smallWindowMode,
+                      transformController: _transformCtrl,
+                      onScaleChanged: (s) => setState(() => _zoomScale = s),
+                      onPointerEvent: (flag, nx, ny, wheel) => ctrl.sendMouse(
+                        actionFlag: flag,
+                        normX: nx,
+                        normY: ny,
+                        wheelY: wheel,
+                      ),
+                      onReconnect: () => _reconnect(ctrl, session),
+                      onDisconnect: ctrl.disconnectActiveSession,
+                    ),
                   ),
                 ),
-              ),
 
-              // Top HotZone trigger strip for fullscreen mode (`HotZoneOverlay`)
-              if (state.fullscreen)
-                Positioned(
-                  top: 0,
+                // Top HotZone trigger strip for fullscreen mode (`HotZoneOverlay`)
+                if (state.fullscreen)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: 12,
+                    child: MouseRegion(
+                      onEnter: (_) => _showHotZone(),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+
+                // Top bar: Small-window top bar OR ControlDeviceTitleBar / HotZone bar
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 160),
+                  curve: Curves.easeOut,
+                  top: showTopBar ? 0 : -barHeight,
                   left: 0,
                   right: 0,
-                  height: 12,
                   child: MouseRegion(
                     onEnter: (_) => _showHotZone(),
-                    child: const SizedBox.expand(),
+                    onExit: (_) {
+                      if (state.fullscreen) _scheduleHideHotZone();
+                    },
+                    child: state.smallWindowMode
+                        ? _SmallWindowTopBar(
+                            title: session.displayName,
+                            height: barHeight,
+                            leadingInset: macTitleBar ? 84 : 12,
+                            opacity: state.smallWindowOpacity,
+                            onOpacityChanged: ctrl.setSmallWindowOpacity,
+                            onRestore: () => ctrl.setSmallWindowMode(false),
+                            onOpenMenu: (anchor) => _openControlCenter(anchor),
+                          )
+                        : _SessionTopBar(
+                            title: session.displayName,
+                            status: session.status,
+                            traversal: session.traversal,
+                            onOpenNetwork: ctrl.toggleStatsOverlay,
+                            displayNumber: session.selectedDisplay + 1,
+                            onSwitchDisplay:
+                                session.displayCount > 1 && session.isConnected
+                                ? () => ctrl.selectSessionDisplay(
+                                    (session.selectedDisplay + 1) %
+                                        session.displayCount,
+                                  )
+                                : null,
+                            windowsTitleBar: windowsTitleBar,
+                            duration: _elapsed,
+                            onWindowsClose: ctrl.disconnectActiveSession,
+                            watchOnly: session.watchOnly,
+                            viewOnlyLocked: session.viewOnlyLocked,
+                            height: barHeight,
+                            leadingInset: macTitleBar ? 84 : 12,
+                            mobile: state.mobileViewer,
+                            onOpenMenu: (anchor) => _openControlCenter(anchor),
+                            onSendText:
+                                session.isConnected && !session.watchOnly
+                                ? () => _enterRemoteText(ctrl)
+                                : null,
+                            fullscreen: state.fullscreen,
+                            showMenuButton:
+                                !state.fullscreen || _hideFullscreenBall,
+                            onToggleWatch: () =>
+                                ctrl.setWatchOnly(!session.watchOnly),
+                            onToggleFullscreen: () =>
+                                ctrl.setFullscreen(!state.fullscreen),
+                          ),
                   ),
                 ),
 
-              // Top bar: Small-window top bar OR ControlDeviceTitleBar / HotZone bar
-              AnimatedPositioned(
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOut,
-                top: showTopBar ? 0 : -44,
-                left: 0,
-                right: 0,
-                child: MouseRegion(
-                  onEnter: (_) => _showHotZone(),
-                  onExit: (_) {
-                    if (state.fullscreen) _scheduleHideHotZone();
-                  },
-                  child: state.smallWindowMode
-                      ? _SmallWindowTopBar(
-                          title: session.displayName,
-                          opacity: state.smallWindowOpacity,
-                          onOpacityChanged: ctrl.setSmallWindowOpacity,
-                          onRestore: () => ctrl.setSmallWindowMode(false),
-                          onDisconnect: ctrl.disconnectActiveSession,
-                        )
-                      : _SessionTopBar(
-                          title: session.displayName,
-                          status: session.status,
-                          traversal: session.traversal,
-                          watchOnly: session.watchOnly,
-                          viewOnlyLocked: session.viewOnlyLocked,
-                          height: barHeight,
-                          mobile: state.mobileViewer,
-                          onOpenMenu: (anchor) => _openControlCenter(anchor),
-                          onSendText: session.isConnected && !session.watchOnly
-                              ? () => _enterRemoteText(ctrl)
-                              : null,
-                          fullscreen: state.fullscreen,
-                          onToggleWatch: () =>
-                              ctrl.setWatchOnly(!session.watchOnly),
-                          onToggleFullscreen: () =>
-                              ctrl.setFullscreen(!state.fullscreen),
-                          onDisconnect: ctrl.disconnectActiveSession,
-                        ),
+                SessionNetworkPanel(
+                  session: session,
+                  viewport: constraints.biggest,
+                  visible: state.showStatsOverlay && !state.smallWindowMode,
                 ),
-              ),
 
-              // Network stats HUD overlay (optional)
-              if (state.showStatsOverlay && !state.smallWindowMode)
-                Positioned(
-                  left: 14,
-                  bottom: 14,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 7,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xCC111318),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0x33FFFFFF)),
-                    ),
-                    child: Text(
-                      ctrl.sessionNetworkSummary(),
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: Color(0xFFF3F4F6),
-                        fontFeatures: [FontFeature.tabularFigures()],
+                // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
+                if (session.watchOnly && !state.smallWindowMode)
+                  Positioned(
+                    bottom: 18,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: ViewModeToolbar(
+                        zoomScale: _zoomScale,
+                        viewOnlyLocked: session.viewOnlyLocked,
+                        showSmallWindow: !state.mobileViewer,
+                        smallWindowMode: state.smallWindowMode,
+                        annotating: _annotating,
+                        onToggleAnnotation: session.isConnected
+                            ? () => setState(() => _annotating = !_annotating)
+                            : null,
+                        onClearAnnotations: _annotations.clear,
+                        onZoomOut: () => _setZoom(_zoomScale - 0.25),
+                        onZoomReset: () => _setActualSize(false),
+                        onZoomIn: () => _setZoom(_zoomScale + 0.25),
+                        onToggleSmallWindow: () =>
+                            ctrl.setSmallWindowMode(!state.smallWindowMode),
+                        onReturnToControl: () => ctrl.setWatchOnly(false),
                       ),
                     ),
                   ),
-                ),
 
-              // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
-              if (session.watchOnly && !state.smallWindowMode)
-                Positioned(
-                  bottom: 18,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: ViewModeToolbar(
-                      zoomScale: _zoomScale,
-                      viewOnlyLocked: session.viewOnlyLocked,
-                      showSmallWindow: !state.mobileViewer,
-                      smallWindowMode: state.smallWindowMode,
-                      onZoomOut: () => _setZoom(_zoomScale - 0.25),
-                      onZoomReset: () => _setZoom(1.0),
-                      onZoomIn: () => _setZoom(_zoomScale + 0.25),
-                      onToggleSmallWindow: () =>
-                          ctrl.setSmallWindowMode(!state.smallWindowMode),
-                      onReturnToControl: () => ctrl.setWatchOnly(false),
+                if (!state.smallWindowMode &&
+                    state.fullscreen &&
+                    !_hideFullscreenBall)
+                  FloatingBallOverlay(
+                    onOpen: (anchor) =>
+                        _openControlCenter(anchor, fromBall: true),
+                  ),
+
+                // Small-window corner opacity badge when dimmed
+                if (state.smallWindowMode && state.smallWindowOpacity < 0.99)
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: tokens.cardBg.withValues(alpha: 0.8),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        '${(state.smallWindowOpacity * 100).round()}%',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
                     ),
                   ),
-                ),
-
-              if (!state.smallWindowMode && state.fullscreen)
-                FloatingBallOverlay(
-                  onOpen: (anchor) =>
-                      _openControlCenter(anchor, fromBall: true),
-                ),
-
-              // Small-window corner opacity badge when dimmed
-              if (state.smallWindowMode && state.smallWindowOpacity < 0.99)
-                Positioned(
-                  right: 8,
-                  bottom: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: tokens.cardBg.withValues(alpha: 0.8),
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Text(
-                      '${(state.smallWindowOpacity * 100).round()}%',
-                      style: TextStyle(fontSize: 10, color: tokens.textPrimary),
+                if (_menuAnchor case final anchor?)
+                  Positioned.fill(
+                    child: ControlCenterMenu(
+                      anchor: anchor,
+                      fromBall: _menuFromBall,
+                      onClose: _closeControlCenter,
+                      onZoom: (factor) => _setZoom(_zoomScale * factor),
+                      actualSize: _actualSize,
+                      onActualSize: _setActualSize,
+                      pinnedToolbar: _pinToolbar,
+                      onTogglePinnedToolbar: () =>
+                          setState(() => _pinToolbar = !_pinToolbar),
+                      fullscreenBallHidden: _hideFullscreenBall,
+                      onToggleFullscreenBall: () => setState(
+                        () => _hideFullscreenBall = !_hideFullscreenBall,
+                      ),
+                      swapCtrlCommand: _swapCtrlCommand,
+                      onToggleCtrlCommand: () {
+                        ctrl.releaseSessionInput();
+                        setState(() => _swapCtrlCommand = !_swapCtrlCommand);
+                      },
                     ),
                   ),
-                ),
-              if (_menuAnchor case final anchor?)
-                Positioned.fill(
-                  child: ControlCenterMenu(
-                    anchor: anchor,
-                    fromBall: _menuFromBall,
-                    onClose: _closeControlCenter,
-                    onZoom: (factor) =>
-                        _setZoom(factor == 0 ? 1 : _zoomScale * factor),
-                  ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -369,6 +530,9 @@ class _VideoViewport extends StatelessWidget {
     required this.credentialRejected,
     required this.displayName,
     required this.watchOnly,
+    required this.actualSize,
+    required this.annotating,
+    required this.annotations,
     required this.smallWindowMode,
     required this.transformController,
     required this.onScaleChanged,
@@ -384,6 +548,9 @@ class _VideoViewport extends StatelessWidget {
   final bool credentialRejected;
   final String displayName;
   final bool watchOnly;
+  final bool actualSize;
+  final bool annotating;
+  final ViewAnnotations annotations;
   final bool smallWindowMode;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
@@ -471,19 +638,33 @@ class _VideoViewport extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, constraints) {
+        final source = Size(sourceWidth.toDouble(), sourceHeight.toDouble());
         final fitted = applyBoxFit(
           BoxFit.contain,
-          Size(sourceWidth.toDouble(), sourceHeight.toDouble()),
+          source,
           constraints.biggest,
         ).destination;
         if (fitted.isEmpty) return const SizedBox.shrink();
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final pixelScale = actualSize
+            ? source.width / (dpr * fitted.width)
+            : 1.0;
         final picture = Center(
           child: SizedBox.fromSize(
             size: fitted,
             child: watchOnly
-                ? Texture(
-                    textureId: textureId!,
-                    filterQuality: FilterQuality.medium,
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Texture(
+                        textureId: textureId!,
+                        filterQuality: FilterQuality.medium,
+                      ),
+                      ViewAnnotationSurface(
+                        model: annotations,
+                        enabled: annotating,
+                      ),
+                    ],
                   )
                 : _RemotePointerSurface(
                     textureId: textureId!,
@@ -492,14 +673,36 @@ class _VideoViewport extends StatelessWidget {
                   ),
           ),
         );
-        if (!watchOnly) return picture;
+        final scaled = pixelScale == 1
+            ? picture
+            : Transform.scale(scale: pixelScale, child: picture);
+        if (!watchOnly) return ClipRect(child: scaled);
+        final margin = pixelScale > 1
+            ? EdgeInsets.symmetric(
+                horizontal:
+                    math.max(
+                      0,
+                      fitted.width * pixelScale - constraints.maxWidth,
+                    ) /
+                    2,
+                vertical:
+                    math.max(
+                      0,
+                      fitted.height * pixelScale - constraints.maxHeight,
+                    ) /
+                    2,
+              )
+            : EdgeInsets.zero;
         return InteractiveViewer(
           transformationController: transformController,
           minScale: 0.5,
           maxScale: 4.0,
+          boundaryMargin: margin,
+          panEnabled: !annotating,
+          scaleEnabled: !annotating,
           onInteractionUpdate: (_) =>
               onScaleChanged(transformController.value.getMaxScaleOnAxis()),
-          child: picture,
+          child: scaled,
         );
       },
     );
@@ -626,13 +829,20 @@ class _SessionTopBar extends StatelessWidget {
     required this.watchOnly,
     required this.viewOnlyLocked,
     required this.height,
+    required this.leadingInset,
     required this.mobile,
     required this.onOpenMenu,
+    required this.onOpenNetwork,
+    required this.displayNumber,
+    required this.onSwitchDisplay,
+    required this.windowsTitleBar,
+    required this.duration,
+    required this.onWindowsClose,
     required this.onSendText,
     required this.fullscreen,
+    required this.showMenuButton,
     required this.onToggleWatch,
     required this.onToggleFullscreen,
-    required this.onDisconnect,
   });
 
   final String title;
@@ -641,13 +851,20 @@ class _SessionTopBar extends StatelessWidget {
   final bool watchOnly;
   final bool viewOnlyLocked;
   final double height;
+  final double leadingInset;
   final bool mobile;
   final void Function(BuildContext) onOpenMenu;
+  final VoidCallback onOpenNetwork;
+  final int displayNumber;
+  final VoidCallback? onSwitchDisplay;
+  final bool windowsTitleBar;
+  final ValueListenable<Duration> duration;
+  final VoidCallback onWindowsClose;
   final VoidCallback? onSendText;
   final bool fullscreen;
+  final bool showMenuButton;
   final VoidCallback onToggleWatch;
   final VoidCallback onToggleFullscreen;
-  final VoidCallback onDisconnect;
 
   @override
   Widget build(BuildContext context) {
@@ -655,10 +872,8 @@ class _SessionTopBar extends StatelessWidget {
     return Container(
       height: height,
       padding: EdgeInsets.only(
-        left: defaultTargetPlatform == TargetPlatform.macOS && !fullscreen
-            ? 84
-            : 12,
-        right: 12,
+        left: leadingInset,
+        right: windowsTitleBar ? 0 : 12,
       ),
       decoration: BoxDecoration(
         color: tokens.workspaceBg.withValues(alpha: 0.94),
@@ -678,28 +893,69 @@ class _SessionTopBar extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Flexible(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: tokens.textPrimary,
-              ),
-            ),
+            child: windowsTitleBar
+                ? DragToMoveArea(child: _title(tokens))
+                : _title(tokens),
           ),
           const SizedBox(width: 8),
-          ShadBadge.secondary(
-            child: Text(switch (status) {
-              'connected' when traversal == 'direct' => '直连',
-              'connected' when traversal == 'relay' => '中转',
-              'connected' => '已连接',
-              'connecting' => '连接中',
-              _ => '已断开',
-            }, style: const TextStyle(fontSize: 10)),
+          if (windowsTitleBar)
+            ShadButton.ghost(
+              size: ShadButtonSize.sm,
+              height: 26,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              onPressed: onSwitchDisplay,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(LucideIcons.monitor, size: 13),
+                  const SizedBox(width: 5),
+                  Text(
+                    '显示屏 $displayNumber',
+                    style: TextStyle(color: tokens.textPrimary, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+          ShadButton.ghost(
+            size: ShadButtonSize.sm,
+            height: mobile ? 48 : 24,
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            onPressed: onOpenNetwork,
+            child: ShadBadge.secondary(
+              child: Text(switch (status) {
+                'connected' when traversal == 'direct' => '直连',
+                'connected' when traversal == 'relay' => '中转',
+                'connected' => '已连接',
+                'connecting' => '连接中',
+                _ => '已断开',
+              }, style: const TextStyle(fontSize: 10)),
+            ),
           ),
-          const Spacer(),
+          if (windowsTitleBar)
+            ValueListenableBuilder<Duration>(
+              valueListenable: duration,
+              builder: (_, value, _) {
+                final s = value.inSeconds;
+                final clock = [
+                  s ~/ 3600,
+                  s ~/ 60 % 60,
+                  s % 60,
+                ].map((n) => n.toString().padLeft(2, '0')).join(':');
+                return Text(
+                  clock,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: tokens.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                );
+              },
+            ),
+          Expanded(
+            child: windowsTitleBar
+                ? const DragToMoveArea(child: SizedBox.expand())
+                : const SizedBox.shrink(),
+          ),
           ShadButton.ghost(
             size: ShadButtonSize.sm,
             height: mobile ? 48 : 26,
@@ -707,7 +963,12 @@ class _SessionTopBar extends StatelessWidget {
             onPressed: viewOnlyLocked ? null : onToggleWatch,
             child: Text(
               watchOnly ? '返回控制' : '观看模式',
-              style: const TextStyle(fontSize: 11.5),
+              style: TextStyle(
+                fontSize: 11.5,
+                color: viewOnlyLocked
+                    ? tokens.textSecondary
+                    : tokens.textPrimary,
+              ),
             ),
           ),
           if (onSendText != null && mobile)
@@ -721,19 +982,8 @@ class _SessionTopBar extends StatelessWidget {
                 child: const Icon(LucideIcons.keyboard, size: 16),
               ),
             ),
-          if (!fullscreen)
-            Builder(
-              builder: (anchor) => ShadTooltip(
-                builder: (_) => const Text('控制中心'),
-                child: ShadButton.ghost(
-                  width: mobile ? 48 : 30,
-                  height: mobile ? 48 : 28,
-                  padding: EdgeInsets.zero,
-                  onPressed: () => onOpenMenu(anchor),
-                  child: const Icon(LucideIcons.slidersHorizontal, size: 16),
-                ),
-              ),
-            ),
+          if (showMenuButton)
+            _ControlCenterButton(mobile: mobile, onOpen: onOpenMenu),
           if (!mobile && fullscreen)
             ShadButton.ghost(
               width: 28,
@@ -742,42 +992,198 @@ class _SessionTopBar extends StatelessWidget {
               onPressed: onToggleFullscreen,
               child: const Icon(LucideIcons.minimize2, size: 14),
             ),
-          const SizedBox(width: 4),
-          ShadButton.destructive(
-            size: ShadButtonSize.sm,
-            height: mobile ? 48 : 26,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            onPressed: onDisconnect,
-            child: const Text('断开', style: TextStyle(fontSize: 11.5)),
+          if (windowsTitleBar)
+            _WindowsCaptionControls(
+              brightness: ShadTheme.of(context).brightness,
+              onClose: onWindowsClose,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _title(FarlinkTokens tokens) => Text(
+    title,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: TextStyle(
+      fontSize: 12.5,
+      fontWeight: FontWeight.w600,
+      color: tokens.textPrimary,
+    ),
+  );
+}
+
+class _WindowsCaptionControls extends StatefulWidget {
+  const _WindowsCaptionControls({
+    required this.brightness,
+    required this.onClose,
+  });
+
+  final Brightness brightness;
+  final VoidCallback onClose;
+
+  @override
+  State<_WindowsCaptionControls> createState() =>
+      _WindowsCaptionControlsState();
+}
+
+class _WindowsCaptionControlsState extends State<_WindowsCaptionControls>
+    with WindowListener {
+  bool _maximized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    windowManager.addListener(this);
+    windowManager.isMaximized().then((value) {
+      if (mounted) setState(() => _maximized = value);
+    });
+  }
+
+  @override
+  void dispose() {
+    windowManager.removeListener(this);
+    super.dispose();
+  }
+
+  @override
+  void onWindowMaximize() => setState(() => _maximized = true);
+
+  @override
+  void onWindowUnmaximize() => setState(() => _maximized = false);
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Semantics(
+        label: '最小化',
+        child: WindowCaptionButton.minimize(
+          brightness: widget.brightness,
+          onPressed: windowManager.minimize,
+        ),
+      ),
+      Semantics(
+        label: _maximized ? '还原窗口' : '最大化',
+        child: _maximized
+            ? WindowCaptionButton.unmaximize(
+                brightness: widget.brightness,
+                onPressed: windowManager.unmaximize,
+              )
+            : WindowCaptionButton.maximize(
+                brightness: widget.brightness,
+                onPressed: windowManager.maximize,
+              ),
+      ),
+      Semantics(
+        label: '关闭远控窗口',
+        child: WindowCaptionButton.close(
+          brightness: widget.brightness,
+          onPressed: widget.onClose,
+        ),
+      ),
+    ],
+  );
+}
+
+class _ControlCenterButton extends StatelessWidget {
+  const _ControlCenterButton({this.mobile = false, required this.onOpen});
+
+  final bool mobile;
+  final void Function(BuildContext) onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return ShadButton.ghost(
+      size: ShadButtonSize.sm,
+      height: mobile ? 48 : 26,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      foregroundColor: tokens.textPrimary,
+      hoverForegroundColor: tokens.textPrimary,
+      pressedForegroundColor: tokens.textPrimary,
+      onPressed: () => onOpen(context),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          CustomPaint(
+            size: const Size.square(16),
+            painter: _ControlCenterGlyph(tokens.textPrimary),
           ),
+          const SizedBox(width: 5),
+          const Text('控制中心', style: TextStyle(fontSize: 12)),
         ],
       ),
     );
   }
 }
 
+class _ControlCenterGlyph extends CustomPainter {
+  const _ControlCenterGlyph(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final outline = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.25;
+    final knob = Paint()..color = color;
+    const radius = Radius.circular(2.75);
+    for (var index = 0; index < 2; index++) {
+      final y = (index + 1) * size.height / 3;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: Offset(size.width / 2, y),
+            width: size.width - 2,
+            height: math.min(5, size.height / 3),
+          ),
+          radius,
+        ),
+        outline,
+      );
+      canvas.drawCircle(
+        Offset(size.width * (index == 0 ? 0.29 : 0.71), y),
+        1.15,
+        knob,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ControlCenterGlyph oldDelegate) =>
+      oldDelegate.color != color;
+}
+
 /// ⑦ 小窗顶部条 (`ControlDeviceSmallWindowTopBar` in 05-界面结构.md).
 class _SmallWindowTopBar extends StatelessWidget {
   const _SmallWindowTopBar({
     required this.title,
+    required this.height,
+    required this.leadingInset,
     required this.opacity,
     required this.onOpacityChanged,
     required this.onRestore,
-    required this.onDisconnect,
+    required this.onOpenMenu,
   });
 
   final String title;
+  final double height;
+  final double leadingInset;
   final double opacity;
   final ValueChanged<double> onOpacityChanged;
   final VoidCallback onRestore;
-  final VoidCallback onDisconnect;
+  final void Function(BuildContext) onOpenMenu;
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      height: height,
+      padding: EdgeInsets.only(left: leadingInset, right: 12),
       decoration: BoxDecoration(
         color: tokens.workspaceBg.withValues(alpha: 0.94),
         border: Border(bottom: BorderSide(color: tokens.border)),
@@ -817,14 +1223,7 @@ class _SmallWindowTopBar extends StatelessWidget {
               color: tokens.textPrimary,
             ),
           ),
-          ShadButton.ghost(
-            size: ShadButtonSize.sm,
-            width: 24,
-            height: 24,
-            padding: EdgeInsets.zero,
-            onPressed: onDisconnect,
-            child: Icon(LucideIcons.x, size: 13, color: tokens.danger),
-          ),
+          _ControlCenterButton(onOpen: onOpenMenu),
         ],
       ),
     );
