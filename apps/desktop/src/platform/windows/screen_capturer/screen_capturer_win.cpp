@@ -931,6 +931,7 @@ void ScreenCapturerWin::MaybeAdoptVirtualDisplay() {
     virtual_display_ready_.store(false, std::memory_order_release);
     // The owner refreshes its display list and input mapping every tick from
     // GetDisplayInfoList(), so the new geometry is picked up without a hint.
+    NotifyPrivacyCapture(true);
   } else {
     LOG_ERROR("Windows capturer: no backend could start on usbmmidd; will retry");
     {
@@ -944,7 +945,6 @@ void ScreenCapturerWin::MaybeAdoptVirtualDisplay() {
     }
     // Retain the stopped instance for Stop() and the next ordered retry.
   }
-  NotifyPrivacyCapture(true);
 }
 
 int ScreenCapturerWin::Pause(int monitor_index) {
