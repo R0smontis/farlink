@@ -358,6 +358,7 @@ int ConfigCenter::Load() {
     // Refuse to overwrite an existing profile that could not be read.
     writable_ = false;
     trusted_devices_only_.store(true);
+    flutter_remote_assist_allowed_ = false;
     discover_paired_shortcuts_.store(false);
     LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
     return -1;
@@ -582,6 +583,7 @@ int ConfigCenter::Load() {
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
+  flutter_remote_assist_allowed_ = ini_->GetBoolValue(section_, "flutter_remote_assist_allowed", true);
   account_auto_trust_enabled_.store(
       ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
   save_remote_previews_.store(
@@ -1507,6 +1509,12 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
   return 0;
 }
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
+int ConfigCenter::SetFlutterRemoteAssistAllowed(bool enabled) {
+  if (StoreValues({{"flutter_remote_assist_allowed", enabled ? "true" : "false"}}) != 0)
+    return -1;
+  flutter_remote_assist_allowed_ = enabled;
+  return 0;
+}
 int ConfigCenter::SetAccountAutoTrustEnabled(bool enabled) {
   if (StoreValues({{"account_auto_trust_enabled",
                     enabled ? "true" : "false"}}) != 0)

@@ -16,6 +16,7 @@ void GuiRuntime::InitializeTrustedDevices(const std::filesystem::path& directory
 }
 
 bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
+  if (!incoming_assistance_allowed_.load()) return false;
 #ifdef _WIN32
   if (managed_host_frontend_ && id.rfind("lan/", 0) != 0) {
     std::lock_guard lock(local_host_state_mutex_);
@@ -34,6 +35,7 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
   if (managed_host_frontend_ && !events->IsDirect()) return TrustedControllerAllowed(id);
   const bool required = config_center_->IsTrustedDevicesOnly();
   std::lock_guard lock(controller_trust_mutex_);
+  const bool allowed_by_policy = incoming_assistance_allowed_.load();
   const auto previous = controller_trust_.find(id);
   // Non-connected statuses clear this state. Duplicate Connected notifications
   // in the same application session must not restart the challenge or timeout.
@@ -41,14 +43,14 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
     auto& state = previous->second;
     const bool allow_account =
         !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-    const bool allowed =
-        !required || state.IsTrusted(trusted_devices_.get(), allow_account);
+    const bool allowed = allowed_by_policy &&
+        (!required || state.IsTrusted(trusted_devices_.get(), allow_account));
     state.pending = !allowed;
     return allowed;
   }
   ControllerTrust state;
   state.events = events;
-  state.pending = required;
+  state.pending = required || !allowed_by_policy;
   state.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   try {
     if (!trusted_devices_) {
@@ -61,8 +63,9 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
     state.invalid = true;
     state.failure_reason = "challenge_generation_failed";
   }
+  const bool allowed = !state.pending;
   controller_trust_[id] = std::move(state);
-  return !required;
+  return allowed;
 }
 
 void GuiRuntime::ForgetControllerTrust(const std::string& id, PeerEventHandler* events) {
@@ -173,11 +176,13 @@ void GuiRuntime::TickControllerTrust() {
       if (managed_host_frontend_ && state.events == peer_events_.get()) continue;
       if (state.closing) continue;
       const bool trusted = state.IsTrusted(trusted_devices_.get(), allow_account);
-      if (required && (state.invalid || (state.verified && !trusted) ||
-                       (!state.verified && now >= state.deadline))) {
-        const char* reason = state.invalid
-            ? (state.failure_reason ? state.failure_reason : "invalid_proof")
-            : (state.verified ? "public_key_not_trusted" : "proof_timeout");
+      const bool assistance_allowed = incoming_assistance_allowed_.load();
+      if (!assistance_allowed ||
+          (required && (state.invalid || (state.verified && !trusted) ||
+                        (!state.verified && now >= state.deadline)))) {
+        const char* reason = !assistance_allowed ? "remote_assistance_disabled"
+            : state.invalid ? (state.failure_reason ? state.failure_reason : "invalid_proof")
+                            : (state.verified ? "public_key_not_trusted" : "proof_timeout");
         state.invalid = true;
         state.closing = true;
         actions.push_back({id, state.events, {}, -1, {}, reason});
@@ -198,8 +203,7 @@ void GuiRuntime::TickControllerTrust() {
     auto callback = events->EnterCallback();
     if (!callback) continue;
     if (action.kind < 0) {
-      LOG_WARN("Reject controller: trusted device verification required; reason={}",
-               action.rejection_reason);
+      LOG_WARN("Reject controller; reason={}", action.rejection_reason);
       transfers_.Cancel(events.get(), action.id);
       remote_input_.Disconnect(action.id);
       CloseServerController(action.id);

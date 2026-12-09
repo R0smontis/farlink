@@ -97,6 +97,8 @@ class SessionManager {
   // Refreshed by Tick; UI and listener maintenance share the same snapshot.
   const std::vector<Interface>& interfaces() const { return interfaces_; }
   void SetListenAll(bool enabled);
+  // Enable or revoke incoming sessions without affecting outgoing connections.
+  void SetIncomingEnabled(bool enabled);
   unsigned PortFor(const std::string& address) const {
     return identity_.PortFor(identity_.listen_all() ? kAllInterfaces : address);
   }
@@ -210,6 +212,7 @@ class SessionManager {
   std::map<std::string, ListenerIssue> listener_errors_, listener_warnings_;
   uint64_t epoch_ = 1;
   bool stopping_ = false, network_drained_ = false;
+  bool incoming_enabled_ = true;
   std::chrono::steady_clock::time_point interface_check_{};
   std::future<std::pair<std::string, nlohmann::json>> reset_job_;
   std::string access_password_;

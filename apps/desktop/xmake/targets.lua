@@ -1708,6 +1708,7 @@ function setup_targets()
                 "apps/desktop/src/platform/common/gui/cuda_driver.cpp",
                 "apps/desktop/src/platform/common/gui/cuda_opengl_interop.cpp",
                 "apps/desktop/src/platform/common/gui/video_renderer_factory_opengl.cpp",
+                "apps/desktop/src/platform/windows/gui/runtime/local_host_runtime.cpp",
                 "apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp",
                 "apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp")
             add_includedirs("apps/desktop/src/platform/common/gui",
@@ -1841,5 +1842,61 @@ function setup_targets()
         elseif is_os("macosx") then
             add_frameworks("CoreAudio", "Foundation")
         end
+
+    -- Slint-free shared C ABI library for the Flutter multi-platform UI.
+    target("farlink_core")
+        set_kind("shared")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("FARLINK_CORE_EXPORTS=1", "FMT_CONSTEVAL=", "ASIO_STANDALONE")
+        add_packages("libyuv", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
+        if not is_os("macosx") then
+            add_packages("cpp-httplib")
+        end
+        add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
+            "single_instance", "path_manager", "screen_capturer", "speaker_capturer",
+            "device_controller", "thumbnail", "tools",
+            "crossdesk_wire", "crossdesk_file_browser", "privacy",
+            "farlink_update_check")
+        add_includedirs("core/farlink_core/include", {public = true})
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+            "apps/desktop/src/app", "apps/desktop/src/platform/common/input")
+        add_files("core/farlink_core/src/farlink_core.cpp",
+            "apps/desktop/src/app/launch_options.cpp",
+            "apps/desktop/src/platform/common/gui/service_status_runtime.cpp",
+            "apps/desktop/src/network/lan/*.cpp",
+            "apps/desktop/src/gui/runtime/*.cpp",
+            "apps/desktop/src/gui/rendering/video_latency.cpp",
+            "apps/desktop/src/gui/features/clipboard/*.cpp",
+            "apps/desktop/src/gui/features/devices/*.cpp",
+            "apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp",
+            "apps/desktop/src/gui/features/file_transfer/shell_drag_commit.cpp",
+            "apps/desktop/src/gui/features/file_transfer/shell_drag_controller.cpp",
+            "apps/desktop/src/gui/features/file_transfer/shell_drag_protocol.cpp",
+            "apps/desktop/src/gui/features/input/*.cpp",
+            "apps/desktop/src/gui/features/port_forward/*.cpp",
+            "apps/desktop/src/gui/features/settings/settings_manager.cpp")
+        add_files("apps/desktop/src/gui/runtime/peer_event_handler.cpp",
+            {defines = version_define})
+        if is_os("macosx") then
+            add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm",
+                "apps/desktop/src/platform/macos/gui/shell_file_drag.mm")
+            add_includedirs("apps/desktop/src/platform/macos/input")
+            add_frameworks("Cocoa", "CoreGraphics", "CoreVideo", "CoreAudio",
+                "ApplicationServices", "ScreenCaptureKit", "IOKit")
+            add_syslinks("curl")
+        elseif is_os("windows") then
+            add_cxxflags("/bigobj")
+            add_deps("windows_unattended_config")
+            add_files("apps/desktop/src/platform/windows/gui/runtime/local_host_runtime.cpp")
+            add_files("apps/desktop/src/platform/windows/service/local_host_channel.cpp",
+                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp")
+            add_includedirs("apps/desktop/src/platform/windows/service")
+            add_syslinks("Wtsapi32", "Iphlpapi", "Ws2_32", "Advapi32",
+                "Crypt32", "Shell32", "OleAut32", "winmm")
+        elseif is_os("linux") then
+            add_syslinks("resolv")
+        end
+    target_end()
 
 end

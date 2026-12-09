@@ -668,8 +668,8 @@ void GuiRuntime::HandleSessionCleanup() {
     recent_connection_image_save_time_ = 0;
   }
   for (const auto& [id, request] : reconnects) {
-    ConnectTo(id, request.password.c_str(), request.remember_password, false,
-              request.background);
+    ConnectTo(id, request.password.c_str(), request.remember_password,
+              request.bypass_presence_check, request.background);
   }
 }
 
@@ -790,8 +790,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     return 0;
   }
   if (session_cleanup_tasks_.count(remote_id)) {
-    pending_reconnects_[remote_id] = {password ? password : "",
-                                      remember_password, background};
+    pending_reconnects_[remote_id] = {password ? password : "", remember_password,
+                                      background, bypass_presence_check};
     LOG_INFO("Reconnect queued until previous peer is destroyed");
     return 0;
   }
@@ -842,7 +842,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         pending_reconnects_[remote_id] = {
             keep_stored_password ? std::string(stale->remote_password_)
                                  : std::string(password),
-            remember_password, background};
+            remember_password, background, bypass_presence_check};
         CloseRemoteSession(stale);
         LOG_INFO("Reconnecting after terminal peer status {}",
                  static_cast<int>(status));

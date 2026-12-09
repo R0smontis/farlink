@@ -209,6 +209,7 @@ struct ConnectionState {
     std::string password;
     bool remember_password = false;
     bool background = false;
+    bool bypass_presence_check = false;
   };
   std::unordered_map<std::string, PendingReconnect> pending_reconnects_;
 

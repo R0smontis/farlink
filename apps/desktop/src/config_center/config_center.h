@@ -187,6 +187,7 @@ class ConfigCenter {
   int SetPrivacyCoverColorRgb(std::uint32_t color_rgb);
   int SetPrivacyCoverImagePath(const std::string& path);
   int SetTrustedDevicesOnly(bool enabled);
+  int SetFlutterRemoteAssistAllowed(bool enabled);
   int SetAccountAutoTrustEnabled(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
@@ -298,6 +299,7 @@ class ConfigCenter {
   std::uint32_t GetPrivacyCoverColorRgb() const { return privacy_cover_color_rgb_.load(); }
   std::string GetPrivacyCoverImagePath() const;
   bool IsTrustedDevicesOnly() const;
+  bool IsFlutterRemoteAssistAllowed() const { return flutter_remote_assist_allowed_.load(); }
   bool IsAccountAutoTrustEnabled() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -435,6 +437,7 @@ class ConfigCenter {
   std::atomic<std::uint32_t> privacy_cover_color_rgb_{0};
   std::string privacy_cover_image_path_;
   std::atomic<bool> trusted_devices_only_{false};
+  std::atomic<bool> flutter_remote_assist_allowed_{true};
   std::atomic<bool> account_auto_trust_enabled_{true};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

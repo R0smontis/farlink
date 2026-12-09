@@ -135,6 +135,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
 
   std::string source_id = std::string(src_id, src_id_size);
   const auto remote_id = handler->ConnectionKey(user_id, user_id_size);
+  const auto viewer = runtime->FindRemoteSession(remote_id);
+  if (viewer && viewer->peer_events_.get() != handler) return;
+  if (!viewer && !runtime->incoming_assistance_allowed_.load()) return;
   if (source_id == kSettingsSyncStream) {
     runtime->HandleSettingsSyncFrame(remote_id, handler, {data, size});
     return;
@@ -144,8 +147,6 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   if (source_id == runtime->control_data_label_ &&
       runtime->HandleDeviceTrustMessage(remote_id, handler, data, size)) return;
-  const auto viewer = runtime->FindRemoteSession(remote_id);
-  if (viewer && viewer->peer_events_.get() != handler) return;
   if (!viewer) {
     const bool trusted = runtime->TrustedControllerAllowed(remote_id);
 #ifdef _WIN32

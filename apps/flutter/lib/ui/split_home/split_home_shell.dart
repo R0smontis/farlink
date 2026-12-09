@@ -1,0 +1,511 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
+import '../../theme/farlink_theme.dart';
+import '../dialogs/account_trusted_settings_dialogs.dart';
+import '../dialogs/connect_dialogs.dart';
+import '../dialogs/connect_error_dialog.dart';
+import '../dialogs/more_tools_dialog.dart';
+import '../dialogs/permission_guide_bar.dart';
+import 'all_devices_page.dart';
+import 'device_home_page.dart';
+import 'favorites_page.dart';
+import 'remote_assist_page.dart';
+import 'split_home_sidebar.dart';
+import 'workspace_header.dart';
+
+/// ① 主窗口 (`SplitHomeWindowController` in 05-界面结构.md):
+/// Exact two-column structure matching `01-home.png`..`09-more-tools.png`:
+/// Left collapsible tree (`#F6F6F6`) + Right `#FEFEFE` workspace with
+/// contextual header + DeviceHome / AllDevices / RemoteAssist / Favorites.
+class SplitHomeShell extends ConsumerStatefulWidget {
+  const SplitHomeShell({super.key});
+
+  @override
+  ConsumerState<SplitHomeShell> createState() => _SplitHomeShellState();
+}
+
+class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
+  bool _mobileDrawerOpen = false;
+  ConnectErrorReport? _shownError;
+
+  Future<void> _openQuickConnect(
+    String remoteId, {
+    bool viewOnly = false,
+  }) async {
+    final res =
+        await showShadDialog<({String password, bool remember, bool viewOnly})>(
+          context: context,
+          builder: (_) => ConnectPasswordDialog(
+            targetLabel: remoteId,
+            initialViewOnly: viewOnly,
+          ),
+        );
+    if (res == null || !mounted) return;
+    await ref
+        .read(farlinkControllerProvider.notifier)
+        .connectById(
+          remoteId: remoteId,
+          password: res.password,
+          rememberPassword: res.remember,
+          viewOnly: res.viewOnly,
+        );
+  }
+
+  Future<void> _connectDevice(
+    DeviceEntry device, {
+    bool viewOnly = false,
+  }) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (device.hasSavedPassword && !device.lan) {
+      await ctrl.connectById(
+        remoteId: device.id,
+        password: '',
+        rememberPassword: true,
+        viewOnly: viewOnly,
+      );
+      return;
+    }
+    if (device.lan && device.lanAddress.isNotEmpty) {
+      final res =
+          await showShadDialog<
+            ({String password, bool remember, bool viewOnly})
+          >(
+            context: context,
+            builder: (_) => ConnectPasswordDialog(
+              targetLabel: device.displayName.isNotEmpty
+                  ? device.displayName
+                  : device.endpoint,
+              initialViewOnly: viewOnly,
+            ),
+          );
+      if (res == null || !mounted) return;
+      await ctrl.connectLan(
+        address: device.lanAddress,
+        port: device.lanPort,
+        password: res.password,
+        rememberPassword: res.remember,
+        savedDeviceId: device.lanDeviceId,
+        viewOnly: res.viewOnly,
+      );
+      return;
+    }
+    await _openQuickConnect(device.id, viewOnly: viewOnly);
+  }
+
+  Future<void> _openLanConnect() async {
+    final res =
+        await showShadDialog<
+          ({
+            String address,
+            int port,
+            String password,
+            bool remember,
+            bool viewOnly,
+          })
+        >(context: context, builder: (_) => const LanConnectDialog());
+    if (res == null || !mounted) return;
+    await ref
+        .read(farlinkControllerProvider.notifier)
+        .connectLan(
+          address: res.address,
+          port: res.port,
+          password: res.password,
+          rememberPassword: res.remember,
+          viewOnly: res.viewOnly,
+        );
+  }
+
+  Future<void> _renameDevice(DeviceEntry device) async {
+    final next = await showShadDialog<String>(
+      context: context,
+      builder: (_) => RenameDeviceDialog(initialName: device.displayName),
+    );
+    if (next == null || !mounted) return;
+    ref.read(farlinkControllerProvider.notifier).renameDevice(device.id, next);
+  }
+
+  Future<void> _confirmDeleteDevice(DeviceEntry device) async {
+    final confirmed = await showShadDialog<bool>(
+      context: context,
+      builder: (ctx) => ShadDialog.alert(
+        title: const Text('删除设备'),
+        description: Text(
+          '确定移除「${device.displayName.isNotEmpty ? device.displayName : device.id}」？',
+        ),
+        actions: [
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ShadButton.destructive(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      ref.read(farlinkControllerProvider.notifier).deleteDevice(device.id);
+    }
+  }
+
+  void _openMoreTools(DeviceEntry device) {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => MoreToolsDialog(
+        device: device,
+        onEnterDesktop: () => _connectDevice(device, viewOnly: false),
+        onWatchMode: () => _connectDevice(device, viewOnly: true),
+        onWake: () => ctrl.wakeDevice(device.wakeMac),
+        onCopyEndpoint: () {
+          final target = device.lan ? device.endpoint : device.id;
+          Clipboard.setData(ClipboardData(text: target));
+          ctrl.emitToast('已复制 $target');
+        },
+      ),
+    );
+  }
+
+  Future<void> _openAddQuickLaunch(DeviceEntry device) async {
+    final titleCtrl = TextEditingController();
+    final cmdCtrl = TextEditingController();
+    final res = await showShadDialog<({String title, String cmd})>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: const Text('添加快速启动项'),
+        actions: [
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          ShadButton(
+            size: ShadButtonSize.sm,
+            onPressed: () {
+              final t = titleCtrl.text.trim();
+              if (t.isEmpty) return;
+              Navigator.of(ctx).pop((title: t, cmd: cmdCtrl.text.trim()));
+            },
+            child: const Text('添加'),
+          ),
+        ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ShadInput(
+                controller: titleCtrl,
+                autofocus: true,
+                placeholder: const Text('名称（例如：终端 / VS Code）'),
+              ),
+              const SizedBox(height: 8),
+              ShadInput(controller: cmdCtrl, placeholder: const Text('路径或备注')),
+            ],
+          ),
+        ),
+      ),
+    );
+    titleCtrl.dispose();
+    cmdCtrl.dispose();
+    if (res != null && mounted) {
+      ref
+          .read(farlinkControllerProvider.notifier)
+          .addQuickLaunch(device.id, res.title, res.cmd);
+    }
+  }
+
+  void _showDeviceInfoDialog(DeviceEntry device, bool isLocal) {
+    final tokens = FarlinkTokens.of(context);
+    showShadDialog<void>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: Text(
+          device.displayName.isNotEmpty ? device.displayName : device.id,
+        ),
+        actions: [
+          ShadButton(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _InfoLine('标识', device.id, tokens),
+              _InfoLine('平台', device.platform, tokens),
+              if (device.endpoint.isNotEmpty)
+                _InfoLine('直连端点', device.endpoint, tokens),
+              if (device.wakeMac.isNotEmpty)
+                _InfoLine('唤醒 MAC', device.wakeMac, tokens),
+              _InfoLine(
+                '类型',
+                isLocal ? '本机' : (device.lan ? '局域网' : '远端'),
+                tokens,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openAddFavoriteDialog() {
+    final state = ref.read(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final candidates = state.snapshot.unifiedDevices;
+    showShadDialog<void>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: const Text('添加收藏设备'),
+        actions: [
+          ShadButton(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('完成'),
+          ),
+        ],
+        child: SizedBox(
+          width: 360,
+          child: candidates.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 18),
+                  child: Center(child: Text('暂无可收藏设备')),
+                )
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final d in candidates)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                d.displayName.isNotEmpty ? d.displayName : d.id,
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ),
+                            ShadButton.outline(
+                              size: ShadButtonSize.sm,
+                              onPressed: () {
+                                ctrl.toggleFavorite(d.id);
+                                Navigator.of(ctx).pop();
+                              },
+                              child: Text(
+                                state.favoriteDeviceIds.contains(d.id)
+                                    ? '取消收藏'
+                                    : '收藏',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  void _openAccountDialog() {
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => const AccountDialog(),
+    );
+  }
+
+  void _openTrustedDialog() {
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => const TrustedDevicesDialog(),
+    );
+  }
+
+  void _openSettingsDialog({int initialTab = 0}) {
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => SettingsDialog(initialTab: initialTab),
+    );
+  }
+
+  void _maybeShowErrorDialog(ConnectErrorReport? error) {
+    if (error == null || identical(error, _shownError)) return;
+    _shownError = error;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await showShadDialog<void>(
+        context: context,
+        builder: (ctx) => ConnectErrorDialog(
+          report: error,
+          onDismiss: () {
+            ref.read(farlinkControllerProvider.notifier).clearError();
+            Navigator.of(ctx).pop();
+          },
+          onRetryPassword: () {
+            ref.read(farlinkControllerProvider.notifier).clearError();
+            Navigator.of(ctx).pop();
+            if (error.isLan) {
+              _openLanConnect();
+            } else {
+              _openQuickConnect(error.targetId);
+            }
+          },
+          onRetryDirect: error.isLan
+              ? null
+              : () {
+                  ref.read(farlinkControllerProvider.notifier).clearError();
+                  Navigator.of(ctx).pop();
+                  ref
+                      .read(farlinkControllerProvider.notifier)
+                      .connectById(remoteId: error.targetId, password: '');
+                },
+        ),
+      );
+      _shownError = null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final tokens = FarlinkTokens.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 720;
+
+    _maybeShowErrorDialog(state.pendingError);
+
+    final sidebar = SplitHomeSidebar(
+      onOpenSettings: () => _openSettingsDialog(),
+    );
+
+    final Widget body;
+    final selectedDevice = state.selectedDevice;
+    switch (state.section) {
+      case HomeSection.deviceDetail:
+        if (selectedDevice != null) {
+          body = DeviceHomePage(
+            device: selectedDevice,
+            onEnterDesktop: () =>
+                _connectDevice(selectedDevice, viewOnly: false),
+            onWatchMode: () => _connectDevice(selectedDevice, viewOnly: true),
+            onOpenMoreTools: () => _openMoreTools(selectedDevice),
+            onAddQuickLaunch: () => _openAddQuickLaunch(selectedDevice),
+          );
+        } else {
+          body = RemoteAssistPage(
+            onConnectPartner: (id) => _openQuickConnect(id),
+            onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
+            onOpenLanConnect: _openLanConnect,
+          );
+        }
+      case HomeSection.allDevices:
+        body = AllDevicesPage(
+          onShowDeviceInfo: _showDeviceInfoDialog,
+          onOpenDevice: (d) => ctrl.selectDevice(d.id),
+        );
+      case HomeSection.remoteAssist:
+        body = RemoteAssistPage(
+          onConnectPartner: (id) => _openQuickConnect(id),
+          onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
+          onOpenLanConnect: _openLanConnect,
+        );
+      case HomeSection.favorites:
+        body = FavoritesPage(
+          onAddFavorite: _openAddFavoriteDialog,
+          onOpenDevice: (d) => ctrl.selectDevice(d.id),
+          onShowDeviceInfo: (d) => _showDeviceInfoDialog(d, false),
+        );
+    }
+
+    final workspace = Expanded(
+      child: ColoredBox(
+        color: tokens.workspaceBg,
+        child: Column(
+          children: [
+            WorkspaceHeader(
+              onOpenLanConnect: _openLanConnect,
+              onOpenAccount: _openAccountDialog,
+              onOpenSettings: () => _openSettingsDialog(),
+              onOpenTrusted: _openTrustedDialog,
+              onRenameDevice: _renameDevice,
+              onDeleteDevice: _confirmDeleteDevice,
+              onOpenMobileDrawer: compact
+                  ? () => setState(() => _mobileDrawerOpen = !_mobileDrawerOpen)
+                  : null,
+            ),
+            PermissionGuideBar(
+              permissions: state.snapshot.permissions,
+              onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
+              onOpenAccessibility: () => ctrl.openPermissionSettings(1),
+            ),
+            Expanded(child: body),
+          ],
+        ),
+      ),
+    );
+
+    if (!compact) {
+      return Row(children: [sidebar, workspace]);
+    }
+
+    return Stack(
+      children: [
+        Column(children: [workspace]),
+        if (_mobileDrawerOpen) ...[
+          GestureDetector(
+            onTap: () => setState(() => _mobileDrawerOpen = false),
+            child: const ColoredBox(color: Color(0x66000000)),
+          ),
+          Positioned(left: 0, top: 0, bottom: 0, child: sidebar),
+        ],
+      ],
+    );
+  }
+}
+
+class _InfoLine extends StatelessWidget {
+  const _InfoLine(this.label, this.value, this.tokens);
+  final String label;
+  final String value;
+  final FarlinkTokens tokens;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 72,
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 12, color: tokens.textMuted),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+                color: tokens.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

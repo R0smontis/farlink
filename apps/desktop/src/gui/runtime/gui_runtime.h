@@ -103,6 +103,7 @@ class GuiRuntime : protected gui_detail::GuiState {
                                    size_t size, const char* label);
   std::shared_ptr<PeerEventHandler> ControllerEvents(const std::string& id);
   std::vector<std::string> ConnectedControllers();
+  std::atomic<bool> incoming_assistance_allowed_{true};
   std::unique_ptr<lan::SessionManager> lan_;
   std::string lan_error_;
   bool lan_password_rejected_ = false;

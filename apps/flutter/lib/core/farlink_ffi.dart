@@ -1,0 +1,655 @@
+import 'dart:ffi';
+import 'dart:io';
+
+import 'package:ffi/ffi.dart';
+
+final class FarlinkCoreOpaque extends Opaque {}
+
+typedef _AbiVersionNative = Uint32 Function();
+typedef _AbiVersionDart = int Function();
+
+typedef _CreateNative = Pointer<FarlinkCoreOpaque> Function(Pointer<Utf8>);
+typedef _CreateDart = Pointer<FarlinkCoreOpaque> Function(Pointer<Utf8>);
+
+typedef _StartNative = Int32 Function(Pointer<FarlinkCoreOpaque>);
+typedef _StartDart = int Function(Pointer<FarlinkCoreOpaque>);
+
+typedef _TickNative = Void Function(Pointer<FarlinkCoreOpaque>, Int32);
+typedef _TickDart = void Function(Pointer<FarlinkCoreOpaque>, int);
+
+typedef _DestroyNative = Void Function(Pointer<FarlinkCoreOpaque>);
+typedef _DestroyDart = void Function(Pointer<FarlinkCoreOpaque>);
+
+typedef _StateVersionNative = Uint64 Function(Pointer<FarlinkCoreOpaque>);
+typedef _StateVersionDart = int Function(Pointer<FarlinkCoreOpaque>);
+
+typedef _SnapshotNative = Pointer<Utf8> Function(Pointer<FarlinkCoreOpaque>);
+typedef _SnapshotDart = Pointer<Utf8> Function(Pointer<FarlinkCoreOpaque>);
+
+typedef _FreeStrNative = Void Function(Pointer<Utf8>);
+typedef _FreeStrDart = void Function(Pointer<Utf8>);
+
+typedef _ConnectNative =
+    Int32 Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+    );
+typedef _ConnectDart =
+    int Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      int,
+    );
+
+typedef _ConnectLanNative =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Uint32,
+      Pointer<Utf8>,
+      Int32,
+      Pointer<Utf8>,
+      Int32,
+    );
+typedef _ConnectLanDart =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Utf8>,
+      int,
+    );
+
+typedef _VoidStrNative =
+    Void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
+typedef _VoidStrDart = void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
+
+typedef _IntStrNative =
+    Int32 Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
+typedef _IntStrDart = int Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
+
+typedef _IntStr2Native =
+    Int32 Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _IntStr2Dart =
+    int Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Pointer<Utf8>);
+
+typedef _VoidCoreNative = Void Function(Pointer<FarlinkCoreOpaque>);
+typedef _VoidCoreDart = void Function(Pointer<FarlinkCoreOpaque>);
+
+typedef _IntIntNative = Int32 Function(Pointer<FarlinkCoreOpaque>, Int32);
+typedef _IntIntDart = int Function(Pointer<FarlinkCoreOpaque>, int);
+
+typedef _VoidIntNative = Void Function(Pointer<FarlinkCoreOpaque>, Int32);
+typedef _VoidIntDart = void Function(Pointer<FarlinkCoreOpaque>, int);
+
+typedef _Account3Native =
+    Void Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _Account3Dart =
+    void Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+
+typedef _SessionQualityNative =
+    Int32 Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef _SessionQualityDart =
+    int Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, int, int, int, int);
+
+typedef _SessionStrIntNative =
+    Int32 Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Int32);
+typedef _SessionStrIntDart =
+    int Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, int);
+
+typedef _SendMouseNative =
+    Void Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Int32,
+      Float,
+      Float,
+      Float,
+      Float,
+      Float,
+    );
+typedef _SendMouseDart =
+    void Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      int,
+      double,
+      double,
+      double,
+      double,
+      double,
+    );
+
+typedef _SendKeyNative =
+    Void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Int32, Int32);
+typedef _SendKeyDart =
+    void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, int, int);
+
+/// Direct `dart:ffi` bridge to `libfarlink_core` across macOS, Windows,
+/// Linux, Android, and iOS.
+class FarlinkCoreFfi {
+  FarlinkCoreFfi._(this._lib)
+    : _abiVersion = _lib.lookupFunction<_AbiVersionNative, _AbiVersionDart>(
+        'farlink_core_abi_version',
+      ),
+      _create = _lib.lookupFunction<_CreateNative, _CreateDart>(
+        'farlink_core_create',
+      ),
+      _start = _lib.lookupFunction<_StartNative, _StartDart>(
+        'farlink_core_start',
+      ),
+      _tick = _lib.lookupFunction<_TickNative, _TickDart>('farlink_core_tick'),
+      _destroy = _lib.lookupFunction<_DestroyNative, _DestroyDart>(
+        'farlink_core_destroy',
+      ),
+      _stateVersion = _lib
+          .lookupFunction<_StateVersionNative, _StateVersionDart>(
+            'farlink_core_state_version',
+          ),
+      _snapshotJson = _lib.lookupFunction<_SnapshotNative, _SnapshotDart>(
+        'farlink_core_snapshot_json',
+      ),
+      _freeString = _lib.lookupFunction<_FreeStrNative, _FreeStrDart>(
+        'farlink_core_free_string',
+      ),
+      _connect = _lib.lookupFunction<_ConnectNative, _ConnectDart>(
+        'farlink_core_connect',
+      ),
+      _connectLan = _lib.lookupFunction<_ConnectLanNative, _ConnectLanDart>(
+        'farlink_core_connect_lan',
+      ),
+      _disconnect = _lib.lookupFunction<_VoidStrNative, _VoidStrDart>(
+        'farlink_core_disconnect',
+      ),
+      _cancelConnect = _lib.lookupFunction<_VoidStrNative, _VoidStrDart>(
+        'farlink_core_cancel_connect',
+      ),
+      _reconnectSignal = _lib.lookupFunction<_StartNative, _StartDart>(
+        'farlink_core_reconnect_signal',
+      ),
+      _renameDevice = _lib.lookupFunction<_IntStr2Native, _IntStr2Dart>(
+        'farlink_core_rename_device',
+      ),
+      _deleteDevice = _lib.lookupFunction<_IntStrNative, _IntStrDart>(
+        'farlink_core_delete_device',
+      ),
+      _wakeDevice = _lib.lookupFunction<_IntStrNative, _IntStrDart>(
+        'farlink_core_wake_device',
+      ),
+      _accountLogin = _lib.lookupFunction<_Account3Native, _Account3Dart>(
+        'farlink_core_account_login',
+      ),
+      _accountRegister = _lib.lookupFunction<_Account3Native, _Account3Dart>(
+        'farlink_core_account_register',
+      ),
+      _accountSync = _lib.lookupFunction<_VoidCoreNative, _VoidCoreDart>(
+        'farlink_core_account_sync',
+      ),
+      _accountLogout = _lib.lookupFunction<_VoidCoreNative, _VoidCoreDart>(
+        'farlink_core_account_logout',
+      ),
+      _accountRevokeDevice = _lib.lookupFunction<_VoidStrNative, _VoidStrDart>(
+        'farlink_core_account_revoke_device',
+      ),
+      _removeTrustedDevice = _lib.lookupFunction<_IntStrNative, _IntStrDart>(
+        'farlink_core_remove_trusted_device',
+      ),
+      _setTrustedOnly = _lib.lookupFunction<_IntIntNative, _IntIntDart>(
+        'farlink_core_set_trusted_only',
+      ),
+      _sessionSetQuality = _lib
+          .lookupFunction<_SessionQualityNative, _SessionQualityDart>(
+            'farlink_core_session_set_quality',
+          ),
+      _sessionSelectDisplay = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_select_display',
+          ),
+      _sessionSetWatchOnly = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_watch_only',
+          ),
+      _sessionSetCursorMode = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_cursor_mode',
+          ),
+      _sessionSetGameMouse = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_game_mouse',
+          ),
+      _sessionSetAudioMuted = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_audio_muted',
+          ),
+      _sessionSetVolume = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_volume',
+          ),
+      _sessionSetHostMute = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_host_mute',
+          ),
+      _sessionSetPrivacy = _lib
+          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
+            'farlink_core_session_set_privacy',
+          ),
+      _sendMouse = _lib.lookupFunction<_SendMouseNative, _SendMouseDart>(
+        'farlink_core_send_mouse',
+      ),
+      _sendKey = _lib.lookupFunction<_SendKeyNative, _SendKeyDart>(
+        'farlink_core_send_key',
+      ),
+      _openPermissionSettings = _lib
+          .lookupFunction<_VoidIntNative, _VoidIntDart>(
+            'farlink_core_open_permission_settings',
+          ),
+      _updateSettingsJson = _lib.lookupFunction<_IntStrNative, _IntStrDart>(
+        'farlink_core_update_settings_json',
+      );
+
+  // Keep dynamic library handle alive for the lifetime of the FFI instance.
+  // ignore: unused_field
+  final DynamicLibrary _lib;
+  Pointer<FarlinkCoreOpaque>? _handle;
+
+  final _AbiVersionDart _abiVersion;
+  int abiVersion() => _abiVersion();
+  final _CreateDart _create;
+  final _StartDart _start;
+  final _TickDart _tick;
+  final _DestroyDart _destroy;
+  final _StateVersionDart _stateVersion;
+  final _SnapshotDart _snapshotJson;
+  final _FreeStrDart _freeString;
+  final _ConnectDart _connect;
+  final _ConnectLanDart _connectLan;
+  final _VoidStrDart _disconnect;
+  final _VoidStrDart _cancelConnect;
+  final _StartDart _reconnectSignal;
+  final _IntStr2Dart _renameDevice;
+  final _IntStrDart _deleteDevice;
+  final _IntStrDart _wakeDevice;
+  final _Account3Dart _accountLogin;
+  final _Account3Dart _accountRegister;
+  final _VoidCoreDart _accountSync;
+  final _VoidCoreDart _accountLogout;
+  final _VoidStrDart _accountRevokeDevice;
+  final _IntStrDart _removeTrustedDevice;
+  final _IntIntDart _setTrustedOnly;
+  final _SessionQualityDart _sessionSetQuality;
+  final _SessionStrIntDart _sessionSelectDisplay;
+  final _SessionStrIntDart _sessionSetWatchOnly;
+  final _SessionStrIntDart _sessionSetCursorMode;
+  final _SessionStrIntDart _sessionSetGameMouse;
+  final _SessionStrIntDart _sessionSetAudioMuted;
+  final _SessionStrIntDart _sessionSetVolume;
+  final _SessionStrIntDart _sessionSetHostMute;
+  final _SessionStrIntDart _sessionSetPrivacy;
+  final _SendMouseDart _sendMouse;
+  final _SendKeyDart _sendKey;
+  final _VoidIntDart _openPermissionSettings;
+  final _IntStrDart _updateSettingsJson;
+
+  Pointer<FarlinkCoreOpaque>? get rawHandle => _handle;
+
+  int get videoCallbackSetterAddress => _lib
+      .lookup<
+        NativeFunction<
+          Void Function(Pointer<Void>, Pointer<Void>, Pointer<Void>)
+        >
+      >('farlink_core_set_video_callback')
+      .address;
+
+  static DynamicLibrary _openLibrary() {
+    final envPath = Platform.environment['FARLINK_CORE_LIB'];
+    if (envPath != null && envPath.isNotEmpty && File(envPath).existsSync()) {
+      return DynamicLibrary.open(envPath);
+    }
+    if (Platform.isIOS) {
+      return DynamicLibrary.process();
+    }
+    if (Platform.isMacOS) {
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      final candidates = <String>[
+        '$exeDir/../Frameworks/libfarlink_core.dylib',
+        '$exeDir/libfarlink_core.dylib',
+        'libfarlink_core.dylib',
+      ];
+      for (final path in candidates) {
+        if (path.startsWith('/') && !File(path).existsSync()) continue;
+        try {
+          return DynamicLibrary.open(path);
+        } catch (_) {}
+      }
+      return DynamicLibrary.open('libfarlink_core.dylib');
+    }
+    if (Platform.isWindows) {
+      return DynamicLibrary.open('farlink_core.dll');
+    }
+    return DynamicLibrary.open('libfarlink_core.so');
+  }
+
+  static FarlinkCoreFfi load() {
+    final ffi = FarlinkCoreFfi._(_openLibrary());
+    if (ffi.abiVersion() != 2) {
+      throw StateError('Unsupported Farlink core ABI ${ffi.abiVersion()}');
+    }
+    return ffi;
+  }
+
+  int start({String appVersion = '1.8.0-beta.8'}) {
+    if (_handle != null) return 0;
+    final verPtr = appVersion.toNativeUtf8();
+    try {
+      _handle = _create(verPtr);
+    } finally {
+      malloc.free(verPtr);
+    }
+    return _start(_handle!);
+  }
+
+  void tick({bool lanVisible = false}) {
+    final h = _handle;
+    if (h == null) return;
+    _tick(h, lanVisible ? 1 : 0);
+  }
+
+  int stateVersion() {
+    final h = _handle;
+    if (h == null) return 0;
+    return _stateVersion(h);
+  }
+
+  String snapshotJson() {
+    final h = _handle;
+    if (h == null) return '{}';
+    final ptr = _snapshotJson(h);
+    if (ptr == nullptr) return '{}';
+    try {
+      return ptr.toDartString();
+    } finally {
+      _freeString(ptr);
+    }
+  }
+
+  int connect({
+    required String remoteId,
+    required String password,
+    bool rememberPassword = false,
+    bool viewOnly = false,
+  }) {
+    final h = _handle;
+    if (h == null) return -1;
+    final idPtr = remoteId.toNativeUtf8();
+    final pwPtr = password.toNativeUtf8();
+    try {
+      return _connect(
+        h,
+        idPtr,
+        pwPtr,
+        rememberPassword ? 1 : 0,
+        viewOnly ? 1 : 0,
+      );
+    } finally {
+      malloc.free(idPtr);
+      malloc.free(pwPtr);
+    }
+  }
+
+  String? connectLan({
+    required String address,
+    required int port,
+    required String password,
+    bool rememberPassword = false,
+    String savedDeviceId = '',
+    bool viewOnly = false,
+  }) {
+    final h = _handle;
+    if (h == null) return null;
+    final addrPtr = address.toNativeUtf8();
+    final pwPtr = password.toNativeUtf8();
+    final devPtr = savedDeviceId.toNativeUtf8();
+    try {
+      final id = _connectLan(
+        h,
+        addrPtr,
+        port,
+        pwPtr,
+        rememberPassword ? 1 : 0,
+        devPtr,
+        viewOnly ? 1 : 0,
+      );
+      if (id == nullptr) return null;
+      try {
+        return id.toDartString();
+      } finally {
+        _freeString(id);
+      }
+    } finally {
+      malloc.free(addrPtr);
+      malloc.free(pwPtr);
+      malloc.free(devPtr);
+    }
+  }
+
+  void disconnect(String remoteId) => _callVoidStr(_disconnect, remoteId);
+  void cancelConnect(String remoteId) => _callVoidStr(_cancelConnect, remoteId);
+  int reconnectSignal() => _handle == null ? -1 : _reconnectSignal(_handle!);
+
+  int renameDevice(String remoteId, String alias) {
+    final h = _handle;
+    if (h == null) return -1;
+    final idPtr = remoteId.toNativeUtf8();
+    final aliasPtr = alias.toNativeUtf8();
+    try {
+      return _renameDevice(h, idPtr, aliasPtr);
+    } finally {
+      malloc.free(idPtr);
+      malloc.free(aliasPtr);
+    }
+  }
+
+  int deleteDevice(String remoteId) => _callIntStr(_deleteDevice, remoteId);
+  int wakeDevice(String wakeMac) => _callIntStr(_wakeDevice, wakeMac);
+
+  void accountLogin(String username, String password, String totp) {
+    final h = _handle;
+    if (h == null) return;
+    final u = username.toNativeUtf8();
+    final p = password.toNativeUtf8();
+    final t = totp.toNativeUtf8();
+    try {
+      _accountLogin(h, u, p, t);
+    } finally {
+      malloc.free(u);
+      malloc.free(p);
+      malloc.free(t);
+    }
+  }
+
+  void accountRegister(String inviteCode, String username, String password) {
+    final h = _handle;
+    if (h == null) return;
+    final i = inviteCode.toNativeUtf8();
+    final u = username.toNativeUtf8();
+    final p = password.toNativeUtf8();
+    try {
+      _accountRegister(h, i, u, p);
+    } finally {
+      malloc.free(i);
+      malloc.free(u);
+      malloc.free(p);
+    }
+  }
+
+  void accountSync() {
+    if (_handle != null) _accountSync(_handle!);
+  }
+
+  void accountLogout() {
+    if (_handle != null) _accountLogout(_handle!);
+  }
+
+  void accountRevokeDevice(String deviceId) =>
+      _callVoidStr(_accountRevokeDevice, deviceId);
+
+  int removeTrustedDevice(String publicKey) =>
+      _callIntStr(_removeTrustedDevice, publicKey);
+
+  int setTrustedOnly(bool enabled) =>
+      _handle == null ? -1 : _setTrustedOnly(_handle!, enabled ? 1 : 0);
+
+  int sessionSetQuality({
+    required String remoteId,
+    int qualityPreset = -1,
+    int targetFps = -1,
+    int bitrateCapBps = -1,
+    int trueColor = -1,
+  }) {
+    final h = _handle;
+    if (h == null) return -1;
+    final idPtr = remoteId.toNativeUtf8();
+    try {
+      return _sessionSetQuality(
+        h,
+        idPtr,
+        qualityPreset,
+        targetFps,
+        bitrateCapBps,
+        trueColor,
+      );
+    } finally {
+      malloc.free(idPtr);
+    }
+  }
+
+  int sessionSelectDisplay(String remoteId, int index) =>
+      _callSessionInt(_sessionSelectDisplay, remoteId, index);
+
+  int sessionSetWatchOnly(String remoteId, bool watchOnly) =>
+      _callSessionInt(_sessionSetWatchOnly, remoteId, watchOnly ? 1 : 0);
+
+  int sessionSetCursorMode(String remoteId, int mode) =>
+      _callSessionInt(_sessionSetCursorMode, remoteId, mode);
+
+  int sessionSetGameMouse(String remoteId, bool enabled) =>
+      _callSessionInt(_sessionSetGameMouse, remoteId, enabled ? 1 : 0);
+
+  int sessionSetAudioMuted(String remoteId, bool muted) =>
+      _callSessionInt(_sessionSetAudioMuted, remoteId, muted ? 1 : 0);
+
+  int sessionSetVolume(String remoteId, int percent) =>
+      _callSessionInt(_sessionSetVolume, remoteId, percent);
+
+  int sessionSetHostMute(String remoteId, bool muted) =>
+      _callSessionInt(_sessionSetHostMute, remoteId, muted ? 1 : 0);
+
+  int sessionSetPrivacy(String remoteId, bool enabled) =>
+      _callSessionInt(_sessionSetPrivacy, remoteId, enabled ? 1 : 0);
+
+  void sendMouse({
+    required String remoteId,
+    required int actionFlag,
+    required double normX,
+    required double normY,
+    double dx = 0,
+    double dy = 0,
+    double wheelY = 0,
+  }) {
+    final h = _handle;
+    if (h == null) return;
+    final idPtr = remoteId.toNativeUtf8();
+    try {
+      _sendMouse(h, idPtr, actionFlag, normX, normY, dx, dy, wheelY);
+    } finally {
+      malloc.free(idPtr);
+    }
+  }
+
+  void sendKey({
+    required String remoteId,
+    required int keyCode,
+    required bool isDown,
+  }) {
+    final h = _handle;
+    if (h == null) return;
+    final idPtr = remoteId.toNativeUtf8();
+    try {
+      _sendKey(h, idPtr, keyCode, isDown ? 1 : 0);
+    } finally {
+      malloc.free(idPtr);
+    }
+  }
+
+  void openPermissionSettings(int kind) {
+    if (_handle != null) _openPermissionSettings(_handle!, kind);
+  }
+
+  int updateSettingsJson(String patchJson) =>
+      _callIntStr(_updateSettingsJson, patchJson);
+
+  void dispose() {
+    final h = _handle;
+    if (h != null) {
+      _handle = null;
+      _destroy(h);
+    }
+  }
+
+  void _callVoidStr(_VoidStrDart fn, String s) {
+    final h = _handle;
+    if (h == null) return;
+    final ptr = s.toNativeUtf8();
+    try {
+      fn(h, ptr);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  int _callIntStr(_IntStrDart fn, String s) {
+    final h = _handle;
+    if (h == null) return -1;
+    final ptr = s.toNativeUtf8();
+    try {
+      return fn(h, ptr);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  int _callSessionInt(_SessionStrIntDart fn, String remoteId, int value) {
+    final h = _handle;
+    if (h == null) return -1;
+    final ptr = remoteId.toNativeUtf8();
+    try {
+      return fn(h, ptr, value);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+}

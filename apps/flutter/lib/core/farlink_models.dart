@@ -1,0 +1,634 @@
+import 'dart:convert';
+
+class LocalDeviceState {
+  const LocalDeviceState({
+    this.deviceId = '',
+    this.password = '',
+    this.platform = 'unknown',
+    this.version = '1.8.0-beta.8',
+    this.signalConnected = false,
+    this.signalStatus = 'closed',
+    this.signalStatusText = '',
+    this.selfHosted = false,
+    this.serverHost = '',
+    this.serverPort = 0,
+    this.trustedDevicesOnly = false,
+    this.allowRemoteAssist = false,
+    this.lanAvailable = false,
+    this.lanListening = false,
+    this.lanAddress = '',
+    this.lanPort = 52888,
+    this.lanPassword = '',
+    this.fingerprint = '',
+  });
+
+  final String deviceId;
+  final String password;
+  final String platform;
+  final String version;
+  final bool signalConnected;
+  final String signalStatus;
+  final String signalStatusText;
+  final bool selfHosted;
+  final String serverHost;
+  final int serverPort;
+  final bool trustedDevicesOnly;
+  final bool allowRemoteAssist;
+  final bool lanAvailable;
+  final bool lanListening;
+  final String lanAddress;
+  final int lanPort;
+  final String lanPassword;
+  final String fingerprint;
+
+  factory LocalDeviceState.fromJson(Map<String, dynamic> j) {
+    return LocalDeviceState(
+      deviceId: j['device_id'] as String? ?? '',
+      password: j['password'] as String? ?? '',
+      platform: j['platform'] as String? ?? 'unknown',
+      version: j['version'] as String? ?? '1.8.0-beta.8',
+      signalConnected: j['signal_connected'] as bool? ?? false,
+      signalStatus: j['signal_status'] as String? ?? 'closed',
+      signalStatusText: j['signal_status_text'] as String? ?? '',
+      selfHosted: j['self_hosted'] as bool? ?? false,
+      serverHost: j['server_host'] as String? ?? '',
+      serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
+      trustedDevicesOnly: j['trusted_devices_only'] as bool? ?? false,
+      allowRemoteAssist: j['allow_remote_assist'] as bool? ?? false,
+      lanAvailable: j['lan_available'] as bool? ?? false,
+      lanListening: j['lan_listening'] as bool? ?? false,
+      lanAddress: j['lan_address'] as String? ?? '',
+      lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
+      lanPassword: j['lan_password'] as String? ?? '',
+      fingerprint: j['fingerprint'] as String? ?? '',
+    );
+  }
+}
+
+class PermissionState {
+  const PermissionState({
+    this.platform = 'unknown',
+    this.screenRecording = true,
+    this.accessibility = true,
+    this.requiresGuide = false,
+  });
+
+  final String platform;
+  final bool screenRecording;
+  final bool accessibility;
+  final bool requiresGuide;
+
+  factory PermissionState.fromJson(Map<String, dynamic> j) {
+    return PermissionState(
+      platform: j['platform'] as String? ?? 'unknown',
+      screenRecording: j['screen_recording'] as bool? ?? true,
+      accessibility: j['accessibility'] as bool? ?? true,
+      requiresGuide: j['requires_permission_guide'] as bool? ?? false,
+    );
+  }
+}
+
+class AccountDeviceEntry {
+  const AccountDeviceEntry({
+    required this.deviceId,
+    required this.name,
+    required this.platform,
+    required this.publicKey,
+    required this.online,
+    required this.lastSeen,
+  });
+
+  final String deviceId;
+  final String name;
+  final String platform;
+  final String publicKey;
+  final bool online;
+  final int lastSeen;
+
+  factory AccountDeviceEntry.fromJson(Map<String, dynamic> j) {
+    return AccountDeviceEntry(
+      deviceId: j['device_id'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+      platform: j['platform'] as String? ?? 'unknown',
+      publicKey: j['public_key'] as String? ?? '',
+      online: j['online'] as bool? ?? false,
+      lastSeen: (j['last_seen'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class AccountGroupEntry {
+  const AccountGroupEntry({required this.id, required this.name});
+
+  final String id;
+  final String name;
+
+  factory AccountGroupEntry.fromJson(Map<String, dynamic> j) {
+    return AccountGroupEntry(
+      id: j['id'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+    );
+  }
+}
+
+class AccountState {
+  const AccountState({
+    this.signedIn = false,
+    this.busy = false,
+    this.username = '',
+    this.error = '',
+    this.totpRequired = false,
+    this.devices = const [],
+    this.groups = const [],
+  });
+
+  final bool signedIn;
+  final bool busy;
+  final String username;
+  final String error;
+  final bool totpRequired;
+  final List<AccountDeviceEntry> devices;
+  final List<AccountGroupEntry> groups;
+
+  factory AccountState.fromJson(Map<String, dynamic> j) {
+    return AccountState(
+      signedIn: j['signed_in'] as bool? ?? false,
+      busy: j['busy'] as bool? ?? false,
+      username: j['username'] as String? ?? '',
+      error: j['error'] as String? ?? '',
+      totpRequired: j['totp_required'] as bool? ?? false,
+      devices: (j['devices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(AccountDeviceEntry.fromJson)
+          .toList(),
+      groups: (j['groups'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(AccountGroupEntry.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class TrustedDeviceEntry {
+  const TrustedDeviceEntry({
+    required this.publicKey,
+    required this.fingerprint,
+    required this.name,
+    required this.deviceId,
+    required this.source,
+  });
+
+  final String publicKey;
+  final String fingerprint;
+  final String name;
+  final String deviceId;
+  final String source;
+
+  factory TrustedDeviceEntry.fromJson(Map<String, dynamic> j) {
+    return TrustedDeviceEntry(
+      publicKey: j['public_key'] as String? ?? '',
+      fingerprint: j['fingerprint'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+      deviceId: j['device_id'] as String? ?? '',
+      source: j['source'] as String? ?? 'manual',
+    );
+  }
+}
+
+class DeviceEntry {
+  const DeviceEntry({
+    required this.id,
+    required this.displayName,
+    this.hostName = '',
+    this.lan = false,
+    this.endpoint = '',
+    this.lanAddress = '',
+    this.lanPort = 52888,
+    this.lanDeviceId = '',
+    this.online = false,
+    this.presenceKnown = false,
+    this.connected = false,
+    this.platform = 'unknown',
+    this.wakeMac = '',
+    this.hasSavedPassword = false,
+    this.autoPaired = false,
+    this.thumbnailPath = '',
+    this.fromAccount = false,
+  });
+
+  final String id;
+  final String displayName;
+  final String hostName;
+  final bool lan;
+  final String endpoint;
+  final String lanAddress;
+  final int lanPort;
+  final String lanDeviceId;
+  final bool online;
+  final bool presenceKnown;
+  final bool connected;
+  final String platform;
+  final String wakeMac;
+  final bool hasSavedPassword;
+  final bool autoPaired;
+  final String thumbnailPath;
+  final bool fromAccount;
+
+  factory DeviceEntry.fromJson(Map<String, dynamic> j) {
+    return DeviceEntry(
+      id: j['id'] as String? ?? '',
+      displayName: j['display_name'] as String? ?? '',
+      hostName: j['host_name'] as String? ?? '',
+      lan: j['lan'] as bool? ?? false,
+      endpoint: j['endpoint'] as String? ?? '',
+      lanAddress: j['lan_address'] as String? ?? '',
+      lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
+      lanDeviceId: j['lan_device_id'] as String? ?? '',
+      online: j['online'] as bool? ?? false,
+      presenceKnown: j['presence_known'] as bool? ?? false,
+      connected: j['connected'] as bool? ?? false,
+      platform: j['platform'] as String? ?? 'unknown',
+      wakeMac: j['wake_mac'] as String? ?? '',
+      hasSavedPassword: j['has_saved_password'] as bool? ?? false,
+      autoPaired: j['auto_paired'] as bool? ?? false,
+      thumbnailPath: j['thumbnail_path'] as String? ?? '',
+    );
+  }
+}
+
+class RemoteSessionState {
+  const RemoteSessionState({
+    required this.remoteId,
+    required this.displayName,
+    this.lanAddress = '',
+    this.lanPort = 0,
+    this.lanDeviceId = '',
+    this.status = 'connecting',
+    this.traversal = 'unknown',
+    this.width = 0,
+    this.height = 0,
+    this.fps = 0,
+    this.watchOnly = false,
+    this.viewOnlyLocked = false,
+    this.mouseControl = true,
+    this.gameMouseAvailable = false,
+    this.gameMouseActive = false,
+    this.audioMuted = false,
+    this.hostMute = false,
+    this.hostMuteSupported = false,
+    this.trueColor = false,
+    this.qualityPreset = 0,
+    this.bitrateCapBps = 0,
+    this.customBitrateEnabled = false,
+    this.customBitrateMbps = 50,
+    this.selectedDisplay = 0,
+    this.displayCount = 1,
+    this.targetFps = 60,
+    this.privacyActive = false,
+    this.privacyAvailable = false,
+    this.credentialRejected = false,
+    this.platform = 'unknown',
+    this.cursorMode = 0,
+    this.volumePercent = 100,
+    this.smallWindowOpacity = 1.0,
+    this.useMacShortcuts = true,
+    this.secureRelayOnce = false,
+    this.autoLockScreen = false,
+  });
+
+  final String remoteId;
+  final String displayName;
+  final String lanAddress;
+  final int lanPort;
+  final String lanDeviceId;
+  final String status;
+  final String traversal;
+  final int width;
+  final int height;
+  final int fps;
+  final bool watchOnly;
+  final bool viewOnlyLocked;
+  final bool mouseControl;
+  final bool gameMouseAvailable;
+  final bool gameMouseActive;
+  final bool audioMuted;
+  final bool hostMute;
+  final bool hostMuteSupported;
+  final bool trueColor;
+  final int qualityPreset;
+  final int bitrateCapBps;
+  final bool customBitrateEnabled;
+  final int customBitrateMbps;
+  final int selectedDisplay;
+  final int displayCount;
+  final int targetFps;
+  final bool privacyActive;
+  final bool privacyAvailable;
+  final bool credentialRejected;
+  final String platform;
+  final int cursorMode;
+  final int volumePercent;
+  final double smallWindowOpacity;
+  final bool useMacShortcuts;
+  final bool secureRelayOnce;
+  final bool autoLockScreen;
+
+  bool get isConnected => status == 'connected';
+  bool get isConnecting => status == 'connecting';
+  bool get isFailed =>
+      status == 'failed' || status == 'disconnected' || status == 'closed';
+
+  RemoteSessionState copyWith({
+    String? displayName,
+    String? status,
+    String? traversal,
+    int? width,
+    int? height,
+    int? fps,
+    int? displayCount,
+    bool? privacyAvailable,
+    bool? credentialRejected,
+    String? platform,
+    bool? watchOnly,
+    bool? audioMuted,
+    bool? hostMute,
+    bool? trueColor,
+    int? qualityPreset,
+    int? bitrateCapBps,
+    bool? customBitrateEnabled,
+    int? customBitrateMbps,
+    int? selectedDisplay,
+    int? targetFps,
+    bool? privacyActive,
+    bool? gameMouseActive,
+    int? cursorMode,
+    int? volumePercent,
+    double? smallWindowOpacity,
+    bool? useMacShortcuts,
+    bool? secureRelayOnce,
+    bool? autoLockScreen,
+  }) {
+    return RemoteSessionState(
+      remoteId: remoteId,
+      displayName: displayName ?? this.displayName,
+      lanAddress: lanAddress,
+      lanPort: lanPort,
+      lanDeviceId: lanDeviceId,
+      status: status ?? this.status,
+      traversal: traversal ?? this.traversal,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      fps: fps ?? this.fps,
+      watchOnly: watchOnly ?? this.watchOnly,
+      viewOnlyLocked: viewOnlyLocked,
+      mouseControl: mouseControl,
+      gameMouseAvailable: gameMouseAvailable,
+      gameMouseActive: gameMouseActive ?? this.gameMouseActive,
+      audioMuted: audioMuted ?? this.audioMuted,
+      hostMute: hostMute ?? this.hostMute,
+      hostMuteSupported: hostMuteSupported,
+      trueColor: trueColor ?? this.trueColor,
+      qualityPreset: qualityPreset ?? this.qualityPreset,
+      bitrateCapBps: bitrateCapBps ?? this.bitrateCapBps,
+      customBitrateEnabled: customBitrateEnabled ?? this.customBitrateEnabled,
+      customBitrateMbps: customBitrateMbps ?? this.customBitrateMbps,
+      selectedDisplay: selectedDisplay ?? this.selectedDisplay,
+      displayCount: displayCount ?? this.displayCount,
+      targetFps: targetFps ?? this.targetFps,
+      privacyActive: privacyActive ?? this.privacyActive,
+      privacyAvailable: privacyAvailable ?? this.privacyAvailable,
+      credentialRejected: credentialRejected ?? this.credentialRejected,
+      platform: platform ?? this.platform,
+      cursorMode: cursorMode ?? this.cursorMode,
+      volumePercent: volumePercent ?? this.volumePercent,
+      smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
+      useMacShortcuts: useMacShortcuts ?? this.useMacShortcuts,
+      secureRelayOnce: secureRelayOnce ?? this.secureRelayOnce,
+      autoLockScreen: autoLockScreen ?? this.autoLockScreen,
+    );
+  }
+
+  factory RemoteSessionState.fromJson(Map<String, dynamic> j) {
+    return RemoteSessionState(
+      remoteId: j['remote_id'] as String? ?? '',
+      displayName: j['display_name'] as String? ?? '',
+      lanAddress: j['lan_address'] as String? ?? '',
+      lanPort: (j['lan_port'] as num?)?.toInt() ?? 0,
+      lanDeviceId: j['lan_device_id'] as String? ?? '',
+      status: j['status'] as String? ?? 'connecting',
+      traversal: j['traversal'] as String? ?? 'unknown',
+      width: (j['width'] as num?)?.toInt() ?? 0,
+      height: (j['height'] as num?)?.toInt() ?? 0,
+      fps: (j['fps'] as num?)?.toInt() ?? 0,
+      watchOnly: j['watch_only'] as bool? ?? false,
+      viewOnlyLocked: j['view_only_locked'] as bool? ?? false,
+      mouseControl: j['mouse_control'] as bool? ?? true,
+      gameMouseAvailable: j['game_mouse_available'] as bool? ?? false,
+      gameMouseActive: j['game_mouse_active'] as bool? ?? false,
+      audioMuted: j['audio_muted'] as bool? ?? false,
+      volumePercent: (j['volume_percent'] as num?)?.toInt() ?? 100,
+      hostMute: j['host_mute'] as bool? ?? false,
+      hostMuteSupported: j['host_mute_supported'] as bool? ?? false,
+      trueColor: j['true_color'] as bool? ?? false,
+      qualityPreset: (j['quality_preset'] as num?)?.toInt() ?? 0,
+      bitrateCapBps: (j['bitrate_cap_bps'] as num?)?.toInt() ?? 0,
+      customBitrateEnabled: j['custom_bitrate_enabled'] as bool? ?? false,
+      customBitrateMbps: (j['custom_bitrate_mbps'] as num?)?.toInt() ?? 50,
+      selectedDisplay: (j['selected_display'] as num?)?.toInt() ?? 0,
+      displayCount: (j['display_count'] as num?)?.toInt() ?? 1,
+      targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
+      privacyActive: j['privacy_active'] as bool? ?? false,
+      privacyAvailable: j['privacy_available'] as bool? ?? false,
+      credentialRejected: j['credential_rejected'] as bool? ?? false,
+      platform: j['platform'] as String? ?? 'unknown',
+    );
+  }
+}
+
+class CoreSnapshot {
+  const CoreSnapshot({
+    this.abiVersion = 1,
+    this.stateVersion = 0,
+    this.coreLoaded = false,
+    this.coreError = '',
+    this.local = const LocalDeviceState(),
+    this.permissions = const PermissionState(),
+    this.account = const AccountState(),
+    this.trustedDevices = const [],
+    this.devices = const [],
+    this.sessions = const [],
+  });
+
+  final int abiVersion;
+  final int stateVersion;
+  final bool coreLoaded;
+  final String coreError;
+  final LocalDeviceState local;
+  final PermissionState permissions;
+  final AccountState account;
+  final List<TrustedDeviceEntry> trustedDevices;
+  final List<DeviceEntry> devices;
+  final List<RemoteSessionState> sessions;
+
+  /// Merged unified list combining recent/LAN records and signed-in account devices.
+  List<DeviceEntry> get unifiedDevices {
+    final byId = <String, DeviceEntry>{};
+    for (final d in devices) {
+      byId[d.id] = d;
+    }
+    for (final ad in account.devices) {
+      if (ad.deviceId.isEmpty || ad.deviceId == local.deviceId) continue;
+      final existing = byId[ad.deviceId];
+      if (existing != null) {
+        byId[ad.deviceId] = DeviceEntry(
+          id: existing.id,
+          displayName: existing.displayName.isNotEmpty
+              ? existing.displayName
+              : ad.name,
+          hostName: existing.hostName,
+          lan: existing.lan,
+          endpoint: existing.endpoint,
+          lanAddress: existing.lanAddress,
+          lanPort: existing.lanPort,
+          lanDeviceId: existing.lanDeviceId,
+          online: existing.online || ad.online,
+          presenceKnown: true,
+          connected: existing.connected,
+          platform: existing.platform != 'unknown'
+              ? existing.platform
+              : ad.platform,
+          wakeMac: existing.wakeMac,
+          hasSavedPassword: existing.hasSavedPassword,
+          autoPaired: existing.autoPaired,
+          thumbnailPath: existing.thumbnailPath,
+          fromAccount: true,
+        );
+      } else {
+        byId[ad.deviceId] = DeviceEntry(
+          id: ad.deviceId,
+          displayName: ad.name.isNotEmpty ? ad.name : ad.deviceId,
+          online: ad.online,
+          presenceKnown: true,
+          platform: ad.platform,
+          fromAccount: true,
+        );
+      }
+    }
+    return byId.values.toList();
+  }
+
+  factory CoreSnapshot.fromJsonString(String raw) {
+    final j = jsonDecode(raw) as Map<String, dynamic>;
+    return CoreSnapshot(
+      abiVersion: (j['abi_version'] as num?)?.toInt() ?? 1,
+      stateVersion: (j['state_version'] as num?)?.toInt() ?? 0,
+      coreLoaded: true,
+      local: LocalDeviceState.fromJson(
+        j['local'] as Map<String, dynamic>? ?? const {},
+      ),
+      permissions: PermissionState.fromJson(
+        j['permissions'] as Map<String, dynamic>? ?? const {},
+      ),
+      account: AccountState.fromJson(
+        j['account'] as Map<String, dynamic>? ?? const {},
+      ),
+      trustedDevices: (j['trusted_devices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TrustedDeviceEntry.fromJson)
+          .toList(),
+      devices: (j['devices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(DeviceEntry.fromJson)
+          .toList(),
+      sessions: (j['sessions'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(RemoteSessionState.fromJson)
+          .toList(),
+    );
+  }
+}
+
+/// Structured connect failure report (ConnectErrorAlertView in 05-界面结构.md).
+class ConnectErrorReport {
+  const ConnectErrorReport({
+    required this.targetId,
+    required this.title,
+    required this.summary,
+    required this.reasons,
+    this.isLan = false,
+    this.canRetryWithPassword = true,
+    this.canTrySecureRelay = true,
+  });
+
+  final String targetId;
+  final String title;
+  final String summary;
+  final bool isLan;
+  final List<String> reasons;
+  final bool canRetryWithPassword;
+  final bool canTrySecureRelay;
+
+  factory ConnectErrorReport.forFailure({
+    required String targetId,
+    required bool credentialRejected,
+    required bool signalConnected,
+    required bool isLan,
+  }) {
+    if (credentialRejected) {
+      return ConnectErrorReport(
+        targetId: targetId,
+        isLan: isLan,
+        title: '身份验证失败',
+        summary: '无法通过访问密码连接到 $targetId，可能由以下因素导致：',
+        reasons: const [
+          '被控端已刷新临时密码或修改了固定访问密码',
+          '被控端已开启「仅允许受信任设备」且当前设备尚未配对',
+          '输入的访问密码包含多余空格或大小写错误',
+        ],
+        canRetryWithPassword: true,
+        canTrySecureRelay: false,
+      );
+    }
+    if (isLan) {
+      return ConnectErrorReport(
+        targetId: targetId,
+        title: '局域网直连失败',
+        isLan: true,
+        summary: '无法连接到局域网端点 $targetId，可能由以下因素导致：',
+        reasons: const [
+          '被控端未开启局域网直连监听或端口已变更',
+          '主控与被控不在同一子网，或系统防火墙拦截了直连端口',
+          '被控设备处于休眠状态（可尝试发送局域网唤醒）',
+        ],
+        canRetryWithPassword: true,
+        canTrySecureRelay: false,
+      );
+    }
+    if (!signalConnected) {
+      return ConnectErrorReport(
+        targetId: targetId,
+        title: '信令服务未连接',
+        summary: '当前无法与信令服务器通信，可能由以下因素导致：',
+        reasons: const [
+          '本机网络连接中断、代理异常或 DNS 解析失败',
+          '自建信令服务器地址、端口或 TLS 证书配置有误',
+          '服务端正在维护或防火墙拦截了信令连接',
+        ],
+        canRetryWithPassword: false,
+        canTrySecureRelay: false,
+      );
+    }
+    return ConnectErrorReport(
+      targetId: targetId,
+      title: '连接建立失败',
+      summary: '无法连接到设备 $targetId，可能由以下因素导致：',
+      reasons: const [
+        '被控设备当前离线、休眠或 Farlink 未运行',
+        '双端处于严格对称 NAT / 企业防火墙环境导致 P2P 打洞超时',
+        '设备 ID 输入错误或双方连接到了不同的自建信令服务器',
+      ],
+      canRetryWithPassword: true,
+      canTrySecureRelay: true,
+    );
+  }
+}

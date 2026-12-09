@@ -144,6 +144,21 @@ int main() {
       return 1;
     }
 
+    host.SetIncomingEnabled(false);
+    if (!WaitFor([&] {
+          host.Tick();
+          asio::io_context io;
+          asio::ip::tcp::socket socket(io);
+          asio::error_code ec;
+          socket.connect({asio::ip::make_address(address), static_cast<unsigned short>(port)}, ec);
+          return ec == asio::error::connection_refused;
+        }, 2s)) {
+      std::cerr << "disabled host still accepts TCP connections\n";
+      return 1;
+    }
+    host.SetIncomingEnabled(true);
+    host.Tick();
+
     controller.Connect(address, port, password, "");
     const auto deadline = std::chrono::steady_clock::now() + 12s;
     while (std::chrono::steady_clock::now() < deadline &&

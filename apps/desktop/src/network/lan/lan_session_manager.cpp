@@ -146,7 +146,7 @@ SessionManager::~SessionManager() {
   Wipe(access_password_);
 }
 void SessionManager::Configure(const std::string& address, unsigned port) {
-  if (stopping_) return;
+  if (stopping_ || !incoming_enabled_) return;
   if (!port || port > 65535) throw std::runtime_error("Invalid LAN port");
   if (!Identity::CurrentVerifier(identity_.verifier()))
     throw std::runtime_error("LAN password is not ready");
@@ -154,7 +154,7 @@ void SessionManager::Configure(const std::string& address, unsigned port) {
                   true);
 }
 void SessionManager::SetListenAll(bool enabled) {
-  if (stopping_ || enabled == identity_.listen_all()) return;
+  if (stopping_ || !incoming_enabled_ || enabled == identity_.listen_all()) return;
   if (!Identity::CurrentVerifier(identity_.verifier()))
     throw std::runtime_error("LAN password is not ready");
   const auto interfaces = LocalIpInterfaces(!enabled);
@@ -193,6 +193,21 @@ void SessionManager::SetListenAll(bool enabled) {
   interfaces_ = interfaces;
   listener_errors_.clear();
   listener_warnings_.clear();
+}
+
+void SessionManager::SetIncomingEnabled(bool enabled) {
+  if (stopping_ || incoming_enabled_ == enabled) return;
+  incoming_enabled_ = enabled;
+  if (enabled) {
+    interface_check_ = {};
+    return;
+  }
+  for (const auto& [_, listener] : listeners_) transport_.StopAccept(listener.id);
+  listeners_.clear();
+  listener_errors_.clear();
+  listener_warnings_.clear();
+  for (const auto& [_, session] : sessions_)
+    if (session->incoming) Close(session);
 }
 void SessionManager::ReplaceListener(const std::string& address, unsigned port,
                                      bool save, bool allow_fallback) {
@@ -301,7 +316,7 @@ std::optional<SessionManager::ListenerIssue> SessionManager::TakeListenerWarning
   return issue;
 }
 void SessionManager::RefreshListeners() {
-  if (stopping_ || !Identity::CurrentVerifier(identity_.verifier())) return;
+  if (stopping_ || !incoming_enabled_ || !Identity::CurrentVerifier(identity_.verifier())) return;
   const auto available = [&](const auto& address) {
     if (identity_.listen_all()) return address == kAllInterfaces;
     return std::any_of(interfaces_.begin(), interfaces_.end(),
@@ -953,7 +968,7 @@ void SessionManager::Tick() {
             return entry.second.id == event.channel->listener;
           });
       if (event.kind != Transport::Event::Open || !event.channel->incoming ||
-          stopping_ || listener == listeners_.end() ||
+          stopping_ || !incoming_enabled_ || listener == listeners_.end() ||
           event.channel->listener != listener->second.id) {
         transport_.Close(event.channel);
         continue;

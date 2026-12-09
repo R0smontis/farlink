@@ -1,0 +1,453 @@
+import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
+import '../../theme/farlink_theme.dart';
+
+/// Left collapsible navigation tree faithfully matching `01-home.png` &
+/// `06-all-devices.png`:
+/// - Flat `#F6F6F6` sidebar, top clearance for macOS traffic lights
+/// - Collapsible `我的设备` tree with live status dots + blue/gray rounded
+///   platform tiles + `全部设备`
+/// - Collapsible `远程协助` tree with `开始协助` + `收藏设备`
+class SplitHomeSidebar extends ConsumerWidget {
+  const SplitHomeSidebar({
+    super.key,
+    required this.onOpenSettings,
+  });
+
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final tokens = FarlinkTokens.of(context);
+    final devices = state.snapshot.unifiedDevices;
+    final selectedDevId = state.selectedDevice?.id;
+
+    return Container(
+      width: 224,
+      color: tokens.sidebarBg,
+      child: Column(
+        children: [
+          // Top drag region + room for macOS traffic light buttons
+          DragToMoveArea(
+            child: SizedBox(
+              height: Platform.isMacOS ? 52 : 16,
+              width: double.infinity,
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: [
+                // Section 1: 我的设备
+                _SectionTreeHeader(
+                  icon: LucideIcons.monitorSmartphone,
+                  label: '我的设备',
+                  expanded: state.myDevicesExpanded,
+                  onTap: ctrl.toggleMyDevicesExpanded,
+                ),
+                if (state.myDevicesExpanded) ...[
+                  const SizedBox(height: 2),
+                  for (final d in devices)
+                    _SidebarDeviceRow(
+                      device: d,
+                      selected: state.section == HomeSection.deviceDetail &&
+                          selectedDevId == d.id,
+                      onTap: () => ctrl.selectDevice(d.id),
+                    ),
+                  _SidebarNavRow(
+                    leading: _FourDotAllDevicesIcon(
+                      primary: tokens.tileBlue,
+                      secondary: tokens.tileBlue.withValues(alpha: 0.45),
+                    ),
+                    label: '全部设备',
+                    selected: state.section == HomeSection.allDevices,
+                    onTap: () => ctrl.selectSection(HomeSection.allDevices),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                // Section 2: 远程协助
+                _SectionTreeHeader(
+                  icon: LucideIcons.scan,
+                  label: '远程协助',
+                  expanded: state.remoteAssistExpanded,
+                  onTap: ctrl.toggleRemoteAssistExpanded,
+                ),
+                if (state.remoteAssistExpanded) ...[
+                  const SizedBox(height: 2),
+                  _SidebarNavRow(
+                    leading: _SmallTileIcon(
+                      color: tokens.tileBlue,
+                      icon: LucideIcons.radio,
+                    ),
+                    label: '开始协助',
+                    selected: state.section == HomeSection.remoteAssist,
+                    onTap: () => ctrl.selectSection(HomeSection.remoteAssist),
+                  ),
+                  _SidebarNavRow(
+                    leading: _SmallTileIcon(
+                      color: tokens.tileBlue,
+                      icon: LucideIcons.bookmark,
+                    ),
+                    label: '收藏设备',
+                    selected: state.section == HomeSection.favorites,
+                    onTap: () => ctrl.selectSection(HomeSection.favorites),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          // Windows/Linux places Settings cleanly at sidebar bottom (`12-win-home.png`);
+          // macOS keeps the bottom clean whitespace (`01-home.png`).
+          if (!Platform.isMacOS)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
+              child: _SidebarNavRow(
+                leading: Icon(
+                  LucideIcons.settings,
+                  size: 16,
+                  color: tokens.textSecondary,
+                ),
+                label: '设置',
+                selected: false,
+                onTap: onOpenSettings,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionTreeHeader extends StatefulWidget {
+  const _SectionTreeHeader({
+    required this.icon,
+    required this.label,
+    required this.expanded,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool expanded;
+  final VoidCallback onTap;
+
+  @override
+  State<_SectionTreeHeader> createState() => _SectionTreeHeaderState();
+}
+
+class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Row(
+            children: [
+              Icon(widget.icon, size: 16, color: tokens.textPrimary),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  widget.label,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ),
+              Icon(
+                widget.expanded
+                    ? LucideIcons.chevronUp
+                    : LucideIcons.chevronDown,
+                size: 13,
+                color: tokens.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarDeviceRow extends StatefulWidget {
+  const _SidebarDeviceRow({
+    required this.device,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final DeviceEntry device;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarDeviceRow> createState() => _SidebarDeviceRowState();
+}
+
+class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final d = widget.device;
+    final activeOnline = d.online || d.lan || d.connected;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 90),
+            height: 36,
+            padding: const EdgeInsets.only(left: 16, right: 10),
+            decoration: BoxDecoration(
+              color: widget.selected
+                  ? tokens.sidebarSelectedBg
+                  : _hovered
+                      ? tokens.sidebarHoverBg
+                      : const Color(0x00000000),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 12,
+                  child: activeOnline
+                      ? Center(
+                          child: Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: tokens.onlineGreen,
+                            ),
+                          ),
+                        )
+                      : null,
+                ),
+                const SizedBox(width: 4),
+                PlatformRoundedTile(
+                  platform: d.platform,
+                  size: 21,
+                  active: activeOnline,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    d.displayName.isNotEmpty ? d.displayName : d.id,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight:
+                          widget.selected ? FontWeight.w500 : FontWeight.w400,
+                      color: activeOnline || widget.selected
+                          ? tokens.textPrimary
+                          : tokens.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarNavRow extends StatefulWidget {
+  const _SidebarNavRow({
+    required this.leading,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final Widget leading;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarNavRow> createState() => _SidebarNavRowState();
+}
+
+class _SidebarNavRowState extends State<_SidebarNavRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 90),
+            height: 36,
+            padding: const EdgeInsets.only(left: 32, right: 10),
+            decoration: BoxDecoration(
+              color: widget.selected
+                  ? tokens.sidebarSelectedBg
+                  : _hovered
+                      ? tokens.sidebarHoverBg
+                      : const Color(0x00000000),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Row(
+              children: [
+                SizedBox(width: 21, height: 21, child: Center(child: widget.leading)),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    widget.label,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight:
+                          widget.selected ? FontWeight.w500 : FontWeight.w400,
+                      color: tokens.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class PlatformRoundedTile extends StatelessWidget {
+  const PlatformRoundedTile({
+    super.key,
+    required this.platform,
+    required this.size,
+    required this.active,
+  });
+
+  final String platform;
+  final double size;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final iconData = switch (platform) {
+      'macos' => LucideIcons.laptop,
+      'windows' => LucideIcons.layoutGrid,
+      'linux' => LucideIcons.terminal,
+      'android' || 'ios' => LucideIcons.smartphone,
+      _ => LucideIcons.monitor,
+    };
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: active ? tokens.tileBlue : tokens.tileGray,
+        borderRadius: BorderRadius.circular(size * 0.22),
+      ),
+      child: Icon(
+        iconData,
+        size: size * 0.56,
+        color: const Color(0xFFFFFFFF),
+      ),
+    );
+  }
+}
+
+class _SmallTileIcon extends StatelessWidget {
+  const _SmallTileIcon({required this.color, required this.icon});
+
+  final Color color;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 21,
+      height: 21,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Icon(icon, size: 12, color: const Color(0xFFFFFFFF)),
+    );
+  }
+}
+
+class _FourDotAllDevicesIcon extends StatelessWidget {
+  const _FourDotAllDevicesIcon({
+    required this.primary,
+    required this.secondary,
+  });
+
+  final Color primary;
+  final Color secondary;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 16,
+      height: 16,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _dot(primary),
+              _dot(secondary),
+            ],
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _dot(secondary),
+              _dot(primary),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _dot(Color c) => Container(
+        width: 6.5,
+        height: 6.5,
+        decoration: BoxDecoration(shape: BoxShape.circle, color: c),
+      );
+}

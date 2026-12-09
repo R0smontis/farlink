@@ -1,0 +1,357 @@
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/main.dart';
+import 'package:farlink_app/theme/farlink_theme.dart';
+import 'package:farlink_app/ui/dialogs/connect_dialogs.dart';
+import 'package:farlink_app/ui/dialogs/connect_error_dialog.dart';
+import 'package:farlink_app/ui/session/control_center_menu.dart';
+import 'package:farlink_app/ui/session/remote_key_code.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+class _TestFarlinkController extends FarlinkController {
+  _TestFarlinkController(FarlinkAppState initial)
+    : super(autoStartCore: false) {
+    state = initial;
+  }
+
+  ({String address, int port, String savedDeviceId, bool viewOnly})? lanAttempt;
+  final mouseFlags = <int>[];
+
+  @override
+  void sendMouse({
+    required int actionFlag,
+    required double normX,
+    required double normY,
+    double dx = 0,
+    double dy = 0,
+    double wheelY = 0,
+  }) {
+    mouseFlags.add(actionFlag);
+  }
+
+  @override
+  Future<void> connectLan({
+    required String address,
+    required int port,
+    required String password,
+    bool rememberPassword = false,
+    String savedDeviceId = '',
+    bool viewOnly = false,
+  }) async {
+    lanAttempt = (
+      address: address,
+      port: port,
+      savedDeviceId: savedDeviceId,
+      viewOnly: viewOnly,
+    );
+  }
+}
+
+FarlinkAppState _sampleHomeState() {
+  return const FarlinkAppState(
+    selectedDeviceId: 'lan-win-pc',
+    snapshot: CoreSnapshot(
+      coreLoaded: true,
+      local: LocalDeviceState(
+        deviceId: '231726757',
+        password: 'Abc123',
+        platform: 'macos',
+        signalConnected: true,
+        signalStatus: 'connected',
+        lanAvailable: true,
+        lanListening: true,
+        lanAddress: '192.168.1.20',
+        lanPort: 52888,
+        fingerprint: 'SHA256:DEMO1234567890ABCDEF',
+      ),
+      permissions: PermissionState(
+        platform: 'macos',
+        screenRecording: false,
+        accessibility: true,
+        requiresGuide: true,
+      ),
+      devices: [
+        DeviceEntry(
+          id: 'lan-win-pc',
+          displayName: 'DESKTOP-GT3N1LB',
+          lan: true,
+          endpoint: '100.76.114.32:52888',
+          lanAddress: '100.76.114.32',
+          lanPort: 52888,
+          online: true,
+          presenceKnown: true,
+          platform: 'windows',
+          wakeMac: 'AA:BB:CC:DD:EE:FF',
+        ),
+        DeviceEntry(
+          id: '518229001',
+          displayName: 'Beta Cygni',
+          online: false,
+          presenceKnown: true,
+          platform: 'macos',
+        ),
+      ],
+    ),
+  );
+}
+
+void main() {
+  testWidgets(
+    'SplitHome matches 01-home, 06-all-devices, 07-remote-assist, 08-favorites',
+    (tester) async {
+      tester.view.physicalSize = const Size(920, 680);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _TestFarlinkController(_sampleHomeState());
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 01-home: collapsible sidebar tree + device detail preview + toolbar + quick launch
+      expect(find.text('我的设备'), findsOneWidget);
+      expect(find.text('远程协助'), findsOneWidget);
+      expect(find.text('进入桌面'), findsOneWidget);
+      expect(find.text('文件传输'), findsOneWidget);
+      expect(find.text('观看模式'), findsOneWidget);
+      expect(find.text('快速启动'), findsOneWidget);
+      expect(find.text('授予屏幕录制'), findsOneWidget);
+
+      // 06-all-devices
+      await tester.tap(find.text('全部设备'));
+      await tester.pumpAndSettle();
+      expect(find.text('添加你的其他设备'), findsOneWidget);
+      expect(find.text('本机'), findsOneWidget);
+
+      // 07-remote-assist
+      await tester.tap(find.text('开始协助'));
+      await tester.pumpAndSettle();
+      expect(find.text('本设备'), findsOneWidget);
+      expect(find.text('远控伙伴设备'), findsOneWidget);
+      expect(find.text('复制并分享'), findsOneWidget);
+
+      // 08-favorites-empty
+      await tester.tap(find.text('收藏设备'));
+      await tester.pumpAndSettle();
+      expect(find.text('添加收藏设备'), findsOneWidget);
+      expect(find.text('暂无收藏'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Rejected read-only LAN session retries the endpoint without enabling control',
+    (tester) async {
+      const channel = MethodChannel('cn.farlink.app/native');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      const session = RemoteSessionState(
+        remoteId: 'lan/session',
+        displayName: 'Test host',
+        status: 'closed',
+        credentialRejected: true,
+        lanAddress: '192.0.2.101',
+        lanPort: 53001,
+        lanDeviceId: 'saved-device',
+        watchOnly: true,
+        viewOnlyLocked: true,
+      );
+      final ctrl = _TestFarlinkController(
+        const FarlinkAppState(
+          activeSessionId: 'lan/session',
+          snapshot: CoreSnapshot(sessions: [session]),
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('身份验证失败'), findsOneWidget);
+      await tester.tap(find.text('重新连接'));
+      await tester.pumpAndSettle();
+      final checkbox = tester.widget<ShadCheckbox>(
+        find.ancestor(
+          of: find.text('仅观看模式'),
+          matching: find.byType(ShadCheckbox),
+        ),
+      );
+      expect(checkbox.enabled, isFalse);
+      expect(checkbox.value, isTrue);
+      await tester.tap(find.text('以观看模式连接'));
+      await tester.pumpAndSettle();
+      expect(ctrl.lanAttempt, (
+        address: '192.0.2.101',
+        port: 53001,
+        savedDeviceId: 'saved-device',
+        viewOnly: true,
+      ));
+    },
+  );
+
+  testWidgets('Invalid LAN ports stay in the dialog for correction', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ShadApp(
+        theme: buildFarlinkTheme(Brightness.light),
+        home: const Center(child: LanConnectDialog()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final fields = find.byType(EditableText);
+    await tester.enterText(fields.at(0), '192.0.2.101');
+    for (final port in ['0', '65536', 'not a port']) {
+      await tester.enterText(fields.at(1), port);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LanConnectDialog), findsOneWidget);
+      expect(find.text('端口须为 1–65535'), findsOneWidget);
+    }
+  });
+
+  testWidgets('ConnectErrorDialog renders structured failure cause checklist', (
+    tester,
+  ) async {
+    final report = ConnectErrorReport.forFailure(
+      targetId: '518229001',
+      credentialRejected: true,
+      signalConnected: true,
+      isLan: false,
+    );
+
+    await tester.pumpWidget(
+      ShadApp(
+        theme: buildFarlinkTheme(Brightness.light),
+        home: Center(
+          child: ConnectErrorDialog(report: report, onDismiss: () {}),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('身份验证失败'), findsOneWidget);
+    expect(report.reasons.length, greaterThanOrEqualTo(3));
+    expect(find.text(report.reasons.first), findsOneWidget);
+  });
+
+  testWidgets(
+    'Control center in the title bar opens a separate quality flyout',
+    (tester) async {
+      tester.view.physicalSize = const Size(920, 680);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const session = RemoteSessionState(
+        remoteId: '518229001',
+        displayName: 'DESKTOP-GT3N1LB',
+        status: 'connected',
+        traversal: 'direct',
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        gameMouseAvailable: false,
+        hostMuteSupported: false,
+      );
+      final ctrl = _TestFarlinkController(
+        const FarlinkAppState(
+          activeSessionId: '518229001',
+          sessionOverrides: {'518229001': session},
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.tap(find.byIcon(LucideIcons.slidersHorizontal));
+      await tester.pumpAndSettle();
+      expect(find.text('原画'), findsNothing);
+      expect(find.text('窗口'), findsOneWidget);
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      expect(find.text('原画'), findsOneWidget);
+      expect(find.text('窗口'), findsOneWidget);
+      final main = tester.getRect(find.text('画质'));
+      final flyout = tester.getRect(find.text('高清'));
+      expect(flyout.right < main.left || flyout.left > main.right, isTrue);
+      await tester.tap(find.text('高清'));
+      await tester.pump();
+      expect(ctrl.state.activeSession?.qualityPreset, 2);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(ControlCenterMenu), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Narrow controls drill in and right-button release matches press',
+    (tester) async {
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      const session = RemoteSessionState(
+        remoteId: 'test',
+        displayName: '测试主机',
+        status: 'connected',
+        width: 1920,
+        height: 1080,
+      );
+      final ctrl = _TestFarlinkController(
+        const FarlinkAppState(
+          snapshot: CoreSnapshot(local: LocalDeviceState(platform: 'android')),
+          activeSessionId: 'test',
+          activeTextureId: 9,
+          sessionOverrides: {'test': session},
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(Texture)),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryButton,
+      );
+      await gesture.up();
+      expect(ctrl.mouseFlags, [3, 4]);
+      await tester.tap(find.byIcon(LucideIcons.slidersHorizontal));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      expect(find.text('窗口'), findsNothing);
+      expect(find.text('90 帧'), findsNothing);
+      expect(find.text('高清'), findsOneWidget);
+      await tester.tap(find.text('返回'));
+      await tester.pumpAndSettle();
+      expect(find.text('窗口'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test('Physical keys produce protocol virtual-key codes', () {
+    expect(remoteKeyCode(PhysicalKeyboardKey.keyA), 0x41);
+    expect(remoteKeyCode(PhysicalKeyboardKey.tab), 0x09);
+    expect(remoteKeyCode(PhysicalKeyboardKey.altLeft), 0xa4);
+    expect(remoteKeyCode(PhysicalKeyboardKey.metaRight), 0x5c);
+    expect(remoteKeyCode(PhysicalKeyboardKey.numpad0), 0x60);
+    expect(remoteKeyCode(PhysicalKeyboardKey.audioVolumeUp), isNull);
+  });
+}

@@ -143,6 +143,7 @@ void GuiRuntime::InitializeLan() {
   try {
     lan_ = std::make_unique<lan::SessionManager>(
         path_manager_->GetConfigPath() / "lan", std::move(hooks));
+    lan_->SetIncomingEnabled(incoming_assistance_allowed_.load());
     lan_->SetDiscoveryHostname(GetHostName());
     UpdateLanPresenceTargets();
   } catch (const std::exception& error) {
@@ -296,6 +297,7 @@ int GuiRuntime::SendControllerDataUnreliable(const std::string& id,
   });
 }
 std::vector<std::string> GuiRuntime::ConnectedControllers() {
+  if (!incoming_assistance_allowed_.load()) return {};
   std::vector<std::string> ids;
   std::shared_lock lock(connection_status_mutex_);
   ids.reserve(connection_status_.size());

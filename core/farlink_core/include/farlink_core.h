@@ -1,0 +1,141 @@
+#ifndef FARLINK_CORE_H_
+#define FARLINK_CORE_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#if defined(FARLINK_CORE_EXPORTS)
+#define FARLINK_CORE_API __declspec(dllexport)
+#else
+#define FARLINK_CORE_API __declspec(dllimport)
+#endif
+#else
+#define FARLINK_CORE_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FARLINK_CORE_ABI_VERSION 2
+
+typedef struct FarlinkCore FarlinkCore;
+
+// Zero-copy native video frame callback invoked from MiniRTC decode thread.
+// - On macOS/iOS: native_pixel_buffer is a CVPixelBufferRef valid for the
+//   duration of this callback (retain if held asynchronously).
+// - Fallback: nv12_data / nv12_size carries tightly packed NV12 planes.
+typedef void (*FarlinkVideoFrameCallback)(void* user_data,
+                                          const char* remote_id,
+                                          int32_t width,
+                                          int32_t height,
+                                          const uint8_t* nv12_data,
+                                          size_t nv12_size,
+                                          void* native_pixel_buffer,
+                                          uint64_t sequence);
+
+FARLINK_CORE_API uint32_t farlink_core_abi_version(void);
+FARLINK_CORE_API FarlinkCore* farlink_core_create(const char* app_version);
+FARLINK_CORE_API int32_t farlink_core_start(FarlinkCore* core);
+FARLINK_CORE_API void farlink_core_tick(FarlinkCore* core, int32_t lan_visible);
+FARLINK_CORE_API void farlink_core_destroy(FarlinkCore* core);
+
+FARLINK_CORE_API uint64_t farlink_core_state_version(FarlinkCore* core);
+FARLINK_CORE_API char* farlink_core_snapshot_json(FarlinkCore* core);
+FARLINK_CORE_API void farlink_core_free_string(char* str);
+
+// Connection & device actions
+FARLINK_CORE_API int32_t farlink_core_connect(FarlinkCore* core,
+                                              const char* remote_id,
+                                              const char* password,
+                                              int32_t remember_password,
+                                              int32_t view_only);
+// Returns the new session ID (free with farlink_core_free_string), or NULL
+// if the attempt could not be started.
+FARLINK_CORE_API char* farlink_core_connect_lan(FarlinkCore* core,
+                                                const char* address,
+                                                uint32_t port,
+                                                const char* password,
+                                                int32_t remember_password,
+                                                const char* saved_device_id,
+                                                int32_t view_only);
+FARLINK_CORE_API void farlink_core_disconnect(FarlinkCore* core,
+                                              const char* remote_id);
+FARLINK_CORE_API void farlink_core_cancel_connect(FarlinkCore* core,
+                                                  const char* remote_id);
+FARLINK_CORE_API int32_t farlink_core_reconnect_signal(FarlinkCore* core);
+FARLINK_CORE_API int32_t farlink_core_rename_device(FarlinkCore* core,
+                                                    const char* remote_id,
+                                                    const char* alias);
+FARLINK_CORE_API int32_t farlink_core_delete_device(FarlinkCore* core,
+                                                    const char* remote_id);
+FARLINK_CORE_API int32_t farlink_core_wake_device(FarlinkCore* core,
+                                                  const char* wake_mac);
+
+// Account sync & trust actions
+FARLINK_CORE_API void farlink_core_account_login(FarlinkCore* core,
+                                                 const char* username,
+                                                 const char* password,
+                                                 const char* totp_code);
+FARLINK_CORE_API void farlink_core_account_register(FarlinkCore* core,
+                                                    const char* invite_code,
+                                                    const char* username,
+                                                    const char* password);
+FARLINK_CORE_API void farlink_core_account_sync(FarlinkCore* core);
+FARLINK_CORE_API void farlink_core_account_logout(FarlinkCore* core);
+FARLINK_CORE_API void farlink_core_account_revoke_device(FarlinkCore* core,
+                                                         const char* device_id);
+FARLINK_CORE_API int32_t farlink_core_remove_trusted_device(
+    FarlinkCore* core, const char* public_key);
+FARLINK_CORE_API int32_t farlink_core_set_trusted_only(FarlinkCore* core,
+                                                       int32_t enabled);
+
+// Session control center actions (aligned with 05-界面结构.md)
+FARLINK_CORE_API int32_t farlink_core_session_set_quality(
+    FarlinkCore* core, const char* remote_id, int32_t quality_preset,
+    int32_t target_fps, int32_t bitrate_cap_bps, int32_t true_color);
+FARLINK_CORE_API int32_t farlink_core_session_select_display(
+    FarlinkCore* core, const char* remote_id, int32_t display_index);
+FARLINK_CORE_API int32_t farlink_core_session_set_watch_only(
+    FarlinkCore* core, const char* remote_id, int32_t watch_only);
+FARLINK_CORE_API int32_t farlink_core_session_set_cursor_mode(
+    FarlinkCore* core, const char* remote_id, int32_t cursor_mode);
+FARLINK_CORE_API int32_t farlink_core_session_set_game_mouse(
+    FarlinkCore* core, const char* remote_id, int32_t enabled);
+FARLINK_CORE_API int32_t farlink_core_session_set_audio_muted(
+    FarlinkCore* core, const char* remote_id, int32_t muted);
+FARLINK_CORE_API int32_t farlink_core_session_set_volume(
+    FarlinkCore* core, const char* remote_id, int32_t percent);
+FARLINK_CORE_API int32_t farlink_core_session_set_host_mute(
+    FarlinkCore* core, const char* remote_id, int32_t muted);
+FARLINK_CORE_API int32_t farlink_core_session_set_privacy(
+    FarlinkCore* core, const char* remote_id, int32_t enabled);
+
+// Zero-copy video & fast-path input
+FARLINK_CORE_API void farlink_core_set_video_callback(
+    FarlinkCore* core, FarlinkVideoFrameCallback cb, void* user_data);
+FARLINK_CORE_API void farlink_core_send_mouse(FarlinkCore* core,
+                                              const char* remote_id,
+                                              int32_t action_flag,
+                                              float norm_x,
+                                              float norm_y,
+                                              float dx,
+                                              float dy,
+                                              float wheel_y);
+FARLINK_CORE_API void farlink_core_send_key(FarlinkCore* core,
+                                            const char* remote_id,
+                                            int32_t key_code,
+                                            int32_t is_down);
+
+// Permissions & settings
+FARLINK_CORE_API void farlink_core_open_permission_settings(FarlinkCore* core,
+                                                            int32_t kind);
+FARLINK_CORE_API int32_t farlink_core_update_settings_json(
+    FarlinkCore* core, const char* patch_json);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // FARLINK_CORE_H_
