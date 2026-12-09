@@ -773,23 +773,17 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ),
           divider(),
           row(
-            session.virtualScreenActive ? '切回物理显示屏' : '切换使用超级屏',
-            () {
-              final next = !session.virtualScreenActive;
-              ctrl.updateSessionUiStub(virtualScreenActive: next);
-              ctrl.emitToast(next ? '已切换至超级屏（UI 预览，后端待接入）' : '已切回物理显示屏');
-            },
+            '切换使用超级屏',
+            null,
             icon: LucideIcons.sparkles,
-            checked: session.virtualScreenActive,
+            inlineTag: '暂不支持',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           row(
             '创建虚拟屏幕',
-            () {
-              ctrl.updateSessionUiStub(virtualScreenActive: true);
-              ctrl.emitToast('已创建虚拟屏幕（UI 预览，后端待接入）');
-            },
+            null,
             icon: LucideIcons.squarePlus,
+            inlineTag: '暂不支持',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
         ],

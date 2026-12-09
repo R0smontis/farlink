@@ -121,7 +121,6 @@ class FarlinkAppState {
           resolutionMode: ov.resolutionMode,
           selectedResolution: ov.selectedResolution,
           displayScalePercent: ov.displayScalePercent,
-          virtualScreenActive: ov.virtualScreenActive,
           hdrEnabled: ov.hdrEnabled,
           autoUnlockHost: ov.autoUnlockHost,
           twoFactorUnlock: ov.twoFactorUnlock,
@@ -1133,13 +1132,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     emitToast(enabled ? '已开启安全中转连接（仅本次远控生效）' : '已关闭安全中转连接');
   }
 
-  // TODO(backend): Wire virtual screen, resolution/scale, HDR, auto-unlock,
+  // TODO(backend): Wire resolution/scale, HDR, auto-unlock,
   // 2FA, shortcut pass-through, and microphone to core/native channels.
   void updateSessionUiStub({
     int? resolutionMode,
     String? selectedResolution,
     int? displayScalePercent,
-    bool? virtualScreenActive,
     bool? hdrEnabled,
     bool? autoUnlockHost,
     bool? twoFactorUnlock,
@@ -1155,7 +1153,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         resolutionMode: resolutionMode,
         selectedResolution: selectedResolution,
         displayScalePercent: displayScalePercent,
-        virtualScreenActive: virtualScreenActive,
         hdrEnabled: hdrEnabled,
         autoUnlockHost: autoUnlockHost,
         twoFactorUnlock: twoFactorUnlock,

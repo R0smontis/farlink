@@ -307,7 +307,6 @@ class RemoteSessionState {
     this.resolutionMode = 0,
     this.selectedResolution = '',
     this.displayScalePercent = 100,
-    this.virtualScreenActive = false,
     this.hdrEnabled = false,
     this.autoUnlockHost = false,
     this.twoFactorUnlock = false,
@@ -357,7 +356,6 @@ class RemoteSessionState {
   final int resolutionMode;
   final String selectedResolution;
   final int displayScalePercent;
-  final bool virtualScreenActive;
   final bool hdrEnabled;
   final bool autoUnlockHost;
   final bool twoFactorUnlock;
@@ -403,7 +401,6 @@ class RemoteSessionState {
     int? resolutionMode,
     String? selectedResolution,
     int? displayScalePercent,
-    bool? virtualScreenActive,
     bool? hdrEnabled,
     bool? autoUnlockHost,
     bool? twoFactorUnlock,
@@ -452,7 +449,6 @@ class RemoteSessionState {
       resolutionMode: resolutionMode ?? this.resolutionMode,
       selectedResolution: selectedResolution ?? this.selectedResolution,
       displayScalePercent: displayScalePercent ?? this.displayScalePercent,
-      virtualScreenActive: virtualScreenActive ?? this.virtualScreenActive,
       hdrEnabled: hdrEnabled ?? this.hdrEnabled,
       autoUnlockHost: autoUnlockHost ?? this.autoUnlockHost,
       twoFactorUnlock: twoFactorUnlock ?? this.twoFactorUnlock,

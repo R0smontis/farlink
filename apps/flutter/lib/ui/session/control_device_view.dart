@@ -283,7 +283,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                   displayCount: s.displayCount,
                   watchOnly: s.watchOnly,
                   viewOnlyLocked: s.viewOnlyLocked,
-                  virtualScreenActive: s.virtualScreenActive,
                   privacyActive: s.privacyActive,
                   hostMute: s.hostMute,
                   autoLockScreen: s.autoLockScreen,
@@ -473,24 +472,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                             traversal: session.traversal,
                             onOpenNetwork: ctrl.toggleStatsOverlay,
                             displayNumber: session.selectedDisplay + 1,
-                            virtualScreenActive: session.virtualScreenActive,
                             safetyProtected:
                                 session.privacyActive &&
                                 session.hostMute &&
                                 session.autoLockScreen,
                             microphoneEnabled: session.microphoneEnabled,
                             onOpenSafety: _openSafetyPopover,
-                            onAddVirtualScreen: () {
-                              final next = !session.virtualScreenActive;
-                              ctrl.updateSessionUiStub(
-                                virtualScreenActive: next,
-                              );
-                              ctrl.emitToast(
-                                next
-                                    ? '已创建虚拟屏（UI 预览，后端待接入）'
-                                    : '已关闭虚拟屏预览',
-                              );
-                            },
                             onToggleMicrophone: () {
                               final next = !session.microphoneEnabled;
                               ctrl.updateSessionUiStub(microphoneEnabled: next);
@@ -944,11 +931,9 @@ class _SessionTopBar extends StatelessWidget {
     required this.onOpenMenu,
     required this.onOpenNetwork,
     required this.displayNumber,
-    required this.virtualScreenActive,
     required this.safetyProtected,
     required this.microphoneEnabled,
     required this.onOpenSafety,
-    required this.onAddVirtualScreen,
     required this.onToggleMicrophone,
     required this.onSwitchDisplay,
     required this.windowsTitleBar,
@@ -972,11 +957,9 @@ class _SessionTopBar extends StatelessWidget {
   final void Function(BuildContext) onOpenMenu;
   final VoidCallback onOpenNetwork;
   final int displayNumber;
-  final bool virtualScreenActive;
   final bool safetyProtected;
   final bool microphoneEnabled;
   final void Function(BuildContext) onOpenSafety;
-  final VoidCallback onAddVirtualScreen;
   final VoidCallback onToggleMicrophone;
   final VoidCallback? onSwitchDisplay;
   final bool windowsTitleBar;
@@ -1064,19 +1047,13 @@ class _SessionTopBar extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          virtualScreenActive
-                              ? LucideIcons.sparkles
-                              : LucideIcons.monitor,
+                          LucideIcons.monitor,
                           size: 13,
-                          color: virtualScreenActive
-                              ? tokens.brandBlue
-                              : tokens.textPrimary,
+                          color: tokens.textPrimary,
                         ),
                         const SizedBox(width: 5),
                         Text(
-                          virtualScreenActive
-                              ? '超级屏'
-                              : '显示屏 $displayNumber',
+                          '显示屏 $displayNumber',
                           style: TextStyle(
                             color: tokens.textPrimary,
                             fontSize: 12,
@@ -1089,16 +1066,15 @@ class _SessionTopBar extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 2),
-            ShadButton.ghost(
-              size: ShadButtonSize.sm,
-              width: 24,
-              height: 24,
-              padding: EdgeInsets.zero,
-              onPressed: onAddVirtualScreen,
-              child: Icon(
-                LucideIcons.plus,
-                size: 14,
-                color: tokens.textSecondary,
+            ShadTooltip(
+              builder: (_) => const Text('创建虚拟屏幕（暂不支持）'),
+              child: const ShadButton.ghost(
+                key: ValueKey('virtual-display-unavailable'),
+                size: ShadButtonSize.sm,
+                width: 24,
+                height: 24,
+                padding: EdgeInsets.zero,
+                child: Icon(LucideIcons.plus, size: 14),
               ),
             ),
           ],

@@ -266,6 +266,7 @@ void main() {
         fps: 60,
         gameMouseAvailable: false,
         hostMuteSupported: false,
+        displayCount: 2,
       );
       final ctrl = _TestFarlinkController(
         const FarlinkAppState(
@@ -317,7 +318,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(ctrl.state.activeSession?.bitrateCapBps, 37000000);
 
-      // Re-open Control Center: verify Tools omits WoW & Display has Virtual Screen
+      // Reopen Control Center and verify the virtual-screen preview is disabled.
       await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('工具'));
@@ -332,6 +333,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('切换使用超级屏'), findsOneWidget);
       expect(find.text('创建虚拟屏幕'), findsOneWidget);
+      expect(find.text('暂不支持'), findsNWidgets(2));
+      final beforeVirtualClick = ctrl.state;
+      await tester.tap(find.text('切换使用超级屏'));
+      await tester.tap(find.text('创建虚拟屏幕'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('缩放 100%（推荐）'), findsOneWidget);
       await tester.tap(find.text('其他分辨率'));
       await tester.pumpAndSettle();
@@ -340,6 +347,21 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(find.byType(ControlCenterMenu), findsNothing);
+
+      final unavailable = find.byKey(
+        const ValueKey('virtual-display-unavailable'),
+      );
+      expect(tester.widget<ShadButton>(unavailable).onPressed, isNull);
+      final beforeToolbarClick = ctrl.state;
+      await tester.tap(unavailable, warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(ctrl.state, same(beforeToolbarClick));
+
+      // The real existing-display switch remains usable.
+      await tester.tap(find.text('显示屏 1'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.activeSession?.selectedDisplay, 1);
+      expect(find.text('显示屏 2'), findsOneWidget);
 
       // Top bar security shield opens Safety Status popover
       await tester.tap(find.byIcon(LucideIcons.shieldAlert));
