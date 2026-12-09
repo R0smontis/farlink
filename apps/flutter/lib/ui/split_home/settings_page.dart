@@ -249,10 +249,92 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final wakeSharing = local.shareLanWakeMac;
     final wakeSharingSupported =
         state.snapshot.coreLoaded && !state.mobileViewer && wakeSharing != null;
+    final activeSpec = specForAccent(state.accentColor);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _WinCard(
+          isDark: isDark,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+              child: Row(
+                children: [
+                  Icon(
+                    LucideIcons.palette,
+                    size: 18,
+                    color: tokens.textPrimary,
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      '外观模式',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                  ),
+                  _AppearanceModeSwitch(
+                    mode: state.themeMode,
+                    isDark: isDark,
+                    onChanged: ctrl.setThemeMode,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(48, 13, 16, 13),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '主题色',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            color: tokens.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '当前：${activeSpec.label} · ${activeSpec.hex}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: tokens.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < kFarlinkAccents.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        _AccentSwatch(
+                          spec: kFarlinkAccents[i],
+                          selected:
+                              state.accentColor == kFarlinkAccents[i].accent,
+                          isDark: isDark,
+                          onTap: () =>
+                              ctrl.setAccentColor(kFarlinkAccents[i].accent),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
         _WinCard(
           isDark: isDark,
           children: [
@@ -1025,7 +1107,7 @@ class _WinSwitchRow extends StatelessWidget {
                               linkLabel!,
                               style: TextStyle(
                                 fontSize: 12,
-                                color: tokens.brandBlue,
+                                color: tokens.keycapText,
                               ),
                             ),
                           ),
@@ -1124,7 +1206,7 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
                               ? Icon(
                                   LucideIcons.check,
                                   size: 13,
-                                  color: tokens.brandBlue,
+                                  color: tokens.keycapText,
                                 )
                               : null,
                         ),
@@ -1139,7 +1221,7 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
                                   ? FontWeight.w600
                                   : FontWeight.w400,
                               color: idx == i
-                                  ? tokens.brandBlue
+                                  ? tokens.keycapText
                                   : tokens.textPrimary,
                             ),
                           ),
@@ -1178,6 +1260,168 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
                   color: tokens.textSecondary,
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AppearanceModeSwitch extends StatelessWidget {
+  const _AppearanceModeSwitch({
+    required this.mode,
+    required this.isDark,
+    required this.onChanged,
+  });
+
+  final FarlinkThemeMode mode;
+  final bool isDark;
+  final ValueChanged<FarlinkThemeMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    const items = [
+      (FarlinkThemeMode.light, '浅色'),
+      (FarlinkThemeMode.dark, '深色'),
+      (FarlinkThemeMode.system, '跟随系统'),
+    ];
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: isDark ? tokens.workspaceBg : const Color(0xFFF1F2F4),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: tokens.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (value, label) in items)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onChanged(value),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 120),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: mode == value
+                        ? (isDark
+                              ? tokens.cardHoverBg
+                              : const Color(0xFFFFFFFF))
+                        : const Color(0x00000000),
+                    borderRadius: BorderRadius.circular(6),
+                    boxShadow: mode == value && !isDark
+                        ? const [
+                            BoxShadow(
+                              color: Color(0x14000000),
+                              blurRadius: 4,
+                              offset: Offset(0, 1),
+                            ),
+                          ]
+                        : null,
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight:
+                          mode == value ? FontWeight.w600 : FontWeight.w400,
+                      color: mode == value
+                          ? tokens.textPrimary
+                          : tokens.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AccentSwatch extends StatefulWidget {
+  const _AccentSwatch({
+    required this.spec,
+    required this.selected,
+    required this.isDark,
+    required this.onTap,
+  });
+
+  final FarlinkAccentSpec spec;
+  final bool selected;
+  final bool isDark;
+  final VoidCallback onTap;
+
+  @override
+  State<_AccentSwatch> createState() => _AccentSwatchState();
+}
+
+class _AccentSwatchState extends State<_AccentSwatch> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final fill = widget.isDark
+        ? widget.spec.darkPrimary
+        : widget.spec.lightPrimary;
+    final checkColor = widget.isDark
+        ? widget.spec.darkOnPrimary
+        : widget.spec.lightOnPrimary;
+    final tokens = FarlinkTokens.of(context);
+
+    return ShadTooltip(
+      builder: (_) => Text('${widget.spec.label} (${widget.spec.hex})'),
+      child: Semantics(
+        label: '${widget.spec.label} ${widget.spec.hex}',
+        selected: widget.selected,
+        button: true,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              width: 30,
+              height: 30,
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: widget.selected
+                      ? fill
+                      : (_hovered ? tokens.border : const Color(0x00000000)),
+                  width: 2,
+                ),
+              ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: fill,
+                  border: Border.all(
+                    color: widget.isDark
+                        ? const Color(0x28FFFFFF)
+                        : const Color(0x18000000),
+                  ),
+                ),
+                child: widget.selected
+                    ? Center(
+                        child: Icon(
+                          LucideIcons.check,
+                          size: 13,
+                          color: checkColor,
+                        ),
+                      )
+                    : null,
+              ),
             ),
           ),
         ),

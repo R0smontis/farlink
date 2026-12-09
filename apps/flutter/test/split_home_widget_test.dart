@@ -5,6 +5,7 @@ import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/connect_dialogs.dart';
 import 'package:farlink_app/ui/dialogs/connect_error_dialog.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
+import 'package:farlink_app/ui/session/floating_ball.dart';
 import 'package:farlink_app/ui/session/remote_key_code.dart';
 import 'package:farlink_app/ui/session/session_safety_popover.dart';
 import 'package:farlink_app/ui/session/view_annotations.dart';
@@ -282,7 +283,10 @@ void main() {
         ),
       );
       expect(find.text('断开'), findsNothing);
+      expect(find.text('直连'), findsNothing);
+      expect(find.text('00:00:00'), findsOneWidget);
       expect(find.text('控制中心'), findsOneWidget);
+      expect(tester.getRect(find.text('控制中心')).right, greaterThan(860));
       await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
       expect(find.text('原画'), findsNothing);
@@ -303,24 +307,48 @@ void main() {
       await tester.pump();
       expect(ctrl.state.activeSession?.qualityPreset, 2);
 
-      // Level 3 custom bitrate flyout + 0-500 Mbps dialog
+      // Level 3 custom bitrate flyout: single 1-500 Mbps slider, no chip grid
       await tester.tap(find.text('自定义'));
       await tester.pumpAndSettle();
       expect(find.text('启用自定义码率'), findsOneWidget);
-      await tester.tap(find.text('输入码率上限'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(EditableText), '501');
-      await tester.tap(find.text('应用'));
-      await tester.pumpAndSettle();
-      expect(find.text('请输入 0–500 的整数（0 为自动）'), findsOneWidget);
-      await tester.enterText(find.byType(EditableText), '37');
-      await tester.tap(find.text('应用'));
-      await tester.pumpAndSettle();
-      expect(ctrl.state.activeSession?.bitrateCapBps, 37000000);
+      expect(find.byType(ShadSlider), findsOneWidget);
+      expect(find.text('输入码率上限'), findsNothing);
+      expect(find.text('200M'), findsNothing);
 
-      // Reopen Control Center and verify the virtual-screen preview is disabled.
+      // Edit preset quality tier bitrates via Quality submenu dialog
+      await tester.tap(find.text('编辑档位码率'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑画质档位码率（Mbps）'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText).first, '501');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(find.text('每个档位请输入 1–500 的整数'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText).first, '45');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+
+      // Re-open Control Center: verify updated 45M tier + More network HUD items
       await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      expect(find.text('45M'), findsOneWidget);
+      await tester.tap(find.text('原画'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.activeSession?.bitrateCapBps, 45000000);
+
+      await tester.tap(find.text('更多'));
+      await tester.pumpAndSettle();
+      expect(find.text('显示网络状态'), findsOneWidget);
+      expect(find.text('常驻显示网络状态'), findsOneWidget);
+      await tester.tap(find.text('显示网络状态'));
+      await tester.pumpAndSettle();
+      expect(find.text('网络延时'), findsOneWidget);
+      expect(find.text('平均延时'), findsOneWidget);
+      expect(find.text('最高延时'), findsOneWidget);
+      expect(find.text('复制全部信息'), findsOneWidget);
+
+      // Control Center stays open; switch directly to Tools
       await tester.tap(find.text('工具'));
       await tester.pumpAndSettle();
       expect(find.text('游戏排队提醒工具'), findsNothing);
@@ -409,6 +437,33 @@ void main() {
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(SettingsPage), findsOneWidget);
+      expect(find.text('外观模式'), findsOneWidget);
+      expect(find.text('主题色'), findsOneWidget);
+      expect(find.text('当前：信号橙 · #E66424'), findsOneWidget);
+      expect(ctrl.state.accentColor, FarlinkAccent.signalOrange);
+      expect(
+        FarlinkTokens.of(tester.element(find.byType(SettingsPage))).brandBlue,
+        const Color(0xFFE66424),
+      );
+
+      // Switch accent to 苍青 (#39C5BB) and appearance to 深色
+      await tester.tap(find.bySemanticsLabel('苍青 #39C5BB'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.accentColor, FarlinkAccent.mikuTeal);
+      expect(find.text('当前：苍青 · #39C5BB'), findsOneWidget);
+      expect(
+        FarlinkTokens.of(tester.element(find.byType(SettingsPage))).brandBlue,
+        const Color(0xFF39C5BB),
+      );
+
+      await tester.tap(find.text('深色'));
+      await tester.pumpAndSettle();
+      expect(ctrl.state.themeMode, FarlinkThemeMode.dark);
+      expect(
+        FarlinkTokens.of(tester.element(find.byType(SettingsPage))).brandBlue,
+        FarlinkTokens.forPalette(Brightness.dark, FarlinkAccent.mikuTeal).brandBlue,
+      );
+
       expect(find.text('开机自动启动'), findsOneWidget);
       expect(find.text('传输文件存储路径'), findsOneWidget);
 
@@ -566,6 +621,177 @@ void main() {
       await tester.tap(find.byIcon(LucideIcons.pencil));
       await tester.pumpAndSettle();
       expect(find.byIcon(LucideIcons.eraser), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Control center submenus align top row with parent and cascade in one direction when space permits',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const session = RemoteSessionState(
+        remoteId: '518229001',
+        displayName: 'DESKTOP-GT3N1LB',
+        status: 'connected',
+        traversal: 'direct',
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        gameMouseAvailable: false,
+        hostMuteSupported: false,
+      );
+      final ctrl = _TestFarlinkController(
+        const FarlinkAppState(
+          activeSessionId: '518229001',
+          sessionOverrides: {'518229001': session},
+        ),
+      );
+
+      // 1) Top-right Control Center button: cascades leftward, aligning first row with parent row
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('cc-right-align'),
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      final qualityParent = tester.getRect(find.text('画质'));
+      final qualityFirstChild = tester.getRect(find.text('自动（高清）'));
+      expect((qualityFirstChild.top - qualityParent.top).abs(), lessThan(3.0));
+      expect(qualityFirstChild.right, lessThan(qualityParent.left));
+
+      await tester.tap(find.text('自定义'));
+      await tester.pumpAndSettle();
+      final customParent = tester.getRect(find.text('自定义'));
+      final customFirstChild = tester.getRect(find.text('启用自定义码率'));
+      expect((customFirstChild.top - customParent.top).abs(), lessThan(3.0));
+      expect(customFirstChild.right, lessThan(customParent.left));
+
+      await tester.tap(find.text('更多'));
+      await tester.pumpAndSettle();
+      final moreParent = tester.getRect(find.text('更多'));
+      final moreFirstChild = tester.getRect(find.text('显示网络状态'));
+      expect((moreFirstChild.top - moreParent.top).abs(), lessThan(3.0));
+      expect(moreFirstChild.right, lessThan(moreParent.left));
+
+      // 2) Left-edge floating ball anchor: cascades consistently rightward
+      final ctrl2 = _TestFarlinkController(
+        const FarlinkAppState(
+          activeSessionId: '518229001',
+          sessionOverrides: {'518229001': session},
+        ),
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('cc-left-ball'),
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl2)],
+          child: ShadApp(
+            theme: buildFarlinkTheme(Brightness.light),
+            builder: (_, inner) => FarlinkThemeScope(
+              tokens: FarlinkTokens.light,
+              accent: FarlinkAccent.signalOrange,
+              child: inner!,
+            ),
+            home: Stack(
+              children: [
+                Positioned.fill(
+                  child: ControlCenterMenu(
+                    anchor: const Rect.fromLTWH(16, 120, 44, 44),
+                    fromBall: true,
+                    onClose: () {},
+                    onZoom: (_) {},
+                    actualSize: false,
+                    onActualSize: (_) {},
+                    pinnedToolbar: false,
+                    onTogglePinnedToolbar: () {},
+                    fullscreenBallHidden: false,
+                    onToggleFullscreenBall: () {},
+                    swapCtrlCommand: false,
+                    onToggleCtrlCommand: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      final ballQuality = tester.getRect(find.text('画质'));
+      final ballQualityChild = tester.getRect(find.text('自动（高清）'));
+      expect((ballQualityChild.top - ballQuality.top).abs(), lessThan(3.0));
+      expect(ballQualityChild.left, greaterThan(ballQuality.right));
+
+      await tester.tap(find.text('自定义'));
+      await tester.pumpAndSettle();
+      final ballCustom = tester.getRect(find.text('自定义'));
+      final ballCustomChild = tester.getRect(find.text('启用自定义码率'));
+      expect((ballCustomChild.top - ballCustom.top).abs(), lessThan(3.0));
+      expect(ballCustomChild.left, greaterThan(ballCustom.right));
+    },
+  );
+
+  testWidgets(
+    'FloatingBallOverlay renders theme-reactive FarlinkLogoMark and opens menu on tap',
+    (tester) async {
+      var openCount = 0;
+
+      Widget buildHarness(FarlinkAccent accent) {
+        final tokens = FarlinkTokens.forPalette(Brightness.light, accent);
+        return ShadApp(
+          theme: buildFarlinkTheme(Brightness.light, accent: accent),
+          builder: (_, inner) => FarlinkThemeScope(
+            tokens: tokens,
+            accent: accent,
+            child: inner!,
+          ),
+          home: Stack(
+            children: [
+              FloatingBallOverlay(onOpen: (_) => openCount++),
+            ],
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildHarness(FarlinkAccent.signalOrange));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(FarlinkLogoMark), findsOneWidget);
+      expect(find.byIcon(LucideIcons.slidersHorizontal), findsNothing);
+      final orangeMark = tester.widget<FarlinkLogoMark>(
+        find.byType(FarlinkLogoMark),
+      );
+      expect(
+        orangeMark.color,
+        FarlinkTokens.forPalette(Brightness.light, FarlinkAccent.signalOrange)
+            .onBrand,
+      );
+
+      await tester.tap(find.byType(FarlinkLogoMark));
+      await tester.pumpAndSettle();
+      expect(openCount, 1);
+
+      await tester.pumpWidget(buildHarness(FarlinkAccent.mikuTeal));
+      await tester.pumpAndSettle();
+      final tealMark = tester.widget<FarlinkLogoMark>(
+        find.byType(FarlinkLogoMark),
+      );
+      expect(
+        tealMark.color,
+        FarlinkTokens.forPalette(Brightness.light, FarlinkAccent.mikuTeal)
+            .onBrand,
+      );
     },
   );
 

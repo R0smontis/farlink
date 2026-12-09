@@ -619,6 +619,21 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                 SessionNetworkPanel(
                   viewport: constraints.biggest,
                   visible: state.showStatsOverlay && !state.smallWindowMode,
+                  onClose: ctrl.toggleStatsOverlay,
+                  onCopyAll: () {
+                    final s = _elapsed.value.inSeconds;
+                    final clock = [
+                      s ~/ 3600,
+                      s ~/ 60 % 60,
+                      s % 60,
+                    ].map((n) => n.toString().padLeft(2, '0')).join(':');
+                    Clipboard.setData(
+                      ClipboardData(
+                        text: ctrl.sessionNetworkSummary(durationText: clock),
+                      ),
+                    );
+                    ctrl.emitToast('已复制全部网络信息');
+                  },
                 ),
 
                 // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
@@ -1182,25 +1197,66 @@ class _SessionTopBar extends StatelessWidget {
     final watchColor = viewOnlyLocked
         ? tokens.textSecondary
         : tokens.textPrimary;
-    final networkButton = ShadButton.ghost(
-      size: ShadButtonSize.sm,
-      width: compact ? 28 : null,
-      height: mobile ? 48 : 24,
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      onPressed: onOpenNetwork,
-      child: compact
-          ? _topBarTooltip(
-              '网络状态：$networkStatus',
-              Icon(
-                LucideIcons.network,
-                size: 14,
-                color: tokens.textPrimary,
-                semanticLabel: '网络状态：$networkStatus',
+    final networkButton = Semantics(
+      label: '网络状态',
+      button: true,
+      child: ShadButton.ghost(
+        key: const ValueKey('session-network-toggle'),
+        size: ShadButtonSize.sm,
+        width: compact ? 28 : null,
+        height: mobile ? 48 : 24,
+        padding: compact
+            ? const EdgeInsets.symmetric(horizontal: 3)
+            : const EdgeInsets.symmetric(horizontal: 6),
+        onPressed: onOpenNetwork,
+        child: compact
+            ? _topBarTooltip(
+                '网络状态：$networkStatus',
+                Icon(
+                  LucideIcons.network,
+                  size: 14,
+                  color: tokens.textPrimary,
+                  semanticLabel: '网络状态：$networkStatus',
+                ),
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: status == 'connected'
+                          ? tokens.onlineGreen
+                          : tokens.warning,
+                    ),
+                  ),
+                  if (!mobile) ...[
+                    const SizedBox(width: 6),
+                    ValueListenableBuilder<Duration>(
+                      valueListenable: duration,
+                      builder: (_, value, _) {
+                        final s = value.inSeconds;
+                        final clock = [
+                          s ~/ 3600,
+                          s ~/ 60 % 60,
+                          s % 60,
+                        ].map((n) => n.toString().padLeft(2, '0')).join(':');
+                        return Text(
+                          clock,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: tokens.textSecondary,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
               ),
-            )
-          : ShadBadge.secondary(
-              child: Text(networkStatus, style: const TextStyle(fontSize: 10)),
-            ),
+      ),
     );
     final watchButton = ShadButton.ghost(
       size: ShadButtonSize.sm,
@@ -1234,139 +1290,123 @@ class _SessionTopBar extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: status == 'connected'
-                  ? tokens.onlineGreen
-                  : tokens.warning,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: windowsTitleBar
-                ? DragToMoveArea(child: _title(tokens))
-                : _title(tokens),
-          ),
-          if (!mobile) ...[
-            const SizedBox(width: 6),
-            Builder(
-              builder: (btnCtx) => Semantics(
-                label: '安全状态',
-                button: true,
-                child: ShadButton.ghost(
-                  size: ShadButtonSize.sm,
-                  width: 24,
-                  height: 24,
-                  padding: EdgeInsets.zero,
-                  onPressed: () => onOpenSafety(btnCtx),
-                  child: Icon(
-                    switch (privacyBadge) {
-                      PrivacyStatusBadge.legacyReportedOn =>
-                        LucideIcons.shieldCheck,
-                      PrivacyStatusBadge.recentReport => LucideIcons.shield,
-                      PrivacyStatusBadge.unconfirmed => LucideIcons.shieldAlert,
-                    },
-                    size: 14,
-                    color: switch (privacyBadge) {
-                      PrivacyStatusBadge.legacyReportedOn => tokens.onlineGreen,
-                      PrivacyStatusBadge.recentReport => tokens.textMuted,
-                      PrivacyStatusBadge.unconfirmed => tokens.warning,
-                    },
+          Expanded(
+            child: Stack(
+              alignment: Alignment.centerLeft,
+              children: [
+                if (windowsTitleBar)
+                  const Positioned.fill(
+                    child: DragToMoveArea(child: SizedBox.expand()),
                   ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            Container(
-              height: 26,
-              padding: EdgeInsets.symmetric(horizontal: compact ? 2 : 6),
-              decoration: BoxDecoration(
-                color: tokens.cardBg,
-                borderRadius: BorderRadius.circular(7),
-                border: Border.all(color: tokens.border),
-              ),
-              child: ShadButton.ghost(
-                size: ShadButtonSize.sm,
-                width: compact ? 24 : null,
-                height: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                onPressed: onSwitchDisplay,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                Row(
                   children: [
-                    if (compact)
-                      _topBarTooltip(
-                        displayLabel,
-                        Icon(
-                          LucideIcons.monitor,
-                          size: 13,
-                          color: tokens.textPrimary,
-                          semanticLabel: displayLabel,
+                    Flexible(
+                      child: windowsTitleBar
+                          ? DragToMoveArea(child: _title(tokens))
+                          : _title(tokens),
+                    ),
+                    if (!mobile) ...[
+                      const SizedBox(width: 6),
+                      Builder(
+                        builder: (btnCtx) => Semantics(
+                          label: '安全状态',
+                          button: true,
+                          child: ShadButton.ghost(
+                            size: ShadButtonSize.sm,
+                            width: 24,
+                            height: 24,
+                            padding: EdgeInsets.zero,
+                            onPressed: () => onOpenSafety(btnCtx),
+                            child: Icon(
+                              switch (privacyBadge) {
+                                PrivacyStatusBadge.legacyReportedOn =>
+                                  LucideIcons.shieldCheck,
+                                PrivacyStatusBadge.recentReport =>
+                                  LucideIcons.shield,
+                                PrivacyStatusBadge.unconfirmed =>
+                                  LucideIcons.shieldAlert,
+                              },
+                              size: 14,
+                              color: switch (privacyBadge) {
+                                PrivacyStatusBadge.legacyReportedOn =>
+                                  tokens.onlineGreen,
+                                PrivacyStatusBadge.recentReport =>
+                                  tokens.textMuted,
+                                PrivacyStatusBadge.unconfirmed =>
+                                  tokens.warning,
+                              },
+                            ),
+                          ),
                         ),
-                      )
-                    else ...[
-                      Icon(
-                        LucideIcons.monitor,
-                        size: 13,
-                        color: tokens.textPrimary,
                       ),
-                      const SizedBox(width: 5),
-                      Text(
-                        displayLabel,
-                        style: TextStyle(
-                          color: tokens.textPrimary,
-                          fontSize: 12,
+                      const SizedBox(width: 6),
+                      Container(
+                        height: 26,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 2 : 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: tokens.cardBg,
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(color: tokens.border),
+                        ),
+                        child: ShadButton.ghost(
+                          size: ShadButtonSize.sm,
+                          width: compact ? 24 : null,
+                          height: 22,
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          onPressed: onSwitchDisplay,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (compact)
+                                _topBarTooltip(
+                                  displayLabel,
+                                  Icon(
+                                    LucideIcons.monitor,
+                                    size: 13,
+                                    color: tokens.textPrimary,
+                                    semanticLabel: displayLabel,
+                                  ),
+                                )
+                              else ...[
+                                Icon(
+                                  LucideIcons.monitor,
+                                  size: 13,
+                                  color: tokens.textPrimary,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  displayLabel,
+                                  style: TextStyle(
+                                    color: tokens.textPrimary,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      ShadTooltip(
+                        builder: (_) => const Text('创建虚拟屏幕（暂不支持）'),
+                        child: const ShadButton.ghost(
+                          key: ValueKey('virtual-display-unavailable'),
+                          size: ShadButtonSize.sm,
+                          width: 24,
+                          height: 24,
+                          padding: EdgeInsets.zero,
+                          child: Icon(LucideIcons.plus, size: 14),
                         ),
                       ),
                     ],
+                    const SizedBox(width: 6),
+                    networkButton,
                   ],
                 ),
-              ),
+              ],
             ),
-            const SizedBox(width: 2),
-            ShadTooltip(
-              builder: (_) => const Text('创建虚拟屏幕（暂不支持）'),
-              child: const ShadButton.ghost(
-                key: ValueKey('virtual-display-unavailable'),
-                size: ShadButtonSize.sm,
-                width: 24,
-                height: 24,
-                padding: EdgeInsets.zero,
-                child: Icon(LucideIcons.plus, size: 14),
-              ),
-            ),
-          ],
-          const SizedBox(width: 6),
-          networkButton,
-          if (!mobile) ...[
-            const SizedBox(width: 6),
-            ValueListenableBuilder<Duration>(
-              valueListenable: duration,
-              builder: (_, value, _) {
-                final s = value.inSeconds;
-                final clock = [
-                  s ~/ 3600,
-                  s ~/ 60 % 60,
-                  s % 60,
-                ].map((n) => n.toString().padLeft(2, '0')).join(':');
-                return Text(
-                  clock,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: tokens.textSecondary,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                );
-              },
-            ),
-          ],
-          Expanded(
-            child: windowsTitleBar
-                ? const DragToMoveArea(child: SizedBox.expand())
-                : const SizedBox.shrink(),
           ),
           watchButton,
           if (onSendText != null && mobile)

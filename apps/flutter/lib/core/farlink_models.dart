@@ -606,6 +606,14 @@ class SessionNetworkStats {
     this.videoBitrateBps,
     this.videoLoss,
     this.encrypted,
+    this.frameLatencyMs,
+    this.codecName,
+    this.hardwareEncoder,
+    this.hardwareDecoder,
+    this.captureMethod,
+    this.clientIp,
+    this.remoteIp,
+    this.remoteVersion,
   });
 
   factory SessionNetworkStats.fromJson(Map<String, dynamic> json) {
@@ -614,12 +622,25 @@ class SessionNetworkStats {
       return value != null && value.isFinite && value >= 0 ? value : null;
     }
 
+    String? nonEmptyStr(String key) {
+      final v = (json[key] as String?)?.trim();
+      return (v == null || v.isEmpty) ? null : v;
+    }
+
     final loss = nonNegative('video_loss');
     return SessionNetworkStats(
       rttMs: nonNegative('rtt_ms'),
       videoBitrateBps: nonNegative('video_bitrate_bps')?.toInt(),
       videoLoss: loss != null && loss <= 1 ? loss : null,
       encrypted: json['encrypted'] as bool?,
+      frameLatencyMs: nonNegative('frame_latency_ms'),
+      codecName: nonEmptyStr('codec'),
+      hardwareEncoder: json['hardware_encoder'] as bool?,
+      hardwareDecoder: json['hardware_decoder'] as bool?,
+      captureMethod: nonEmptyStr('capture_method'),
+      clientIp: nonEmptyStr('client_ip'),
+      remoteIp: nonEmptyStr('remote_ip'),
+      remoteVersion: nonEmptyStr('remote_version'),
     );
   }
 
@@ -627,6 +648,14 @@ class SessionNetworkStats {
   final int? videoBitrateBps;
   final double? videoLoss;
   final bool? encrypted;
+  final double? frameLatencyMs;
+  final String? codecName;
+  final bool? hardwareEncoder;
+  final bool? hardwareDecoder;
+  final String? captureMethod;
+  final String? clientIp;
+  final String? remoteIp;
+  final String? remoteVersion;
 }
 
 class CoreSnapshot {

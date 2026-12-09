@@ -43,6 +43,9 @@ class FarlinkApp extends ConsumerWidget {
     final themeMode = ref.watch(
       farlinkControllerProvider.select((s) => s.themeMode),
     );
+    final accentColor = ref.watch(
+      farlinkControllerProvider.select((s) => s.accentColor),
+    );
     final platformBrightness =
         WidgetsBinding.instance.platformDispatcher.platformBrightness;
     final resolvedBrightness = switch (themeMode) {
@@ -54,7 +57,12 @@ class FarlinkApp extends ConsumerWidget {
     return ShadApp(
       title: 'Farlink',
       debugShowCheckedModeBanner: false,
-      theme: buildFarlinkTheme(resolvedBrightness),
+      theme: buildFarlinkTheme(resolvedBrightness, accent: accentColor),
+      builder: (_, child) => FarlinkThemeScope(
+        tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
+        accent: accentColor,
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: const _FarlinkRootHost(),
     );
   }

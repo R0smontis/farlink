@@ -82,14 +82,14 @@ void main() {
         );
         controller.sample(session: session);
         await tester.pumpAndSettle();
-        expect(find.text('连接中'), findsOneWidget);
+        expect(find.byKey(const ValueKey('session-network-toggle')), findsOneWidget);
         final connected = session.copyWith(
           status: 'connected',
           traversal: 'direct',
         );
         controller.sample(session: connected);
         await tester.pumpAndSettle();
-        expect(find.text('直连'), findsOneWidget);
+        expect(find.text('直连'), findsNothing);
         expect(find.text('网络状态'), findsNothing);
         rootBuilds = sessionBuilds = panelBuilds = 0;
 
@@ -107,16 +107,16 @@ void main() {
           await tester.pump();
         }
         final hiddenBuilds = (rootBuilds, sessionBuilds, panelBuilds);
-        await tester.tap(find.text('直连'));
+        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
         await tester.pumpAndSettle();
         expect(find.text('网络状态'), findsOneWidget);
-        expect(find.text('12.5 ms'), findsOneWidget);
+        expect(find.text('12.5 ms'), findsWidgets);
         rootBuilds = sessionBuilds = panelBuilds = 0;
         for (var i = 13; i <= 24; i++) {
           controller.sample(session: reading(i));
           await tester.pump();
         }
-        expect(find.text('24.5 ms'), findsOneWidget);
+        expect(find.text('24.5 ms'), findsWidgets);
         final visibleBuilds = (rootBuilds, sessionBuilds, panelBuilds);
         for (var i = 0; i < 12; i++) {
           controller.sample(
@@ -128,7 +128,7 @@ void main() {
 
         controller.sample(session: reading(24).copyWith(traversal: 'relay'));
         await tester.pumpAndSettle();
-        expect(find.text('中转'), findsNWidgets(2));
+        expect(find.text('安全中转连接'), findsWidgets);
         Brightness brightness() => ShadTheme.of(
           tester.element(find.byType(SessionNetworkPanel)),
         ).brightness;
@@ -136,7 +136,7 @@ void main() {
         controller.cycleThemeMode();
         await tester.pumpAndSettle();
         expect(brightness(), Brightness.dark);
-        await tester.tap(find.text('中转').first);
+        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
         await tester.pumpAndSettle();
         expect(find.text('网络状态'), findsNothing);
 

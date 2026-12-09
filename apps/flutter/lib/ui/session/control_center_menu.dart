@@ -36,6 +36,7 @@ enum _MenuPanel { main, submenu, subSubmenu }
 
 const _menuMargin = 8.0;
 const _menuGap = 4.0;
+const _panelPadding = 6.0;
 const _mainWidth = 236.0;
 const _narrowWidth = 276.0;
 
@@ -82,6 +83,8 @@ class _ControlMenuLayout extends MultiChildLayoutDelegate {
     this.mainWidth,
     this.subWidth,
     this.subSubWidth,
+    this.groupRowTop,
+    this.subGroupRowTop,
   );
 
   final Rect anchor;
@@ -89,6 +92,8 @@ class _ControlMenuLayout extends MultiChildLayoutDelegate {
   final double mainWidth;
   final double subWidth;
   final double subSubWidth;
+  final double? groupRowTop;
+  final double? subGroupRowTop;
 
   @override
   void performLayout(Size size) {
@@ -101,12 +106,16 @@ class _ControlMenuLayout extends MultiChildLayoutDelegate {
       BoxConstraints.tightFor(width: mainWidth).copyWith(maxHeight: maxHeight),
     );
 
-    final preferRight = fromBall && anchor.center.dx < size.width / 2;
+    final anchorSpaceRight = size.width - margin - anchor.right;
+    final anchorSpaceLeft = anchor.left - margin;
+    final preferRight = fromBall
+        ? anchorSpaceRight >= anchorSpaceLeft
+        : anchor.center.dx < size.width / 2;
     final preferredMainLeft = fromBall
         ? (preferRight
             ? anchor.right + margin
             : anchor.left - main.width - margin)
-        : anchor.right - main.width;
+        : (preferRight ? anchor.left : anchor.right - main.width);
     var mainLeft = preferredMainLeft
         .clamp(margin, math.max<double>(margin, size.width - main.width - margin))
         .toDouble();
@@ -123,87 +132,116 @@ class _ControlMenuLayout extends MultiChildLayoutDelegate {
         _MenuPanel.submenu,
         BoxConstraints.tightFor(width: subWidth).copyWith(maxHeight: maxHeight),
       );
-      final canRight =
-          mainLeft + main.width + gap + sub.width + margin <= size.width;
-      final canLeft = mainLeft - gap - sub.width >= margin;
-      final placeRight = preferRight
-          ? (canRight || !canLeft)
-          : (!canLeft && canRight);
+      final subSub = hasChild(_MenuPanel.subSubmenu)
+          ? layoutChild(
+              _MenuPanel.subSubmenu,
+              BoxConstraints.tightFor(
+                width: subSubWidth,
+              ).copyWith(maxHeight: maxHeight),
+            )
+          : null;
 
-      if (placeRight) {
-        mainLeft = math.min<double>(
-          mainLeft,
-          math.max<double>(
-            margin,
-            size.width - main.width - sub.width - gap - margin,
-          ),
-        );
+      final spaceRight = size.width - margin - (mainLeft + main.width + gap);
+      final spaceLeft = mainLeft - gap - margin;
+      final canSubRight = spaceRight >= sub.width;
+      final canSubLeft = spaceLeft >= sub.width;
+
+      final bool placeRight;
+      if (canSubRight && canSubLeft) {
+        if (subSub != null) {
+          final bothRight = spaceRight >= sub.width + gap + subSub.width;
+          final bothLeft = spaceLeft >= sub.width + gap + subSub.width;
+          placeRight = bothRight != bothLeft ? bothRight : preferRight;
+        } else {
+          final chainTarget = sub.width + gap + 220.0;
+          final rightHasChain = spaceRight >= chainTarget;
+          final leftHasChain = spaceLeft >= chainTarget;
+          placeRight = rightHasChain != leftHasChain
+              ? rightHasChain
+              : preferRight;
+        }
+      } else if (canSubRight) {
+        placeRight = true;
+      } else if (canSubLeft) {
+        placeRight = false;
       } else {
-        mainLeft = math.max<double>(mainLeft, margin + sub.width + gap);
+        placeRight = spaceRight >= spaceLeft;
+        if (placeRight) {
+          mainLeft = math.min<double>(
+            mainLeft,
+            math.max<double>(
+              margin,
+              size.width - main.width - sub.width - gap - margin,
+            ),
+          );
+        } else {
+          mainLeft = math.max<double>(mainLeft, margin + sub.width + gap);
+        }
       }
 
       var subLeft = placeRight
           ? mainLeft + main.width + gap
           : mainLeft - sub.width - gap;
-      final subTop = mainTop
+      final preferredSubTop =
+          groupRowTop != null ? groupRowTop! - _panelPadding : mainTop;
+      final subTop = preferredSubTop
           .clamp(
             margin,
             math.max<double>(margin, size.height - sub.height - margin),
           )
           .toDouble();
 
-      if (hasChild(_MenuPanel.subSubmenu)) {
-        final subSub = layoutChild(
-          _MenuPanel.subSubmenu,
-          BoxConstraints.tightFor(
-            width: subSubWidth,
-          ).copyWith(maxHeight: maxHeight),
-        );
+      if (subSub != null) {
+        final preferredSubSubTop =
+            subGroupRowTop != null ? subGroupRowTop! - _panelPadding : subTop;
+        final subSubTop = preferredSubSubTop
+            .clamp(
+              margin,
+              math.max<double>(margin, size.height - subSub.height - margin),
+            )
+            .toDouble();
         final totalThreeWidth =
             main.width + sub.width + subSub.width + 2 * gap + 2 * margin;
+        final double subSubLeft;
         if (placeRight) {
-          if (subLeft + sub.width + gap + subSub.width + margin > size.width &&
-              totalThreeWidth <= size.width) {
-            final shift =
-                subLeft + sub.width + gap + subSub.width + margin - size.width;
+          final remRight = size.width - margin - (subLeft + sub.width + gap);
+          if (remRight >= subSub.width) {
+            subSubLeft = subLeft + sub.width + gap;
+          } else if (totalThreeWidth <= size.width) {
+            final shift = subSub.width - remRight;
             mainLeft = math.max<double>(margin, mainLeft - shift);
             subLeft = mainLeft + main.width + gap;
+            subSubLeft = subLeft + sub.width + gap;
+          } else {
+            subSubLeft = (subLeft - gap - subSub.width)
+                .clamp(
+                  margin,
+                  math.max<double>(margin, size.width - subSub.width - margin),
+                )
+                .toDouble();
           }
-          final subSubLeft =
-              (subLeft + sub.width + gap + subSub.width + margin <= size.width)
-                  ? subLeft + sub.width + gap
-                  : math.max<double>(margin, mainLeft - subSub.width - gap);
-          final subSubTop = subTop
-              .clamp(
-                margin,
-                math.max<double>(margin, size.height - subSub.height - margin),
-              )
-              .toDouble();
-          positionChild(_MenuPanel.subSubmenu, Offset(subSubLeft, subSubTop));
         } else {
-          if (subLeft - gap - subSub.width < margin &&
-              totalThreeWidth <= size.width) {
-            final shift = margin - (subLeft - gap - subSub.width);
+          final remLeft = subLeft - gap - margin;
+          if (remLeft >= subSub.width) {
+            subSubLeft = subLeft - gap - subSub.width;
+          } else if (totalThreeWidth <= size.width) {
+            final shift = subSub.width - remLeft;
             mainLeft = math.min<double>(
               size.width - main.width - margin,
               mainLeft + shift,
             );
             subLeft = mainLeft - sub.width - gap;
+            subSubLeft = subLeft - gap - subSub.width;
+          } else {
+            subSubLeft = (subLeft + sub.width + gap)
+                .clamp(
+                  margin,
+                  math.max<double>(margin, size.width - subSub.width - margin),
+                )
+                .toDouble();
           }
-          final subSubLeft = (subLeft - gap - subSub.width >= margin)
-              ? subLeft - gap - subSub.width
-              : math.min<double>(
-                  size.width - subSub.width - margin,
-                  mainLeft + main.width + gap,
-                );
-          final subSubTop = subTop
-              .clamp(
-                margin,
-                math.max<double>(margin, size.height - subSub.height - margin),
-              )
-              .toDouble();
-          positionChild(_MenuPanel.subSubmenu, Offset(subSubLeft, subSubTop));
         }
+        positionChild(_MenuPanel.subSubmenu, Offset(subSubLeft, subSubTop));
       }
 
       positionChild(_MenuPanel.submenu, Offset(subLeft, subTop));
@@ -218,7 +256,9 @@ class _ControlMenuLayout extends MultiChildLayoutDelegate {
       fromBall != oldDelegate.fromBall ||
       mainWidth != oldDelegate.mainWidth ||
       subWidth != oldDelegate.subWidth ||
-      subSubWidth != oldDelegate.subSubWidth;
+      subSubWidth != oldDelegate.subSubWidth ||
+      groupRowTop != oldDelegate.groupRowTop ||
+      subGroupRowTop != oldDelegate.subGroupRowTop;
 }
 
 class ControlCenterMenu extends ConsumerStatefulWidget {
@@ -259,6 +299,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   _Group? _group;
   _SubGroup? _subGroup;
   final _menuFocus = FocusNode();
+  final _layoutKey = GlobalKey();
+  double? _groupRowTop;
+  double? _subGroupRowTop;
 
   @override
   void initState() {
@@ -274,18 +317,42 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     super.dispose();
   }
 
-  void _openGroup(_Group group) {
-    if (_group != group || _subGroup != null) {
+  double? _rowTopInLayout(BuildContext? rowCtx) {
+    if (rowCtx == null) return null;
+    final rowBox = rowCtx.findRenderObject() as RenderBox?;
+    final layoutBox =
+        _layoutKey.currentContext?.findRenderObject() as RenderBox?;
+    if (rowBox == null ||
+        layoutBox == null ||
+        !rowBox.attached ||
+        !layoutBox.attached) {
+      return null;
+    }
+    return rowBox.localToGlobal(Offset.zero, ancestor: layoutBox).dy;
+  }
+
+  void _openGroup(_Group group, [BuildContext? rowCtx]) {
+    final rowTop = _rowTopInLayout(rowCtx);
+    if (_group != group ||
+        _subGroup != null ||
+        (rowTop != null && rowTop != _groupRowTop)) {
       setState(() {
         _group = group;
         _subGroup = null;
+        _groupRowTop = rowTop ?? _groupRowTop;
+        _subGroupRowTop = null;
       });
     }
   }
 
-  void _openSubGroup(_SubGroup subGroup) {
-    if (_subGroup != subGroup) {
-      setState(() => _subGroup = subGroup);
+  void _openSubGroup(_SubGroup subGroup, [BuildContext? rowCtx]) {
+    final rowTop = _rowTopInLayout(rowCtx);
+    if (_subGroup != subGroup ||
+        (rowTop != null && rowTop != _subGroupRowTop)) {
+      setState(() {
+        _subGroup = subGroup;
+        _subGroupRowTop = rowTop ?? _subGroupRowTop;
+      });
     }
   }
 
@@ -294,13 +361,18 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       setState(() {
         _group = null;
         _subGroup = null;
+        _groupRowTop = null;
+        _subGroupRowTop = null;
       });
     }
   }
 
   void _dismissSubGroup() {
     if (_subGroup != null) {
-      setState(() => _subGroup = null);
+      setState(() {
+        _subGroup = null;
+        _subGroupRowTop = null;
+      });
     }
   }
 
@@ -491,7 +563,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                                 : const Color(0x1E000000)),
                       pressedBackgroundColor: tokens.brandBlue,
                       foregroundColor: selected
-                          ? const Color(0xFFFFFFFF)
+                          ? tokens.onBrand
                           : tokens.textPrimary,
                       onPressed: action,
                       child: Flexible(
@@ -504,7 +576,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                             fontWeight:
                                 selected ? FontWeight.w500 : FontWeight.w400,
                             color: selected
-                                ? const Color(0xFFFFFFFF)
+                                ? tokens.onBrand
                                 : tokens.textPrimary,
                           ),
                         ),
@@ -568,54 +640,41 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               '启用自定义码率',
               () {
-                if (session.bitrateCapBps > 0) {
-                  ctrl.setSessionQuality(bitrateCapBps: 0);
+                if (session.customBitrateEnabled && session.bitrateCapBps > 0) {
+                  ctrl.setSessionQuality(
+                    qualityPreset: session.qualityPreset,
+                    bitrateCapBps: 0,
+                    customBitrate: false,
+                  );
                 } else {
                   final mbps = session.customBitrateMbps > 0
                       ? session.customBitrateMbps
-                      : 50;
-                  ctrl.setSessionQuality(bitrateCapBps: mbps * 1000000);
+                      : 30;
+                  ctrl.setSessionQuality(
+                    bitrateCapBps: mbps * 1000000,
+                    customBitrate: true,
+                  );
                 }
               },
-              checked: session.bitrateCapBps > 0,
+              checked:
+                  session.customBitrateEnabled && session.bitrateCapBps > 0,
               subtitle: '高码率画质更优，推荐稳定高速网络下使用。码率过高可能因网络/设备限制导致卡顿。',
             ),
             divider(),
-            section('码率档位'),
-            choices([
-              for (final mbps in const [0, 10, 20, 50, 100, 200])
-                (
-                  mbps == 0 ? '自动' : '${mbps}M',
-                  session.bitrateCapBps == mbps * 1000000,
-                  () => ctrl.setSessionQuality(bitrateCapBps: mbps * 1000000),
-                ),
-            ], 68),
             slider(
               '码率',
-              session.bitrateCapBps / 1000000,
-              0,
+              (session.customBitrateEnabled && session.bitrateCapBps > 0
+                      ? (session.bitrateCapBps / 1000000).round()
+                      : session.customBitrateMbps)
+                  .clamp(1, 500)
+                  .toDouble(),
+              1,
               500,
-              (v) => ctrl.setSessionQuality(bitrateCapBps: v.round() * 1000000),
+              (v) => ctrl.setSessionQuality(
+                bitrateCapBps: v.round() * 1000000,
+                customBitrate: true,
+              ),
               ' Mbps',
-            ),
-            divider(),
-            row(
-              '输入码率上限',
-              () async {
-                final initial = (session.bitrateCapBps / 1000000).round();
-                widget.onClose();
-                final result = await showShadDialog<int>(
-                  context: navigatorContext,
-                  builder: (_) => _BitrateInput(initial: initial),
-                );
-                if (result != null &&
-                    navigatorContext.mounted &&
-                    container.read(farlinkControllerProvider).activeSessionId ==
-                        session.remoteId) {
-                  ctrl.setSessionQuality(bitrateCapBps: result * 1000000);
-                }
-              },
-              icon: LucideIcons.pencil,
             ),
           ],
           _SubGroup.opacity => [
@@ -678,15 +737,17 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         IconData? icon,
         bool? checked,
         String? inlineTag,
-      }) => row(
-        label,
-        () => _openSubGroup(target),
-        icon: icon,
-        checked: checked,
-        inlineTag: inlineTag,
-        submenu: true,
-        selected: _subGroup == target,
-        onHover: sideBySide ? () => _openSubGroup(target) : null,
+      }) => Builder(
+        builder: (rowCtx) => row(
+          label,
+          () => _openSubGroup(target, rowCtx),
+          icon: icon,
+          checked: checked,
+          inlineTag: inlineTag,
+          submenu: true,
+          selected: _subGroup == target,
+          onHover: sideBySide ? () => _openSubGroup(target, rowCtx) : null,
+        ),
       );
 
       return switch (group) {
@@ -740,43 +801,78 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         _Group.quality => [
           row(
             '自动（高清）',
-            () => ctrl.setSessionQuality(qualityPreset: 2, bitrateCapBps: 0),
+            () => ctrl.setSessionQuality(
+              qualityPreset: 2,
+              bitrateCapBps: 0,
+              customBitrate: false,
+            ),
             checked:
-                !session.customBitrateEnabled &&
-                session.bitrateCapBps == 0 &&
-                session.qualityPreset == 2,
+                !session.customBitrateEnabled && session.bitrateCapBps == 0,
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
-          for (final (index, label, tag) in const [
-            (0, '原画', '30M'),
-            (1, '超清', '14M'),
-            (2, '高清', '8M'),
-            (3, '标清', '4M'),
-            (4, '省流', '2M'),
+          for (final (index, label) in const [
+            (0, '原画'),
+            (1, '超清'),
+            (2, '高清'),
+            (3, '标清'),
+            (4, '省流'),
           ])
-            if (!mobile || index >= 2)
+            if (!mobile || index >= 2) ...[
               row(
                 label,
-                () => ctrl.setSessionQuality(
-                  qualityPreset: index,
-                  bitrateCapBps: 0,
-                ),
-                inlineTag: tag,
+                () {
+                  final mbps =
+                      state.qualityTierBitratesMbps[index] ??
+                      kDefaultQualityTierBitratesMbps[index]!;
+                  ctrl.setSessionQuality(
+                    qualityPreset: index,
+                    bitrateCapBps: mbps * 1000000,
+                    customBitrate: false,
+                  );
+                },
+                inlineTag:
+                    '${state.qualityTierBitratesMbps[index] ?? kDefaultQualityTierBitratesMbps[index]}M',
                 checked:
                     !session.customBitrateEnabled &&
-                    session.bitrateCapBps == 0 &&
+                    session.bitrateCapBps > 0 &&
                     session.qualityPreset == index,
                 onHover: sideBySide ? _dismissSubGroup : null,
               ),
-          if (!mobile)
+            ],
+          if (!mobile) ...[
             subGroupRow(
               '自定义',
               _SubGroup.customBitrate,
-              checked: session.bitrateCapBps > 0 ? true : null,
-              inlineTag: session.bitrateCapBps > 0
-                  ? '${session.bitrateCapBps ~/ 1000000}M'
+              checked:
+                  session.customBitrateEnabled && session.bitrateCapBps > 0
+                  ? true
+                  : null,
+              inlineTag:
+                  session.customBitrateEnabled && session.bitrateCapBps > 0
+                  ? '${(session.bitrateCapBps / 1000000).round()}M'
                   : null,
             ),
+            row(
+              '编辑档位码率',
+              () async {
+                widget.onClose();
+                final updated = await showShadDialog<Map<int, int>>(
+                  context: navigatorContext,
+                  builder: (_) => _QualityTierBitratesDialog(
+                    initial: state.qualityTierBitratesMbps,
+                  ),
+                );
+                if (updated != null &&
+                    navigatorContext.mounted &&
+                    container.read(farlinkControllerProvider).activeSessionId ==
+                        session.remoteId) {
+                  ctrl.setQualityTierBitrates(updated);
+                }
+              },
+              icon: LucideIcons.pencil,
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+          ],
           divider(),
           for (final fps
               in mobile ? const [30, 60] : const [144, 120, 90, 60, 30])
@@ -1047,6 +1143,11 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ctrl.toggleStatsOverlay,
             checked: state.showStatsOverlay,
           ),
+          row(
+            '常驻显示网络状态',
+            ctrl.togglePersistStatsOverlay,
+            checked: state.persistStatsOverlay,
+          ),
           if (!mobile)
             row(
               '全屏状态隐藏悬浮球',
@@ -1118,7 +1219,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 child: SingleChildScrollView(
                   key: scrollKey,
                   primary: false,
-                  padding: const EdgeInsets.all(6),
+                  padding: const EdgeInsets.all(_panelPadding),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
@@ -1132,13 +1233,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
         Widget groupRow(_Group group) {
           final (label, icon) = groups[group]!;
-          return row(
-            label,
-            () => _openGroup(group),
-            icon: icon,
-            submenu: true,
-            selected: _group == group,
-            onHover: sideBySide ? () => _openGroup(group) : null,
+          return Builder(
+            builder: (rowCtx) => row(
+              label,
+              () => _openGroup(group, rowCtx),
+              icon: icon,
+              submenu: true,
+              selected: _group == group,
+              onHover: sideBySide ? () => _openGroup(group, rowCtx) : null,
+            ),
           );
         }
 
@@ -1175,12 +1278,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 ),
               ),
               CustomMultiChildLayout(
+                key: _layoutKey,
                 delegate: _ControlMenuLayout(
                   widget.anchor,
                   widget.fromBall,
                   mainWidth,
                   active == null ? 0 : _submenuWidth(active),
                   activeSub == null ? 0 : _subSubmenuWidth(activeSub),
+                  _groupRowTop,
+                  _subGroupRowTop,
                 ),
                 children: [
                   LayoutId(
@@ -1326,7 +1432,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
 
     final Color fgColor;
     if (widget.selected) {
-      fgColor = const Color(0xFFFFFFFF);
+      fgColor = tokens.onBrand;
     } else if (!enabled) {
       fgColor = tokens.textMuted;
     } else if (widget.danger) {
@@ -1336,7 +1442,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
     }
 
     final Color mutedFg = widget.selected
-        ? const Color(0xD9FFFFFF)
+        ? tokens.onBrand.withValues(alpha: 0.85)
         : tokens.textMuted;
 
     final hasSubtitle = widget.subtitle != null && widget.subtitle!.isNotEmpty;
@@ -1453,9 +1559,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
                 Icon(
                   LucideIcons.chevronRight,
                   size: 14,
-                  color: widget.selected
-                      ? const Color(0xFFFFFFFF)
-                      : tokens.textMuted,
+                  color: widget.selected ? tokens.onBrand : tokens.textMuted,
                 ),
               ],
             ],
@@ -1492,66 +1596,135 @@ class _MenuActionRowState extends State<_MenuActionRow> {
   }
 }
 
-class _BitrateInput extends StatefulWidget {
-  const _BitrateInput({required this.initial});
-  final int initial;
+class _QualityTierBitratesDialog extends StatefulWidget {
+  const _QualityTierBitratesDialog({required this.initial});
+  final Map<int, int> initial;
 
   @override
-  State<_BitrateInput> createState() => _BitrateInputState();
+  State<_QualityTierBitratesDialog> createState() =>
+      _QualityTierBitratesDialogState();
 }
 
-class _BitrateInputState extends State<_BitrateInput> {
-  late final _value = TextEditingController(text: '${widget.initial}');
+class _QualityTierBitratesDialogState
+    extends State<_QualityTierBitratesDialog> {
+  static const _tiers = [
+    (0, '原画'),
+    (1, '超清'),
+    (2, '高清'),
+    (3, '标清'),
+    (4, '省流'),
+  ];
+
+  late final Map<int, TextEditingController> _controllers = {
+    for (final (id, _) in _tiers)
+      id: TextEditingController(
+        text: '${widget.initial[id] ?? kDefaultQualityTierBitratesMbps[id]}',
+      ),
+  };
   bool _invalid = false;
 
+  void _resetDefaults() {
+    setState(() {
+      _invalid = false;
+      for (final (id, _) in _tiers) {
+        _controllers[id]!.text = '${kDefaultQualityTierBitratesMbps[id]}';
+      }
+    });
+  }
+
   void _submit() {
-    final value = int.tryParse(_value.text.trim());
-    if (value == null || value < 0 || value > 500) {
-      setState(() => _invalid = true);
-      return;
+    final result = <int, int>{};
+    for (final (id, _) in _tiers) {
+      final value = int.tryParse(_controllers[id]!.text.trim());
+      if (value == null || value < 1 || value > 500) {
+        setState(() => _invalid = true);
+        return;
+      }
+      result[id] = value;
     }
-    Navigator.of(context).pop(value);
+    Navigator.of(context).pop(result);
   }
 
   @override
   void dispose() {
-    _value.dispose();
+    for (final c in _controllers.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => ShadDialog(
-    title: const Text('码率上限（Mbps）'),
-    actions: [
-      ShadButton.outline(
-        onPressed: () => Navigator.of(context).pop(),
-        child: const Text('取消'),
-      ),
-      ShadButton(onPressed: _submit, child: const Text('应用')),
-    ],
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ShadInput(
-          controller: _value,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-          onSubmitted: (_) => _submit(),
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return ShadDialog(
+      title: const Text('编辑画质档位码率（Mbps）'),
+      actions: [
+        ShadButton.ghost(
+          onPressed: _resetDefaults,
+          child: const Text('恢复默认'),
         ),
-        if (_invalid)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              '请输入 0–500 的整数（0 为自动）',
-              style: TextStyle(
-                fontSize: 12,
-                color: FarlinkTokens.of(context).danger,
-              ),
-            ),
-          ),
+        ShadButton.outline(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ShadButton(onPressed: _submit, child: const Text('保存')),
       ],
-    ),
-  );
+      child: SizedBox(
+        width: 320,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '为画质子菜单中的各档位设置参考码率上限（1–500 Mbps）。',
+              style: TextStyle(fontSize: 12, color: tokens.textMuted),
+            ),
+            const SizedBox(height: 12),
+            for (final (id, label) in _tiers)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 64,
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: ShadInput(
+                        controller: _controllers[id],
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        onSubmitted: (_) => _submit(),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Mbps',
+                      style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            if (_invalid)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '每个档位请输入 1–500 的整数',
+                  style: TextStyle(fontSize: 12, color: tokens.danger),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }

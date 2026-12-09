@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../theme/farlink_theme.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'session_safety_capabilities.dart';
@@ -57,6 +58,14 @@ class ToastMessage {
   final bool isError;
 }
 
+const Map<int, int> kDefaultQualityTierBitratesMbps = {
+  0: 30,
+  1: 14,
+  2: 8,
+  3: 4,
+  4: 2,
+};
+
 class FarlinkAppState {
   const FarlinkAppState({
     this.snapshot = const CoreSnapshot(),
@@ -70,11 +79,14 @@ class FarlinkAppState {
     this.favoriteDeviceIds = const {},
     this.quickLaunchByDevice = const {},
     this.themeMode = FarlinkThemeMode.light,
+    this.accentColor = FarlinkAccent.signalOrange,
+    this.qualityTierBitratesMbps = kDefaultQualityTierBitratesMbps,
     this.activeSessionId,
     this.smallWindowMode = false,
     this.smallWindowOpacity = 0.92,
     this.fullscreen = false,
     this.showStatsOverlay = false,
+    this.persistStatsOverlay = false,
     this.activeTextureId,
     this.pendingError,
     this.latestToast,
@@ -101,11 +113,14 @@ class FarlinkAppState {
   final Set<String> favoriteDeviceIds;
   final Map<String, List<QuickLaunchItem>> quickLaunchByDevice;
   final FarlinkThemeMode themeMode;
+  final FarlinkAccent accentColor;
+  final Map<int, int> qualityTierBitratesMbps;
   final String? activeSessionId;
   final bool smallWindowMode;
   final double smallWindowOpacity;
   final bool fullscreen;
   final bool showStatsOverlay;
+  final bool persistStatsOverlay;
   final int? activeTextureId;
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
@@ -193,12 +208,15 @@ class FarlinkAppState {
     Set<String>? favoriteDeviceIds,
     Map<String, List<QuickLaunchItem>>? quickLaunchByDevice,
     FarlinkThemeMode? themeMode,
+    FarlinkAccent? accentColor,
+    Map<int, int>? qualityTierBitratesMbps,
     String? activeSessionId,
     bool clearActiveSession = false,
     bool? smallWindowMode,
     double? smallWindowOpacity,
     bool? fullscreen,
     bool? showStatsOverlay,
+    bool? persistStatsOverlay,
     int? activeTextureId,
     bool clearTextureId = false,
     ConnectErrorReport? pendingError,
@@ -219,6 +237,9 @@ class FarlinkAppState {
       favoriteDeviceIds: favoriteDeviceIds ?? this.favoriteDeviceIds,
       quickLaunchByDevice: quickLaunchByDevice ?? this.quickLaunchByDevice,
       themeMode: themeMode ?? this.themeMode,
+      accentColor: accentColor ?? this.accentColor,
+      qualityTierBitratesMbps:
+          qualityTierBitratesMbps ?? this.qualityTierBitratesMbps,
       activeSessionId: clearActiveSession
           ? null
           : (activeSessionId ?? this.activeSessionId),
@@ -226,6 +247,7 @@ class FarlinkAppState {
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       fullscreen: fullscreen ?? this.fullscreen,
       showStatsOverlay: showStatsOverlay ?? this.showStatsOverlay,
+      persistStatsOverlay: persistStatsOverlay ?? this.persistStatsOverlay,
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
@@ -613,6 +635,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     state = state.copyWith(themeMode: next);
   }
 
+  // TODO(backend): persist theme_mode and accent_color via updateSettingsJson.
+  void setThemeMode(FarlinkThemeMode mode) {
+    if (state.themeMode != mode) {
+      state = state.copyWith(themeMode: mode);
+    }
+  }
+
+  void setAccentColor(FarlinkAccent accent) {
+    if (state.accentColor != accent) {
+      state = state.copyWith(accentColor: accent);
+    }
+  }
+
   void clearError() {
     state = state.copyWith(clearError: true);
   }
@@ -826,6 +861,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       sessionOverrides: overrides,
       smallWindowMode: false,
       fullscreen: false,
+      showStatsOverlay: state.persistStatsOverlay,
     );
     emitToast('会话已断开');
     _pullSnapshot(force: true);
@@ -1069,6 +1105,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     int? targetFps,
     int? bitrateCapBps,
     bool? trueColor,
+    bool? customBitrate,
   }) {
     final s = state.activeSession;
     if (s == null) return;
@@ -1116,9 +1153,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         qualityPreset: qualityPreset,
         targetFps: targetFps,
         bitrateCapBps: bitrateCapBps,
-        customBitrateEnabled: bitrateCapBps != null
-            ? bitrateCapBps > 0
-            : cur.customBitrateEnabled,
+        customBitrateEnabled: customBitrate ??
+            (bitrateCapBps != null
+                ? bitrateCapBps > 0
+                : cur.customBitrateEnabled),
         customBitrateMbps: bitrateCapBps != null && bitrateCapBps > 0
             ? (bitrateCapBps ~/ 1000000).clamp(1, 500)
             : cur.customBitrateMbps,
@@ -1142,6 +1180,27 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     bitrateCapBps: bitrateCapBps,
     trueColor: trueColor,
   );
+
+  // TODO(backend): persist quality_tier_bitrates_mbps via updateSettingsJson.
+  void setQualityTierBitrates(Map<int, int> tiers) {
+    final next = <int, int>{};
+    for (final entry in kDefaultQualityTierBitratesMbps.entries) {
+      next[entry.key] = (tiers[entry.key] ?? entry.value).clamp(1, 500);
+    }
+    state = state.copyWith(qualityTierBitratesMbps: Map.unmodifiable(next));
+    final s = state.activeSession;
+    if (s != null && !s.customBitrateEnabled && s.bitrateCapBps > 0) {
+      final tierMbps = next[s.qualityPreset];
+      if (tierMbps != null) {
+        setSessionQuality(
+          qualityPreset: s.qualityPreset,
+          bitrateCapBps: tierMbps * 1000000,
+          customBitrate: false,
+        );
+      }
+    }
+    emitToast('已更新画质档位码率');
+  }
 
   void selectSessionDisplay(int index) {
     final s = state.activeSession;
@@ -1322,6 +1381,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     state = state.copyWith(showStatsOverlay: !state.showStatsOverlay);
   }
 
+  // TODO(backend): persist useNetInfo preference via updateSettingsJson.
+  void togglePersistStatsOverlay() {
+    final next = !state.persistStatsOverlay;
+    state = state.copyWith(
+      persistStatsOverlay: next,
+      showStatsOverlay: next ? true : state.showStatsOverlay,
+    );
+    emitToast(next ? '已开启常驻显示网络状态' : '已关闭常驻显示网络状态');
+  }
+
   Future<void> setFullscreen(bool enabled) async {
     state = state.copyWith(fullscreen: enabled);
     if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
@@ -1452,24 +1521,64 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _pressedButtons.clear();
   }
 
-  String sessionNetworkSummary() {
+  String sessionNetworkSummary({
+    double? avgRttMs,
+    double? maxRttMs,
+    String? durationText,
+  }) {
     final s = state.activeSession;
     if (s == null) return '';
-    final route = switch (s.traversal) {
-      'direct' => '直连',
-      'relay' => '中转',
-      _ => '—',
+    final local = state.snapshot.local;
+    final channel = s.secureRelayOnce || s.traversal == 'relay'
+        ? '安全中转连接'
+        : s.lanAddress.isNotEmpty
+        ? '局域网直连'
+        : (s.traversal == 'direct' ? 'P2P 直连' : '未知');
+    final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '未知';
+    final frames = s.fps > 0 ? '${s.fps} fps' : '未知';
+    final rttNow = s.network.rttMs != null
+        ? '${s.network.rttMs!.toStringAsFixed(0)} ms'
+        : '未知';
+    final rttAvg = avgRttMs != null ? '${avgRttMs.toStringAsFixed(0)} ms' : rttNow;
+    final rttMax = maxRttMs != null ? '${maxRttMs.toStringAsFixed(0)} ms' : rttNow;
+    final loss = s.network.videoLoss != null
+        ? '${(s.network.videoLoss! * 100).toStringAsFixed(1)}%'
+        : '0.0%';
+    final bw = s.network.videoBitrateBps != null
+        ? '${(s.network.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
+        : '未知';
+    final qualityLabel = s.customBitrateEnabled
+        ? '自定义 (${(s.bitrateCapBps / 1000000).round()} Mbps)'
+        : switch (s.qualityPreset) {
+            0 => '原画',
+            1 => '超清',
+            2 => '高清',
+            3 => '标清',
+            4 => '省流',
+            _ => '自动',
+          };
+    final encMode = s.trueColor ? '真彩 4:4:4' : (s.hdrEnabled ? 'HDR' : '常规色彩');
+    final codec = s.network.codecName ?? '未知';
+    final encKind = switch (s.network.hardwareEncoder) {
+      true => '硬编',
+      false => '软编',
+      null => '未知',
     };
-    final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '—';
-    final frames = s.fps > 0 ? '${s.fps} fps' : '—';
+    final decKind = switch (s.network.hardwareDecoder) {
+      true => '硬解',
+      false => '软解',
+      null => '未知',
+    };
+
     return [
-      '$route · $format · $frames',
-      if (s.network.rttMs case final rtt?) '${rtt.toStringAsFixed(1)} ms',
-      if (s.network.videoBitrateBps case final bps?)
-        '${(bps / 1000000).toStringAsFixed(1)} Mbps',
-      if (s.network.videoLoss case final loss?)
-        '丢包 ${(loss * 100).toStringAsFixed(1)}%',
-    ].join(' · ');
+      '控制端系统: ${local.platform} | 客户端系统: ${s.platform}',
+      '控制端版本: ${local.version} | 客户端版本: ${s.network.remoteVersion ?? '未知'}',
+      '控制端IP: ${s.network.clientIp ?? (local.lanAddress.isNotEmpty ? local.lanAddress : '未知')} | 被控端IP: ${s.network.remoteIp ?? (s.lanAddress.isNotEmpty ? s.lanAddress : '未知')}',
+      '加密通道: ${s.network.encrypted == false ? '未加密' : channel} | 连接时间: ${durationText ?? '—'}',
+      '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax | 帧延时: ${s.network.frameLatencyMs != null ? '${s.network.frameLatencyMs!.toStringAsFixed(1)} ms' : '未知'}',
+      '帧率: $frames | 丢包率: $loss | 带宽占用: $bw',
+      '画质: $format · $qualityLabel | 编码模式: $encMode | 编解码器: $codec ($encKind/$decKind) | 采集方式: ${s.network.captureMethod ?? '未知'}',
+    ].join('\n');
   }
 
   void _updateSessionOverride(

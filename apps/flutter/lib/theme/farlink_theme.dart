@@ -1,8 +1,152 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
-/// Exact palette & surface tokens matched to `wild-remote-codex/04-screenshots/`
-/// (`01-home.png`..`09-more-tools.png`) and `05-界面结构.md`.
+enum FarlinkAccent {
+  signalOrange,
+  mikuTeal,
+  indigo,
+  glacierBlue,
+  sakuraRose,
+  graphite,
+}
+
+class FarlinkAccentSpec {
+  const FarlinkAccentSpec({
+    required this.accent,
+    required this.label,
+    required this.hex,
+    required this.swatchColor,
+    required this.lightPrimary,
+    required this.lightTile,
+    required this.lightKeycapBg,
+    required this.lightKeycapText,
+    required this.lightOnPrimary,
+    required this.darkPrimary,
+    required this.darkTile,
+    required this.darkKeycapBg,
+    required this.darkKeycapText,
+    required this.darkOnPrimary,
+  });
+
+  final FarlinkAccent accent;
+  final String label;
+  final String hex;
+  final Color swatchColor;
+  final Color lightPrimary;
+  final Color lightTile;
+  final Color lightKeycapBg;
+  final Color lightKeycapText;
+  final Color lightOnPrimary;
+  final Color darkPrimary;
+  final Color darkTile;
+  final Color darkKeycapBg;
+  final Color darkKeycapText;
+  final Color darkOnPrimary;
+}
+
+const List<FarlinkAccentSpec> kFarlinkAccents = [
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.signalOrange,
+    label: '信号橙',
+    hex: '#E66424',
+    swatchColor: Color(0xFFE66424),
+    lightPrimary: Color(0xFFE66424),
+    lightTile: Color(0xFFEF7235),
+    lightKeycapBg: Color(0xFFFFF4ED),
+    lightKeycapText: Color(0xFFC2410C),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFFFB923C),
+    darkTile: Color(0xFFF97316),
+    darkKeycapBg: Color(0xFF3D1F0D),
+    darkKeycapText: Color(0xFFFDBA74),
+    darkOnPrimary: Color(0xFF291306),
+  ),
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.mikuTeal,
+    label: '苍青',
+    hex: '#39C5BB',
+    swatchColor: Color(0xFF39C5BB),
+    lightPrimary: Color(0xFF39C5BB),
+    lightTile: Color(0xFF39C5BB),
+    lightKeycapBg: Color(0xFFE6F9F7),
+    lightKeycapText: Color(0xFF138A82),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFF39C5BB),
+    darkTile: Color(0xFF39C5BB),
+    darkKeycapBg: Color(0xFF133533),
+    darkKeycapText: Color(0xFF5EEAD4),
+    darkOnPrimary: Color(0xFF0B2523),
+  ),
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.indigo,
+    label: '电光靛',
+    hex: '#4F46E5',
+    swatchColor: Color(0xFF4F46E5),
+    lightPrimary: Color(0xFF4F46E5),
+    lightTile: Color(0xFF5B5AF7),
+    lightKeycapBg: Color(0xFFEEF2FF),
+    lightKeycapText: Color(0xFF4338CA),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFF6366F1),
+    darkTile: Color(0xFF6366F1),
+    darkKeycapBg: Color(0xFF1E1E4A),
+    darkKeycapText: Color(0xFFA5B4FC),
+    darkOnPrimary: Color(0xFFFFFFFF),
+  ),
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.glacierBlue,
+    label: '冰川蓝',
+    hex: '#2563EB',
+    swatchColor: Color(0xFF2563EB),
+    lightPrimary: Color(0xFF2563EB),
+    lightTile: Color(0xFF2F74F5),
+    lightKeycapBg: Color(0xFFEFF6FF),
+    lightKeycapText: Color(0xFF1D4ED8),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFF3B82F6),
+    darkTile: Color(0xFF3B82F6),
+    darkKeycapBg: Color(0xFF172A4D),
+    darkKeycapText: Color(0xFF93C5FD),
+    darkOnPrimary: Color(0xFFFFFFFF),
+  ),
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.sakuraRose,
+    label: '绯樱粉',
+    hex: '#E54D7C',
+    swatchColor: Color(0xFFE54D7C),
+    lightPrimary: Color(0xFFE54D7C),
+    lightTile: Color(0xFFEC5A87),
+    lightKeycapBg: Color(0xFFFFF0F5),
+    lightKeycapText: Color(0xFFBE185D),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFFF472B6),
+    darkTile: Color(0xFFEC4899),
+    darkKeycapBg: Color(0xFF3D1528),
+    darkKeycapText: Color(0xFFF9A8D4),
+    darkOnPrimary: Color(0xFF2A0B1A),
+  ),
+  FarlinkAccentSpec(
+    accent: FarlinkAccent.graphite,
+    label: '石墨黑',
+    hex: '#27272A',
+    swatchColor: Color(0xFF27272A),
+    lightPrimary: Color(0xFF27272A),
+    lightTile: Color(0xFF3F3F46),
+    lightKeycapBg: Color(0xFFF4F4F5),
+    lightKeycapText: Color(0xFF27272A),
+    lightOnPrimary: Color(0xFFFFFFFF),
+    darkPrimary: Color(0xFFE4E4E7),
+    darkTile: Color(0xFFA1A1AA),
+    darkKeycapBg: Color(0xFF27272A),
+    darkKeycapText: Color(0xFFE4E4E7),
+    darkOnPrimary: Color(0xFF18181B),
+  ),
+];
+
+FarlinkAccentSpec specForAccent(FarlinkAccent accent) =>
+    kFarlinkAccents.firstWhere((e) => e.accent == accent);
+
+/// Palette & surface tokens matched to `05-界面结构.md` with selectable accents.
 class FarlinkTokens {
   const FarlinkTokens({
     required this.sidebarBg,
@@ -31,6 +175,7 @@ class FarlinkTokens {
     required this.onlineGreen,
     required this.warning,
     required this.danger,
+    this.onBrand = const Color(0xFFFFFFFF),
   });
 
   final Color sidebarBg;
@@ -59,6 +204,7 @@ class FarlinkTokens {
   final Color onlineGreen;
   final Color warning;
   final Color danger;
+  final Color onBrand;
 
   static const light = FarlinkTokens(
     sidebarBg: Color(0xFFF6F6F6),
@@ -79,14 +225,15 @@ class FarlinkTokens {
     textPrimary: Color(0xFF171717),
     textSecondary: Color(0xFF5B5B5B),
     textMuted: Color(0xFF8A8A8E),
-    brandBlue: Color(0xFF1677FF),
-    tileBlue: Color(0xFF2F80F7),
+    brandBlue: Color(0xFFE66424),
+    tileBlue: Color(0xFFEF7235),
     tileGray: Color(0xFFAEAEAE),
-    keycapBg: Color(0xFFEAF3FF),
-    keycapText: Color(0xFF1677FF),
+    keycapBg: Color(0xFFFFF4ED),
+    keycapText: Color(0xFFC2410C),
     onlineGreen: Color(0xFF22C55E),
     warning: Color(0xFFD97706),
     danger: Color(0xFFDC2626),
+    onBrand: Color(0xFFFFFFFF),
   );
 
   static const dark = FarlinkTokens(
@@ -108,71 +255,141 @@ class FarlinkTokens {
     textPrimary: Color(0xFFF3F4F6),
     textSecondary: Color(0xFFB4B8C2),
     textMuted: Color(0xFF818794),
-    brandBlue: Color(0xFF3B82F6),
-    tileBlue: Color(0xFF3B82F6),
+    brandBlue: Color(0xFFFB923C),
+    tileBlue: Color(0xFFF97316),
     tileGray: Color(0xFF5E636E),
-    keycapBg: Color(0xFF1E3252),
-    keycapText: Color(0xFF60A5FA),
+    keycapBg: Color(0xFF3D1F0D),
+    keycapText: Color(0xFFFDBA74),
     onlineGreen: Color(0xFF22C55E),
     warning: Color(0xFFF59E0B),
     danger: Color(0xFFEF4444),
+    onBrand: Color(0xFF291306),
   );
 
+  FarlinkTokens withAccent(Brightness brightness, FarlinkAccent accent) {
+    final spec = specForAccent(accent);
+    final isDark = brightness == Brightness.dark;
+    return FarlinkTokens(
+      sidebarBg: sidebarBg,
+      sidebarSelectedBg: sidebarSelectedBg,
+      sidebarHoverBg: sidebarHoverBg,
+      workspaceBg: workspaceBg,
+      cardBg: cardBg,
+      cardHoverBg: cardHoverBg,
+      toolbarTopBg: toolbarTopBg,
+      toolbarBottomBg: toolbarBottomBg,
+      pillBg: pillBg,
+      badgeDarkBg: badgeDarkBg,
+      softButtonBg: softButtonBg,
+      softButtonHoverBg: softButtonHoverBg,
+      border: border,
+      separator: separator,
+      dashedBorder: dashedBorder,
+      textPrimary: textPrimary,
+      textSecondary: textSecondary,
+      textMuted: textMuted,
+      brandBlue: isDark ? spec.darkPrimary : spec.lightPrimary,
+      tileBlue: isDark ? spec.darkTile : spec.lightTile,
+      tileGray: tileGray,
+      keycapBg: isDark ? spec.darkKeycapBg : spec.lightKeycapBg,
+      keycapText: isDark ? spec.darkKeycapText : spec.lightKeycapText,
+      onlineGreen: onlineGreen,
+      warning: warning,
+      danger: danger,
+      onBrand: isDark ? spec.darkOnPrimary : spec.lightOnPrimary,
+    );
+  }
+
+  static FarlinkTokens forPalette(Brightness brightness, FarlinkAccent accent) {
+    final base = brightness == Brightness.dark ? dark : light;
+    return base.withAccent(brightness, accent);
+  }
+
   static FarlinkTokens of(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<FarlinkThemeScope>();
+    if (scope != null) return scope.tokens;
     final brightness = ShadTheme.of(context).brightness;
-    return brightness == Brightness.dark ? dark : light;
+    return forPalette(brightness, FarlinkAccent.signalOrange);
   }
 }
 
-ShadThemeData buildFarlinkTheme(Brightness brightness) {
+class FarlinkThemeScope extends InheritedWidget {
+  const FarlinkThemeScope({
+    super.key,
+    required this.tokens,
+    required this.accent,
+    required super.child,
+  });
+
+  final FarlinkTokens tokens;
+  final FarlinkAccent accent;
+
+  @override
+  bool updateShouldNotify(FarlinkThemeScope oldWidget) =>
+      tokens.brandBlue != oldWidget.tokens.brandBlue ||
+      tokens.workspaceBg != oldWidget.tokens.workspaceBg ||
+      accent != oldWidget.accent;
+}
+
+ShadThemeData buildFarlinkTheme(
+  Brightness brightness, {
+  FarlinkAccent accent = FarlinkAccent.signalOrange,
+  ShadTextTheme? textTheme,
+}) {
   final isDark = brightness == Brightness.dark;
+  final spec = specForAccent(accent);
+  final primary = isDark ? spec.darkPrimary : spec.lightPrimary;
+  final onPrimary = isDark ? spec.darkOnPrimary : spec.lightOnPrimary;
+
   final scheme = isDark
-      ? const ShadZincColorScheme.dark(
-          background: Color(0xFF141518),
-          foreground: Color(0xFFF3F4F6),
-          card: Color(0xFF1C1E23),
-          cardForeground: Color(0xFFF3F4F6),
-          popover: Color(0xFF1E2026),
-          popoverForeground: Color(0xFFF3F4F6),
-          primary: Color(0xFF3B82F6),
-          primaryForeground: Color(0xFFFFFFFF),
-          secondary: Color(0xFF282B33),
-          secondaryForeground: Color(0xFFF3F4F6),
-          muted: Color(0xFF23262D),
-          mutedForeground: Color(0xFF9CA3AF),
-          accent: Color(0xFF292B32),
-          accentForeground: Color(0xFFF3F4F6),
-          destructive: Color(0xFFEF4444),
-          destructiveForeground: Color(0xFFFFFFFF),
-          border: Color(0xFF2C2F38),
-          input: Color(0xFF333742),
-          ring: Color(0xFF3B82F6),
+      ? ShadZincColorScheme.dark(
+          background: const Color(0xFF141518),
+          foreground: const Color(0xFFF3F4F6),
+          card: const Color(0xFF1C1E23),
+          cardForeground: const Color(0xFFF3F4F6),
+          popover: const Color(0xFF1E2026),
+          popoverForeground: const Color(0xFFF3F4F6),
+          primary: primary,
+          primaryForeground: onPrimary,
+          secondary: const Color(0xFF282B33),
+          secondaryForeground: const Color(0xFFF3F4F6),
+          muted: const Color(0xFF23262D),
+          mutedForeground: const Color(0xFF9CA3AF),
+          accent: const Color(0xFF292B32),
+          accentForeground: const Color(0xFFF3F4F6),
+          destructive: const Color(0xFFEF4444),
+          destructiveForeground: const Color(0xFFFFFFFF),
+          border: const Color(0xFF2C2F38),
+          input: const Color(0xFF333742),
+          ring: primary,
         )
-      : const ShadZincColorScheme.light(
-          background: Color(0xFFFEFEFE),
-          foreground: Color(0xFF171717),
-          card: Color(0xFFF8F8F8),
-          cardForeground: Color(0xFF171717),
-          popover: Color(0xFFFEFEFE),
-          popoverForeground: Color(0xFF171717),
-          primary: Color(0xFF1677FF),
-          primaryForeground: Color(0xFFFFFFFF),
-          secondary: Color(0xFFECECED),
-          secondaryForeground: Color(0xFF171717),
-          muted: Color(0xFFF6F6F6),
-          mutedForeground: Color(0xFF8A8A8E),
-          accent: Color(0xFFEBEBEB),
-          accentForeground: Color(0xFF171717),
-          destructive: Color(0xFFDC2626),
-          destructiveForeground: Color(0xFFFFFFFF),
-          border: Color(0xFFE6E6E8),
-          input: Color(0xFFDCDCE0),
-          ring: Color(0xFF1677FF),
+      : ShadZincColorScheme.light(
+          background: const Color(0xFFFEFEFE),
+          foreground: const Color(0xFF171717),
+          card: const Color(0xFFF8F8F8),
+          cardForeground: const Color(0xFF171717),
+          popover: const Color(0xFFFEFEFE),
+          popoverForeground: const Color(0xFF171717),
+          primary: primary,
+          primaryForeground: onPrimary,
+          secondary: const Color(0xFFECECED),
+          secondaryForeground: const Color(0xFF171717),
+          muted: const Color(0xFFF6F6F6),
+          mutedForeground: const Color(0xFF8A8A8E),
+          accent: const Color(0xFFEBEBEB),
+          accentForeground: const Color(0xFF171717),
+          destructive: const Color(0xFFDC2626),
+          destructiveForeground: const Color(0xFFFFFFFF),
+          border: const Color(0xFFE6E6E8),
+          input: const Color(0xFFDCDCE0),
+          ring: primary,
         );
 
   return ShadThemeData(
     brightness: brightness,
     colorScheme: scheme,
     radius: BorderRadius.circular(8),
+    textTheme: textTheme,
   );
 }
