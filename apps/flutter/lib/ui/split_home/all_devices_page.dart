@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
 
 /// All Devices page faithfully matching `06-all-devices.png`:
@@ -32,11 +33,25 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(farlinkControllerProvider);
+    final (local, bannerDismissed) = ref.watch(
+      farlinkControllerProvider.select((value) {
+        final device = value.snapshot.local;
+        return (
+          (
+            deviceId: device.deviceId,
+            platform: device.platform,
+            lanEndpoint: device.lanListening
+                ? (device.lanAddress, device.lanPort)
+                : null,
+          ),
+          value.addDeviceBannerDismissed,
+        );
+      }),
+    );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final local = state.snapshot.local;
 
+    final lan = local.lanEndpoint;
     final localEntry = DeviceEntry(
       id: local.deviceId.isNotEmpty ? local.deviceId : 'local',
       displayName: local.platform == 'macos'
@@ -47,10 +62,10 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       online: true,
       presenceKnown: true,
       platform: local.platform,
-      endpoint: local.lanListening ? '${local.lanAddress}:${local.lanPort}' : '',
+      endpoint: lan != null ? '${lan.$1}:${lan.$2}' : '',
     );
 
-    final all = state.snapshot.unifiedDevices;
+    final all = ref.watch(homeDeviceListProvider);
     final computers = <(DeviceEntry, bool)>[
       (localEntry, true),
       for (final d in all)
@@ -69,7 +84,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!state.addDeviceBannerDismissed) ...[
+              if (!bannerDismissed) ...[
                 Container(
                   padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
                   decoration: BoxDecoration(

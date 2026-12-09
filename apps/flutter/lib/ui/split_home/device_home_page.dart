@@ -35,11 +35,16 @@ class DeviceHomePage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final isOnline = device.online || device.connected;
-    final quickItems = state.quickLaunchByDevice[device.id] ?? const [];
+    final quickItems =
+        ref.watch(
+          farlinkControllerProvider.select(
+            (value) => value.quickLaunchByDevice[device.id],
+          ),
+        ) ??
+        const [];
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(38, 28, 38, 36),

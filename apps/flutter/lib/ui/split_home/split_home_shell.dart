@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'home_devices_provider.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
@@ -287,7 +288,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
   void _openAddFavoriteDialog() {
     final state = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    final candidates = state.snapshot.unifiedDevices;
+    final candidates = ref.read(homeDeviceListProvider);
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
@@ -399,19 +400,47 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(farlinkControllerProvider);
+    final state = ref.watch(
+      farlinkControllerProvider.select((value) {
+        final perms = value.snapshot.permissions;
+        return (
+          section: value.section,
+          settingsTab: value.settingsTab,
+          pendingError: value.pendingError,
+          permissions: (
+            platform: perms.platform,
+            requiresGuide: perms.requiresGuide,
+            screenRecording: perms.screenRecording,
+            accessibility: perms.accessibility,
+          ),
+        );
+      }),
+    );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final compact = MediaQuery.sizeOf(context).width < 720;
 
     _maybeShowErrorDialog(state.pendingError);
+    if (state.pendingError != null) {
+      // The dialog can be dismissed by the route without clearing the error.
+      // Preserve the old recheck on the next update without rebuilding the
+      // home for unrelated snapshots in the usual, error-free case.
+      ref.listen(farlinkControllerProvider, (_, next) {
+        final error = next.pendingError;
+        if (error != null && !identical(error, _shownError)) {
+          setState(() {});
+        }
+      });
+    }
 
     final sidebar = SplitHomeSidebar(
       onOpenSettings: () => _openSettingsDialog(),
     );
 
     final Widget body;
-    final selectedDevice = state.selectedDevice;
+    final selectedDevice = state.section == HomeSection.deviceDetail
+        ? ref.watch(homeSelectedDeviceProvider)
+        : null;
     switch (state.section) {
       case HomeSection.deviceDetail:
         if (selectedDevice != null) {
@@ -472,7 +501,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
                   : null,
             ),
             PermissionGuideBar(
-              permissions: state.snapshot.permissions,
+              permissions: PermissionState(
+                platform: state.permissions.platform,
+                requiresGuide: state.permissions.requiresGuide,
+                screenRecording: state.permissions.screenRecording,
+                accessibility: state.permissions.accessibility,
+              ),
               onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
               onOpenAccessibility: () => ctrl.openPermissionSettings(1),
             ),

@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'home_devices_provider.dart';
 
 /// Left collapsible navigation tree faithfully matching `01-home.png` &
 /// `06-all-devices.png`:
@@ -25,11 +26,25 @@ class SplitHomeSidebar extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(farlinkControllerProvider);
+    final state = ref.watch(
+      farlinkControllerProvider.select(
+        (value) => (
+          section: value.section,
+          myDevicesExpanded: value.myDevicesExpanded,
+          remoteAssistExpanded: value.remoteAssistExpanded,
+          mobileViewer: value.mobileViewer,
+        ),
+      ),
+    );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final devices = state.snapshot.unifiedDevices;
-    final selectedDevId = state.selectedDevice?.id;
+    final devices = state.myDevicesExpanded
+        ? ref.watch(homeDeviceListProvider)
+        : const <DeviceEntry>[];
+    final selectedDevId =
+        state.myDevicesExpanded && state.section == HomeSection.deviceDetail
+        ? ref.watch(homeSelectedDeviceProvider)?.id
+        : null;
 
     return Container(
       width: 224,

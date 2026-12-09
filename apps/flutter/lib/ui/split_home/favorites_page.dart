@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'home_devices_provider.dart';
 import 'all_devices_page.dart';
 
 /// Favorites page faithfully matching `08-favorites-empty.png`:
@@ -24,10 +25,13 @@ class FavoritesPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(farlinkControllerProvider);
+    final favoriteIds = ref.watch(
+      farlinkControllerProvider.select((value) => value.favoriteDeviceIds),
+    );
     final tokens = FarlinkTokens.of(context);
-    final favs = state.snapshot.unifiedDevices
-        .where((d) => state.favoriteDeviceIds.contains(d.id))
+    final favs = ref
+        .watch(homeDeviceListProvider)
+        .where((d) => favoriteIds.contains(d.id))
         .toList();
 
     return Padding(

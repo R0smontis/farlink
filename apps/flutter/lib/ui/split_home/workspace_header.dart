@@ -6,6 +6,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
 
 /// Workspace header (`52px` high, faint bottom divider) faithfully matching
@@ -52,10 +53,28 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(farlinkControllerProvider);
+    final state = ref.watch(
+      farlinkControllerProvider.select(
+        (value) => (
+          section: value.section,
+          signalConnected: value.snapshot.local.signalConnected,
+          requiresGuide: value.snapshot.permissions.requiresGuide,
+          accountSignedIn: value.snapshot.account.signedIn,
+        ),
+      ),
+    );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final device = state.selectedDevice;
+    final device = state.section == HomeSection.deviceDetail
+        ? ref.watch(homeSelectedDeviceProvider)
+        : null;
+    final isFavorite =
+        device != null &&
+        ref.watch(
+          farlinkControllerProvider.select(
+            (value) => value.favoriteDeviceIds.contains(device.id),
+          ),
+        );
 
     return DragToMoveArea(
       child: Container(
@@ -83,7 +102,13 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               const SizedBox(width: 8),
             ],
             Expanded(
-              child: _buildLeftContext(state, device, tokens, ctrl),
+              child: _buildLeftContext(
+                state.section,
+                device,
+                isFavorite,
+                tokens,
+                ctrl,
+              ),
             ),
             // Right capsule toolbar (exact 4-icon white rounded pill from 01-home.png)
             Container(
@@ -106,10 +131,8 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                     ),
                     child: _CapsuleIconButton(
                       icon: LucideIcons.layers,
-                      dotColor: state.snapshot.local.signalConnected
-                          ? (state.snapshot.permissions.requiresGuide
-                              ? tokens.warning
-                              : null)
+                      dotColor: state.signalConnected
+                          ? (state.requiresGuide ? tokens.warning : null)
                           : tokens.danger,
                       onTap: _statusPopoverCtrl.toggle,
                     ),
@@ -120,9 +143,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                   ),
                   _CapsuleIconButton(
                     icon: LucideIcons.circleUser,
-                    dotColor: state.snapshot.account.signedIn
-                        ? tokens.onlineGreen
-                        : null,
+                    dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
                     onTap: widget.onOpenAccount,
                   ),
                   ShadPopover(
@@ -158,14 +179,14 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
   }
 
   Widget _buildLeftContext(
-    FarlinkAppState state,
+    HomeSection section,
     DeviceEntry? device,
+    bool isFav,
     FarlinkTokens tokens,
     FarlinkController ctrl,
   ) {
-    if (state.section == HomeSection.deviceDetail && device != null) {
+    if (section == HomeSection.deviceDetail && device != null) {
       final isOnline = device.online || device.lan || device.connected;
-      final isFav = state.favoriteDeviceIds.contains(device.id);
       return Row(
         children: [
           Container(
@@ -246,11 +267,11 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       );
     }
 
-    if (state.section == HomeSection.settings) {
+    if (section == HomeSection.settings) {
       return const SizedBox.shrink();
     }
 
-    final title = switch (state.section) {
+    final title = switch (section) {
       HomeSection.allDevices => '全部设备',
       HomeSection.remoteAssist => '远程协助',
       HomeSection.favorites => '收藏设备',
