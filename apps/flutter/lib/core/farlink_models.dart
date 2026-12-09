@@ -557,6 +557,19 @@ class CoreSnapshot {
   final List<DeviceEntry> devices;
   final List<RemoteSessionState> sessions;
 
+  bool _includesAccountDevice(AccountDeviceEntry entry) =>
+      entry.deviceId.isNotEmpty && entry.deviceId != local.deviceId;
+
+  /// First unified device ID in display order, without materializing device
+  /// details. Later collisions in [unifiedDevices] update values, not order.
+  String? get firstUnifiedDeviceId {
+    if (devices.isNotEmpty) return devices.first.id;
+    for (final entry in account.devices) {
+      if (_includesAccountDevice(entry)) return entry.deviceId;
+    }
+    return null;
+  }
+
   /// Merged unified list combining recent/LAN records and signed-in account devices.
   List<DeviceEntry> get unifiedDevices {
     final byId = <String, DeviceEntry>{};
@@ -564,7 +577,7 @@ class CoreSnapshot {
       byId[d.id] = d;
     }
     for (final ad in account.devices) {
-      if (ad.deviceId.isEmpty || ad.deviceId == local.deviceId) continue;
+      if (!_includesAccountDevice(ad)) continue;
       final existing = byId[ad.deviceId];
       if (existing != null) {
         byId[ad.deviceId] = DeviceEntry(

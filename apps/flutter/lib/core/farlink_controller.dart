@@ -134,6 +134,30 @@ class FarlinkAppState {
     return sessionOverrides[id];
   }
 
+  FarlinkAppState withDesktopSnapshot(
+    CoreSnapshot next, {
+    required bool userNavigated,
+  }) {
+    final autoDeviceDetail =
+        !userNavigated && section == HomeSection.deviceDetail;
+    final firstId = selectedDeviceId == null || autoDeviceDetail
+        ? next.firstUnifiedDeviceId
+        : null;
+    var nextSection = section;
+    if (!userNavigated) {
+      if (selectedDeviceId == null && firstId != null) {
+        nextSection = HomeSection.deviceDetail;
+      } else if (autoDeviceDetail && firstId == null) {
+        nextSection = HomeSection.remoteAssist;
+      }
+    }
+    return copyWith(
+      snapshot: next,
+      selectedDeviceId: selectedDeviceId ?? firstId,
+      section: nextSection,
+    );
+  }
+
   FarlinkAppState copyWith({
     CoreSnapshot? snapshot,
     HomeSection? section,
@@ -426,24 +450,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         _pressedButtons.clear();
         _pressedKeys.clear();
       }
-      var nextSelected = state.selectedDeviceId;
-      var nextSection = state.section;
-      final devices = next.unifiedDevices;
-      if (nextSelected == null && devices.isNotEmpty) {
-        nextSelected = devices.first.id;
-        if (!_userNavigated) {
-          nextSection = HomeSection.deviceDetail;
-        }
-      } else if (devices.isEmpty &&
-          !_userNavigated &&
-          nextSection == HomeSection.deviceDetail) {
-        nextSection = HomeSection.remoteAssist;
-      }
-      state = state.copyWith(
-        snapshot: next,
-        selectedDeviceId: nextSelected,
-        section: nextSection,
-      );
+      state = state.withDesktopSnapshot(next, userNavigated: _userNavigated);
     } catch (_) {}
   }
 
