@@ -51,6 +51,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   bool _hideFullscreenBall = false;
   bool _swapCtrlCommand = false;
   final _localShortcutKeys = <PhysicalKeyboardKey>{};
+  final _pinnedToolbarKeys = <PhysicalKeyboardKey>{};
   bool _smallWindowShortcutPending = false;
   int _pointerEpoch = 0;
 
@@ -73,13 +74,32 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
       return KeyEventResult.ignored;
     }
     final keys = HardwareKeyboard.instance;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.backslash &&
+        keys.isControlPressed &&
+        !keys.isAltPressed &&
+        !keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altLeft) &&
+        !keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altRight) &&
+        !keys.isLogicalKeyPressed(LogicalKeyboardKey.altGraph) &&
+        !keys.isMetaPressed &&
+        !keys.isShiftPressed) {
+      final current = ref.read(farlinkControllerProvider);
+      final shortcut = fullscreenToolbarShortcut(
+        defaultTargetPlatform,
+        current.fullscreen,
+      );
+      if (!current.mobileViewer && shortcut != null) {
+        _pinnedToolbarKeys.add(event.physicalKey);
+        if (!event.synthesized) _togglePinnedToolbar();
+        return KeyEventResult.handled;
+      }
+    }
     if (!keys.isControlPressed ||
         !keys.isAltPressed ||
         keys.isMetaPressed ||
         keys.isShiftPressed) {
       return KeyEventResult.ignored;
     }
-    final key = event.logicalKey;
     if (key == LogicalKeyboardKey.enter) {
       unawaited(ctrl.setFullscreen(!fullscreen));
     } else if (key == LogicalKeyboardKey.keyN &&
@@ -115,6 +135,18 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     }
     _localShortcutKeys.add(event.physicalKey);
     return KeyEventResult.handled;
+  }
+
+  void _togglePinnedToolbar() => setState(() => _pinToolbar = !_pinToolbar);
+
+  bool _consumePinnedToolbarKey(KeyEvent event) {
+    if (!_pinnedToolbarKeys.contains(event.physicalKey)) return false;
+    // Fullscreen/focus/overlay changes can happen while the local key is held.
+    // A fresh HardwareKeyboard down also retires an old up missed while away.
+    if (event is KeyDownEvent || event is KeyUpEvent) {
+      _pinnedToolbarKeys.remove(event.physicalKey);
+    }
+    return event is! KeyDownEvent;
   }
 
   Future<void> _toggleSmallWindowFromKeyboard(
@@ -402,6 +434,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
         }
       },
       onKeyEvent: (_, event) {
+        if (_consumePinnedToolbarKey(event)) return KeyEventResult.handled;
         if ((_menuAnchor != null || _safetyAnchor != null) &&
             event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.escape) {
@@ -663,8 +696,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       actualSize: _actualSize,
                       onActualSize: _setActualSize,
                       pinnedToolbar: _pinToolbar,
-                      onTogglePinnedToolbar: () =>
-                          setState(() => _pinToolbar = !_pinToolbar),
+                      onTogglePinnedToolbar: _togglePinnedToolbar,
                       fullscreenBallHidden: _hideFullscreenBall,
                       onToggleFullscreenBall: () => setState(
                         () => _hideFullscreenBall = !_hideFullscreenBall,

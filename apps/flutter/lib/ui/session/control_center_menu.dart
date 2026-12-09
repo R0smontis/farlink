@@ -48,6 +48,15 @@ String? windowedSmallWindowShortcut(TargetPlatform platform, bool fullscreen) {
   };
 }
 
+String? fullscreenToolbarShortcut(TargetPlatform platform, bool fullscreen) {
+  if (!fullscreen) return null;
+  return switch (platform) {
+    TargetPlatform.macOS => '⌃\\',
+    TargetPlatform.windows => 'Ctrl+\\',
+    _ => null,
+  };
+}
+
 double _submenuWidth(_Group group) => switch (group) {
   _Group.display => 256,
   _Group.quality => 248,
@@ -1026,7 +1035,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             '显示工具栏',
             state.fullscreen ? widget.onTogglePinnedToolbar : null,
             checked: widget.pinnedToolbar,
-            shortcut: isMacHost ? '⌃\\' : 'Ctrl+\\',
+            shortcut: mobile
+                ? null
+                : fullscreenToolbarShortcut(
+                    defaultTargetPlatform,
+                    state.fullscreen,
+                  ),
           ),
         ],
         _Group.more => [
