@@ -95,8 +95,13 @@ struct DisplayResolutionStartup {
 
   bool NeedsApply() const { return connected && received && !applied; }
 
+  template <typename ReadClock>
+  bool ReadyWithClock(ReadClock read_clock) const {
+    return !connected || applied || (!received && read_clock() >= deadline);
+  }
+
   bool Ready(uint64_t now) const {
-    return !connected || applied || (!received && now >= deadline);
+    return ReadyWithClock([now] { return now; });
   }
 };
 

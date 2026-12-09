@@ -80,11 +80,12 @@ void GuiRuntime::ReceiveDisplayResolutionStartup(
 
 bool GuiRuntime::DisplayResolutionsReadyForCapture(const std::string &id) {
   std::lock_guard lock(display_resolution_commands_mutex_);
-  const auto now = SDL_GetTicks();
   if (!id.empty()) {
     const auto found = initial_display_resolutions_.find(id);
-    return found == initial_display_resolutions_.end() || found->second.state.Ready(now);
+    return found == initial_display_resolutions_.end() ||
+           found->second.state.ReadyWithClock([] { return SDL_GetTicks(); });
   }
+  const auto now = SDL_GetTicks();
   return std::all_of(initial_display_resolutions_.begin(),
       initial_display_resolutions_.end(), [&](const auto &entry) {
         return entry.second.state.Ready(now);
