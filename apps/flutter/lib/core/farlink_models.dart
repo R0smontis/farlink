@@ -203,7 +203,10 @@ class AccountState {
       signedIn: j['signed_in'] as bool? ?? false,
       busy: j['busy'] as bool? ?? false,
       username: j['username'] as String? ?? '',
-      error: j['error'] as String? ?? '',
+      error: switch (j['error']) {
+        final String message => message,
+        _ => '',
+      },
       totpRequired: j['totp_required'] as bool? ?? false,
       devices: (j['devices'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()

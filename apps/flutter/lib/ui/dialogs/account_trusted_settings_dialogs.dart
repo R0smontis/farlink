@@ -70,7 +70,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  '已同步设备 (${acct.devices.length})',
+                  '账号设备 (${acct.devices.length})',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -78,12 +78,22 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                   ),
                 ),
                 const SizedBox(height: 8),
+                if (acct.error.trim().isNotEmpty) ...[
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      '账号操作出现过错误，设备列表可能未更新。',
+                      style: TextStyle(fontSize: 12, color: tokens.warning),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 if (acct.devices.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 16),
                     child: Center(
                       child: Text(
-                        '暂无同步设备',
+                        '暂无账号设备',
                         style: TextStyle(fontSize: 12, color: tokens.textMuted),
                       ),
                     ),
