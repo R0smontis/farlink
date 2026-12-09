@@ -414,13 +414,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (auto session = FindRemoteSession(remote_id)) {
       CloseRemoteSession(std::move(session));
       dismissed_sessions_.insert(remote_id);
-      BumpVersion();
     }
-  }
-
-  void CancelDeviceConnect(const std::string& remote_id) {
-    cloud_watch_requests_.erase(remote_id);
-    CancelPendingConnection(remote_id);
     BumpVersion();
   }
 
@@ -1106,9 +1100,8 @@ void farlink_core_disconnect(FarlinkCore* core, const char* remote_id) {
 }
 
 void farlink_core_cancel_connect(FarlinkCore* core, const char* remote_id) {
-  if (core && core->engine && remote_id) {
-    core->engine->CancelDeviceConnect(remote_id);
-  }
+  // The attempt may have acquired a peer before the cancellation arrived.
+  farlink_core_disconnect(core, remote_id);
 }
 
 int32_t farlink_core_reconnect_signal(FarlinkCore* core) {
