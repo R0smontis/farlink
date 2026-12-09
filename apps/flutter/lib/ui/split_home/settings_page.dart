@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -7,6 +8,8 @@ import '../../core/farlink_models.dart' show CaptureSleepProtection;
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/signaling_binding_dialog.dart';
+import '../session/control_center_menu.dart'
+    show fullscreenToolbarShortcut, windowedSmallWindowShortcut;
 import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
@@ -224,7 +227,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 switch (tab) {
                   0 => _buildGeneralTab(tokens, state, ctrl, isDark),
                   1 => _buildSecurityTab(tokens, state, ctrl, isDark),
-                  2 => _buildKeyboardTab(tokens, ctrl, isDark),
+                  2 => _buildKeyboardTab(tokens, state.mobileViewer, isDark),
                   _ => _buildNetworkTab(tokens, state, ctrl, isDark),
                 },
               ],
@@ -607,20 +610,35 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   Widget _buildKeyboardTab(
     FarlinkTokens tokens,
-    FarlinkController ctrl,
+    bool mobileViewer,
     bool isDark,
   ) {
-    const shortcuts = [
-      ('使用被控端鼠标 / 解锁鼠标', ['⌃', '⌥', '↵']),
-      ('被控时解除防窥模式', ['⌃', '⌥', 'P']),
-      ('切换上一个屏幕', ['⌥', '⌘', 'B']),
-      ('切换下一个屏幕', ['⌥', '⌘', 'N']),
-      ('显示 / 隐藏悬浮球', ['⌃', '⌥', 'G']),
-      ('切换全屏显示', ['⌃', '⌥', '↵']),
-      ('切换观看 / 操作模式', ['⌃', '⌥', 'V']),
-      ('静音 / 取消静音', <String>[]),
-      ('老板键（隐藏 / 显示所有客户端窗口）', <String>[]),
-      ('发送 Ctrl+Alt+Delete 组合键', <String>[]),
+    final platform = defaultTargetPlatform;
+    final prefix = mobileViewer
+        ? null
+        : switch (platform) {
+            TargetPlatform.macOS => '⌃⌥',
+            TargetPlatform.windows || TargetPlatform.linux => 'Ctrl+Alt+',
+            _ => null,
+          };
+    final shortcuts = <(String, String, String?)>[
+      if (prefix != null) ...[
+        (
+          '切换全屏显示',
+          '$prefix${platform == TargetPlatform.macOS ? '↵' : 'Enter'}',
+          null,
+        ),
+        ('切换下一个屏幕', '${prefix}N', '已连接且有多个显示屏'),
+        ('切换观看 / 操作模式', '${prefix}V', '会话未锁定为仅观看'),
+        if (windowedSmallWindowShortcut(platform, false) case final shortcut?)
+          (
+            '进入或退出小窗模式',
+            shortcut,
+            platform == TargetPlatform.windows ? '仅窗口模式，使用左 Alt' : '仅窗口模式',
+          ),
+        if (fullscreenToolbarShortcut(platform, true) case final shortcut?)
+          ('固定或取消固定全屏工具栏', shortcut, '仅全屏模式'),
+      ],
     ];
 
     return Column(
@@ -636,34 +654,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         const SizedBox(height: 4),
         Text(
-          '远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端。',
+          '不支持添加或编辑自定义快捷键。',
           style: TextStyle(fontSize: 12, color: tokens.textMuted),
-        ),
-        const SizedBox(height: 10),
-        _WinCard(
-          isDark: isDark,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Text(
-                '当前暂无设置',
-                style: TextStyle(fontSize: 13, color: tokens.textMuted),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  ShadButton.outline(
-                    size: ShadButtonSize.sm,
-                    onPressed: () => ctrl.emitToast('自定义快捷键后端功能待接入'),
-                    child: const Text('添加控制端快捷键'),
-                  ),
-                ],
-              ),
-            ),
-          ],
         ),
         const SizedBox(height: 18),
         Text(
@@ -676,33 +668,48 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         const SizedBox(height: 4),
         Text(
-          '按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。',
+          shortcuts.isEmpty
+              ? '当前平台未提供这些桌面会话快捷键。'
+              : '远控画面获得焦点且会话菜单关闭时，组合键的主键由本机处理。',
           style: TextStyle(fontSize: 12, color: tokens.textMuted),
         ),
-        const SizedBox(height: 10),
-        _WinCard(
-          isDark: isDark,
-          children: [
-            for (final (label, keys) in shortcuts)
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 11,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: tokens.textPrimary,
+        if (shortcuts.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _WinCard(
+            isDark: isDark,
+            children: [
+              for (final (label, keys, condition) in shortcuts)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: tokens.textPrimary,
+                              ),
+                            ),
+                            if (condition != null)
+                              Text(
+                                condition,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: tokens.textMuted,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                    ),
-                    for (final k in keys)
+                      const SizedBox(width: 10),
                       Container(
-                        margin: const EdgeInsets.only(left: 5),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
                           vertical: 3,
@@ -712,7 +719,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: Text(
-                          k,
+                          keys,
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -720,19 +727,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           ),
                         ),
                       ),
-                    const SizedBox(width: 10),
-                    ShadButton.outline(
-                      size: ShadButtonSize.sm,
-                      height: 26,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      onPressed: () => ctrl.emitToast('快捷键编辑后端功能待接入'),
-                      child: const Text('编辑', style: TextStyle(fontSize: 12)),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-          ],
-        ),
+            ],
+          ),
+        ],
       ],
     );
   }
