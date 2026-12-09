@@ -243,6 +243,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    final savePreviews = state.configuredSaveRemotePreviews;
     final wakeSharing = local.shareLanWakeMac;
     final wakeSharingSupported =
         state.snapshot.coreLoaded && !state.mobileViewer && wakeSharing != null;
@@ -334,9 +335,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.image,
               title: '保存远端桌面预览图',
-              subtitle: '在设备首页卡片展示最近一次断开时的屏幕缩略图',
-              value: local.saveRemotePreviews,
-              onChanged: (v) => ctrl.updateSettings({'save_remote_previews': v}),
+              subtitle: savePreviews == null
+                  ? '当前客户端不提供预览图保存设置。'
+                  : '在本机保存远程桌面的缩略图，供设备卡片显示。',
+              value: savePreviews,
+              onChanged: ctrl.setSaveRemotePreviews,
             ),
           ],
         ),
@@ -1004,7 +1007,7 @@ class _WinSwitchRow extends StatelessWidget {
   final String? subtitle;
   final String? linkLabel;
   final VoidCallback? onLinkTap;
-  final bool value;
+  final bool? value;
   final bool enabled;
   final ValueChanged<bool> onChanged;
 
@@ -1064,13 +1067,15 @@ class _WinSwitchRow extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(width: 12),
-          Text(
-            value ? '开' : '关',
-            style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
-          ),
-          const SizedBox(width: 10),
-          ShadSwitch(value: value, enabled: enabled, onChanged: onChanged),
+          if (value case final saved?) ...[
+            const SizedBox(width: 12),
+            Text(
+              saved ? '开' : '关',
+              style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+            ),
+            const SizedBox(width: 10),
+            ShadSwitch(value: saved, enabled: enabled, onChanged: onChanged),
+          ],
         ],
       ),
     );

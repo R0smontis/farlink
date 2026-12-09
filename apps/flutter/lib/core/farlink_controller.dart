@@ -94,6 +94,9 @@ class FarlinkAppState {
   String? get configuredReceiveDirectory => snapshot.coreLoaded && !mobileViewer
       ? snapshot.local.fileTransferSavePath
       : null;
+  bool? get configuredSaveRemotePreviews => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.savedRemotePreviews
+      : null;
   final int verifyModeIndex;
   final Set<String> favoriteDeviceIds;
   final Map<String, List<QuickLaunchItem>> quickLaunchByDevice;
@@ -957,6 +960,33 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     return updateSettings({'share_lan_wake_mac': enabled});
   }
+
+  bool setSaveRemotePreviews(bool enabled) {
+    if (state.configuredSaveRemotePreviews == null) return false;
+    _pullSnapshot(force: true);
+    final saved = state.configuredSaveRemotePreviews;
+    if (saved == null) return false;
+    if (saved == enabled) return true;
+
+    final rc = sendSaveRemotePreviewsRequest(enabled);
+    if (rc != 0) {
+      emitToast('无法保存预览图设置', isError: true);
+      return false;
+    }
+    // The native return code alone cannot prove support or persistence.
+    _pullSnapshot(force: true);
+    if (state.configuredSaveRemotePreviews != enabled) {
+      emitToast('桌面核心未确认保存预览图设置', isError: true);
+      return false;
+    }
+    emitToast('已保存预览图设置');
+    return true;
+  }
+
+  @protected
+  int? sendSaveRemotePreviewsRequest(bool enabled) => _ffi?.updateSettingsJson(
+    jsonEncode({'save_remote_previews': enabled}),
+  );
 
   Future<bool> updateSettings(Map<String, dynamic> patch) async {
     if (state.mobileViewer) {

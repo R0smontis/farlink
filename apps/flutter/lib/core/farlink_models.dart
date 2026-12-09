@@ -28,7 +28,7 @@ class LocalDeviceState {
     this.serverPort = 0,
     this.trustedDevicesOnly = false,
     this.allowRemoteAssist = false,
-    this.saveRemotePreviews = true,
+    bool? saveRemotePreviews,
     this.privacyOnConnect = false,
     this.fileTransferSavePath,
     this.lanAvailable = false,
@@ -39,7 +39,7 @@ class LocalDeviceState {
     this.shareLanWakeMac,
     this.fingerprint = '',
     this.captureSleepProtection = CaptureSleepProtection.unsupported,
-  });
+  }) : savedRemotePreviews = saveRemotePreviews;
 
   final String deviceId;
   final String password;
@@ -53,7 +53,9 @@ class LocalDeviceState {
   final int serverPort;
   final bool trustedDevicesOnly;
   final bool allowRemoteAssist;
-  final bool saveRemotePreviews;
+  // Keep the effective legacy default distinct from a reported preference.
+  final bool? savedRemotePreviews;
+  bool get saveRemotePreviews => savedRemotePreviews ?? true;
   final bool privacyOnConnect;
   // An empty path requests the native default. An absent field is unsupported.
   final String? fileTransferSavePath;
@@ -82,7 +84,10 @@ class LocalDeviceState {
       serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
       trustedDevicesOnly: j['trusted_devices_only'] as bool? ?? false,
       allowRemoteAssist: j['allow_remote_assist'] as bool? ?? false,
-      saveRemotePreviews: j['save_remote_previews'] as bool? ?? true,
+      saveRemotePreviews: switch (j['save_remote_previews']) {
+        final bool value => value,
+        _ => null,
+      },
       privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,
       fileTransferSavePath: receivePath is String ? receivePath : null,
       lanAvailable: j['lan_available'] as bool? ?? false,
