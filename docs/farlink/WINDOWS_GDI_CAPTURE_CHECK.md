@@ -59,3 +59,81 @@ phase, report failed attempts as well as elapsed times, and keep virtual
 and physical cases separate. If evaluating scratch churn specifically,
 also trace `CreateCompatibleDC` and `CreateDIBSection`; elapsed time
 and GDI handle snapshots cannot identify those calls by themselves.
+
+## Opt in to observe a live, manual resize
+
+On a spare Windows desktop and a known, already attached display, run:
+
+```powershell
+xmake r windows_gdi_capture_lifecycle_probe --run --watch-mode-change
+```
+
+Wait for `Watching Display1` and note its original resolution. In Windows
+Settings, manually change only that same primary display to a supported
+resolution with a different frame extent, then confirm it as usual. Do not
+rotate, unplug, replace, or create displays for this check. Prefer a
+physical test monitor. If comparing an existing virtual display, keep it
+attached throughout and run it as a separate case; never enable headless
+provisioning or change the mode on the display carrying your only remote
+access. When the probe exits, restore your original mode in Windows
+Settings if needed. The probe issues **no mode writes or restores**.
+
+Watch mode requires initial native/captured extents to agree, checks the
+same opaque native identity around mode reads, allows 45 seconds for a
+changed mode to be stable for at least 300 ms, then samples valid Display1
+frame metadata for two seconds. It rejects a second mode change or
+unavailable identity during the sample. It does not inspect pixels.
+
+- `mode_watch,old_size_sustained,old,new,old_frames,new_frames,other,invalid`
+  and exit 1 means old-size frames persist over at least one second in the
+  stable window, with no new-size frames.
+- `new_size_sustained` and exit 0 means the reverse. There must be correct
+  new-size frames spanning at least one second and no old-size frames.
+- Exit 2 means inconclusive: e.g. identity temporarily unavailable, no stable
+  resize, mode changes again, no frames, mixed sizes, invalid metadata or
+  too brief a sample. A raw resolution change that rounds to the same even
+  GDI capture size is also inconclusive.
+- The result describes the standalone GDI backend, not what the full host
+  does if it automatically replaces that backend on a topology change.
+
+## Count native mode calls on a recorded-preference reconnect
+
+Do this **separately** from the resize observer and any latency capture.
+Use the actual locally authorized Windows x64 Farlink host and a
+controller that supports recording a display resolution preference. A
+plain monitor-slot menu does not necessarily send such a preference.
+Make two single-reconnect trials with the same physical display identity:
+already at its preferred resolution, and at a different supported mode.
+Note when the reconnect starts and when native mode handling finishes.
+The host follows its normal resolution/restore flow; no debugger command
+changes a display setting.
+
+With the host's matching PDBs loaded in
+[WinDbg](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/getting-started-with-windbg),
+pause the host and set a
+[logging breakpoint](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/bp--bu--bm--set-breakpoint)
+on the wide native API. In a fresh debugger session with breakpoint 7
+unused:
+
+```text
+x user32!EnumDisplaySettingsW
+.logopen /t mode-enum-count.txt
+bu7 user32!EnumDisplaySettingsW ".echo FARLINK_MODE_ENUM; r edx; k 8; gc"
+g
+```
+
+If the API breakpoint does not resolve or matching caller symbols are
+unavailable, mark the result inconclusive. Break again after the scope has
+finished. Clear that breakpoint with `bc 7`, close the log with
+`.logclose`, and detach with `qd`. Keep only the run's relevant stack groups
+from recorded-preference handling, not unrelated capability polling,
+ordinary mode changes or disconnect restoration. For the Windows x64 ABI,
+`edx` is the mode index at API entry: `ffffffff` is the current-mode query;
+nonnegative indices are mode enumeration (including index zero and the
+final unsuccessful probe). The marker is one API call, not one mode or
+one full enumeration.
+
+Compare counts and stack groups across the two trials. A logging
+breakpoint can slow startup or change its readiness/timeout behavior, so
+do not use those runs for elapsed-time claims. Validate any observed
+timing impact with separate, uninstrumented runs.
