@@ -49,6 +49,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   bool _hideFullscreenBall = false;
   bool _swapCtrlCommand = false;
   final _localShortcutKeys = <PhysicalKeyboardKey>{};
+  int _pointerEpoch = 0;
 
   KeyEventResult _handleLocalShortcut(
     KeyEvent event,
@@ -262,6 +263,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
       farlinkControllerProvider.select((value) {
         final s = value.activeSession;
         return (
+          activeSessionId: value.activeSessionId,
           activeTextureId: value.activeTextureId,
           fullscreen: value.fullscreen,
           mobileViewer: value.mobileViewer,
@@ -296,21 +298,30 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     final tokens = FarlinkTokens.of(context);
     if (session == null) return const SizedBox.shrink();
     ref.listen(
-      farlinkControllerProvider.select(
-        (value) => value.activeSession?.isConnected,
-      ),
-      (_, connected) => _setClockRunning(connected == true),
-    );
-    ref.listen(
-      farlinkControllerProvider.select(
-        (value) => value.activeSession?.watchOnly,
-      ),
-      (_, watchOnly) {
-        if (watchOnly != true && _annotating) {
+      farlinkControllerProvider.select((value) {
+        final current = value.activeSession;
+        return (
+          selectedId: value.activeSessionId,
+          routedId: current?.remoteId,
+          connected: current?.isConnected,
+          watchOnly: current?.watchOnly,
+        );
+      }),
+      (previous, next) {
+        // Watch ownership, not texture or error metadata. Invalidate the
+        // surface immediately even if a reconnect reuses both IDs before paint.
+        _pointerEpoch++;
+        if (previous?.connected != next.connected) {
+          _setClockRunning(next.connected == true);
+        }
+        if (previous?.watchOnly != next.watchOnly &&
+            next.watchOnly != true &&
+            _annotating) {
           setState(() => _annotating = false);
         }
       },
     );
+    final pointerEpoch = _pointerEpoch;
 
     final showTopBar = !state.fullscreen || _hotZoneVisible || _pinToolbar;
     final macTitleBar =
@@ -415,14 +426,18 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       annotations: _annotations,
                       smallWindowMode: state.smallWindowMode,
                       mobileInsets: mobileInsets,
+                      pointerEpoch: pointerEpoch,
                       transformController: _transformCtrl,
                       onScaleChanged: (s) => setState(() => _zoomScale = s),
-                      onPointerEvent: (flag, nx, ny, wheel) => ctrl.sendMouse(
-                        actionFlag: flag,
-                        normX: nx,
-                        normY: ny,
-                        wheelY: wheel,
-                      ),
+                      onPointerEvent: (flag, nx, ny, wheel) {
+                        if (!mounted || pointerEpoch != _pointerEpoch) return;
+                        ctrl.sendMouse(
+                          actionFlag: flag,
+                          normX: nx,
+                          normY: ny,
+                          wheelY: wheel,
+                        );
+                      },
                       onReconnect: () async {
                         final active = ref
                             .read(farlinkControllerProvider)
@@ -638,6 +653,7 @@ class _VideoViewport extends StatelessWidget {
     required this.annotations,
     required this.smallWindowMode,
     required this.mobileInsets,
+    required this.pointerEpoch,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -657,6 +673,7 @@ class _VideoViewport extends StatelessWidget {
   final ViewAnnotations annotations;
   final bool smallWindowMode;
   final EdgeInsets? mobileInsets;
+  final int pointerEpoch;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
   final void Function(int flag, double nx, double ny, double wheel)
@@ -773,6 +790,7 @@ class _VideoViewport extends StatelessWidget {
                     ],
                   )
                 : _RemotePointerSurface(
+                    key: ValueKey(pointerEpoch),
                     textureId: textureId!,
                     size: fitted,
                     mobileLayout: insets == null
@@ -830,6 +848,7 @@ typedef _MobilePictureLayout = ({
 
 class _RemotePointerSurface extends StatefulWidget {
   const _RemotePointerSurface({
+    super.key,
     required this.textureId,
     required this.size,
     required this.mobileLayout,
