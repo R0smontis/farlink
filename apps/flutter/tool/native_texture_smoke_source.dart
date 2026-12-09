@@ -264,3 +264,34 @@ class SmokeBurst {
     return _returned ?? (throw StateError('Missing producer completion.'));
   }
 }
+
+/// Test-only gate for one *manual* OS minimization, separate from hiding a
+/// Texture widget. A restore before producer completion invalidates the run.
+class SmokeMinimizeGate {
+  final _minimized = Completer<void>();
+  final _restored = Completer<void>();
+  bool _started = false;
+
+  Future<void> get minimized => _minimized.future;
+  Future<void> get restored => _restored.future;
+
+  void observeMinimize() {
+    if (!_minimized.isCompleted) _minimized.complete();
+  }
+
+  void observeRestore() {
+    if (_minimized.isCompleted && !_restored.isCompleted) _restored.complete();
+  }
+
+  bool _isObservedMinimized(bool nativeMinimized) =>
+      nativeMinimized && _minimized.isCompleted && !_restored.isCompleted;
+
+  bool claimOneFrame(bool nativeMinimized) {
+    if (_started || !_isObservedMinimized(nativeMinimized)) return false;
+    _started = true;
+    return true;
+  }
+
+  bool confirmsReturnedFrame(bool nativeMinimized, int returned) =>
+      _started && returned == 1 && _isObservedMinimized(nativeMinimized);
+}

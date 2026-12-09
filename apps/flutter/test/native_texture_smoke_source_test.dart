@@ -205,4 +205,26 @@ void main() {
       }
     },
   );
+
+  test(
+    'manual minimize needs both native state and the event; restore is final',
+    () async {
+      final gate = SmokeMinimizeGate();
+      expect(gate.claimOneFrame(true), isFalse);
+      gate.observeRestore(); // Ignore initial focus/show before minimizing.
+      gate.observeMinimize();
+      await gate.minimized;
+      expect(gate.claimOneFrame(false), isFalse);
+      expect(gate.claimOneFrame(true), isTrue);
+      expect(gate.claimOneFrame(true), isFalse);
+      expect(gate.confirmsReturnedFrame(true, 2), isFalse);
+      expect(gate.confirmsReturnedFrame(false, 1), isFalse);
+      expect(gate.confirmsReturnedFrame(true, 1), isTrue);
+      gate.observeRestore();
+      await gate.restored;
+      gate.observeMinimize();
+      expect(gate.claimOneFrame(true), isFalse);
+      expect(gate.confirmsReturnedFrame(true, 1), isFalse);
+    },
+  );
 }

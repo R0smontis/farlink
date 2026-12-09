@@ -6,11 +6,17 @@ import 'package:farlink_app/core/native_bridge.dart';
 // Keep the alternate runner usable at the app's minimum Flutter version.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:window_manager/window_manager.dart';
 
 import 'native_texture_smoke_source.dart';
 
 void main() {
   runApp(const MaterialApp(home: _SmokeWindow()));
+}
+
+class _Inconclusive implements Exception {
+  const _Inconclusive(this.reason);
+  final String reason;
 }
 
 class _SmokeWindow extends StatefulWidget {
@@ -20,7 +26,7 @@ class _SmokeWindow extends StatefulWidget {
   State<_SmokeWindow> createState() => _SmokeWindowState();
 }
 
-class _SmokeWindowState extends State<_SmokeWindow> {
+class _SmokeWindowState extends State<_SmokeWindow> with WindowListener {
   static const _remote = 'farlink-texture-smoke';
   static const _deadline = Duration(seconds: 5);
   static const _churnFrames = 97;
@@ -43,6 +49,8 @@ class _SmokeWindowState extends State<_SmokeWindow> {
   bool _textureHidden = false;
   int _completedChurns = 0;
   int? _terminalFixture;
+  SmokeMinimizeGate? _minimizeGate;
+  bool _needsVisibleBaseline = false;
   String _status = 'Register to show the four-color fixture.';
 
   SmokeFrame get _frame => _frameAt(_stage, pattern: _terminalFixture);
@@ -58,6 +66,9 @@ class _SmokeWindowState extends State<_SmokeWindow> {
     setState(() => _busy = true);
     try {
       await action();
+    } on _Inconclusive catch (error) {
+      _status = 'INCONCLUSIVE: ${error.reason}';
+      debugPrint('native texture smoke: $_status');
     } catch (error, stack) {
       _status = 'FAIL: $error';
       debugPrint('native texture smoke: $error\n$stack');
@@ -98,6 +109,7 @@ class _SmokeWindowState extends State<_SmokeWindow> {
     final target = _target;
     if (target == null) throw StateError('No video callback installed.');
     sendSmokeFrame(target, _remote, _frame, _stage + 1);
+    _needsVisibleBaseline = false;
     _status = 'Submitted frame; compare the texture to the reference.';
   }
 
@@ -145,6 +157,112 @@ class _SmokeWindowState extends State<_SmokeWindow> {
           'was hidden. Verify the last frame after restoring (no new submit).';
     } finally {
       if (mounted) setState(() => _textureHidden = false);
+    }
+  }
+
+  @override
+  void onWindowMinimize() => _minimizeGate?.observeMinimize();
+
+  @override
+  void onWindowRestore() => _minimizeGate?.observeRestore();
+
+  Future<void> _manualMinimizeTail() async {
+    if (_needsVisibleBaseline) {
+      throw const _Inconclusive(
+        'Reset with Resize + change colors and verify the visible reference '
+        'before arming again.',
+      );
+    }
+    final target = _target;
+    if (target == null) throw StateError('No video callback installed.');
+    Future<bool> nativeMinimized() async {
+      try {
+        return await windowManager.isMinimized().timeout(_deadline);
+      } catch (_) {
+        throw const _Inconclusive(
+          'Window manager cannot confirm native state.',
+        );
+      }
+    }
+
+    try {
+      await windowManager.ensureInitialized().timeout(_deadline);
+    } catch (_) {
+      throw const _Inconclusive('Native window-manager plugin unavailable.');
+    }
+    if (await nativeMinimized()) {
+      throw const _Inconclusive('Restore the window before arming the test.');
+    }
+    if (!mounted) return;
+    final gate = SmokeMinimizeGate();
+    _minimizeGate = gate;
+    windowManager.addListener(this);
+    final terminal = _terminalFixture == smokeTerminalPattern
+        ? smokeAlternateTerminalPattern
+        : smokeTerminalPattern;
+    final next = _frameAt(_stage + 1, pattern: terminal);
+    setState(() {
+      _status =
+          'Minimize this window manually. Restore only after the console '
+          'says “one callback returned”.';
+    });
+    try {
+      await gate.minimized.timeout(
+        const Duration(seconds: 45),
+        onTimeout: () => throw const _Inconclusive('No native minimize event.'),
+      );
+      if (!gate.claimOneFrame(await nativeMinimized())) {
+        throw const _Inconclusive('Native minimize was not held before send.');
+      }
+      // A failed attempt may still have changed the native texture. Do not
+      // let its same-colored frame masquerade as the next attempt's result.
+      _needsVisibleBaseline = true;
+      final exited = SmokeBurst.startChurn(target, _remote, [
+        next,
+      ]).then((burst) => burst.finish());
+      final int returned;
+      try {
+        returned = await exited.timeout(_deadline);
+      } on TimeoutException {
+        const message =
+            'The producer did not exit in time. Restore the window; '
+            'this attempt is inconclusive and controls stay disabled until '
+            'the old producer exits. Close the smoke app if it is stuck.';
+        debugPrint('native texture smoke: $message');
+        if (mounted) setState(() => _status = message);
+        // Don't free the callback or enable another attempt while its isolate
+        // may still be inside native code. Timeout is not cancellation.
+        try {
+          await exited;
+        } catch (_) {
+          // The attempt is already invalid; it is now safe to offer a retry.
+        }
+        throw const _Inconclusive('Timed out waiting for the producer.');
+      }
+      // Query the OS immediately after the isolate reported exit. The restore
+      // event also invalidates an observed restore/re-minimize in between.
+      if (!gate.confirmsReturnedFrame(await nativeMinimized(), returned)) {
+        throw const _Inconclusive(
+          'Expected one callback returned within one observed minimize.',
+        );
+      }
+      _stage++;
+      _terminalFixture = terminal;
+      debugPrint(
+        'native texture smoke: one callback returned while minimized. '
+        'Restore now; no extra frame will be sent.',
+      );
+      // No Flutter endOfFrame wait during minimize: that could be suspended.
+      await gate.restored.timeout(
+        const Duration(seconds: 60),
+        onTimeout: () => throw const _Inconclusive('No native restore event.'),
+      );
+      _status =
+          'Restored with no new producer frame. Compare the final '
+          'color order to the reference.';
+    } finally {
+      _minimizeGate = null;
+      windowManager.removeListener(this);
     }
   }
 
@@ -228,6 +346,10 @@ class _SmokeWindowState extends State<_SmokeWindow> {
               OutlinedButton(
                 onPressed: canSend ? () => _run(_hiddenChurn) : null,
                 child: const Text('Hide texture + rapid resize burst'),
+              ),
+              OutlinedButton(
+                onPressed: canSend ? () => _run(_manualMinimizeTail) : null,
+                child: const Text('Arm one frame while minimized'),
               ),
               OutlinedButton(
                 onPressed: canUnregister
