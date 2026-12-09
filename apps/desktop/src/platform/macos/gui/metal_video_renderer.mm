@@ -1206,43 +1206,6 @@ bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
 // app runs instead of a copy.
 }  // namespace
 
-MetalPendingSelection SelectMetalPendingFrame(
-    const MetalPendingFrameCandidate* candidates, size_t count,
-    double drawable_wait_ms, bool prebound_drawable) {
-  // Tightly paired decode bursts (e.g. two 60 fps frames arriving within a few
-  // milliseconds while the drawable pool is idle) present in order so neither
-  // frame is dropped needlessly. When the compositor already backpressured
-  // nextDrawable (>= 2 ms), when presenting on a VBlank-paced prebound
-  // drawable, or when the older frame has already waited past 5 ms (below one
-  // 120 Hz interval), jump straight to the newest frame and drop the stale one
-  // so 120 fps streams cannot phase-lock one full frame behind.
-  constexpr double kMaxPendingAgeMs = 5.0;
-  constexpr double kBackpressureDrawableWaitMs = 2.0;
-  MetalPendingSelection result;
-  if (!candidates || count == 0) return result;
-  size_t oldest = 0;
-  size_t newest = 0;
-  for (size_t i = 1; i < count; ++i) {
-    if (candidates[i].sequence < candidates[oldest].sequence) oldest = i;
-    if (candidates[i].sequence > candidates[newest].sequence) newest = i;
-  }
-  if (oldest == newest) {
-    result.selected_slot = candidates[oldest].slot_index;
-    return result;
-  }
-  const bool prefer_newest =
-      prebound_drawable ||
-      drawable_wait_ms >= kBackpressureDrawableWaitMs ||
-      candidates[oldest].age_ms > kMaxPendingAgeMs;
-  if (prefer_newest) {
-    result.selected_slot = candidates[newest].slot_index;
-    result.replaced_slot = candidates[oldest].slot_index;
-  } else {
-    result.selected_slot = candidates[oldest].slot_index;
-  }
-  return result;
-}
-
 struct MacMetalVideoRenderer::Impl {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> command_queue = nil;
@@ -1640,7 +1603,7 @@ struct MacMetalVideoRenderer::Impl {
       const std::shared_ptr<AsyncRenderState>& state,
       const std::string& remote_id, double raster_width, double raster_height,
       bool allow_cached_frame, id<CAMetalDrawable> prebound_drawable,
-      double prebound_wait_ms);
+      double prebound_wait_ms, bool* has_remaining_pending = nullptr);
 
   // Dispatches one coalesced presentation onto the render queue. Safe from
   // any thread. The block captures the immutable async state, never Impl, so
@@ -1690,9 +1653,15 @@ struct MacMetalVideoRenderer::Impl {
           const double height =
               state->raster_height.load(std::memory_order_acquire);
           if (width > 0 && height > 0) {
-            const auto outcome =
-                RenderFrameCore(state, stream_id, width, height, true, nil, 0);
+            bool has_remaining_pending = false;
+            const auto outcome = RenderFrameCore(
+                state, stream_id, width, height, true, nil, 0,
+                &has_remaining_pending);
+            // A later submission always queues a pass (or coalesces with one):
+            // render_queued was cleared above, before the slot was picked.
+            // Only drain a second frame here if it survived that selection.
             if (outcome.result == RenderResult::rendered &&
+                has_remaining_pending &&
                 !state->render_queued.load(std::memory_order_acquire) &&
                 !state->transitioning.load(std::memory_order_acquire)) {
               RenderFrameCore(state, stream_id, width, height, false, nil, 0);
@@ -2447,7 +2416,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
     const std::shared_ptr<AsyncRenderState>& state,
     const std::string& remote_id, double raster_width, double raster_height,
     bool allow_cached_frame, id<CAMetalDrawable> prebound_drawable,
-    double prebound_wait_ms) {
+    double prebound_wait_ms, bool* has_remaining_pending) {
   using RenderResult = MacMetalVideoRenderer::RenderResult;
   using RenderOutcome = MacMetalVideoRenderer::RenderOutcome;
   if (raster_width <= 0 || raster_height <= 0 || state->metal_layer == nil) {
@@ -2464,6 +2433,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
     bool matching_frame_in_flight = false;
     uint64_t content_generation = 0;
     bool redraw_cached_frame = false;
+    bool pending_after_selection = false;
     // Absorb tightly paired decode completions when the drawable pool is idle,
     // without phase-locking one frame behind under 120 Hz/compositor
     // backpressure or VBlank-paced prebound presentation.
@@ -2476,20 +2446,22 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
       slot_index = kFrameSlotCount;
       sequence = 0;
       matching_frame_in_flight = false;
-      const auto now = VideoLatencyFrame::Clock::now();
       for (size_t index = 0; index < frames.slots.size(); ++index) {
         const auto& slot = frames.slots[index];
         matching_frame_in_flight |= slot.valid &&
             slot.use == SlotUse::in_flight && slot.remote_id == remote_id;
         if (!slot.valid || slot.use != SlotUse::pending ||
             slot.remote_id != remote_id) continue;
-        const double age_ms = std::chrono::duration<double, std::milli>(
-            now - slot.queued_at).count();
-        candidates[candidate_count++] = {index, slot.sequence, age_ms};
+        candidates[candidate_count++] = {index, slot.sequence, 0.0};
       }
       const auto selection = SelectMetalPendingFrame(
           candidates.data(), candidate_count, observed_drawable_wait_ms,
-          has_prebound_drawable);
+          has_prebound_drawable, [&](const MetalPendingFrameCandidate& oldest) {
+            return std::chrono::duration<double, std::milli>(
+                VideoLatencyFrame::Clock::now() -
+                frames.slots[oldest.slot_index].queued_at).count();
+          });
+      pending_after_selection = selection.has_remaining_pending;
       if (selection.selected_slot != MetalPendingSelection::kNoSlot) {
         slot_index = selection.selected_slot;
         sequence = frames.slots[slot_index].sequence;
@@ -2787,6 +2759,9 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::Impl::RenderFrameCor
       ++state->outcome_count;
     }
     state->native_surface_needs_redraw->store(false, std::memory_order_release);
+    if (has_remaining_pending) {
+      *has_remaining_pending = pending_after_selection;
+    }
     return {RenderResult::rendered, source_width, source_height, sequence};
   }
 }

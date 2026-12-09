@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cwctype>
 #include <string>
@@ -113,6 +114,23 @@ inline bool ChooseVirtualDisplayMode(
     return true;
   }
   return false;
+}
+
+// The active 32-bpp mode already proves that the exact raster is usable.
+// Avoid enumerating the mode list when no mode change is needed. Other
+// cases still use the same driver-supported exact/fit/smallest selection.
+template <typename EnumerateSupported>
+inline bool ResolveVirtualDisplayModeForApply(
+    VirtualDisplayMode requested, VirtualDisplayMode current,
+    uint32_t current_bits_per_pixel, EnumerateSupported enumerate_supported,
+    VirtualDisplayMode* chosen) {
+  if (chosen == nullptr) return false;
+  if (current_bits_per_pixel == 32 && current.width > 0 &&
+      current.height > 0 && current == requested) {
+    *chosen = current;
+    return true;
+  }
+  return ChooseVirtualDisplayMode(enumerate_supported(), requested, chosen);
 }
 
 // "virtual-display-plug:1920x1080"

@@ -9,28 +9,10 @@
 #include <string_view>
 #include <vector>
 
+#include "platform/macos/gui/metal_pending_frame_policy.h"
 #include "platform/video_renderer.h"
 
 namespace crossdesk {
-
-// Pending-frame selection policy for MacMetalVideoRenderer. Exposed as a pure
-// helper so unit tests can exercise backpressure, age expiry, and burst
-// absorption deterministically without a live CAMetalLayer.
-struct MetalPendingFrameCandidate {
-  size_t slot_index = 0;
-  uint64_t sequence = 0;
-  double age_ms = 0.0;
-};
-
-struct MetalPendingSelection {
-  static constexpr size_t kNoSlot = static_cast<size_t>(-1);
-  size_t selected_slot = kNoSlot;
-  size_t replaced_slot = kNoSlot;
-};
-
-MetalPendingSelection SelectMetalPendingFrame(
-    const MetalPendingFrameCandidate* candidates, size_t count,
-    double drawable_wait_ms, bool prebound_drawable);
 
 // macOS video compositor used by CrossDesk only. VideoToolbox CVPixelBuffers
 // are sampled directly through CVMetalTextureCache; packed CPU NV12 remains a

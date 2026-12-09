@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "display_readiness_poll.h"
 #include "rd_log.h"
 #include "../screen_capturer/display_presence.h"
 
@@ -560,8 +561,10 @@ bool PlugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                             kInstallerCommandTimeoutMs, error)) {
     return false;
   }
-  if (!WaitUntil(timeout_ms,
-                 [before] { return CountUsbmmiddMonitors() > before; })) {
+  if (!WaitForDisplayReadiness(
+          timeout_ms, [before] { return CountUsbmmiddMonitors() > before; },
+          [] { return false; }, [] { return GetTickCount64(); },
+          [](uint32_t delay_ms) { Sleep(delay_ms); })) {
     SetError(error, "usbmmidd_monitor_not_attached");
     return false;
   }
@@ -604,19 +607,22 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
     SetError(error, "physical_display_present");
     return false;
   }
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  const bool have_current = EnumDisplaySettingsExW(
+      device.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) != FALSE;
+  const VirtualDisplayMode current_mode = have_current
+      ? VirtualDisplayMode{static_cast<int>(current.dmPelsWidth),
+                           static_cast<int>(current.dmPelsHeight)}
+      : VirtualDisplayMode{};
   VirtualDisplayMode chosen;
-  if (!ChooseVirtualDisplayMode(EnumerateModes(device), requested, &chosen)) {
+  if (!ResolveVirtualDisplayModeForApply(
+          requested, current_mode, have_current ? current.dmBitsPerPel : 0,
+          [&device] { return EnumerateModes(device); }, &chosen)) {
     SetError(error, "usbmmidd_no_display_modes");
     return false;
   }
-  DEVMODEW current{};
-  current.dmSize = sizeof(current);
-  if (EnumDisplaySettingsExW(device.c_str(), ENUM_CURRENT_SETTINGS, &current,
-                             0) &&
-      static_cast<int>(current.dmPelsWidth) == chosen.width &&
-      static_cast<int>(current.dmPelsHeight) == chosen.height) {
-    return true;
-  }
+  if (have_current && current_mode == chosen) return true;
   DEVMODEW mode{};
   mode.dmSize = sizeof(mode);
   mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;

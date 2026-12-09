@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "display_presence.h"
+#include "display_readiness_poll.h"
 #include "named_pipe_deadline.h"
 #include "rd_log.h"
 #include "session_helper_shared.h"
@@ -127,15 +128,14 @@ bool WaitForHelperJob(const std::wstring& pipe, DWORD timeout_ms,
 
 bool WaitForDisplayPresence(DWORD timeout_ms,
                             const std::function<bool()>& cancelled) {
-  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-  while (true) {
-    if (ClassifyDisplayPresence(ProbeDisplayPresence()) ==
-        DisplayPresence::present) {
-      return true;
-    }
-    if (cancelled() || GetTickCount64() >= deadline) return false;
-    Sleep(kHelperPollIntervalMs);
-  }
+  return WaitForDisplayReadiness(
+      timeout_ms,
+      [] {
+        return ClassifyDisplayPresence(ProbeDisplayPresence()) ==
+            DisplayPresence::present;
+      },
+      cancelled, [] { return GetTickCount64(); },
+      [](uint32_t delay_ms) { Sleep(delay_ms); });
 }
 
 }  // namespace

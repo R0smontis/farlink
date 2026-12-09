@@ -409,6 +409,12 @@ function setup_targets()
             "apps/desktop/src/log")
         add_files("apps/desktop/tests/session_teardown_ordering_test.cpp",
             "apps/desktop/src/gui/rendering/video_latency.cpp")
+    target("metal_pending_frame_policy_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/metal_pending_frame_policy_test.cpp")
+
     target("captured_mouse_queue_tsan_stress")
         set_kind("binary")
         set_default(false)
