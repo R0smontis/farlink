@@ -18,6 +18,15 @@ enum FarlinkThemeMode { system, light, dark }
 
 enum SessionToolIntent { files, ports, privacy }
 
+enum ReceiveDirectoryResult {
+  saved,
+  unavailable,
+  changed,
+  invalidDirectory,
+  rejected,
+  unconfirmed,
+}
+
 final sessionToolIntentProvider = StateProvider<SessionToolIntent?>(
   (ref) => null,
 );
@@ -82,6 +91,9 @@ class FarlinkAppState {
   bool get allowRemoteAssist => snapshot.local.allowRemoteAssist;
   bool get mobileViewer =>
       snapshot.local.platform == 'android' || snapshot.local.platform == 'ios';
+  String? get configuredReceiveDirectory => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.fileTransferSavePath
+      : null;
   final int verifyModeIndex;
   final Set<String> favoriteDeviceIds;
   final Map<String, List<QuickLaunchItem>> quickLaunchByDevice;
@@ -975,6 +987,35 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     emitToast('设置已保存');
     return true;
   }
+
+  ReceiveDirectoryResult saveReceiveDirectory(
+    String path, {
+    required String expected,
+  }) {
+    if (state.configuredReceiveDirectory == null) {
+      return ReceiveDirectoryResult.unavailable;
+    }
+    _pullSnapshot(force: true);
+    final current = state.configuredReceiveDirectory;
+    if (current == null) return ReceiveDirectoryResult.unavailable;
+    if (current != expected) return ReceiveDirectoryResult.changed;
+    if (current == path) return ReceiveDirectoryResult.saved;
+
+    final rc = sendReceiveDirectoryRequest(path);
+    if (rc == null) return ReceiveDirectoryResult.unavailable;
+    if (rc == -2) return ReceiveDirectoryResult.invalidDirectory;
+    if (rc != 0) return ReceiveDirectoryResult.rejected;
+    // Do not use updateSettings' generic success toast: older ABIs can return 0
+    // for an unrecognized field. Show success only after the core reports it.
+    _pullSnapshot(force: true);
+    return state.configuredReceiveDirectory == path
+        ? ReceiveDirectoryResult.saved
+        : ReceiveDirectoryResult.unconfirmed;
+  }
+
+  @protected
+  int? sendReceiveDirectoryRequest(String path) =>
+      _ffi?.updateSettingsJson(jsonEncode({'file_transfer_save_path': path}));
 
   // --- Session Control Center operations ---
 

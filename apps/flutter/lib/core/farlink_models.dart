@@ -16,7 +16,7 @@ class LocalDeviceState {
     this.allowRemoteAssist = false,
     this.saveRemotePreviews = true,
     this.privacyOnConnect = false,
-    this.fileTransferSavePath = '',
+    this.fileTransferSavePath,
     this.lanAvailable = false,
     this.lanListening = false,
     this.lanAddress = '',
@@ -40,7 +40,8 @@ class LocalDeviceState {
   final bool allowRemoteAssist;
   final bool saveRemotePreviews;
   final bool privacyOnConnect;
-  final String fileTransferSavePath;
+  // An empty path requests the native default. An absent field is unsupported.
+  final String? fileTransferSavePath;
   final bool lanAvailable;
   final bool lanListening;
   final String lanAddress;
@@ -51,6 +52,7 @@ class LocalDeviceState {
   final String fingerprint;
 
   factory LocalDeviceState.fromJson(Map<String, dynamic> j) {
+    final receivePath = j['file_transfer_save_path'];
     return LocalDeviceState(
       deviceId: j['device_id'] as String? ?? '',
       password: j['password'] as String? ?? '',
@@ -66,7 +68,7 @@ class LocalDeviceState {
       allowRemoteAssist: j['allow_remote_assist'] as bool? ?? false,
       saveRemotePreviews: j['save_remote_previews'] as bool? ?? true,
       privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,
-      fileTransferSavePath: j['file_transfer_save_path'] as String? ?? '',
+      fileTransferSavePath: receivePath is String ? receivePath : null,
       lanAvailable: j['lan_available'] as bool? ?? false,
       lanListening: j['lan_listening'] as bool? ?? false,
       lanAddress: j['lan_address'] as String? ?? '',

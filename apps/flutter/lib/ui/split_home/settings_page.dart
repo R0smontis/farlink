@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -8,6 +6,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/signaling_binding_dialog.dart';
+import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
 /// `14-win-settings-security.png` + `04-settings-keyboard.png` / `05-settings-network.png`).
@@ -27,7 +26,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _autoUpdate = true;
   bool _dragFloatWindow = true;
   bool _clipboardAssistDetect = true;
-  bool _editingReceivePath = false;
 
   // Security tab local UI-stub states (backend pending)
   bool _allowSameAccount = true;
@@ -46,7 +44,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   // Existing Farlink-backed states
   late final TextEditingController _hostCtrl;
   late final TextEditingController _portCtrl;
-  late final TextEditingController _receivePathCtrl;
   late bool _selfHosted;
   late final ScrollController _scrollCtrl = ScrollController();
   String? _error;
@@ -57,7 +54,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final local = ref.read(farlinkControllerProvider).snapshot.local;
     _hostCtrl = TextEditingController(text: local.serverHost);
     _portCtrl = TextEditingController(text: '${local.serverPort}');
-    _receivePathCtrl = TextEditingController(text: local.fileTransferSavePath);
     _selfHosted = local.selfHosted;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted &&
@@ -77,7 +73,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _proxyPortCtrl.dispose();
     _hostCtrl.dispose();
     _portCtrl.dispose();
-    _receivePathCtrl.dispose();
     super.dispose();
   }
 
@@ -90,37 +85,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       await ctrl.setShareLanWakeMac(enabled);
     } finally {
       if (mounted) setState(() => _wakeSharingSaving = false);
-    }
-  }
-
-  Future<void> _openReceiveDirectory(FarlinkController ctrl) async {
-    final path = _receivePathCtrl.text.trim();
-    if (path.isEmpty || !await Directory(path).exists()) {
-      ctrl.emitToast('接收目录不存在或未设置', isError: true);
-      return;
-    }
-    final (program, args) = Platform.isWindows
-        ? ('explorer.exe', [path])
-        : Platform.isMacOS
-        ? ('open', [path])
-        : ('xdg-open', [path]);
-    try {
-      await Process.start(program, args, mode: ProcessStartMode.detached);
-    } on ProcessException {
-      ctrl.emitToast('无法打开接收目录', isError: true);
-    }
-  }
-
-  Future<void> _saveReceivePath(FarlinkController ctrl) async {
-    final path = _receivePathCtrl.text.trim();
-    if (path.isNotEmpty && !await Directory(path).exists()) {
-      setState(() => _error = '接收目录不存在');
-      return;
-    }
-    setState(() => _error = null);
-    final ok = await ctrl.updateSettings({'file_transfer_save_path': path});
-    if (ok && mounted) {
-      setState(() => _editingReceivePath = false);
     }
   }
 
@@ -282,9 +246,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final wakeSharing = local.shareLanWakeMac;
     final wakeSharingSupported =
         state.snapshot.coreLoaded && !state.mobileViewer && wakeSharing != null;
-    final currentPath = _receivePathCtrl.text.trim().isNotEmpty
-        ? _receivePathCtrl.text.trim()
-        : '默认下载目录';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -384,100 +345,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         const SizedBox(height: 10),
         _WinCard(
           isDark: isDark,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        LucideIcons.folderDown,
-                        size: 18,
-                        color: tokens.textPrimary,
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '传输文件存储路径',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
-                                color: tokens.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              currentPath,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: tokens.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ShadButton.ghost(
-                        size: ShadButtonSize.sm,
-                        width: 30,
-                        height: 30,
-                        padding: EdgeInsets.zero,
-                        onPressed: () => setState(
-                          () => _editingReceivePath = !_editingReceivePath,
-                        ),
-                        child: Icon(
-                          LucideIcons.pencil,
-                          size: 15,
-                          color: tokens.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      ShadButton.ghost(
-                        size: ShadButtonSize.sm,
-                        width: 30,
-                        height: 30,
-                        padding: EdgeInsets.zero,
-                        onPressed: () => _openReceiveDirectory(ctrl),
-                        child: Icon(
-                          LucideIcons.folder,
-                          size: 15,
-                          color: tokens.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (_editingReceivePath) ...[
-                    const SizedBox(height: 10),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 32),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: ShadInput(
-                              controller: _receivePathCtrl,
-                              placeholder: const Text('输入接收文件目录路径'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          ShadButton(
-                            size: ShadButtonSize.sm,
-                            onPressed: () => _saveReceivePath(ctrl),
-                            child: const Text('保存路径'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
+          children: const [ReceiveDirectorySetting()],
         ),
       ],
     );
