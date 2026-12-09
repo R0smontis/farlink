@@ -26,6 +26,9 @@ class StatusDetailPopover extends ConsumerWidget {
     final tokens = FarlinkTokens.of(context);
     final local = state.snapshot.local;
     final perms = state.snapshot.permissions;
+    final lanListening = state.snapshot.coreLoaded && !state.mobileViewer
+        ? local.reportedLanListening
+        : null;
 
     return Container(
       width: 328,
@@ -85,11 +88,15 @@ class StatusDetailPopover extends ConsumerWidget {
           ),
           _StatusInfoRow(
             icon: LucideIcons.network,
-            label: '局域网直连',
-            value: local.lanListening
-                ? '${local.lanAddress}:${local.lanPort}'
-                : '未监听',
-            valueColor: local.lanListening ? tokens.onlineGreen : tokens.textMuted,
+            label: '局域网监听',
+            value: switch (lanListening) {
+              true => '监听中',
+              false => '未监听',
+              null => '未报告',
+            },
+            valueColor: lanListening == true
+                ? tokens.onlineGreen
+                : tokens.textMuted,
           ),
           if (perms.platform == 'macos') ...[
             _StatusInfoRow(

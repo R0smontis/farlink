@@ -32,14 +32,15 @@ class LocalDeviceState {
     this.privacyOnConnect = false,
     this.fileTransferSavePath,
     this.lanAvailable = false,
-    this.lanListening = false,
+    bool? lanListening,
     this.lanAddress = '',
     this.lanPort = 52888,
     this.lanPassword = '',
     this.shareLanWakeMac,
     this.fingerprint = '',
     this.captureSleepProtection = CaptureSleepProtection.unsupported,
-  }) : savedRemotePreviews = saveRemotePreviews;
+  }) : savedRemotePreviews = saveRemotePreviews,
+       reportedLanListening = lanListening;
 
   final String deviceId;
   final String password;
@@ -60,7 +61,9 @@ class LocalDeviceState {
   // An empty path requests the native default. An absent field is unsupported.
   final String? fileTransferSavePath;
   final bool lanAvailable;
-  final bool lanListening;
+  // Only the listener state is observed; legacy address/port are settings.
+  final bool? reportedLanListening;
+  bool get lanListening => reportedLanListening ?? false;
   final String lanAddress;
   final int lanPort;
   final String lanPassword;
@@ -91,7 +94,10 @@ class LocalDeviceState {
       privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,
       fileTransferSavePath: receivePath is String ? receivePath : null,
       lanAvailable: j['lan_available'] as bool? ?? false,
-      lanListening: j['lan_listening'] as bool? ?? false,
+      lanListening: switch (j['lan_listening']) {
+        final bool value => value,
+        _ => null,
+      },
       lanAddress: j['lan_address'] as String? ?? '',
       lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
       lanPassword: j['lan_password'] as String? ?? '',
