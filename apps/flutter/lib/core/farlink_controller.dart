@@ -886,16 +886,25 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void removeTrustedDevice(String publicKey) {
-    _ffi?.removeTrustedDevice(publicKey);
-    emitToast('已撤销信任设备');
+    final rc = sendLocalTrustRemoval(publicKey);
+    // The local record can change before shared publication fails. Let the
+    // snapshot display the authoritative list even when the result is unclear.
     _pullSnapshot(force: true);
+    emitToast(rc == 0 ? '已移除本机信任记录' : '未能确认是否已移除本机信任记录', isError: rc != 0);
   }
 
+  @protected
+  int? sendLocalTrustRemoval(String publicKey) =>
+      _ffi?.removeTrustedDevice(publicKey);
+
   void setTrustedOnly(bool enabled) {
-    _ffi?.setTrustedOnly(enabled);
-    emitToast(enabled ? '已开启仅允许受信任设备' : '已关闭受信任设备限制');
+    final rc = saveTrustedOnlyPreference(enabled);
     _pullSnapshot(force: true);
+    emitToast(rc == 0 ? '已保存本机受信任设备设置' : '未能保存本机受信任设备设置', isError: rc != 0);
   }
+
+  @protected
+  int? saveTrustedOnlyPreference(bool enabled) => _ffi?.setTrustedOnly(enabled);
 
   void openPermissionSettings(int kind) {
     _ffi?.openPermissionSettings(kind);

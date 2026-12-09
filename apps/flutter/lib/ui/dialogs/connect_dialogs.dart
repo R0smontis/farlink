@@ -61,7 +61,7 @@ class _ConnectPasswordDialogState extends State<ConnectPasswordDialog> {
               controller: _pwCtrl,
               autofocus: true,
               obscureText: _obscure,
-              placeholder: const Text('输入访问密码（受信任设备可留空）'),
+              placeholder: const Text('输入访问密码'),
               trailing: ShadButton.ghost(
                 size: ShadButtonSize.sm,
                 width: 26,
