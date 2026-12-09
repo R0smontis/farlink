@@ -1,0 +1,251 @@
+// Run with: flutter run -d windows|macos -t tool/native_texture_smoke.dart
+import 'dart:async';
+import 'dart:io';
+
+import 'package:farlink_app/core/native_bridge.dart';
+// Keep the alternate runner usable at the app's minimum Flutter version.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+
+import 'native_texture_smoke_source.dart';
+
+void main() {
+  runApp(const MaterialApp(home: _SmokeWindow()));
+}
+
+class _SmokeWindow extends StatefulWidget {
+  const _SmokeWindow();
+
+  @override
+  State<_SmokeWindow> createState() => _SmokeWindowState();
+}
+
+class _SmokeWindowState extends State<_SmokeWindow> {
+  static const _remote = 'farlink-texture-smoke';
+  static const _deadline = Duration(seconds: 5);
+  static const _sizes = [(128, 72), (74, 134), (134, 74)];
+  static const _colors = [
+    Color(0xffdc2b37),
+    Color(0xff35b255),
+    Color(0xff2f5de4),
+    Color(0xfff8f8f8),
+  ];
+  final _supported = Platform.isWindows || Platform.isMacOS;
+  SmokeTextureSource? _source;
+  (int, int)? _target;
+  int? _textureId;
+  int? _retiredTextureId;
+  int _stage = 0;
+  int _registrations = 0;
+  int _races = 0;
+  bool _busy = false;
+  String _status = 'Register to show the four-color fixture.';
+
+  SmokeFrame get _frame => (
+    width: _sizes[_stage % _sizes.length].$1,
+    height: _sizes[_stage % _sizes.length].$2,
+    colorShift: _stage % 4,
+  );
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } catch (error, stack) {
+      _status = 'FAIL: $error';
+      debugPrint('native texture smoke: $error\n$stack');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _register() async {
+    final source = SmokeTextureSource();
+    _source = source;
+    final id = await FarlinkNativeBridge.registerVideoTexture(
+      remoteId: _remote,
+      coreHandleAddress: source.coreAddress,
+      videoCallbackSetterAddress: source.setterAddress,
+    ).timeout(_deadline);
+    if (id == null || id < 0) {
+      source.close();
+      _source = null;
+      throw StateError('Native texture registration returned $id.');
+    }
+    if (mounted) {
+      setState(() {
+        // A new source should not look like the previous registration.
+        if (_registrations > 0) _stage++;
+        _textureId = id;
+        _retiredTextureId = null;
+      });
+    }
+    _target = await source.attached.timeout(_deadline);
+    _registrations++;
+    await WidgetsBinding.instance.endOfFrame.timeout(_deadline);
+    _submit();
+  }
+
+  void _submit() {
+    final target = _target;
+    if (target == null) throw StateError('No video callback installed.');
+    sendSmokeFrame(target, _remote, _frame, _stage + 1);
+    _status = 'Submitted frame; compare the texture to the reference.';
+  }
+
+  Future<void> _resize() async {
+    setState(() => _stage++);
+    await WidgetsBinding.instance.endOfFrame.timeout(_deadline);
+    _submit();
+  }
+
+  Future<void> _unregister({required bool race}) async {
+    final source = _source;
+    if (source == null) return;
+    final target = _target;
+    SmokeBurst? burst;
+    try {
+      if (race && target != null) {
+        burst = await SmokeBurst.start(target, _remote, _frame);
+        await burst.firstFrame();
+      }
+      await FarlinkNativeBridge.unregisterVideoTexture(
+        _remote,
+      ).timeout(_deadline);
+      if (Platform.isWindows) await source.detached.timeout(_deadline);
+      if (mounted) {
+        setState(() {
+          // Keep the deregistered Texture mounted: an unknown registry ID
+          // should become blank even when late callbacks arrive.
+          _retiredTextureId = _textureId;
+          _textureId = null;
+        });
+      }
+      _target = null;
+      if (race && target != null) {
+        // One callback guaranteed to arrive after removal, plus any remaining
+        // finite background calls. Re-register only after the old burst exits.
+        sendSmokeFrame(target, _remote, _frame, 999);
+      }
+    } finally {
+      await burst?.finish();
+    }
+    source.close();
+    _source = null;
+    if (race) _races++;
+    _status = race
+        ? 'Unregistered during producer activity; late callback returned.'
+        : 'Unregistered; register again to check recovery.';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (:width, :height, :colorShift) = _frame;
+    final canRegister = _supported && !_busy && _source == null;
+    final canSend = _supported && !_busy && _target != null;
+    final canUnregister = _supported && !_busy && _source != null;
+    final previewId = _textureId ?? _retiredTextureId;
+    Widget preview(Widget child) => SizedBox(
+      width: 210,
+      height: 180,
+      child: Center(
+        child: AspectRatio(aspectRatio: width / height, child: child),
+      ),
+    );
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Farlink native texture smoke')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Text(_supported ? _status : 'This test requires Windows or macOS.'),
+          Text(
+            'Texture: ${_textureId ?? "none"}  •  Source: $width×$height'
+            '  •  Registrations: $_registrations  •  Unregister races: $_races',
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              FilledButton(
+                onPressed: canRegister ? () => _run(_register) : null,
+                child: const Text('Register'),
+              ),
+              FilledButton(
+                onPressed: canSend ? () => _run(_resize) : null,
+                child: const Text('Resize + change colors'),
+              ),
+              OutlinedButton(
+                onPressed: canUnregister
+                    ? () => _run(() => _unregister(race: false))
+                    : null,
+                child: const Text('Unregister'),
+              ),
+              OutlinedButton(
+                onPressed: canSend
+                    ? () => _run(() => _unregister(race: true))
+                    : null,
+                child: const Text('Race producer + unregister'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 30,
+            runSpacing: 12,
+            children: [
+              Column(
+                children: [
+                  const Text('Expected color order (not exact shades)'),
+                  preview(
+                    Column(
+                      children: [
+                        for (var row = 0; row < 2; row++)
+                          Expanded(
+                            child: Row(
+                              children: [
+                                for (var col = 0; col < 2; col++)
+                                  Expanded(
+                                    child: ColoredBox(
+                                      color:
+                                          _colors[(row * 2 + col + colorShift) %
+                                              4],
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              Column(
+                children: [
+                  Text(
+                    _retiredTextureId == null
+                        ? 'Real Flutter external texture'
+                        : 'Retired texture (must remain blank)',
+                  ),
+                  preview(
+                    ColoredBox(
+                      color: const Color(0xff171717),
+                      child: previewId == null
+                          ? null
+                          : Texture(
+                              textureId: previewId,
+                              filterQuality: FilterQuality.none,
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
