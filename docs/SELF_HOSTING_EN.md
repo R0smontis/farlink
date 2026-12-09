@@ -68,13 +68,15 @@ Back up existing persistent data and keep the existing certificates and ports. I
 
 For a self-signed deployment, complete the [certificate trust steps](#3-trust-the-tls-certificate) on both clients before checking their connection status.
 
-**Quick setup (Flutter desktop, first use).** The local Farlink server CLI can print a pasteable address without starting or contacting a server. Give it the public signaling URL your clients actually use, including the external port and reverse-proxy path if applicable:
+**Quick setup (Flutter desktop, first use).** Use the Farlink server CLI to print an address for both clients. It does not contact or start a server. Give it the WebSocket URL the clients will actually use. For example, a reverse proxy serving `/edge/farlink/` on port 443:
 
 ```sh
-farlink-server bind-link --endpoint 'wss://signal.example.com:9099/rtc'
+farlink-server bind-link --endpoint 'wss://signal.example.com/edge/farlink/'
 ```
 
-In **Settings → Network** on each new client, paste the output into the signaling server binding control, check its host, port and path, then confirm. With no port the command uses 443. The link contains no invite, password or certificate and does not connect to a remote desktop. Existing profiles can use the manual settings below; clients that accept secure URLs can paste the complete output into **Server Address** (its explicit port wins). No server upgrade is needed to use the address, and normal certificate checks still apply.
+This prints `wss://signal.example.com:443/edge/farlink/`. Omitting the port selects 443; include it explicitly if the clients connect directly on 9099. Keep the proxy path's case and trailing slash: `/edge/farlink` and `/edge/farlink/` may route differently.
+
+On both clients, open **Settings → Network** and choose **Paste binding address** (粘贴绑定地址). Verify the host, port, and path before confirming. The link carries no invite, password, or certificate, and confirming it does not start a remote desktop session. Quick binding will not overwrite an existing server configuration; use manual settings to change that server. Older clients that accept secure URLs can paste the complete address into **Server Address**; the URL's port takes precedence. No server upgrade is needed to use the address, and normal certificate checks still apply.
 
 1. Disconnect existing sessions and open **☰ → Settings**.
 2. Scroll down and click **Edit** in the **Self-Hosted Config** row.
@@ -126,6 +128,7 @@ Reopen the client afterwards. Self-signed certificates still support encryption;
 ## Troubleshooting order
 
 - **Server disconnected / TLS error:** check the host, signaling port, certificate dates, certificate hostname, and root trust.
+- **WebSocket handshake returns 404 or 502:** For a 404, check that the reverse proxy matches the full path, including any trailing slash. For a 502, check that the proxy can reach the upstream signaling service. If the client-facing host, port, and path are unchanged, a service restart does not require binding again.
 - **Server connected, device offline:** confirm both clients use the same server, keep the host running, and copy its current ID again.
 - **P2P failed:** check the relay setting, Coturn status, relay/media ports, and compatibility between client and server versions.
 - **Environment changes ignored:** run `sudo docker compose up -d` from the configuration directory. Restarting existing containers alone does not apply changed environment variables.
