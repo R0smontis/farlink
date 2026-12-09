@@ -22,10 +22,10 @@ private typealias FarlinkSetVideoCallbackC = @convention(c) (
 ) -> Void
 
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
-  private let lock = NSLock()
-  private var latestBuffer: CVPixelBuffer?
+  private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
   private weak var registry: FlutterTextureRegistry?
-  var textureId: Int64 = -1
+
+  var textureId: Int64? { mailbox.registeredID }
 
   init(registry: FlutterTextureRegistry) {
     self.registry = registry
@@ -34,10 +34,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
   func submitNativePixelBuffer(_ rawPtr: UnsafeMutableRawPointer) {
     let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeUnretainedValue()
-    lock.lock()
-    latestBuffer = pixelBuffer
-    lock.unlock()
-    notifyFrameReady()
+    publish(pixelBuffer)
   }
 
   func submitNv12(data: UnsafePointer<UInt8>, size: Int, width: Int, height: Int) {
@@ -77,25 +74,27 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
 
-    lock.lock()
-    latestBuffer = buffer
-    lock.unlock()
-    notifyFrameReady()
+    publish(buffer)
   }
 
-  private func notifyFrameReady() {
-    let tid = textureId
-    guard tid >= 0 else { return }
+  func activate(_ textureId: Int64) {
+    mailbox.activate(textureId)
+  }
+
+  func deactivate() -> Int64? {
+    mailbox.deactivate()
+  }
+
+  private func publish(_ buffer: CVPixelBuffer) {
+    guard mailbox.publish(buffer) else { return }
     DispatchQueue.main.async { [weak self] in
-      self?.registry?.textureFrameAvailable(tid)
+      guard let self, let tid = self.mailbox.takeQueuedWake() else { return }
+      self.registry?.textureFrameAvailable(tid)
     }
   }
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    lock.lock()
-    let pb = latestBuffer
-    lock.unlock()
-    guard let buffer = pb else { return nil }
+    guard let buffer = mailbox.snapshot() else { return nil }
     return Unmanaged.passRetained(buffer)
   }
 }
@@ -177,7 +176,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
 
 
   private func registerTexture(remoteId: String, core: UnsafeMutableRawPointer,
-                               setter: UnsafeMutableRawPointer) -> Int64 {
+                               setter: UnsafeMutableRawPointer) -> Int64? {
     texturesLock.lock()
     let existing = textures[remoteId]
     texturesLock.unlock()
@@ -186,7 +185,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
     }
     let tex = FarlinkVideoTexture(registry: textureRegistry)
     let tid = textureRegistry.register(tex)
-    tex.textureId = tid
+    guard tid != 0 else { return nil }
+    tex.activate(tid)
     texturesLock.lock()
     textures[remoteId] = tex
     texturesLock.unlock()
@@ -213,8 +213,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
     texturesLock.lock()
     let removed = textures.removeValue(forKey: remoteId)
     texturesLock.unlock()
-    guard let tex = removed else { return }
-    textureRegistry.unregisterTexture(tex.textureId)
+    guard let tid = removed?.deactivate() else { return }
+    textureRegistry.unregisterTexture(tid)
   }
 
   private func applySmallWindowMode(enabled: Bool, opacity: CGFloat) {
