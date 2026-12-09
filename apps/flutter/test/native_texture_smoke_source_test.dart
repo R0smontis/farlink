@@ -27,6 +27,31 @@ void main() {
     expect(bytes.sublist(pixels, pixels + 2), [90, 240]);
     expect(bytes.sublist(pixels + 66, pixels + 68), [54, 34]);
     expect(bytes.sublist(bytes.length - 2), [128, 128]);
+    final terminal = makeSmokeNv12((
+      width: 134,
+      height: 74,
+      colorShift: smokeTerminalPattern,
+    ));
+    expect(
+      [terminal[0], terminal[66], terminal[pixels - 134], terminal[pixels - 1]],
+      [235, 41, 145, 82],
+    );
+    expect(terminal.sublist(pixels, pixels + 2), [128, 128]);
+    expect(terminal.sublist(terminal.length - 2), [90, 240]);
+    final alternate = makeSmokeNv12((
+      width: 134,
+      height: 74,
+      colorShift: smokeAlternateTerminalPattern,
+    ));
+    expect(
+      [
+        alternate[0],
+        alternate[66],
+        alternate[pixels - 134],
+        alternate[pixels - 1],
+      ],
+      [145, 82, 235, 41],
+    );
     expect(
       () => makeSmokeNv12((width: 133, height: 74, colorShift: 0)),
       throwsArgumentError,
@@ -115,7 +140,7 @@ void main() {
         (width: 74, height: 134, colorShift: 0),
       );
       await burst.firstFrame();
-      await burst.finish();
+      expect(await burst.finish(), 24);
       await delivered.future.timeout(const Duration(seconds: 5));
       expect(sequences, List.generate(24, (i) => i + 100));
     } finally {
@@ -123,4 +148,61 @@ void main() {
       callback.close();
     }
   });
+
+  test(
+    'rapid churn sends every ordered size with its original sequence',
+    () async {
+      const shapes = [(128, 72), (74, 134), (134, 74)];
+      final frames = List.generate(
+        97,
+        (i) => (
+          width: shapes[i % shapes.length].$1,
+          height: shapes[i % shapes.length].$2,
+          colorShift: i % 4,
+        ),
+      );
+      final delivered = Completer<void>();
+      final submissions = <(int, int, int, int)>[];
+      void receiveMetadata(
+        ffi.Pointer<ffi.Void> _,
+        ffi.Pointer<ffi.Char> _,
+        int width,
+        int height,
+        ffi.Pointer<ffi.Uint8> _,
+        int size,
+        ffi.Pointer<ffi.Void> _,
+        int sequence,
+      ) {
+        submissions.add((width, height, size, sequence));
+        if (submissions.length == frames.length) delivered.complete();
+      }
+
+      final callback = ffi.NativeCallable<SmokeFrameCallback>.listener(
+        receiveMetadata,
+      );
+      SmokeBurst? burst;
+      try {
+        burst = await SmokeBurst.startChurn(
+          (callback.nativeFunction.address, 0),
+          'churn-test',
+          frames,
+        );
+        expect(await burst.finish(), frames.length);
+        await delivered.future.timeout(const Duration(seconds: 5));
+        expect(
+          submissions,
+          List.generate(frames.length, (i) {
+            final (:width, :height, colorShift: _) = frames[i];
+            return (width, height, width * height * 3 ~/ 2, i + 100);
+          }),
+        );
+      } finally {
+        try {
+          await burst?.finish();
+        } finally {
+          callback.close();
+        }
+      }
+    },
+  );
 }

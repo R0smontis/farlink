@@ -23,6 +23,7 @@ class _SmokeWindow extends StatefulWidget {
 class _SmokeWindowState extends State<_SmokeWindow> {
   static const _remote = 'farlink-texture-smoke';
   static const _deadline = Duration(seconds: 5);
+  static const _churnFrames = 97;
   static const _sizes = [(128, 72), (74, 134), (134, 74)];
   static const _colors = [
     Color(0xffdc2b37),
@@ -39,12 +40,17 @@ class _SmokeWindowState extends State<_SmokeWindow> {
   int _registrations = 0;
   int _races = 0;
   bool _busy = false;
+  bool _textureHidden = false;
+  int _completedChurns = 0;
+  int? _terminalFixture;
   String _status = 'Register to show the four-color fixture.';
 
-  SmokeFrame get _frame => (
-    width: _sizes[_stage % _sizes.length].$1,
-    height: _sizes[_stage % _sizes.length].$2,
-    colorShift: _stage % 4,
+  SmokeFrame get _frame => _frameAt(_stage, pattern: _terminalFixture);
+
+  static SmokeFrame _frameAt(int stage, {int? pattern}) => (
+    width: _sizes[stage % _sizes.length].$1,
+    height: _sizes[stage % _sizes.length].$2,
+    colorShift: pattern ?? stage % 4,
   );
 
   Future<void> _run(Future<void> Function() action) async {
@@ -77,6 +83,7 @@ class _SmokeWindowState extends State<_SmokeWindow> {
       setState(() {
         // A new source should not look like the previous registration.
         if (_registrations > 0) _stage++;
+        _terminalFixture = null;
         _textureId = id;
         _retiredTextureId = null;
       });
@@ -95,9 +102,50 @@ class _SmokeWindowState extends State<_SmokeWindow> {
   }
 
   Future<void> _resize() async {
-    setState(() => _stage++);
+    setState(() {
+      _stage++;
+      _terminalFixture = null;
+    });
     await WidgetsBinding.instance.endOfFrame.timeout(_deadline);
     _submit();
+  }
+
+  Future<void> _hiddenChurn() async {
+    final target = _target;
+    if (target == null) throw StateError('No video callback installed.');
+    final firstStage = _stage + 1;
+    final terminal = _completedChurns.isEven
+        ? smokeTerminalPattern
+        : smokeAlternateTerminalPattern;
+    final frames = List.generate(
+      _churnFrames,
+      (i) => _frameAt(
+        firstStage + i,
+        pattern: i + 1 == _churnFrames ? terminal : null,
+      ),
+    );
+    setState(() {
+      _textureHidden = true;
+      _status = 'Texture hidden; running the finite producer.';
+    });
+    try {
+      // The texture stays registered, but has no Flutter widget consumer.
+      await WidgetsBinding.instance.endOfFrame.timeout(_deadline);
+      final burst = await SmokeBurst.startChurn(target, _remote, frames);
+      final returned = await burst.finish();
+      if (returned != frames.length) {
+        throw StateError('Expected ${frames.length} callbacks, got $returned.');
+      }
+      _stage += frames.length;
+      _terminalFixture = terminal;
+      _completedChurns++;
+      // Do not send a fresh frame on show: the retained newest one is the check.
+      _status =
+          '$returned producer callbacks returned while the Texture widget '
+          'was hidden. Verify the last frame after restoring (no new submit).';
+    } finally {
+      if (mounted) setState(() => _textureHidden = false);
+    }
   }
 
   Future<void> _unregister({required bool race}) async {
@@ -178,6 +226,10 @@ class _SmokeWindowState extends State<_SmokeWindow> {
                 child: const Text('Resize + change colors'),
               ),
               OutlinedButton(
+                onPressed: canSend ? () => _run(_hiddenChurn) : null,
+                child: const Text('Hide texture + rapid resize burst'),
+              ),
+              OutlinedButton(
                 onPressed: canUnregister
                     ? () => _run(() => _unregister(race: false))
                     : null,
@@ -210,8 +262,10 @@ class _SmokeWindowState extends State<_SmokeWindow> {
                                   Expanded(
                                     child: ColoredBox(
                                       color:
-                                          _colors[(row * 2 + col + colorShift) %
-                                              4],
+                                          _colors[smokeColorIndex(
+                                            row * 2 + col,
+                                            colorShift,
+                                          )],
                                     ),
                                   ),
                               ],
@@ -232,7 +286,7 @@ class _SmokeWindowState extends State<_SmokeWindow> {
                   preview(
                     ColoredBox(
                       color: const Color(0xff171717),
-                      child: previewId == null
+                      child: previewId == null || _textureHidden
                           ? null
                           : Texture(
                               textureId: previewId,

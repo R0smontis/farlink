@@ -76,6 +76,16 @@ class SmokeTextureSource {
 
 typedef SmokeFrame = ({int width, int height, int colorShift});
 
+// These two permutations are not any of the four normal rotations.
+const smokeTerminalPattern = 4;
+const smokeAlternateTerminalPattern = 5;
+
+int smokeColorIndex(int quadrant, int colorShift) => switch (colorShift) {
+  smokeTerminalPattern => 3 - quadrant,
+  smokeAlternateTerminalPattern => quadrant ^ 1,
+  _ => (quadrant + colorShift) % 4,
+};
+
 const _primaries = <(int, int, int)>[
   (82, 90, 240), // Red
   (145, 54, 34), // Green
@@ -93,18 +103,16 @@ Uint8List makeSmokeNv12(SmokeFrame frame) {
   final midX = (width ~/ 4) * 2;
   final midY = (height ~/ 4) * 2;
   for (var y = 0; y < height; y++) {
-    final top = (y < midY ? colorShift : colorShift + 2);
-    result.fillRange(y * width, y * width + midX, _primaries[top % 4].$1);
-    result.fillRange(
-      y * width + midX,
-      (y + 1) * width,
-      _primaries[(top + 1) % 4].$1,
-    );
+    final row = y < midY ? 0 : 2;
+    final left = _primaries[smokeColorIndex(row, colorShift)].$1;
+    final right = _primaries[smokeColorIndex(row + 1, colorShift)].$1;
+    result.fillRange(y * width, y * width + midX, left);
+    result.fillRange(y * width + midX, (y + 1) * width, right);
   }
   for (var y = 0; y < height; y += 2) {
     for (var x = 0; x < width; x += 2) {
       final quadrant = (y < midY ? 0 : 2) + (x < midX ? 0 : 1);
-      final (_, u, v) = _primaries[(quadrant + colorShift) % 4];
+      final (_, u, v) = _primaries[smokeColorIndex(quadrant, colorShift)];
       final offset = pixels + y ~/ 2 * width + x;
       result[offset] = u;
       result[offset + 1] = v;
@@ -149,22 +157,26 @@ typedef _Burst = ({
   SendPort feedback,
   (int, int) target,
   String remoteId,
-  SmokeFrame frame,
+  List<SmokeFrame> frames,
+  Duration spacing,
 });
 
 Future<void> _emitBurst(_Burst command) async {
-  // Deterministic finite worker; application shutdown never has to wait for
-  // an unbounded callback source. Parent waits for the first frame to ensure
-  // that unregister overlaps an active producer.
-  for (var i = 0; i < 24; i++) {
-    sendSmokeFrame(command.target, command.remoteId, (
-      width: command.frame.width,
-      height: command.frame.height,
-      colorShift: i % 4,
-    ), i + 100);
-    if (i == 0) command.feedback.send(1);
-    await Future<void>.delayed(const Duration(milliseconds: 16));
+  // Finite worker. The paced mode gives unregister an opportunity to overlap;
+  // the rapid mode adds no timer between its synchronous FFI calls.
+  for (var i = 0; i < command.frames.length; i++) {
+    sendSmokeFrame(
+      command.target,
+      command.remoteId,
+      command.frames[i],
+      i + 100,
+    );
+    if (i == 0) command.feedback.send(true);
+    if (command.spacing > Duration.zero) {
+      await Future<void>.delayed(command.spacing);
+    }
   }
+  command.feedback.send((returned: command.frames.length));
 }
 
 class SmokeBurst {
@@ -173,12 +185,35 @@ class SmokeBurst {
   final _first = Completer<bool>();
   final _exited = Completer<void>();
   Object? _error;
+  int? _returned;
 
   static Future<SmokeBurst> start(
     (int, int) target,
     String remoteId,
     SmokeFrame frame,
+  ) => _start(
+    target,
+    remoteId,
+    List.generate(
+      24,
+      (i) => (width: frame.width, height: frame.height, colorShift: i % 4),
+    ),
+    const Duration(milliseconds: 16),
+  );
+
+  static Future<SmokeBurst> startChurn(
+    (int, int) target,
+    String remoteId,
+    List<SmokeFrame> frames,
+  ) => _start(target, remoteId, frames, Duration.zero);
+
+  static Future<SmokeBurst> _start(
+    (int, int) target,
+    String remoteId,
+    List<SmokeFrame> frames,
+    Duration spacing,
   ) async {
+    if (frames.isEmpty) throw ArgumentError.value(frames, 'frames', 'empty');
     final burst = SmokeBurst._();
     final feedback = ReceivePort();
     feedback.listen((Object? message) {
@@ -188,8 +223,10 @@ class SmokeBurst {
         feedback.close();
       } else if (message is List<Object?>) {
         burst._error = message.first;
-      } else if (message == 1 && !burst._first.isCompleted) {
+      } else if (message == true && !burst._first.isCompleted) {
         burst._first.complete(true);
+      } else if (message case (returned: final int returned)) {
+        burst._returned = returned;
       }
     });
     try {
@@ -199,7 +236,8 @@ class SmokeBurst {
           feedback: feedback.sendPort,
           target: target,
           remoteId: remoteId,
-          frame: frame,
+          frames: frames,
+          spacing: spacing,
         ),
         onError: feedback.sendPort,
         onExit: feedback.sendPort,
@@ -217,8 +255,12 @@ class SmokeBurst {
     if (!delivered) throw StateError('Producer exited before its first frame.');
   }
 
-  Future<void> finish() async {
-    await _exited.future.timeout(const Duration(seconds: 5));
+  // This counts calls that returned, not frames accepted or presented.
+  Future<int> finish() async {
+    // Do not time out and then re-enable registration: a stale isolate could
+    // still be inside a callback and (on macOS) resolve a reused remote ID.
+    await _exited.future;
     if (_error != null) throw StateError('Producer failed: $_error');
+    return _returned ?? (throw StateError('Missing producer completion.'));
   }
 }
