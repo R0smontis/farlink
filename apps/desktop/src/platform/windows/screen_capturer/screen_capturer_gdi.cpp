@@ -14,6 +14,77 @@
 #include "rd_log.h"
 
 namespace crossdesk {
+namespace {
+
+// Capture-thread-only scratch storage. ConvertFromArgb produces its own NV12
+// frame, so the DIB never escapes the capture loop or an active monitor.
+class GdiCaptureSurface {
+ public:
+  GdiCaptureSurface() = default;
+  ~GdiCaptureSurface() { Reset(); }
+  GdiCaptureSurface(const GdiCaptureSurface&) = delete;
+  GdiCaptureSurface& operator=(const GdiCaptureSurface&) = delete;
+
+  bool Ensure(HDC source, int monitor, int width, int height, DWORD& error) {
+    if (dc_ && source_ == source && monitor_ == monitor && width_ == width &&
+        height_ == height) {
+      return true;
+    }
+    Reset();
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    dc_ = CreateCompatibleDC(source);
+    if (dc_) dib_ = CreateDIBSection(dc_, &bmi, DIB_RGB_COLORS,
+                                     &bits_, nullptr, 0);
+    if (dib_ && bits_) previous_ = SelectObject(dc_, dib_);
+    if (!previous_ || previous_ == HGDI_ERROR) {
+      error = GetLastError();
+      previous_ = nullptr;
+      Reset();
+      return false;
+    }
+
+    source_ = source;
+    monitor_ = monitor;
+    width_ = width;
+    height_ = height;
+    return true;
+  }
+
+  void Reset() {
+    if (previous_) SelectObject(dc_, previous_);
+    // Delete the DC before the DIB so even a failed restore cannot leave the
+    // bitmap selected into a live DC.
+    if (dc_) DeleteDC(dc_);
+    if (dib_) DeleteObject(dib_);
+    source_ = dc_ = nullptr;
+    dib_ = nullptr;
+    previous_ = nullptr;
+    bits_ = nullptr;
+  }
+
+  HDC dc() const { return dc_; }
+  const uint8_t* bits() const { return static_cast<const uint8_t*>(bits_); }
+
+ private:
+  HDC dc_ = nullptr;
+  HDC source_ = nullptr;
+  HBITMAP dib_ = nullptr;
+  HGDIOBJ previous_ = nullptr;
+  void* bits_ = nullptr;
+  int monitor_ = -1;
+  int width_ = 0;
+  int height_ = 0;
+};
+
+}  // namespace
 
 ScreenCapturerGdi::ScreenCapturerGdi() {}
 ScreenCapturerGdi::~ScreenCapturerGdi() {
@@ -123,10 +194,17 @@ int ScreenCapturerGdi::ResetToInitialMonitor() {
 void ScreenCapturerGdi::CaptureLoop() {
   int interval_ms = fps_ > 0 ? (1000 / fps_) : 16;
   HDC screen_dc = GetDC(nullptr);
+  GdiCaptureSurface surface;
+  const auto release_desktop_dc = [&] {
+    surface.Reset();
+    if (screen_dc) ReleaseDC(nullptr, screen_dc);
+    screen_dc = nullptr;
+  };
   bool dc_error_logged = false;
   bool capture_error_logged = false;
   while (running_) {
     if (paused_) {
+      surface.Reset();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
@@ -146,6 +224,7 @@ void ScreenCapturerGdi::CaptureLoop() {
 
     int idx = monitor_index_.load();
     if (idx < 0 || idx >= static_cast<int>(display_info_list_.size())) {
+      surface.Reset();
       LOG_ERROR("GDI: CaptureLoop invalid monitor_index {} (list size {})",
                 idx, display_info_list_.size());
       std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
@@ -158,63 +237,54 @@ void ScreenCapturerGdi::CaptureLoop() {
     int height = di.height & ~1;
     if (width <= 0 || width > (std::numeric_limits<int>::max)() / 4 ||
         height <= 0) {
+      surface.Reset();
       std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
       continue;
     }
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    // GDI is the only backend on a headless desktop, where odd DIB sizes and
-    // exhausted GDI handles are plausible; never dereference a failed alloc.
-    void* bits = nullptr;
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    HBITMAP dib = mem_dc ? CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS,
-                                            &bits, nullptr, 0)
-                         : nullptr;
-    HGDIOBJ old = (dib && bits) ? SelectObject(mem_dc, dib) : nullptr;
-    if (!old) {
+    DWORD allocation_error = 0;
+    if (!surface.Ensure(screen_dc, idx, width, height, allocation_error)) {
       LOG_WARN("GDI: frame buffer allocation failed ({}x{}), error={}", width,
-               height, GetLastError());
-      if (dib) DeleteObject(dib);
-      if (mem_dc) DeleteDC(mem_dc);
+               height, allocation_error);
       std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
       continue;
     }
 
-    if (!BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top,
+    if (!BitBlt(surface.dc(), 0, 0, width, height, screen_dc, left, top,
                 SRCCOPY | CAPTUREBLT)) {
       if (!capture_error_logged) {
         LOG_WARN("GDI: BitBlt failed, error={}; reacquiring desktop DC", GetLastError());
         capture_error_logged = true;
       }
-      SelectObject(mem_dc, old);
-      DeleteObject(dib);
-      DeleteDC(mem_dc);
-      ReleaseDC(nullptr, screen_dc);
-      screen_dc = nullptr;
+      release_desktop_dc();
       std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
       continue;
     }
-    capture_error_logged = false;
 
     bool cursor_embedded = false;
     if (show_cursor_) {
       CURSORINFO ci{};
       ci.cbSize = sizeof(CURSORINFO);
       if (GetCursorInfo(&ci)) {
-        cursor_embedded = DrawCursorInCapture(mem_dc, ci, left, top, width, height);
+        cursor_embedded =
+            DrawCursorInCapture(surface.dc(), ci, left, top, width, height);
       }
     }
-    GdiFlush();
+    // BitBlt covers the full DIB, but queued GDI work can still fail. Never
+    // convert stale pixels from a reused DIB when the batch failed.
+    if (!GdiFlush()) {
+      if (!capture_error_logged) {
+        LOG_WARN("GDI: drawing batch failed; reacquiring desktop DC");
+        capture_error_logged = true;
+      }
+      release_desktop_dc();
+      std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+      continue;
+    }
+    capture_error_logged = false;
 
-    auto frame = cpu_frames_->ConvertFromArgb(
-        static_cast<const uint8_t*>(bits), width * 4, width, height);
+    auto frame = cpu_frames_->ConvertFromArgb(surface.bits(), width * 4, width,
+                                              height);
     if (frame && callback_) {
       CapturedCursorFrameScope cursor_scope(cursor_embedded);
       const std::string stream_id = MakeDisplayStreamId(idx);
@@ -222,13 +292,9 @@ void ScreenCapturerGdi::CaptureLoop() {
                 stream_id.c_str(), frame->Descriptor());
     }
 
-    SelectObject(mem_dc, old);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
-
     std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
   }
-  if (screen_dc) ReleaseDC(nullptr, screen_dc);
+  release_desktop_dc();
 }
 
 }  // namespace crossdesk
