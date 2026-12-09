@@ -1156,14 +1156,78 @@ class _SessionTopBar extends StatelessWidget {
   final VoidCallback onToggleFullscreen;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildBar);
+
+  Widget _buildBar(BuildContext context, BoxConstraints constraints) {
     final tokens = FarlinkTokens.of(context);
+    final rightInset = windowsTitleBar ? 0.0 : 12.0;
+    // An asynchronous window restore can briefly put the normal bar at 440 px.
+    // Larger type also needs more height than the fixed title bar provides.
+    final scaledText = MediaQuery.textScalerOf(context).scale(12);
+    final labelBudget =
+        (windowsTitleBar ? 700.0 : 550.0) + 16 * math.max(0.0, scaledText - 12);
+    final compact =
+        !mobile &&
+        (constraints.maxWidth - leadingInset - rightInset < labelBudget ||
+            scaledText > 15);
+    final displayLabel = '显示屏 $displayNumber';
+    final watchLabel = watchOnly ? '返回控制' : '观看模式';
+    final networkStatus = switch (status) {
+      'connected' when traversal == 'direct' => '直连',
+      'connected' when traversal == 'relay' => '中转',
+      'connected' => '已连接',
+      'connecting' => '连接中',
+      _ => '已断开',
+    };
+    final watchColor = viewOnlyLocked
+        ? tokens.textSecondary
+        : tokens.textPrimary;
+    final networkButton = ShadButton.ghost(
+      size: ShadButtonSize.sm,
+      width: compact ? 28 : null,
+      height: mobile ? 48 : 24,
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      onPressed: onOpenNetwork,
+      child: compact
+          ? _topBarTooltip(
+              '网络状态：$networkStatus',
+              Icon(
+                LucideIcons.network,
+                size: 14,
+                color: tokens.textPrimary,
+                semanticLabel: '网络状态：$networkStatus',
+              ),
+            )
+          : ShadBadge.secondary(
+              child: Text(networkStatus, style: const TextStyle(fontSize: 10)),
+            ),
+    );
+    final watchButton = ShadButton.ghost(
+      size: ShadButtonSize.sm,
+      width: compact ? 28 : null,
+      height: mobile ? 48 : 26,
+      padding: compact
+          ? EdgeInsets.zero
+          : const EdgeInsets.symmetric(horizontal: 8),
+      onPressed: viewOnlyLocked ? null : onToggleWatch,
+      child: compact
+          ? _topBarTooltip(
+              watchLabel,
+              Icon(
+                watchOnly ? LucideIcons.mousePointerClick : LucideIcons.eye,
+                size: 14,
+                color: watchColor,
+                semanticLabel: watchLabel,
+              ),
+            )
+          : Text(
+              watchLabel,
+              style: TextStyle(fontSize: 11.5, color: watchColor),
+            ),
+    );
     return Container(
       height: height,
-      padding: EdgeInsets.only(
-        left: leadingInset,
-        right: windowsTitleBar ? 0 : 12,
-      ),
+      padding: EdgeInsets.only(left: leadingInset, right: rightInset),
       decoration: BoxDecoration(
         color: tokens.workspaceBg.withValues(alpha: 0.94),
         border: Border(bottom: BorderSide(color: tokens.border)),
@@ -1218,40 +1282,48 @@ class _SessionTopBar extends StatelessWidget {
             const SizedBox(width: 6),
             Container(
               height: 26,
-              padding: const EdgeInsets.symmetric(horizontal: 6),
+              padding: EdgeInsets.symmetric(horizontal: compact ? 2 : 6),
               decoration: BoxDecoration(
                 color: tokens.cardBg,
                 borderRadius: BorderRadius.circular(7),
                 border: Border.all(color: tokens.border),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ShadButton.ghost(
-                    size: ShadButtonSize.sm,
-                    height: 22,
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    onPressed: onSwitchDisplay,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
+              child: ShadButton.ghost(
+                size: ShadButtonSize.sm,
+                width: compact ? 24 : null,
+                height: 22,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                onPressed: onSwitchDisplay,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (compact)
+                      _topBarTooltip(
+                        displayLabel,
                         Icon(
                           LucideIcons.monitor,
                           size: 13,
                           color: tokens.textPrimary,
+                          semanticLabel: displayLabel,
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          '显示屏 $displayNumber',
-                          style: TextStyle(
-                            color: tokens.textPrimary,
-                            fontSize: 12,
-                          ),
+                      )
+                    else ...[
+                      Icon(
+                        LucideIcons.monitor,
+                        size: 13,
+                        color: tokens.textPrimary,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        displayLabel,
+                        style: TextStyle(
+                          color: tokens.textPrimary,
+                          fontSize: 12,
                         ),
-                      ],
-                    ),
-                  ),
-                ],
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
             const SizedBox(width: 2),
@@ -1268,21 +1340,7 @@ class _SessionTopBar extends StatelessWidget {
             ),
           ],
           const SizedBox(width: 6),
-          ShadButton.ghost(
-            size: ShadButtonSize.sm,
-            height: mobile ? 48 : 24,
-            padding: const EdgeInsets.symmetric(horizontal: 3),
-            onPressed: onOpenNetwork,
-            child: ShadBadge.secondary(
-              child: Text(switch (status) {
-                'connected' when traversal == 'direct' => '直连',
-                'connected' when traversal == 'relay' => '中转',
-                'connected' => '已连接',
-                'connecting' => '连接中',
-                _ => '已断开',
-              }, style: const TextStyle(fontSize: 10)),
-            ),
-          ),
+          networkButton,
           if (!mobile) ...[
             const SizedBox(width: 6),
             ValueListenableBuilder<Duration>(
@@ -1310,21 +1368,7 @@ class _SessionTopBar extends StatelessWidget {
                 ? const DragToMoveArea(child: SizedBox.expand())
                 : const SizedBox.shrink(),
           ),
-          ShadButton.ghost(
-            size: ShadButtonSize.sm,
-            height: mobile ? 48 : 26,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            onPressed: viewOnlyLocked ? null : onToggleWatch,
-            child: Text(
-              watchOnly ? '返回控制' : '观看模式',
-              style: TextStyle(
-                fontSize: 11.5,
-                color: viewOnlyLocked
-                    ? tokens.textSecondary
-                    : tokens.textPrimary,
-              ),
-            ),
-          ),
+          watchButton,
           if (onSendText != null && mobile)
             ShadTooltip(
               builder: (_) => const Text('发送文字'),
@@ -1356,7 +1400,11 @@ class _SessionTopBar extends StatelessWidget {
               ),
             ),
           if (showMenuButton)
-            _ControlCenterButton(mobile: mobile, onOpen: onOpenMenu),
+            _ControlCenterButton(
+              mobile: mobile,
+              compact: compact,
+              onOpen: onOpenMenu,
+            ),
           if (!mobile && fullscreen)
             ShadButton.ghost(
               width: 28,
@@ -1460,19 +1508,34 @@ class _WindowsCaptionControlsState extends State<_WindowsCaptionControls>
   );
 }
 
+Widget _topBarTooltip(String label, Widget child) =>
+    ShadTooltip(builder: (_) => Text(label), child: child);
+
 class _ControlCenterButton extends StatelessWidget {
-  const _ControlCenterButton({this.mobile = false, required this.onOpen});
+  const _ControlCenterButton({
+    this.mobile = false,
+    this.compact = false,
+    required this.onOpen,
+  });
 
   final bool mobile;
+  final bool compact;
   final void Function(BuildContext) onOpen;
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final glyph = CustomPaint(
+      size: const Size.square(16),
+      painter: _ControlCenterGlyph(tokens.textPrimary),
+    );
     return ShadButton.ghost(
       size: ShadButtonSize.sm,
+      width: compact ? 28 : null,
       height: mobile ? 48 : 26,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: compact
+          ? EdgeInsets.zero
+          : const EdgeInsets.symmetric(horizontal: 8),
       foregroundColor: tokens.textPrimary,
       hoverForegroundColor: tokens.textPrimary,
       pressedForegroundColor: tokens.textPrimary,
@@ -1480,12 +1543,14 @@ class _ControlCenterButton extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          CustomPaint(
-            size: const Size.square(16),
-            painter: _ControlCenterGlyph(tokens.textPrimary),
-          ),
-          const SizedBox(width: 5),
-          const Text('控制中心', style: TextStyle(fontSize: 12)),
+          if (compact)
+            _topBarTooltip('控制中心', Semantics(label: '控制中心', child: glyph))
+          else
+            glyph,
+          if (!compact) ...[
+            const SizedBox(width: 5),
+            const Text('控制中心', style: TextStyle(fontSize: 12)),
+          ],
         ],
       ),
     );
