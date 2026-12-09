@@ -326,6 +326,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
         : windowsTitleBar
         ? kWindowCaptionHeight
         : 38.0;
+    // Read outside SafeArea: opposite gutters can move the picture without
+    // changing its fitted size or the viewport constraints.
+    final mobileInsets = state.mobileViewer
+        ? MediaQuery.paddingOf(context)
+        : null;
 
     return Focus(
       focusNode: _focusNode,
@@ -409,6 +414,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       annotating: _annotating,
                       annotations: _annotations,
                       smallWindowMode: state.smallWindowMode,
+                      mobileInsets: mobileInsets,
                       transformController: _transformCtrl,
                       onScaleChanged: (s) => setState(() => _zoomScale = s),
                       onPointerEvent: (flag, nx, ny, wheel) => ctrl.sendMouse(
@@ -631,6 +637,7 @@ class _VideoViewport extends StatelessWidget {
     required this.annotating,
     required this.annotations,
     required this.smallWindowMode,
+    required this.mobileInsets,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -649,6 +656,7 @@ class _VideoViewport extends StatelessWidget {
   final bool annotating;
   final ViewAnnotations annotations;
   final bool smallWindowMode;
+  final EdgeInsets? mobileInsets;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
   final void Function(int flag, double nx, double ny, double wheel)
@@ -746,6 +754,7 @@ class _VideoViewport extends StatelessWidget {
         final pixelScale = actualSize
             ? source.width / (dpr * fitted.width)
             : 1.0;
+        final insets = mobileInsets;
         final picture = Center(
           child: SizedBox.fromSize(
             size: fitted,
@@ -766,6 +775,13 @@ class _VideoViewport extends StatelessWidget {
                 : _RemotePointerSurface(
                     textureId: textureId!,
                     size: fitted,
+                    mobileLayout: insets == null
+                        ? null
+                        : (
+                            viewport: constraints.biggest,
+                            insets: insets,
+                            scale: pixelScale,
+                          ),
                     send: onPointerEvent,
                   ),
           ),
@@ -806,14 +822,22 @@ class _VideoViewport extends StatelessWidget {
   }
 }
 
+typedef _MobilePictureLayout = ({
+  Size viewport,
+  EdgeInsets insets,
+  double scale,
+});
+
 class _RemotePointerSurface extends StatefulWidget {
   const _RemotePointerSurface({
     required this.textureId,
     required this.size,
+    required this.mobileLayout,
     required this.send,
   });
   final int textureId;
   final Size size;
+  final _MobilePictureLayout? mobileLayout;
   final void Function(int, double, double, double) send;
 
   @override
@@ -823,22 +847,69 @@ class _RemotePointerSurface extends StatefulWidget {
 class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   int? _pointer;
   int _buttons = 0;
+  bool _useCurrentTouchTransform = false;
+  Offset? _lastTouchPoint;
+  Size? _lastTouchSize;
 
-  void _send(int flag, Offset location, [double wheel = 0]) => widget.send(
-    flag,
-    (location.dx / widget.size.width).clamp(0, 1),
-    (location.dy / widget.size.height).clamp(0, 1),
-    wheel,
-  );
+  @override
+  void didUpdateWidget(covariant _RemotePointerSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_pointer != null &&
+        widget.mobileLayout != null &&
+        (widget.size != oldWidget.size ||
+            widget.mobileLayout != oldWidget.mobileLayout)) {
+      _useCurrentTouchTransform = true;
+    }
+  }
 
-  void _buttonsChanged(int next, Offset location) {
+  Offset? _capturedLocation(PointerEvent event) {
+    if (!mounted) return null;
+    if (event.kind != PointerDeviceKind.touch || widget.mobileLayout == null) {
+      return event.localPosition;
+    }
+    // Flutter keeps the hit-test transform from Down for a captured gesture.
+    // Only remap mobile touch events if the picture moved during this gesture.
+    final Offset point;
+    if (_useCurrentTouchTransform) {
+      final box = context.findRenderObject();
+      if (box is! RenderBox ||
+          !box.attached ||
+          !box.hasSize ||
+          box.size.isEmpty) {
+        return null;
+      }
+      // globalToLocal returns zero when its transform cannot be inverted.
+      // Don't turn that failure into an actual command at the picture corner.
+      final determinant = box.getTransformTo(null).determinant();
+      if (!determinant.isFinite || determinant == 0) return null;
+      point = box.globalToLocal(event.position);
+    } else {
+      point = event.localPosition;
+    }
+    if (!point.isFinite) return null;
+    _lastTouchPoint = point;
+    _lastTouchSize = widget.size;
+    return point;
+  }
+
+  void _send(int flag, Offset location, [double wheel = 0, Size? size]) {
+    final picture = size ?? widget.size;
+    widget.send(
+      flag,
+      (location.dx / picture.width).clamp(0, 1),
+      (location.dy / picture.height).clamp(0, 1),
+      wheel,
+    );
+  }
+
+  void _buttonsChanged(int next, Offset location, [Size? lastSafeSize]) {
     for (final (mask, down) in const [
       (kPrimaryButton, 1),
       (kSecondaryButton, 3),
       (kTertiaryButton, 5),
     ]) {
       if (((_buttons ^ next) & mask) != 0) {
-        _send((next & mask) != 0 ? down : down + 1, location);
+        _send((next & mask) != 0 ? down : down + 1, location, 0, lastSafeSize);
       }
     }
     _buttons = next;
@@ -846,8 +917,20 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
 
   void _finish(PointerEvent event) {
     if (_pointer != event.pointer) return;
-    _buttonsChanged(0, event.localPosition);
+    if (mounted) {
+      final location = _capturedLocation(event);
+      if (location != null) {
+        _buttonsChanged(0, location);
+      } else if (_lastTouchPoint case final last?) {
+        // Release at the last dispatched position, not a stale transform.
+        _buttonsChanged(0, last, _lastTouchSize);
+      }
+    }
     _pointer = null;
+    _buttons = 0;
+    _useCurrentTouchTransform = false;
+    _lastTouchPoint = null;
+    _lastTouchSize = null;
   }
 
   @override
@@ -856,13 +939,17 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
     onPointerHover: (event) => _send(0, event.localPosition),
     onPointerDown: (event) {
       if (_pointer != null) return;
+      final location = _capturedLocation(event);
+      if (location == null) return;
       _pointer = event.pointer;
-      _buttonsChanged(event.buttons, event.localPosition);
+      _buttonsChanged(event.buttons, location);
     },
     onPointerMove: (event) {
       if (_pointer != event.pointer) return;
-      _buttonsChanged(event.buttons, event.localPosition);
-      _send(0, event.localPosition);
+      final location = _capturedLocation(event);
+      if (location == null) return;
+      _buttonsChanged(event.buttons, location);
+      _send(0, location);
     },
     onPointerUp: _finish,
     onPointerCancel: _finish,
