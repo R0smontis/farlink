@@ -70,6 +70,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool CreateDuplicationForMonitor(int monitor_index);
   void CaptureLoop();
   bool StageTexture(ID3D11Texture2D* texture);
+  bool StageTexture(ID3D11Texture2D* texture,
+                    const D3D11_TEXTURE2D_DESC& source_desc);
   ID3D11Texture2D* NormalizeScRgbFrame(int monitor_index,
                                        ID3D11Texture2D* source);
   void RefreshDisplayColorState(int monitor_index);
@@ -90,6 +92,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
   bool frame_acquired_ = false;  // Guarded by switch_mutex_ while capturing.
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
+  // A texture's description is fixed at creation; valid whenever staging_ is set.
+  D3D11_TEXTURE2D_DESC staging_desc_{};
   std::unique_ptr<DxgiNv12Frames> gpu_frames_;
   // The capture device owns this pass; reset it whenever that device changes.
   std::unique_ptr<ScRgbNormalizer> scrgb_normalizer_;

@@ -191,34 +191,40 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
   return true;
 }
 
-ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* desktop) {
-  return ConvertFrom(desktop, nullptr, 0, 0, nullptr);
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(
+    ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc) {
+  return ConvertFrom(desktop, &desktop_desc, nullptr, 0, 0, nullptr);
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertWithCursor(
-    ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
-    int display_top, bool* cursor_drawn) {
-  return ConvertFrom(desktop, &cursor, display_left, display_top, cursor_drawn);
+    ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc,
+    const CURSORINFO& cursor, int display_left, int display_top,
+    bool* cursor_drawn) {
+  return ConvertFrom(desktop, &desktop_desc, &cursor, display_left, display_top,
+                     cursor_drawn);
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::Recapture() {
-  return ConvertFrom(nullptr, nullptr, 0, 0, nullptr);
+  return ConvertFrom(nullptr, nullptr, nullptr, 0, 0, nullptr);
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::RecaptureWithCursor(
     const CURSORINFO& cursor, int display_left, int display_top,
     bool* cursor_drawn) {
-  return ConvertFrom(nullptr, &cursor, display_left, display_top, cursor_drawn);
+  return ConvertFrom(nullptr, nullptr, &cursor, display_left, display_top,
+                     cursor_drawn);
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
-    ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
-    int display_top, bool* cursor_drawn) {
+    ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC* desktop_desc,
+    const CURSORINFO* cursor, int display_left, int display_top,
+    bool* cursor_drawn) {
   if (cursor_drawn) *cursor_drawn = false;
   if (disabled_ || !device_) return {};
   D3D11_TEXTURE2D_DESC desc{};
   if (desktop) {
-    desktop->GetDesc(&desc);
+    if (!desktop_desc) return {};
+    desc = *desktop_desc;
     if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
         ((desc.Width | desc.Height) & 1)) {
       return {};

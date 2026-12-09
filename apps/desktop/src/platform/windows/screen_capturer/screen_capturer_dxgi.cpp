@@ -452,16 +452,29 @@ HRESULT ScreenCapturerDxgi::ReleaseAcquiredFrame() {
 }
 
 bool ScreenCapturerDxgi::StageTexture(ID3D11Texture2D* texture) {
-  D3D11_TEXTURE2D_DESC desc{}, existing{};
+  // Pointer-only replays may stage the retained clean desktop, not the
+  // acquired texture of a new present.
+  D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
-  if (staging_) staging_->GetDesc(&existing);
-  if (!staging_ || existing.Width != desc.Width || existing.Height != desc.Height ||
-      existing.Format != desc.Format) {
+  return StageTexture(texture, desc);
+}
+
+bool ScreenCapturerDxgi::StageTexture(
+    ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& source_desc) {
+  if (!staging_ || staging_desc_.Width != source_desc.Width ||
+      staging_desc_.Height != source_desc.Height ||
+      staging_desc_.Format != source_desc.Format ||
+      staging_desc_.MipLevels != source_desc.MipLevels ||
+      staging_desc_.ArraySize != source_desc.ArraySize ||
+      staging_desc_.SampleDesc.Count != source_desc.SampleDesc.Count ||
+      staging_desc_.SampleDesc.Quality != source_desc.SampleDesc.Quality) {
     staging_.Reset();
+    auto desc = source_desc;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = desc.MiscFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &staging_))) return false;
+    staging_desc_ = desc;
   }
   d3d_context_->CopyResource(staging_.Get(), texture);
   return true;
@@ -511,8 +524,6 @@ OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
     CursorFrameCompositor& compositor) {
   *cursor_embedded = false;
   if (!staging_) return {};
-  D3D11_TEXTURE2D_DESC src_desc{};
-  staging_->GetDesc(&src_desc);
   D3D11_MAPPED_SUBRESOURCE mapped{};
   const HRESULT hr =
       d3d_context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
@@ -522,8 +533,8 @@ OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
 
   auto pixels = static_cast<const uint8_t*>(mapped.pData);
   int stride = static_cast<int>(mapped.RowPitch);
-  int logical_width = static_cast<int>(src_desc.Width);
-  int logical_height = static_cast<int>(src_desc.Height);
+  int logical_width = static_cast<int>(staging_desc_.Width);
+  int logical_height = static_cast<int>(staging_desc_.Height);
   libyuv::RotationMode rotation = libyuv::kRotate0;
   switch (rotation_) {
     case DXGI_MODE_ROTATION_ROTATE90:
@@ -822,9 +833,9 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> desktop_bgra = acquired_tex;
-    D3D11_TEXTURE2D_DESC acquired_desc{};
-    acquired_tex->GetDesc(&acquired_desc);
-    if (acquired_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    D3D11_TEXTURE2D_DESC desktop_bgra_desc{};
+    acquired_tex->GetDesc(&desktop_bgra_desc);
+    if (desktop_bgra_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
       auto* normalized = NormalizeScRgbFrame(frame_monitor, acquired_tex.Get());
       if (!normalized) {
         if (!logged_fp16_failure_) {
@@ -844,12 +855,15 @@ void ScreenCapturerDxgi::CaptureLoop() {
         continue;
       }
       desktop_bgra = normalized;
-    } else if (acquired_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      // The normalizer's BGRA target has a different description from the
+      // acquired FP16 texture. Share the actual target description instead.
+      desktop_bgra->GetDesc(&desktop_bgra_desc);
+    } else if (desktop_bgra_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
       if (!logged_unexpected_format_) {
         LOG_WARN(
             "DXGI: unsupported desktop format {}; re-duplicating with "
             "8-bit BGRA",
-            static_cast<int>(acquired_desc.Format));
+            static_cast<int>(desktop_bgra_desc.Format));
         logged_unexpected_format_ = true;
       }
       cached_frame_valid = false;
@@ -871,8 +885,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
         const auto& display = display_info_list_[frame_monitor];
         bool drawn = false;
         cached_gpu = gpu_frames_->ConvertWithCursor(
-            desktop_bgra.Get(), cursor.info, display.left, display.top,
-            &drawn);
+            desktop_bgra.Get(), desktop_bgra_desc, cursor.info, display.left,
+            display.top, &drawn);
         if (cached_gpu) {
           cached_gpu_has_cursor = drawn;
           cursor_embedded = cursor.already_embedded || drawn;
@@ -880,7 +894,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
           staging_current = false;
         }
       } else {
-        cached_gpu = gpu_frames_->Convert(desktop_bgra.Get());
+        cached_gpu = gpu_frames_->Convert(desktop_bgra.Get(), desktop_bgra_desc);
         if (cached_gpu) {
           cursor_embedded = cursor.already_embedded;
           converted = true;
@@ -889,7 +903,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       }
     }
     if (!converted) {
-      if (StageTexture(desktop_bgra.Get()))
+      if (StageTexture(desktop_bgra.Get(), desktop_bgra_desc))
         cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
                                   cursor_compositor);
       converted = static_cast<bool>(cached_cpu);

@@ -56,13 +56,16 @@ class DxgiNv12Frame {
 class DxgiNv12Frames {
  public:
   explicit DxgiNv12Frames(ID3D11Device* device) : device_(device) {}
-  Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* desktop);
+  // |desktop_desc| is the description already read from this capture texture.
+  Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(
+      ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc);
   // Draws the live pointer into a private device-side copy of the desktop,
   // then converts that copy. The clean desktop returned by CleanDesktop() is
   // never modified, so later cursor-only updates can reuse it. |cursor_drawn|
   // is false when GDI could not draw the pointer; the frame is then clean.
   Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertWithCursor(
-      ID3D11Texture2D* desktop, const CURSORINFO& cursor, int display_left,
+      ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc,
+      const CURSORINFO& cursor, int display_left,
       int display_top, bool* cursor_drawn);
   // Re-emit the last clean desktop without a new present. These are the
   // pointer-only update paths: no desktop readback and no duplicate acquire.
@@ -79,7 +82,8 @@ class DxgiNv12Frames {
       ID3D11Texture2D* texture, UINT width, UINT height,
       DxgiNv12Frame::ScaleInputViewCache* cached_view = nullptr);
   Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertFrom(
-      ID3D11Texture2D* desktop, const CURSORINFO* cursor, int display_left,
+      ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC* desktop_desc,
+      const CURSORINFO* cursor, int display_left,
       int display_top, bool* cursor_drawn);
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Blit(
       ID3D11VideoProcessorInputView* view, UINT width, UINT height);
