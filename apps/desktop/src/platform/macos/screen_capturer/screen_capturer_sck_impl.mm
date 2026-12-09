@@ -23,8 +23,10 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include "display_info.h"
+#include "mac_capture_startup_timing.h"
 #include <display_stream_id.h>
 #include "rd_log.h"
 #include "sdr_color.h"
@@ -48,6 +50,27 @@ static constexpr auto kCaptureStartTimeout = std::chrono::seconds(5);
 // for the full detector window. 1 s is 20x the worst healthy start and still
 // shrinks a zombie retry cycle from 5+2 s to 1+2 s.
 static constexpr auto kFirstFrameTimeout = std::chrono::seconds(1);
+
+static bool MacCaptureStartupTimingEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("FARLINK_SCK_STARTUP_TIMING");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
+static void LogMacCaptureStartup(
+    const std::optional<MacCaptureStartupSample>& startup) {
+  if (!startup) return;
+  using Result = MacCaptureStartupSample::Result;
+  const char* result = "stopped";
+  if (startup->result == Result::kReady) result = "ready";
+  if (startup->result == Result::kRecovery) result = "recovery";
+  LOG_INFO("SCK startup: generation={}, result={}, completion_us={}, "
+           "first_frame_us={}, elapsed_us={}",
+           startup->generation, result, startup->completion_us.value_or(-1),
+           startup->first_frame_us.value_or(-1), startup->elapsed_us);
+}
 
 // ScreenCaptureKit buffers output frames up to SCStreamConfiguration.queueDepth
 // before dropping. The default is 8: whenever encode admission or a multi-peer
@@ -271,6 +294,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   using Clock = std::chrono::steady_clock;
   Clock::time_point capture_attempt_started_{};
   Clock::time_point configuration_started_{};
+  MacCaptureStartupTiming startup_timing_;
   // Armed when startCapture completes successfully (ConfigurationFinished);
   // the zombie detector measures completion->first-frame silence from here.
   Clock::time_point stream_started_at_{};
@@ -717,24 +741,31 @@ int ScreenCapturerSckImpl::Destroy() {
 }
 
 int ScreenCapturerSckImpl::Stop() {
-  std::lock_guard<std::mutex> lock(lock_);
-  capture_requested_ = false;
-  stream_running_ = received_frame_ = recovery_pending_ = false;
-  recovery_attempt_ = 0;
-  suspended_since_ = {};
-  ++capture_session_;
-  configuration_in_flight_ = reconfigure_pending_ = false;
-  enumeration_in_flight_ = false;
-  capture_attempt_started_ = {};
-  applied_configuration_ = nil;
-  ++configuration_generation_;
-  if (stream_) {
-    LOG_INFO("Stopping stream");
-    [stream_ stopCaptureWithCompletionHandler:nil];
-    stream_ = nil;
+  std::optional<MacCaptureStartupSample> startup;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (startup_timing_.Pending()) {
+      startup = startup_timing_.Finish(
+          MacCaptureStartupSample::Result::kStopped, Clock::now());
+    }
+    capture_requested_ = false;
+    stream_running_ = received_frame_ = recovery_pending_ = false;
+    recovery_attempt_ = 0;
+    suspended_since_ = {};
+    ++capture_session_;
+    configuration_in_flight_ = reconfigure_pending_ = false;
+    enumeration_in_flight_ = false;
+    capture_attempt_started_ = {};
+    applied_configuration_ = nil;
+    ++configuration_generation_;
+    if (stream_) {
+      LOG_INFO("Stopping stream");
+      [stream_ stopCaptureWithCompletionHandler:nil];
+      stream_ = nil;
+    }
+    if (privacy_) privacy_->CaptureChanged(false);
   }
-  if (privacy_) privacy_->CaptureChanged(false);
-
+  LogMacCaptureStartup(startup);
   return 0;
 }
 
@@ -999,6 +1030,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     };
 
     active_stream_id_ = pending_stream_id_;
+    if (MacCaptureStartupTimingEnabled())
+      startup_timing_.Begin(generation, Clock::now());
     [stream_ startCaptureWithCompletionHandler:handler];
   }
 }
@@ -1020,6 +1053,7 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
                                                   SCStreamConfiguration* configuration,
                                                   NSError* error) {
   bool refresh = false;
+  std::optional<MacCaptureStartupSample> startup;
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || source != stream_ ||
@@ -1030,7 +1064,11 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
     reconfigure_pending_ = false;
     if (!error) {
       stream_running_ = true;
-      if (!received_frame_) stream_started_at_ = Clock::now();
+      if (!received_frame_ || startup_timing_.Pending()) {
+        const auto now = Clock::now();
+        if (!received_frame_) stream_started_at_ = now;
+        startup = startup_timing_.Complete(generation, now);
+      }
       applied_configuration_ = configuration;
       active_stream_id_ = pending_stream_id_;
       if (privacy_) privacy_->CaptureChanged(true);
@@ -1041,6 +1079,7 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
     LOG_INFO("macOS privacy filter completed: generation={}, revision={}, complete={}, refresh={}, error={}",
              generation, revision, complete, refresh, NSErrorToString(error));
   }
+  LogMacCaptureStartup(startup);
   if (error) {
     RecoverCapture(generation, "ScreenCaptureKit configuration failed: " +
                                   NSErrorToString(error));
@@ -1053,6 +1092,7 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
                                           const std::string& reason,
                                           SCStream* stopped_stream, bool retry) {
   SCStream* old_stream;
+  std::optional<MacCaptureStartupSample> startup;
   {
     std::lock_guard lock(lock_);
     // A stop invalidates the whole stream, including any newer configuration
@@ -1060,6 +1100,12 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     if (!capture_requested_ ||
         (stopped_stream ? stopped_stream != stream_
                         : generation != configuration_generation_)) return;
+    if (startup_timing_.Pending()) {
+      startup = startup_timing_.Finish(
+          retry ? MacCaptureStartupSample::Result::kRecovery
+                : MacCaptureStartupSample::Result::kStopped,
+          Clock::now());
+    }
     old_stream = stream_;
     stream_ = nil;
     stream_running_ = received_frame_ = false;
@@ -1089,6 +1135,7 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     }
   }
   [old_stream stopCaptureWithCompletionHandler:nil];
+  LogMacCaptureStartup(startup);
 }
 
 bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
@@ -1194,6 +1241,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   cb_desktop_data callback;
   std::string stream_id;
   bool log_native_output = false;
+  std::optional<MacCaptureStartupSample> startup;
   {
     std::lock_guard<std::mutex> lock(lock_);
     if (!_on_data || !capture_requested_ || source != stream_) {
@@ -1212,6 +1260,8 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     // switch can change active_stream_id_. No per-frame ID lookup is needed.
     stream_id = active_stream_id_;
     invalid_stream_id_logged_ = false;
+    if (!received_frame_ && startup_timing_.Pending())
+      startup = startup_timing_.FirstFrame(Clock::now());
     received_frame_ = true;
     suspended_since_ = {};
     recovery_attempt_ = 0;
@@ -1237,6 +1287,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   }
   callback(nullptr, static_cast<int>(logical_size), static_cast<int>(width),
            static_cast<int>(height), stream_id.c_str(), &native_frame);
+  LogMacCaptureStartup(startup);
 }
 
 void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
