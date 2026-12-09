@@ -435,6 +435,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       bool submenu = false,
       bool selected = false,
       VoidCallback? onHover,
+      VoidCallback? onKeyboardActivate,
     }) {
       return _MenuActionRow(
         label: label,
@@ -449,6 +450,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         selected: selected,
         mobile: mobile,
         onHover: onHover,
+        onKeyboardActivate: onKeyboardActivate,
       );
     }
 
@@ -1144,6 +1146,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           );
         }
 
+        Widget backRow(VoidCallback back) => row(
+          '返回',
+          back,
+          icon: LucideIcons.chevronLeft,
+          onKeyboardActivate: mobile
+              ? null
+              : () {
+                  back();
+                  // The new page replaces the subtree and this focused row.
+                  _menuFocus.requestFocus();
+                },
+        );
+
         return Focus(
           focusNode: _menuFocus,
           onKeyEvent: (_, event) {
@@ -1179,19 +1194,11 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                         if (active != null &&
                             activeSub != null &&
                             !sideBySide) ...[
-                          row(
-                            '返回',
-                            _dismissSubGroup,
-                            icon: LucideIcons.chevronLeft,
-                          ),
+                          backRow(_dismissSubGroup),
                           divider(),
                           ...subItems(activeSub, false),
                         ] else if (active != null && !sideBySide) ...[
-                          row(
-                            '返回',
-                            _dismissGroup,
-                            icon: LucideIcons.chevronLeft,
-                          ),
+                          backRow(_dismissGroup),
                           divider(),
                           ...items(active, false),
                         ] else ...[
@@ -1281,6 +1288,7 @@ class _MenuActionRow extends StatefulWidget {
     this.submenu = false,
     this.selected = false,
     this.onHover,
+    this.onKeyboardActivate,
   });
 
   final String label;
@@ -1295,6 +1303,7 @@ class _MenuActionRow extends StatefulWidget {
   final bool submenu;
   final bool selected;
   final VoidCallback? onHover;
+  final VoidCallback? onKeyboardActivate;
 
   @override
   State<_MenuActionRow> createState() => _MenuActionRowState();
@@ -1302,6 +1311,7 @@ class _MenuActionRow extends StatefulWidget {
 
 class _MenuActionRowState extends State<_MenuActionRow> {
   bool _hovered = false;
+  bool _focusHighlighted = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1335,7 +1345,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
 
     final hasSubtitle = widget.subtitle != null && widget.subtitle!.isNotEmpty;
 
-    return MouseRegion(
+    final pointerRow = MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: (_) {
         if (!_hovered) setState(() => _hovered = true);
@@ -1359,6 +1369,12 @@ class _MenuActionRowState extends State<_MenuActionRow> {
             color: bgColor,
             borderRadius: BorderRadius.circular(6),
           ),
+          foregroundDecoration: _focusHighlighted
+              ? BoxDecoration(
+                  border: Border.all(color: tokens.brandBlue),
+                  borderRadius: BorderRadius.circular(6),
+                )
+              : null,
           child: Row(
             crossAxisAlignment: hasSubtitle
                 ? CrossAxisAlignment.start
@@ -1448,6 +1464,32 @@ class _MenuActionRowState extends State<_MenuActionRow> {
               ],
             ],
           ),
+        ),
+      ),
+    );
+    final onKeyboardActivate = widget.onKeyboardActivate;
+    if (onKeyboardActivate == null) return pointerRow;
+    return Semantics(
+      button: true,
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+              onKeyboardActivate,
+          const SingleActivator(
+            LogicalKeyboardKey.numpadEnter,
+            includeRepeats: false,
+          ): onKeyboardActivate,
+          const SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
+              onKeyboardActivate,
+        },
+        child: FocusableActionDetector(
+          enabled: enabled,
+          onShowFocusHighlight: (value) {
+            if (_focusHighlighted != value) {
+              setState(() => _focusHighlighted = value);
+            }
+          },
+          child: pointerRow,
         ),
       ),
     );
