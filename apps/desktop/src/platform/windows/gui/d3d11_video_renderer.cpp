@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +27,7 @@
 #include "platform/common/gui/native_video_frame_ref.h"
 #include "platform/common/gui/opengl_video_renderer.h"
 #include "platform/windows/gui/d3d11_cpu_frame.h"
+#include "platform/windows/gui/d3d11_video_constants_upload.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -190,12 +190,6 @@ float4 PSMain(VSOut i) : SV_Target {
   return float4(SampleVideo(i.uv), 1.0f);
 }
 )hlsl";
-
-struct RenderParamsCB {
-  float rect_ndc[4];
-  float uv_step[4];
-  float color_flags[4];
-};
 
 struct WglInteropProcs {
   PfnGlGenFramebuffers gen_framebuffers = nullptr;
@@ -393,6 +387,7 @@ struct WindowsD3D11VideoRenderer::Impl {
   ComPtr<ID3D11VertexShader> video_vs;
   ComPtr<ID3D11PixelShader> video_ps;
   ComPtr<ID3D11Buffer> video_cb;
+  D3D11VideoConstantsCache video_constants;
   ComPtr<ID3D11SamplerState> video_sampler;
   ComPtr<ID3D11RasterizerState> video_rs;
   int video_swap_w = 0;
@@ -449,6 +444,7 @@ struct WindowsD3D11VideoRenderer::Impl {
     video_swapchain.Reset();
     video_vs.Reset();
     video_ps.Reset();
+    video_constants.Reset();
     video_cb.Reset();
     video_sampler.Reset();
     video_rs.Reset();
@@ -489,13 +485,8 @@ struct WindowsD3D11VideoRenderer::Impl {
       return false;
     }
 
-    D3D11_BUFFER_DESC cb_desc{};
-    cb_desc.ByteWidth = sizeof(RenderParamsCB);
-    cb_desc.Usage = D3D11_USAGE_DYNAMIC;
-    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ComPtr<ID3D11Buffer> cb;
-    if (FAILED(target_device->CreateBuffer(&cb_desc, nullptr, &cb))) {
+    if (FAILED(CreateD3D11VideoConstantsBuffer(target_device, &cb))) {
       return false;
     }
 
@@ -776,63 +767,35 @@ struct WindowsD3D11VideoRenderer::Impl {
     const int target_w = video_swap_w;
     const int target_h = video_swap_h;
     const int content_y = std::clamp(vp.top_inset, 0, target_h);
-    const int content_h = target_h - content_y;
+    const bool has_video_to_draw = draw_video && content_y < target_h;
+
+    if (has_video_to_draw) {
+      const D3D11VideoConstantsKey constants_key{
+          target_w, target_h, content_y, frame.width, frame.height,
+          vp.zoom, vp.pan_x, vp.pan_y, is_bgra, bt709, full_range};
+      // The geometry/color buffer is renderer-owned and typically unchanged
+      // across a stream's frames. Skip WRITE_DISCARD rather than rename it.
+      HRESULT upload_hr = E_INVALIDARG;
+      if (!video_constants.Ensure(constants_key, [&](const auto& constants) {
+            upload_hr = UploadD3D11VideoConstants(
+                video_context.Get(), video_cb.Get(), constants);
+            return SUCCEEDED(upload_hr);
+          })) {
+        LOG_WARN("DirectComposition video constant upload failed (0x{:08x})",
+                 static_cast<uint32_t>(upload_hr));
+        if (upload_hr == DXGI_ERROR_DEVICE_REMOVED ||
+            upload_hr == DXGI_ERROR_DEVICE_RESET) {
+          ReleaseVideoDeviceResources();
+        }
+        return false;
+      }
+    }
 
     const float clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     video_context->OMSetRenderTargets(1, video_rtv.GetAddressOf(), nullptr);
     video_context->ClearRenderTargetView(video_rtv.Get(), clear_color);
 
-    if (draw_video && content_h > 0) {
-      int video_x = 0;
-      int video_y = content_y;
-      int video_w = target_w;
-      int video_h = content_h;
-      const double src_aspect =
-          static_cast<double>(frame.width) / frame.height;
-      const double dst_aspect = static_cast<double>(target_w) / content_h;
-      if (src_aspect > dst_aspect) {
-        video_h = std::max(1, static_cast<int>(target_w / src_aspect + 0.5));
-        video_y = content_y + (content_h - video_h) / 2;
-      } else {
-        video_w = std::max(1, static_cast<int>(content_h * src_aspect + 0.5));
-        video_x = (target_w - video_w) / 2;
-      }
-      if (vp.zoom != 1.0f) {
-        video_w = std::max(1, static_cast<int>(std::lround(video_w * vp.zoom)));
-        video_h = std::max(1, static_cast<int>(std::lround(video_h * vp.zoom)));
-        video_x = (target_w - video_w) / 2 + vp.pan_x;
-        video_y = content_y + (content_h - video_h) / 2 + vp.pan_y;
-      }
-
-      const float ndc_l = 2.0f * static_cast<float>(video_x) / target_w - 1.0f;
-      const float ndc_r =
-          2.0f * static_cast<float>(video_x + video_w) / target_w - 1.0f;
-      const float ndc_t = 1.0f - 2.0f * static_cast<float>(video_y) / target_h;
-      const float ndc_b =
-          1.0f - 2.0f * static_cast<float>(video_y + video_h) / target_h;
-
-      const bool downscale =
-          frame.width > video_w + 1 || frame.height > video_h + 1;
-      RenderParamsCB params{};
-      params.rect_ndc[0] = ndc_l;
-      params.rect_ndc[1] = ndc_t;
-      params.rect_ndc[2] = ndc_r;
-      params.rect_ndc[3] = ndc_b;
-      params.uv_step[0] = downscale ? (0.25f / static_cast<float>(video_w)) : 0.0f;
-      params.uv_step[1] = downscale ? (0.25f / static_cast<float>(video_h)) : 0.0f;
-      params.uv_step[2] = downscale ? 1.0f : 0.0f;
-      params.uv_step[3] = is_bgra ? 1.0f : 0.0f;
-      params.color_flags[0] = bt709 ? 1.0f : 0.0f;
-      params.color_flags[1] = full_range ? 1.0f : 0.0f;
-
-      D3D11_MAPPED_SUBRESOURCE mapped_cb{};
-      if (SUCCEEDED(video_context->Map(video_cb.Get(), 0,
-                                       D3D11_MAP_WRITE_DISCARD, 0,
-                                       &mapped_cb))) {
-        std::memcpy(mapped_cb.pData, &params, sizeof(params));
-        video_context->Unmap(video_cb.Get(), 0);
-      }
-
+    if (has_video_to_draw) {
       D3D11_VIEWPORT d3d_vp{};
       d3d_vp.TopLeftX = 0.0f;
       d3d_vp.TopLeftY = 0.0f;

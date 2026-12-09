@@ -352,12 +352,12 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   int initial_monitor_index_ = 0;
   int current_monitor_index_ = 0;
   std::string current_stream_id_;
-  // Stream identity committed to the live SCStream; updated only when a new
-  // stream starts or an async reconfigure/switch finishes so frames still
-  // arriving from the previous display are never tagged with the new stream id.
-  int active_monitor_index_ = 0;
+  // The active ID is already registered: Init/SwitchTo/ResetToInitialMonitor
+  // select a valid logical slot and OnShareableContentCreated validates the
+  // pending ID before it can be committed. The registered slot count is fixed
+  // after Init. A live switch commits at stream start or update completion
+  // so a pending ID is never used for frames from the previous display.
   std::string active_stream_id_;
-  int pending_monitor_index_ = 0;
   std::string pending_stream_id_;
 };
 
@@ -575,9 +575,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   current_monitor_index_ = initial_monitor_index_;
   current_display_ = display_id_map_[current_monitor_index_];
   current_stream_id_ = MakeDisplayStreamId(current_monitor_index_);
-  active_monitor_index_ = current_monitor_index_;
   active_stream_id_ = current_stream_id_;
-  pending_monitor_index_ = current_monitor_index_;
   pending_stream_id_ = current_stream_id_;
   return 0;
 }
@@ -646,7 +644,6 @@ int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
     current_display_ = display_it->second;
     current_stream_id_ = MakeDisplayStreamId(monitor_index);
     if (!capture_requested_ || stream_ == nil) {
-      active_monitor_index_ = current_monitor_index_;
       active_stream_id_ = current_stream_id_;
     }
     should_reconfigure = capture_requested_;
@@ -677,7 +674,6 @@ int ScreenCapturerSckImpl::ResetToInitialMonitor() {
     current_display_ = target_display;
     current_stream_id_ = MakeDisplayStreamId(target);
     if (!capture_requested_ || stream_ == nil) {
-      active_monitor_index_ = current_monitor_index_;
       active_stream_id_ = current_stream_id_;
     }
     should_reconfigure = capture_requested_ && stream_ != nil;
@@ -826,7 +822,6 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       current_monitor_index_ = logical_index;
       current_display_ = new_display;
       current_stream_id_ = stable_stream_id;
-      pending_monitor_index_ = logical_index;
       pending_stream_id_ = stable_stream_id;
       display_id_map_[logical_index] = new_display;
       CGRect bounds = CGDisplayBounds(new_display);
@@ -1003,7 +998,6 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
                             complete:privacy_filter_complete configuration:config error:error];
     };
 
-    active_monitor_index_ = pending_monitor_index_;
     active_stream_id_ = pending_stream_id_;
     [stream_ startCaptureWithCompletionHandler:handler];
   }
@@ -1038,7 +1032,6 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       stream_running_ = true;
       if (!received_frame_) stream_started_at_ = Clock::now();
       applied_configuration_ = configuration;
-      active_monitor_index_ = pending_monitor_index_;
       active_stream_id_ = pending_stream_id_;
       if (privacy_) privacy_->CaptureChanged(true);
       if (complete && !refresh && generation == configuration_generation_)
@@ -1206,10 +1199,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     if (!_on_data || !capture_requested_ || source != stream_) {
       return;
     }
-    stream_id = ResolveDisplayStreamId(active_stream_id_.c_str(),
-                                       display_info_list_.size(),
-                                       active_monitor_index_);
-    if (stream_id.empty()) {
+    if (active_stream_id_.empty()) {
       if (!invalid_stream_id_logged_) {
         LOG_ERROR("Dropping macOS frames without a registered stream id, "
                   "display_id={}",
@@ -1218,6 +1208,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
       }
       return;
     }
+    // Snapshot under the lock for delivery after unlock, when a concurrent
+    // switch can change active_stream_id_. No per-frame ID lookup is needed.
+    stream_id = active_stream_id_;
     invalid_stream_id_logged_ = false;
     received_frame_ = true;
     suspended_since_ = {};
@@ -1414,20 +1407,21 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
       attachment, (__bridge CFStringRef)SCStreamFrameInfoStatus);
   if (!status) return;
 
+  const NSInteger frame_status = status.integerValue;
+  const bool suspended = frame_status == SCFrameStatusBlank ||
+                         frame_status == SCFrameStatusSuspended ||
+                         frame_status == SCFrameStatusStopped;
+  // Idle/started/unknown status has no work. Do not contend with capture
+  // configuration, teardown or a previous callback for the lifetime lock.
+  if (!suspended && frame_status != SCFrameStatusComplete) return;
+
   std::lock_guard<std::mutex> lock(_capturer_lock);
   if (!_capturer) return;
-  // Status-only buffers may have no image. Observe suspension before asking
-  // for a pixel buffer; ordinary idle frames must not trigger recovery.
-  switch (status.integerValue) {
-    case SCFrameStatusBlank:
-    case SCFrameStatusSuspended:
-    case SCFrameStatusStopped:
-      _capturer->CaptureSuspended(stream);
-      return;
-    case SCFrameStatusComplete:
-      break;
-    default:
-      return;
+  // Suspension status-only buffers may have no image. Report them before
+  // asking for a pixel buffer, as before.
+  if (suspended) {
+    _capturer->CaptureSuspended(stream);
+    return;
   }
   // The sample buffer owns its image for the duration of this callback.
   _capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer));

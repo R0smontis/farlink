@@ -320,6 +320,16 @@ function setup_targets()
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/d3d11_cpu_frame_test.cpp")
 
+    -- Portable cache checks, plus real D3D11 Map/readback on Windows WARP.
+    target("d3d11_video_constants_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/d3d11_video_constants_test.cpp")
+        if is_os("windows") then
+            add_syslinks("d3d11")
+        end
+
     -- Packed CPU capture buffers outlive the callback when the asynchronous
     -- encoder retains them. Exercise ownership and conversion without DXGI/GDI.
     target("captured_nv12_frame_test")
