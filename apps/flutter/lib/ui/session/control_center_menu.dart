@@ -39,6 +39,15 @@ const _menuGap = 4.0;
 const _mainWidth = 236.0;
 const _narrowWidth = 276.0;
 
+String? windowedSmallWindowShortcut(TargetPlatform platform, bool fullscreen) {
+  if (fullscreen) return null;
+  return switch (platform) {
+    TargetPlatform.macOS => '⌃⌥U',
+    TargetPlatform.windows => 'Ctrl+Alt+U',
+    _ => null,
+  };
+}
+
 double _submenuWidth(_Group group) => switch (group) {
   _Group.display => 256,
   _Group.quality => 248,
@@ -833,7 +842,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 ctrl.setSmallWindowMode(!state.smallWindowMode);
               },
               icon: LucideIcons.pictureInPicture2,
-              shortcut: isMacHost ? '⌃⌥U' : 'Ctrl+Alt+U',
+              shortcut: windowedSmallWindowShortcut(
+                defaultTargetPlatform,
+                state.fullscreen,
+              ),
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             subGroupRow(

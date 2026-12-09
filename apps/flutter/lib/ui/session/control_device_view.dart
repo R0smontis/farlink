@@ -51,6 +51,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   bool _hideFullscreenBall = false;
   bool _swapCtrlCommand = false;
   final _localShortcutKeys = <PhysicalKeyboardKey>{};
+  bool _smallWindowShortcutPending = false;
   int _pointerEpoch = 0;
 
   KeyEventResult _handleLocalShortcut(
@@ -87,11 +88,48 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
       ctrl.selectSessionDisplay((selectedDisplay + 1) % displayCount);
     } else if (key == LogicalKeyboardKey.keyV && !viewOnlyLocked) {
       ctrl.setWatchOnly(!watchOnly);
+    } else if (key == LogicalKeyboardKey.keyU) {
+      // Read live window state; two physical presses can arrive before paint.
+      final current = ref.read(farlinkControllerProvider);
+      final shortcut = windowedSmallWindowShortcut(
+        defaultTargetPlatform,
+        current.fullscreen,
+      );
+      if (current.mobileViewer || shortcut == null) {
+        return KeyEventResult.ignored;
+      }
+      // Windows layouts can report AltGr as Ctrl + right Alt. That remains
+      // ordinary remote input, not the local Ctrl + left Alt shortcut.
+      if (defaultTargetPlatform == TargetPlatform.windows &&
+          (!keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altLeft) ||
+              keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altRight))) {
+        return KeyEventResult.ignored;
+      }
+      if (!event.synthesized) {
+        unawaited(
+          _toggleSmallWindowFromKeyboard(ctrl, !current.smallWindowMode),
+        );
+      }
     } else {
       return KeyEventResult.ignored;
     }
     _localShortcutKeys.add(event.physicalKey);
     return KeyEventResult.handled;
+  }
+
+  Future<void> _toggleSmallWindowFromKeyboard(
+    FarlinkController ctrl,
+    bool enabled,
+  ) async {
+    if (_smallWindowShortcutPending) return;
+    _smallWindowShortcutPending = true;
+    try {
+      await ctrl.setSmallWindowMode(enabled);
+    } catch (_) {
+      if (mounted) ctrl.emitToast('无法切换小窗模式', isError: true);
+    } finally {
+      _smallWindowShortcutPending = false;
+    }
   }
 
   final _elapsed = ValueNotifier(Duration.zero);
