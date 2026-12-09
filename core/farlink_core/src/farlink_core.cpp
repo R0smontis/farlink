@@ -32,6 +32,7 @@
 #include "platform.h"
 #include "platform/machine_identity.h"
 #include "platform/video_renderer.h"
+#include "privacy_report_snapshot.h"
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 
@@ -1034,7 +1035,6 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["lan_device_id"] = s->lan_device_id_;
           sj["lan_error"] = s->lan_session_->error;
         }
-        sj["status"] = ConnectionStatusName(s->connection_status_.load());
         sj["traversal"] = TraversalModeName(s->traversal_mode_.load());
         if (s->net_traffic_stats_.HasRecentReport()) {
           const auto stats = s->net_traffic_stats_.Load();
@@ -1067,14 +1067,25 @@ class FarlinkCoreEngine : public GuiRuntime {
           std::lock_guard vlock(s->video_settings_mutex_);
           sj["target_fps"] = s->requested_video_frame_rate_;
         }
+        MiniRtcConnectionStatus connection_status;
+        core_snapshot::PrivacyReportSnapshot privacy_report;
         {
           std::lock_guard plock(s->privacy_status_mutex_);
+          connection_status = s->connection_status_.load();
+          if (connection_status == MiniRtcConnectionConnected &&
+              !s->closing_.load() && s->privacy_status_received_) {
+            privacy_report = core_snapshot::ProjectPrivacyReport(
+                true, s->privacy_status_.state, s->privacy_status_tick_,
+                SDL_GetTicks());
+          }
           sj["privacy_active"] =
               s->privacy_status_.state == PrivacyState::on ||
               s->privacy_status_.overlay_active;
           sj["privacy_available"] =
               s->privacy_desktop_available_ && s->privacy_status_.supported;
         }
+        sj["status"] = ConnectionStatusName(connection_status);
+        core_snapshot::AppendPrivacyReport(sj, privacy_report);
         sj["credential_rejected"] = s->credential_rejected_.load() ||
             s->password_prompt_reset_pending_.load();
         sj["platform"] = PlatformName(s->remote_platform_atomic_.load());

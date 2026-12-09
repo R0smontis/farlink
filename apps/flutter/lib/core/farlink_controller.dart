@@ -1385,7 +1385,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final nextMap = Map<String, RemoteSessionState>.from(
       state.sessionOverrides,
     );
-    nextMap[remoteId] = transform(current);
+    final updated = transform(current);
+    // A desktop override can outlive the native row during reconnect.
+    // Keep the typed marker but get the reported phase only from native rows.
+    nextMap[remoteId] =
+        !state.mobileViewer && updated.privacyReport?.lastPhase != null
+        ? updated.copyWith(retirePrivacyReport: true)
+        : updated;
     state = state.copyWith(sessionOverrides: nextMap);
   }
 

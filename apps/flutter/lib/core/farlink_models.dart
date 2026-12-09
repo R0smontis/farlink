@@ -265,6 +265,56 @@ class DeviceEntry {
   }
 }
 
+enum PrivacyReportFreshness { absent, recent, stale }
+
+enum PrivacyReportPhase {
+  unsupported,
+  off,
+  starting,
+  on,
+  stopping,
+  failed,
+  unknown,
+}
+
+/// An optional ABI 2 observation. Recent means a receipt, not a live cover.
+class SessionPrivacyReport {
+  const SessionPrivacyReport._(this.freshness, this.lastPhase);
+  static const absent = SessionPrivacyReport._(
+    PrivacyReportFreshness.absent,
+    null,
+  );
+
+  final PrivacyReportFreshness freshness;
+  final PrivacyReportPhase? lastPhase;
+
+  static SessionPrivacyReport? tryParse(Object? value) {
+    if (value is! Map<Object?, Object?>) return null;
+    final freshness = switch (value['freshness']) {
+      'absent' => PrivacyReportFreshness.absent,
+      'recent' => PrivacyReportFreshness.recent,
+      'stale' => PrivacyReportFreshness.stale,
+      _ => null,
+    };
+    if (freshness == null) return null;
+    if (freshness == PrivacyReportFreshness.absent) {
+      return value.containsKey('last_state') ? null : absent;
+    }
+    final phase = switch (value['last_state']) {
+      'unsupported' => PrivacyReportPhase.unsupported,
+      'off' => PrivacyReportPhase.off,
+      'starting' => PrivacyReportPhase.starting,
+      'on' => PrivacyReportPhase.on,
+      'stopping' => PrivacyReportPhase.stopping,
+      'failed' => PrivacyReportPhase.failed,
+      'unknown' => PrivacyReportPhase.unknown,
+      _ => null,
+    };
+    if (phase == null) return null;
+    return SessionPrivacyReport._(freshness, phase);
+  }
+}
+
 class RemoteSessionState {
   const RemoteSessionState({
     required this.remoteId,
@@ -296,6 +346,7 @@ class RemoteSessionState {
     this.targetFps = 60,
     this.privacyActive = false,
     this.privacyAvailable = false,
+    this.privacyReport,
     this.credentialRejected = false,
     this.platform = 'unknown',
     this.cursorMode = 0,
@@ -344,6 +395,7 @@ class RemoteSessionState {
   final int targetFps;
   final bool privacyActive;
   final bool privacyAvailable;
+  final SessionPrivacyReport? privacyReport;
   final bool credentialRejected;
   final String platform;
   final int cursorMode;
@@ -391,6 +443,7 @@ class RemoteSessionState {
     int? selectedDisplay,
     int? targetFps,
     bool? privacyActive,
+    bool retirePrivacyReport = false,
     bool? gameMouseActive,
     int? cursorMode,
     int? volumePercent,
@@ -438,6 +491,13 @@ class RemoteSessionState {
       targetFps: targetFps ?? this.targetFps,
       privacyActive: privacyActive ?? this.privacyActive,
       privacyAvailable: privacyAvailable ?? this.privacyAvailable,
+      // Keep the typed marker, but never reuse its phase after a lifecycle
+      // transition or when this row is retained only as a UI fallback.
+      privacyReport:
+          privacyReport != null &&
+              (retirePrivacyReport || (status != null && status != this.status))
+          ? SessionPrivacyReport.absent
+          : privacyReport,
       credentialRejected: credentialRejected ?? this.credentialRejected,
       platform: platform ?? this.platform,
       cursorMode: cursorMode ?? this.cursorMode,
@@ -491,6 +551,7 @@ class RemoteSessionState {
       targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
       privacyActive: j['privacy_active'] as bool? ?? false,
       privacyAvailable: j['privacy_available'] as bool? ?? false,
+      privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),
       credentialRejected: j['credential_rejected'] as bool? ?? false,
       platform: j['platform'] as String? ?? 'unknown',
     );

@@ -10,7 +10,6 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
-import '../../core/session_safety_capabilities.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
@@ -19,6 +18,7 @@ import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'remote_key_code.dart';
 import 'session_network_panel.dart';
+import 'session_privacy_presentation.dart';
 import 'session_safety_popover.dart';
 import 'view_mode_toolbar.dart';
 import 'view_annotations.dart';
@@ -366,7 +366,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                   displayCount: s.displayCount,
                   watchOnly: s.watchOnly,
                   viewOnlyLocked: s.viewOnlyLocked,
-                  privacyReportedActive: s.reportsPrivacyActive(
+                  privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
                   ),
                   microphoneEnabled: s.microphoneEnabled,
@@ -575,7 +575,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                             traversal: session.traversal,
                             onOpenNetwork: ctrl.toggleStatsOverlay,
                             displayNumber: session.selectedDisplay + 1,
-                            safetyProtected: session.privacyReportedActive,
+                            privacyBadge: session.privacyBadge,
                             microphoneEnabled: session.microphoneEnabled,
                             onOpenSafety: _openSafetyPopover,
                             onToggleMicrophone: () {
@@ -1115,7 +1115,7 @@ class _SessionTopBar extends StatelessWidget {
     required this.onOpenMenu,
     required this.onOpenNetwork,
     required this.displayNumber,
-    required this.safetyProtected,
+    required this.privacyBadge,
     required this.microphoneEnabled,
     required this.onOpenSafety,
     required this.onToggleMicrophone,
@@ -1141,7 +1141,7 @@ class _SessionTopBar extends StatelessWidget {
   final void Function(BuildContext) onOpenMenu;
   final VoidCallback onOpenNetwork;
   final int displayNumber;
-  final bool safetyProtected;
+  final PrivacyStatusBadge privacyBadge;
   final bool microphoneEnabled;
   final void Function(BuildContext) onOpenSafety;
   final VoidCallback onToggleMicrophone;
@@ -1199,13 +1199,18 @@ class _SessionTopBar extends StatelessWidget {
                   padding: EdgeInsets.zero,
                   onPressed: () => onOpenSafety(btnCtx),
                   child: Icon(
-                    safetyProtected
-                        ? LucideIcons.shieldCheck
-                        : LucideIcons.shieldAlert,
+                    switch (privacyBadge) {
+                      PrivacyStatusBadge.legacyReportedOn =>
+                        LucideIcons.shieldCheck,
+                      PrivacyStatusBadge.recentReport => LucideIcons.shield,
+                      PrivacyStatusBadge.unconfirmed => LucideIcons.shieldAlert,
+                    },
                     size: 14,
-                    color: safetyProtected
-                        ? tokens.onlineGreen
-                        : tokens.warning,
+                    color: switch (privacyBadge) {
+                      PrivacyStatusBadge.legacyReportedOn => tokens.onlineGreen,
+                      PrivacyStatusBadge.recentReport => tokens.textMuted,
+                      PrivacyStatusBadge.unconfirmed => tokens.warning,
+                    },
                   ),
                 ),
               ),

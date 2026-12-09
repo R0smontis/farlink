@@ -8,6 +8,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
+import 'session_privacy_presentation.dart';
 
 /// ⑩ 安全状态浮层 (`Control.StateDetailView` / `24-cc-safety-status.png` in 05-界面结构.md).
 class SessionSafetyPopover extends ConsumerStatefulWidget {
@@ -61,20 +62,27 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
     final hasHostMuteChannel = session.hasHostMuteRequestChannel(
       desktopCoreLoaded: desktopCoreLoaded,
     );
-    final hasPrivacyReport = session.hasPrivacyReport(coreLoaded: coreLoaded);
-    final privacyReportedActive = session.reportsPrivacyActive(
-      coreLoaded: coreLoaded,
-    );
-
-    final badgeBg = privacyReportedActive
-        ? (isDark ? const Color(0xFF133322) : const Color(0xFFECFDF5))
-        : (isDark ? const Color(0xFF3A2812) : const Color(0xFFFFF4E6));
-    final badgeBorder = privacyReportedActive
-        ? (isDark ? const Color(0xFF235C3E) : const Color(0xFFA7F3D0))
-        : (isDark ? const Color(0xFF6B471C) : const Color(0xFFF5D0A9));
-    final badgeFg = privacyReportedActive
-        ? (isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D))
-        : (isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706));
+    final privacy = session.privacyReportPresentation(coreLoaded: coreLoaded);
+    final (badgeIcon, badgeBg, badgeBorder, badgeFg) = switch (privacy.badge) {
+      PrivacyStatusBadge.legacyReportedOn => (
+        LucideIcons.shieldCheck,
+        isDark ? const Color(0xFF133322) : const Color(0xFFECFDF5),
+        isDark ? const Color(0xFF235C3E) : const Color(0xFFA7F3D0),
+        isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D),
+      ),
+      PrivacyStatusBadge.recentReport => (
+        LucideIcons.shield,
+        tokens.workspaceBg,
+        tokens.border,
+        tokens.textSecondary,
+      ),
+      PrivacyStatusBadge.unconfirmed => (
+        LucideIcons.shieldAlert,
+        isDark ? const Color(0xFF3A2812) : const Color(0xFFFFF4E6),
+        isDark ? const Color(0xFF6B471C) : const Color(0xFFF5D0A9),
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706),
+      ),
+    };
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -168,18 +176,10 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Icon(
-                                        privacyReportedActive
-                                            ? LucideIcons.shieldCheck
-                                            : LucideIcons.shieldAlert,
-                                        size: 13,
-                                        color: badgeFg,
-                                      ),
+                                      Icon(badgeIcon, size: 13, color: badgeFg),
                                       const SizedBox(width: 4),
                                       Text(
-                                        privacyReportedActive
-                                            ? '已报告防窥'
-                                            : '防窥未确认',
+                                        privacy.badgeLabel,
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w500,
@@ -196,11 +196,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                           _SafetyRow(
                             icon: LucideIcons.eyeOff,
                             title: '防窥模式',
-                            subtitle: privacyReportedActive
-                                ? '被控端报告防窥已开启'
-                                : hasPrivacyReport
-                                ? '被控端未报告防窥开启'
-                                : '未收到可用的防窥状态',
+                            subtitle: privacy.detail,
                             trailing: ShadPopover(
                               controller: _privacyPopoverCtrl,
                               anchor: const ShadAnchorAuto(
@@ -227,10 +223,10 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     _DropdownItem(
-                                      label: '不启用',
-                                      selected:
-                                          hasPrivacyReport &&
-                                          !privacyReportedActive,
+                                      label: privacy.usesLegacyChoices
+                                          ? '不启用'
+                                          : '请求关闭',
+                                      selected: privacy.markOff,
                                       onTap: () {
                                         _privacyPopoverCtrl.hide();
                                         if (canPrivacy) {
@@ -244,8 +240,10 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                       },
                                     ),
                                     _DropdownItem(
-                                      label: '已开启',
-                                      selected: privacyReportedActive,
+                                      label: privacy.usesLegacyChoices
+                                          ? '已开启'
+                                          : '请求开启',
+                                      selected: privacy.markOn,
                                       onTap: () {
                                         _privacyPopoverCtrl.hide();
                                         if (canPrivacy) {
@@ -278,11 +276,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          privacyReportedActive
-                                              ? '已报告开启'
-                                              : hasPrivacyReport
-                                              ? '未开启'
-                                              : '不可用',
+                                          privacy.menuLabel,
                                           style: TextStyle(
                                             fontSize: 13,
                                             color: canPrivacy
@@ -455,10 +449,12 @@ class _DropdownItemState extends State<_DropdownItem> {
                 widget.label,
                 style: TextStyle(
                   fontSize: 12.5,
-                  fontWeight:
-                      widget.selected ? FontWeight.w600 : FontWeight.w400,
-                  color:
-                      widget.selected ? tokens.brandBlue : tokens.textPrimary,
+                  fontWeight: widget.selected
+                      ? FontWeight.w600
+                      : FontWeight.w400,
+                  color: widget.selected
+                      ? tokens.brandBlue
+                      : tokens.textPrimary,
                 ),
               ),
             ],
