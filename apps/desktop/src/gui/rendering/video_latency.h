@@ -381,19 +381,24 @@ class VideoLatencyStats
     void Add(uint64_t frame_id, double ms, bool estimated) {
       if (!std::isfinite(ms) || ms < 0 || frame_id == 0) return;
       std::lock_guard lock(mutex_);
-      // The ring is tiny; a linear scan for the same frame id is faster than
-      // any index structure and bounded by 60 iterations worst-case.
-      for (size_t i = 0; i < size_; ++i) {
-        auto& slot = ring_[(head_ + i) % kCapacity];
-        if (slot.frame_id != frame_id) continue;
-        // Upgrade in place only when a true presentation replaces an earlier
-        // estimate. Redraws and duplicate completions keep the first sample so
-        // static UI repaints cannot inflate render latency.
-        if (slot.estimated && !estimated) {
-          slot.ms = ms;
-          slot.estimated = false;
+      if (frame_id > highest_frame_id_) {
+        // IDs are issued in order, but callbacks may arrive out of order.
+        // An ID above all recorded IDs cannot already be in the ring;
+        // append without scanning up to 60 older samples.
+        highest_frame_id_ = frame_id;
+      } else {
+        // The late estimate-upgrade path usually targets a recent entry.
+        // Search backwards, preserving the same in-place replacement and
+        // bounded eviction behavior when the callback is deeply delayed.
+        for (size_t i = size_; i != 0; --i) {
+          auto& slot = ring_[(head_ + i - 1) % kCapacity];
+          if (slot.frame_id != frame_id) continue;
+          if (slot.estimated && !estimated) {
+            slot.ms = ms;
+            slot.estimated = false;
+          }
+          return;
         }
-        return;
       }
       AppendLocked(ms, frame_id, estimated);
     }
@@ -438,6 +443,7 @@ class VideoLatencyStats
       std::lock_guard lock(mutex_);
       head_ = 0;
       size_ = 0;
+      highest_frame_id_ = 0;
     }
 
    private:
@@ -460,6 +466,7 @@ class VideoLatencyStats
     std::array<Slot, kCapacity> ring_{};
     size_t head_ = 0;
     size_t size_ = 0;
+    uint64_t highest_frame_id_ = 0;
   };
 
   // Copy-out snapshot of the per-stage rolling windows. Read by the HUD once

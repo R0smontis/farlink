@@ -185,6 +185,41 @@ void TestRenderWindowDuplicateRedrawsKeepFirstSample() {
              "late duplicate cannot inflate true render max");
 }
 
+void TestRenderWindowOutOfOrderAndWrappedIds() {
+  VideoLatencyStats::StageWindow window;
+  window.Add(200, 9.0, true);
+  window.Add(150, 7.0, true);    // First callback for this older identity.
+  window.Add(173, 11.0, false);  // First true callback arrives out of order.
+  window.Add(150, 4.0, false);   // Replace the older estimate in place.
+  window.Add(150, 30.0, true);   // A later estimate must not win.
+  window.Add(200, 8.0, false);
+  auto snap = window.Get();
+  Expect(snap.samples == 3, "older unseen frame keeps an independent slot");
+  ExpectNear(snap.mean_ms, 23.0 / 3.0, 1e-9, "out-of-order upgrade mean");
+  ExpectNear(snap.p95_ms, 11.0, 1e-9, "out-of-order upgrade p95");
+  ExpectNear(snap.max_ms, 11.0, 1e-9, "out-of-order upgrade max");
+
+  for (uint64_t i = 1000; i < 1060; ++i) window.Add(i, 1.0, false);
+  // Existing semantics permit an ID that's no longer in the bounded window
+  // to get a new slot; the high-water mark isn't an admission filter.
+  window.Add(150, 50.0, true);
+  window.Add(150, 5.0, false);
+  window.Add(150, 6.0, false);
+  snap = window.Get();
+  Expect(snap.samples == 60, "older evicted identity still uses bounded ring");
+  ExpectNear(snap.mean_ms, 64.0 / 60.0, 1e-9, "wrapped upgrade mean");
+  ExpectNear(snap.p95_ms, 1.0, 1e-9, "wrapped upgrade p95");
+  ExpectNear(snap.max_ms, 5.0, 1e-9, "first true endpoint still wins after wrap");
+
+  window.Reset();
+  window.Add(2, 4.0, false);
+  window.Add(1, 2.0, true);
+  window.Add(1, 3.0, false);
+  snap = window.Get();
+  Expect(snap.samples == 2, "reset accepts a reseeded stream");
+  ExpectNear(snap.mean_ms, 3.5, 1e-9, "reset out-of-order replacement mean");
+}
+
 void TestRenderWindowResetIsolation() {
   auto stats = std::make_shared<VideoLatencyStats>();
   DriveFrame(stats, 0, -1, 3.0, 100.0, 106.0);
@@ -280,6 +315,7 @@ int main() {
   TestDecodeWindowEviction();
   TestRenderWindowStats();
   TestRenderWindowDuplicateRedrawsKeepFirstSample();
+  TestRenderWindowOutOfOrderAndWrappedIds();
   TestRenderWindowResetIsolation();
   TestClassifyBottleneck();
   TestPlayoutWaitSeparation();
