@@ -1,0 +1,160 @@
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/main.dart';
+import 'package:farlink_app/ui/session/control_device_view.dart';
+import 'package:farlink_app/ui/session/session_network_panel.dart';
+import 'package:farlink_app/ui/split_home/remote_assist_page.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+class _PollController extends FarlinkController {
+  _PollController(this.mobile) : super(autoStartCore: false);
+
+  final bool mobile;
+  int version = 0;
+
+  // Simulate the provider outputs of the desktop snapshot and mobile event
+  // routes. This exercises the actual session widgets without a native peer.
+  void sample({RemoteSessionState? session}) {
+    state = state.copyWith(
+      section: HomeSection.remoteAssist,
+      activeSessionId: session?.remoteId,
+      clearActiveSession: session == null,
+      snapshot: CoreSnapshot(
+        coreLoaded: true,
+        stateVersion: ++version,
+        local: LocalDeviceState(platform: mobile ? 'android' : 'macos'),
+        sessions: !mobile && session != null ? [session] : const [],
+      ),
+      sessionOverrides: mobile && session != null
+          ? {session.remoteId: session}
+          : const {},
+    );
+  }
+}
+
+void main() {
+  for (final mobile in [false, true]) {
+    testWidgets(
+      '${mobile ? 'Mobile events' : 'Desktop snapshots'} isolate network-only rebuilds',
+      (tester) async {
+        tester.view.physicalSize = const Size(1024, 768);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final controller = _PollController(mobile)..sample();
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              farlinkControllerProvider.overrideWith((_) => controller),
+            ],
+            child: const FarlinkApp(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteAssistPage), findsOneWidget);
+
+        var rootBuilds = 0;
+        var sessionBuilds = 0;
+        var panelBuilds = 0;
+        final previous = debugOnRebuildDirtyWidget;
+        debugOnRebuildDirtyWidget = (element, builtOnce) {
+          previous?.call(element, builtOnce);
+          final widget = element.widget;
+          if (widget.runtimeType.toString() == '_FarlinkRootHost') rootBuilds++;
+          if (widget is ControlDeviceView) sessionBuilds++;
+          if (widget is SessionNetworkPanel) panelBuilds++;
+        };
+        addTearDown(() => debugOnRebuildDirtyWidget = previous);
+
+        for (var i = 0; i < 12; i++) {
+          controller.sample();
+          await tester.pump();
+        }
+        final idleRootBuilds = rootBuilds;
+
+        final session = RemoteSessionState(
+          remoteId: 'peer',
+          displayName: 'Peer',
+          width: 1920,
+          height: 1080,
+        );
+        controller.sample(session: session);
+        await tester.pumpAndSettle();
+        expect(find.text('连接中'), findsOneWidget);
+        final connected = session.copyWith(
+          status: 'connected',
+          traversal: 'direct',
+        );
+        controller.sample(session: connected);
+        await tester.pumpAndSettle();
+        expect(find.text('直连'), findsOneWidget);
+        expect(find.text('网络状态'), findsNothing);
+        rootBuilds = sessionBuilds = panelBuilds = 0;
+
+        RemoteSessionState reading(int index) => connected.copyWith(
+          fps: 60,
+          network: SessionNetworkStats(
+            rttMs: index + .5,
+            videoBitrateBps: 3400000,
+            videoLoss: .01,
+            encrypted: true,
+          ),
+        );
+        for (var i = 1; i <= 12; i++) {
+          controller.sample(session: reading(i));
+          await tester.pump();
+        }
+        final hiddenBuilds = (rootBuilds, sessionBuilds, panelBuilds);
+        await tester.tap(find.text('直连'));
+        await tester.pumpAndSettle();
+        expect(find.text('网络状态'), findsOneWidget);
+        expect(find.text('12.5 ms'), findsOneWidget);
+        rootBuilds = sessionBuilds = panelBuilds = 0;
+        for (var i = 13; i <= 24; i++) {
+          controller.sample(session: reading(i));
+          await tester.pump();
+        }
+        expect(find.text('24.5 ms'), findsOneWidget);
+        final visibleBuilds = (rootBuilds, sessionBuilds, panelBuilds);
+        for (var i = 0; i < 12; i++) {
+          controller.sample(
+            session: reading(24),
+          ); // Identical values in new objects.
+          await tester.pump();
+        }
+        final duplicatePanelBuilds = panelBuilds - visibleBuilds.$3;
+
+        controller.sample(session: reading(24).copyWith(traversal: 'relay'));
+        await tester.pumpAndSettle();
+        expect(find.text('中转'), findsNWidgets(2));
+        Brightness brightness() => ShadTheme.of(
+          tester.element(find.byType(SessionNetworkPanel)),
+        ).brightness;
+        expect(brightness(), Brightness.light);
+        controller.cycleThemeMode();
+        await tester.pumpAndSettle();
+        expect(brightness(), Brightness.dark);
+        await tester.tap(find.text('中转').first);
+        await tester.pumpAndSettle();
+        expect(find.text('网络状态'), findsNothing);
+
+        controller.sample(session: connected.copyWith(status: 'failed'));
+        await tester.pumpAndSettle();
+        expect(find.text('与 Peer 的连接已中断'), findsOneWidget);
+        controller.sample();
+        await tester.pumpAndSettle();
+        expect(find.byType(ControlDeviceView), findsNothing);
+        expect(find.byType(RemoteAssistPage), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+
+        expect(
+          (idleRootBuilds, hiddenBuilds, visibleBuilds, duplicatePanelBuilds),
+          (0, (0, 0, 0), (0, 0, 12), 0),
+        );
+      },
+    );
+  }
+}

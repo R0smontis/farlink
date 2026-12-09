@@ -52,15 +52,20 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
 
   KeyEventResult _handleLocalShortcut(
     KeyEvent event,
-    FarlinkController ctrl,
-    FarlinkAppState state,
-    RemoteSessionState session,
-  ) {
+    FarlinkController ctrl, {
+    required bool mobileViewer,
+    required bool fullscreen,
+    required bool connected,
+    required int displayCount,
+    required int selectedDisplay,
+    required bool watchOnly,
+    required bool viewOnlyLocked,
+  }) {
     if (_localShortcutKeys.contains(event.physicalKey)) {
       if (event is KeyUpEvent) _localShortcutKeys.remove(event.physicalKey);
       return KeyEventResult.handled;
     }
-    if (event is! KeyDownEvent || state.mobileViewer) {
+    if (event is! KeyDownEvent || mobileViewer) {
       return KeyEventResult.ignored;
     }
     final keys = HardwareKeyboard.instance;
@@ -72,15 +77,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.enter) {
-      unawaited(ctrl.setFullscreen(!state.fullscreen));
+      unawaited(ctrl.setFullscreen(!fullscreen));
     } else if (key == LogicalKeyboardKey.keyN &&
-        session.isConnected &&
-        session.displayCount > 1) {
-      ctrl.selectSessionDisplay(
-        (session.selectedDisplay + 1) % session.displayCount,
-      );
-    } else if (key == LogicalKeyboardKey.keyV && !session.viewOnlyLocked) {
-      ctrl.setWatchOnly(!session.watchOnly);
+        connected &&
+        displayCount > 1) {
+      ctrl.selectSessionDisplay((selectedDisplay + 1) % displayCount);
+    } else if (key == LogicalKeyboardKey.keyV && !viewOnlyLocked) {
+      ctrl.setWatchOnly(!watchOnly);
     } else {
       return KeyEventResult.ignored;
     }
@@ -253,9 +256,44 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(farlinkControllerProvider);
+    // Keep sample-only updates out of the video/toolbar subtree. The visible
+    // network panel independently watches the fields it shows.
+    final state = ref.watch(
+      farlinkControllerProvider.select((value) {
+        final s = value.activeSession;
+        return (
+          activeTextureId: value.activeTextureId,
+          fullscreen: value.fullscreen,
+          mobileViewer: value.mobileViewer,
+          smallWindowMode: value.smallWindowMode,
+          smallWindowOpacity: value.smallWindowOpacity,
+          showStatsOverlay: value.showStatsOverlay,
+          session: s == null
+              ? null
+              : (
+                  remoteId: s.remoteId,
+                  displayName: s.displayName,
+                  status: s.status,
+                  isConnected: s.isConnected,
+                  traversal: s.traversal,
+                  width: s.width,
+                  height: s.height,
+                  credentialRejected: s.credentialRejected,
+                  selectedDisplay: s.selectedDisplay,
+                  displayCount: s.displayCount,
+                  watchOnly: s.watchOnly,
+                  viewOnlyLocked: s.viewOnlyLocked,
+                  virtualScreenActive: s.virtualScreenActive,
+                  privacyActive: s.privacyActive,
+                  hostMute: s.hostMute,
+                  autoLockScreen: s.autoLockScreen,
+                  microphoneEnabled: s.microphoneEnabled,
+                ),
+        );
+      }),
+    );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    final session = state.activeSession;
+    final session = state.session;
     final tokens = FarlinkTokens.of(context);
     if (session == null) return const SizedBox.shrink();
     ref.listen(
@@ -309,7 +347,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
         }
         if (_menuAnchor == null &&
             _safetyAnchor == null &&
-            _handleLocalShortcut(event, ctrl, state, session) ==
+            _handleLocalShortcut(
+                  event,
+                  ctrl,
+                  mobileViewer: state.mobileViewer,
+                  fullscreen: state.fullscreen,
+                  connected: session.isConnected,
+                  displayCount: session.displayCount,
+                  selectedDisplay: session.selectedDisplay,
+                  watchOnly: session.watchOnly,
+                  viewOnlyLocked: session.viewOnlyLocked,
+                ) ==
                 KeyEventResult.handled) {
           return KeyEventResult.handled;
         }
@@ -370,7 +418,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                         normY: ny,
                         wheelY: wheel,
                       ),
-                      onReconnect: () => _reconnect(ctrl, session),
+                      onReconnect: () async {
+                        final active = ref
+                            .read(farlinkControllerProvider)
+                            .activeSession;
+                        if (active != null &&
+                            active.remoteId == session.remoteId) {
+                          await _reconnect(ctrl, active);
+                        }
+                      },
                       onDisconnect: ctrl.disconnectActiveSession,
                     ),
                   ),
@@ -474,7 +530,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                 ),
 
                 SessionNetworkPanel(
-                  session: session,
                   viewport: constraints.biggest,
                   visible: state.showStatsOverlay && !state.smallWindowMode,
                 ),

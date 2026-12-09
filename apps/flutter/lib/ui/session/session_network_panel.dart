@@ -1,25 +1,55 @@
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
-import '../../core/farlink_models.dart';
+import '../../core/farlink_controller.dart';
 import '../../theme/farlink_theme.dart';
 
-class SessionNetworkPanel extends StatefulWidget {
+class SessionNetworkPanel extends ConsumerStatefulWidget {
   const SessionNetworkPanel({
     super.key,
-    required this.session,
     required this.viewport,
     required this.visible,
   });
 
-  final RemoteSessionState session;
   final Size viewport;
   final bool visible;
 
   @override
-  State<SessionNetworkPanel> createState() => _SessionNetworkPanelState();
+  ConsumerState<SessionNetworkPanel> createState() =>
+      _SessionNetworkPanelState();
+}
+
+typedef _NetworkReadout = ({
+  String traversal,
+  int width,
+  int height,
+  int fps,
+  double? rttMs,
+  int? videoBitrateBps,
+  double? videoLoss,
+  bool? encrypted,
+  bool privacyAvailable,
+  bool privacyActive,
+});
+
+_NetworkReadout? _networkReadout(FarlinkAppState state) {
+  final session = state.activeSession;
+  if (session == null) return null;
+  return (
+    traversal: session.traversal,
+    width: session.width,
+    height: session.height,
+    fps: session.fps,
+    rttMs: session.network.rttMs,
+    videoBitrateBps: session.network.videoBitrateBps,
+    videoLoss: session.network.videoLoss,
+    encrypted: session.network.encrypted,
+    privacyAvailable: session.privacyAvailable,
+    privacyActive: session.privacyActive,
+  );
 }
 
 enum _NetworkField {
@@ -35,7 +65,7 @@ enum _NetworkField {
   const _NetworkField(this.label);
   final String label;
 
-  String value(RemoteSessionState s) => switch (this) {
+  String value(_NetworkReadout s) => switch (this) {
     route => switch (s.traversal) {
       'direct' => '直连',
       'relay' => '中转',
@@ -43,19 +73,14 @@ enum _NetworkField {
     },
     picture => s.width > 0 && s.height > 0 ? '${s.width} × ${s.height}' : '—',
     fps => s.fps > 0 ? '${s.fps} fps' : '—',
-    rtt =>
-      s.network.rttMs == null
-          ? '—'
-          : '${s.network.rttMs!.toStringAsFixed(1)} ms',
+    rtt => s.rttMs == null ? '—' : '${s.rttMs!.toStringAsFixed(1)} ms',
     bitrate =>
-      s.network.videoBitrateBps == null
+      s.videoBitrateBps == null
           ? '—'
-          : '${(s.network.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps',
+          : '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps',
     loss =>
-      s.network.videoLoss == null
-          ? '—'
-          : '${(s.network.videoLoss! * 100).toStringAsFixed(1)}%',
-    encryption => switch (s.network.encrypted) {
+      s.videoLoss == null ? '—' : '${(s.videoLoss! * 100).toStringAsFixed(1)}%',
+    encryption => switch (s.encrypted) {
       true => '已加密',
       false => '未加密',
       null => '—',
@@ -69,7 +94,7 @@ enum _NetworkField {
   };
 }
 
-class _SessionNetworkPanelState extends State<SessionNetworkPanel> {
+class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
   final fields = _NetworkField.values.toSet();
   Offset? position;
   double width = 240;
@@ -147,6 +172,10 @@ class _SessionNetworkPanelState extends State<SessionNetworkPanel> {
         widget.viewport.height < 96) {
       return const SizedBox.shrink();
     }
+    final readout = ref.watch(
+      farlinkControllerProvider.select(_networkReadout),
+    );
+    if (readout == null) return const SizedBox.shrink();
     final tokens = FarlinkTokens.of(context);
     final maxW = widget.viewport.width - 16;
     final maxH = widget.viewport.height - 16;
@@ -244,7 +273,7 @@ class _SessionNetworkPanelState extends State<SessionNetworkPanel> {
                                       ),
                                     Expanded(
                                       child: Text(
-                                        field.value(widget.session),
+                                        field.value(readout),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         textAlign: showLabels

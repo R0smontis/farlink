@@ -110,7 +110,11 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(farlinkControllerProvider);
+    final (hasSession, toast) = ref.watch(
+      farlinkControllerProvider.select(
+        (value) => (value.activeSession != null, value.latestToast),
+      ),
+    );
     ref.listen(
       farlinkControllerProvider.select((value) {
         final s = value.activeSession;
@@ -131,7 +135,6 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
         },
       );
     }
-    final toast = state.latestToast;
     if (toast != null && toast.id != _lastToastId) {
       _lastToastId = toast.id;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -156,7 +159,7 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
       });
     }
 
-    return state.activeSession != null
+    return hasSession
         ? const ControlDeviceView()
         : const SafeArea(child: SplitHomeShell());
   }
