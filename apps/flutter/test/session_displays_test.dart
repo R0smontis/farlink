@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import '../lib/core/session_displays.dart';
+import 'package:farlink_app/core/session_displays.dart';
 
 void main() {
   final rows = [

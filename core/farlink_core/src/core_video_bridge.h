@@ -5,6 +5,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -219,8 +220,8 @@ class CoreVideoBridge final : public VideoRenderer {
 
  public:
   void EndDelivery() {
-    // Wait for an in-flight callback before Flutter retires its texture.
-    std::lock_guard delivery_lock(delivery_mutex_);
+    // Wait for all in-flight callbacks before Flutter retires its texture.
+    std::unique_lock delivery_lock(delivery_mutex_);
     delivering_ = false;
   }
 
@@ -228,7 +229,7 @@ class CoreVideoBridge final : public VideoRenderer {
   bool Dispatch(std::string_view remote_id, int width, int height,
                 const uint8_t* data, size_t size, void* native_buffer, Format format,
                 uint64_t generation) {
-    std::lock_guard delivery_lock(delivery_mutex_);
+    std::shared_lock delivery_lock(delivery_mutex_);
     if (!delivering_) return false;
     const uint64_t seq = ++sequence_;
     FarlinkVideoFrameCallback fn;
@@ -255,14 +256,14 @@ class CoreVideoBridge final : public VideoRenderer {
   std::shared_ptr<FarlinkVideoFrameCallback> cb_fn_;
   std::shared_ptr<void*> cb_user_data_;
 
-  std::mutex delivery_mutex_;
+  std::shared_mutex delivery_mutex_;
   std::mutex gpu_delivery_mutex_;
   mutable std::mutex frame_mutex_;
   std::atomic<uint64_t> generation_{0};
   std::shared_ptr<PackedFrame> latest_;
   std::shared_ptr<PackedFrame> spare_;
-  uint64_t sequence_ = 0;  // Guarded by delivery_mutex_.
-  bool delivering_ = true;  // Guarded by delivery_mutex_.
+  std::atomic<uint64_t> sequence_{0};
+  bool delivering_ = true;  // Guarded by delivery_mutex_ (shared read, unique write).
   std::atomic<Format> media_output_{Format::unknown};
 #ifdef __APPLE__
   MacTrueColorTexture true_color_texture_;

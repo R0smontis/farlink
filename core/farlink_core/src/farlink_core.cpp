@@ -187,6 +187,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
 
     settings_.Load();
+    enable_self_hosted_ = config_center_->IsSelfHosted();
+    enable_self_hosted_last_ = enable_self_hosted_;
     if (thumbnail_) {
       thumbnail_->SetSavePreviews(config_center_->IsSaveRemotePreviews());
     }

@@ -3,7 +3,6 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/foreground_shortcuts.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';

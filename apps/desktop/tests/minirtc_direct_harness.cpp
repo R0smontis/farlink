@@ -341,11 +341,29 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
   });
-  sender.detach();
+
+  auto cleanup = [&] {
+    stop_sending.store(true);
+    if (sender.joinable()) sender.join();
+    offerer.stop.store(true);
+    answerer.stop.store(true);
+    if (offerer.peer) MiniRtcCloseDirectSession(offerer.peer);
+    if (answerer.peer) MiniRtcCloseDirectSession(answerer.peer);
+    if (offerer.pump_thread.joinable()) offerer.pump_thread.join();
+    if (answerer.pump_thread.joinable()) answerer.pump_thread.join();
+    if (offerer.peer) MiniRtcDestroyPeer(&offerer.peer);
+    if (answerer.peer) MiniRtcDestroyPeer(&answerer.peer);
+    if (answerer.playback_stream) {
+      SDL_DestroyAudioStream(answerer.playback_stream);
+      answerer.playback_stream = nullptr;
+    }
+    SDL_Quit();
+  };
 
   if (MiniRtcStartDirectSession(offerer.peer, true) != 0 ||
       MiniRtcStartDirectSession(answerer.peer, false) != 0) {
     std::fprintf(stderr, "start direct failed\n");
+    cleanup();
     return 1;
   }
 
@@ -357,6 +375,7 @@ int main(int argc, char** argv) {
   }
   if (!offerer.connected.load() || !answerer.connected.load()) {
     std::fprintf(stderr, "connection timeout\n");
+    cleanup();
     return 1;
   }
   const int64_t connected_us = offerer.connected_at_us.load() - t_offer_start;
@@ -385,16 +404,30 @@ int main(int argc, char** argv) {
 
   stop_audio.store(true);
   audio_sender.join();
+  const int at_stop = answerer.audio_frames_received.load();
+  const int64_t drain_deadline = NowUs() + 2'000'000;
+  int last_audio_frames = at_stop;
+  int64_t last_change_us = NowUs();
+  while (NowUs() < drain_deadline) {
+    const int current_frames = answerer.audio_frames_received.load();
+    const int queued_now = SDL_GetAudioStreamQueued(answerer.playback_stream);
+    if (current_frames != last_audio_frames || queued_now > 0) {
+      last_audio_frames = current_frames;
+      last_change_us = NowUs();
+    }
+    if (queued_now == 0 && (NowUs() - last_change_us) >= 150'000) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
   const int received_audio = answerer.audio_frames_received.load();
   const int queued_audio_bytes = answerer.audio_bytes_queued.load();
-  const int64_t drain_deadline = NowUs() + 2'000'000;
-  while (SDL_GetAudioStreamQueued(answerer.playback_stream) > 0 &&
-         NowUs() < drain_deadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   const bool queue_drained = SDL_GetAudioStreamQueued(answerer.playback_stream) == 0;
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   const bool stopped_after_withdrawal =
-      answerer.audio_frames_received.load() == received_audio;
+      answerer.audio_frames_received.load() == received_audio &&
+      SDL_GetAudioStreamQueued(answerer.playback_stream) == 0 &&
+      (received_audio - at_stop) <= 15;
 
   const int64_t first_frame_us =
       answerer.first_frame_at_us.load() - t_offer_start;
@@ -413,17 +446,7 @@ int main(int argc, char** argv) {
               answerer.nonzero_audio_samples.load(), answerer.audio_output_errors.load(),
               (int)stopped_after_withdrawal);
 
-  stop_sending.store(true);
-  offerer.stop.store(true);
-  answerer.stop.store(true);
-  MiniRtcCloseDirectSession(offerer.peer);
-  MiniRtcCloseDirectSession(answerer.peer);
-  if (offerer.pump_thread.joinable()) offerer.pump_thread.join();
-  if (answerer.pump_thread.joinable()) answerer.pump_thread.join();
-  MiniRtcDestroyPeer(&offerer.peer);
-  MiniRtcDestroyPeer(&answerer.peer);
-  SDL_DestroyAudioStream(answerer.playback_stream);
-  SDL_Quit();
+  cleanup();
   return answerer.first_frame.load() && received_audio >= 25 && queued_audio_bytes > 0 &&
                  queue_drained && answerer.audio_output_errors.load() == 0 &&
                  stopped_after_withdrawal
