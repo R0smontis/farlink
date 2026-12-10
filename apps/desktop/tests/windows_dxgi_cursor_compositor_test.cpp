@@ -418,11 +418,11 @@ void RunDeviceChecksFor(const ComPtr<ID3D11Device>& device,
   // Reject mismatched resources instead of copying a partial overlay.
   {
     auto clean = CreateBgraTexture(device.Get(), kWidth, kHeight, &desktop);
-    auto small = CreateBgraTexture(device.Get(), kWidth / 2, kHeight / 2,
-                                   nullptr);
+    auto smaller = CreateBgraTexture(device.Get(), kWidth / 2, kHeight / 2,
+                                     nullptr);
     crossdesk::DxgiCursorCompositor compositor(device.Get());
     bool drawn = false;
-    Expect(!compositor.Compose(clean.Get(), small.Get(), color.info, 0, 0, true,
+    Expect(!compositor.Compose(clean.Get(), smaller.Get(), color.info, 0, 0, true,
                                &drawn),
            "mismatched texture sizes must be rejected");
     crossdesk::DxgiCursorCompositor invalid(nullptr);

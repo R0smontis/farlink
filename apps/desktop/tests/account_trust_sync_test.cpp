@@ -48,12 +48,15 @@ int main() {
   const auto dir_a = MakeTempDir("host_a");
   const auto dir_b = MakeTempDir("peer_b");
   const auto dir_c = MakeTempDir("peer_c");
+  const auto trusted_a = dir_a / "trusted";
+  const auto trusted_b = dir_b / "trusted";
+  const auto trusted_c = dir_c / "trusted";
 
-  TrustedDevices peer_b(dir_b, dir_b / "cache");
-  TrustedDevices peer_c(dir_c, dir_c / "cache");
+  TrustedDevices peer_b(trusted_b, dir_b / "cache");
+  TrustedDevices peer_c(trusted_c, dir_c / "cache");
 
   {
-    TrustedDevices host(dir_a, dir_a / "cache");
+    TrustedDevices host(trusted_a, dir_a / "cache");
 
     // Manual pair peer B.
     TrustedDevices::Device manual_b{peer_b.PublicKey(), "Manual-B", "100000001",
@@ -94,7 +97,7 @@ int main() {
     Expect(saw_c_account, "reconcile must persist account peer source");
 
     // Reload from disk and verify source field persisted properly.
-    TrustedDevices reloaded(dir_a, dir_a / "cache", true);
+    TrustedDevices reloaded(trusted_a, dir_a / "cache", true);
     Expect(reloaded.Contains(peer_b.PublicKey(), false),
            "reloaded manual peer must stay trusted with allow_account_trust=false");
     Expect(reloaded.Contains(peer_c.PublicKey(), true),
@@ -174,7 +177,7 @@ int main() {
            "verified machine IPC can report an explicit manual pairing added at the host");
 
     reloaded.Remove(peer_c.PublicKey());
-    TrustedDevices after_removal(dir_a, dir_a / "cache", true);
+    TrustedDevices after_removal(trusted_a, dir_a / "cache", true);
     after_removal.ReconcileAccountDevices({acct_b, acct_c});
     Expect(!after_removal.Contains(peer_c.PublicKey(), true) &&
                after_removal.Contains(peer_b.PublicKey(), false),
