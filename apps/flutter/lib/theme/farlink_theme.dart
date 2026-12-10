@@ -420,48 +420,38 @@ ShadThemeData buildFarlinkTheme(
           ring: primary,
         );
 
-  const popoverEffects = [
-    FadeEffect(
-      begin: 0.0,
-      end: 1.0,
-      duration: Duration(milliseconds: 85),
-      curve: Curves.easeOutCubic,
-    ),
-    ScaleEffect(
-      begin: Offset(0.97, 0.97),
-      end: Offset(1.0, 1.0),
-      duration: Duration(milliseconds: 85),
-      curve: Curves.easeOutCubic,
-    ),
-  ];
-  const dialogAnimateIn = [
-    FadeEffect(
-      begin: 0.0,
-      end: 1.0,
-      duration: Duration(milliseconds: 110),
-      curve: Curves.easeOutCubic,
-    ),
-    ScaleEffect(
-      begin: Offset(0.96, 0.96),
-      end: Offset(1.0, 1.0),
-      duration: Duration(milliseconds: 110),
-      curve: Curves.easeOutCubic,
-    ),
-  ];
-  const dialogAnimateOut = [
-    FadeEffect(
-      begin: 1.0,
-      end: 0.0,
-      duration: Duration(milliseconds: 80),
-      curve: Curves.easeInCubic,
-    ),
-    ScaleEffect(
-      begin: Offset(1.0, 1.0),
-      end: Offset(0.97, 0.97),
-      duration: Duration(milliseconds: 80),
-      curve: Curves.easeInCubic,
-    ),
-  ];
+  final dialogTheme = ShadDialogTheme(
+    radius: BorderRadius.circular(14),
+    padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+    animateIn: const [
+      FadeEffect(
+        begin: 0.0,
+        end: 1.0,
+        duration: Duration(milliseconds: 110),
+        curve: Curves.easeOutCubic,
+      ),
+      ScaleEffect(
+        begin: Offset(0.96, 0.96),
+        end: Offset(1.0, 1.0),
+        duration: Duration(milliseconds: 110),
+        curve: Curves.easeOutCubic,
+      ),
+    ],
+    animateOut: const [
+      FadeEffect(
+        begin: 1.0,
+        end: 0.0,
+        duration: Duration(milliseconds: 80),
+        curve: Curves.easeInCubic,
+      ),
+      ScaleEffect(
+        begin: Offset(1.0, 1.0),
+        end: Offset(0.97, 0.97),
+        duration: Duration(milliseconds: 80),
+        curve: Curves.easeInCubic,
+      ),
+    ],
+  );
 
   return ShadThemeData(
     brightness: brightness,
@@ -471,19 +461,22 @@ ShadThemeData buildFarlinkTheme(
     popoverTheme: ShadPopoverTheme(
       padding: EdgeInsets.zero,
       decoration: ShadDecoration.none,
-      effects: popoverEffects,
+      effects: const [
+        FadeEffect(
+          begin: 0.0,
+          end: 1.0,
+          duration: Duration(milliseconds: 85),
+          curve: Curves.easeOutCubic,
+        ),
+        ScaleEffect(
+          begin: Offset(0.97, 0.97),
+          end: Offset(1.0, 1.0),
+          duration: Duration(milliseconds: 85),
+          curve: Curves.easeOutCubic,
+        ),
+      ],
     ),
-    primaryDialogTheme: ShadDialogTheme(
-      radius: BorderRadius.circular(14),
-      padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
-      animateIn: dialogAnimateIn,
-      animateOut: dialogAnimateOut,
-    ),
-    alertDialogTheme: ShadDialogTheme(
-      radius: BorderRadius.circular(14),
-      padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
-      animateIn: dialogAnimateIn,
-      animateOut: dialogAnimateOut,
-    ),
+    primaryDialogTheme: dialogTheme,
+    alertDialogTheme: dialogTheme,
   );
 }
