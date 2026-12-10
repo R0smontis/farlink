@@ -85,6 +85,10 @@ int ScreenCapturerSck::Resume(int monitor_index) {
   return 0;
 }
 
+int ScreenCapturerSck::SwitchToKeyed(int index, const std::string& key) {
+  return screen_capturer_sck_impl_ ? screen_capturer_sck_impl_->SwitchToKeyed(index, key) : -1;
+}
+
 int ScreenCapturerSck::SwitchTo(int monitor_index) {
   if (screen_capturer_sck_impl_) {
     return screen_capturer_sck_impl_->SwitchTo(monitor_index);

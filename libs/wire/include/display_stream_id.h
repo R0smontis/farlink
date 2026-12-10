@@ -7,8 +7,11 @@
 #ifndef _DISPLAY_STREAM_ID_H_
 #define _DISPLAY_STREAM_ID_H_
 
+#include <charconv>
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace crossdesk {
 
@@ -19,18 +22,25 @@ inline std::string MakeDisplayStreamId(size_t display_index) {
   return "Display" + std::to_string(display_index + 1);
 }
 
+// Decode only canonical wire labels. This also works on MiniRTC's bounded,
+// not necessarily null-terminated receive callback strings.
+inline std::optional<size_t> DisplayStreamIndex(std::string_view id) {
+  constexpr std::string_view prefix = "Display";
+  if (id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0)
+    return std::nullopt;
+  id.remove_prefix(prefix.size());
+  if (id.front() < '1' || id.front() > '9') return std::nullopt;
+  size_t number = 0;
+  const char* end = id.data() + id.size();
+  const auto parsed = std::from_chars(id.data(), end, number);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+  return number - 1;
+}
+
 inline bool IsRegisteredDisplayStreamId(const std::string& stream_id,
                                         size_t display_count) {
-  if (stream_id.empty()) {
-    return false;
-  }
-
-  for (size_t index = 0; index < display_count; ++index) {
-    if (stream_id == MakeDisplayStreamId(index)) {
-      return true;
-    }
-  }
-  return false;
+  const auto slot = DisplayStreamIndex(stream_id);
+  return slot && *slot < display_count;
 }
 
 // Resolves a backend-reported identifier to a stream registered with MiniRTC.
@@ -39,13 +49,12 @@ inline bool IsRegisteredDisplayStreamId(const std::string& stream_id,
 inline std::string ResolveDisplayStreamId(
     const char* reported_id, size_t display_count, int preferred_index = -1,
     const std::string& previous_id = {}) {
-  const std::string candidate = reported_id ? reported_id : "";
-  if (IsRegisteredDisplayStreamId(candidate, display_count)) {
-    return candidate;
+  if (reported_id) {
+    const auto slot = DisplayStreamIndex(reported_id);
+    if (slot && *slot < display_count) return reported_id;
   }
 
-  if (preferred_index >= 0 &&
-      preferred_index < static_cast<int>(display_count)) {
+  if (preferred_index >= 0 && static_cast<size_t>(preferred_index) < display_count) {
     return MakeDisplayStreamId(static_cast<size_t>(preferred_index));
   }
 

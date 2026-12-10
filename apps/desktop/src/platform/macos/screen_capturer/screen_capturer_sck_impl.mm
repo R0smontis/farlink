@@ -9,6 +9,7 @@
  */
 
 #include "screen_capturer_sck.h"
+#include "display_resolution_mac.h"
 
 #include <AppKit/AppKit.h>
 #include <ApplicationServices/ApplicationServices.h>
@@ -263,6 +264,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   bool CaptureCursorEmbedded() override;
 
   int SwitchTo(int monitor_index) override;
+  int SwitchToKeyed(int monitor_index, const std::string& key) override;
+  int SwitchToImpl(int monitor_index, const std::string* expected);
 
   int Destroy() override;
 
@@ -373,6 +376,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   // Currently selected display, or 0 if the full desktop is selected. This capturer does not
   // support full-desktop capture, and will fall back to the first display.
   CGDirectDisplayID current_display_ = 0;
+  std::string selected_key_;
   int initial_monitor_index_ = 0;
   int current_monitor_index_ = 0;
   std::string current_stream_id_;
@@ -598,6 +602,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   initial_monitor_index_ = 0;
   current_monitor_index_ = initial_monitor_index_;
   current_display_ = display_id_map_[current_monitor_index_];
+  selected_key_.clear();
   current_stream_id_ = MakeDisplayStreamId(current_monitor_index_);
   active_stream_id_ = current_stream_id_;
   pending_stream_id_ = current_stream_id_;
@@ -654,6 +659,14 @@ bool ScreenCapturerSckImpl::CaptureCursorEmbedded() {
 }
 
 int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
+  return SwitchToImpl(monitor_index, nullptr);
+}
+
+int ScreenCapturerSckImpl::SwitchToKeyed(int monitor_index, const std::string& key) {
+  return SwitchToImpl(monitor_index, &key);
+}
+
+int ScreenCapturerSckImpl::SwitchToImpl(int monitor_index, const std::string* expected) {
   bool should_reconfigure = false;
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -664,6 +677,13 @@ int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
                monitor_index, display_id_map_.size());
       return -1;
     }
+    if (expected) {
+      CGDirectDisplayID id = 0;
+      std::string key;
+      if (!ResolveMacResolutionDisplay(display_info_list_[monitor_index], id, key) ||
+          id != display_it->second || key != *expected) return -1;
+    }
+    selected_key_ = expected ? *expected : std::string{};
     current_monitor_index_ = monitor_index;
     current_display_ = display_it->second;
     current_stream_id_ = MakeDisplayStreamId(monitor_index);
@@ -690,6 +710,7 @@ int ScreenCapturerSckImpl::ResetToInitialMonitor() {
       return -1;
     }
     const CGDirectDisplayID target_display = display_it->second;
+    selected_key_.clear();
     if (current_display_ == target_display &&
         current_monitor_index_ == target) {
       return 0;
@@ -833,7 +854,13 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       }
       ++display_index;
     }
-    if (!captured_display) {
+    if (captured_display && !selected_key_.empty()) {
+      CGDirectDisplayID id = 0;
+      std::string key;
+      if (!ResolveMacResolutionDisplay(display_info_list_[logical_index], id, key) ||
+          id != captured_display.displayID || key != selected_key_) captured_display = nil;
+    }
+    if (!captured_display && selected_key_.empty()) {
       captured_display = logical_fallback ? logical_fallback
                                           : content.displays.firstObject;
       if (!logical_fallback) logical_index = 0;

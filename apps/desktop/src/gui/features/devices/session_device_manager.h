@@ -140,7 +140,7 @@ public:
   bool SendKeyboardCommand(int key_code, bool is_down, uint32_t scan_code,
                            bool extended);
   bool SendMouseCommand(const RemoteAction &action, int selected_display);
-  int SwitchDisplay(int display_id);
+  int SwitchDisplay(int display_id, const std::string* expected = nullptr);
   InputOutcome ResetToInitialDisplay();
 
   // Snapshot of the capture displays. The UI thread refreshes the list every

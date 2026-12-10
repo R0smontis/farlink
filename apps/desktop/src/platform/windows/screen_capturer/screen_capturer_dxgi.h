@@ -51,6 +51,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int Resume(int monitor_index) override;
 
   int SwitchTo(int monitor_index) override;
+  int SwitchToKeyed(int slot, const std::string& key) override;
   int ResetToInitialMonitor() override;
 
   // Rebuild the selected output on the capture thread, never on the caller.
@@ -65,6 +66,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   }
 
  private:
+  int SwitchToLocked(int monitor_index);
   struct FrameCursor;
   bool EnumerateDisplays();
   bool CreateDuplicationForMonitor(int monitor_index);

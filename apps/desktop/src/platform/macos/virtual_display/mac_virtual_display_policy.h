@@ -28,6 +28,9 @@
 namespace crossdesk {
 namespace mac_virtual_display_policy {
 
+inline constexpr uint32_t kFarlinkVendorID = 0x4652;
+inline constexpr uint32_t kFarlinkProductID = 0x4C4B;
+
 // Hard envelope supported by CGVirtualDisplay. The lower bound reflects the
 // smallest size WindowServer accepts without complaint (smaller requests get
 // clamped or rejected). The upper bound matches 5K Retina at 2x backing —

@@ -27,6 +27,8 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskDestroyWgcCapturer(
 // Optional extensions; they do not change ScreenCapturer's virtual ABI.
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcCursorCapture(
     crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API int CrossDeskSwitchWgcKeyed(
+    crossdesk::ScreenCapturer* capturer, int slot, const char* key);
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameCapturesCursor();
 }
 

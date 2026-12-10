@@ -1,10 +1,13 @@
+#include <display_stream_id.h>
 #include <libyuv.h>
 #ifdef __APPLE__
+#include "platform/macos/gallery_nv12_scale.h"
 #include "platform/macos/video_pixel_format.h"
 #endif
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -48,7 +51,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
 
   std::string remote_id = handler->ConnectionKey(user_id, user_id_size);
   auto props = runtime->FindRemoteSession(remote_id);
-  if (!props) return;
+  if (!props || props->peer_events_.get() != handler) return;
 
   if (props->connection_established_) {
     const auto timing_now = VideoLatencyFrame::Clock::now();
@@ -61,13 +64,15 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     if (received_native && received_native->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
         received_native->payload.cv_pixel_buffer) {
       const auto buffer = static_cast<CVPixelBufferRef>(received_native->payload.cv_pixel_buffer);
-      native_only = IsMacYuv444(CVPixelBufferGetPixelFormatType(buffer));
+      const auto format = CVPixelBufferGetPixelFormatType(buffer);
+      native_only = IsMacYuv444(format) || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
+                    format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
     }
 #endif
     props->received_video_stats_.Record(
         received_native ? received_native->width : video_frame->width,
         received_native ? received_native->height : video_frame->height,
-        timing_now);
+        timing_now, src_id ? DisplayStreamIndex({src_id, src_id_size}) : std::nullopt);
     // Cumulative per-session observability: decoded frames entering the app.
     // Resolution is retained for the once-per-session first-presented line.
     props->video_latency_->RecordDecodedFrame(
@@ -101,38 +106,6 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (w & 1) || (h & 1)) {
           return;
         }
-        const uint8_t* src_y = nullptr;
-        const uint8_t* src_uv = nullptr;
-        int src_y_stride = w;
-        int src_uv_stride = w;
-        if (native && native->type == MiniRtcNativeVideoFrameCpuNv12) {
-          // Scale directly from the strided CPU NV12 planes without copying the
-          // full-resolution frame first.
-          const auto& cpu = native->payload.cpu_nv12;
-          if (!cpu.y_plane || !cpu.uv_plane ||
-              cpu.y_stride < static_cast<uint32_t>(w) ||
-              cpu.uv_stride < static_cast<uint32_t>(w)) {
-            return;
-          }
-          src_y = cpu.y_plane;
-          src_y_stride = static_cast<int>(cpu.y_stride);
-          src_uv = cpu.uv_plane;
-          src_uv_stride = static_cast<int>(cpu.uv_stride);
-        } else if (native) {
-          const size_t bytes = static_cast<size_t>(w) * h * 3 / 2;
-          props->gallery_nv12_.resize(bytes);
-          if (native->copy_to_nv12(native->owner, props->gallery_nv12_.data(),
-                                   bytes) != 0) {
-            return;
-          }
-          src_y = props->gallery_nv12_.data();
-          src_uv = src_y + static_cast<size_t>(w) * h;
-        } else {
-          const size_t bytes = static_cast<size_t>(w) * h * 3 / 2;
-          if (!video_frame->data || video_frame->size < bytes) return;
-          src_y = reinterpret_cast<const uint8_t*>(video_frame->data);
-          src_uv = src_y + static_cast<size_t>(w) * h;
-        }
         const double scale = std::min(
             {1.0, double(active_preview_width) / w,
              double(active_preview_width) / h});
@@ -140,12 +113,47 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         const int dh = std::max(2, int(h * scale) & ~1);
         auto& scaled = props->gallery_scaled_;
         scaled.resize(static_cast<size_t>(dw) * dh * 3 / 2);
-        if (libyuv::NV12Scale(src_y, src_y_stride, src_uv, src_uv_stride, w, h,
-                              scaled.data(), dw,
-                              scaled.data() + static_cast<size_t>(dw) * dh, dw,
-                              dw, dh, libyuv::kFilterBilinear) != 0) {
-          return;
-        }
+        const auto scale_preview = [&]() -> bool {
+#ifdef __APPLE__
+          if (native && native->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
+              native->payload.cv_pixel_buffer) {
+            const auto result = ScaleMacGalleryNv12(
+                static_cast<CVPixelBufferRef>(native->payload.cv_pixel_buffer),
+                w, h, scaled.data(), dw, dh);
+            if (result != MacGalleryScale::needs_copy) return result == MacGalleryScale::scaled;
+          }
+#endif
+          const uint8_t* src_y;
+          const uint8_t* src_uv;
+          int y_stride = w, uv_stride = w;
+          if (native && native->type == MiniRtcNativeVideoFrameCpuNv12) {
+            const auto& cpu = native->payload.cpu_nv12;
+            if (!cpu.y_plane || !cpu.uv_plane || cpu.y_stride < static_cast<uint32_t>(w) ||
+                cpu.uv_stride < static_cast<uint32_t>(w) || cpu.y_stride > INT_MAX ||
+                cpu.uv_stride > INT_MAX) return false;
+            src_y = cpu.y_plane;
+            src_uv = cpu.uv_plane;
+            y_stride = static_cast<int>(cpu.y_stride);
+            uv_stride = static_cast<int>(cpu.uv_stride);
+          } else {
+            const size_t bytes = static_cast<size_t>(w) * h * 3 / 2;
+            if (native) {
+              props->gallery_nv12_.resize(bytes);
+              src_y = props->gallery_nv12_.data();
+              if (native->copy_to_nv12(native->owner, props->gallery_nv12_.data(), bytes) != 0) {
+                return false;
+              }
+            } else {
+              if (!video_frame->data || video_frame->size < bytes) return false;
+              src_y = reinterpret_cast<const uint8_t*>(video_frame->data);
+            }
+            src_uv = src_y + static_cast<size_t>(w) * h;
+          }
+          return libyuv::NV12Scale(src_y, y_stride, src_uv, uv_stride, w, h, scaled.data(), dw,
+                                   scaled.data() + static_cast<size_t>(dw) * dh, dw,
+                                   dw, dh, libyuv::kFilterBilinear) == 0;
+        };
+        if (!scale_preview()) return;
         const size_t rgba_size = static_cast<size_t>(dw) * dh * 4;
         auto& rgba = props->gallery_rgba_back_;
         if (rgba.size() != rgba_size) rgba.resize(rgba_size);
@@ -207,7 +215,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     if (native_renderer && native_renderer->IsActive()) {
       VideoRenderer::SubmitResult submit_result =
           VideoRenderer::SubmitResult::failed;
-      if (const auto* native = GetNativeVideoFrame(video_frame)) {
+      if (const auto* native = received_native) {
         submit_result =
             native_renderer->SubmitNativeFrame(remote_id, *native, timing);
         // A CPU NV12 native frame is valid MiniRTC input, but the macOS Metal
@@ -290,8 +298,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
       }
 
       size_t frame_size = video_frame->size;
-      const MiniRtcNativeVideoFrame* native_frame =
-          GetNativeVideoFrame(video_frame);
+      const auto* native_frame = received_native;
       if (native_frame) {
         frame_size = static_cast<size_t>(native_frame->width) *
                      native_frame->height * 3U / 2U;

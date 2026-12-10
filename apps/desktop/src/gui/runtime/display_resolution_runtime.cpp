@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <mutex>
 
-#include <nlohmann/json.hpp>
-
 #include "rd_log.h"
 
 #ifdef _WIN32
@@ -220,6 +218,8 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     reply.resolution_change = command.change;
     reply.resolution_change.accepted = ApplyHostDisplayResolution(command.change);
     reply.display_resolutions = QueryHostDisplayResolutions();
+    if (managed_host_frontend_ && !source->IsDirect())
+      OmitDisplaySourceCapabilities(reply.display_resolutions);
     const auto message = reply.to_json();
     SendControllerData(command.remote_id, message.data(), message.size(),
                        control_data_label_.c_str());
@@ -249,24 +249,10 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
       })
           ? BuildHostInformation(false, {}, true)
           : std::string{};
-  // In the managed host frontend, mirrored (non-LAN) controllers are served by
-  // the service-owned capture path. This runtime cannot apply or observe that
-  // path's cursor capture, so it must not advertise the capability to them.
-  std::string mirrored_message;
-  if (managed_host_frontend_) {
-    auto information = nlohmann::json::parse(cloud_message, nullptr, false);
-    if (information.is_object() && information.contains("host_info")) {
-      information["host_info"]["supports_cursor_modes"] = false;
-      mirrored_message = information.dump();
-    }
-  }
   for (const auto &id : controllers) {
     if (!IsAuthorizedController(id)) continue;
     const bool direct_controller = id.rfind("lan/", 0) == 0;
-    const auto& message =
-        direct_controller
-            ? lan_message
-            : (managed_host_frontend_ ? mirrored_message : cloud_message);
+    const auto& message = direct_controller ? lan_message : cloud_message;
     if (message.empty()) continue;
     SendControllerData(id, message.data(), message.size(),
                        control_data_label_.c_str());

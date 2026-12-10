@@ -79,6 +79,28 @@ void TestInitialSignalingBinding(const fs::path& dir) {
          cannot_write.GetSignalServerPort() == 0, "failed save altered in-memory settings");
 }
 
+void TestHeadlessVirtualDisplay(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto path = dir / "config.ini";
+  ConfigCenter fresh(path.string());
+  Expect(!fresh.HeadlessVirtualDisplay(), "new host must not create virtual displays by default");
+  Write(path, "[Settings]\nheadless_virtual_display=truthy\n");
+  ConfigCenter host(path.string());
+  Expect(!host.HeadlessVirtualDisplay(), "invalid config opted into display creation");
+  Expect(host.SetHeadlessVirtualDisplay(true) == 0 && ConfigCenter(path.string()).HeadlessVirtualDisplay(),
+         "explicit local headless policy was not persisted");
+  std::string portable, error;
+  Expect(host.ExportPortablePreferences(portable, error) &&
+         !Json::parse(portable).at("preferences").contains("headless_virtual_display") &&
+         host.SetHeadlessVirtualDisplay(false) == 0 &&
+         host.ImportPortablePreferences(portable, error) && !host.HeadlessVirtualDisplay(),
+         "importing another host's settings must not enable provisioning");
+  fs::rename(dir, dir.string() + "-moved");
+  Write(dir, "not a directory");
+  Expect(host.SetHeadlessVirtualDisplay(true) != 0 && !host.HeadlessVirtualDisplay(),
+         "failed config save enabled headless provisioning");
+}
+
 void TestLanWakeMacSharing(const fs::path& dir) {
   fs::create_directories(dir);
   const auto path = dir / "config.ini";
@@ -431,6 +453,7 @@ int main() {
     TempDirectory temp;
     TestInitialSignalingBinding(temp.path / "binding");
     TestLanWakeMacSharing(temp.path / "wake-sharing");
+    TestHeadlessVirtualDisplay(temp.path / "headless-display");
     TestMigrationAndFiles(temp.path / "migrate");
     TestInvalidAndAtomic(temp.path / "invalid");
     TestPeerExchange(temp.path / "peer");

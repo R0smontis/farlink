@@ -128,6 +128,10 @@ FARLINK_CORE_API char* farlink_core_files_command_json(
 
 // Desktop session tools. Commands use the live session and its existing
 // host authorization. Release replies via farlink_core_free_string.
+// display_sources: read-only, including watch sessions. select_display_source
+// takes display_id and the opaque display_key from the current row. Success
+// means sent; observe pending_display, display_selection_error and received_display.
+// virtual_screen_active is nullable (unknown is not a physical screen).
 FARLINK_CORE_API char* farlink_core_session_tool_json(
     FarlinkCore* core, const char* remote_id, const char* command_json);
 
@@ -148,6 +152,8 @@ FARLINK_CORE_API void farlink_core_send_key(FarlinkCore* core,
                                             int32_t is_down);
 
 // Permissions & settings
+// On macOS, {"headless_virtual_display":bool} is a local-only opt-in for the
+// next headless capture start, not an instruction to modify a live desktop.
 FARLINK_CORE_API void farlink_core_open_permission_settings(FarlinkCore* core,
                                                             int32_t kind);
 FARLINK_CORE_API int32_t farlink_core_update_settings_json(

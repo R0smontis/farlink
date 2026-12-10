@@ -1,4 +1,5 @@
 #include "screen_capturer_wgc.h"
+#include "windows_display_key.h"
 
 #include <Windows.h>
 #include <d3d11_4.h>
@@ -293,6 +294,12 @@ int ScreenCapturerWgc::Stop() {
   }
 
   return 0;
+}
+
+int ScreenCapturerWgc::SwitchToKeyed(int slot, const std::string& key) {
+  if (slot < 0 || slot >= static_cast<int>(display_info_list_.size()) ||
+      !WindowsCaptureKeyMatches(display_info_list_[slot], key)) return -1;
+  return SwitchTo(slot);
 }
 
 int ScreenCapturerWgc::SwitchTo(int monitor_index) {

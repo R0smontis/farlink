@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,11 +39,24 @@ struct DisplayResolutionInfo {
   std::string display_key;
   DisplayResolution current;
   std::vector<DisplayResolution> modes;
+  // Unset when the host cannot identify this native output or predates the field.
+  std::optional<bool> is_virtual;
+  // A stable native target can be selected even if its physical/virtual kind is unknown.
+  bool source_selectable = false;
   bool operator==(const DisplayResolutionInfo &other) const {
     return display_id == other.display_id && display_key == other.display_key &&
-           current == other.current && modes == other.modes;
+           current == other.current && modes == other.modes &&
+           is_virtual == other.is_virtual && source_selectable == other.source_selectable;
   }
 };
+
+// A managed frontend cannot speak for a different process's capture backend.
+inline void OmitDisplaySourceCapabilities(std::vector<DisplayResolutionInfo>& displays) {
+  for (auto& display : displays) {
+    display.source_selectable = false;
+    display.is_virtual.reset();
+  }
+}
 
 struct DisplayResolutionChange {
   int display_id = 0;

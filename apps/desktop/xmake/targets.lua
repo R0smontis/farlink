@@ -199,6 +199,13 @@ function setup_targets()
         add_includedirs("apps/desktop/src/platform/macos/virtual_display")
         add_files("apps/desktop/tests/mac_virtual_display_policy_test.cpp")
 
+    target("display_sources_snapshot_test")
+        set_kind("binary")
+        set_default(false)
+        add_packages("nlohmann_json")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "libs/wire/include", "core/farlink_core/src")
+        add_files("core/farlink_core/tests/display_sources_snapshot_test.cpp")
+
     -- Real-hardware smoke test for the macOS virtual display RAII wrapper.
     -- NOT part of the default build because it creates real virtual
     -- displays in the system. Run manually on a macOS host:
@@ -208,6 +215,14 @@ function setup_targets()
     -- defect honestly when detected. See mac_virtual_display.h for the
     -- defect documentation.
     if is_os("macosx") then
+        target("gallery_nv12_scale_test")
+            set_kind("binary")
+            set_default(false)
+            add_packages("libyuv")
+            add_includedirs("apps/desktop/src", "deps/submodules/minirtc/src/api")
+            add_files("apps/desktop/tests/gallery_nv12_scale_test.cpp")
+            add_frameworks("CoreVideo", "CoreFoundation")
+
         target("mac_virtual_display_smoke_test")
             set_kind("binary")
             set_default(false)

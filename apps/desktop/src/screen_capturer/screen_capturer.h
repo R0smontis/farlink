@@ -68,6 +68,8 @@ class ScreenCapturer {
   // running backend's most recently applied configuration. Asynchronous
   // backends must report the last completed configuration, not the request.
   virtual bool CaptureCursorEmbedded() { return false; }
+  // Unsupported backends must never fall back to an unchecked slot switch.
+  virtual int SwitchToKeyed(int, const std::string&) { return -1; }
 };
 }  // namespace crossdesk
 #endif

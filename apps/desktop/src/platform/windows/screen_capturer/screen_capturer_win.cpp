@@ -1,4 +1,5 @@
 #include "screen_capturer_win.h"
+#include "windows_display_key.h"
 
 #include <Windows.h>
 #include <roapi.h>
@@ -962,6 +963,14 @@ int ScreenCapturerWin::Resume(int monitor_index) {
 }
 
 int ScreenCapturerWin::SwitchTo(int monitor_index) {
+  return SwitchToImpl(monitor_index, nullptr);
+}
+
+int ScreenCapturerWin::SwitchToKeyed(int monitor_index, const std::string& key) {
+  return SwitchToImpl(monitor_index, &key);
+}
+
+int ScreenCapturerWin::SwitchToImpl(int monitor_index, const std::string* expected) {
   std::lock_guard<std::mutex> impl_lock(impl_mutex_);
   if (!impl_) return -1;
   int backend_index = -1;
@@ -971,13 +980,16 @@ int ScreenCapturerWin::SwitchTo(int monitor_index) {
         monitor_index >= static_cast<int>(canonical_displays_.size()) ||
         canonical_displays_[monitor_index].width <= 0 ||
         canonical_displays_[monitor_index].height <= 0) return -1;
+    if (expected && !WindowsCaptureKeyMatches(canonical_displays_[monitor_index], *expected))
+      return -1;
     const auto found = std::find(backend_to_canonical_.begin(),
                                   backend_to_canonical_.end(), monitor_index);
     if (found != backend_to_canonical_.end())
       backend_index = static_cast<int>(found - backend_to_canonical_.begin());
   }
   if (backend_index < 0) return -1;
-  const int ret = impl_->SwitchTo(backend_index);
+  const int ret = expected ? impl_->SwitchToKeyed(backend_index, *expected)
+                           : impl_->SwitchTo(backend_index);
   if (ret == 0) {
     monitor_index_.store(monitor_index, std::memory_order_relaxed);
   }

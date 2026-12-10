@@ -25,6 +25,7 @@
 #include "common/filesystem_utf8.h"
 #include "config_center.h"
 #include "core_video_bridge.h"
+#include "display_sources_snapshot.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
 #include "network/lan/wake_on_lan.h"
@@ -33,6 +34,9 @@
 #include "platform/machine_identity.h"
 #include "platform/video_renderer.h"
 #include "privacy_report_snapshot.h"
+#ifdef __APPLE__
+#include "platform/macos/virtual_display/mac_headless_display_options.h"
+#endif
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 
@@ -232,6 +236,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     RefreshMacPermissionStatus(false);
 #endif
     AttachVideoBridgesToSessions();
+    ConfirmDisplaySources();
     SyncVideoSubscriptions();
     // Refresh version periodically (10 Hz) while sessions/presence are active
     const auto now = std::chrono::steady_clock::now();
@@ -409,26 +414,70 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   int SessionSelectDisplay(const std::string& remote_id, int display_index) {
     auto session = FindRemoteSession(remote_id);
-    if (!session || display_index < 0) return -1;
+    if (!InteractiveSessionReady(session) || display_index < 0) return -1;
+    std::string key;
     {
-      std::lock_guard lock(session->remote_version_mutex_);
+      std::scoped_lock lock(session->remote_version_mutex_, session->display_resolution_mutex_);
       if (display_index >= static_cast<int>(session->display_info_list_.size())) return -2;
+      const auto& displays = session->display_resolution_.displays;
+      const auto source = std::find_if(displays.begin(), displays.end(),
+          [&](const auto& d) { return d.display_id == display_index && d.source_selectable; });
+      if (source != displays.end()) key = source->display_key;
+      else if (std::any_of(displays.begin(), displays.end(), [](const auto& d) { return d.source_selectable; }))
+        return -2; // Do not issue an unbound switch for a hole in a modern topology.
     }
+    if (!key.empty()) return RequestDisplaySource(*session, display_index, key) ? -1 : 0;
     RemoteAction action{};
     action.type = ControlType::display_id;
     action.d = display_index;
     if (SendSessionAction(*session, action) != 0) return -1;
-    const bool display_changed = session->selected_display_ != display_index;
-    session->selected_display_ = display_index;
+    if (confirming_display_sources_.erase(remote_id)) {
+      std::lock_guard lock(session->display_resolution_mutex_);
+      session->display_resolution_.selecting.reset();
+      session->display_resolution_.source_error = "";
+    }
+    RememberSelectedDisplay(*session, display_index);
+    return 0;
+  }
+
+  const char* RequestDisplaySource(RemoteSession& s, int slot, const std::string& key) {
+    RemoteAction action{};
+    action.type = ControlType::select_display_source;
+    auto& request = action.resolution_change;
+    request.display_id = slot;
+    request.display_key = key;
+    {
+      std::lock_guard lock(s.display_resolution_mutex_);
+      request.request_id = s.display_resolution_.BeginSource(slot, key, DisplayResolutionState::Clock::now());
+      if (!request.request_id) return "display_unavailable";
+    }
+    // Install the pending identity before the send: a local peer can reply immediately.
+    if (SendSessionAction(s, action) != 0) {
+      std::lock_guard lock(s.display_resolution_mutex_);
+      auto& state = s.display_resolution_;
+      if (state.selecting && state.selecting->id == request.request_id) {
+        state.selecting.reset();
+        state.source_error = "send_failed";
+      }
+      BumpVersion();
+      return "send_failed";
+    }
+    confirming_display_sources_.insert(s.remote_id_);
+    BumpVersion();
+    return nullptr;
+  }
+
+  void RememberSelectedDisplay(RemoteSession& target, int display_index) {
+    const bool display_changed = target.selected_display_ != display_index;
+    target.selected_display_ = display_index;
     // The same normalized point can map to a different desktop location.
     // Let the next binary scroll use its existing reliable pointer sync.
     if (display_changed)
-      session->last_pointer_synced_.store(false, std::memory_order_relaxed);
-    session->preview_needs_sync_ = true;
-    if (!session->device_preference_key_.empty())
-      config_center_->SetSelectedDisplay(session->device_preference_key_, display_index);
+      target.last_pointer_synced_.store(false, std::memory_order_relaxed);
+    target.preview_needs_sync_ = true;
+    if (!target.device_preference_key_.empty())
+      config_center_->SetSelectedDisplay(target.device_preference_key_, display_index);
     BumpVersion();
-    return 0;
   }
 
   int SessionSetWatchOnly(const std::string& remote_id, bool watch_only) {
@@ -542,7 +591,24 @@ class FarlinkCoreEngine : public GuiRuntime {
       return value->get<int>();
     };
     auto session = FindRemoteSession(remote_id);
+    if (op == "display_sources") {
+      if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
+        return reply(false, "session_not_connected");
+      Json result{{"ok", true}};
+      AppendSessionDisplays(result, *session);
+      return result.dump();
+    }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "select_display_source") {
+      const auto id = command.find("display_id"), key = command.find("display_key");
+      if (id == command.end() || !id->is_number_integer() || *id < 0 ||
+          *id >= kMaxResolutionDisplays || key == command.end() || !key->is_string())
+        return reply(false, "invalid_display_source");
+      const auto slot = id->get<int>();
+      const auto& identity = key->get_ref<const std::string&>();
+      if (const auto* error = RequestDisplaySource(*session, slot, identity)) return reply(false, error);
+      return Json{{"ok", true}, {"requested_display", slot}}.dump();
+    }
     if (op == "ports") {
       const auto snapshot = PortForwardSnapshot(remote_id);
       Json rules = Json::array();
@@ -829,6 +895,20 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (const auto field = j.find("bind_signaling_server"); field != j.end())
       return j.size() == 1 ? BindSignalingServer(*field) : -2;
 
+    if (const auto field = j.find("headless_virtual_display"); field != j.end()) {
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+#ifdef __APPLE__
+      const auto& policy = MacHeadlessDisplayOptions::Process();
+      const bool enable = field->get<bool>();
+      if (policy.forced.has_value() || (enable && (!policy.valid_mode || !MacVirtualDisplay::IsRuntimeSupported())) ||
+          config_center_->SetHeadlessVirtualDisplay(enable) != 0) return -1;
+      BumpVersion();
+      return 0;
+#else
+      return -1;
+#endif
+    }
+
     if (const auto field = j.find("share_lan_wake_mac"); field != j.end()) {
       if (j.size() != 1 || !field->is_boolean()) return -2;
       if (!CanSetLanWakeMacSharing() ||
@@ -919,6 +999,17 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["trusted_devices_only"] =
         config_center_ ? config_center_->IsTrustedDevicesOnly() : false;
     local["save_remote_previews"] = config_center_ && config_center_->IsSaveRemotePreviews();
+#ifdef __APPLE__
+    {
+      static const bool supported = MacVirtualDisplay::IsRuntimeSupported();
+      const auto& policy = MacHeadlessDisplayOptions::Process();
+      const bool saved = config_center_ && config_center_->HeadlessVirtualDisplay();
+      local["headless_virtual_display"] = {
+          {"saved", saved}, {"effective", supported && policy.Enabled(saved)},
+          {"supported", supported}, {"environment_override", policy.forced.has_value()},
+          {"valid_mode", policy.valid_mode}, {"teardown_reliable", MacVirtualDisplay::TeardownReliable()}};
+    }
+#endif
     local["privacy_on_connect"] = config_center_ && config_center_->IsEnablePrivacyScreen();
     local["file_transfer_save_path"] = config_center_ ? config_center_->GetFileTransferSavePath() : "";
     if (CanSetLanWakeMacSharing()) {
@@ -1044,11 +1135,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (!s || dismissed_sessions_.contains(id) || (s->closing_ && cloud_watch_requests_.contains(id))) continue;
         nlohmann::json sj;
         sj["remote_id"] = id;
-        {
-          std::lock_guard lock(s->remote_version_mutex_);
-          sj["display_name"] = s->remote_host_name_.empty() ? id : s->remote_host_name_;
-          sj["display_count"] = std::max<size_t>(1, s->display_info_list_.size());
-        }
+        AppendSessionDisplays(sj, *s);
         if (s->lan_session_) {
           sj["lan_address"] = s->lan_endpoint_address_;
           sj["lan_port"] = s->lan_endpoint_port_;
@@ -1063,10 +1150,6 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["video_loss"] = stats.video_inbound_stats.loss_rate;
           sj["encrypted"] = stats.srtp_active;
         }
-        const auto received = s->received_video_stats_.Get();
-        sj["width"] = received.width;
-        sj["height"] = received.height;
-        sj["fps"] = received.fps.value_or(0);
         sj["watch_only"] = s->watch_only_.load();
         sj["view_only_locked"] = s->view_only_locked_.load();
         sj["mouse_control"] = s->enable_mouse_control_;
@@ -1119,6 +1202,42 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
  private:
+  void AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
+    std::scoped_lock lock(s.remote_version_mutex_, s.display_resolution_mutex_);
+    const auto decoded = s.received_video_stats_.Get();
+    out["display_name"] = s.remote_host_name_.empty() ? s.remote_id_ : s.remote_host_name_;
+    out["display_count"] = std::max<size_t>(1, s.display_info_list_.size());
+    out["width"] = decoded.width;
+    out["height"] = decoded.height;
+    out["fps"] = decoded.fps.value_or(0);
+    core_snapshot::AppendDisplaySources(out, s.remote_host_info_received_ && !s.closing_ &&
+        s.connection_status_ == MiniRtcConnectionConnected, s.display_info_list_, s.display_resolution_, decoded);
+  }
+
+  void ConfirmDisplaySources() {
+    std::erase_if(confirming_display_sources_, [&](const std::string& id) {
+      const auto s = FindRemoteSession(id);
+      if (!s) return true;
+      std::optional<int> confirmed;
+      {
+        std::lock_guard lock(s->display_resolution_mutex_);
+        auto& state = s->display_resolution_;
+        if (!state.selecting) return true;
+        if (s->closing_ || s->connection_status_ != MiniRtcConnectionConnected) {
+          state.selecting.reset();
+          return true;
+        }
+        const auto decoded = s->received_video_stats_.Get();
+        confirmed = state.ObserveSource(decoded.display_index, decoded.decoded_at,
+                                        DisplayResolutionState::Clock::now());
+        if (state.selecting) return false;
+      }
+      if (confirmed) RememberSelectedDisplay(*s, *confirmed);
+      else BumpVersion();
+      return true;
+    });
+  }
+
   bool CanSetLanWakeMacSharing() const {
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     return started_ && config_center_;
@@ -1242,6 +1361,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   bool signal_rebuild_pending_ = false;
   std::unordered_map<std::string, bool> cloud_watch_requests_;
   std::set<std::string> dismissed_sessions_;
+  std::set<std::string> confirming_display_sources_;
   struct FileTransferGrant {
     std::weak_ptr<RemoteSession> session;
     std::weak_ptr<PeerEventHandler> peer;

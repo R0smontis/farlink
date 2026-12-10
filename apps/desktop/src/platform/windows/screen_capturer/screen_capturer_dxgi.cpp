@@ -1,4 +1,5 @@
 #include "screen_capturer_dxgi.h"
+#include "windows_display_key.h"
 
 #include <display_stream_id.h>
 #include <dxgi1_5.h>
@@ -143,8 +144,19 @@ int ScreenCapturerDxgi::Resume(int monitor_index) {
   return 0;
 }
 
+int ScreenCapturerDxgi::SwitchToKeyed(int slot, const std::string& key) {
+  std::lock_guard<std::mutex> lock(switch_mutex_);
+  if (slot < 0 || slot >= static_cast<int>(display_info_list_.size()) ||
+      !WindowsCaptureKeyMatches(display_info_list_[slot], key)) return -1;
+  return SwitchToLocked(slot);
+}
+
 int ScreenCapturerDxgi::SwitchTo(int monitor_index) {
   std::lock_guard<std::mutex> lock(switch_mutex_);
+  return SwitchToLocked(monitor_index);
+}
+
+int ScreenCapturerDxgi::SwitchToLocked(int monitor_index) {
   if (monitor_index < 0 || monitor_index >= (int)display_info_list_.size()) {
     LOG_ERROR("DXGI: invalid monitor index {}", monitor_index);
     return -1;

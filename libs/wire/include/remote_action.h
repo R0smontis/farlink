@@ -52,6 +52,9 @@ enum ControlType {
   // bit for the shared captured video. A controller rejects a state whose
   // mode no longer matches its current request (stale response).
   cursor_mode_state = 19,
+  // Older hosts drop this type instead of accidentally switching a rebound slot.
+  select_display_source = 20,
+  display_source_status = 21,
 };
 
 // Who draws the remote cursor and hence whether it is burned into the video.
@@ -324,6 +327,7 @@ struct RemoteAction {
   std::string text;
   // Optional host information extension, also returned with resolution status.
   std::vector<DisplayResolutionInfo> display_resolutions;
+  // Source selection shares the identity and request ID, not the resolution.
   DisplayResolutionChange resolution_change;
   // Controller preferences sent with its initial host information.
   std::vector<DisplayResolutionPreference> preferred_display_resolutions;

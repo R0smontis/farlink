@@ -34,6 +34,10 @@ int CrossDeskSetWgcCursorCapture(crossdesk::ScreenCapturer* capturer, bool enabl
   return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)->SetCursorCapture(enabled);
 }
 
+int CrossDeskSwitchWgcKeyed(crossdesk::ScreenCapturer* capturer, int slot, const char* key) {
+  return capturer && key ? capturer->SwitchToKeyed(slot, key) : -1;
+}
+
 bool CrossDeskWgcFrameCapturesCursor() {
   return crossdesk::current_frame_has_cursor;
 }

@@ -18,6 +18,7 @@
 #include <tuple>
 
 #include "display_info.h"
+#include "../virtual_display/mac_virtual_display_policy.h"
 #include <display_resolution.h>
 
 namespace crossdesk {
@@ -150,6 +151,13 @@ QueryMacDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     info.current = MacDisplayResolution(modes.current);
     if (!ValidDisplayResolution(info.current))
       continue;
+    info.source_selectable = true;
+    if (CGDisplayIsBuiltin(id)) {
+      info.is_virtual = false;
+    } else if (CGDisplayVendorNumber(id) == mac_virtual_display_policy::kFarlinkVendorID &&
+               CGDisplayModelNumber(id) == mac_virtual_display_policy::kFarlinkProductID) {
+      info.is_virtual = true;
+    }
     for (auto mode : modes.Choices())
       info.modes.push_back(MacDisplayResolution(mode));
     result.push_back(std::move(info));

@@ -235,8 +235,6 @@ CGSize SizeInMillimeters(uint32_t width, uint32_t height, bool hi_dpi,
 //   will not persist across host restarts — acceptable because the virtual
 //   display is primarily for headless capture, where arrangement is
 //   irrelevant (there is no physical display to arrange against).
-constexpr unsigned int kFarlinkVendorID = 0x4652;
-constexpr unsigned int kFarlinkProductID = 0x4C4B;
 
 unsigned int GenerateSerialNum() {
   // Mix PID (low 16 bits) with a random high component. arc4random is
@@ -377,8 +375,8 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     desc.maxPixelsHigh = envelope_h;
     desc.sizeInMillimeters = SizeInMillimeters(
         clamped.width, clamped.height, clamped.hi_dpi, backing_w, backing_h);
-    desc.vendorID = kFarlinkVendorID;
-    desc.productID = kFarlinkProductID;
+    desc.vendorID = mac_virtual_display_policy::kFarlinkVendorID;
+    desc.productID = mac_virtual_display_policy::kFarlinkProductID;
     desc.serialNum = GenerateSerialNum();
     desc.queue = impl_->queue;
 

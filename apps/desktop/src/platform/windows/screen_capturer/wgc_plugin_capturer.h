@@ -105,6 +105,9 @@ class WgcPluginCapturer final : public ScreenCapturer {
   int SwitchTo(int monitor_index) override {
     return impl_->SwitchTo(monitor_index);
   }
+  int SwitchToKeyed(int slot, const std::string& key) override {
+    return switch_keyed_ && key.find('\0') == std::string::npos ? switch_keyed_(impl_, slot, key.c_str()) : -1;
+  }
   int ResetToInitialMonitor() override {
     return impl_->ResetToInitialMonitor();
   }
@@ -112,6 +115,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
  private:
   WgcPluginCapturer(HMODULE module, ScreenCapturer* impl, DestroyFn destroy_fn)
       : module_(module), impl_(impl), destroy_fn_(destroy_fn) {
+    switch_keyed_ = reinterpret_cast<decltype(switch_keyed_)>(
+        GetProcAddress(module, "CrossDeskSwitchWgcKeyed"));
     set_cursor_fn_ = reinterpret_cast<SetCursorFn>(
         GetProcAddress(module, "CrossDeskSetWgcCursorCapture"));
     frame_cursor_fn_ = reinterpret_cast<FrameCursorFn>(
@@ -124,6 +129,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   HMODULE module_;
   ScreenCapturer* impl_;
   DestroyFn destroy_fn_;
+  decltype(&CrossDeskSwitchWgcKeyed) switch_keyed_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};

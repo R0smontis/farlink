@@ -24,6 +24,7 @@ bool RemoteInputDispatcher::Accepts(const RemoteAction& action) {
          action.type == ControlType::keyboard_state ||
          action.type == ControlType::text_input ||
          action.type == ControlType::display_id ||
+         action.type == ControlType::select_display_source ||
          action.type == ControlType::service_command;
 }
 

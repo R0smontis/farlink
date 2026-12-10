@@ -33,7 +33,7 @@
 #include <string_view>
 
 #include "platform/macos/screen_capturer/screen_capturer_sck.h"
-#include "platform/macos/virtual_display/mac_virtual_display_policy.h"
+#include "platform/macos/virtual_display/mac_headless_display_options.h"
 #endif
 #ifdef _WIN32
 #include <nlohmann/json.hpp>
@@ -247,39 +247,6 @@ int SessionDeviceManager::InitializeScreenCapturer() {
     windows->SetNativeCursorPolicy(owner_.host_cursor_default_, owner_.host_cursor_preference_);
   }
 #endif
-#ifdef __APPLE__
-  // macOS virtual display lifecycle hook. Because macOS 27.x cannot
-  // reliably destroy virtual displays (they persist until logout), the
-  // feature is gated behind an explicit opt-in environment variable:
-  //
-  //   FARLINK_MAC_VIRTUAL_DISPLAY=1      enable
-  //   FARLINK_MAC_VIRTUAL_DISPLAY=0      disable (default)
-  //
-  // Once enabled, the capturer creates the display lazily when capture
-  // starts and zero physical displays are active (clamshell / headless
-  // Mac mini / Mac Studio). The display resolution is fixed at creation
-  // time because reconfigure is also broken on macOS 27.x. See
-  // mac_virtual_display.h for the platform defect details.
-  if (auto mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_)) {
-    const char* env = std::getenv("FARLINK_MAC_VIRTUAL_DISPLAY");
-    const bool enabled = env && std::string_view(env) == "1";
-    mac->SetVirtualDisplayEnabled(enabled);
-    if (enabled) {
-      crossdesk::MacVirtualDisplaySpec spec;
-      if (const char* mode = std::getenv("FARLINK_MAC_VIRTUAL_DISPLAY_MODE")) {
-        if (!mac_virtual_display_policy::ParseLogicalMode(mode, spec.width,
-                                                         spec.height)) {
-          LOG_WARN("Invalid FARLINK_MAC_VIRTUAL_DISPLAY_MODE: expected an even "
-                   "WIDTHxHEIGHT in 800x600..5120x2880; virtual display disabled");
-          mac->SetVirtualDisplayEnabled(false);
-        }
-      }
-      mac->SetVirtualDisplaySpec(spec);
-    }
-  }
-#endif
-
-
 
   last_frame_time_ = {};
   next_frame_deadline_ = {};
@@ -482,6 +449,18 @@ int SessionDeviceManager::StartScreenCapturer() {
   // Begin a new measurement window before it can deliver its first callback.
   if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
   SetTrueColorEnabled(owner_.config_center_->IsVideoTrueColor444());
+#ifdef __APPLE__
+  // Provision only on a later headless capture start. An active display
+  // stays untouched when the local preference changes.
+  if (auto mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_)) {
+    const auto& options = MacHeadlessDisplayOptions::Process();
+    const bool enabled = options.Enabled(owner_.config_center_ &&
+                                         owner_.config_center_->HeadlessVirtualDisplay());
+    mac->SetVirtualDisplayEnabled(enabled);
+    if (enabled) mac->SetVirtualDisplaySpec(options.spec);
+    if (!options.valid_mode) LOG_WARN("Invalid headless virtual display mode; provisioning disabled");
+  }
+#endif
   const int ret = screen_capturer_->Start(show_cursor);
   if (ret != 0) {
     screen_sharing_power_.SetSharing(false);
@@ -1245,9 +1224,10 @@ bool SessionDeviceManager::SendMouseCommand(const RemoteAction &action,
   return false;
 }
 
-int SessionDeviceManager::SwitchDisplay(int display_id) {
+int SessionDeviceManager::SwitchDisplay(int display_id, const std::string* expected) {
   if (!screen_capturer_) return -1;
-  const int ret = screen_capturer_->SwitchTo(display_id);
+  const int ret = expected ? screen_capturer_->SwitchToKeyed(display_id, *expected)
+                           : screen_capturer_->SwitchTo(display_id);
   if (ret == 0) SyncDisplayInfo();
   return ret;
 }

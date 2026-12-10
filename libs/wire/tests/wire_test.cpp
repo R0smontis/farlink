@@ -379,6 +379,61 @@ int main() {
                    crossdesk::IsRegisteredDisplayStreamId("Display2", 2) &&
                    !crossdesk::IsRegisteredDisplayStreamId("Display3", 2),
                "display stream identifiers changed");
+  ok &= Expect(crossdesk::DisplayStreamIndex(std::string_view("Display12:video", 9)) == 11,
+               "bounded decoder channel label did not resolve to its slot");
+  for (const std::string bad : {"Display", "Display0", "Display01", "Display-1",
+                                "Display+1", "Display1x", "Display 2", "display1",
+                                "Display18446744073709551616"})
+    ok &= Expect(!crossdesk::DisplayStreamIndex(bad), "accepted a noncanonical stream label");
+  ok &= Expect(!crossdesk::DisplayStreamIndex(std::string_view("Display1\0x", 10)),
+               "embedded null accepted in a bounded channel label");
+  auto sources = crossdesk::MakeHostInformation("Host", {}, false);
+  sources.display_resolutions = {{0, "a", {800, 600}, {}, false, true},
+                                 {1, "b", {1920, 1080}, {}, true, true},
+                                 {2, "c", {1280, 720}, {}, std::nullopt, true}};
+  const auto encoded_sources = sources.to_json();
+  ok &= Expect(parsed_host.from_json(encoded_sources) &&
+               parsed_host.display_resolutions == sources.display_resolutions,
+               "lost the physical, virtual or unreported display source");
+  crossdesk::FreeRemoteAction(parsed_host);
+  auto future = encoded_sources;
+  const auto field = future.find("\"is_virtual\":true");
+  if (field != std::string::npos) future.replace(field, 17, "\"is_virtual\":\"unknown\"");
+  ok &= Expect(field != std::string::npos && parsed_host.from_json(future) &&
+               parsed_host.display_resolutions.size() == 3 &&
+               !parsed_host.display_resolutions[1].is_virtual.has_value(),
+               "invalid optional source kind broke legacy display modes");
+  crossdesk::FreeRemoteAction(parsed_host);
+  crossdesk::FreeRemoteAction(sources);
+  crossdesk::RemoteAction select{};
+  select.type = crossdesk::ControlType::select_display_source;
+  select.resolution_change.display_id = 1;
+  select.resolution_change.display_key = "host/virtual";
+  select.resolution_change.request_id = UINT32_MAX;
+  crossdesk::RemoteAction parsed_select{};
+  ok &= Expect(parsed_select.from_json(select.to_json()) &&
+               parsed_select.type == crossdesk::ControlType::select_display_source &&
+               parsed_select.resolution_change.display_id == 1 &&
+               parsed_select.resolution_change.display_key == "host/virtual" &&
+               parsed_select.resolution_change.request_id == UINT32_MAX,
+               "source identity lost in transit");
+  select.type = crossdesk::ControlType::display_source_status;
+  for (bool accepted : {false, true}) {
+    select.resolution_change.accepted = accepted;
+    ok &= Expect(parsed_select.from_json(select.to_json()) &&
+                 parsed_select.type == crossdesk::ControlType::display_source_status &&
+                 parsed_select.resolution_change.request_id == UINT32_MAX &&
+                 parsed_select.resolution_change.accepted == accepted,
+                 "host acknowledgement was lost or changed");
+  }
+  for (const char* request : {R"({"type":20,"display_id":1,"request_id":1})",
+                              R"({"type":20,"display_id":1,"display_key":"","request_id":1})",
+                              R"({"type":20,"display_id":32,"display_key":"screen","request_id":1})",
+                              R"({"type":20,"display_id":0,"display_key":"a\u0000b","request_id":1})",
+                              R"({"type":20,"display_id":0,"display_key":"screen","request_id":0})",
+                              R"({"type":21,"display_id":0,"display_key":"screen","request_id":1})",
+                              R"({"type":21,"display_id":0,"display_key":"screen","request_id":1,"accepted":1})"})
+    ok &= Expect(!parsed_select.from_json(request), "keyed selection degraded to slot-only");
   ok &= Expect(crossdesk::ResolveDisplayStreamId(nullptr, 1) == "Display1" &&
                    crossdesk::ResolveDisplayStreamId("invalid", 3, 1) ==
                        "Display2",

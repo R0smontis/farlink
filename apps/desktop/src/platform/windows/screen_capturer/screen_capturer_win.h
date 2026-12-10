@@ -62,6 +62,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   int Resume(int monitor_index) override;
 
   int SwitchTo(int monitor_index) override;
+  int SwitchToKeyed(int monitor_index, const std::string& key) override;
   int ResetToInitialMonitor() override;
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;
@@ -170,6 +171,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   bool RestartCaptureBackendAfterSecureDesktop();
   void CheckCaptureProgress(ULONGLONG now);
   void CheckDisplayPresence(ULONGLONG now);
+  int SwitchToImpl(int monitor_index, const std::string* expected);
   void RestorePhysicalDisplay();
   void RestorePhysicalDisplayMode();
   // Virtual display provisioning runs off the caller's thread.

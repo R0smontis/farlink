@@ -191,6 +191,7 @@ class ConfigCenter {
   int SetTrustedDevicesOnly(bool enabled);
   int SetFlutterRemoteAssistAllowed(bool enabled);
   int SetShareLanWakeMac(bool enabled);
+  int SetHeadlessVirtualDisplay(bool enabled);
   int SetAccountAutoTrustEnabled(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
@@ -304,6 +305,7 @@ class ConfigCenter {
   bool IsTrustedDevicesOnly() const;
   bool IsFlutterRemoteAssistAllowed() const { return flutter_remote_assist_allowed_.load(); }
   bool ShareLanWakeMac() const { return share_lan_wake_mac_.load(); }
+  bool HeadlessVirtualDisplay() const { return headless_virtual_display_.load(); }
   bool IsAccountAutoTrustEnabled() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -443,6 +445,7 @@ class ConfigCenter {
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> flutter_remote_assist_allowed_{true};
   std::atomic<bool> share_lan_wake_mac_{true};
+  std::atomic<bool> headless_virtual_display_{false};
   std::atomic<bool> account_auto_trust_enabled_{true};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

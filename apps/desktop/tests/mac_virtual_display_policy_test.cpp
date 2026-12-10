@@ -23,6 +23,7 @@
 #include <optional>
 
 #include "mac_virtual_display_policy.h"
+#include "mac_headless_display_options.h"
 
 using crossdesk::mac_virtual_display_policy::AlignEvenDown;
 using crossdesk::mac_virtual_display_policy::ClampResult;
@@ -204,6 +205,18 @@ void TestHostLogicalMode() {
   }
 }
 
+void TestLocalHeadlessOptIn() {
+  using crossdesk::MacHeadlessDisplayOptions;
+  const auto saved = MacHeadlessDisplayOptions::Parse(nullptr, "2560x1440");
+  EXPECT_FALSE(saved.Enabled(false));
+  EXPECT_TRUE(saved.Enabled(true));
+  EXPECT_EQ(saved.spec.width, 2560);
+  EXPECT_FALSE(MacHeadlessDisplayOptions::Parse("off", nullptr).Enabled(true));
+  EXPECT_FALSE(MacHeadlessDisplayOptions::Parse("0", nullptr).Enabled(true));
+  EXPECT_TRUE(MacHeadlessDisplayOptions::Parse("1", nullptr).Enabled(false));
+  EXPECT_FALSE(MacHeadlessDisplayOptions::Parse("1", "800x599").Enabled(true));
+}
+
 void TestHostAcquisitionOnSuccessiveStarts() {
   using crossdesk::mac_virtual_display_policy::ShouldAcquireOnCaptureStart;
   int probe_count = 0;
@@ -334,6 +347,7 @@ int main() {
   TestClampSpecRefreshSnap();
   TestSpecForControllerViewport();
   TestHostLogicalMode();
+  TestLocalHeadlessOptIn();
   TestHostAcquisitionOnSuccessiveStarts();
   TestLifecycleHeadlessAutoCreate();
   TestLifecycleNoCreateWhenPhysicalPresent();

@@ -294,6 +294,32 @@ std::vector<PhysicalDisplayTarget> ActivePhysicalDisplays(bool* queried) {
 
 }  // namespace
 
+std::vector<std::pair<std::wstring, bool>> QueryWindowsDisplayKinds() {
+  std::vector<std::pair<std::wstring, bool>> result;
+  if (GetSystemMetrics(SM_REMOTESESSION)) return result;
+  for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
+    if (adapter.attached_to_desktop) result.emplace_back(adapter.device_name, true);
+  }
+  bool queried = false;
+  for (const auto& source : ActivePhysicalDisplays(&queried)) {
+    if (source.cloned) continue;
+    switch (source.target.outputTechnology) {
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL:
+      case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED:
+        result.emplace_back(source.device, false);
+        break;
+      default:
+        break;
+    }
+  }
+  return result;
+}
+
 VirtualDisplayMode QueryAttachedPhysicalDisplayMode(std::wstring* device_name) {
   if (device_name) device_name->clear();
   VirtualDisplayMode attached;

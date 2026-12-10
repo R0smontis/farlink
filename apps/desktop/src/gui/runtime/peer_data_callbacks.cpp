@@ -362,6 +362,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   }
 
+  if (remote_action.type == ControlType::display_source_status) {
+    if (viewer && source_id == viewer->control_data_label_ && !viewer->closing_ &&
+        viewer->connection_status_ == MiniRtcConnectionConnected) {
+      std::lock_guard lock(viewer->display_resolution_mutex_);
+      viewer->display_resolution_.AcknowledgeSource(remote_action.resolution_change,
+                                                   DisplayResolutionState::Clock::now());
+    }
+    return;
+  }
   if (remote_action.type == ControlType::display_resolution_status) {
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ && !props->closing_ &&
@@ -524,6 +533,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (RemoteInputDispatcher::Accepts(remote_action)) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
+    if (remote_action.type == ControlType::select_display_source &&
+        (source_id != runtime->control_data_label_ ||
+         (runtime->managed_host_frontend_ && !handler->IsDirect()))) return;
     if (remote_action.type == ControlType::text_input &&
         source_id != runtime->keyboard_label_) return;
     if (runtime->remote_input_.Push(remote_id, remote_action) ==
@@ -683,12 +695,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
 
     if (is_client_mode) {
       if (props && source_id == props->control_data_label_) {
-        std::lock_guard lock(props->display_resolution_mutex_);
-        props->display_resolution_.displays = std::move(remote_action.display_resolutions);
-      }
-      if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->remote_version_mutex_);
-        props->remote_host_info_received_ = true;
         props->remote_platform_ = remote_action.i.platform;
         props->remote_platform_atomic_.store(remote_action.i.platform,
                                              std::memory_order_relaxed);
@@ -787,7 +794,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
       // client mode
       if (props) {
-        std::lock_guard lock(props->remote_version_mutex_);
+        // Publish identities and the corresponding ordered names together.
+        std::scoped_lock lock(props->remote_version_mutex_, props->display_resolution_mutex_);
+        if (source_id == props->control_data_label_) {
+          props->display_resolution_.ReplaceDisplays(std::move(remote_action.display_resolutions));
+          props->remote_host_info_received_ = true;
+        }
         if (props->remote_host_name_.empty()) {
           props->remote_host_name_ = std::string(remote_action.i.host_name,
                                                  remote_action.i.host_name_size);
@@ -926,14 +938,25 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     return keyboard_.ApplyRemoteEvent(remote_id, remote_action);
   } else if (remote_action.type == ControlType::keyboard_state) {
     return keyboard_.ApplyRemoteState(remote_id, remote_action);
-  } else if (remote_action.type == ControlType::display_id) {
-    const int ret = devices_.SwitchDisplay(remote_action.d);
+  } else if (remote_action.type == ControlType::display_id ||
+             remote_action.type == ControlType::select_display_source) {
+    const bool keyed = remote_action.type == ControlType::select_display_source;
+    const int slot = keyed ? remote_action.resolution_change.display_id : remote_action.d;
+    const int ret = devices_.SwitchDisplay(
+        slot, keyed ? &remote_action.resolution_change.display_key : nullptr);
+    if (ret == 0) selected_display_ = slot;
+    if (keyed) {
+      RemoteAction reply{};
+      reply.type = ControlType::display_source_status;
+      reply.resolution_change = remote_action.resolution_change;
+      reply.resolution_change.accepted = (ret == 0);
+      const auto msg = reply.to_json();
+      SendControllerData(remote_id, msg.data(), msg.size(), control_data_label_.c_str());
+    }
     if (ret == 0) {
-      selected_display_ = remote_action.d;
       return InputOutcome::applied;
     } else {
-      LOG_WARN("Display switch skipped, invalid display_id={}",
-               remote_action.d);
+      LOG_WARN("Display switch skipped, invalid display_id={}", slot);
       return InputOutcome::failed;
     }
   }

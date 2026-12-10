@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "display_info.h"
+#include "windows_display_key.h"
 #include "display_label.h"
+#include "../virtual_display/usbmmidd_virtual_display.h"
 #include <display_resolution.h>
 
 namespace crossdesk {
@@ -106,17 +108,6 @@ inline bool ApplyWindowsResolutionMode(const wchar_t *device,
   return false;
 }
 
-inline bool WindowsResolutionDeviceKey(const std::wstring &device,
-                                       std::string &key) {
-  DISPLAY_DEVICEW target{};
-  target.cb = sizeof(target);
-  if (!EnumDisplayDevicesW(device.c_str(), 0, &target,
-                           EDD_GET_DEVICE_INTERFACE_NAME) ||
-      !target.DeviceID[0])
-    return false;
-  key = WideToUtf8(device) + "|" + WideToUtf8(target.DeviceID);
-  return true;
-}
 
 inline bool ResolveWindowsResolutionDisplay(const DisplayInfo &display,
                                             std::wstring &device,
@@ -202,6 +193,8 @@ inline std::function<bool()> CaptureWindowsDisplayResolution(
 inline std::vector<DisplayResolutionInfo>
 QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
   std::vector<DisplayResolutionInfo> result;
+  if (displays.empty()) return result;
+  const auto kinds = QueryWindowsDisplayKinds();
   for (int index = 0;
        index < int(displays.size()) && index < kMaxResolutionDisplays;
        ++index) {
@@ -218,6 +211,19 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     info.current = {int(current.dmPelsWidth), int(current.dmPelsHeight)};
     if (!ValidDisplayResolution(info.current))
       continue;
+    MONITORINFOEXW monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (displays[index].handle &&
+        GetMonitorInfoW(static_cast<HMONITOR>(displays[index].handle), &monitor) &&
+        _wcsicmp(device.c_str(), monitor.szDevice) == 0) {
+      info.source_selectable = true;
+      for (const auto &[source, is_virtual] : kinds) {
+        if (_wcsicmp(source.c_str(), monitor.szDevice) == 0) {
+          info.is_virtual = is_virtual;
+          break;
+        }
+      }
+    }
     for (const auto &mode : WindowsResolutionModes(device.c_str(), current))
       info.modes.push_back({int(mode.dmPelsWidth), int(mode.dmPelsHeight)});
     result.push_back(std::move(info));

@@ -1,4 +1,5 @@
 #include "screen_capturer_gdi.h"
+#include "windows_display_key.h"
 
 #include <algorithm>
 #include <chrono>
@@ -168,6 +169,12 @@ int ScreenCapturerGdi::Pause(int monitor_index) {
 int ScreenCapturerGdi::Resume(int monitor_index) {
   paused_ = false;
   return 0;
+}
+
+int ScreenCapturerGdi::SwitchToKeyed(int slot, const std::string& key) {
+  if (slot < 0 || slot >= static_cast<int>(display_info_list_.size()) ||
+      !WindowsCaptureKeyMatches(display_info_list_[slot], key)) return -1;
+  return SwitchTo(slot);
 }
 
 int ScreenCapturerGdi::SwitchTo(int monitor_index) {

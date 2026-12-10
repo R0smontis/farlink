@@ -8,6 +8,7 @@
 #define _DISPLAY_RESOLUTION_STATE_H_
 
 #include <display_resolution.h>
+#include <chrono>
 
 namespace crossdesk {
 
@@ -19,6 +20,74 @@ struct DisplayResolutionState {
   bool pending = false;
   bool failed = false;
   uint64_t request_tick = 0;
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point topology_changed_at{};
+  struct SourceRequest {
+    int slot;
+    std::string key;
+    uint32_t id;
+    Clock::time_point sent;
+    std::optional<bool> accepted;
+  };
+  std::optional<SourceRequest> selecting;
+  uint32_t source_request_id = 0;
+  static constexpr auto kSourceTimeout = std::chrono::seconds(10);
+  const char* source_error = "";
+
+  // A decoded frame from before a slot rebind cannot identify the new screen.
+  void ReplaceDisplays(std::vector<DisplayResolutionInfo> actual) {
+    if (!std::equal(displays.begin(), displays.end(), actual.begin(), actual.end(),
+        [](const auto& a, const auto& b) {
+          return a.display_id == b.display_id && a.display_key == b.display_key &&
+                 a.is_virtual == b.is_virtual && a.source_selectable == b.source_selectable;
+        })) topology_changed_at = Clock::now();
+    displays = std::move(actual);
+    if (selecting && !HasSource(selecting->slot, selecting->key)) {
+      selecting.reset();
+      source_error = "display_replaced";
+    }
+  }
+
+  bool HasSource(int slot, const std::string& key) const {
+    return std::any_of(displays.begin(), displays.end(), [&](const auto& d) {
+      return d.display_id == slot && d.display_key == key && d.source_selectable;
+    });
+  }
+
+  uint32_t BeginSource(int slot, const std::string& key, Clock::time_point now) {
+    if (!HasSource(slot, key)) return 0;
+    if (++source_request_id == 0) ++source_request_id;
+    selecting = SourceRequest{slot, key, source_request_id, now, std::nullopt};
+    source_error = "";
+    return source_request_id;
+  }
+
+  void AcknowledgeSource(const DisplayResolutionChange& reply, Clock::time_point now) {
+    if (selecting && selecting->id == reply.request_id && selecting->slot == reply.display_id &&
+        selecting->key == reply.display_key && !selecting->accepted.has_value() &&
+        now <= selecting->sent + kSourceTimeout)
+      selecting->accepted = reply.accepted;
+  }
+
+  // A successful send is not a successful switch. Only remember the slot
+  // after a subsequent decoder callback on that native output.
+  std::optional<int> ObserveSource(std::optional<size_t> received_slot,
+                                  Clock::time_point frame_at, Clock::time_point now) {
+    if (!selecting) return std::nullopt;
+    std::optional<int> confirmed;
+    if (selecting->accepted == false)
+      source_error = "display_rejected";
+    else if (selecting->accepted == true && received_slot == size_t(selecting->slot) &&
+             frame_at >= std::max(topology_changed_at, selecting->sent) &&
+             frame_at <= selecting->sent + kSourceTimeout)
+      confirmed = selecting->slot;
+    else if (now - selecting->sent >= kSourceTimeout)
+      source_error = "display_unconfirmed";
+    else
+      return std::nullopt;
+    selecting.reset();
+    return confirmed;
+  }
 
   bool Begin(const DisplayResolutionChange &selection, uint64_t now) {
     if (pending)
@@ -48,7 +117,7 @@ struct DisplayResolutionState {
         response.display_key != requested.display_key ||
         !(response.resolution == requested.resolution))
       return false;
-    displays = std::move(actual);
+    ReplaceDisplays(std::move(actual));
     pending = false;
     failed = !response.accepted;
     if (response.accepted) {

@@ -590,6 +590,8 @@ int ConfigCenter::Load() {
   const char* share_lan_wake_mac = ini_->GetValue(section_, "share_lan_wake_mac", nullptr);
   share_lan_wake_mac_.store(!share_lan_wake_mac ||
                            std::string_view(share_lan_wake_mac) == "true");
+  headless_virtual_display_ = std::string_view(
+      ini_->GetValue(section_, "headless_virtual_display", "")) == "true";
   account_auto_trust_enabled_.store(
       ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
   save_remote_previews_.store(
@@ -969,6 +971,7 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "privacy_cover_image_path",
                  privacy_cover_image_path_.c_str());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  ini_->SetBoolValue(section_, "headless_virtual_display", headless_virtual_display_.load());
   ini_->SetBoolValue(section_, "account_auto_trust_enabled",
                      account_auto_trust_enabled_.load());
   ini_->SetBoolValue(section_, "save_remote_previews",
@@ -1543,6 +1546,13 @@ int ConfigCenter::SetShareLanWakeMac(bool enabled) {
   const SettingValue entry{"share_lan_wake_mac", enabled ? "true" : "false"};
   if (StoreValuesLocked(&entry, 1) != 0) return -1;
   share_lan_wake_mac_.store(enabled);
+  return 0;
+}
+int ConfigCenter::SetHeadlessVirtualDisplay(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"headless_virtual_display", enabled ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  headless_virtual_display_.store(enabled);
   return 0;
 }
 int ConfigCenter::SetAccountAutoTrustEnabled(bool enabled) {

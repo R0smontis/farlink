@@ -11,6 +11,8 @@
 
 #include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "usbmmidd_policy.h"
 
@@ -38,6 +40,9 @@ struct UsbmmiddStatus {
   std::string package_directory;
 };
 UsbmmiddStatus QueryUsbmmiddStatus();
+
+// Active GDI source names with positive evidence; missing means unknown.
+std::vector<std::pair<std::wstring, bool>> QueryWindowsDisplayKinds();
 
 // Remember an attached display's current pixel mode for GUI/SYSTEM startup.
 // Phantom targets and our own fallback monitor must not overwrite that mode.

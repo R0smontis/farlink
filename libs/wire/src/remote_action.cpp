@@ -24,6 +24,9 @@ json DisplayResolutionsJson(const std::vector<DisplayResolutionInfo>& displays) 
                       {"display_key", display.display_key},
                       {"width", display.current.width},
                       {"height", display.current.height}, {"modes", modes}});
+    if (display.is_virtual.has_value())
+      result.back()["is_virtual"] = *display.is_virtual;
+    if (display.source_selectable) result.back()["source_selectable"] = true;
   }
   return result;
 }
@@ -68,6 +71,11 @@ bool ReadDisplayResolutions(const json& values,
     if (std::any_of(result.begin(), result.end(), [&](const auto& existing) {
           return existing.display_id == display.display_id;
         })) return false;
+    const auto kind = value.find("is_virtual");
+    if (kind != value.end() && kind->is_boolean())
+      display.is_virtual = kind->get<bool>();
+    display.source_selectable = value.contains("source_selectable") &&
+                                value["source_selectable"] == true;
     const auto& modes = value.at("modes");
     if (!modes.is_array() || modes.size() > kMaxDisplayResolutionModes) return false;
     for (const auto& mode : modes) {
@@ -358,6 +366,18 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         return {};
       object["cursor_mode_state"] = {{"mode", mode},
                                      {"embedded", action.cursor_embedded}};
+      break;
+    }
+    case ControlType::select_display_source:
+    case ControlType::display_source_status: {
+      const auto& source = action.resolution_change;
+      if (source.display_id < 0 || source.display_id >= kMaxResolutionDisplays ||
+          source.display_key.empty() || source.display_key.size() > 1024 ||
+          source.display_key.find('\0') != std::string::npos || !source.request_id) return {};
+      object["display_id"] = source.display_id;
+      object["display_key"] = source.display_key;
+      object["request_id"] = source.request_id;
+      if (action.type == ControlType::display_source_status) object["accepted"] = source.accepted;
       break;
     }
     case ControlType::display_id:
@@ -664,6 +684,19 @@ bool RemoteAction::FromJson(const std::string& json_string,
           return false;
         output.cursor_mode = static_cast<CursorMode>(value);
         output.cursor_embedded = state.at("embedded").get<bool>();
+        break;
+      }
+      case ControlType::select_display_source:
+      case ControlType::display_source_status: {
+        auto& source = output.resolution_change;
+        int64_t request_id = 0;
+        if (!ReadDisplayKey(object, source.display_id, source.display_key) ||
+            !ReadInteger(object, "request_id", 1, UINT32_MAX, request_id)) return false;
+        source.request_id = static_cast<uint32_t>(request_id);
+        if (output.type == ControlType::display_source_status) {
+          if (!object.at("accepted").is_boolean()) return false;
+          source.accepted = object.at("accepted").get<bool>();
+        }
         break;
       }
       case ControlType::display_id:

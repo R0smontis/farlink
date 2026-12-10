@@ -739,12 +739,12 @@ void PeerEventHandler::OnNetStatusReport(
 }
 std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     const std::vector<DisplayResolutionPreference>& preferences,
-    bool include_wake_mac) {
+    bool direct_controller) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
   // Both initial and refreshed host info go through this gate. This does not
   // change power or network settings, nor retract addresses already shared.
-  if (include_wake_mac && config_center_ && config_center_->ShareLanWakeMac()) {
+  if (direct_controller && config_center_ && config_center_->ShareLanWakeMac()) {
     if (const auto mac = lan::GetPrimaryLocalMacAddress();
         mac && config_center_->ShareLanWakeMac()) {
       const std::string formatted = lan::FormatMacAddress(*mac);
@@ -752,6 +752,8 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     }
   }
   action.display_resolutions = QueryHostDisplayResolutions();
+  const bool owns_capture = !managed_host_frontend_ || direct_controller;
+  if (!owns_capture) OmitDisplaySourceCapabilities(action.display_resolutions);
   action.preferred_display_resolutions = preferences;
   action.i.supports_video_settings = true;
   action.i.supports_video_codec_status = true;
@@ -777,7 +779,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // Three-state cursor policy exists only where the capture backend has a
   // live capture-cursor switch and a truthful embedded-state query. Absent
   // or false tells controllers to keep their legacy absolute/local behavior.
-  action.i.supports_cursor_modes = HostCursorModeCaptureSupported();
+  action.i.supports_cursor_modes = owns_capture && HostCursorModeCaptureSupported();
 #if defined(__APPLE__) || defined(_WIN32)
   action.i.supports_cursor_image = true;
 #else

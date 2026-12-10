@@ -22,16 +22,20 @@ class ReceivedVideoStats {
     int width = 0;
     int height = 0;
     std::optional<int> fps;
+    std::optional<size_t> display_index;
+    Clock::time_point decoded_at{};
   };
 
-  void Record(int width, int height, Clock::time_point now = Clock::now()) {
+  void Record(int width, int height, Clock::time_point now = Clock::now(),
+              std::optional<size_t> display_index = std::nullopt) {
     if (width <= 0 || height <= 0) return;
     std::lock_guard lock(mutex_);
     const bool restart = snapshot_.width == 0 ||
-                         now - last_frame_ >= std::chrono::seconds(3);
+                         now - snapshot_.decoded_at >= std::chrono::seconds(3);
     snapshot_.width = width;
     snapshot_.height = height;
-    last_frame_ = now;
+    snapshot_.display_index = display_index;
+    snapshot_.decoded_at = now;
     if (restart) {
       started_ = now;
       frames_ = 0;
@@ -50,7 +54,7 @@ class ReceivedVideoStats {
   Snapshot Get(Clock::time_point now = Clock::now()) const {
     std::lock_guard lock(mutex_);
     auto result = snapshot_;
-    if (result.width > 0 && now - last_frame_ >= std::chrono::seconds(1))
+    if (result.width > 0 && now - result.decoded_at >= std::chrono::seconds(1))
       result.fps = 0;
     return result;
   }
@@ -59,14 +63,14 @@ class ReceivedVideoStats {
     std::lock_guard lock(mutex_);
     snapshot_ = {};
     frames_ = 0;
-    started_ = last_frame_ = {};
+    started_ = {};
   }
 
  private:
   mutable std::mutex mutex_;
   Snapshot snapshot_;
   unsigned frames_ = 0;
-  Clock::time_point started_{}, last_frame_{};
+  Clock::time_point started_{};
 };
 }  // namespace crossdesk::gui_detail
 #endif
