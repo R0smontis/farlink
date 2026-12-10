@@ -143,6 +143,10 @@ Future<void> _mount(
 ) async {
   tester.view.physicalSize = const Size(1200, 900);
   tester.view.devicePixelRatio = 1;
+  // Local display following reads the display's physical size, which is not
+  // derived from the test view's physicalSize.
+  tester.view.display.size = const Size(1200, 900);
+  addTearDown(tester.view.display.reset);
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
     ProviderScope(
