@@ -277,7 +277,9 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
   void _applyDisplayChoice(_DisplayModes shown, SessionDisplaySource target,
       { _DisplayMode? mode, int? scale }) {
     if (!_displayBindingValid || target != _target ||
-        ModalRoute.of(context)?.isCurrent != true || shown.pending) return;
+        ModalRoute.of(context)?.isCurrent != true || shown.pending) {
+      return;
+    }
     final response = _command('display_modes');
     if (!mounted || !_displayBindingValid) return;
     final fresh = _DisplayModes.parse(response);
@@ -303,7 +305,9 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
   void _applyFollowChoice(_DisplayModes shown, SessionDisplaySource target,
       {bool host = false}) {
     if (!_displayBindingValid || target != _target || shown.pending ||
-        ModalRoute.of(context)?.isCurrent != true) return;
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
     final response = _command('display_modes');
     if (!mounted || !_displayBindingValid) return;
     final fresh = _DisplayModes.parse(response);

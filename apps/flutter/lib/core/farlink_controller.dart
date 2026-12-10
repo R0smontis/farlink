@@ -1435,7 +1435,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final session = state._activeInputSession;
     if (session == null || session.remoteId != remoteId ||
         session.platform != 'windows' || !session.isConnected ||
-        session.watchOnly || session.viewOnlyLocked) return;
+        session.watchOnly || session.viewOnlyLocked) {
+      return;
+    }
     releaseSessionInput();
     sendKey(keyCode: 0xa4, isDown: true);
     sendKey(keyCode: 0x09, isDown: true);
@@ -1535,7 +1537,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void selectMobileSessionDisplay(int index) {
     final s = state.activeSession;
     if (!state.mobileViewer || s == null || !s.isConnected ||
-        s.watchOnly || s.viewOnlyLocked || index < 0 || index >= s.displayCount) return;
+        s.watchOnly || s.viewOnlyLocked || index < 0 || index >= s.displayCount) {
+      return;
+    }
     unawaited(_mobileSetting(s, 'display', {'index': index},
         (cur) => cur.copyWith(selectedDisplay: index)));
   }
@@ -1709,7 +1713,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final intent = ++_microphoneIntent;
     final allowed = await requestSessionMicrophonePermission();
     if (!mounted || intent != _microphoneIntent ||
-        !_isSameMediaSession(remoteId, binding)) return;
+        !_isSameMediaSession(remoteId, binding)) {
+      return;
+    }
     if (!allowed) {
       emitToast(sessionMediaReason('microphone_permission'), isError: true);
       return;

@@ -293,7 +293,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _displaySyncScheduled = false;
       if (!mounted || !_windowFocused || !_appActive ||
-          ModalRoute.of(context)?.isCurrent != true) return;
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
       final current = ref.read(farlinkControllerProvider);
       final active = current.activeSession;
       if (current.mobileViewer || !current.snapshot.coreLoaded ||
@@ -301,7 +303,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           active.remoteId != remoteId || !active.isConnected ||
           active.watchOnly || active.viewOnlyLocked || active.displays.busy ||
           active.displays.binding != binding || active.displays.revision != revision ||
-          active.displays.follow != follow) return;
+          active.displays.follow != follow) {
+        return;
+      }
       final source = active.displays.byId(follow.slot);
       if (source?.modeKey != follow.key) return;
       final size = View.of(context).display.size;
@@ -802,7 +806,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                               if (active == null || active.remoteId != session.remoteId ||
                                   active.displays.binding != session.displayBinding ||
                                   active.displays.revision != session.displayRevision ||
-                                  (active.displays.ownedVirtualKey != null) != session.ownsVirtual) return;
+                                  (active.displays.ownedVirtualKey != null) != session.ownsVirtual) {
+                                return;
+                              }
                               ctrl.changeSessionVirtualDisplay(active, ref.read(sessionDisplayToolProvider),
                                   create: !session.ownsVirtual);
                             } : null,

@@ -10,7 +10,9 @@ SessionDisplaySize? parseSessionDisplaySize(Object? raw) {
   final width = raw[0];
   final height = raw[1];
   if (width is! int || height is! int || width < 1 || height < 1 ||
-      width > 32768 || height > 32768) return null;
+      width > 32768 || height > 32768) {
+    return null;
+  }
   return (width: width, height: height);
 }
 
@@ -39,7 +41,9 @@ List<SessionDisplayMode>? parseSessionDisplayModes(Map<String, dynamic> response
   final physical = response['pixel_modes'];
   if (raw is! List || raw.length > 256) return null;
   if (physical != null && (physical is! List ||
-      (physical.isNotEmpty && physical.length != raw.length))) return null;
+      (physical.isNotEmpty && physical.length != raw.length))) {
+    return null;
+  }
   final candidates = <SessionDisplayMode>[];
   final seen = <SessionDisplaySize>{};
   for (var index = 0; index < raw.length; index++) {
@@ -112,7 +116,9 @@ class SessionDisplays {
     final revision = json['display_revision'];
     final raw = json['display_sources'];
     if (binding is! int || binding <= 0 || revision is! int || revision < 0 ||
-        raw is! List || raw.length > 32) return unavailable;
+        raw is! List || raw.length > 32) {
+      return unavailable;
+    }
     final sources = <SessionDisplaySource>[];
     final ids = <int>{};
     for (final row in raw) {
@@ -126,7 +132,9 @@ class SessionDisplays {
       if (id is! int || id < 0 || id >= 32 || !ids.add(id) || name is! String ||
           (row['display_key'] != null && key == null) ||
           (row['mode_key'] != null && modeKey == null) ||
-          (kind != null && kind is! bool)) return unavailable;
+          (kind != null && kind is! bool)) {
+        return unavailable;
+      }
       sources.add(SessionDisplaySource(id, name, key, kind as bool?, modeKey,
           scale is int && scale >= 25 && scale <= 500 ? scale : null));
     }
