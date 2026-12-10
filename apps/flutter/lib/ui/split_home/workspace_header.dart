@@ -88,13 +88,90 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           ),
         );
 
+    final isDark = brightness == Brightness.dark;
+    final actionButtons = <Widget>[
+      ShadPopover(
+        controller: _statusPopoverCtrl,
+        anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
+        popover: (_) => StatusDetailPopover(
+          onOpenTrusted: widget.onOpenTrusted,
+          onClose: _statusPopoverCtrl.hide,
+          onOpenNetworkSettings: widget.onOpenNetworkSettings,
+        ),
+        child: _CapsuleIconButton(
+          icon: LucideIcons.layers,
+          dotColor: state.signalConnected
+              ? (state.requiresGuide ? tokens.warning : null)
+              : tokens.danger,
+          onTap: _statusPopoverCtrl.toggle,
+        ),
+      ),
+      _CapsuleIconButton(
+        icon: LucideIcons.cable,
+        onTap: widget.onOpenLanConnect,
+      ),
+      _CapsuleIconButton(
+        icon: LucideIcons.circleUser,
+        dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
+        onTap: widget.onOpenAccount,
+      ),
+      ShadPopover(
+        controller: _menuPopoverCtrl,
+        anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
+        popover: (_) => _HamburgerMenuPopover(
+          isDark: isDark,
+          appLockEnabled: state.appLockEnabled,
+          onOpenSettings: () {
+            _menuPopoverCtrl.hide();
+            widget.onOpenSettings();
+          },
+          onOpenTrusted: () {
+            _menuPopoverCtrl.hide();
+            widget.onOpenTrusted();
+          },
+          onLockNow: state.appLockEnabled
+              ? () {
+                  _menuPopoverCtrl.hide();
+                  ctrl.changeAppLock(AppLockAction.lock);
+                }
+              : null,
+          onCheckUpdate: () {
+            _menuPopoverCtrl.hide();
+            if (state.canCheckUpdate) {
+              ctrl.checkForUpdate();
+            } else {
+              widget.onOpenSettings();
+            }
+          },
+          onOpenAbout: () {
+            _menuPopoverCtrl.hide();
+            if (widget.onOpenAbout != null) {
+              widget.onOpenAbout!();
+            } else {
+              showFarlinkAboutDialog(context, ref);
+            }
+          },
+          onToggleTheme: () {
+            _menuPopoverCtrl.hide();
+            ctrl.cycleThemeMode();
+          },
+        ),
+        child: _CapsuleIconButton(
+          icon: LucideIcons.menu,
+          onTap: _menuPopoverCtrl.toggle,
+        ),
+      ),
+    ];
+
     return DragToMoveArea(
       child: Container(
-        height: 54,
-        padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 28),
+        height: 52,
+        padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
         decoration: BoxDecoration(
           color: tokens.workspaceBg,
-          border: Border(bottom: BorderSide(color: tokens.separator)),
+          border: isWindowsDesktop
+              ? Border(bottom: BorderSide(color: tokens.separator))
+              : null,
         ),
         child: Row(
           children: [
@@ -122,96 +199,33 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 ctrl,
               ),
             ),
-            // Right capsule toolbar (4-icon white rounded pill)
-            Container(
-              height: 36,
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              decoration: BoxDecoration(
-                color: tokens.pillBg,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: tokens.border),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ShadPopover(
-                    controller: _statusPopoverCtrl,
-                    anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
-                    popover: (_) => StatusDetailPopover(
-                      onOpenTrusted: widget.onOpenTrusted,
-                      onClose: _statusPopoverCtrl.hide,
-                      onOpenNetworkSettings: widget.onOpenNetworkSettings,
-                    ),
-                    child: _CapsuleIconButton(
-                      icon: LucideIcons.layers,
-                      dotColor: state.signalConnected
-                          ? (state.requiresGuide ? tokens.warning : null)
-                          : tokens.danger,
-                      onTap: _statusPopoverCtrl.toggle,
-                    ),
-                  ),
-                  _CapsuleIconButton(
-                    icon: LucideIcons.cable,
-                    onTap: widget.onOpenLanConnect,
-                  ),
-                  _CapsuleIconButton(
-                    icon: LucideIcons.circleUser,
-                    dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
-                    onTap: widget.onOpenAccount,
-                  ),
-                  ShadPopover(
-                    controller: _menuPopoverCtrl,
-                    anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
-                    popover: (_) => _HamburgerMenuPopover(
-                      isDark: brightness == Brightness.dark,
-                      appLockEnabled: state.appLockEnabled,
-                      onOpenSettings: () {
-                        _menuPopoverCtrl.hide();
-                        widget.onOpenSettings();
-                      },
-                      onOpenTrusted: () {
-                        _menuPopoverCtrl.hide();
-                        widget.onOpenTrusted();
-                      },
-                      onLockNow: state.appLockEnabled
-                          ? () {
-                              _menuPopoverCtrl.hide();
-                              ctrl.changeAppLock(AppLockAction.lock);
-                            }
-                          : null,
-                      onCheckUpdate: () {
-                        _menuPopoverCtrl.hide();
-                        if (state.canCheckUpdate) {
-                          ctrl.checkForUpdate();
-                        } else {
-                          widget.onOpenSettings();
-                        }
-                      },
-                      onOpenAbout: () {
-                        _menuPopoverCtrl.hide();
-                        if (widget.onOpenAbout != null) {
-                          widget.onOpenAbout!();
-                        } else {
-                          showFarlinkAboutDialog(context, ref);
-                        }
-                      },
-                      onToggleTheme: () {
-                        _menuPopoverCtrl.hide();
-                        ctrl.cycleThemeMode();
-                      },
-                    ),
-                    child: _CapsuleIconButton(
-                      icon: LucideIcons.menu,
-                      onTap: _menuPopoverCtrl.toggle,
-                    ),
-                  ),
-                ],
-              ),
-            ),
             if (isWindowsDesktop) ...[
-              const SizedBox(width: 10),
+              Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
+              const SizedBox(width: 8),
               _HomeWindowsCaptionControls(brightness: brightness),
-            ],
+            ] else
+              Container(
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 5),
+                decoration: BoxDecoration(
+                  color: tokens.pillBg,
+                  borderRadius: BorderRadius.circular(17),
+                  border: Border.all(color: tokens.border),
+                  boxShadow: isDark
+                      ? null
+                      : const [
+                          BoxShadow(
+                            color: Color(0x0A000000),
+                            blurRadius: 8,
+                            offset: Offset(0, 2),
+                          ),
+                        ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: actionButtons,
+                ),
+              ),
           ],
         ),
       ),
@@ -240,8 +254,8 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: 7,
-                  height: 7,
+                  width: 6.5,
+                  height: 6.5,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: isOnline ? tokens.onlineGreen : tokens.tileGray,
@@ -454,17 +468,17 @@ class _HamburgerMenuPopover extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return Container(
-      width: 184,
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      width: 176,
+      padding: const EdgeInsets.symmetric(vertical: 5),
       decoration: BoxDecoration(
-        color: tokens.workspaceBg,
+        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x1E000000),
-            blurRadius: 18,
-            offset: Offset(0, 8),
+            color: Color(0x1A000000),
+            blurRadius: 16,
+            offset: Offset(0, 6),
           ),
         ],
       ),
@@ -686,18 +700,19 @@ class _DeviceMorePopover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     return Container(
       width: 164,
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(vertical: 5),
       decoration: BoxDecoration(
-        color: tokens.workspaceBg,
+        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x1E000000),
-            blurRadius: 18,
-            offset: Offset(0, 8),
+            color: Color(0x1A000000),
+            blurRadius: 16,
+            offset: Offset(0, 6),
           ),
         ],
       ),
@@ -760,7 +775,13 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final fg = widget.destructive ? tokens.danger : tokens.textPrimary;
+    final accentHover = Platform.isMacOS && _hovered;
+    final hoverBg = accentHover
+        ? (widget.destructive ? tokens.danger : tokens.brandBlue)
+        : (_hovered ? tokens.sidebarHoverBg : const Color(0x00000000));
+    final fg = accentHover
+        ? (widget.destructive ? const Color(0xFFFFFFFF) : tokens.onBrand)
+        : (widget.destructive ? tokens.danger : tokens.textPrimary);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -768,11 +789,11 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
       child: GestureDetector(
         onTap: widget.onTap,
         child: Container(
-          height: 32,
-          margin: const EdgeInsets.symmetric(horizontal: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          height: 30,
+          margin: const EdgeInsets.symmetric(horizontal: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 9),
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: hoverBg,
             borderRadius: BorderRadius.circular(6),
           ),
           child: Row(

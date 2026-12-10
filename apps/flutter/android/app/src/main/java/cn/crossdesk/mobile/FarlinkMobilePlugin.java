@@ -295,7 +295,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                             ensureSignaling();
                             if (signalStatus.equals("connected") && !deviceId.isEmpty()) session.connectAs(deviceId);
                         }
-                    } catch (IllegalStateException | LinkageError error) {
+                    } catch (RuntimeException | LinkageError error) {
                         finish("failed", "native_unavailable", false);
                     }
                 });

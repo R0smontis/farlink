@@ -23,49 +23,61 @@ class PermissionGuideBar extends StatelessWidget {
   Widget build(BuildContext context) {
     if (!permissions.requiresGuide) return const SizedBox.shrink();
     final tokens = FarlinkTokens.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 720;
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(18, 12, 18, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: tokens.sidebarBg,
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: tokens.warning.withValues(alpha: 0.45)),
-      ),
-      child: Row(
-        children: [
-          Icon(LucideIcons.shieldAlert, size: 16, color: tokens.warning),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '被控需授予系统权限',
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w500,
-                color: tokens.textPrimary,
-              ),
-            ),
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: Container(
+          margin: compact
+              ? const EdgeInsets.fromLTRB(16, 10, 16, 0)
+              : const EdgeInsets.fromLTRB(38, 12, 38, 0),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            color: tokens.warning.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: tokens.warning.withValues(alpha: 0.28)),
           ),
-          if (!permissions.screenRecording)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: ShadButton.outline(
-                size: ShadButtonSize.sm,
-                height: 26,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                onPressed: onOpenScreenRecording,
-                child: const Text('授予屏幕录制', style: TextStyle(fontSize: 11.5)),
+          child: Row(
+            children: [
+              Icon(LucideIcons.shieldAlert, size: 15, color: tokens.warning),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '被控需授予系统权限',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: tokens.textPrimary,
+                  ),
+                ),
               ),
-            ),
-          if (!permissions.accessibility)
-            ShadButton.outline(
-              size: ShadButtonSize.sm,
-              height: 26,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              onPressed: onOpenAccessibility,
-              child: const Text('授予辅助功能', style: TextStyle(fontSize: 11.5)),
-            ),
-        ],
+              if (!permissions.screenRecording)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: ShadButton.outline(
+                    size: ShadButtonSize.sm,
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    onPressed: onOpenScreenRecording,
+                    child: const Text('授予屏幕录制', style: TextStyle(fontSize: 11)),
+                  ),
+                ),
+              if (!permissions.accessibility)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: ShadButton.outline(
+                    size: ShadButtonSize.sm,
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    onPressed: onOpenAccessibility,
+                    child: const Text('授予辅助功能', style: TextStyle(fontSize: 11)),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

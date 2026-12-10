@@ -250,42 +250,79 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
 
   void _showDeviceInfoDialog(DeviceEntry device, bool isLocal) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
-        title: Text(
-          device.displayName.isNotEmpty ? device.displayName : device.id,
-        ),
+        title: const Text('设备详情'),
         actions: [
-          if (!isLocal) ...[
+          if (!isLocal)
             ShadButton.outline(
-              size: ShadButtonSize.sm,
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                _renameDevice(device);
-              },
-              child: const Text('修改备注'),
-            ),
-            ShadButton.destructive(
               size: ShadButtonSize.sm,
               onPressed: () {
                 Navigator.of(ctx).pop();
                 _confirmDeleteDevice(device);
               },
-              child: const Text('删除设备'),
+              child: Text(
+                '删除设备',
+                style: TextStyle(color: tokens.danger),
+              ),
             ),
-          ],
           ShadButton(
             size: ShadButtonSize.sm,
             onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('关闭'),
+            child: const Text('完成'),
           ),
         ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(
+            color: isDark ? tokens.cardBg : const Color(0xFFF7F8FA),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: tokens.border),
+          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 72,
+                      child: Text(
+                        '名称',
+                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        name,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (!isLocal)
+                      ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        height: 24,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          _renameDevice(device);
+                        },
+                        child: const Text('修改备注', style: TextStyle(fontSize: 11)),
+                      ),
+                  ],
+                ),
+              ),
+              Container(height: 1, color: tokens.separator),
               _InfoLine('标识', device.id, tokens),
               _InfoLine('平台', device.platform, tokens),
               if (device.endpoint.isNotEmpty)

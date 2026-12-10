@@ -51,7 +51,7 @@ void RenderVideo(Session* s, VideoPicture picture);
 struct CallbackContext { Session* owner; bool controller; };
 struct Session {
   jobject owner = nullptr;
-  jmethodID event_method, audio_method, frame_method;
+  jmethodID event_method = nullptr, audio_method = nullptr, frame_method = nullptr;
   mobile_controller::DirectConnection direct;
   MiniRtcPeerPtr* identity = nullptr;
   MiniRtcPeerPtr* controller = nullptr;
@@ -89,7 +89,7 @@ struct Session {
       }};
 
   void Event(int type, const char* data, size_t size) {
-    if (stopping || !owner || !data || size > 1024 * 1024) return;
+    if (stopping || !owner || !event_method || !data || size > 1024 * 1024) return;
     Environment scope;
     if (!scope.env) return;
     jbyteArray bytes = scope.env->NewByteArray(static_cast<jsize>(size));
@@ -151,7 +151,7 @@ struct Session {
     mobile_controller::DeviceTrustIdentity::ClearSecret(identity_login);
     Environment scope;
     Surface(scope.env, nullptr);
-    if (scope.env) scope.env->DeleteGlobalRef(owner);
+    if (scope.env && owner) scope.env->DeleteGlobalRef(owner);
   }
 };
 
@@ -225,6 +225,7 @@ void Audio(const char* data, size_t size, const char*, size_t,
   auto* ctx = static_cast<CallbackContext*>(user);
   if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !size || size > 23040) return;
   auto* s = ctx->owner;
+  if (!s->owner || !s->audio_method) return;
   Environment scope;
   if (!scope.env) return;
   auto bytes = scope.env->NewByteArray(size);
@@ -277,7 +278,7 @@ void RenderVideo(Session* s, VideoPicture picture) {
   const double latency = android_controller::VideoLatencyMilliseconds(
       captured_us, received_us, now);
   Environment scope;
-  if (scope.env) {
+  if (scope.env && s->owner && s->frame_method) {
     scope.env->CallVoidMethod(s->owner, s->frame_method, static_cast<jlong>(++s->frame_id), latency, static_cast<jint>(w), static_cast<jint>(h));
     if (scope.env->ExceptionCheck()) scope.env->ExceptionClear();
   }
@@ -340,11 +341,34 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
   try {
     auto s = std::make_unique<Session>();
     s->owner = env->NewGlobalRef(owner);
+    if (!s->owner || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      return 0;
+    }
     auto cls = env->GetObjectClass(owner);
+    if (!cls || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      if (cls) env->DeleteLocalRef(cls);
+      return 0;
+    }
     s->event_method = env->GetMethodID(cls, "onNativeEvent", "(I[B)V");
+    if (!s->event_method || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      env->DeleteLocalRef(cls);
+      return 0;
+    }
     s->audio_method = env->GetMethodID(cls, "onNativeAudio", "([B)V");
+    if (!s->audio_method || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      env->DeleteLocalRef(cls);
+      return 0;
+    }
     s->frame_method = env->GetMethodID(cls, "onNativeVideoFrame", "(JDII)V");
     env->DeleteLocalRef(cls);
+    if (!s->frame_method || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      return 0;
+    }
     s->host = String(env, host); s->port = port;
     s->identity_login = String(env, identity); s->log_path = String(env, log_path);
     crossdesk::InitLogger(s->log_path);

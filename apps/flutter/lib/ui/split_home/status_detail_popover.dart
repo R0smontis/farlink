@@ -50,18 +50,19 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
     final unconfiguredSignal =
         !local.signalConnected && local.serverHost.isEmpty && !local.selfHosted;
 
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     return Container(
-      width: 328,
-      padding: const EdgeInsets.all(14),
+      width: 320,
+      padding: const EdgeInsets.fromLTRB(16, 12, 14, 14),
       decoration: BoxDecoration(
-        color: tokens.cardBg,
-        borderRadius: BorderRadius.circular(10),
+        color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x22000000),
-            blurRadius: 20,
-            offset: Offset(0, 8),
+            color: Color(0x1C000000),
+            blurRadius: 18,
+            offset: Offset(0, 6),
           ),
         ],
       ),

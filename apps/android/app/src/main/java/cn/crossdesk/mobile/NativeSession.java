@@ -102,7 +102,7 @@ final class NativeSession implements AutoCloseable {
                 nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
                 if (direct) join("");
                 if (surface != null && surface.isValid()) nSurface(handle, surface);
-            } catch (Exception error) { fail(L10n.tr("安全存储或证书初始化失败，请重试或清除应用数据")); }
+            } catch (Exception | LinkageError error) { fail(L10n.tr("安全存储或证书初始化失败，请重试或清除应用数据")); }
         });
     }
     void connectAs(String deviceId) {
@@ -163,7 +163,13 @@ final class NativeSession implements AutoCloseable {
         Files.write(output.toPath(), pem.toString().getBytes(StandardCharsets.US_ASCII));
         return output;
     }
-    private void execute(Runnable task) { RTC.execute(() -> { if (!closed) task.run(); }); }
+    private void execute(Runnable task) {
+        RTC.execute(() -> {
+            if (closed) return;
+            try { task.run(); }
+            catch (LinkageError error) { fail(L10n.tr("原生连接初始化失败")); }
+        });
+    }
     private void ui(Runnable task) { main.post(() -> { if (!closed) task.run(); }); }
     private void fail(String reason) {
         ui(() -> {

@@ -37,7 +37,8 @@ class DeviceHomePage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final isOnline = device.online || device.connected;
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    final isOnline = device.online || device.lan || device.connected;
     final quickItems =
         ref.watch(
           farlinkControllerProvider.select(
@@ -55,13 +56,22 @@ class DeviceHomePage extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: tokens.border),
-                  ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: tokens.border),
+                  boxShadow: isDark
+                      ? null
+                      : const [
+                          BoxShadow(
+                            color: Color(0x0D000000),
+                            blurRadius: 16,
+                            offset: Offset(0, 4),
+                          ),
+                        ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(11.5),
                   child: Column(
                     children: [
                       // Dark desktop preview canvas
@@ -78,17 +88,14 @@ class DeviceHomePage extends ConsumerWidget {
                       ),
                       // Seamless integrated horizontal toolbar
                       Container(
-                        height: 52,
+                        height: 48,
                         decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              tokens.toolbarTopBg,
-                              tokens.toolbarBottomBg,
-                            ],
+                          color: isDark
+                              ? tokens.cardBg
+                              : const Color(0xFFFFFFFF),
+                          border: Border(
+                            top: BorderSide(color: tokens.separator),
                           ),
-                          border: Border(top: BorderSide(color: tokens.border)),
                         ),
                         child: Row(
                           children: [
@@ -126,7 +133,7 @@ class DeviceHomePage extends ConsumerWidget {
                             ),
                             _VerticalHairline(color: tokens.separator),
                             SizedBox(
-                              width: 56,
+                              width: 52,
                               child: _ToolbarSegmentButton(
                                 icon: LucideIcons.layoutGrid,
                                 onTap: onOpenMoreTools,
@@ -206,10 +213,14 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
 
   @override
   Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
     final thumbFile = widget.device.thumbnailPath.isNotEmpty
         ? File(widget.device.thumbnailPath)
         : null;
     final hasThumb = thumbFile != null && thumbFile.existsSync();
+    final endpointText = widget.device.lan
+        ? widget.device.endpoint
+        : widget.device.id;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -220,77 +231,103 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             ? widget.onEnterDesktop
             : (widget.onWake ?? widget.onEnterDesktop),
         child: Container(
-          height: 248,
+          height: 268,
           width: double.infinity,
-          color: const Color(0xFF0A0B0D),
+          color: const Color(0xFF14161A),
           child: Stack(
             fit: StackFit.expand,
             children: [
               if (hasThumb)
                 AnimatedScale(
                   scale: _hovered ? 1.015 : 1.0,
-                  duration: const Duration(milliseconds: 180),
+                  duration: const Duration(milliseconds: 160),
                   curve: Curves.easeOutCubic,
                   child: Opacity(
-                    opacity: _hovered ? 0.58 : 0.72,
+                    opacity: widget.isOnline
+                        ? (_hovered ? 0.92 : 0.98)
+                        : 0.45,
                     child: Image.file(
                       thumbFile,
-                      fit: BoxFit.contain,
+                      fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                     ),
                   ),
                 ),
-              // Subtle bottom gradient vignette for crisp white CTA legibility
               DecoratedBox(
                 decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      const Color(0x18000000),
-                      _hovered
-                          ? const Color(0x70000000)
-                          : const Color(0x55000000),
-                    ],
-                  ),
+                  gradient: widget.isOnline
+                      ? LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          stops: const [0.0, 0.45, 1.0],
+                          colors: [
+                            const Color(0x00000000),
+                            const Color(0x14000000),
+                            _hovered
+                                ? const Color(0x78000000)
+                                : const Color(0x5E000000),
+                          ],
+                        )
+                      : null,
+                  color: widget.isOnline ? null : const Color(0x44000000),
                 ),
               ),
-              // Subtle device endpoint watermark top-left
-              Positioned(
-                left: 16,
-                top: 14,
-                child: Text(
-                  widget.device.lan ? widget.device.endpoint : widget.device.id,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Color(0x77FFFFFF),
-                    fontFeatures: [FontFeature.tabularFigures()],
+              if (endpointText.isNotEmpty)
+                Positioned(
+                  left: 14,
+                  top: 12,
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 110),
+                    opacity: _hovered ? 1.0 : 0.0,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x66000000),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        endpointText,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xEEFFFFFF),
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              // Primary CTA (`进入桌面 →` when online; centered power button when offline)
               if (widget.isOnline)
                 Align(
-                  alignment: const Alignment(0, 0.58),
+                  alignment: const Alignment(0, 0.68),
                   child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 120),
-                    opacity: _hovered ? 1.0 : 0.92,
+                    duration: const Duration(milliseconds: 110),
+                    opacity: _hovered ? 1.0 : 0.94,
                     child: const Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
                           '进入桌面',
                           style: TextStyle(
-                            fontSize: 17,
+                            fontSize: 16,
                             fontWeight: FontWeight.w500,
                             color: Color(0xFFFFFFFF),
                             letterSpacing: 0.4,
+                            shadows: [
+                              Shadow(
+                                color: Color(0x66000000),
+                                blurRadius: 8,
+                                offset: Offset(0, 1),
+                              ),
+                            ],
                           ),
                         ),
                         SizedBox(width: 8),
                         Icon(
                           LucideIcons.arrowRight,
-                          size: 17,
+                          size: 16,
                           color: Color(0xFFFFFFFF),
                         ),
                       ],
@@ -303,36 +340,40 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       AnimatedContainer(
-                        duration: const Duration(milliseconds: 140),
+                        duration: const Duration(milliseconds: 130),
                         curve: Curves.easeOutCubic,
-                        width: 52,
-                        height: 52,
+                        width: 54,
+                        height: 54,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           color: _hovered
-                              ? const Color(0x42FFFFFF)
-                              : const Color(0x28FFFFFF),
-                          border: Border.all(
-                            color: _hovered
-                                ? const Color(0x66FFFFFF)
-                                : const Color(0x44FFFFFF),
-                          ),
+                              ? const Color(0xFFFFFFFF)
+                              : const Color(0xF2FFFFFF),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x28000000),
+                              blurRadius: 12,
+                              offset: Offset(0, 3),
+                            ),
+                          ],
                         ),
-                        child: const Icon(
+                        child: Icon(
                           LucideIcons.power,
                           size: 22,
-                          color: Color(0xFFFFFFFF),
+                          color: tokens.brandBlue,
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      Text(
-                        widget.onWake != null ? '远程开机' : '尝试连接',
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                          color: Color(0xDDFFFFFF),
+                      if (widget.onWake != null) ...[
+                        const SizedBox(height: 10),
+                        const Text(
+                          '远程开机',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: Color(0xEEFFFFFF),
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
@@ -409,7 +450,7 @@ class _VerticalHairline extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(width: 1, height: 20, color: color);
+    return Container(width: 1, height: 16, color: color);
   }
 }
 
@@ -445,7 +486,7 @@ class _DashedAddTileState extends State<_DashedAddTile> {
             color: _hovered
                 ? tokens.brandBlue.withValues(alpha: 0.5)
                 : tokens.dashedBorder,
-            radius: 10,
+            radius: 12,
           ),
           child: SizedBox(
             height: widget.height,
@@ -455,8 +496,8 @@ class _DashedAddTileState extends State<_DashedAddTile> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    width: widget.compact ? 32 : 46,
-                    height: widget.compact ? 32 : 46,
+                    width: widget.compact ? 32 : 40,
+                    height: widget.compact ? 32 : 40,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       color: _hovered
@@ -465,7 +506,7 @@ class _DashedAddTileState extends State<_DashedAddTile> {
                     ),
                     child: Icon(
                       LucideIcons.plus,
-                      size: widget.compact ? 16 : 20,
+                      size: widget.compact ? 16 : 18,
                       color: tokens.textSecondary,
                     ),
                   ),

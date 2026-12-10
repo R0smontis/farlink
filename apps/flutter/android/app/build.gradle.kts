@@ -58,6 +58,17 @@ android {
         versionName = flutter.versionName
     }
 
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
     sourceSets.getByName("main").apply {
         java.srcDir(viewerJava.get().asFile)
         res.srcDir(viewerResources.get().asFile)

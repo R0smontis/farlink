@@ -67,6 +67,22 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   bool _offlineExpanded = true;
   final _partnerCtrl = TextEditingController();
 
+  Color _canvasBg(bool isDark, FarlinkTokens tokens) =>
+      isDark ? tokens.workspaceBg : const Color(0xFFF4F5F7);
+
+  Color _cardSurface(bool isDark, FarlinkTokens tokens) =>
+      isDark ? tokens.cardBg : const Color(0xFFFFFFFF);
+
+  List<BoxShadow>? _cardShadow(bool isDark) => isDark
+      ? null
+      : const [
+          BoxShadow(
+            color: Color(0x0A000000),
+            blurRadius: 10,
+            offset: Offset(0, 2),
+          ),
+        ];
+
   @override
   void dispose() {
     _partnerCtrl.dispose();
@@ -92,6 +108,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
     final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final devices = ref.watch(homeDeviceListProvider);
     final selectedDevice = ref.watch(homeSelectedDeviceProvider);
 
@@ -146,19 +163,19 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         child: SettingsPage(initialTab: _settingsInitialTab),
       ),
       _ => switch (_tabIndex) {
-        0 => _buildMyDevicesTab(tokens, devices, ctrl),
-        1 => _buildRemoteAssistTab(tokens, state, devices, ctrl),
-        _ => _buildMineTab(tokens, state, ctrl),
+        0 => _buildMyDevicesTab(tokens, isDark, devices, ctrl),
+        1 => _buildRemoteAssistTab(tokens, isDark, state, devices, ctrl),
+        _ => _buildMineTab(tokens, isDark, state, ctrl),
       },
     };
 
     return ColoredBox(
-      color: tokens.workspaceBg,
+      color: _canvasBg(isDark, tokens),
       child: Column(
         children: [
           Expanded(
             child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 170),
+              duration: const Duration(milliseconds: 110),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
               child: KeyedSubtree(
@@ -178,6 +195,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
 
   Widget _buildMyDevicesTab(
     FarlinkTokens tokens,
+    bool isDark,
     List<DeviceEntry> devices,
     FarlinkController ctrl,
   ) {
@@ -195,10 +213,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         Container(
           height: 54,
           padding: const EdgeInsets.symmetric(horizontal: 18),
-          decoration: BoxDecoration(
-            color: tokens.workspaceBg,
-            border: Border(bottom: BorderSide(color: tokens.separator)),
-          ),
+          color: _canvasBg(isDark, tokens),
           child: Row(
             children: [
               Container(
@@ -216,8 +231,8 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               Text(
                 '可控设备',
                 style: TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w700,
                   color: tokens.textPrimary,
                 ),
               ),
@@ -225,20 +240,32 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               GestureDetector(
                 onTap: () => setState(() => _subView = _MobileSubView.allDevices),
                 child: Container(
-                  height: 30,
+                  height: 32,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: tokens.softButtonBg,
-                    borderRadius: BorderRadius.circular(15),
+                    color: _cardSurface(isDark, tokens),
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: _cardShadow(isDark),
                   ),
-                  child: Text(
-                    '全部设备',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: tokens.textPrimary,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        LucideIcons.layoutGrid,
+                        size: 13.5,
+                        color: tokens.brandBlue,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '全部设备',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -249,8 +276,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   width: 32,
                   height: 32,
                   decoration: BoxDecoration(
-                    color: tokens.softButtonBg,
+                    color: _cardSurface(isDark, tokens),
                     shape: BoxShape.circle,
+                    boxShadow: _cardShadow(isDark),
                   ),
                   child: Icon(
                     LucideIcons.cable,
@@ -264,15 +292,15 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         ),
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
             children: [
               if (devices.isEmpty)
                 Container(
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: tokens.border),
+                    color: _cardSurface(isDark, tokens),
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: _cardShadow(isDark),
                   ),
                   child: Column(
                     children: [
@@ -376,23 +404,21 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
 
   Widget _buildRemoteAssistTab(
     FarlinkTokens tokens,
+    bool isDark,
     FarlinkAppState state,
     List<DeviceEntry> devices,
     FarlinkController ctrl,
   ) {
     final assistHeader = Container(
-      height: 54,
+      height: 52,
       padding: const EdgeInsets.symmetric(horizontal: 18),
-      decoration: BoxDecoration(
-        color: tokens.workspaceBg,
-        border: Border(bottom: BorderSide(color: tokens.separator)),
-      ),
+      color: _canvasBg(isDark, tokens),
       alignment: Alignment.centerLeft,
       child: Text(
         '远程协助',
         style: TextStyle(
-          fontSize: 17,
-          fontWeight: FontWeight.w600,
+          fontSize: 19,
+          fontWeight: FontWeight.w700,
           color: tokens.textPrimary,
         ),
       ),
@@ -432,16 +458,16 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         assistHeader,
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Container(
-                  padding: const EdgeInsets.all(18),
+                  padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: tokens.border),
+                    color: _cardSurface(isDark, tokens),
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: _cardShadow(isDark),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -449,7 +475,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       Text(
                         '远控伙伴设备',
                         style: TextStyle(
-                          fontSize: 16,
+                          fontSize: 16.5,
                           fontWeight: FontWeight.w600,
                           color: tokens.textPrimary,
                         ),
@@ -492,7 +518,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                               )
                             : null,
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 140),
+                          duration: const Duration(milliseconds: 110),
                           height: 44,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
@@ -513,48 +539,45 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                           ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: tokens.border),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.cable,
-                          label: 'IP 直连',
-                          onTap: widget.onOpenLanConnect,
-                        ),
-                      ),
-                      Container(width: 1, height: 22, color: tokens.separator),
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.bookmark,
-                          label: '收藏设备',
-                          onTap: () => setState(
-                            () => _subView = _MobileSubView.favorites,
+                      const SizedBox(height: 16),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          _MobileAssistTextLink(
+                            label: 'IP 直连',
+                            color: tokens.brandBlue,
+                            onTap: widget.onOpenLanConnect,
                           ),
-                        ),
-                      ),
-                      Container(width: 1, height: 22, color: tokens.separator),
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.server,
-                          label: '信令设置',
-                          onTap: () {
-                            setState(() {
-                              _settingsInitialTab = 3;
-                              _subView = _MobileSubView.settings;
-                            });
-                          },
-                        ),
+                          Container(
+                            width: 1,
+                            height: 12,
+                            margin: const EdgeInsets.symmetric(horizontal: 14),
+                            color: tokens.separator,
+                          ),
+                          _MobileAssistTextLink(
+                            label: '收藏设备',
+                            color: tokens.brandBlue,
+                            onTap: () => setState(
+                              () => _subView = _MobileSubView.favorites,
+                            ),
+                          ),
+                          Container(
+                            width: 1,
+                            height: 12,
+                            margin: const EdgeInsets.symmetric(horizontal: 14),
+                            color: tokens.separator,
+                          ),
+                          _MobileAssistTextLink(
+                            label: '信令设置',
+                            color: tokens.brandBlue,
+                            onTap: () {
+                              setState(() {
+                                _settingsInitialTab = 3;
+                                _subView = _MobileSubView.settings;
+                              });
+                            },
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -587,36 +610,33 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
 
   Widget _buildMineTab(
     FarlinkTokens tokens,
+    bool isDark,
     FarlinkAppState state,
     FarlinkController ctrl,
   ) {
     final local = state.snapshot.local;
     final account = state.snapshot.account;
-    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final appLockEnabled = state.appLock?.enabled == true;
 
     return Column(
       children: [
         Container(
-          height: 54,
+          height: 52,
           padding: const EdgeInsets.symmetric(horizontal: 18),
-          decoration: BoxDecoration(
-            color: tokens.workspaceBg,
-            border: Border(bottom: BorderSide(color: tokens.separator)),
-          ),
+          color: _canvasBg(isDark, tokens),
           alignment: Alignment.centerLeft,
           child: Text(
             '我的',
             style: TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w600,
+              fontSize: 19,
+              fontWeight: FontWeight.w700,
               color: tokens.textPrimary,
             ),
           ),
         ),
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
             children: [
               // Account & status card
               GestureDetector(
@@ -624,9 +644,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                 child: Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: tokens.cardBg,
+                    color: _cardSurface(isDark, tokens),
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: tokens.border),
+                    boxShadow: _cardShadow(isDark),
                   ),
                   child: Row(
                     children: [
@@ -704,9 +724,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               const SizedBox(height: 14),
               Container(
                 decoration: BoxDecoration(
-                  color: tokens.cardBg,
+                  color: _cardSurface(isDark, tokens),
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: tokens.border),
+                  boxShadow: _cardShadow(isDark),
                 ),
                 child: Column(
                   children: [
@@ -815,6 +835,7 @@ class _MobileBottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     const items = [
       (icon: LucideIcons.monitorSmartphone, label: '我的设备'),
       (icon: LucideIcons.scan, label: '远程协助'),
@@ -823,7 +844,7 @@ class _MobileBottomBar extends StatelessWidget {
     return Container(
       height: 60,
       decoration: BoxDecoration(
-        color: tokens.sidebarBg,
+        color: isDark ? tokens.sidebarBg : const Color(0xFFFFFFFF),
         border: Border(top: BorderSide(color: tokens.separator)),
       ),
       child: Row(
@@ -837,7 +858,7 @@ class _MobileBottomBar extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     AnimatedContainer(
-                      duration: const Duration(milliseconds: 150),
+                      duration: const Duration(milliseconds: 100),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 4,
@@ -995,6 +1016,7 @@ class _MobileDeviceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final thumbFile = device.thumbnailPath.isNotEmpty
         ? File(device.thumbnailPath)
         : null;
@@ -1005,40 +1027,96 @@ class _MobileDeviceCard extends StatelessWidget {
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          height: 82,
+          height: 88,
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
-            color: tokens.cardBg,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: tokens.border),
+            color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
+            borderRadius: BorderRadius.circular(14),
+            boxShadow: isDark
+                ? null
+                : const [
+                    BoxShadow(
+                      color: Color(0x0A000000),
+                      blurRadius: 10,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
           ),
           child: Row(
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: Container(
-                  width: 96,
+                child: SizedBox(
+                  width: 112,
                   height: double.infinity,
-                  color: const Color(0xFF14171D),
-                  child: hasThumb
-                      ? Image.file(
-                          thumbFile,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) => Center(
-                            child: PlatformRoundedTile(
-                              platform: device.platform,
-                              size: 28,
-                              active: online,
-                            ),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ColoredBox(
+                        color: const Color(0xFF14171D),
+                        child: hasThumb
+                            ? Opacity(
+                                opacity: online ? 0.96 : 0.45,
+                                child: Image.file(
+                                  thumbFile,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) => Center(
+                                    child: PlatformRoundedTile(
+                                      platform: device.platform,
+                                      size: 28,
+                                      active: online,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : Center(
+                                child: PlatformRoundedTile(
+                                  platform: device.platform,
+                                  size: 28,
+                                  active: online,
+                                ),
+                              ),
+                      ),
+                      Positioned(
+                        left: 5,
+                        top: 5,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
                           ),
-                        )
-                      : Center(
-                          child: PlatformRoundedTile(
-                            platform: device.platform,
-                            size: 28,
-                            active: online,
+                          decoration: BoxDecoration(
+                            color: const Color(0x99000000),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: online
+                                      ? tokens.onlineGreen
+                                      : tokens.tileGray,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                online ? '在线' : '离线',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: Color(0xFFFFFFFF),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(width: 12),
@@ -1047,41 +1125,38 @@ class _MobileDeviceCard extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Text(
+                      device.displayName.isNotEmpty
+                          ? device.displayName
+                          : device.id,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
                     Row(
                       children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: online ? tokens.onlineGreen : tokens.tileGray,
-                          ),
+                        PlatformRoundedTile(
+                          platform: device.platform,
+                          size: 16,
+                          active: online,
                         ),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            device.displayName.isNotEmpty
-                                ? device.displayName
-                                : device.id,
+                            device.lan ? device.endpoint : device.id,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              color: tokens.textPrimary,
+                              fontSize: 12,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: tokens.textMuted,
                             ),
                           ),
                         ),
                       ],
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      device.lan ? device.endpoint : device.id,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: tokens.textMuted,
-                      ),
                     ),
                   ],
                 ),
@@ -1127,17 +1202,21 @@ class _MobileDeviceDetailView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final isOnline = device.online || device.lan || device.connected;
+    final thumbFile = device.thumbnailPath.isNotEmpty
+        ? File(device.thumbnailPath)
+        : null;
+    final hasThumb = thumbFile != null && thumbFile.existsSync();
+    final surface = isDark ? tokens.cardBg : const Color(0xFFFFFFFF);
+    final canvas = isDark ? tokens.workspaceBg : const Color(0xFFF4F5F7);
 
     return Column(
       children: [
         Container(
           height: 52,
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: tokens.workspaceBg,
-            border: Border(bottom: BorderSide(color: tokens.separator)),
-          ),
+          color: canvas,
           child: Row(
             children: [
               GestureDetector(
@@ -1151,7 +1230,40 @@ class _MobileDeviceDetailView extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
+              Container(
+                height: 21,
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                decoration: BoxDecoration(
+                  color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: isOnline ? tokens.onlineGreen : tokens.tileGray,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      isOnline ? '在线' : '离线',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: isOnline
+                            ? const Color(0xFFFFFFFF)
+                            : tokens.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   device.displayName.isNotEmpty
@@ -1181,116 +1293,189 @@ class _MobileDeviceDetailView extends StatelessWidget {
         ),
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                GestureDetector(
-                  onTap: isOnline
-                      ? onEnterDesktop
-                      : (device.wakeMac.isNotEmpty ? onWake : onEnterDesktop),
-                  child: Container(
-                    height: 178,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0A0B0D),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: tokens.border),
-                    ),
-                    child: Center(
-                      child: isOnline
-                          ? Column(
-                              mainAxisSize: MainAxisSize.min,
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: surface,
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: isDark
+                        ? null
+                        : const [
+                            BoxShadow(
+                              color: Color(0x0A000000),
+                              blurRadius: 12,
+                              offset: Offset(0, 3),
+                            ),
+                          ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Column(
+                      children: [
+                        GestureDetector(
+                          onTap: isOnline
+                              ? onEnterDesktop
+                              : (device.wakeMac.isNotEmpty
+                                    ? onWake
+                                    : onEnterDesktop),
+                          child: SizedBox(
+                            height: 186,
+                            width: double.infinity,
+                            child: Stack(
+                              fit: StackFit.expand,
                               children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 18,
-                                    vertical: 9,
-                                  ),
+                                ColoredBox(
+                                  color: const Color(0xFF14161A),
+                                  child: hasThumb
+                                      ? Opacity(
+                                          opacity: isOnline ? 0.96 : 0.45,
+                                          child: Image.file(
+                                            thumbFile,
+                                            fit: BoxFit.cover,
+                                            errorBuilder: (_, __, ___) =>
+                                                const SizedBox.shrink(),
+                                          ),
+                                        )
+                                      : null,
+                                ),
+                                DecoratedBox(
                                   decoration: BoxDecoration(
-                                    color: tokens.brandBlue,
-                                    borderRadius: BorderRadius.circular(20),
+                                    gradient: isOnline
+                                        ? const LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            stops: [0.0, 0.45, 1.0],
+                                            colors: [
+                                              Color(0x00000000),
+                                              Color(0x16000000),
+                                              Color(0x66000000),
+                                            ],
+                                          )
+                                        : null,
+                                    color: isOnline
+                                        ? null
+                                        : const Color(0x44000000),
                                   ),
-                                  child: Text(
-                                    '进入桌面',
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                      color: tokens.onBrand,
+                                ),
+                                if (isOnline)
+                                  const Align(
+                                    alignment: Alignment(0, 0.7),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '进入桌面',
+                                          style: TextStyle(
+                                            fontSize: 15.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: Color(0xFFFFFFFF),
+                                            shadows: [
+                                              Shadow(
+                                                color: Color(0x66000000),
+                                                blurRadius: 8,
+                                                offset: Offset(0, 1),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        SizedBox(width: 6),
+                                        Icon(
+                                          LucideIcons.arrowRight,
+                                          size: 15,
+                                          color: Color(0xFFFFFFFF),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 50,
+                                          height: 50,
+                                          decoration: const BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: Color(0xF5FFFFFF),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: Color(0x28000000),
+                                                blurRadius: 10,
+                                                offset: Offset(0, 3),
+                                              ),
+                                            ],
+                                          ),
+                                          child: Icon(
+                                            LucideIcons.power,
+                                            size: 21,
+                                            color: tokens.brandBlue,
+                                          ),
+                                        ),
+                                        if (device.wakeMac.isNotEmpty) ...[
+                                          const SizedBox(height: 8),
+                                          const Text(
+                                            '远程开机',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w500,
+                                              color: Color(0xEEFFFFFF),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                   ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  device.lan ? device.endpoint : device.id,
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    color: Color(0xAAFFFFFF),
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  LucideIcons.power,
-                                  size: 28,
-                                  color: tokens.textMuted,
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  device.wakeMac.isNotEmpty
-                                      ? '远程开机'
-                                      : '尝试连接',
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    color: Color(0xDDFFFFFF),
-                                  ),
-                                ),
                               ],
                             ),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          decoration: BoxDecoration(
+                            color: surface,
+                            border: Border(
+                              top: BorderSide(color: tokens.separator),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: _MobileQuickLink(
+                                  icon: LucideIcons.folderSync,
+                                  label: '文件传输',
+                                  onTap: onFileTransfer,
+                                ),
+                              ),
+                              Expanded(
+                                child: _MobileQuickLink(
+                                  icon: LucideIcons.monitorPlay,
+                                  label: '观看模式',
+                                  onTap: onWatchMode,
+                                ),
+                              ),
+                              Expanded(
+                                child: _MobileQuickLink(
+                                  icon: LucideIcons.cable,
+                                  label: '端口映射',
+                                  onTap: onPortForward,
+                                ),
+                              ),
+                              Expanded(
+                                child: _MobileQuickLink(
+                                  icon: LucideIcons.info,
+                                  label: '更多',
+                                  onTap: onMoreTools,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Container(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: tokens.border),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.folderSync,
-                          label: '文件传输',
-                          onTap: onFileTransfer,
-                        ),
-                      ),
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.monitorPlay,
-                          label: '观看模式',
-                          onTap: onWatchMode,
-                        ),
-                      ),
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.cable,
-                          label: '端口映射',
-                          onTap: onPortForward,
-                        ),
-                      ),
-                      Expanded(
-                        child: _MobileQuickLink(
-                          icon: LucideIcons.info,
-                          label: '更多',
-                          onTap: onMoreTools,
-                        ),
-                      ),
-                    ],
                   ),
                 ),
                 const SizedBox(height: 18),
@@ -1322,7 +1507,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                     child: Container(
                       height: 84,
                       decoration: BoxDecoration(
-                        color: tokens.cardBg,
+                        color: surface,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: tokens.border),
                       ),
@@ -1351,7 +1536,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                               vertical: 10,
                             ),
                             decoration: BoxDecoration(
-                              color: tokens.cardBg,
+                              color: surface,
                               borderRadius: BorderRadius.circular(10),
                               border: Border.all(color: tokens.border),
                             ),
@@ -1371,6 +1556,37 @@ class _MobileDeviceDetailView extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _MobileAssistTextLink extends StatelessWidget {
+  const _MobileAssistTextLink({
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: color,
+          ),
+        ),
+      ),
     );
   }
 }

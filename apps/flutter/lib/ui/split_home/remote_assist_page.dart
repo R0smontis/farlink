@@ -259,7 +259,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                   padding: const EdgeInsets.all(22),
                   decoration: BoxDecoration(
                     color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: tokens.border),
                   ),
                   child: Column(
@@ -704,7 +704,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                 padding: const EdgeInsets.all(22),
                 decoration: BoxDecoration(
                   color: tokens.cardBg,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(color: tokens.border),
                 ),
                 child: Column(
@@ -749,72 +749,56 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                               anchor: const ShadAnchorAuto(
                                 offset: Offset(0, 6),
                               ),
-                              popover: (_) => Container(
-                                width: 260,
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: tokens.workspaceBg,
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: tokens.border),
-                                ),
-                                child: recentIds.isEmpty
-                                    ? Padding(
-                                        padding: const EdgeInsets.all(10),
-                                        child: Text(
-                                          '暂无历史设备',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: tokens.textMuted,
-                                          ),
-                                        ),
-                                      )
-                                    : Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          for (final d in recentIds)
-                                            GestureDetector(
-                                              onTap: () {
-                                                _partnerCtrl.text = d.id;
-                                                setState(() {});
-                                                _historyPopoverCtrl.hide();
-                                              },
-                                              child: Container(
-                                                height: 34,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 10,
-                                                    ),
-                                                alignment: Alignment.centerLeft,
-                                                child: Row(
-                                                  children: [
-                                                    Expanded(
-                                                      child: Text(
-                                                        d.displayName,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: TextStyle(
-                                                          fontSize: 12.5,
-                                                          color: tokens
-                                                              .textPrimary,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    Text(
-                                                      d.id,
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        color: tokens.textMuted,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ),
-                                        ],
+                              popover: (_) {
+                                final isDark =
+                                    ShadTheme.of(context).brightness ==
+                                    Brightness.dark;
+                                return Container(
+                                  width: 260,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? tokens.pillBg
+                                        : const Color(0xFFFFFFFF),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: tokens.border),
+                                    boxShadow: const [
+                                      BoxShadow(
+                                        color: Color(0x1C000000),
+                                        blurRadius: 16,
+                                        offset: Offset(0, 6),
                                       ),
-                              ),
+                                    ],
+                                  ),
+                                  child: recentIds.isEmpty
+                                      ? Padding(
+                                          padding: const EdgeInsets.all(10),
+                                          child: Text(
+                                            '暂无历史设备',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: tokens.textMuted,
+                                            ),
+                                          ),
+                                        )
+                                      : Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            for (final d in recentIds)
+                                              _HistoryDeviceOptionRow(
+                                                device: d,
+                                                onTap: () {
+                                                  _partnerCtrl.text = d.id;
+                                                  setState(() {});
+                                                  _historyPopoverCtrl.hide();
+                                                },
+                                              ),
+                                          ],
+                                        ),
+                                );
+                              },
                               child: ShadInput(
                                 controller: _partnerCtrl,
                                 placeholder: const Text('请输入设备 ID'),
@@ -977,6 +961,65 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                       ),
                     ],
                   ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HistoryDeviceOptionRow extends StatefulWidget {
+  const _HistoryDeviceOptionRow({required this.device, required this.onTap});
+
+  final DeviceEntry device;
+  final VoidCallback onTap;
+
+  @override
+  State<_HistoryDeviceOptionRow> createState() =>
+      _HistoryDeviceOptionRowState();
+}
+
+class _HistoryDeviceOptionRowState extends State<_HistoryDeviceOptionRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final d = widget.device;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: Container(
+          height: 32,
+          margin: const EdgeInsets.symmetric(horizontal: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          alignment: Alignment.centerLeft,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  d.displayName,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, color: tokens.textPrimary),
+                ),
+              ),
+              Text(
+                d.id,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: tokens.textMuted,
                 ),
               ),
             ],

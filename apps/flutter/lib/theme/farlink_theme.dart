@@ -241,21 +241,21 @@ class FarlinkTokens {
   final Color onBrand;
 
   static const light = FarlinkTokens(
-    sidebarBg: Color(0xFFF6F6F6),
-    sidebarSelectedBg: Color(0xFFDFDFDF),
-    sidebarHoverBg: Color(0xFFEBEBEB),
-    workspaceBg: Color(0xFFFEFEFE),
-    cardBg: Color(0xFFF8F8F8),
-    cardHoverBg: Color(0xFFF2F2F3),
-    toolbarTopBg: Color(0xFFEEEEEE),
-    toolbarBottomBg: Color(0xFFFCFCFC),
-    pillBg: Color(0xFFFCFCFC),
+    sidebarBg: Color(0xFFF5F6F8),
+    sidebarSelectedBg: Color(0xFFE4E6EB),
+    sidebarHoverBg: Color(0xFFECEEF2),
+    workspaceBg: Color(0xFFFFFFFF),
+    cardBg: Color(0xFFF7F8FA),
+    cardHoverBg: Color(0xFFF0F2F5),
+    toolbarTopBg: Color(0xFFFFFFFF),
+    toolbarBottomBg: Color(0xFFFFFFFF),
+    pillBg: Color(0xFFFFFFFF),
     badgeDarkBg: Color(0xFF1B1B1B),
-    softButtonBg: Color(0xFFECECED),
-    softButtonHoverBg: Color(0xFFE2E2E4),
-    border: Color(0xFFE6E6E8),
-    separator: Color(0xFFEAEAEA),
-    dashedBorder: Color(0xFFE0E0E2),
+    softButtonBg: Color(0xFFECEEF2),
+    softButtonHoverBg: Color(0xFFE2E5EB),
+    border: Color(0xFFE5E7EB),
+    separator: Color(0xFFECEEF2),
+    dashedBorder: Color(0xFFD5D9E0),
     textPrimary: Color(0xFF171717),
     textSecondary: Color(0xFF5B5B5B),
     textMuted: Color(0xFF8A8A8E),
@@ -420,10 +420,70 @@ ShadThemeData buildFarlinkTheme(
           ring: primary,
         );
 
+  const popoverEffects = [
+    FadeEffect(
+      begin: 0.0,
+      end: 1.0,
+      duration: Duration(milliseconds: 85),
+      curve: Curves.easeOutCubic,
+    ),
+    ScaleEffect(
+      begin: Offset(0.97, 0.97),
+      end: Offset(1.0, 1.0),
+      duration: Duration(milliseconds: 85),
+      curve: Curves.easeOutCubic,
+    ),
+  ];
+  const dialogAnimateIn = [
+    FadeEffect(
+      begin: 0.0,
+      end: 1.0,
+      duration: Duration(milliseconds: 110),
+      curve: Curves.easeOutCubic,
+    ),
+    ScaleEffect(
+      begin: Offset(0.96, 0.96),
+      end: Offset(1.0, 1.0),
+      duration: Duration(milliseconds: 110),
+      curve: Curves.easeOutCubic,
+    ),
+  ];
+  const dialogAnimateOut = [
+    FadeEffect(
+      begin: 1.0,
+      end: 0.0,
+      duration: Duration(milliseconds: 80),
+      curve: Curves.easeInCubic,
+    ),
+    ScaleEffect(
+      begin: Offset(1.0, 1.0),
+      end: Offset(0.97, 0.97),
+      duration: Duration(milliseconds: 80),
+      curve: Curves.easeInCubic,
+    ),
+  ];
+
   return ShadThemeData(
     brightness: brightness,
     colorScheme: scheme,
     radius: BorderRadius.circular(8),
     textTheme: textTheme ?? ShadTextTheme(family: farlinkDefaultFontFamily()),
+    popoverTheme: ShadPopoverTheme(
+      padding: EdgeInsets.zero,
+      decoration: ShadDecoration.none,
+      effects: popoverEffects,
+    ),
+    primaryDialogTheme: ShadDialogTheme(
+      radius: BorderRadius.circular(14),
+      padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+      animateIn: dialogAnimateIn,
+      animateOut: dialogAnimateOut,
+    ),
+    alertDialogTheme: ShadDialogTheme(
+      radius: BorderRadius.circular(14),
+      padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+      animateIn: dialogAnimateIn,
+      animateOut: dialogAnimateOut,
+    ),
   );
 }

@@ -134,15 +134,15 @@ class _MoreToolRowState extends State<_MoreToolRow> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
+    final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
     final bg = widget.tinted
-        ? (_hovered ? tokens.keycapBg : tokens.cardBg)
-        : (_hovered && widget.enabled
-              ? tokens.cardHoverBg
-              : tokens.workspaceBg);
+        ? (_hovered ? tokens.keycapBg : baseBg)
+        : (_hovered && widget.enabled ? tokens.cardHoverBg : baseBg);
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 8),
       child: MouseRegion(
         cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
         onEnter: (_) => setState(() => _hovered = true),
@@ -150,12 +150,11 @@ class _MoreToolRowState extends State<_MoreToolRow> {
         child: GestureDetector(
           onTap: widget.enabled ? widget.onTap : null,
           child: Container(
-            height: 46,
+            height: 48,
             padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               color: bg,
-              borderRadius: BorderRadius.circular(9),
-              border: Border.all(color: tokens.border),
+              borderRadius: BorderRadius.circular(10),
             ),
             child: Row(
               children: [

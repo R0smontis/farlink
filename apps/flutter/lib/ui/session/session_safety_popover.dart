@@ -202,63 +202,70 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                               anchor: const ShadAnchorAuto(
                                 offset: Offset(0, 4),
                               ),
-                              popover: (_) => Container(
-                                width: 120,
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: tokens.workspaceBg,
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: tokens.border),
-                                  boxShadow: const [
-                                    BoxShadow(
-                                      color: Color(0x22000000),
-                                      blurRadius: 12,
-                                      offset: Offset(0, 4),
-                                    ),
-                                  ],
-                                ),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _DropdownItem(
-                                      label: privacy.usesLegacyChoices
-                                          ? '不启用'
-                                          : '请求关闭',
-                                      selected: privacy.markOff,
-                                      onTap: () {
-                                        _privacyPopoverCtrl.hide();
-                                        if (canPrivacy) {
-                                          ctrl.setPrivacyScreen(false);
-                                        } else {
-                                          ctrl.emitToast(
-                                            '当前会话不支持切换防窥模式',
-                                            isError: true,
-                                          );
-                                        }
-                                      },
-                                    ),
-                                    _DropdownItem(
-                                      label: privacy.usesLegacyChoices
-                                          ? '已开启'
-                                          : '请求开启',
-                                      selected: privacy.markOn,
-                                      onTap: () {
-                                        _privacyPopoverCtrl.hide();
-                                        if (canPrivacy) {
-                                          ctrl.setPrivacyScreen(true);
-                                        } else {
-                                          ctrl.emitToast(
-                                            '当前会话不支持切换防窥模式',
-                                            isError: true,
-                                          );
-                                        }
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
+                              popover: (_) {
+                                final isDark =
+                                    ShadTheme.of(context).brightness ==
+                                    Brightness.dark;
+                                return Container(
+                                  width: 120,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? tokens.pillBg
+                                        : const Color(0xFFFFFFFF),
+                                    borderRadius: BorderRadius.circular(9),
+                                    border: Border.all(color: tokens.border),
+                                    boxShadow: const [
+                                      BoxShadow(
+                                        color: Color(0x1C000000),
+                                        blurRadius: 14,
+                                        offset: Offset(0, 5),
+                                      ),
+                                    ],
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      _DropdownItem(
+                                        label: privacy.usesLegacyChoices
+                                            ? '不启用'
+                                            : '请求关闭',
+                                        selected: privacy.markOff,
+                                        onTap: () {
+                                          _privacyPopoverCtrl.hide();
+                                          if (canPrivacy) {
+                                            ctrl.setPrivacyScreen(false);
+                                          } else {
+                                            ctrl.emitToast(
+                                              '当前会话不支持切换防窥模式',
+                                              isError: true,
+                                            );
+                                          }
+                                        },
+                                      ),
+                                      _DropdownItem(
+                                        label: privacy.usesLegacyChoices
+                                            ? '已开启'
+                                            : '请求开启',
+                                        selected: privacy.markOn,
+                                        onTap: () {
+                                          _privacyPopoverCtrl.hide();
+                                          if (canPrivacy) {
+                                            ctrl.setPrivacyScreen(true);
+                                          } else {
+                                            ctrl.emitToast(
+                                              '当前会话不支持切换防窥模式',
+                                              isError: true,
+                                            );
+                                          }
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
                               child: GestureDetector(
                                 onTap: canPrivacy
                                     ? _privacyPopoverCtrl.toggle

@@ -153,7 +153,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     const tabs = ['常规', '安全', '键盘', '网络'];
 
     return ColoredBox(
-      color: isDark ? tokens.workspaceBg : const Color(0xFFFAFAFA),
+      color: isDark ? tokens.workspaceBg : const Color(0xFFF5F6F8),
       child: Align(
         alignment: Alignment.topCenter,
         child: SingleChildScrollView(
@@ -1251,15 +1251,15 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
       anchor: const ShadAnchorAuto(offset: Offset(0, 4)),
       popover: (_) => Container(
         width: 184,
-        padding: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.symmetric(vertical: 5),
         decoration: BoxDecoration(
-          color: tokens.workspaceBg,
-          borderRadius: BorderRadius.circular(8),
+          color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(color: tokens.border),
           boxShadow: const [
             BoxShadow(
-              color: Color(0x22000000),
-              blurRadius: 14,
+              color: Color(0x1C000000),
+              blurRadius: 16,
               offset: Offset(0, 6),
             ),
           ],
@@ -1268,50 +1268,13 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
           mainAxisSize: MainAxisSize.min,
           children: [
             for (var i = 0; i < widget.items.length; i++)
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
+              _WinDropdownOption(
+                label: widget.items[i],
+                selected: idx == i,
                 onTap: () {
                   _ctrl.hide();
                   widget.onSelected(i);
                 },
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: Container(
-                    height: 32,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    alignment: Alignment.centerLeft,
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 16,
-                          child: idx == i
-                              ? Icon(
-                                  LucideIcons.check,
-                                  size: 13,
-                                  color: tokens.keycapText,
-                                )
-                              : null,
-                        ),
-                        const SizedBox(width: 4),
-                        Expanded(
-                          child: Text(
-                            widget.items[i],
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: idx == i
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              color: idx == i
-                                  ? tokens.keycapText
-                                  : tokens.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
               ),
           ],
         ),
@@ -1343,6 +1306,78 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WinDropdownOption extends StatefulWidget {
+  const _WinDropdownOption({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_WinDropdownOption> createState() => _WinDropdownOptionState();
+}
+
+class _WinDropdownOptionState extends State<_WinDropdownOption> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: Container(
+          height: 30,
+          margin: const EdgeInsets.symmetric(horizontal: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          alignment: Alignment.centerLeft,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 16,
+                child: widget.selected
+                    ? Icon(
+                        LucideIcons.check,
+                        size: 13,
+                        color: tokens.keycapText,
+                      )
+                    : null,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  widget.label,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight:
+                        widget.selected ? FontWeight.w600 : FontWeight.w400,
+                    color: widget.selected
+                        ? tokens.keycapText
+                        : tokens.textPrimary,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

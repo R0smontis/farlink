@@ -344,14 +344,14 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
       child: GestureDetector(
         onTap: widget.onOpen,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 100),
+          duration: const Duration(milliseconds: 85),
           height: _deviceCardHeight,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
             color: _hovered && widget.onOpen != null
                 ? tokens.cardHoverBg
                 : tokens.cardBg,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(11),
             border: Border.all(color: tokens.border),
           ),
           child: Row(

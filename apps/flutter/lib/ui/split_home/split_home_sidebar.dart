@@ -320,9 +320,12 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 120),
+            duration: const Duration(milliseconds: 90),
             height: 36,
-            padding: const EdgeInsets.only(left: 4, right: 10),
+            padding: EdgeInsets.only(
+              left: Platform.isWindows ? 4 : 10,
+              right: 10,
+            ),
             decoration: BoxDecoration(
               color: widget.selected
                   ? tokens.sidebarSelectedBg
@@ -333,19 +336,19 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
             ),
             child: Row(
               children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOutCubic,
-                  width: 3,
-                  height: widget.selected ? 16 : 0,
-                  decoration: BoxDecoration(
-                    color: widget.selected
-                        ? tokens.brandBlue
-                        : const Color(0x00000000),
-                    borderRadius: BorderRadius.circular(2),
+                if (Platform.isWindows) ...[
+                  Container(
+                    width: 3,
+                    height: widget.selected ? 16 : 0,
+                    decoration: BoxDecoration(
+                      color: widget.selected
+                          ? tokens.brandBlue
+                          : const Color(0x00000000),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 9),
+                  const SizedBox(width: 7),
+                ],
                 SizedBox(
                   width: 12,
                   child: activeOnline
@@ -424,9 +427,12 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 120),
+            duration: const Duration(milliseconds: 90),
             height: 36,
-            padding: const EdgeInsets.only(left: 4, right: 10),
+            padding: EdgeInsets.only(
+              left: Platform.isWindows ? 4 : 10,
+              right: 10,
+            ),
             decoration: BoxDecoration(
               color: widget.selected
                   ? tokens.sidebarSelectedBg
@@ -437,19 +443,20 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
             ),
             child: Row(
               children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOutCubic,
-                  width: 3,
-                  height: widget.selected ? 16 : 0,
-                  decoration: BoxDecoration(
-                    color: widget.selected
-                        ? tokens.brandBlue
-                        : const Color(0x00000000),
-                    borderRadius: BorderRadius.circular(2),
+                if (Platform.isWindows) ...[
+                  Container(
+                    width: 3,
+                    height: widget.selected ? 16 : 0,
+                    decoration: BoxDecoration(
+                      color: widget.selected
+                          ? tokens.brandBlue
+                          : const Color(0x00000000),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 25),
+                  const SizedBox(width: 23),
+                ] else
+                  const SizedBox(width: 16),
                 SizedBox(width: 21, height: 21, child: Center(child: widget.leading)),
                 const SizedBox(width: 9),
                 Expanded(
@@ -501,7 +508,10 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 90),
           height: 36,
-          padding: const EdgeInsets.only(left: 4, right: 10),
+          padding: EdgeInsets.only(
+            left: Platform.isWindows ? 4 : 10,
+            right: 10,
+          ),
           decoration: BoxDecoration(
             color: widget.selected
                 ? tokens.sidebarSelectedBg
@@ -512,17 +522,19 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
           ),
           child: Row(
             children: [
-              Container(
-                width: 3,
-                height: 16,
-                decoration: BoxDecoration(
-                  color: widget.selected
-                      ? tokens.brandBlue
-                      : const Color(0x00000000),
-                  borderRadius: BorderRadius.circular(2),
+              if (Platform.isWindows) ...[
+                Container(
+                  width: 3,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    color: widget.selected
+                        ? tokens.brandBlue
+                        : const Color(0x00000000),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 9),
+                const SizedBox(width: 9),
+              ],
               Icon(
                 LucideIcons.settings,
                 size: 16,
