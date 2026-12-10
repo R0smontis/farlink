@@ -17,6 +17,12 @@ extension SessionSafetyCapabilities on RemoteSessionState {
   bool hasHostMuteRequestChannel({required bool desktopCoreLoaded}) =>
       desktopCoreLoaded && isConnected && hostMuteSupported;
 
+  String get hostMuteStatusLabel => switch (hostOutputMuted) {
+    true => '被控端已静音',
+    false => '被控端未静音',
+    null => hostMute ? '已请求静音，实际状态未确认' : '未请求静音',
+  };
+
   bool canRequestHostMute({required bool desktopCoreLoaded}) =>
       _allowsSafetyRequests &&
       hasHostMuteRequestChannel(desktopCoreLoaded: desktopCoreLoaded);

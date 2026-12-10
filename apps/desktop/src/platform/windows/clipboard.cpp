@@ -77,35 +77,29 @@ std::string Clipboard::GetText() {
 }
 
 bool Clipboard::SetText(const std::string& text) {
-  if (!OpenClipboard(nullptr)) {
-    LOG_ERROR("Clipboard::SetText: failed to open clipboard");
-    return false;
-  }
-  if (!EmptyClipboard()) {
-    LOG_ERROR("Clipboard::SetText: failed to empty clipboard");
-    CloseClipboard();
-    return false;
-  }
-
   const int size =
-      MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, nullptr, 0);
   HGLOBAL memory =
       size > 0 ? GlobalAlloc(GMEM_MOVEABLE, size * sizeof(wchar_t)) : nullptr;
   if (!memory) {
     LOG_ERROR("Clipboard::SetText: failed to allocate memory");
-    CloseClipboard();
     return false;
   }
 
   wchar_t* output = static_cast<wchar_t*>(GlobalLock(memory));
   if (!output) {
     GlobalFree(memory);
-    CloseClipboard();
     return false;
   }
-  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, output, size);
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, output, size);
   GlobalUnlock(memory);
-  if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+  static HWND owner = CreateWindowExW(0, L"STATIC", L"Farlink text clipboard",
+      0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!owner || !OpenClipboard(owner)) {
+    GlobalFree(memory);
+    return false;
+  }
+  if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory)) {
     GlobalFree(memory);
     CloseClipboard();
     return false;

@@ -297,6 +297,24 @@ int ScreenCapturerLinux::SwitchTo(int monitor_index) {
   return ret;
 }
 
+int ScreenCapturerLinux::SwitchToKeyed(int monitor_index, const std::string& key) {
+  if (!impl_ || backend_ != BackendType::kX11 || monitor_index < 0) return -1;
+  const auto stream = MakeDisplayStreamId(monitor_index);
+  int capture_index = -1;
+  {
+    std::lock_guard lock(alias_mutex_);
+    for (const auto& [native_stream, canonical_stream] : stream_id_alias_) {
+      if (canonical_stream != stream) continue;
+      const auto index = DisplayStreamIndex(native_stream);
+      if (!index || capture_index >= 0) return -1;
+      capture_index = static_cast<int>(*index);
+    }
+  }
+  if (capture_index < 0 || impl_->SwitchToKeyed(capture_index, key) != 0) return -1;
+  current_monitor_index_.store(monitor_index, std::memory_order_relaxed);
+  return 0;
+}
+
 int ScreenCapturerLinux::ResetToInitialMonitor() {
   if (!impl_) {
     return -1;

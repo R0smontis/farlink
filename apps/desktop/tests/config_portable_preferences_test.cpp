@@ -49,6 +49,53 @@ struct TempDirectory {
   }
 };
 
+void TestLocalDesktopPreferences(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto path = (dir / "config.ini").string();
+  const auto damaged = dir / "broken-proxy.ini";
+  Write(damaged, "[Settings]\nnetwork_proxy_mode=2\nnetwork_proxy_host=user@private\nnetwork_proxy_port=80\n");
+  ConfigCenter broken(damaged.string());
+  const auto invalid = broken.GetNetworkProxy();
+  Expect(invalid.mode == ConfigCenter::NetworkProxy::Mode::http && !invalid.IsValid() && invalid.host.empty(),
+         "an unusable explicit proxy must block the route without exposing its invalid content");
+  Expect(broken.SetNetworkProxy({}) == 0 && ConfigCenter(damaged.string()).GetNetworkProxy().IsValid(),
+         "an unusable saved endpoint must be repairable");
+  ConfigCenter writer(path);
+  auto frontend = writer.GetFrontendPreferences();
+  Expect(!frontend.open_at_login && !frontend.clipboard_assist_detect,
+         "new profiles must require a choice for login registration and clipboard recognition");
+  frontend.theme_mode = "dark";
+  frontend.accent_color = "glacierBlue";
+  frontend.capture_prevent_sleep = false;
+  frontend.drag_drop_prompt = false;
+  frontend.clipboard_assist_detect = true;
+  const ConfigCenter::NetworkProxy proxy{ConfigCenter::NetworkProxy::Mode::socks5, "[::1]", 1081};
+  const std::vector<ConfigCenter::BitrateTierConfig> tiers{{"Auto", 0}, {"Studio", 320}};
+  const bool overlay = !writer.ShowNetworkOverlay();
+  Expect(writer.SetFrontendPreferences(frontend) == 0 && writer.SetNetworkProxy(proxy) == 0 &&
+         writer.SetBitrateTiers(tiers) == 0 && writer.SetShowNetworkOverlay(overlay) == 0 &&
+         writer.SetAutomaticUpdateChecks(false) == 0, "saving desktop preferences failed");
+  ConfigCenter reopened(path);
+  Expect(reopened.GetFrontendPreferences() == frontend && reopened.GetNetworkProxy() == proxy &&
+         reopened.GetBitrateTiers() == tiers && reopened.ShowNetworkOverlay() == overlay &&
+         !reopened.AutomaticUpdateChecks(), "desktop preferences must survive reopening the profile");
+  const auto before = Read(path);
+  Expect(writer.SetNetworkProxy({ConfigCenter::NetworkProxy::Mode::http, "proxy.test:8080", 81}) != 0 &&
+         writer.SetNetworkProxy({ConfigCenter::NetworkProxy::Mode::http, "proxy.test", 65536}) != 0 &&
+         writer.SetBitrateTiers({{"Auto", 0}, {"Invalid", 501}}) != 0 && Read(path) == before,
+         "invalid endpoints or caps must leave the entire profile unchanged");
+  fs::rename(dir, dir.string() + "-moved");
+  Write(dir, "not a directory");
+  auto changed = frontend;
+  changed.theme_mode = "system";
+  Expect(writer.SetFrontendPreferences(changed) != 0 && writer.GetFrontendPreferences() == frontend &&
+         writer.SetNetworkProxy({}) != 0 && writer.GetNetworkProxy() == proxy &&
+         writer.SetBitrateTiers({{"Auto", 0}}) != 0 && writer.GetBitrateTiers() == tiers &&
+         writer.SetShowNetworkOverlay(!overlay) != 0 && writer.ShowNetworkOverlay() == overlay &&
+         writer.SetAutomaticUpdateChecks(true) != 0 && !writer.AutomaticUpdateChecks(),
+         "failed writes changed a live desktop preference");
+}
+
 void TestInitialSignalingBinding(const fs::path& dir) {
   fs::create_directories(dir);
   const auto path = dir / "config.ini";
@@ -99,6 +146,31 @@ void TestHeadlessVirtualDisplay(const fs::path& dir) {
   Write(dir, "not a directory");
   Expect(host.SetHeadlessVirtualDisplay(true) != 0 && !host.HeadlessVirtualDisplay(),
          "failed config save enabled headless provisioning");
+}
+
+void TestHostedFilePermission(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto path = dir / "config.ini";
+  ConfigCenter fresh(path.string());
+  Expect(!fresh.HostFileTransferAllowed(), "a fresh host exposed file transfer");
+  Write(path, "[Settings]\nhost_file_transfer_allowed=invalid\n");
+  ConfigCenter host(path.string());
+  Expect(!host.HostFileTransferAllowed(), "malformed file permission granted access");
+  Expect(host.SetHostFileTransferAllowed(true) == 0 && ConfigCenter(path.string()).HostFileTransferAllowed(),
+         "file permission was not enabled on disk");
+  std::string portable, error;
+  Expect(host.ExportPortablePreferences(portable, error) &&
+         !Json::parse(portable).at("preferences").contains("host_file_transfer_allowed"),
+         "file permission leaked into portable settings");
+  const auto shared = host.ExportSharedHostConfig();
+  Expect(host.SetHostFileTransferAllowed(false) == 0 &&
+         host.ImportPortablePreferences(portable, error) && host.ApplySharedHostConfig(shared) == 0 &&
+         !ConfigCenter(path.string()).HostFileTransferAllowed(),
+         "imported settings restored a withdrawn local permission");
+  fs::rename(dir, dir.string() + "-moved");
+  Write(dir, "not a directory");
+  Expect(host.SetHostFileTransferAllowed(true) != 0 && !host.HostFileTransferAllowed(),
+         "failed save granted file transfer");
 }
 
 void TestLanWakeMacSharing(const fs::path& dir) {
@@ -453,7 +525,9 @@ int main() {
     TempDirectory temp;
     TestInitialSignalingBinding(temp.path / "binding");
     TestLanWakeMacSharing(temp.path / "wake-sharing");
+    TestLocalDesktopPreferences(temp.path / "local-preferences");
     TestHeadlessVirtualDisplay(temp.path / "headless-display");
+    TestHostedFilePermission(temp.path / "host-file-permission");
     TestMigrationAndFiles(temp.path / "migrate");
     TestInvalidAndAtomic(temp.path / "invalid");
     TestPeerExchange(temp.path / "peer");

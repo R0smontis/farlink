@@ -12,6 +12,8 @@
 #include "platform/windows/screen_capturer/display_resolution_win.h"
 #elif defined(__APPLE__)
 #include "platform/macos/screen_capturer/display_resolution_mac.h"
+#include "platform/macos/screen_capturer/screen_capturer_sck.h"
+#include "screen_lock.h"
 #elif defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/screen_capturer/display_resolution_linux.h"
 #endif
@@ -49,6 +51,157 @@ void GuiRuntime::QueueDisplayResolutionChange(
   if (display_resolution_commands_.size() >= 32)
     return;
   display_resolution_commands_.push_back({id, events, change, epoch});
+}
+
+void GuiRuntime::QueueSessionVirtualDisplay(const std::string& id,
+    PeerEventHandler* source, const SessionVirtualDisplayCommand& command) {
+  const auto events = ControllerEvents(id);
+  if (events.get() != source || !IsAuthorizedController(id)) return;
+  std::lock_guard lock(display_resolution_commands_mutex_);
+  const auto startup = initial_display_resolutions_.find(id);
+  if (startup == initial_display_resolutions_.end() || startup->second.source.lock() != events ||
+      !startup->second.state.connected || session_virtual_commands_.size() >= 8) return;
+  session_virtual_commands_.push_back({id, events, startup->second.generation, command});
+}
+
+bool GuiRuntime::SessionVirtualControllerActive(const PendingSessionVirtualDisplay& request) {
+  const auto source = request.source.lock();
+  if (stopping_ || unattended_host_ ||
+      !source || !source->IsActive() || !source->DataAllowed() ||
+      (managed_host_frontend_ && !source->IsDirect()) ||
+      source != ControllerEvents(request.remote_id) || !IsAuthorizedController(request.remote_id)) return false;
+  std::lock_guard lock(display_resolution_commands_mutex_);
+  const auto startup = initial_display_resolutions_.find(request.remote_id);
+  return startup != initial_display_resolutions_.end() && startup->second.generation == request.generation &&
+         startup->second.source.lock() == source;
+}
+
+void GuiRuntime::SendSessionVirtualResult(const PendingSessionVirtualDisplay& request,
+    bool accepted, const std::string& key) {
+  if (!SessionVirtualControllerActive(request)) return;
+  RemoteAction reply{};
+  reply.type = ControlType::session_virtual_display_status;
+  reply.virtual_display = request.command;
+  reply.virtual_display.accepted = accepted;
+  if (request.command.create && accepted) reply.virtual_display.display_key = key;
+  const auto message = reply.to_json();
+  SendControllerData(request.remote_id, message.data(), message.size(), control_data_label_.c_str());
+}
+
+void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
+#ifdef __APPLE__
+  using namespace std::chrono_literals;
+  using Clock = DisplayResolutionState::Clock;
+  const auto same_owner = [](const auto& a, const auto& b) {
+    return a.remote_id == b.remote_id && a.generation == b.generation;
+  };
+  const auto begin_release = [&](SessionVirtualLease& lease) {
+    lease.releasing = true;
+    devices_.ReleaseSessionVirtualDisplay(lease.native_id);
+    lease.next_probe = Clock::now();
+    lease.deadline = lease.next_probe + 3s;
+    next_display_resolution_poll_ = 0;
+  };
+  if (session_virtual_lease_ && !session_virtual_lease_->releasing &&
+      (shutdown || !SessionVirtualControllerActive(session_virtual_lease_->owner))) {
+    session_virtual_lease_->pending.reset();
+    begin_release(*session_virtual_lease_);
+  }
+#endif
+  // Don't allocate a deque on every video tick.
+  std::vector<PendingSessionVirtualDisplay> commands;
+  {
+    std::lock_guard lock(display_resolution_commands_mutex_);
+    if (shutdown) session_virtual_commands_.clear();
+    else commands.swap(session_virtual_commands_);
+  }
+  for (auto& request : commands) {
+    if (!SessionVirtualControllerActive(request)) continue;
+#ifdef __APPLE__
+    auto& lease = session_virtual_lease_;
+    if (request.command.create && !privacy_.Requested() && !privacy_.Engaged()) {
+      if (!lease) {
+        const auto id = devices_.CreateSessionVirtualDisplay();
+        if (id) {
+          const auto now = Clock::now();
+          lease = SessionVirtualLease{id, request, {}, std::move(request), now + 3s, now};
+          last_session_virtual_release_.reset();
+          continue;
+        }
+      } else if (!lease->releasing && same_owner(lease->owner, request) && !lease->key.empty()) {
+        std::string key;
+        if (devices_.BindSessionVirtualDisplay(lease->native_id, key) && key == lease->key) {
+          AnnounceHostCapabilities(request.remote_id);
+          SendSessionVirtualResult(request, true, key);
+          continue;
+        }
+      }
+    } else if (!request.command.create) {
+      if (lease && same_owner(lease->owner, request) && !lease->key.empty() &&
+          request.command.display_key == lease->key && !lease->pending) {
+        lease->pending = std::move(request);
+        if (!lease->releasing) begin_release(*lease);
+        else lease->deadline = Clock::now() + 3s;
+        continue;
+      }
+      if (last_session_virtual_release_ && same_owner(*last_session_virtual_release_, request) &&
+          last_session_virtual_release_->command.display_key == request.command.display_key) {
+        AnnounceHostCapabilities(request.remote_id);
+        SendSessionVirtualResult(request, true);
+        continue;
+      }
+    }
+#endif
+    SendSessionVirtualResult(request, false);
+  }
+#ifdef __APPLE__
+  if (!session_virtual_lease_) return;
+  auto& lease = *session_virtual_lease_;
+  if (!lease.releasing && !lease.pending) return;
+  const auto now = Clock::now();
+  if (!shutdown && now < lease.next_probe) return;
+  lease.next_probe = now + 200ms;
+  if (lease.releasing) {
+    if (ScreenCapturerSck::SessionDisplayGone(lease.native_id)) {
+      if (!lease.key.empty()) {
+        display_resolution_restoration_.ForgetRemovedDisplay(lease.key);
+        last_session_virtual_release_ = lease.owner;
+        last_session_virtual_release_->command.display_key = std::move(lease.key);
+      }
+      if (lease.pending) {
+        AnnounceHostCapabilities(lease.pending->remote_id);
+        SendSessionVirtualResult(*lease.pending, true);
+      }
+      session_virtual_lease_.reset();
+    } else if (now >= lease.deadline) {
+      if (lease.pending) {
+        SendSessionVirtualResult(*lease.pending, false);
+        lease.pending.reset();
+      }
+      // Keep ownership and wait for native removal before another creation.
+      lease.next_probe = now + 2s;
+    }
+    return;
+  }
+  if (now >= lease.deadline || privacy_.Requested() || privacy_.Engaged()) {
+    SendSessionVirtualResult(*lease.pending, false);
+    lease.pending.reset();
+    begin_release(lease);
+    return;
+  }
+  std::string key;
+  if (!devices_.BindSessionVirtualDisplay(lease.native_id, key)) return;
+  if (!SessionVirtualControllerActive(lease.owner)) {
+    lease.pending.reset();
+    begin_release(lease);
+    return;
+  }
+  lease.key = std::move(key);
+  AnnounceHostCapabilities(lease.pending->remote_id);
+  SendSessionVirtualResult(*lease.pending, true, lease.key);
+  lease.pending.reset();
+  next_display_resolution_poll_ = 0;
+#endif
 }
 
 void GuiRuntime::BeginDisplayResolutionStartup(const std::string &id,
@@ -93,22 +246,29 @@ bool GuiRuntime::DisplayResolutionsReadyForCapture(const std::string &id) {
 bool GuiRuntime::ApplyHostDisplayResolution(const DisplayResolutionChange &change) {
   const auto available = QueryHostDisplayResolutions();
   const auto selected = std::find_if(available.begin(), available.end(),
-      [&](const auto &info) { return SupportsDisplayResolution(info, change); });
+      [&](const auto& info) {
+        return change.restore ? info.display_id == change.display_id && info.display_key == change.display_key
+                              : SupportsDisplayResolution(info, change);
+      });
   // Unsupported or stale requests must never create a restoration record.
   if (selected == available.end()) return false;
-  if (selected->current == change.resolution) return true;
+  if (!change.restore && DisplayChangeApplied(*selected, change)) return true;
   const auto displays = devices_.display_info_list();
   std::lock_guard lock(native_display_resolution_mutex);
 #ifdef _WIN32
   if (!IsCurrentSessionUserDesktopActive()) return false;
+  if (change.restore) return display_resolution_restoration_.RestoreOne(change.display_key);
   return display_resolution_restoration_.Apply(change.display_key,
       [&] { return CaptureWindowsDisplayResolution(displays, change); },
       [&] { return ApplyWindowsDisplayResolution(displays, change); });
 #elif defined(__APPLE__)
+  if (!CGPreflightScreenCaptureAccess() || QueryScreenLock() != ScreenLockState::unlocked) return false;
+  if (change.restore) return display_resolution_restoration_.RestoreOne(change.display_key);
   return display_resolution_restoration_.Apply(change.display_key,
       [&] { return CaptureMacDisplayResolution(displays, change); },
       [&] { return ApplyMacDisplayResolution(displays, change); });
 #elif defined(__linux__) && !defined(__OHOS__)
+  if (change.restore) return display_resolution_restoration_.RestoreOne(change.display_key);
   return display_resolution_restoration_.Apply(change.display_key,
       [&] { return CaptureLinuxDisplayResolution(displays, change); },
       [&] { return ApplyLinuxDisplayResolution(displays, change); });
@@ -145,6 +305,7 @@ void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
 
 void GuiRuntime::HandleDisplayResolutionChanges() {
   RestoreHostDisplayResolutions();
+  HandleSessionVirtualDisplay();
   std::vector<std::pair<std::string, InitialDisplayResolutions>> initial;
   {
     std::lock_guard lock(display_resolution_commands_mutex_);
@@ -214,7 +375,8 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
         !IsAuthorizedController(command.remote_id))
       continue;
     RemoteAction reply;
-    reply.type = ControlType::display_resolution_status;
+    reply.type = command.change.restore ? ControlType::restore_display_resolution_status :
+        command.change.scale_percent ? ControlType::display_scale_status : ControlType::display_resolution_status;
     reply.resolution_change = command.change;
     reply.resolution_change.accepted = ApplyHostDisplayResolution(command.change);
     reply.display_resolutions = QueryHostDisplayResolutions();

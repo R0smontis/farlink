@@ -20,6 +20,8 @@ HostAudioMute::~HostAudioMute() = default;
 
 bool HostAudioMute::Supported() { return false; }
 
+std::optional<bool> HostAudioMute::ReadDefault() { return std::nullopt; }
+
 bool HostAudioMute::Mute() { return false; }
 
 void HostAudioMute::Restore() {}

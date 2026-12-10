@@ -45,6 +45,23 @@ FARLINK_CORE_API uint64_t farlink_core_state_version(FarlinkCore* core);
 FARLINK_CORE_API char* farlink_core_snapshot_json(FarlinkCore* core);
 FARLINK_CORE_API void farlink_core_free_string(char* str);
 
+// Optional local client lock in ABI 2. Commands run on the UI thread.
+// Use app_lock in the snapshot for the observed state. Passwords are never
+// returned or accepted through the general settings JSON patch.
+typedef enum FarlinkAppLockAction {
+  FARLINK_APP_LOCK_ACTIVITY = 0,
+  FARLINK_APP_LOCK_LOCK = 1,
+  FARLINK_APP_LOCK_UNLOCK = 2,
+  FARLINK_APP_LOCK_CONFIGURE = 3,
+  FARLINK_APP_LOCK_DISABLE = 4
+} FarlinkAppLockAction;
+// For configure, a null/empty new password keeps the current password.
+// Results: 0 success, -1 unavailable, -2 invalid, -3 locked,
+// -4 incorrect password, -5 storage error (read back the snapshot).
+FARLINK_CORE_API int32_t farlink_core_app_lock(
+    FarlinkCore* core, int32_t action, const char* current_password,
+    const char* new_password, int32_t idle_minutes, int32_t lock_on_start);
+
 // Connection & device actions
 FARLINK_CORE_API int32_t farlink_core_connect(FarlinkCore* core,
                                               const char* remote_id,
@@ -126,12 +143,23 @@ FARLINK_CORE_API int32_t farlink_core_session_set_privacy(
 FARLINK_CORE_API char* farlink_core_files_command_json(
     FarlinkCore* core, const char* remote_id, const char* command_json);
 
+// Optional desktop bridge, called by the runner on its native window thread.
+// The view is the runner-owned NSView/HWND. The JSON command binds or clears
+// its remote picture, or arms an explicit export from the bound picture.
+FARLINK_CORE_API int32_t farlink_core_shell_drag_view(
+    FarlinkCore* core, void* view, const char* command_json);
+
 // Desktop session tools. Commands use the live session and its existing
 // host authorization. Release replies via farlink_core_free_string.
-// display_sources: read-only, including watch sessions. select_display_source
-// takes display_id and the opaque display_key from the current row. Success
-// means sent; observe pending_display, display_selection_error and received_display.
-// virtual_screen_active is nullable (unknown is not a physical screen).
+// display_sources returns the live binding, topology revision and native IDs.
+// Source selection and mode changes require those values and the matching key.
+// Virtual screen destruction requires the session's owned_virtual_key.
+// A successful send is pending until the host confirms the operation. Screen
+// selection also waits for the matching decoded stream. Unknown is nullable.
+// Media commands require the live session's media.binding as media_binding.
+// set_microphone and set_true_color take enabled. turn_once takes transport
+// (udp, tcp or default). Reconnect responses return the replacement remote_id.
+// Read microphone_active, chroma, texture and turn_state after negotiation.
 FARLINK_CORE_API char* farlink_core_session_tool_json(
     FarlinkCore* core, const char* remote_id, const char* command_json);
 

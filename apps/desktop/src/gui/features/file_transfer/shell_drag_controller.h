@@ -88,6 +88,7 @@ class Controller {
   bool HandleAck(PeerEventHandler* handler, const std::string& remote,
                  const char* data, std::size_t size);
   void Disconnect(PeerEventHandler* handler, const std::string& remote);
+  void RevokeHosted(PeerEventHandler* handler, const std::string& remote);
 
   // Queues one tick. With a worker this only wakes it; manual controllers run
   // one deterministic tick on the calling thread.

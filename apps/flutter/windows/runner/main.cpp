@@ -17,7 +17,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-  flutter::DartProject project(L"data");
+  // Login Items can launch with a different working directory from the app.
+  wchar_t exe[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (length == 0 || length == MAX_PATH) return EXIT_FAILURE;
+  std::wstring data(exe, length);
+  data.resize(data.find_last_of(L"\\/") + 1);
+  data += L"data";
+  flutter::DartProject project(data);
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();

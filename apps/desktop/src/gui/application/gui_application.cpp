@@ -2065,6 +2065,7 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_privacy_on_connect_enabled(
       config_center_->IsEnablePrivacyScreen());
   main->set_privacy_local_unlock_allowed(config_center_->IsPrivacyLocalUnlockAllowed());
+  main->set_host_file_transfer_allowed(config_center_->HostFileTransferAllowed());
   std::array<char, 7> cover_color_text{};
   std::snprintf(cover_color_text.data(), cover_color_text.size(), "%06X",
                 static_cast<unsigned>(config_center_->GetPrivacyCoverColorRgb()));
@@ -2080,6 +2081,14 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
       config_center_->GetPrivacyCoverStyle(), config_center_->IsPrivacyBlackScreen())));
 #endif
   main->set_trusted_devices_only(config_center_->IsTrustedDevicesOnly());
+  std::optional<bool> assistance = config_center_->IsRemoteAssistAllowed();
+#ifdef _WIN32
+  if (managed_host_frontend_) assistance = mirrored_assistance_.load();
+#endif
+  main->set_remote_assist_available(assistance.has_value());
+  main->set_allow_remote_assist(assistance.value_or(false));
+  main->set_same_account_control_available(CanConfigureSameAccountControl());
+  main->set_allow_same_account_control(config_center_->AllowSameAccountControl());
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   main->set_privacy_setting_available(true);
 #else
@@ -3491,10 +3500,10 @@ void GuiApplication::Tick() {
     ui_->main->invoke_reject_lan_password();
     lan_password_rejected_ = false;
   }
-  TickControllerTrust();
   if (HandleAccountEvents()) {
     SyncTrustedDevices();
   }
+  TickControllerTrust();
   SyncAccountState();
   TickSettingsSync();
   if (LanAvailable()) {
@@ -3705,6 +3714,7 @@ void GuiApplication::Tick() {
   HandlePendingPresenceProbe();
   HandlePresenceProbeTimeout();
   HandlePrivacy();
+  PollHostMuteStatus();
   HandleCursorModes();
   if (privacy_settings_changed_) {
     for (const auto& window : {ui_->main, ui_->wall})
@@ -4296,6 +4306,11 @@ void GuiApplication::UpdateLocalization() {
   ui_localization::ApplyStreamWindowStrings(ui_->main, language);
   ui_localization::ApplyMainWindowStrings(ui_->wall, language);
   ui_localization::ApplyStreamWindowStrings(ui_->wall, language);
+  for (const auto& main : {ui_->main, ui_->wall}) {
+    main->global<ui::UiStrings>().set_host_file_transfer_label(UiText(
+        language == 0 ? "被控时允许文件互传" : language == 3 ? "被控時允許檔案互傳"
+                                                           : "Allow file transfers while controlled"));
+  }
 #ifndef __OHOS__
   ui_->update_check->SetLanguage(language);
 #endif
@@ -6666,7 +6681,7 @@ void GuiApplication::BindTrustedDeviceCallbacks(bool gallery_window) {
         }
         // The Add action approves the current input. Import only updates the
         // list; a live connection must still complete its own authentication.
-        const bool existing = trusted_devices_->Contains(device->public_key);
+        const bool existing = trusted_devices_->Contains(device->public_key, false);
         if (existing ? PublishSharedIdentity() : AddTrustedDevice(*device)) {
           main->set_trusted_devices_notice(message(existing
               ? "已在可信列表中" : "已加入可信设备。"));
@@ -6691,7 +6706,7 @@ void GuiApplication::SyncTrustedDevices() {
     for (const auto& device : trusted_devices_->List()) saved.push_back(TrustRow(device));
     for (const auto& id : ConnectedControllers())
       if (const auto device = VerifiedController(id);
-          device && !trusted_devices_->Contains(device->public_key))
+          device && !trusted_devices_->Contains(device->public_key, false))
         candidates.push_back(TrustRow(*device, id));
   }
   std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
@@ -6758,14 +6773,12 @@ void GuiApplication::SyncAccountState() {
   const std::string username = AccountUsername();
   const std::string error = AccountError();
   const bool totp_required = AccountTotpRequired();
-  const bool auto_trust = config_center_ ? config_center_->IsAccountAutoTrustEnabled() : true;
+  const bool auto_trust = CanConfigureSameAccountControl() && config_center_->IsAccountAutoTrustEnabled();
   const auto devices = AccountSyncedDevices();
   const auto notice = ActiveAccountNotification();
 
   std::string local_pub;
   if (trusted_devices_) local_pub = trusted_devices_->PublicKey();
-  std::string local_id = client_id_;
-  if (local_id.rfind("C-", 0) == 0) local_id.erase(0, 2);
 
   const auto now = std::chrono::steady_clock::now();
   std::vector<ui::AccountDeviceEntry> rows;
@@ -6775,8 +6788,7 @@ void GuiApplication::SyncAccountState() {
                     "|" + username + "|" + error + "|" +
                     (notice ? (notice->device_id + ":" + notice->device_name) : "");
   for (const auto& dev : devices) {
-    const bool is_local = (!local_pub.empty() && dev.public_key == local_pub) ||
-                          (!local_id.empty() && dev.device_id == local_id);
+    const bool is_local = !local_pub.empty() && dev.public_key == local_pub;
     bool online = is_local || dev.online;
     if (!is_local) {
       if (const auto cached = IdPresence(dev.device_id, nullptr, now); cached.has_value()) {
@@ -6793,7 +6805,7 @@ void GuiApplication::SyncAccountState() {
         dev.auto_trust_enabled,
         is_local,
     });
-    sig += "|" + dev.device_id + ":" + display + ":" + dev.platform + ":" +
+    sig += "|" + dev.device_id + ":" + dev.public_key + ":" + display + ":" + dev.platform + ":" +
            (online ? "1" : "0") + (dev.auto_trust_enabled ? "1" : "0") +
            (is_local ? "1" : "0");
   }
@@ -7530,6 +7542,7 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
     main->set_self_host_settings_open(true);
     return false;
   }
+  AccountEndpointChanged();
   if (config_center_->SetIpDirectEnabled(main->get_ip_direct_enabled_draft()) != 0) {
     main->set_settings_save_error(UiText(
         localization::Literal("无法保存 IP 连接设置，请重试。", localization_language_index_)));
@@ -7689,12 +7702,22 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
         props->preview_needs_sync_ = true;
     ui_->gallery_synced = {};
   }
-  if (config_center_->SetTrustedDevicesOnly(main->get_trusted_devices_only()) != 0) {
+  if (main->get_privacy_setting_available() &&
+      SetHostFileTransferAllowed(main->get_host_file_transfer_allowed()) != 0) {
+    main->set_host_file_transfer_allowed(config_center_->HostFileTransferAllowed());
+    main->set_settings_save_error(UiText(localization::Literal("保存失败，请重试", localization_language_index_)));
+    return false;
+  }
+  if (config_center_->SetTrustedDevicesOnly(main->get_trusted_devices_only()) != 0 ||
+      (CanConfigureSameAccountControl() &&
+       config_center_->SetAllowSameAccountControl(main->get_allow_same_account_control()) != 0) ||
+      (main->get_remote_assist_available() &&
+       config_center_->SetRemoteAssistAllowed(main->get_allow_remote_assist()) != 0)) {
     main->set_settings_save_error(UiText(localization::Literal(
         "无法保存可信设备设置，请重试。", localization_language_index_)));
     return false;
   }
-  TickControllerTrust();
+  ApplyIncomingAssistancePolicy();
   if (!PublishSharedIdentity(true)) {
     main->set_settings_save_error(UiText(localization::Literal(
         "保存失败，请重试", localization_language_index_)));
@@ -7773,6 +7796,8 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
     if (!ui_->wall->get_settings_open()) ResetSettingsUi(true);
   }
   ApplyLanSettings();
+  if (reconnect) AccountEndpointChanged();
+  ApplyIncomingAssistancePolicy();
   if (reconnect && !HasActiveSession()) {
     // Tick recreates the peer after asynchronous cleanup, using the committed
     // configuration. Keep the application and its console running throughout.

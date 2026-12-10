@@ -13,11 +13,15 @@
 
 #include <display_stream_id.h>
 #include "localization.h"
+#include "network/network_proxy.h"
 #include "platform/video_renderer.h"
 #include "rd_log.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/device_presence_request.h"
 #include "runtime/gui_runtime.h"
+#ifdef __APPLE__
+#include "platform/macos/video_true_color.h"
+#endif
 
 namespace crossdesk {
 
@@ -58,6 +62,24 @@ void GuiRuntime::ApplyTrueColorToSession(RemoteSession& props, bool enabled) {
   }
 }
 
+bool GuiRuntime::HostTrueColorReady() const {
+#ifdef __APPLE__
+  return config_center_ && config_center_->IsVideoTrueColor444() &&
+      config_center_->GetVideoEncodeFormat() == MiniRtcVideoCodec::H265 &&
+      MacTrueColorEncoderAvailable();
+#else
+  return false;
+#endif
+}
+
+bool GuiRuntime::LocalTrueColorPlaybackAvailable() const {
+#ifdef __APPLE__
+  return MacTrueColorTexture::PlaybackAvailable();
+#else
+  return false;
+#endif
+}
+
 void GuiRuntime::MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props) {
   if (!props) return;
   std::lock_guard delivery_lock(audio_delivery_mutex_);
@@ -84,7 +106,10 @@ void GuiRuntime::UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props) 
 
 void GuiRuntime::ApplyHostMuteCommand(const std::string& remote_id, bool mute) {
   if (!HostAudioMute::Supported()) return;
+  std::shared_lock session_lock(connection_status_mutex_);
+  if (!incoming_sessions_.rows().contains(remote_id)) return;
   std::lock_guard lock(host_mute_mutex_);
+  host_mute_report_due_ = true;
   if (mute) {
     if (!host_audio_mute_) host_audio_mute_ = std::make_unique<HostAudioMute>();
     if (!host_audio_mute_->Active() && !host_audio_mute_->Mute()) {
@@ -105,6 +130,41 @@ void GuiRuntime::ReleaseHostMute(const std::string& remote_id) {
   std::lock_guard lock(host_mute_mutex_);
   host_mute_requesters_.erase(remote_id);
   if (host_mute_requesters_.empty()) host_audio_mute_.reset();
+  host_mute_report_due_ = true;
+}
+
+void GuiRuntime::PollHostMuteStatus() {
+  const auto now = std::chrono::steady_clock::now();
+  if (!host_mute_report_due_.exchange(false) && now < next_host_mute_poll_) return;
+  next_host_mute_poll_ = now + std::chrono::seconds(1);
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    if (host_mute_reports_.empty()) return;
+  }
+  const auto muted = HostAudioMute::ReadDefault();
+  const auto state = !muted ? HostMuteState::unknown :
+      (*muted ? HostMuteState::muted : HostMuteState::unmuted);
+  std::vector<std::pair<std::string, uint64_t>> pending;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    for (const auto& [id, last] : host_mute_reports_) {
+      if (last == state) continue;
+      const auto row = incoming_sessions_.rows().find(id);
+      if (row != incoming_sessions_.rows().end()) pending.emplace_back(id, row->second.ticket);
+    }
+  }
+  if (pending.empty()) return;
+  RemoteAction report{};
+  report.type = ControlType::host_mute_status;
+  report.host_mute_state = state;
+  const auto message = report.to_json();
+  for (const auto& [id, ticket] : pending) {
+    if (!IsAuthorizedController(id) ||
+        SendControllerData(id, message.data(), message.size(), control_data_label_.c_str()) != 0) continue;
+    std::unique_lock lock(connection_status_mutex_);
+    auto last = host_mute_reports_.find(id);
+    if (last != host_mute_reports_.end() && incoming_sessions_.Find(id, ticket)) last->second = state;
+  }
 }
 
 void GuiRuntime::HandleConnectionStatusChange() {
@@ -279,6 +339,7 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
 void GuiRuntime::HandleServerControllerDisconnected(
     const std::string& remote_id, const char* reason) {
+  WithdrawMicrophonePlayback(remote_id);
   ResetPortForwardSession(remote_id);
   if (auto events = ControllerEvents(remote_id))
     transfers_.Cancel(events.get(), remote_id);
@@ -292,6 +353,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
   {
     std::unique_lock lock(connection_status_mutex_);
     connection_status_.erase(remote_id);
+    incoming_sessions_.Remove(remote_id);
     incoming_controllers_changed_ = true;
     preview_subscriptions_.Remove(remote_id);
     remote_input_.Disconnect(remote_id);
@@ -305,6 +367,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     devices_.OnControllerConnectionsChanged();
     connection_host_names_.erase(remote_id);
     codec_status_controllers_.erase(remote_id);
+    host_mute_reports_.erase(remote_id);
     cursor_image_controllers_.erase(remote_id);
     privacy_sessions_.Disconnected(remote_id);
     // A cursor-mode request belongs to this connection only. Dropping it
@@ -425,6 +488,7 @@ int GuiRuntime::ForceSignalReconnect() {
 
 void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   if (!props) return;
+  StopSessionMicrophone(*props, false);
   if (props->lan_session_ && !props->lan_session_->closing) {
     if (lan_) lan_->Close(props->lan_session_);
     return;
@@ -564,15 +628,51 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
       });
 }
 
+uint64_t GuiRuntime::HostClipboardGrant(const std::string& id) {
+  if (!per_session_clipboard_) return 1;
+  std::shared_lock lock(connection_status_mutex_);
+  return incoming_sessions_.ClipboardGrant(id);
+}
+
+bool GuiRuntime::DisconnectIncomingSession(const std::string& id, uint64_t ticket) {
+  uint64_t instance;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    const auto* entry = incoming_sessions_.Find(id, ticket);
+    if (!entry) return false;
+    instance = entry->transport;
+  }
+  if (id.starts_with("lan/")) {
+    // LAN IDs contain a random nonce for each accepted connection.
+    std::shared_ptr<lan::Session> session;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      const auto it = lan_controllers_.find(id);
+      if (it != lan_controllers_.end()) session = it->second.session;
+    }
+    if (!lan_ || !session || session->closing) return false;
+    lan_->Close(session);
+    return true;
+  }
+  if (!instance || !peer_) return false;
+#ifdef _WIN32
+  if (managed_host_frontend_) return SendLocalHostCommand(
+      {{"op", "disconnect_bound"}, {"id", id}, {"epoch", instance}});
+#endif
+  // ICE teardown runs on the transport's own queue after checking its instance.
+  return MiniRtcDisconnectPeerInstance(peer_, id.c_str(), instance) == 0;
+}
+
 void GuiRuntime::CloseConnectionPeer() {
   if (!peer_) return;
+  peer_events_->StopAccepting();
+  AccountSignalChanged(false, nullptr);
   {
     std::lock_guard lock(controller_trust_mutex_);
     std::erase_if(controller_trust_, [this](const auto& item) {
       return item.second.events == peer_events_.get();
     });
   }
-  peer_events_->StopAccepting();
   transfers_.Cancel(peer_events_.get());
   std::vector<std::string> controllers;
   {
@@ -667,9 +767,10 @@ void GuiRuntime::HandleSessionCleanup() {
     reload_recent_connections_ = true;
     recent_connection_image_save_time_ = 0;
   }
-  for (const auto& [id, request] : reconnects) {
+  for (auto& [id, request] : reconnects) {
     ConnectTo(id, request.password.c_str(), request.remember_password,
-              request.bypass_presence_check, request.background);
+              request.bypass_presence_check, request.background, request.media);
+    OPENSSL_cleanse(request.password.data(), request.password.size());
   }
 }
 
@@ -779,7 +880,7 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
 
 int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                           bool remember_password, bool bypass_presence_check,
-                          bool background) {
+                          bool background, const MediaReconnect& media) {
   if (password && std::strlen(password) > access_password::kMaxLength) return -1;
   // Do not recreate a failed peer or send another probe during a server cooldown.
   if (const auto current = FindRemoteSession(remote_id);
@@ -791,7 +892,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   }
   if (session_cleanup_tasks_.count(remote_id)) {
     pending_reconnects_[remote_id] = {password ? password : "", remember_password,
-                                      background, bypass_presence_check};
+                                      background, bypass_presence_check, media};
     LOG_INFO("Reconnect queued until previous peer is destroyed");
     return 0;
   }
@@ -842,7 +943,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         pending_reconnects_[remote_id] = {
             keep_stored_password ? std::string(stale->remote_password_)
                                  : std::string(password),
-            remember_password, background, bypass_presence_check};
+            remember_password, background, bypass_presence_check, media};
         CloseRemoteSession(stale);
         LOG_INFO("Reconnecting after terminal peer status {}",
                  static_cast<int>(status));
@@ -873,25 +974,42 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->audio_capture_button_pressed_ = !background;
         SeedSessionDevicePreferences(*props, background);
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
-        props->params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
+        props->params_.turn_mode = media.turn_once.value_or(
+            static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode()));
+        props->turn_once_ = media.turn_once.has_value();
+        if (props->turn_once_) props->params_.enable_srtp = true;
+        if (media.watch_only || media.view_only_locked) {
+          props->watch_only_ = true;
+          props->view_only_locked_ = media.view_only_locked;
+          props->control_mouse_ = false;
+          props->enable_mouse_control_ = false;
+        }
         props->params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
         props->params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
         props->params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
         props->params_.disable_receiver_padding_probing = config_center_->IsReceiverPaddingProbingDisabled();
-        ApplyTrueColorToSession(*props, config_center_->IsVideoTrueColor444());
+        props->true_color_444_ = media.true_color ? *media.true_color :
+            config_center_->IsVideoTrueColor444();
+        props->params_.video_chroma_format = props->true_color_444_ && LocalTrueColorPlaybackAvailable()
+            ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
         props->params_.user_id = props->local_id_.c_str();
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();
         props->peer_ = MiniRtcCreatePeerWithVideoCodec(
-            &props->params_, dll_log_path_.c_str(), config_center_->GetVideoEncodeFormat());
+            &props->params_, dll_log_path_.c_str(),
+            props->params_.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444
+                ? MiniRtcVideoCodec::H265 : config_center_->GetVideoEncodeFormat());
 
         props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
         if (!background) show_connection_status_window_ = true;
 
         if (!props->peer_) {
+          props->connection_status_ = MiniRtcConnectionFailed;
           LOG_INFO("Create peer instance failed");
           return -1;
         }
+        network::ApplySignalingProxy(props->peer_, config_center_->GetNetworkProxy(),
+                                     props->params_.signal_server_ip, props->params_.signal_server_port);
 
         const auto& displays = devices_.display_info_list();
         for (size_t index = 0; index < displays.size(); ++index) {
@@ -899,6 +1017,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           MiniRtcAddVideoStream(props->peer_, stream_id.c_str());
         }
         MiniRtcAddAudioStream(props->peer_, props->audio_label_.c_str());
+        MiniRtcAddAudioStream(props->peer_, kMicrophoneStream);
         MiniRtcAddDataStream(props->peer_, props->data_label_.c_str(), false);
         MiniRtcAddDataStream(props->peer_, props->mouse_label_.c_str(), true);
         MiniRtcAddDataStream(props->peer_, props->keyboard_label_.c_str(), true);

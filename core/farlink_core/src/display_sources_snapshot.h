@@ -20,8 +20,31 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   out["virtual_screen_active"] = nullptr;
   out["pending_display"] = nullptr;
   out["display_selection_error"] = "";
+  out["virtual_display_pending"] = false;
+  out["virtual_display_error"] = "";
+  out["can_create_virtual_display"] = false;
+  out["owned_virtual_key"] = nullptr;
+  out["display_binding"] = nullptr;
+  out["display_mode_pending"] = false;
+  out["display_revision"] = nullptr;
+  out["follow_display"] = nullptr;
+  out["display_follow_error"] = "";
   if (!live) return;
 
+  out["display_binding"] = modes.binding;
+  out["display_revision"] = modes.revision;
+  out["can_create_virtual_display"] = modes.virtual_supported;
+  if (modes.follow) {
+    out["follow_display"] = {{"display_id", modes.follow->display_id},
+        {"display_key", modes.follow->display_key},
+        {"mode", {modes.follow->resolution.width, modes.follow->resolution.height}},
+        {"local_size", {modes.follow_local_size.width, modes.follow_local_size.height}}};
+  }
+  out["display_follow_error"] = modes.follow_error;
+  if (!modes.virtual_key.empty()) out["owned_virtual_key"] = modes.virtual_key;
+  out["virtual_display_pending"] = modes.virtual_request.has_value();
+  out["virtual_display_error"] = modes.virtual_error;
+  out["display_mode_pending"] = modes.pending;
   if (modes.selecting) out["pending_display"] = modes.selecting->slot;
   out["display_selection_error"] = modes.source_error;
   std::array<const DisplayResolutionInfo*, kMaxResolutionDisplays> by_slot{};
@@ -31,12 +54,16 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   }
   const auto count = std::min(displays.size(), by_slot.size());
   for (size_t slot = 0; slot < count; ++slot) {
+    if (displays[slot].width <= 0 || displays[slot].height <= 0) continue;
     const auto* mode = by_slot[slot];
     nlohmann::json item{{"display_id", slot}, {"name", displays[slot].name},
                         {"is_virtual", nullptr}};
-    if (mode && displays[slot].width > 0 && displays[slot].height > 0) {
+    if (mode) {
       if (mode->source_selectable) item["display_key"] = mode->display_key;
+      item["mode_key"] = mode->display_key;
+      item["current_mode"] = {mode->current.width, mode->current.height};
       if (mode->is_virtual.has_value()) item["is_virtual"] = *mode->is_virtual;
+      if (mode->scale_percent > 0) item["scale_percent"] = mode->scale_percent;
     }
     if (received.display_index == slot && received.decoded_at >= modes.topology_changed_at) {
       out["received_display"] = slot;

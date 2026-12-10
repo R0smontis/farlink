@@ -19,10 +19,7 @@ struct AccountEndpoint {
   std::string host;
   int port = 9099;
   std::string ca_cert_path;
-  bool use_tls = true;
   int timeout_seconds = 10;
-
-  bool Valid() const { return !host.empty() && port > 0 && port <= 65535; }
 };
 
 struct AccountApiError {
@@ -43,7 +40,7 @@ struct AccountLoginParams {
   std::string public_key;
   std::string host_name;
   std::string platform;
-  bool auto_trust_enabled = true;
+  bool auto_trust_enabled = false;
   // Signer returning lowercase hex Ed25519 signature over canonical transcript.
   std::function<std::string(std::string_view)> sign_transcript;
 };
@@ -107,8 +104,7 @@ class AccountSyncClient {
                                       const AccountSession& current);
 
   static AccountApiError Logout(const AccountEndpoint& endpoint,
-                                const std::string& access_token,
-                                bool unbind_device = true);
+                                const AccountSession& session);
 
   static AccountDevicesResult ListDevices(const AccountEndpoint& endpoint,
                                           const std::string& access_token);

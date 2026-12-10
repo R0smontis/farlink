@@ -39,9 +39,11 @@ std::filesystem::path MakeCache() {
 }  // namespace
 
 ClipboardFileTransfer::ClipboardFileTransfer(Send send, Begin begin, Offer offer,
-                                             Progress progress, OnReceiveProgress receive_progress)
+                                             Progress progress, OnReceiveProgress receive_progress,
+                                             std::function<bool()> allowed)
     : send_(std::move(send)), begin_(std::move(begin)), offer_(std::move(offer)),
-      progress_(std::move(progress)), receive_progress_(std::move(receive_progress)) {
+      progress_(std::move(progress)), receive_progress_(std::move(receive_progress)),
+      allowed_(std::move(allowed)) {
   worker_ = std::thread([this] { Run(); });
 }
 
@@ -334,22 +336,38 @@ void ClipboardFileTransfer::Run() {
       std::deque<uint32_t> cancellations;
       {
         std::unique_lock lock(mutex_);
-        wake_.wait_for(lock, std::chrono::milliseconds(5),
-            [this] { return stopping_ || copy_.has_value() || !packets_.empty() || !cancellations_.empty() || paste_; });
+        const auto work = [this] {
+          return stopping_ || copy_.has_value() || !packets_.empty() || !cancellations_.empty() || paste_;
+        };
+        if (incoming_ || outgoing_ || (ready_ && send_token_))
+          wake_.wait_for(lock, std::chrono::milliseconds(5), work);
+        else wake_.wait(lock, work);
         if (stopping_) break;
         packets.swap(packets_); queued_bytes_ = 0; copy.swap(copy_);
         cancellations.swap(cancellations_);
         paste = std::exchange(paste_, 0);
       }
+      if (allowed_ && !allowed_()) {
+        FinishReceive(file_transfer::ReceiveStatus::Cancelled);
+        ResetIncoming();
+        ResetOutgoing();
+        current_receive_token_ = 0;
+        continue;
+      }
       if (copy) StartCopy(*copy);
       for (auto token : cancellations) {
+        if (allowed_ && !allowed_()) break;
         SendPacket(kReject, token);
         if (token == offered_token_) {
           FinishReceive(file_transfer::ReceiveStatus::Cancelled);
           ResetIncoming();
         }
       }
-      for (const auto& packet : packets) Handle(packet);
+      for (const auto& packet : packets) {
+        if (allowed_ && !allowed_()) break;
+        Handle(packet);
+      }
+      if (allowed_ && !allowed_()) continue;
       if (paste) StartReceive(paste);
       if (incoming_) incoming_->Pump();
       if (outgoing_) {
@@ -375,6 +393,7 @@ void ClipboardFileTransfer::Run() {
   } catch (const std::exception&) {
     // Filesystem/JSON failures must never terminate the desktop process.
   }
+  if (offered_) offered_->Cancel();
   FinishReceive(file_transfer::ReceiveStatus::Cancelled);
   ResetOutgoing(); ResetIncoming();
   current_receive_token_ = 0;

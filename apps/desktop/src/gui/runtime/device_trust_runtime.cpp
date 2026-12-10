@@ -1,5 +1,8 @@
 #include "runtime/gui_runtime.h"
 
+#include <shared_mutex>
+#include <utility>
+
 #include "platform.h"
 #include "rd_log.h"
 
@@ -15,42 +18,64 @@ void GuiRuntime::InitializeTrustedDevices(const std::filesystem::path& directory
   InitializePairedContacts(directory / "paired_contacts.json");
 }
 
+bool GuiRuntime::CanConfigureSameAccountControl() const {
+  return trusted_devices_ && !unattended_host_ && !managed_host_frontend_;
+}
+
+bool GuiRuntime::AllowAccountTrust() const {
+  return signal_connected_.load() && account_mesh_current_.load() && CanConfigureSameAccountControl() &&
+         config_center_->IsAccountAutoTrustEnabled() && config_center_->AllowSameAccountControl();
+}
+
+bool GuiRuntime::IncomingAssistanceAllowed() const {
+  return config_center_ && config_center_->IsRemoteAssistAllowed();
+}
+
+void GuiRuntime::ApplyIncomingAssistancePolicy() {
+  if (lan_) lan_->SetIncomingEnabled(IncomingAssistanceAllowed());
+  TickControllerTrust();
+}
+
 bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
-  if (!incoming_assistance_allowed_.load()) return false;
+  if (!IncomingAssistanceAllowed()) return false;
 #ifdef _WIN32
   if (managed_host_frontend_ && id.rfind("lan/", 0) != 0) {
     std::lock_guard lock(local_host_state_mutex_);
-    return mirrored_controllers_.contains(id);
+    return mirrored_assistance_.load().value_or(false) && mirrored_controllers_.contains(id);
   }
 #endif
-  if (!config_center_ || !config_center_->IsTrustedDevicesOnly()) return true;
-  const bool allow_account = config_center_->IsAccountAutoTrustEnabled();
+  const bool required = config_center_ && config_center_->IsTrustedDevicesOnly();
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(id);
-  return it != controller_trust_.end() &&
-         it->second.IsTrusted(trusted_devices_.get(), allow_account);
+  if (it == controller_trust_.end()) return false;
+  auto& state = it->second;
+  return !state.pending && !state.closing && !state.invalid &&
+         state.admission.Allows(required, AllowAccountTrust(), state.VerifiedSource(trusted_devices_.get())) &&
+         (!state.confirmation_required || state.confirmation.IsAdmitted());
 }
-
-bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* events) {
+bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* events, uint64_t transport) {
   if (managed_host_frontend_ && !events->IsDirect()) return TrustedControllerAllowed(id);
+  if (!events->IsDirect() && !transport) return false;
   const bool required = config_center_->IsTrustedDevicesOnly();
   std::lock_guard lock(controller_trust_mutex_);
-  const bool allowed_by_policy = incoming_assistance_allowed_.load();
+  const bool allowed_by_policy = IncomingAssistanceAllowed();
   const auto previous = controller_trust_.find(id);
   // Non-connected statuses clear this state. Duplicate Connected notifications
   // in the same application session must not restart the challenge or timeout.
-  if (previous != controller_trust_.end() && previous->second.events == events) {
+  if (previous != controller_trust_.end() && previous->second.events == events &&
+      previous->second.transport == transport) {
     auto& state = previous->second;
-    const bool allow_account =
-        !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-    const bool allowed = allowed_by_policy &&
-        (!required || state.IsTrusted(trusted_devices_.get(), allow_account));
-    state.pending = !allowed;
-    return allowed;
+    return allowed_by_policy && !state.pending && !state.closing && !state.invalid &&
+           state.admission.Allows(required, AllowAccountTrust(), state.VerifiedSource(trusted_devices_.get())) &&
+           (!state.confirmation_required || state.confirmation.IsAdmitted());
   }
   ControllerTrust state;
   state.events = events;
-  state.pending = required || !allowed_by_policy;
+  state.transport = transport;
+  state.confirmation_required = config_center_->ConfirmIncomingConnections() &&
+      !managed_host_frontend_ && !unattended_host_;
+  state.pending = required || !allowed_by_policy || state.confirmation_required;
+  if (state.confirmation_required) state.confirmation.Require();
   state.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   try {
     if (!trusted_devices_) {
@@ -63,7 +88,7 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
     state.invalid = true;
     state.failure_reason = "challenge_generation_failed";
   }
-  const bool allowed = !state.pending;
+  const bool allowed = !state.pending && !state.invalid;
   controller_trust_[id] = std::move(state);
   return allowed;
 }
@@ -71,8 +96,73 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
 void GuiRuntime::ForgetControllerTrust(const std::string& id, PeerEventHandler* events) {
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(id);
-  if (it != controller_trust_.end() && it->second.events == events)
+  if (it != controller_trust_.end() && it->second.events == events) {
     controller_trust_.erase(it);
+  }
+}
+
+void GuiRuntime::SetIncomingConfirmationUi(bool enabled) {
+  const bool previous = incoming_confirmation_ui_.exchange(enabled, std::memory_order_acq_rel);
+  if (previous && !enabled) TickControllerTrust();
+}
+
+void GuiRuntime::SyncIncomingAdmissionPolicy() {
+  std::shared_lock lock(remote_sessions_mutex_);
+  if (peer_) {
+    MiniRtcRequirePeerAdmission(peer_,
+        !managed_host_frontend_ && !unattended_host_ &&
+        config_center_ && config_center_->ConfirmIncomingConnections());
+  }
+}
+
+bool GuiRuntime::DecideIncomingConfirmation(const std::string& id, uint64_t ticket, bool allow) {
+  {
+    std::lock_guard lock(controller_trust_mutex_);
+    const auto it = controller_trust_.find(id);
+    if (it == controller_trust_.end()) return false;
+    auto& state = it->second;
+    if (!state.confirmation_required || !state.pending || state.closing || state.invalid ||
+        !incoming_confirmation_ui_.load(std::memory_order_acquire) || !IncomingAssistanceAllowed() ||
+        !config_center_->ConfirmIncomingConnections() ||
+        !state.admission.Allows(config_center_->IsTrustedDevicesOnly(), AllowAccountTrust(),
+                                state.VerifiedSource(trusted_devices_.get())) ||
+        !state.confirmation.Decide(ticket, allow, std::chrono::steady_clock::now())) return false;
+  }
+  TickControllerTrust();
+  return true;
+}
+
+nlohmann::json GuiRuntime::IncomingConfirmationSnapshot() {
+  nlohmann::json requests = nlohmann::json::array();
+  std::lock_guard lock(controller_trust_mutex_);
+  if (!IncomingAssistanceAllowed() || !config_center_->ConfirmIncomingConnections()) return requests;
+  const bool trusted_only = config_center_->IsTrustedDevicesOnly();
+  const bool allow_account = AllowAccountTrust();
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& [id, state] : controller_trust_) {
+    if (!state.confirmation_required || !state.pending || state.closing || state.invalid ||
+        !state.confirmation.Awaiting(now) ||
+        !state.admission.Allows(trusted_only, allow_account, state.VerifiedSource(trusted_devices_.get()))) continue;
+    std::string display_name = state.verified ? state.verified->name : "";
+    if (display_name.empty() && !state.early_host_info.empty()) {
+      const auto info = nlohmann::json::parse(state.early_host_info, nullptr, false);
+      if (info.is_object()) {
+        const auto host_name = info.find("host_name");
+        if (host_name != info.end() && host_name->is_string()) {
+          display_name = host_name->get<std::string>();
+        }
+      }
+    }
+    if (display_name.empty()) display_name = id;
+    requests.push_back({
+        {"remote_id", id},
+        {"ticket", state.confirmation.ticket()},
+        {"display_name", std::move(display_name)},
+        {"lan", id.rfind("lan/", 0) == 0},
+        {"remaining_seconds", state.confirmation.RemainingSeconds(now)},
+    });
+  }
+  return requests;
 }
 
 int GuiRuntime::SendTrustMessage(const std::string& id, const nlohmann::json& message) {
@@ -126,7 +216,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
       const auto it = controller_trust_.find(id);
       if (it == controller_trust_.end() || it->second.events != events) return true;
       auto& state = it->second;
-      if (state.invalid || state.verified || std::chrono::steady_clock::now() >= state.deadline)
+      if (state.closing || state.invalid || state.verified || std::chrono::steady_clock::now() >= state.deadline)
         return true;
       // Accept once per fresh challenge; malformed/replayed proofs grant nothing.
       TrustedDevices::ProofFailure failure;
@@ -135,6 +225,8 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
         state.invalid = true;
         state.failure_reason = TrustedDevices::ProofFailureReason(failure);
       } else {
+        state.identity_privileges = state.VerifiedSource(trusted_devices_.get()) ==
+                                    TrustedDevices::Source::Manual;
         verified_now = true;
       }
     }
@@ -152,7 +244,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
     // so the port-forward lock ordering (port-forward mutex may acquire the
     // trust mutex, never the reverse) is preserved.
     port_forward_.RefreshHostConsent(id);
-    port_forward_.ApplyVerifiedReverseBinding(id);
+    port_forward_.RefreshVerifiedReverseBinding(id);
   }
   return true;
 }
@@ -165,35 +257,56 @@ void GuiRuntime::TickControllerTrust() {
     int kind;
     std::string host_info;
     const char* rejection_reason = nullptr;
+    uint64_t transport;
   };
   std::vector<Action> actions;
   const auto now = std::chrono::steady_clock::now();
   const bool required = config_center_->IsTrustedDevicesOnly();
-  const bool allow_account = config_center_->IsAccountAutoTrustEnabled();
+  const bool confirm_configured = config_center_->ConfirmIncomingConnections();
+  const bool has_confirm_ui = incoming_confirmation_ui_.load(std::memory_order_acquire);
   {
     std::lock_guard lock(controller_trust_mutex_);
+    const bool allow_account = AllowAccountTrust();
+    const bool assistance_allowed = IncomingAssistanceAllowed();
     for (auto& [id, state] : controller_trust_) {
       if (managed_host_frontend_ && state.events == peer_events_.get()) continue;
       if (state.closing) continue;
-      const bool trusted = state.IsTrusted(trusted_devices_.get(), allow_account);
-      const bool assistance_allowed = incoming_assistance_allowed_.load();
+      const auto source = state.VerifiedSource(trusted_devices_.get());
+      const bool allowed = state.admission.Allows(required, allow_account, source);
       if (!assistance_allowed ||
-          (required && (state.invalid || (state.verified && !trusted) ||
-                        (!state.verified && now >= state.deadline)))) {
+          (!allowed && (state.invalid || state.verified || now >= state.deadline))) {
         const char* reason = !assistance_allowed ? "remote_assistance_disabled"
             : state.invalid ? (state.failure_reason ? state.failure_reason : "invalid_proof")
                             : (state.verified ? "public_key_not_trusted" : "proof_timeout");
         state.invalid = true;
         state.closing = true;
-        actions.push_back({id, state.events, {}, -1, {}, reason});
-      } else if (state.pending && (!required || trusted)) {
-        state.pending = false;
-        actions.push_back({id, state.events, {}, 1, std::exchange(state.early_host_info, {})});
+        actions.push_back({id, state.events, {}, -1, {}, reason, state.transport});
+      } else if (state.pending && allowed) {
+        if (state.confirmation_required) {
+          const auto status = state.confirmation.Advance(
+              confirm_configured, has_confirm_ui, now, next_incoming_confirmation_ticket_);
+          if (const char* reject = IncomingConfirmation::Rejection(status)) {
+            state.invalid = true;
+            state.closing = true;
+            actions.push_back({id, state.events, {}, -1, {}, reject, state.transport});
+          } else if (IncomingConfirmation::Admitted(status)) {
+            state.pending = false;
+            actions.push_back({id, state.events, {}, 1, std::exchange(state.early_host_info, {}), nullptr, state.transport});
+          }
+        } else {
+          state.pending = false;
+          actions.push_back({id, state.events, {}, 1, std::exchange(state.early_host_info, {}), nullptr, state.transport});
+        }
+      }
+      const bool privileges = source == TrustedDevices::Source::Manual;
+      if (!state.closing && state.identity_privileges != privileges) {
+        state.identity_privileges = privileges;
+        actions.push_back({id, state.events, {}, 2, {}, nullptr, state.transport});
       }
       if ((required || state.capable) && !state.invalid && !state.verified &&
           now < state.deadline && now >= state.next_challenge) {
         state.next_challenge = now + std::chrono::seconds(1);
-        actions.push_back({id, state.events, state.nonce, 0});
+        actions.push_back({id, state.events, state.nonce, 0, {}, nullptr, state.transport});
       }
     }
   }
@@ -202,12 +315,36 @@ void GuiRuntime::TickControllerTrust() {
     if (!events || events.get() != action.events) continue;
     auto callback = events->EnterCallback();
     if (!callback) continue;
+    MiniRtcPeerPtr* transport_peer = nullptr;
+    if (!events->IsDirect()) {
+      std::shared_lock lock(remote_sessions_mutex_);
+      if (!peer_ || peer_events_ != events || !action.transport ||
+          MiniRtcGetConnectedPeerInstance(peer_, action.id.c_str()) != action.transport) continue;
+      transport_peer = peer_;
+    }
     if (action.kind < 0) {
       LOG_WARN("Reject controller; reason={}", action.rejection_reason);
       transfers_.Cancel(events.get(), action.id);
       remote_input_.Disconnect(action.id);
-      CloseServerController(action.id);
+      WithdrawMicrophonePlayback(action.id);
+      ResetPortForwardSession(action.id);
+      if (transport_peer) {
+        std::shared_lock lock(remote_sessions_mutex_);
+        if (peer_ == transport_peer && peer_events_ == events)
+          MiniRtcDisconnectPeerInstance(transport_peer, action.id.c_str(), action.transport);
+      } else {
+        CloseServerController(action.id);
+      }
+    } else if (action.kind == 2) {
+      port_forward_.RefreshHostConsent(action.id);
+      port_forward_.RefreshVerifiedReverseBinding(action.id);
     } else if (action.kind > 0) {
+      if (transport_peer) {
+        std::shared_lock lock(remote_sessions_mutex_);
+        if (peer_ != transport_peer || peer_events_ != events ||
+            MiniRtcAdmitPeerInstance(transport_peer, action.id.c_str(), action.transport) != 0)
+          continue;
+      }
       events->ApplyConnectionStatus(MiniRtcConnectionStatus::MiniRtcConnectionConnected, action.id);
       if (!action.host_info.empty()) {
         const auto wire = events->WireId(action.id);
@@ -215,8 +352,17 @@ void GuiRuntime::TickControllerTrust() {
             wire.data(), wire.size(), control_data_label_.data(), control_data_label_.size(), events.get());
       }
     } else {
-      SendTrustMessage(action.id, {{"type", "device_trust_challenge"},
-          {"version", 1}, {"nonce", action.nonce}});
+      const nlohmann::json message{{"type", "device_trust_challenge"},
+          {"version", 1}, {"nonce", action.nonce}};
+      if (transport_peer) {
+        const auto text = message.dump();
+        std::shared_lock lock(remote_sessions_mutex_);
+        if (peer_ == transport_peer && peer_events_ == events)
+          MiniRtcSendPeerAdmissionData(transport_peer, action.id.c_str(), action.transport,
+              text.data(), text.size(), control_data_label_.c_str(), true);
+      } else {
+        SendTrustMessage(action.id, message);
+      }
     }
   }
 }
@@ -224,7 +370,7 @@ void GuiRuntime::TickControllerTrust() {
 std::optional<TrustedDevices::Device> GuiRuntime::VerifiedController(const std::string& id) {
   std::lock_guard lock(controller_trust_mutex_);
   const auto it = controller_trust_.find(id);
-  return it == controller_trust_.end() || it->second.invalid
+  return it == controller_trust_.end() || it->second.invalid || it->second.closing
       ? std::nullopt : it->second.verified;
 }
 bool GuiRuntime::TrustController(const std::string& id, const std::string& expected_key) {
@@ -239,7 +385,9 @@ bool GuiRuntime::AddTrustedDevice(const TrustedDevices::Device& device) {
       {"key", device.public_key}, {"name", device.name}, {"device", device.device_id}});
 #endif
   if (!trusted_devices_) return false;
-  try { trusted_devices_->Add(device); }
+  auto manual = device;
+  manual.source = TrustedDevices::Source::Manual;
+  try { trusted_devices_->Add(manual); }
   catch (const std::exception& error) { LOG_ERROR("Cannot trust device: {}", error.what()); return false; }
   // Local persistence completes before publishing. A shared-store failure
   // must not leave the in-memory trust list behind its own on-disk state.
@@ -257,76 +405,5 @@ bool GuiRuntime::RemoveTrustedDevice(const std::string& public_key) {
   NoteTrustedDevicesChanged();
   TickControllerTrust();
   return PublishSharedIdentity();
-}
-void GuiRuntime::DisconnectControllerByPublicKey(const std::string& public_key,
-                                                 const char* reason) {
-  if (public_key.empty()) return;
-  std::vector<std::pair<std::string, PeerEventHandler*>> victims;
-  {
-    std::lock_guard lock(controller_trust_mutex_);
-    for (auto& [id, state] : controller_trust_) {
-      if (state.closing || !state.verified) continue;
-      if (state.verified->public_key == public_key) {
-        state.invalid = true;
-        state.closing = true;
-        state.failure_reason = reason;
-        victims.emplace_back(id, state.events);
-      }
-    }
-  }
-  for (const auto& [id, raw_events] : victims) {
-    const auto events = ControllerEvents(id);
-    if (!events || events.get() != raw_events) continue;
-    auto callback = events->EnterCallback();
-    if (!callback) continue;
-    LOG_WARN("Disconnecting controller {}; reason={}", id, reason ? reason : "revoked");
-    transfers_.Cancel(events.get(), id);
-    remote_input_.Disconnect(id);
-    CloseServerController(id);
-  }
-}
-bool GuiRuntime::RevokeAccountTrustedDevice(const std::string& public_key) {
-  if (!trusted_devices_) return false;
-  bool changed = false;
-  try {
-    changed = trusted_devices_->RemoveAccountDevice(public_key);
-  } catch (const std::exception& error) {
-    LOG_ERROR("Cannot remove account-trusted device: {}", error.what());
-    return false;
-  }
-  // Real-time revocation always terminates any active session authenticated by
-  // this revoked account peer, even when trusted_devices_only is disabled.
-  DisconnectControllerByPublicKey(public_key, "account_device_revoked");
-  if (changed) {
-    NoteTrustedDevicesChanged();
-    TickControllerTrust();
-    return PublishSharedIdentity();
-  }
-  return true;
-}
-bool GuiRuntime::RevokeAllAccountTrustedDevices() {
-  if (!trusted_devices_) return false;
-  std::vector<std::string> account_keys;
-  for (const auto& dev : trusted_devices_->List()) {
-    if (dev.source == TrustedDevices::Source::Account) {
-      account_keys.push_back(dev.public_key);
-    }
-  }
-  bool changed = false;
-  try {
-    changed = trusted_devices_->ClearAccountDevices();
-  } catch (const std::exception& error) {
-    LOG_ERROR("Cannot clear account-trusted devices: {}", error.what());
-    return false;
-  }
-  for (const auto& key : account_keys) {
-    DisconnectControllerByPublicKey(key, "account_signed_out");
-  }
-  if (changed) {
-    NoteTrustedDevicesChanged();
-    TickControllerTrust();
-    return PublishSharedIdentity();
-  }
-  return true;
 }
 }  // namespace crossdesk

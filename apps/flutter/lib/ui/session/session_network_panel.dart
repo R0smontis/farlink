@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/session_media.dart';
 import '../../theme/farlink_theme.dart';
 
 /// 会话内网络状态浮层 (`05-界面结构.md` §13.11 & `02-artifacts/07-netinfo-fields.txt`).
@@ -35,7 +36,6 @@ class SessionNetworkPanel extends ConsumerStatefulWidget {
 typedef _NetworkReadout = ({
   String remoteId,
   String traversal,
-  bool secureRelayOnce,
   String lanAddress,
   String platform,
   int width,
@@ -43,8 +43,8 @@ typedef _NetworkReadout = ({
   int fps,
   int qualityPreset,
   int bitrateCapBps,
-  bool trueColor,
-  bool hdrEnabled,
+  String videoFormat,
+  String? turnDetail,
   bool customBitrateEnabled,
   bool privacyAvailable,
   bool privacyActive,
@@ -53,6 +53,7 @@ typedef _NetworkReadout = ({
   int? videoBitrateBps,
   double? videoLoss,
   bool? encrypted,
+  bool? audioDataEncrypted,
   String? codecName,
   bool? hardwareEncoder,
   bool? hardwareDecoder,
@@ -72,7 +73,6 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
   return (
     remoteId: session.remoteId,
     traversal: session.traversal,
-    secureRelayOnce: session.secureRelayOnce,
     lanAddress: session.lanAddress,
     platform: session.platform,
     width: session.width,
@@ -80,8 +80,8 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     fps: session.fps,
     qualityPreset: session.qualityPreset,
     bitrateCapBps: session.bitrateCapBps,
-    trueColor: session.trueColor,
-    hdrEnabled: session.hdrEnabled,
+    videoFormat: session.media.videoFormatLabel,
+    turnDetail: session.media.turnDetail,
     customBitrateEnabled: session.customBitrateEnabled,
     privacyAvailable: session.privacyAvailable,
     privacyActive: session.privacyActive,
@@ -90,6 +90,7 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     videoBitrateBps: session.network.videoBitrateBps,
     videoLoss: session.network.videoLoss,
     encrypted: session.network.encrypted,
+    audioDataEncrypted: session.media.audioDataEncrypted,
     codecName: session.network.codecName,
     hardwareEncoder: session.network.hardwareEncoder,
     hardwareDecoder: session.network.hardwareDecoder,
@@ -156,12 +157,10 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
     ].map((n) => n.toString().padLeft(2, '0')).join(':');
   }
 
-  String _channelLabel(_NetworkReadout s) {
-    if (s.secureRelayOnce || s.traversal == 'relay') return '安全中转连接';
-    if (s.lanAddress.isNotEmpty) return '局域网直连';
-    if (s.traversal == 'direct') return 'P2P 直连';
-    return '未知';
-  }
+  String _channelLabel(_NetworkReadout s) => sessionRouteLabel(
+    traversal: s.traversal, lan: s.lanAddress.isNotEmpty,
+    encrypted: s.audioDataEncrypted ?? s.encrypted,
+  );
 
   String _qualityLabel(_NetworkReadout s) {
     if (s.customBitrateEnabled && s.bitrateCapBps > 0) {
@@ -190,7 +189,9 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       '控制端系统: ${s.localPlatform} | 客户端系统: ${s.platform}',
       '控制端版本: ${s.localVersion} | 客户端版本: ${s.remoteVersion ?? '未知'}',
       '控制端IP: $clientIp | 被控端IP: $remoteIp',
-      '加密通道: ${s.encrypted == false ? '未加密' : _channelLabel(s)} | 连接时间: $durText',
+      '实际路由: ${_channelLabel(s)} | 加密: ${sessionEncryptionLabel(s.encrypted, s.audioDataEncrypted)} | 连接时间: $durText',
+      if (s.turnDetail case final turn?) '单次中转: $turn',
+      '输出格式: ${s.videoFormat}',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax',
       '帧率: ${s.fps > 0 ? '${s.fps} fps' : '未知'} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${s.videoBitrateBps != null ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps' : '未知'}',
     ].join('\n');
@@ -439,11 +440,6 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
 
     final resolutionStr =
         s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '未知';
-    final encMode = s.trueColor
-        ? '真彩 4:4:4'
-        : s.hdrEnabled
-        ? 'HDR'
-        : '常规色彩';
     final codecStr = s.codecName ?? '未知';
     final encKind = switch (s.hardwareEncoder) {
       true => '硬编',
@@ -613,7 +609,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                                     '画质',
                                     '$resolutionStr · ${_qualityLabel(s)}',
                                   ),
-                                  metricRow('编码模式', encMode),
+                                  metricRow('输出格式', s.videoFormat),
                                   metricRow(
                                     '编解码器',
                                     '$codecStr ($encKind / $decKind)',
@@ -634,12 +630,10 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                                         ? '开启'
                                         : '关闭',
                                   ),
-                                  metricRow(
-                                    '加密通道',
-                                    s.encrypted == false
-                                        ? '未加密'
-                                        : '已加密 · $channelLabel',
-                                  ),
+                                  metricRow('实际路由', channelLabel),
+                                  metricRow('传输加密', sessionEncryptionLabel(s.encrypted, s.audioDataEncrypted)),
+                                  if (s.turnDetail case final detail?)
+                                    metricRow('单次中转', detail),
                                   if (widget.duration != null)
                                     ValueListenableBuilder<Duration>(
                                       valueListenable: widget.duration!,

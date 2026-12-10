@@ -70,10 +70,8 @@ class PortForwardController {
   // to THIS exact connection instance. The grant dies with the connection —
   // never persisted, never inherited by reconnects or any other device.
   void ApproveReverseBinding(const std::string& remote_id);
-  // Called when a controller's trusted-device proof completes: the verified
-  // pinned identity is itself the operator's selection, so reverse rules
-  // bind without further action. No effect for unverified connections.
-  void ApplyVerifiedReverseBinding(const std::string& remote_id);
+  // Re-evaluate reverse listeners when the verified key gains or loses trust.
+  void RefreshVerifiedReverseBinding(const std::string& remote_id);
 
   // UI/INI/CLI operator workflow surface. Rules persist per device through
   // the runtime's config path; the controller only consumes them.
@@ -102,8 +100,9 @@ class PortForwardController {
   struct ClientEndpoint {
     std::unique_ptr<PortForwardClient> engine;
     std::map<std::uint16_t, std::uint16_t> rules;  // local -> remote
-    // Reverse rules bind at most once per endpoint, at approval time — never
-    // re-evaluated into existence for a connection that never qualified.
+    // Track only automatic listeners; live rules added by the operator have
+    // independent consent and survive revocation of an account-derived key.
+    std::set<std::uint16_t> reverse_ports;
     bool reverse_rules_applied = false;
   };
 

@@ -154,8 +154,8 @@ struct Harness {
 
     Controller::Callbacks host_callbacks;
     host_callbacks.events = [this](const std::string&) { return b_handler; };
-    host_callbacks.authorized = [](PeerEventHandler*, const std::string&) {
-      return true;
+    host_callbacks.authorized = [this](PeerEventHandler*, const std::string&) {
+      return host_allowed;
     };
     host_callbacks.host_shell_allowed = [this] { return host_allowed; };
     host_callbacks.watch_only = [](const std::string&) { return false; };
@@ -672,6 +672,31 @@ void TestHostRoleRejectsViewerSessionRequests() {
          "viewer role never touches host shell");
 }
 
+void TestWithdrawLiveHostedMove() {
+  TempDir temp("withdraw-move");
+  const auto source = temp.path / "source" / "existing.txt";
+  const auto target = temp.path / "target";
+  WriteFile(source, "source");
+  WriteFile(target / "existing.txt", "destination");
+  Harness harness(temp.path / "state");
+  harness.host_files = {PathText(source)};
+  harness.host_directory = PathText(target);
+  const auto gesture = harness.viewer->BeginExport("host", 0, .25f, .5f, true);
+  harness.host_controller->Poll();
+  Expect(harness.viewer->ExportSource("host", gesture) == SourceHit::Files,
+         "fixture opened a live export");
+  Expect(harness.viewer->FinishExport("host", gesture, PathText(target), true),
+         "fixture accepted an explicit move");
+  harness.host_allowed = false;
+  harness.host_controller->RevokeHosted(harness.b_handler, "viewer");
+  harness.host_allowed = true;
+  harness.host_controller->SetSupport(harness.b_handler, "viewer", true);
+  harness.Pump(20);
+  Expect(ReadFile(source) == "source" && ReadFile(target / "existing.txt") == "destination" &&
+         FileCount(target) == 1,
+         "re-enabling resumed bytes from a revoked gesture or altered a user file");
+}
+
 void TestEmptySnapshotSilentUntilFinish() {
   TempDir temp("empty-snapshot");
   const auto destination = temp.path / "destination";
@@ -714,6 +739,7 @@ int main() {
   TestNoBytesBeforeFinish();
   TestMoveTargetFailureRetainsSource();
   TestHostRoleRejectsViewerSessionRequests();
+  TestWithdrawLiveHostedMove();
   TestEmptySnapshotSilentUntilFinish();
   if (failures) {
     std::cerr << failures << " shell drag test(s) failed\n";

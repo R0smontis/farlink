@@ -8,7 +8,9 @@
 #define _DISPLAY_RESOLUTION_STATE_H_
 
 #include <display_resolution.h>
+#include <atomic>
 #include <chrono>
+#include <map>
 
 namespace crossdesk {
 
@@ -16,10 +18,32 @@ namespace crossdesk {
 // always comes from the host, never from an unacknowledged request.
 struct DisplayResolutionState {
   std::vector<DisplayResolutionInfo> displays;
+  // FFI actions can outlive the dialog that created them. A reconnect,
+  // including one reusing the same peer ID and slot, gets a new binding.
+  inline static std::atomic<uint64_t> next_binding{0};
+  uint64_t binding = ++next_binding;
+  uint64_t revision = 0;
+  static uint32_t NextRequestId() {
+    static std::atomic<uint32_t> next{0};
+    const auto id = ++next;
+    return id ? id : ++next;
+  }
   DisplayResolutionChange requested;
   bool pending = false;
   bool failed = false;
   uint64_t request_tick = 0;
+  bool remember_requested = true;
+  std::optional<DisplayResolution> requested_follow_pixels;
+  std::optional<DisplayResolutionChange> follow;
+  DisplayResolution follow_local_size;
+  const char* follow_error = "";
+  struct RestoredMode {
+    std::string key;
+    DisplayResolution mode;
+    int scale_percent;
+  };
+  std::map<int, RestoredMode> restored_modes;
+  bool mode_restore_supported = false;
   using Clock = std::chrono::steady_clock;
   Clock::time_point topology_changed_at{};
   struct SourceRequest {
@@ -30,7 +54,16 @@ struct DisplayResolutionState {
     std::optional<bool> accepted;
   };
   std::optional<SourceRequest> selecting;
-  uint32_t source_request_id = 0;
+  bool virtual_supported = false;
+  std::string virtual_key;
+  struct VirtualRequest {
+    uint32_t id;
+    bool create;
+    Clock::time_point sent;
+    std::string key;
+  };
+  std::optional<VirtualRequest> virtual_request;
+  const char* virtual_error = "";
   static constexpr auto kSourceTimeout = std::chrono::seconds(10);
   const char* source_error = "";
 
@@ -40,8 +73,22 @@ struct DisplayResolutionState {
         [](const auto& a, const auto& b) {
           return a.display_id == b.display_id && a.display_key == b.display_key &&
                  a.is_virtual == b.is_virtual && a.source_selectable == b.source_selectable;
-        })) topology_changed_at = Clock::now();
+        })) {
+      ++revision;
+      topology_changed_at = Clock::now();
+    }
     displays = std::move(actual);
+    if (follow && !HasModeTarget(*follow)) follow.reset();
+    for (auto it = restored_modes.begin(); it != restored_modes.end();) {
+      const auto& [slot, restored] = *it;
+      const bool unchanged = std::any_of(displays.begin(), displays.end(), [&](const auto& d) {
+        return d.display_id == slot && d.display_key == restored.key &&
+               d.current == restored.mode && d.scale_percent == restored.scale_percent;
+      });
+      if (unchanged) ++it;
+      else it = restored_modes.erase(it);
+    }
+    if (pending && !HasModeTarget(requested)) FailMode("display_replaced");
     if (selecting && !HasSource(selecting->slot, selecting->key)) {
       selecting.reset();
       source_error = "display_replaced";
@@ -54,12 +101,33 @@ struct DisplayResolutionState {
     });
   }
 
+  bool HasModeTarget(const DisplayResolutionChange& target) const {
+    return std::any_of(displays.begin(), displays.end(), [&](const auto& display) {
+      return display.display_id == target.display_id && display.display_key == target.display_key;
+    });
+  }
+
   uint32_t BeginSource(int slot, const std::string& key, Clock::time_point now) {
     if (!HasSource(slot, key)) return 0;
-    if (++source_request_id == 0) ++source_request_id;
-    selecting = SourceRequest{slot, key, source_request_id, now, std::nullopt};
+    const auto id = NextRequestId();
+    selecting = SourceRequest{slot, key, id, now, std::nullopt};
+    StopFollowing();
     source_error = "";
-    return source_request_id;
+    return id;
+  }
+
+  void StopFollowing() {
+    follow.reset();
+    follow_error = "";
+  }
+
+  void FailMode(const char* follow_failure) {
+    pending = false;
+    failed = true;
+    if (requested_follow_pixels) {
+      follow.reset();
+      follow_error = follow_failure;
+    }
   }
 
   void AcknowledgeSource(const DisplayResolutionChange& reply, Clock::time_point now) {
@@ -78,7 +146,7 @@ struct DisplayResolutionState {
     if (selecting->accepted == false)
       source_error = "display_rejected";
     else if (selecting->accepted == true && received_slot == size_t(selecting->slot) &&
-             frame_at >= std::max(topology_changed_at, selecting->sent) &&
+             frame_at > std::max(topology_changed_at, selecting->sent) &&
              frame_at <= selecting->sent + kSourceTimeout)
       confirmed = selecting->slot;
     else if (now - selecting->sent >= kSourceTimeout)
@@ -93,15 +161,18 @@ struct DisplayResolutionState {
     if (pending)
       return false;
     for (const auto &display : displays) {
-      if (!SupportsDisplayResolution(display, selection))
+      const bool same_screen = display.display_id == selection.display_id &&
+                               display.display_key == selection.display_key;
+      if (selection.restore ? !mode_restore_supported || !same_screen
+                            : !SupportsDisplayResolution(display, selection))
         continue;
-      if (display.current == selection.resolution)
+      if (!selection.restore && DisplayChangeApplied(display, selection))
         return false;
-      uint32_t next = requested.request_id + 1;
-      if (next == 0)
-        next = 1;
+      const auto next = NextRequestId();
       requested = {display.display_id, display.display_key,
-                   selection.resolution, next, false};
+                   selection.resolution, next, false, selection.scale_percent, selection.restore};
+      remember_requested = !selection.restore && !selection.scale_percent && display.is_virtual != true;
+      requested_follow_pixels.reset();
       pending = true;
       failed = false;
       request_tick = now;
@@ -112,31 +183,57 @@ struct DisplayResolutionState {
 
   bool Complete(const DisplayResolutionChange &response,
                 std::vector<DisplayResolutionInfo> actual) {
-    if (response.request_id != requested.request_id ||
+    if (!pending || response.request_id != requested.request_id ||
         response.display_id != requested.display_id ||
         response.display_key != requested.display_key ||
+        response.scale_percent != requested.scale_percent ||
+        response.restore != requested.restore ||
         !(response.resolution == requested.resolution))
       return false;
     ReplaceDisplays(std::move(actual));
-    pending = false;
-    failed = !response.accepted;
-    if (response.accepted) {
-      const auto found = std::find_if(
-          displays.begin(), displays.end(), [&](const auto &display) {
-            return display.display_id == response.display_id &&
-                   display.display_key == response.display_key &&
-                   display.current == response.resolution;
-          });
-      failed = found == displays.end();
+    if (!pending) return false;  // The receipt retired its own display binding.
+    const auto found = std::find_if(displays.begin(), displays.end(), [&](const auto& display) {
+      if (response.restore)
+        return display.display_id == response.display_id && display.display_key == response.display_key;
+      if (!DisplayChangeApplied(display, response)) return false;
+      if (!requested_follow_pixels) return true;
+      const auto mode = std::find(display.modes.begin(), display.modes.end(), display.current);
+      return mode != display.modes.end() &&
+          DisplayModePixels(display, size_t(mode - display.modes.begin())) == *requested_follow_pixels;
+    });
+    if (!response.accepted || found == displays.end()) {
+      FailMode("display_follow_rejected");
+      return false;
     }
-    return !failed;
+    pending = false;
+    failed = false;
+    if (response.restore)
+      restored_modes.insert_or_assign(response.display_id,
+          RestoredMode{response.display_key, found->current, found->scale_percent});
+    return true;
+  }
+  void ExpireVirtual(Clock::time_point now) {
+    if (virtual_request && now - virtual_request->sent >= kSourceTimeout) {
+      virtual_request.reset();
+      virtual_error = "virtual_unconfirmed";
+    }
   }
 
+  void CompleteVirtual(uint32_t id, bool create, bool accepted, const std::string& key,
+                       Clock::time_point now) {
+    ExpireVirtual(now);
+    if (!virtual_request || virtual_request->id != id || virtual_request->create != create ||
+        (!create && key != virtual_request->key)) return;
+    virtual_request.reset();
+    const bool confirmed = accepted && (!create || !key.empty());
+    virtual_error = confirmed ? "" : "virtual_rejected";
+    if (confirmed) virtual_key = create ? key : std::string{};
+  }
+
+
   void Expire(uint64_t now) {
-    if (pending && now - request_tick >= 10000) {
-      pending = false;
-      failed = true;
-    }
+    if (pending && now - request_tick >= 10000)
+      FailMode("display_follow_unconfirmed");
   }
 };
 

@@ -355,7 +355,7 @@ void SessionManager::RefreshListeners() {
 }
 SessionManager::SessionPtr SessionManager::Connect(
     const std::string& address, unsigned port, std::string password,
-    std::string_view saved_device_id) {
+    std::string_view saved_device_id, const std::string& expected_certificate) {
   if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
     throw std::runtime_error("LAN connection limit reached");
   if (!ValidPassword(password)) {
@@ -376,7 +376,7 @@ SessionManager::SessionPtr SessionManager::Connect(
     auto hint = discovery_->PhysicalAlternative(saved_device_id, ip);
     if (hint && hint->address != ip) s->physical_hint = std::move(*hint);
   }
-  s->channel = transport_.Connect(s->target);
+  s->channel = transport_.Connect(s->target, expected_certificate);
   s->password = std::move(password);
   s->epoch = epoch_;
   s->key = "lan/" + RandomHex(16);

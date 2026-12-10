@@ -13,6 +13,8 @@ struct ClipboardController::FileSession {
   std::weak_ptr<PeerEventHandler> events;
   std::weak_ptr<gui_detail::RemoteSession> viewer;
   bool controlling = false;
+  uint64_t host_grant = 0;
+  uint64_t host_ticket = 0;
   std::unique_ptr<ClipboardFileTransfer> transfer;
 };
 
@@ -25,7 +27,9 @@ bool ClipboardController::FileSessionActive(const std::string& remote,
     const auto viewer = session->viewer.lock();
     if (!viewer || viewer->closing_ || owner_.FindRemoteSession(remote) != viewer ||
         viewer->peer_events_ != events) return false;
-  } else if (!owner_.IsAuthorizedController(remote) || owner_.ControllerEvents(remote) != events) {
+  } else if (!session->host_ticket || !session->host_grant ||
+             owner_.HostFileTransferTicket(remote) != session->host_ticket ||
+             owner_.HostClipboardGrant(remote) != session->host_grant || owner_.ControllerEvents(remote) != events) {
     return false;
   }
   std::lock_guard lock(file_sessions_mutex_);
@@ -40,17 +44,26 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
   const auto viewer = owner_.FindRemoteSession(remote);
   const auto events = viewer ? viewer->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || events.get() != source || !events->DataAllowed()) return;
+  const auto grant = viewer ? 0 : owner_.HostClipboardGrant(remote);
+  uint64_t ticket = 0;
+  if (!viewer) {
+    std::shared_lock lock(owner_.connection_status_mutex_);
+    ticket = owner_.incoming_sessions_.FileTransferTicket(remote);
+  }
   std::shared_ptr<FileSession> previous;
   {
     std::lock_guard lock(file_sessions_mutex_);
     if (!events_enabled_.load()) return;
     auto& slot = file_sessions_[remote];
-    if (supported && slot && slot->events.lock() == events) return;
+    if (supported && slot && slot->events.lock() == events && slot->host_grant == grant &&
+        slot->host_ticket == ticket) return;
     previous = std::move(slot);
     if (!supported) file_sessions_.erase(remote);
     else {
       auto session = std::make_shared<FileSession>();
       session->events = events; session->viewer = viewer; session->controlling = bool(viewer);
+      session->host_grant = grant;
+      session->host_ticket = ticket;
       const std::weak_ptr<FileSession> weak = session;
       session->transfer = std::make_unique<ClipboardFileTransfer>(
           [this, remote, weak](const std::string& packet) {
@@ -81,9 +94,10 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
                                   uint64_t revision, uint32_t token) {
             if (!FileSessionActive(remote, weak.lock())) { offer->Cancel(); return; }
             const std::weak_ptr<ClipboardFilePromise> pending_offer = offer;
-            offer->SetRequest([weak, pending_offer, token] {
+            offer->SetRequest([this, remote, weak, pending_offer, token] {
               const auto session = weak.lock();
-              if (session && session->transfer->Current(token)) session->transfer->Paste(token);
+              if (FileSessionActive(remote, session) && session->transfer->Current(token))
+                session->transfer->Paste(token);
               else if (const auto offer = pending_offer.lock()) offer->Cancel();
             });
             std::optional<PendingFiles> previous;
@@ -111,12 +125,49 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
               file_progress_->transfer = progress;
             }
             file_progress_session_ = weak;
-          });
+          }, [this, remote, weak] { return FileSessionActive(remote, weak.lock()); });
       slot = std::move(session);
     }
   }
   if (previous) previous->transfer->Stop();
 #endif
+}
+
+void ClipboardController::ResetHostedFileGrant(const std::string& remote) {
+  std::shared_ptr<FileSession> previous;
+  {
+    std::lock_guard lock(file_sessions_mutex_);
+    const auto found = file_sessions_.find(remote);
+    if (found == file_sessions_.end() || found->second->controlling) return;
+    previous = found->second;
+  }
+  if (file_offer_ && file_offer_->session.lock() == previous) ClearFileOffer();
+  if (const auto events = previous->events.lock())
+    SetFileSupport(remote, events.get(), true);
+}
+
+void ClipboardController::RevokeHostedFiles() {
+  std::vector<std::shared_ptr<FileSession>> revoked;
+  {
+    std::lock_guard lock(file_sessions_mutex_);
+    std::erase_if(file_sessions_, [&](const auto& entry) {
+      if (entry.second->controlling) return false;
+      revoked.push_back(entry.second);
+      return true;
+    });
+  }
+  for (const auto& session : revoked) session->transfer->Stop();
+  if (file_offer_) {
+    const auto session = file_offer_->session.lock();
+    if (!session || !session->controlling) ClearFileOffer();
+  }
+  std::lock_guard lock(pending_mutex_);
+  if (!pending_files_) return;
+  const auto session = pending_files_->session.lock();
+  if (!session || !session->controlling) {
+    pending_files_->offer->Cancel();
+    pending_files_.reset();
+  }
 }
 
 void ClipboardController::ReceiveFiles(const char* data, size_t size, const std::string& remote,
@@ -149,6 +200,11 @@ void ClipboardController::SendLocalFiles(bool changed) {
   }
   for (const auto& [remote, session] : sessions) {
     if (!FileSessionActive(remote, session)) {
+      // Keep the protocol capability so later local consent can create a new worker.
+      if (!session->controlling) {
+        const auto events = session->events.lock();
+        if (events && events->DataAllowed() && owner_.ControllerEvents(remote) == events) continue;
+      }
       {
         std::lock_guard lock(file_sessions_mutex_);
         const auto found = file_sessions_.find(remote);
@@ -254,6 +310,7 @@ void ClipboardController::ClearFileOffer() {
 }
 
 void ClipboardController::StopFiles() {
+  // Revoke platform callbacks before owners and pending promises disappear.
   ClearFileOffer();
   std::unordered_map<std::string, std::shared_ptr<FileSession>> sessions;
   { std::lock_guard lock(file_sessions_mutex_); sessions.swap(file_sessions_); }

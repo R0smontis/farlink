@@ -8,6 +8,7 @@
 #define _DISPLAY_RESOLUTION_WIN_H_
 
 #include <Windows.h>
+#include <shellscalingapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -190,6 +191,19 @@ inline std::function<bool()> CaptureWindowsDisplayResolution(
   };
 }
 
+// Windows exposes a supported per-monitor scale reader, but no documented
+// temporary per-monitor setter. Never write registry DPI values or advertise
+// the undocumented DisplayConfig device-info packets as editable settings.
+inline int WindowsMonitorScale(HMONITOR monitor) {
+  static const auto get_scale = []() -> decltype(&GetScaleFactorForMonitor) {
+    const auto library = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return library ? reinterpret_cast<decltype(&GetScaleFactorForMonitor)>(
+        GetProcAddress(library, "GetScaleFactorForMonitor")) : nullptr;
+  }();
+  DEVICE_SCALE_FACTOR scale{};
+  return get_scale && SUCCEEDED(get_scale(monitor, &scale)) ? static_cast<int>(scale) : 0;
+}
+
 inline std::vector<DisplayResolutionInfo>
 QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
   std::vector<DisplayResolutionInfo> result;
@@ -217,6 +231,7 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
         GetMonitorInfoW(static_cast<HMONITOR>(displays[index].handle), &monitor) &&
         _wcsicmp(device.c_str(), monitor.szDevice) == 0) {
       info.source_selectable = true;
+      info.scale_percent = WindowsMonitorScale(static_cast<HMONITOR>(displays[index].handle));
       for (const auto &[source, is_virtual] : kinds) {
         if (_wcsicmp(source.c_str(), monitor.szDevice) == 0) {
           info.is_virtual = is_virtual;

@@ -20,11 +20,11 @@ Future<void> showFileTransferDialog(
 }) async {
   final client = FarlinkCoreFfi.activeInstance?.fileTransfers(session.remoteId);
   final String? unavailable;
-  if (!controller.hasLiveCore || !session.isConnected) {
+  if (!session.isConnected) {
     unavailable = '请先连接设备，再打开文件传输。';
   } else if (session.watchOnly || session.viewOnlyLocked) {
     unavailable = '仅观看连接不能传输文件。请使用已授权的控制连接。';
-  } else if (client == null) {
+  } else if (!controller.hasLiveCore || client == null) {
     unavailable = '此窗口需要带文件传输接口的 Flutter 桌面核心。当前核心或移动端未提供该接口。';
   } else {
     unavailable = null;
@@ -187,6 +187,23 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     pane.error = null;
   }
 
+  void _invalidateGrant(String error) {
+    _grantInvalid = true;
+    _operationPending = false;
+    _error = error;
+    _notice = null;
+    _pollTimer?.cancel();
+    for (final pane in [_local, _remote]) {
+      pane.requestId = 0;
+      pane.loading = false;
+      pane.path = pane.parent = '';
+      pane.pathInput.clear();
+      pane.entries = const [];
+      pane.selected.clear();
+      pane.error = null;
+    }
+  }
+
   void _poll() {
     if (!mounted) return;
     try {
@@ -194,6 +211,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       final snapshot = widget.client.poll();
       setState(() {
         _snapshot = snapshot;
+        if (!snapshot.connected ||
+            !snapshot.authorized ||
+            snapshot.generation != previous?.generation) {
+          _invalidateGrant('连接已断开、变为仅观看或授权已失效。请关闭此窗口，重新连接后再授权。');
+          return;
+        }
         for (final event in snapshot.events) {
           if (_local.requestId != 0 && event.id == _local.requestId) {
             _applyListing(_local, event.result);
@@ -211,17 +234,6 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             }
           }
         }
-        if (!snapshot.connected ||
-            !snapshot.authorized ||
-            snapshot.generation != previous?.generation) {
-          _grantInvalid = true;
-          _operationPending = false;
-          _local.loading = _remote.loading = false;
-          _local.selected.clear();
-          _remote.selected.clear();
-          _error = '连接已断开、变为仅观看或授权已失效。请关闭此窗口，重新连接后再授权。';
-          _pollTimer?.cancel();
-        }
       });
       // Host information can arrive just after the window was opened. The
       // existing explicit consent still applies to this same connection only.
@@ -232,23 +244,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         _load(_remote, local: false, path: '');
       }
     } catch (error) {
-      _pollTimer?.cancel();
-      setState(() {
-        _grantInvalid = true;
-        _operationPending = false;
-        _local.loading = _remote.loading = false;
-        _local.selected.clear();
-        _remote.selected.clear();
-        _error = _transferError(error);
-      });
+      setState(() => _invalidateGrant(_transferError(error)));
     }
   }
 
-  void _copy({required bool download}) {
+  void _copy({required bool download, List<_FileEntry>? dragged}) {
     if (!_ready || _operationPending) return;
     final source = download ? _remote : _local;
     final destination = download ? _local : _remote;
-    final selected = source.selected.values.toList();
+    final selected = dragged ?? source.selected.values.toList();
     if (selected.isEmpty || source.loading) return;
     try {
       if (_browserSupported) {
@@ -268,7 +272,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           _notice =
               '已请求${download ? '取回' : '发送'} ${selected.length} 项，等待对方准备接收目录…';
           _error = null;
-          source.selected.clear();
+          if (dragged == null) source.selected.clear();
         });
       } else {
         if (download) return;
@@ -315,10 +319,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       return source.selected.values.every((entry) => !entry.directory);
     }
     final destination = download ? _local : _remote;
-    return !destination.loading &&
-        destination.error == null &&
-        destination.path.isNotEmpty &&
-        destination.path != '@roots';
+    return _validDestination(destination);
+  }
+
+  bool _validDestination(_DirectoryPane pane) =>
+      !pane.loading && pane.error == null && pane.path.isNotEmpty && pane.path != '@roots';
+
+  bool _acceptDrop(bool targetIsLocal, _FileDrag drag) {
+    if (!_ready || !_browserSupported || _operationPending || drag.local == targetIsLocal) return false;
+    final source = drag.local ? _local : _remote;
+    return !source.loading && source.path == drag.from &&
+        _validDestination(targetIsLocal ? _local : _remote);
   }
 
   @override
@@ -385,7 +396,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           children: [
             Text(
               _browserSupported
-                  ? '单击文件选择；文件夹用「打开」进入。选择的当前目录就是接收位置。'
+                  ? '可用按钮或拖到另一栏的当前目录来复制文件。文件夹用「打开」进入。'
                   : '选择本机普通文件，发送到对方配置的接收目录。',
               style: TextStyle(fontSize: 13, color: tokens.textSecondary),
             ),
@@ -497,7 +508,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         ),
       );
     }
-    return Container(
+    final panel = Container(
+      key: ValueKey(local ? 'file-drop-local' : 'file-drop-remote'),
       decoration: BoxDecoration(
         color: tokens.cardBg,
         border: Border.all(color: tokens.border),
@@ -586,12 +598,32 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         ],
       ),
     );
+    return DragTarget<_FileDrag>(
+      onWillAcceptWithDetails: (details) => _acceptDrop(local, details.data),
+      onAcceptWithDetails: (details) {
+        if (_acceptDrop(local, details.data)) {
+          _copy(download: local, dragged: details.data.entries);
+        }
+      },
+      builder: (context, candidates, _) => AnimatedContainer(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 120),
+        foregroundDecoration: candidates.isEmpty
+            ? null
+            : BoxDecoration(
+                border: Border.all(color: tokens.textPrimary, width: 2),
+                borderRadius: BorderRadius.circular(8),
+              ),
+        child: panel,
+      ),
+    );
   }
 
   Widget _entry(_DirectoryPane pane, _FileEntry entry, {required bool local}) {
     final tokens = FarlinkTokens.of(context);
     final selected = pane.selected.containsKey(entry.path);
-    return Row(
+    final row = Row(
       key: ValueKey('${local ? 'local' : 'remote'}:${entry.path}'),
       children: [
         Expanded(
@@ -658,6 +690,28 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             ),
           ),
       ],
+    );
+    if (!_ready || !_browserSupported || entry.link || pane.path == '@roots') {
+      return row;
+    }
+    return Draggable<_FileDrag>(
+      data: _FileDrag(local, pane.path, selected ? pane.selected.values.toList() : [entry]),
+      maxSimultaneousDrags: 1,
+      feedback: Directionality(
+        textDirection: Directionality.of(context),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: tokens.cardBg,
+            border: Border.all(color: tokens.border),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Text(entry.name, style: TextStyle(color: tokens.textPrimary)),
+          ),
+        ),
+      ),
+      child: row,
     );
   }
 
@@ -802,6 +856,7 @@ String _transferError(Object error) {
     'core_unavailable' => '远控核心已关闭，请重新连接。',
     'browser_unsupported' => '对方未提供目录浏览和取回接口。',
     'browser_not_open' => '对方尚未打开并授权本次连接的文件浏览，请让对方打开文件传输。',
+    'host_file_transfer_disabled' => '对方未允许文件互传，或已撤回本次连接的权限。',
     'receive_cancel_unsupported' => '旧版接收任务不支持逐文件取消，请由对方取消或断开连接。',
     'directory_unavailable' => '无法读取目录，请检查路径和当前用户的文件访问权限。',
     'directory_not_writable' => '接收目录无法写入，请选择有写入权限的目录。',
@@ -819,4 +874,11 @@ String _transferError(Object error) {
     'listing_expired' => '目录快照已过期，请刷新。',
     _ => '文件操作失败：${error.code}',
   };
+}
+
+class _FileDrag {
+  const _FileDrag(this.local, this.from, this.entries);
+  final bool local;
+  final String from;
+  final List<_FileEntry> entries;
 }

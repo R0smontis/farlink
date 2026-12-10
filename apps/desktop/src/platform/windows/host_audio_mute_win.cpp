@@ -281,6 +281,11 @@ HostAudioMute::~HostAudioMute() { Restore(); }
 
 bool HostAudioMute::Supported() { return true; }
 
+std::optional<bool> HostAudioMute::ReadDefault() {
+  WindowsMuteBackend backend;
+  return HostMutePolicy::ReadDefault(backend);
+}
+
 bool HostAudioMute::Mute() {
   WindowsMuteBackend backend;
   return policy_.Mute(backend);

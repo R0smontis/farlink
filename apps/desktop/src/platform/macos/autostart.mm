@@ -1,6 +1,7 @@
 #include "platform/autostart_backend.h"
 
 #import <Foundation/Foundation.h>
+#import <ServiceManagement/ServiceManagement.h>
 
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -85,6 +86,34 @@ bool DisableAutostart(const std::string& app_name) {
 bool IsAutostartEnabled(const std::string& app_name) {
   const std::filesystem::path path = AutostartPath(app_name);
   return !path.empty() && std::filesystem::is_regular_file(path);
+}
+
+VisibleLoginItem GetVisibleLoginItem() {
+  if (@available(macOS 13.0, *)) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"cn.farlink.farlinkApp"])
+      return VisibleLoginItem::unsupported;
+    switch (SMAppService.mainAppService.status) {
+      case SMAppServiceStatusNotRegistered: return VisibleLoginItem::absent;
+      case SMAppServiceStatusEnabled: return VisibleLoginItem::enabled;
+      case SMAppServiceStatusRequiresApproval: return VisibleLoginItem::needs_approval;
+      case SMAppServiceStatusNotFound: return VisibleLoginItem::unavailable;
+    }
+  }
+  return VisibleLoginItem::unsupported;
+}
+
+bool SetVisibleLoginItem(bool enabled) {
+  if (@available(macOS 13.0, *)) {
+    const auto state = GetVisibleLoginItem();
+    if (state == VisibleLoginItem::unsupported || state == VisibleLoginItem::unavailable)
+      return false;
+    if (enabled && (state == VisibleLoginItem::enabled || state == VisibleLoginItem::needs_approval))
+      return true;
+    if (!enabled && state == VisibleLoginItem::absent) return true;
+    return enabled ? [SMAppService.mainAppService registerAndReturnError:nullptr]
+                   : [SMAppService.mainAppService unregisterAndReturnError:nullptr];
+  }
+  return false;
 }
 
 }  // namespace crossdesk::platform

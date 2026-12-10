@@ -2,10 +2,13 @@
 #include "farlink_core.h"
 
 #include <SDL3/SDL.h>
+#include <openssl/crypto.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,9 +25,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include "app_access_lock.h"
 #include "common/filesystem_utf8.h"
 #include "config_center.h"
 #include "core_video_bridge.h"
+#include "features/input/keyboard_platform_support.h"
 #include "display_sources_snapshot.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
@@ -38,6 +43,8 @@
 #include "platform/macos/virtual_display/mac_headless_display_options.h"
 #endif
 #include "rd_log.h"
+#include "local_preferences_patch.h"
+#include "host_file_drop.h"
 #include "runtime/gui_runtime.h"
 
 namespace crossdesk {
@@ -118,6 +125,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   int Start() {
     if (started_) return 0;
+    per_session_clipboard_ = true;
     path_manager_ = std::make_unique<PathManager>(platform::kMachineAppName);
     if (!path_manager_) return -1;
 
@@ -129,8 +137,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!path_manager_->CreateDirectories(cache_dir)) return -1;
     cache_path_ = cache_dir.string();
     config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
-    incoming_assistance_allowed_.store(config_center_->IsFlutterRemoteAssistAllowed());
 
+    if (!unattended_host_)
+      app_lock_.Load(path_manager_->GetConfigPath(), AppLock::Clock::now());
     InitializeTrustedDevices(path_manager_->GetConfigPath() / "trusted-devices");
     InitializePairedContacts(path_manager_->GetConfigPath() / "paired-contacts");
     LoadAccountSession();
@@ -158,6 +167,10 @@ class FarlinkCoreEngine : public GuiRuntime {
       sdl_inited_ = true;
     }
 
+#if defined(__APPLE__) || defined(_WIN32)
+    clipboard_.ArmForSessionSharing();
+    clipboard_available_ = true;
+#endif
     devices_.Initialize();
     CreateConnectionPeer();
     modules_inited_ = true;
@@ -173,6 +186,16 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void Shutdown() {
     if (!started_) return;
+    SetIncomingConfirmationUi(false);
+#if defined(_WIN32) || defined(__APPLE__)
+    if (shell_viewport_) {
+      std::lock_guard lock(shell_viewport_->mutex);
+      shell_viewport_->Clear();
+      shell_viewport_->owner = nullptr;
+      shell_viewport_->target.reset();
+    }
+#endif
+    RetireInputTarget();
     started_ = false;
     BeginShutdown();
     while (!ShutdownDrained()) {
@@ -194,16 +217,29 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void Tick(bool lan_visible) {
     if (!started_) return;
-    TickLan(lan_visible);
+    const auto now = AppLock::Clock::now();
+    RefreshAppLock(now);
+    TickLan(lan_visible && !app_lock_.locked());
+    if (!unattended_host_ && local_preferences_.Tick(*config_center_)) BumpVersion();
     HandleRejectedCredentials();
-    TickControllerTrust();
     if (HandleAccountEvents()) {
       BumpVersion();
     }
+    TickControllerTrust();
+    const std::string confirmation_digest =
+        LocalClientLocked() ? std::string{} : IncomingConfirmationSnapshot().dump();
+    if (confirmation_digest != last_incoming_confirmations_json_) {
+      last_incoming_confirmations_json_ = confirmation_digest;
+      BumpVersion();
+    }
+    PollSessionMicrophone();
+    PollHostMuteStatus();
     HandleRecentConnections();
     HandleConnectionStatusChange();
-    HandlePendingRejoins();
-    HandlePendingPresenceProbe();
+    if (!app_lock_.locked()) {
+      HandlePendingRejoins();
+      HandlePendingPresenceProbe();
+    }
     HandlePresenceProbeTimeout();
     HandleDisplayResolutionChanges();
     HandlePrivacy();
@@ -211,8 +247,12 @@ class FarlinkCoreEngine : public GuiRuntime {
     devices_.UpdateInteractions();
     PollPortForward();
     transfers_.Poll();
+    TickSessionClipboard();
     TickPairedContacts();
-    if (!controlled_remote_id_.empty()) keyboard_.SendHeartbeat(false);
+    if (!controlled_remote_id_.empty()) {
+      if (CurrentInputTargetReady()) keyboard_.SendHeartbeat(false);
+      else RetireInputTarget();
+    }
     HandleSessionCleanup();
     std::erase_if(file_transfer_grants_, [](const auto& entry) {
       const auto session = entry.second.session.lock();
@@ -228,6 +268,12 @@ class FarlinkCoreEngine : public GuiRuntime {
         return true;
       });
     }
+    if (proxy_rebuild_deferred_ && !HasActiveSession()) {
+      proxy_rebuild_deferred_ = false;
+      CloseConnectionPeer();
+      signal_rebuild_pending_ = true;
+      BumpVersion();
+    }
     if (signal_rebuild_pending_ && !connection_peer_cleanup_.valid()) {
       signal_rebuild_pending_ = false;
       CreateConnectionPeer();
@@ -235,11 +281,12 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef __APPLE__
     RefreshMacPermissionStatus(false);
 #endif
-    AttachVideoBridgesToSessions();
-    ConfirmDisplaySources();
-    SyncVideoSubscriptions();
+    if (!app_lock_.locked()) {
+      AttachVideoBridgesToSessions();
+      ConfirmDisplaySources();
+      SyncVideoSubscriptions();
+    }
     // Refresh version periodically (10 Hz) while sessions/presence are active
-    const auto now = std::chrono::steady_clock::now();
     if (now - last_bump_ >= std::chrono::milliseconds(200)) {
       last_bump_ = now;
       BumpVersion();
@@ -250,6 +297,48 @@ class FarlinkCoreEngine : public GuiRuntime {
     return state_version_.load(std::memory_order_acquire);
   }
 
+  int AppLockCommand(int action, const char* current, const char* next,
+                     int idle_minutes, int lock_on_start) {
+    using Result = AppLock::Result;
+    if (!started_ || unattended_host_) return static_cast<int>(Result::unavailable);
+    const auto now = AppLock::Clock::now();
+    RefreshAppLock(now);
+    if (action == FARLINK_APP_LOCK_ACTIVITY) {
+      if (app_lock_.locked()) return static_cast<int>(Result::locked);
+      app_lock_.Activity(now);
+      return 0;
+    }
+
+    const bool was_locked = app_lock_.locked();
+    Result result;
+    switch (action) {
+      case FARLINK_APP_LOCK_LOCK:
+        result = app_lock_.Lock(now);
+        break;
+      case FARLINK_APP_LOCK_UNLOCK:
+        result = app_lock_.Unlock(current, now);
+        break;
+      case FARLINK_APP_LOCK_CONFIGURE:
+        if (lock_on_start != 0 && lock_on_start != 1)
+          return static_cast<int>(Result::invalid);
+        result = app_lock_.Configure(current, next, idle_minutes, lock_on_start != 0, now);
+        break;
+      case FARLINK_APP_LOCK_DISABLE:
+        result = app_lock_.Disable(current, now);
+        break;
+      default:
+        return static_cast<int>(Result::invalid);
+    }
+    if (!was_locked && app_lock_.locked()) RetireLocalClientSessions();
+    if (result == Result::ok || result == Result::storage_error) BumpVersion();
+    return static_cast<int>(result);
+  }
+
+  bool LocalClientLocked() {
+    if (app_lock_.enabled() && !app_lock_.locked()) RefreshAppLock(AppLock::Clock::now());
+    return app_lock_.locked();
+  }
+
   void SetVideoCallback(FarlinkVideoFrameCallback cb, void* user_data) {
     std::lock_guard lock(*video_cb_mutex_);
     *video_cb_fn_ = cb;
@@ -258,6 +347,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   int ConnectDevice(const std::string& remote_id, const std::string& password,
                     bool remember_password, bool view_only) {
+    if (LocalClientLocked()) return -3;
     if (remote_id.empty() || !signal_connected_.load()) return -1;
     dismissed_sessions_.erase(remote_id);
     const char* credential = password.c_str();
@@ -283,6 +373,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::string ConnectLanEndpoint(const std::string& address, unsigned port,
                                  const std::string& password, bool remember_password,
                                  const std::string& saved_device_id, bool view_only) {
+    if (LocalClientLocked()) return {};
     if (address.empty() || port == 0 || port > 65535 || !LanAvailable() ||
         (lan_connecting_ && !lan_connecting_->closing)) return {};
     lan_view_only_pending_ = view_only;
@@ -295,7 +386,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   void DisconnectDevice(const std::string& remote_id) {
     cloud_watch_requests_.erase(remote_id);
     CancelPendingConnection(remote_id);
-    if (controlled_remote_id_ == remote_id) controlled_remote_id_.clear();
+    if (controlled_remote_id_ == remote_id) RetireInputTarget();
     if (auto session = FindRemoteSession(remote_id)) {
       CloseRemoteSession(std::move(session));
       dismissed_sessions_.insert(remote_id);
@@ -304,12 +395,14 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int ReconnectSignal() {
+    if (LocalClientLocked()) return -3;
     const int rc = ForceSignalReconnect();
     BumpVersion();
     return rc;
   }
 
   int RenameDevice(const std::string& remote_id, const std::string& alias) {
+    if (LocalClientLocked()) return -3;
     if (!config_center_ || remote_id.empty()) return -1;
     const int rc = config_center_->SetRecentConnectionAlias(remote_id, alias);
     reload_recent_connections_ = true;
@@ -318,6 +411,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int DeleteDevice(const std::string& remote_id) {
+    if (LocalClientLocked()) return -3;
     if (!thumbnail_ || remote_id.empty()) return -1;
     const int rc = thumbnail_->DeleteThumbnail(remote_id);
     NotePairedContactRemoved(remote_id);
@@ -327,6 +421,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int WakeDevice(const std::string& wake_mac) {
+    if (LocalClientLocked()) return -3;
     const auto parsed = lan::ParseMacAddress(wake_mac);
     if (!parsed) return -1;
     std::string err;
@@ -335,46 +430,55 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void AccountLogin(const std::string& u, const std::string& p,
                     const std::string& totp) {
+    if (LocalClientLocked()) return;
     StartAccountLogin(u, p, totp);
     BumpVersion();
   }
 
   void AccountRegister(const std::string& invite, const std::string& u,
                        const std::string& p) {
+    if (LocalClientLocked()) return;
     StartAccountRegister(invite, u, p);
     BumpVersion();
   }
 
   void AccountSync() {
+    if (LocalClientLocked()) return;
     StartAccountSync();
     BumpVersion();
   }
 
   void AccountLogout() {
+    if (LocalClientLocked()) return;
     StartAccountLogout();
     BumpVersion();
   }
 
   void AccountRevokeDevice(const std::string& device_id) {
+    if (LocalClientLocked()) return;
     StartAccountRevokeDevice(device_id);
     BumpVersion();
   }
 
   int RemoveTrusted(const std::string& public_key) {
+    if (LocalClientLocked()) return -3;
     const bool ok = RemoveTrustedDevice(public_key);
     BumpVersion();
     return ok ? 0 : -1;
   }
 
   int SetTrustedOnly(bool enabled) {
+    if (LocalClientLocked()) return -3;
     if (!config_center_) return -1;
     const int rc = config_center_->SetTrustedDevicesOnly(enabled);
+    if (rc == 0) TickControllerTrust();
     BumpVersion();
     return rc;
   }
 
   int SessionSetQuality(const std::string& remote_id, int quality_preset,
                         int target_fps, int bitrate_cap_bps, int true_color) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if ((quality_preset >= kVideoQualityPresetCount) ||
@@ -413,6 +517,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSelectDisplay(const std::string& remote_id, int display_index) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!InteractiveSessionReady(session) || display_index < 0) return -1;
     std::string key;
@@ -426,7 +531,10 @@ class FarlinkCoreEngine : public GuiRuntime {
       else if (std::any_of(displays.begin(), displays.end(), [](const auto& d) { return d.source_selectable; }))
         return -2; // Do not issue an unbound switch for a hole in a modern topology.
     }
-    if (!key.empty()) return RequestDisplaySource(*session, display_index, key) ? -1 : 0;
+    if (!key.empty()) {
+      std::unique_lock lock(session->display_resolution_mutex_);
+      return RequestDisplaySource(*session, display_index, key, std::move(lock)) ? -1 : 0;
+    }
     RemoteAction action{};
     action.type = ControlType::display_id;
     action.d = display_index;
@@ -440,21 +548,21 @@ class FarlinkCoreEngine : public GuiRuntime {
     return 0;
   }
 
-  const char* RequestDisplaySource(RemoteSession& s, int slot, const std::string& key) {
+  const char* RequestDisplaySource(RemoteSession& s, int slot, const std::string& key,
+                                   std::unique_lock<std::mutex> lock) {
     RemoteAction action{};
     action.type = ControlType::select_display_source;
     auto& request = action.resolution_change;
     request.display_id = slot;
     request.display_key = key;
-    {
-      std::lock_guard lock(s.display_resolution_mutex_);
-      request.request_id = s.display_resolution_.BeginSource(slot, key, DisplayResolutionState::Clock::now());
-      if (!request.request_id) return "display_unavailable";
-    }
+    auto& state = s.display_resolution_;
+    if (state.selecting || state.pending || state.virtual_request) return "display_busy";
+    request.request_id = state.BeginSource(slot, key, DisplayResolutionState::Clock::now());
+    if (!request.request_id) return "display_unavailable";
+    lock.unlock();
     // Install the pending identity before the send: a local peer can reply immediately.
     if (SendSessionAction(s, action) != 0) {
-      std::lock_guard lock(s.display_resolution_mutex_);
-      auto& state = s.display_resolution_;
+      lock.lock();
       if (state.selecting && state.selecting->id == request.request_id) {
         state.selecting.reset();
         state.source_error = "send_failed";
@@ -481,9 +589,16 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetWatchOnly(const std::string& remote_id, bool watch_only) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if (session->view_only_locked_.load(std::memory_order_relaxed)) return -2;
+    if (watch_only && controlled_remote_id_ == remote_id) RetireInputTarget();
+    if (watch_only) {
+      StopSessionMicrophone(*session, true);
+      session->clipboard_requested_ = false;
+      SetClipboardFocus(session, false);
+    }
     session->watch_only_.store(watch_only, std::memory_order_relaxed);
     session->enable_mouse_control_ = !watch_only;
     session->control_mouse_ = !watch_only;
@@ -494,6 +609,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetCursorMode(const std::string& remote_id, int cursor_mode) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session || cursor_mode < 0 || cursor_mode > 2 ||
         !session->supports_cursor_modes_ || session->watch_only_ || session->view_only_locked_) return -1;
@@ -508,6 +624,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetGameMouse(const std::string& remote_id, bool enabled) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if (enabled && !session->supports_relative_mouse_.load()) return -2;
@@ -518,6 +635,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetAudioMuted(const std::string& remote_id, bool muted) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if (muted) {
@@ -533,6 +651,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetVolume(const std::string& remote_id, int percent) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session || percent < 0 || percent > 100) return -1;
     {
@@ -546,21 +665,24 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int SessionSetHostMute(const std::string& remote_id, bool muted) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
-    if (!session || !session->host_mute_supported_.load() || session->watch_only_.load() ||
-        session->view_only_locked_.load()) return -1;
+    if (!InteractiveSessionReady(session) || !session->host_mute_supported_.load()) return -1;
     RemoteAction action{};
     action.type = ControlType::host_mute;
     action.a = muted;
     if (SendSessionAction(*session, action) != 0) return -1;
     session->host_mute_requested_.store(muted, std::memory_order_relaxed);
+    if (!session->device_preference_key_.empty())
+      config_center_->SetHostMuteEnabled(session->device_preference_key_, muted);
     BumpVersion();
     return 0;
   }
 
   int SessionSetPrivacy(const std::string& remote_id, bool enabled) {
+    if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
-    if (!session || session->watch_only_ || session->view_only_locked_) return -1;
+    if (!InteractiveSessionReady(session)) return -1;
     {
       std::lock_guard lock(session->privacy_status_mutex_);
       if (!session->privacy_desktop_available_ || !session->privacy_status_.supported) return -1;
@@ -584,13 +706,125 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!command.is_object() || !command.contains("op") || !command["op"].is_string())
       return reply(false, "invalid_request");
     const auto& op = command["op"].get_ref<const std::string&>();
+    if (LocalClientLocked() && op != "disconnect_incoming" &&
+        !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
+      return reply(false, "app_locked");
+    if (op == "incoming_confirmation_ui") {
+      const auto enabled = command.find("enabled");
+      if (enabled == command.end() || !enabled->is_boolean()) return reply(false, "invalid_request");
+      SetIncomingConfirmationUi(enabled->get<bool>());
+      BumpVersion();
+      return reply(true);
+    }
+    if (op == "decide_incoming_request") {
+      const auto ticket = command.find("ticket");
+      const auto allow = command.find("allow");
+      if (ticket == command.end() || !ticket->is_number_unsigned() || allow == command.end() ||
+          !allow->is_boolean()) return reply(false, "invalid_request");
+      if (!DecideIncomingConfirmation(remote_id, ticket->get<uint64_t>(), allow->get<bool>()))
+        return reply(false, "session_replaced");
+      BumpVersion();
+      return reply(true);
+    }
     const auto integer = [&](const char* key, int max) {
       const auto value = command.find(key);
       if (value == command.end() || !value->is_number_integer() || *value < 1 || *value > max)
         return 0;
       return value->get<int>();
     };
+    if (op == "incoming_clipboard") {
+      const auto ticket = command.find("ticket"), enabled = command.find("enabled");
+      if (!clipboard_available_ || ticket == command.end() || !ticket->is_number_unsigned() ||
+          enabled == command.end() || !enabled->is_boolean()) return reply(false, "invalid_request");
+      {
+        std::unique_lock lock(connection_status_mutex_);
+        if (!incoming_sessions_.SetClipboard(remote_id, ticket->get<uint64_t>(), enabled->get<bool>()))
+          return reply(false, "session_replaced");
+      }
+      clipboard_.ResetHostedFileGrant(remote_id);
+      clipboard_baseline_ = Clipboard::ChangeCount();
+      BumpVersion();
+      return reply(true);
+    }
+    if (op == "disconnect_incoming") {
+      const auto ticket = command.find("ticket");
+      if (ticket == command.end() || !ticket->is_number_unsigned()) return reply(false, "invalid_request");
+      if (!DisconnectIncomingSession(remote_id, ticket->get<uint64_t>())) return reply(false, "session_replaced");
+      BumpVersion();
+      return reply(true);
+    }
     auto session = FindRemoteSession(remote_id);
+    if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr" || op == "turn_once") {
+      if (!session) return reply(false, "session_not_connected");
+      const auto binding = command.find("media_binding");
+      if (binding == command.end() || *binding != session->media_binding_.load())
+        return reply(false, "session_replaced");
+    }
+    if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr") {
+      const auto enabled = command.find("enabled");
+      if (enabled == command.end() || !enabled->is_boolean())
+        return reply(false, "invalid_request");
+      if (op == "set_hdr") return reply(false, "hdr_output_unavailable");
+      const bool on = enabled->get<bool>();
+      if (op == "set_microphone") {
+        if (on) {
+          if (const auto* error = MicrophoneBlock(*session)) return reply(false, error);
+          if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+        }
+        if (const auto* error = SetSessionMicrophone(session, on)) return reply(false, error);
+        BumpVersion();
+        return reply(true);
+      }
+      return ReconnectSessionMedia(session, on, std::nullopt);
+    }
+    if (op == "turn_once") {
+      const auto transport = command.find("transport");
+      if (transport != command.end() && *transport == "default") {
+        if (!session->turn_once_) return reply(false, "relay_not_requested");
+        return ReconnectSessionMedia(session, std::nullopt, std::nullopt);
+      }
+      if (transport == command.end() || (*transport != "udp" && *transport != "tcp"))
+        return reply(false, "invalid_request");
+      return ReconnectSessionMedia(session, std::nullopt, *transport == "tcp"
+          ? MiniRtcTurnMode::MiniRtcTurnForceTcp : MiniRtcTurnMode::MiniRtcTurnForceUdp);
+    }
+    if (op == "set_bitrate") {
+      const auto bps = command.find("bps"), custom = command.find("custom");
+      if (bps == command.end() || !bps->is_number_integer() || *bps < 0 ||
+          *bps > BitrateCapPreset::kWireMaxBps || custom == command.end() || !custom->is_boolean())
+        return reply(false, "invalid_request");
+      const int value = bps->get<int>();
+      const bool is_custom = custom->get<bool>();
+      if (!BitrateCapPreset::ValidBps(value) || (is_custom && !value)) return reply(false, "invalid_request");
+      if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
+        return reply(false, "session_not_connected");
+      if (!session->device_preference_key_.empty() &&
+          config_center_->SetSessionBitrate(session->device_preference_key_, value, is_custom) != 0)
+        return reply(false, "save_failed");
+      session->video_bitrate_cap_bps_.store(value);
+      session->custom_bitrate_enabled_.store(is_custom);
+      if (is_custom) session->custom_bitrate_mbps_.store(value / 1'000'000);
+      session->preview_needs_sync_.store(true);
+      BumpVersion();
+      return reply(true);
+    }
+    if (op == "viewport_focus" || op == "share_clipboard") {
+      const auto enabled = command.find("enabled");
+      if (!session || enabled == command.end() || !enabled->is_boolean())
+        return reply(false, "unsupported");
+      const bool on = enabled->get<bool>();
+      if (on && !InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+      if (op == "viewport_focus") {
+        if (!on && foreground_input_target_.lock() == session) RetireInputTarget();
+        if (clipboard_available_) SetClipboardFocus(session, on);
+      } else {
+        if (!clipboard_available_) return reply(false, "unsupported");
+        session->clipboard_requested_ = on;
+        SetClipboardAllowed(*session, on && clipboard_focus_.lock() == session);
+        BumpVersion();
+      }
+      return reply(true);
+    }
     if (op == "display_sources") {
       if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
         return reply(false, "session_not_connected");
@@ -599,6 +833,39 @@ class FarlinkCoreEngine : public GuiRuntime {
       return result.dump();
     }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "create_virtual_display" || op == "release_virtual_display") {
+      const bool create = op == "create_virtual_display";
+      RemoteAction action{};
+      action.type = ControlType::session_virtual_display;
+      auto& v = action.virtual_display;
+      auto& state = session->display_resolution_;
+      {
+        std::lock_guard lock(session->display_resolution_mutex_);
+        const auto now = DisplayResolutionState::Clock::now();
+        state.ExpireVirtual(now);
+        if (!command.contains("display_binding") || command["display_binding"] != state.binding)
+          return reply(false, "display_replaced");
+        if (state.virtual_request || state.selecting || state.pending) return reply(false, "display_busy");
+        if (create ? !state.virtual_supported || !state.virtual_key.empty()
+                   : state.virtual_key.empty() || !command.contains("display_key") ||
+                     command["display_key"] != state.virtual_key)
+          return reply(false, "virtual_unavailable");
+        v = {DisplayResolutionState::NextRequestId(), create, false, state.virtual_key};
+        state.virtual_request = DisplayResolutionState::VirtualRequest{v.request_id, create, now, v.display_key};
+        state.virtual_error = "";
+      }
+      if (SendSessionAction(*session, action) != 0) {
+        std::lock_guard lock(session->display_resolution_mutex_);
+        if (state.virtual_request && state.virtual_request->id == v.request_id) {
+          state.virtual_request.reset();
+          state.virtual_error = "send_failed";
+        }
+        BumpVersion();
+        return reply(false, "send_failed");
+      }
+      BumpVersion();
+      return Json{{"ok", true}, {"request_id", v.request_id}}.dump();
+    }
     if (op == "select_display_source") {
       const auto id = command.find("display_id"), key = command.find("display_key");
       if (id == command.end() || !id->is_number_integer() || *id < 0 ||
@@ -606,7 +873,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         return reply(false, "invalid_display_source");
       const auto slot = id->get<int>();
       const auto& identity = key->get_ref<const std::string&>();
-      if (const auto* error = RequestDisplaySource(*session, slot, identity)) return reply(false, error);
+      std::unique_lock lock(session->display_resolution_mutex_);
+      const auto& state = session->display_resolution_;
+      if (!command.contains("display_binding") || command["display_binding"] != state.binding ||
+          !command.contains("display_revision") || command["display_revision"] != state.revision)
+        return reply(false, "display_replaced");
+      if (const auto* error = RequestDisplaySource(*session, slot, identity, std::move(lock)))
+        return reply(false, error);
       return Json{{"ok", true}, {"requested_display", slot}}.dump();
     }
     if (op == "ports") {
@@ -629,7 +902,12 @@ class FarlinkCoreEngine : public GuiRuntime {
       std::string error;
       return reply(AddPortForwardRule(remote_id, local, remote, true, &error), error);
     }
-    if (op == "lock_windows") {
+    if (op == "lock_windows" || op == "lock_windows_bound") {
+      if (op == "lock_windows_bound") {
+        std::lock_guard lock(session->display_resolution_mutex_);
+        if (!command.contains("display_binding") || command["display_binding"] != session->display_resolution_.binding)
+          return reply(false, "session_replaced");
+      }
       if (session->remote_platform_atomic_.load() != HostPlatform::Windows)
         return reply(false, "unsupported");
       RemoteAction action{};
@@ -637,40 +915,339 @@ class FarlinkCoreEngine : public GuiRuntime {
       action.c.flag = ServiceCommandFlag::lock_workstation;
       return SendSessionAction(*session, action) == 0 ? reply(true) : reply(false, "send_failed");
     }
-    if (op != "display_modes" && op != "set_display_mode")
+    const bool sync_follow = op == "sync_display_mode";
+    const bool follow = op == "follow_display_mode" || sync_follow;
+    const bool scale = op == "set_display_scale";
+    const bool restore = op == "follow_host_mode";
+    const bool stop_following = op == "stop_display_follow";
+    if (op != "display_modes" && op != "set_display_mode" && !follow && !scale && !restore && !stop_following)
       return reply(false, "unsupported");
     RemoteAction action{};
-    action.type = ControlType::display_resolution;
+    action.type = restore ? ControlType::restore_display_resolution :
+        scale ? ControlType::display_scale : ControlType::display_resolution;
     {
       std::lock_guard lock(session->display_resolution_mutex_);
       auto& resolution = session->display_resolution_;
       resolution.Expire(SDL_GetTicks());
+      resolution.ExpireVirtual(DisplayResolutionState::Clock::now());
+      const bool bound = command.contains("display_binding") && command["display_binding"] == resolution.binding &&
+          command.contains("display_revision") && command["display_revision"] == resolution.revision &&
+          command.contains("display_id") && command["display_id"].is_number_integer() &&
+          command["display_id"] >= 0 && command["display_id"] < kMaxResolutionDisplays &&
+          command.contains("display_key") && command["display_key"].is_string();
+      const bool legacy_read = op == "display_modes" && !command.contains("display_id") &&
+          !command.contains("display_binding") && !command.contains("display_key") &&
+          !command.contains("display_revision");
+      if (!bound && !legacy_read) return reply(false, "display_replaced");
+      const int display_id = bound ? command["display_id"].get<int>() : session->selected_display_;
       const auto display = std::find_if(resolution.displays.begin(), resolution.displays.end(),
-          [&](const auto& current) { return current.display_id == session->selected_display_; });
-      if (display == resolution.displays.end()) return reply(false, "display_unavailable");
+          [&](const auto& current) { return current.display_id == display_id; });
+      if (display == resolution.displays.end() || (bound && command["display_key"] != display->display_key))
+        return reply(false, "display_unavailable");
+      const bool following = resolution.follow && resolution.follow->display_id == display->display_id &&
+                             resolution.follow->display_key == display->display_key;
+      const auto received_this_screen = [&] {
+        const auto decoded = session->received_video_stats_.Get();
+        return decoded.display_index == size_t(display->display_id) &&
+               decoded.decoded_at >= resolution.topology_changed_at;
+      };
       if (op == "display_modes") {
         Json modes = Json::array();
         for (const auto& mode : display->modes) modes.push_back({mode.width, mode.height});
+        const auto restored = resolution.restored_modes.find(display_id);
+        const bool failed = resolution.failed && resolution.requested.display_id == display->display_id &&
+                            resolution.requested.display_key == display->display_key;
         return Json{{"ok", true}, {"modes", std::move(modes)},
+            {"can_follow", !display->modes.empty() && received_this_screen()},
             {"current", {display->current.width, display->current.height}},
-            {"pending", resolution.pending}, {"failed", resolution.failed}}.dump();
+            {"display_binding", resolution.binding},
+            {"display_revision", resolution.revision},
+            {"display_id", display->display_id}, {"display_key", display->display_key},
+            {"scale_percent", display->scale_percent}, {"scales", display->scales},
+            {"following", following},
+            {"follow_local_size", following ? Json::array({resolution.follow_local_size.width,
+                                      resolution.follow_local_size.height}) : Json{}},
+            {"follow_error", failed ? resolution.follow_error : ""},
+            {"can_restore", resolution.mode_restore_supported},
+            {"following_host", restored != resolution.restored_modes.end()},
+            {"pending", resolution.pending || resolution.selecting.has_value() || resolution.virtual_request.has_value()},
+            {"failed", failed},
+            {"failed_scale", resolution.requested.scale_percent != 0},
+            {"failed_restore", resolution.requested.restore}}.dump();
       }
-      const DisplayResolution target{integer("width", 32768), integer("height", 32768)};
-      const DisplayResolutionChange change{display->display_id, display->display_key, target};
-      if (resolution.pending) return reply(false, "display_busy");
-      if (!SupportsDisplayResolution(*display, change)) return reply(false, "invalid_display_mode");
-      if (display->current == target) return reply(true);
+      if (resolution.selecting || resolution.virtual_request || resolution.pending)
+        return reply(false, "display_busy");
+      if (stop_following) {
+        if (!following) return reply(false, "display_replaced");
+        resolution.StopFollowing();
+        BumpVersion();
+        return reply(true);
+      }
+      if (restore && !resolution.mode_restore_supported) return reply(false, "unsupported");
+      if (follow && (!received_this_screen() || (sync_follow && !following)))
+        return reply(false, "display_replaced");
+      DisplayResolution target = scale || restore ? display->current :
+          DisplayResolution{integer("width", 32768), integer("height", 32768)};
+      DisplayResolution local;
+      std::optional<DisplayResolution> pixels;
+      if (follow) {
+        local = {integer("local_width", 32768), integer("local_height", 32768)};
+        if (!ValidDisplayResolution(local)) return reply(false, "invalid_request");
+        const auto match = ClosestDisplayMode(*display, local);
+        if (!match) {
+          if (sync_follow) {
+            resolution.StopFollowing();
+            BumpVersion();
+          }
+          return reply(false, "no_matching_display_mode");
+        }
+        target = display->modes[*match];
+        pixels = DisplayModePixels(*display, *match);
+      }
+      DisplayResolutionChange change{display->display_id, display->display_key, target};
+      change.restore = restore;
+      if (scale && !(change.scale_percent = integer("scale_percent", 500)))
+        return reply(false, "invalid_display_scale");
+      if (!restore && !SupportsDisplayResolution(*display, change))
+        return reply(false, scale ? "invalid_display_scale" : "invalid_display_mode");
+      if (follow) {
+        resolution.follow_error = "";
+        resolution.follow = change;
+        resolution.follow_local_size = local;
+        resolution.restored_modes.erase(display_id);
+      } else if (!scale && following) {
+        resolution.StopFollowing();
+      }
+      if (!scale && !follow) resolution.follow_error = "";
+      if (!restore && DisplayChangeApplied(*display, change)) {
+        resolution.failed = false;
+        BumpVersion();
+        return reply(true);
+      }
       if (!resolution.Begin(change, SDL_GetTicks())) return reply(false, "invalid_display_mode");
+      if (follow) {
+        resolution.remember_requested = false;
+        resolution.requested_follow_pixels = pixels;
+      }
       action.resolution_change = resolution.requested;
     }
-    if (SendSessionAction(*session, action) == 0) return reply(true);
+    if (SendSessionAction(*session, action) == 0) {
+      BumpVersion();
+      return reply(true);
+    }
     std::lock_guard lock(session->display_resolution_mutex_);
     auto& state = session->display_resolution_;
-    if (state.requested.request_id == action.resolution_change.request_id) {
-      state.pending = false;
-      state.failed = true;
+    if (state.pending && state.requested.request_id == action.resolution_change.request_id) {
+      state.FailMode("");
     }
+    BumpVersion();
     return reply(false, "send_failed");
+  }
+
+#if defined(_WIN32) || defined(__APPLE__)
+  struct ShellViewport {
+    struct Rect {
+      double x, y, width, height;
+      bool Contains(float px, float py) const {
+        return px >= x && py >= y && px < x + width && py < y + height;
+      }
+    };
+    explicit ShellViewport(FarlinkCoreEngine* engine) : owner(engine) {}
+    std::shared_ptr<RemoteSession> Session() const {
+      const auto current = session.lock();
+      return owner && owner->InteractiveSessionReady(current) &&
+          owner->FindRemoteSession(current->remote_id_) == current &&
+          current->selected_display_ == display &&
+          owner->transfers_.ShellDragSupported(current->remote_id_) ? current : nullptr;
+    }
+    void CancelExport() {
+      ++gesture_generation;
+      if (target) target->CancelExport();
+      if (const auto current = session.lock(); current && gesture)
+        owner->transfers_.FinishShellDrag(current->remote_id_, gesture, {}, false);
+      gesture = 0;
+    }
+    void Clear() {
+      CancelExport();
+      session.reset();
+      if (host) {
+        owner->host_file_drop_.Bind(0);
+        host = false;
+        target.reset();
+        owner->BumpVersion();
+      }
+    }
+    // Native import and export callbacks run on the platform window thread.
+    // Shutdown invalidates ownership before destroying the window target.
+    std::recursive_mutex mutex;
+    FarlinkCoreEngine* owner;
+    std::unique_ptr<shell_drag::DropTarget> target;
+    void* view = nullptr;
+    std::weak_ptr<RemoteSession> session;
+    Rect picture{}, visible{};
+    int display = -1;
+    uint64_t token = 0, gesture_generation = 0;
+    uint32_t gesture = 0;
+    bool host = false;
+  };
+#endif
+
+  int ShellDragView(void* view, const char* command) {
+#if defined(_WIN32) || defined(__APPLE__)
+    using Json = nlohmann::json;
+    if (!started_ || !view || !command) return -1;
+    const auto request = Json::parse(command, nullptr, false);
+    if (!request.is_object() || !request.contains("token") ||
+        !request.at("token").is_number_unsigned()) return -2;
+    const auto op = request.value("op", Json{});
+    // Expiring the app lock clears the viewport under its mutex.
+    if (op != "clear" && LocalClientLocked()) return -1;
+    const auto token = request.at("token").get<uint64_t>();
+    if (!token) return -2;
+    if (!shell_viewport_) shell_viewport_ = std::make_shared<ShellViewport>(this);
+    const auto state = shell_viewport_;
+    const std::weak_ptr<ShellViewport> weak = state;
+    std::lock_guard lock(state->mutex);
+    if (token < state->token) return -1;
+    if (op == "clear") {
+      state->token = token;
+      state->Clear();
+      return 0;
+    }
+    if (op == "host_drop_target") {
+      if (!CanSetHostFileTransfer() || !config_center_->HostFileTransferAllowed() ||
+          !config_center_->GetFrontendPreferences().drag_drop_prompt) return -1;
+      if (state->host && token == state->token && state->view == view) {
+        host_file_drop_.Bind(token);
+        return 0;
+      }
+      state->Clear();
+      state->target.reset();
+      state->token = token;
+      state->view = view;
+      host_file_drop_.Bind(token);
+      state->target = shell_drag::InstallDropTarget(view, {
+          [weak, token](float, float) {
+            const auto state = weak.lock();
+            if (!state) return false;
+            std::lock_guard lock(state->mutex);
+            return state->owner && state->host && state->owner->host_file_drop_.Accepts(token);
+          }, [weak, token](std::vector<std::string> paths, float, float, shell_drag::Operation operation) {
+            const auto state = weak.lock();
+            if (!state || operation != shell_drag::Operation::Copy) return;
+            std::lock_guard lock(state->mutex);
+            if (!state->owner || !state->host) return;
+            auto& owner = *state->owner;
+            std::shared_lock admission(owner.connection_status_mutex_);
+            if (owner.config_center_->HostFileTransferAllowed() &&
+                owner.host_file_drop_.Offer(token, std::move(paths), owner.incoming_sessions_.LastIssuedTicket()))
+              owner.BumpVersion();
+          }, true, [] { return false; }, false});
+      state->host = static_cast<bool>(state->target);
+      if (!state->host) host_file_drop_.Bind(0);
+      return state->host ? 0 : -1;
+    }
+    if (op == "dismiss_host_drop") {
+      const auto id = request.find("id");
+      if (!state->host || id == request.end() || !id->is_number_unsigned()) return -2;
+      host_file_drop_.Take(token, id->get<uint64_t>());
+      BumpVersion();
+      return 0;
+    }
+    if (op == "viewport") {
+      const auto rect = [&](const char* key) -> std::optional<ShellViewport::Rect> {
+        const auto value = request.find(key);
+        if (value == request.end() || !value->is_array() || value->size() != 4 ||
+            !std::all_of(value->begin(), value->end(), [](const auto& n) { return n.is_number(); }))
+          return {};
+        ShellViewport::Rect result{(*value)[0].get<double>(), (*value)[1].get<double>(),
+                                   (*value)[2].get<double>(), (*value)[3].get<double>()};
+        if (!std::isfinite(result.x) || !std::isfinite(result.y) ||
+            !std::isfinite(result.width) || !std::isfinite(result.height) ||
+            result.width <= 0 || result.height <= 0) return {};
+        return result;
+      };
+      const auto picture = rect("picture"), visible = rect("visible");
+      if (!picture || !visible || !request.value("remote", Json{}).is_string()) return -2;
+      const auto current = FindRemoteSession(request.at("remote").get_ref<const std::string&>());
+      if (!InteractiveSessionReady(current) || !transfers_.ShellDragSupported(current->remote_id_)) return -1;
+      const int display = current->selected_display_;
+      if (state->token != token || state->view != view || state->session.lock() != current ||
+          state->display != display) state->Clear();
+      if (!state->target || state->view != view) {
+        state->target.reset();
+        state->view = view;
+        state->target = shell_drag::InstallDropTarget(view, {
+            [weak](float x, float y) {
+              const auto state = weak.lock();
+              if (!state) return false;
+              std::lock_guard lock(state->mutex);
+              return state->visible.Contains(x, y) && state->picture.Contains(x, y) && state->Session();
+            }, [weak](std::vector<std::string> paths, float x, float y, shell_drag::Operation op) {
+              const auto state = weak.lock();
+              if (!state) return;
+              std::lock_guard lock(state->mutex);
+              if (op == shell_drag::Operation::Cancel || !state->visible.Contains(x, y) ||
+                  !state->picture.Contains(x, y)) return;
+              if (const auto session = state->Session()) {
+                const auto& rect = state->picture;
+                state->owner->transfers_.DropLocalFiles(session->remote_id_, paths, state->display,
+                    (x - rect.x) / rect.width, (y - rect.y) / rect.height,
+                    op == shell_drag::Operation::Move);
+              }
+            }, true, [weak] {
+              const auto state = weak.lock();
+              if (!state) return false;
+              std::lock_guard lock(state->mutex);
+              return !!state->Session();
+            }});
+        if (!state->target) return -1;
+      }
+      state->token = token;
+      state->picture = *picture;
+      state->visible = *visible;
+      state->display = display;
+      state->session = current;
+      return 0;
+    }
+    if (state->token != token || !state->target) return -1;
+    if (op == "cancel") {
+      state->CancelExport();
+      return 0;
+    }
+    if (op != "arm" || !request.value("x", Json{}).is_number() ||
+        !request.value("y", Json{}).is_number() ||
+        !request.value("secondary", Json{}).is_boolean()) return -2;
+    const float x = request.at("x").get<float>(), y = request.at("y").get<float>();
+    const bool secondary = request.at("secondary").get<bool>();
+    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1) || !state->Session()) return -1;
+    state->CancelExport();
+    const auto generation = state->gesture_generation;
+    state->target->ArmExport(secondary, [weak, generation, x, y, secondary] {
+      const auto state = weak.lock();
+      if (!state) return;
+      std::lock_guard lock(state->mutex);
+      if (state->gesture_generation != generation) return;
+      if (const auto session = state->Session())
+        state->gesture = state->owner->transfers_.BeginShellDrag(session->remote_id_,
+            state->display, x, y, secondary);
+    }, [weak, generation, secondary](std::string destination, shell_drag::Operation op) {
+      const auto state = weak.lock();
+      if (!state) return;
+      std::lock_guard lock(state->mutex);
+      if (state->gesture_generation != generation || !state->gesture) return;
+      const auto gesture = std::exchange(state->gesture, 0);
+      if (const auto session = state->session.lock()) {
+        const bool accepted = state->Session() &&
+            (op == shell_drag::Operation::Copy || op == shell_drag::Operation::Move);
+        state->owner->transfers_.FinishShellDrag(session->remote_id_, gesture,
+            accepted ? destination : std::string{}, accepted && secondary && op == shell_drag::Operation::Move);
+      }
+    });
+    return 0;
+#else
+    return -1;
+#endif
   }
 
   std::string FileTransferCommand(const std::string& remote_id,
@@ -679,12 +1256,54 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto failure = [](const char* error) {
       return Json{{"ok", false}, {"error", error}}.dump();
     };
+    if (LocalClientLocked()) return failure("app_locked");
     if (command_json.size() > 65536) return failure("invalid_request");
-    const auto command = Json::parse(command_json, nullptr, false);
+    auto command = Json::parse(command_json, nullptr, false);
     if (!command.is_object() || !command.contains("op") ||
         !command["op"].is_string()) return failure("invalid_request");
     const auto op = command["op"].get<std::string>();
     const auto session = FindRemoteSession(remote_id);
+    if (op == "host_send" || op == "host_drop_send") {
+      const auto ticket = command.find("ticket");
+      if (ticket == command.end() || !ticket->is_number_unsigned() || !ticket->get<uint64_t>())
+        return failure("invalid_request");
+      const auto authorized_ticket = CanSetHostFileTransfer() && !session
+          ? HostFileTransferTicket(remote_id) : 0;
+      if (!authorized_ticket) return failure("host_file_transfer_disabled");
+      if (authorized_ticket != ticket->get<uint64_t>()) return failure("session_not_allowed");
+#if defined(_WIN32) || defined(__APPLE__)
+      if (op == "host_drop_send") {
+        const auto id = command.find("id"), token = command.find("token");
+        if (id == command.end() || !id->is_number_unsigned() || token == command.end() ||
+            !token->is_number_unsigned() || !config_center_->GetFrontendPreferences().drag_drop_prompt)
+          return failure("drop_expired");
+        auto offered = host_file_drop_.Take(token->get<uint64_t>(), id->get<uint64_t>(), authorized_ticket);
+        if (offered.empty()) return failure("drop_expired");
+        command["paths"] = std::move(offered);
+        BumpVersion();
+      }
+#else
+      if (op == "host_drop_send") return failure("drop_expired");
+#endif
+      const auto paths = command.find("paths");
+      if (paths == command.end() || !paths->is_array() || paths->empty() || paths->size() > 256)
+        return failure("invalid_request");
+      for (const auto& path : *paths) {
+        if (!path.is_string()) return failure("invalid_request");
+        const auto& value = path.get_ref<const std::string&>();
+        if (value.empty() || value.size() > 4096 || value.find('\0') != std::string::npos)
+          return failure("invalid_request");
+        std::error_code error;
+        const auto local = PathFromUtf8(value);
+        if (!local.is_absolute() || !std::filesystem::is_regular_file(std::filesystem::symlink_status(local, error)))
+          return failure("file_unreadable");
+      }
+      for (const auto& path : *paths)
+        if (!transfers_.ProcessSelectedFile(path.get_ref<const std::string&>(), {}, file_label_,
+                                            remote_id, 0, authorized_ticket))
+          return failure("session_not_allowed");
+      return Json{{"ok", true}}.dump();
+    }
     if (op == "poll") {
       const bool authorized = FileTransferGranted(remote_id, session);
       Json result{{"ok", true}, {"connected", InteractiveSessionReady(session)},
@@ -792,7 +1411,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   void SendMouse(const std::string& remote_id, int action_flag,
                  float norm_x, float norm_y, float dx, float dy,
                  float wheel_y) {
-    controlled_remote_id_ = remote_id;
+    if (!PrepareInputTarget(remote_id)) return;
     RemoteAction action{};
     action.type = ControlType::mouse;
     action.m.flag = static_cast<MouseFlag>(action_flag);
@@ -807,11 +1426,14 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   void SendKey(const std::string& remote_id, int key_code, bool is_down) {
-    controlled_remote_id_ = remote_id;
+    if (key_code <= 0 || key_code > 0xfe) return;
+    if (is_down ? !PrepareInputTarget(remote_id)
+                : controlled_remote_id_ != remote_id || !CurrentInputTargetReady()) return;
     keyboard_.SendKeyCommand(key_code, is_down);
   }
 
   void OpenPermissionSettings(int kind) {
+    if (LocalClientLocked()) return;
 #ifdef __APPLE__
     if (kind == 0) {
       OpenScreenRecordingPreferences();
@@ -856,7 +1478,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     {
       std::lock_guard lock(account_state_mutex_);
-      if (account_session_ || account_totp_required_ || !pending_account_events_.empty()) return false;
+      if (account_session_ || account_totp_required_) return false;
     }
     // Even an unreadable/older session file must not be silently carried across.
     std::error_code ec;
@@ -888,12 +1510,95 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int UpdateSettingsJson(const std::string& patch_str) {
+    if (LocalClientLocked()) return -3;
     if (!config_center_) return -1;
     auto j = nlohmann::json::parse(patch_str, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return -2;
+    if (const auto setting = j.find("allow_microphone_playback"); setting != j.end()) {
+      if (j.size() != 1 || !setting->is_boolean()) return -2;
+      if (!started_ || unattended_host_ || managed_host_frontend_) return -1;
+      const bool enable = setting->get<bool>();
+      if (enable && (!IncomingAssistanceAllowed() || MicrophonePlaybackUnavailable())) return -1;
+      SetMicrophonePlaybackAllowed(enable);
+      BumpVersion();
+      return 0;
+    }
+    if (const auto setting = j.find("host_true_color_444"); setting != j.end()) {
+      if (j.size() != 1 || !setting->is_boolean()) return -2;
+      if (!started_ || unattended_host_ || managed_host_frontend_ || HasActiveSession()) return -1;
+      const bool enable = setting->get<bool>();
+      if (enable && HostTrueColorUnavailable()) return -1;
+      if (config_center_->SetVideoTrueColor444(enable) != 0) return -1;
+      devices_.SetTrueColorEnabled(enable);
+      if (peer_) {
+        CloseConnectionPeer();
+        signal_rebuild_pending_ = true;
+      }
+      BumpVersion();
+      return 0;
+    }
+    const auto old_proxy = j.contains("network_proxy") ? std::optional(config_center_->GetNetworkProxy()) : std::nullopt;
+    if (auto rc = core_detail::UpdateLocalPreferences(j, *config_center_, local_preferences_,
+            started_ && !unattended_host_, !managed_host_frontend_ &&
+            devices_.SystemSleepProtection() != CaptureSleepProtection::unsupported)) {
+      if (*rc == 0) {
+        if (old_proxy && !managed_host_frontend_ && !(*old_proxy == config_center_->GetNetworkProxy())) {
+          if (HasActiveSession()) {
+            proxy_rebuild_deferred_ = true;
+          } else {
+            CloseConnectionPeer();
+            signal_rebuild_pending_ = true;
+          }
+        }
+        if (j.contains("capture_prevent_sleep")) devices_.ApplyCaptureSleepPreference(j["capture_prevent_sleep"].get<bool>());
+        BumpVersion();
+      }
+      return *rc;
+    }
 
     if (const auto field = j.find("bind_signaling_server"); field != j.end())
       return j.size() == 1 ? BindSignalingServer(*field) : -2;
+
+    if (const auto field = j.find("host_file_transfer_allowed"); field != j.end()) {
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+      if (!CanSetHostFileTransfer() || SetHostFileTransferAllowed(field->get<bool>()) != 0)
+        return -1;
+#if defined(_WIN32) || defined(__APPLE__)
+      if (!field->get<bool>()) host_file_drop_.Bind(0);
+#endif
+      BumpVersion();
+      return 0;
+    }
+
+    if (const auto field = j.find("foreground_shortcuts"); field != j.end()) {
+      if (j.size() != 1) return -2;
+      if (!started_ || unattended_host_) return -1;
+      const int result = config_center_->SetForegroundShortcuts(*field);
+      if (result == 0) BumpVersion();
+      return result;
+    }
+
+    if (const auto field = j.find("ctrl_command_swap"); field != j.end()) {
+      if (j.size() != 1 || !field->is_object() || field->size() != 2 ||
+          !field->contains("remote_id") || !(*field)["remote_id"].is_string() ||
+          !field->contains("enabled") || !(*field)["enabled"].is_boolean()) return -2;
+      const auto session = FindRemoteSession((*field)["remote_id"].get_ref<const std::string&>());
+      if (!InteractiveSessionReady(session) || session->device_preference_key_.empty() ||
+          !CrossPlatformKeyboardSupported(LocalHostPlatform(), session->remote_platform_atomic_.load())) return -1;
+      const int result = config_center_->SetCtrlCommandSwapEnabled(
+          session->device_preference_key_, (*field)["enabled"].get<bool>());
+      if (result == 0) BumpVersion();
+      return result;
+    }
+
+    if (const auto field = j.find("allow_same_account_control"); field != j.end()) {
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+      if (!started_ || !CanConfigureSameAccountControl()) return -1;
+      if (config_center_->SetAllowSameAccountControl(field->get<bool>()) != 0) return -1;
+      TickControllerTrust();
+      BumpVersion();
+      return 0;
+    }
 
     if (const auto field = j.find("headless_virtual_display"); field != j.end()) {
       if (j.size() != 1 || !field->is_boolean()) return -2;
@@ -918,12 +1623,22 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
 
     if (const auto field = j.find("allow_remote_assist"); field != j.end()) {
-      if (!field->is_boolean()) return -2;
-      const bool allowed = field->get<bool>();
-      if (config_center_->SetFlutterRemoteAssistAllowed(allowed) != 0) return -1;
-      incoming_assistance_allowed_.store(allowed);
-      if (lan_) lan_->SetIncomingEnabled(allowed);
-      if (!allowed) TickControllerTrust();
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+      if (!started_ || managed_host_frontend_ || unattended_host_ ||
+          config_center_->SetRemoteAssistAllowed(field->get<bool>()) != 0) return -1;
+      ApplyIncomingAssistancePolicy();
+      if (!IncomingAssistanceAllowed()) SetMicrophonePlaybackAllowed(false);
+      BumpVersion();
+      return 0;
+    }
+    if (const auto field = j.find("confirm_incoming_connections"); field != j.end()) {
+      if (j.size() != 1 || !field->is_boolean()) return -2;
+      if (!started_ || managed_host_frontend_ || unattended_host_ ||
+          config_center_->SetConfirmIncomingConnections(field->get<bool>()) != 0) return -1;
+      SyncIncomingAdmissionPolicy();
+      TickControllerTrust();
+      BumpVersion();
+      return 0;
     }
 
     if (const auto it = j.find("self_hosted"); it != j.end()) {
@@ -936,6 +1651,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (config_center_->SetServerEndpoint(host->get<std::string>(), port->get<int>()) != 0) return -1;
       }
       if (config_center_->SetSelfHosted(enabled) != 0) return -1;
+      AccountEndpointChanged();
       enable_self_hosted_ = enabled;
       CloseConnectionPeer();
       signal_rebuild_pending_ = true;
@@ -968,10 +1684,16 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   std::string BuildSnapshotJson() {
+    const bool locked = LocalClientLocked();
     nlohmann::json root;
     root["abi_version"] = FARLINK_CORE_ABI_VERSION;
-    root["can_bind_signaling_server"] = true;
+    if (!locked) root["can_bind_signaling_server"] = true;
     root["state_version"] = StateVersion();
+    if (started_ && !unattended_host_) root["app_lock"] = app_lock_.Snapshot();
+    if (locked) {
+      AppendIncomingSessions(root, true);
+      return root.dump();
+    }
 
     // Local device info
     std::string active_id = client_id_;
@@ -987,7 +1709,11 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["password"] = active_pw;
     local["platform"] = LocalPlatformLabel();
     local["version"] = app_version_;
-    local["allow_remote_assist"] = incoming_assistance_allowed_.load();
+    if (started_ && !managed_host_frontend_ && !unattended_host_)
+      local["allow_remote_assist"] = IncomingAssistanceAllowed();
+    if (started_ && !managed_host_frontend_ && !unattended_host_)
+      local["confirm_incoming_connections"] = config_center_->ConfirmIncomingConnections();
+    local["incoming_confirmation_ui"] = incoming_confirmation_ui_.load();
     local["signal_connected"] = signal_connected_.load(std::memory_order_relaxed);
     local["signal_status"] = SignalStatusName(signal_status_);
     local["signal_status_text"] = signal_status_str_;
@@ -998,7 +1724,41 @@ class FarlinkCoreEngine : public GuiRuntime {
         config_center_ ? config_center_->GetSignalServerPort() : 0;
     local["trusted_devices_only"] =
         config_center_ ? config_center_->IsTrustedDevicesOnly() : false;
+    if (started_ && CanConfigureSameAccountControl()) {
+      local["allow_same_account_control"] = config_center_->AllowSameAccountControl();
+      local["same_account_control_effective"] = IncomingAssistanceAllowed() && AllowAccountTrust();
+    }
     local["save_remote_previews"] = config_center_ && config_center_->IsSaveRemotePreviews();
+    if (started_ && !unattended_host_ && !managed_host_frontend_) {
+      local["microphone_playback_allowed"] = microphone_playback_allowed_.load();
+      if (const auto* reason = !IncomingAssistanceAllowed() ? "assistance_disabled" :
+          MicrophonePlaybackUnavailable()) local["microphone_playback_unavailable"] = reason;
+      local["host_true_color_444"] = config_center_->IsVideoTrueColor444();
+      if (const auto* reason = HostTrueColorUnavailable()) local["host_true_color_unavailable"] = reason;
+    }
+    if (started_ && !unattended_host_) {
+      auto& preferences = local["preferences"];
+      local_preferences_.Append(*config_center_, preferences);
+#if defined(_WIN32) || defined(__APPLE__)
+      if (!LocalClientLocked()) host_file_drop_.Append(preferences);
+#endif
+      const char* route = "pending";
+      if (managed_host_frontend_) route = "managed";
+      else if (proxy_rebuild_deferred_) route = "deferred";
+      else if (!signal_rebuild_pending_ && peer_) {
+        if (signal_proxy_mode_ == MiniRtcProxyUnavailable) route = "unavailable";
+        else if (signal_connected_) {
+          route = signal_proxy_mode_ == MiniRtcProxyHttp ? "http" :
+              signal_proxy_mode_ == MiniRtcProxySocks5 ? "socks5" : "direct";
+        } else if (signal_status_ == MiniRtcSignalFailed) route = "failed";
+      }
+      preferences["signal_proxy_status"] = route;
+      if (!managed_host_frontend_ && devices_.SystemSleepProtection() != CaptureSleepProtection::unsupported)
+        preferences["capture_prevent_sleep"] = config_center_->GetFrontendPreferences().capture_prevent_sleep;
+    }
+    if (started_ && !unattended_host_) {
+      local["foreground_shortcuts"] = config_center_->GetForegroundShortcuts();
+    }
 #ifdef __APPLE__
     {
       static const bool supported = MacVirtualDisplay::IsRuntimeSupported();
@@ -1011,6 +1771,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
 #endif
     local["privacy_on_connect"] = config_center_ && config_center_->IsEnablePrivacyScreen();
+    if (CanSetHostFileTransfer())
+      local["host_file_transfer_allowed"] = config_center_->HostFileTransferAllowed();
     local["file_transfer_save_path"] = config_center_ ? config_center_->GetFileTransferSavePath() : "";
     if (CanSetLanWakeMacSharing()) {
       local["share_lan_wake_mac"] = config_center_->ShareLanWakeMac();
@@ -1127,6 +1889,15 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     root["devices"] = std::move(devices_arr);
 
+    AppendIncomingSessions(root, false);
+    auto& incoming = root["incoming_sessions"];
+    const bool host_file_available = CanSetHostFileTransfer();
+    for (auto& row : incoming) {
+      row["can_send_files"] = host_file_available &&
+          HostFileTransferTicket(row["remote_id"].get_ref<const std::string&>()) ==
+              row["ticket"].get<uint64_t>();
+    }
+
     // Active / connecting / failed sessions
     nlohmann::json sessions_arr = nlohmann::json::array();
     {
@@ -1153,6 +1924,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["watch_only"] = s->watch_only_.load();
         sj["view_only_locked"] = s->view_only_locked_.load();
         sj["mouse_control"] = s->enable_mouse_control_;
+        if (clipboard_available_) sj["clipboard_requested"] = s->clipboard_requested_.load();
         sj["game_mouse_available"] = s->supports_relative_mouse_.load();
         sj["game_mouse_active"] = game_mode_active_ && game_mode_target_ == id;
         sj["audio_muted"] = !s->audio_capture_button_pressed_;
@@ -1160,7 +1932,11 @@ class FarlinkCoreEngine : public GuiRuntime {
             config_center_->GetAudioVolumePercent(s->device_preference_key_);
         sj["host_mute"] = s->host_mute_requested_.load();
         sj["host_mute_supported"] = s->host_mute_supported_.load();
-        sj["true_color"] = s->true_color_444_;
+        const auto output_mute = s->host_output_mute_.load();
+        if (s->host_mute_supported_ && output_mute != HostMuteState::unknown)
+          sj["host_output_muted"] = output_mute == HostMuteState::muted;
+        sj["shell_file_drag_supported"] = transfers_.ShellDragSupported(id);
+        AppendSessionMedia(sj, *s);
         sj["quality_preset"] = s->video_quality_preset_.load();
         sj["bitrate_cap_bps"] = s->video_bitrate_cap_bps_.load();
         sj["custom_bitrate_enabled"] = s->custom_bitrate_enabled_.load();
@@ -1187,23 +1963,282 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["privacy_available"] =
               s->privacy_desktop_available_ && s->privacy_status_.supported;
         }
-        sj["status"] = ConnectionStatusName(connection_status);
+        if (!sj.contains("status")) sj["status"] = ConnectionStatusName(connection_status);
         core_snapshot::AppendPrivacyReport(sj, privacy_report);
         sj["credential_rejected"] = s->credential_rejected_.load() ||
             s->password_prompt_reset_pending_.load();
-        sj["platform"] = PlatformName(s->remote_platform_atomic_.load());
+        const auto remote_platform = s->remote_platform_atomic_.load();
+        sj["platform"] = PlatformName(remote_platform);
+        if (!s->device_preference_key_.empty() &&
+            CrossPlatformKeyboardSupported(LocalHostPlatform(), remote_platform)) {
+          sj["ctrl_command_swap"] = config_center_->IsCtrlCommandSwapEnabled(s->device_preference_key_);
+        }
         sessions_arr.push_back(std::move(sj));
       }
     }
     root["sessions"] = std::move(sessions_arr);
+    root["incoming_confirmation_requests"] = IncomingConfirmationSnapshot();
     root["lan_error"] = lan_error_;
 
     return root.dump();
   }
 
  private:
+  using AppLock = core_detail::AppAccessLock;
+
+  void RefreshAppLock(AppLock::Clock::time_point now) {
+    if (!app_lock_.Expire(now)) return;
+    RetireLocalClientSessions();
+    BumpVersion();
+  }
+
+  void RetireLocalClientSessions() {
+    SetIncomingConfirmationUi(false);
+    RetireInputTarget();
+    if (const auto viewer = clipboard_focus_.lock()) SetClipboardFocus(viewer, false);
+#if defined(_WIN32) || defined(__APPLE__)
+    if (shell_viewport_) {
+      std::lock_guard lock(shell_viewport_->mutex);
+      shell_viewport_->Clear();
+    }
+#endif
+    game_mode_active_ = false;
+    game_mode_target_.clear();
+    cloud_watch_requests_.clear();
+    for (auto& [_, request] : pending_reconnects_)
+      OPENSSL_cleanse(request.password.data(), request.password.size());
+    pending_reconnects_.clear();
+    std::string pending_probe;
+    {
+      std::lock_guard lock(pending_presence_probe_mutex_);
+      OPENSSL_cleanse(pending_presence_password_.data(), pending_presence_password_.size());
+      pending_probe = pending_presence_remote_id_;
+    }
+    if (!pending_probe.empty()) CancelPendingConnection(pending_probe);
+
+    // Controller-side sessions are closed to retire input, media and local
+    // file grants. Hosted sessions stay on their existing authorization.
+    std::vector<std::shared_ptr<RemoteSession>> viewers;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      for (const auto& [_, session] : remote_sessions_) {
+        if (session) viewers.push_back(session);
+      }
+    }
+    file_transfer_grants_.clear();
+    for (const auto& session : viewers) {
+      session->rejoin_ = false;
+      if (const auto video = std::static_pointer_cast<core_detail::CoreVideoBridge>(
+              session->GetVideoRenderer())) video->EndDelivery();
+      ResetPortForwardSession(session->remote_id_);
+      MuteRemoteAudio(session);
+      CloseRemoteSession(session);
+      dismissed_sessions_.insert(session->remote_id_);
+    }
+  }
+
+  void AppendIncomingSessions(nlohmann::json& root, bool locked) {
+    auto& incoming = root["incoming_sessions"] = nlohmann::json::array();
+    std::shared_lock lock(connection_status_mutex_);
+    const auto now = IncomingSessions::Clock::now();
+    for (const auto& [id, entry] : incoming_sessions_.rows()) {
+      const auto name = connection_host_names_.find(id);
+      auto& row = incoming.emplace_back(nlohmann::json{
+          {"remote_id", id}, {"ticket", entry.ticket},
+          {"display_name", name != connection_host_names_.end() && !name->second.empty() ? name->second : id},
+          {"started_at_ms", std::chrono::duration_cast<std::chrono::milliseconds>(entry.started.time_since_epoch()).count()},
+          {"elapsed_seconds", std::chrono::duration_cast<std::chrono::seconds>(now - entry.connected).count()},
+          {"can_disconnect", id.starts_with("lan/") || entry.transport != 0}});
+      if (!locked) {
+        row["clipboard_available"] = clipboard_available_;
+        row["clipboard_enabled"] = entry.clipboard_grant != 0;
+      }
+    }
+  }
+
+  static bool MediaSessionConnected(const RemoteSession& session) {
+    return !session.closing_ && session.connection_status_ == MiniRtcConnectionConnected;
+  }
+
+  const char* HostTrueColorUnavailable() {
+    if (HasActiveSession()) return "active_session";
+#ifdef __APPLE__
+    if (config_center_->GetVideoEncodeFormat() != MiniRtcVideoCodec::H265)
+      return "host_true_color_codec";
+    if (MacTrueColorEncoderAvailable()) return nullptr;
+#endif
+    return "host_true_color_encoder";
+  }
+
+  const char* ColorSwitchBlock(const RemoteSession& session) const {
+    if (!MediaSessionConnected(session) || !session.connection_established_)
+      return "session_not_connected";
+    if (!session.remote_password_[0]) return "credentials_required";
+    if (session.lan_session_) {
+      return session.lan_session_->channel->certificate_sha256.empty()
+          ? "lan_certificate_unavailable" : nullptr;
+    }
+    if (!signal_connected_) return "signaling_unavailable";
+    if (session.connection_auth_.Get().retry_after > 0) return "authentication_throttled";
+    return nullptr;
+  }
+
+  const char* MicrophoneBlock(const RemoteSession& session) {
+    if (!MediaSessionConnected(session)) return "session_not_connected";
+    if (session.watch_only_ || session.view_only_locked_) return "session_not_allowed";
+    if (!session.supports_microphone_playback_) return "host_playback_unavailable";
+    if (!session.host_microphone_allowed_) return "host_microphone_disabled";
+    if (!session.net_traffic_stats_.AudioDataSrtpActive()) return "encryption_required";
+    const auto now = SDL_GetTicks();
+    if (now >= next_microphone_input_probe_) {
+      microphone_input_error_ = MicrophoneInputUnavailable(true);
+      next_microphone_input_probe_ = now + 1000;
+    }
+    return microphone_input_error_;
+  }
+
+  const char* TrueColorBlock(const RemoteSession& session) {
+    if (!MediaSessionConnected(session)) return "session_not_connected";
+    if (!LocalTrueColorPlaybackAvailable()) return "local_true_color_unavailable";
+    if (!session.host_true_color_ready_) return "host_true_color_unavailable";
+    return nullptr;
+  }
+
+  const char* RelayBlock(const RemoteSession& session) {
+    if (session.lan_session_) return "relay_requires_device_id";
+    if (const auto* reason = ColorSwitchBlock(session)) return reason;
+    if (!session.params_.enable_srtp || !session.net_traffic_stats_.AudioDataSrtpActive())
+      return "encryption_required";
+    if (session.turn_once_) return "relay_already_requested";
+    if (!session.net_traffic_stats_.TurnTransports()) return "turn_not_configured";
+    return nullptr;
+  }
+
+  std::string ReconnectSessionMedia(const std::shared_ptr<RemoteSession>& session,
+      std::optional<bool> color, std::optional<MiniRtcTurnMode> relay) {
+    using Json = nlohmann::json;
+    const auto fail = [](const char* code) { return Json{{"ok", false}, {"error", code}}.dump(); };
+    if (!session) return fail("session_not_connected");
+    if (const auto* reason = ColorSwitchBlock(*session)) return fail(reason);
+    if (relay) {
+      if (const auto* reason = RelayBlock(*session)) return fail(reason);
+      const auto transport = *relay == MiniRtcTurnForceTcp ? 2 : 1;
+      if (!(session->net_traffic_stats_.TurnTransports() & transport))
+        return fail("turn_transport_unavailable");
+    }
+    if (color && *color) {
+      if (const auto* reason = TrueColorBlock(*session)) return fail(reason);
+    }
+    if (color && *color == session->true_color_444_)
+      return Json{{"ok", true}}.dump();
+    const auto& id = session->remote_id_;
+    if (session->lan_session_) {
+      if (!LanAvailable() || (lan_connecting_ && lan_connecting_ != session->lan_session_ &&
+          !lan_connecting_->closing)) return fail("lan_unavailable");
+      const auto& certificate = session->lan_session_->channel->certificate_sha256;
+      const bool locked = session->view_only_locked_;
+      const bool watching = session->watch_only_;
+      const bool remember = session->remember_password_;
+      std::array<char, access_password::kMaxLength + 1> password;
+      std::memcpy(password.data(), session->remote_password_, password.size());
+      if (controlled_remote_id_ == id) RetireInputTarget();
+      StopSessionMicrophone(*session, true);
+      CloseRemoteSession(session);
+      lan_view_only_pending_ = locked;
+      ConnectLan(session->lan_endpoint_address_, session->lan_endpoint_port_,
+          password.data(), remember, session->lan_device_id_, color, certificate);
+      OPENSSL_cleanse(password.data(), password.size());
+      if (!lan_error_.empty() || !lan_connecting_ || lan_connecting_->closing)
+        return fail("lan_reconnect_failed");
+      if (auto next = FindRemoteSession(lan_connecting_->key); next && watching) {
+        next->watch_only_ = true;
+        next->control_mouse_ = false;
+        next->enable_mouse_control_ = false;
+      }
+      dismissed_sessions_.insert(id);
+      BumpVersion();
+      return Json{{"ok", true}, {"reconnecting", true}, {"remote_id", lan_connecting_->key}}.dump();
+    }
+    if (color && session->turn_once_) relay = session->params_.turn_mode;
+    pending_reconnects_[id] = {session->remote_password_, session->remember_password_,
+        false, true, {color.value_or(session->true_color_444_), relay,
+                      session->watch_only_.load(), session->view_only_locked_.load()}};
+    if (controlled_remote_id_ == id) RetireInputTarget();
+    session->media_reconnect_queued_ = true;
+    StopSessionMicrophone(*session, true);
+    CloseRemoteSession(session);
+    BumpVersion();
+    return Json{{"ok", true}, {"reconnecting", true}, {"remote_id", id}}.dump();
+  }
+
+  void AppendSessionMedia(nlohmann::json& out, const RemoteSession& session) {
+    auto media = nlohmann::json::object();
+    media["binding"] = session.media_binding_.load();
+    const bool connected = MediaSessionConnected(session);
+    media["turn_transports"] = connected ? session.net_traffic_stats_.TurnTransports() : 0;
+    if (connected && session.net_traffic_stats_.HasRecentReport())
+      media["audio_data_encrypted"] = session.net_traffic_stats_.AudioDataSrtpActive();
+    const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(session.GetVideoRenderer());
+    const auto video = connected && renderer ? renderer->MediaOutput() : core_detail::CoreVideoBridge::Output{};
+    const bool true_color = video.chroma && std::string_view(video.chroma) == "444";
+    out["true_color"] = true_color;
+    media["true_color_requested"] = session.true_color_444_;
+    media["chroma"] = video.chroma ? video.chroma : "unknown";
+    media["decoded_bits"] = video.decoded_bits;
+    media["texture"] = video.texture ? video.texture : "unknown";
+    media["hdr_input"] = video.hdr_input;
+    media["hdr_unavailable"] = "hdr_output_unavailable";
+    if (const auto* code = TrueColorBlock(session)) media["true_color_unavailable"] = code;
+    if (const auto* code = ColorSwitchBlock(session)) media["color_switch_unavailable"] = code;
+    if (connected && session.true_color_444_ && video.chroma && std::string_view(video.chroma) == "420")
+      media["true_color_result"] = "host_sent_420";
+    if (session.turn_once_) {
+      media["turn_transport"] = session.params_.turn_mode == MiniRtcTurnMode::MiniRtcTurnForceTcp ? "tcp" : "udp";
+      const auto traversal = session.traversal_mode_.load();
+      const auto status = session.connection_status_.load();
+      const auto& stats = session.net_traffic_stats_;
+      const auto expected = session.params_.turn_mode == MiniRtcTurnForceTcp ? 2 : 1;
+      if (connected && traversal == MiniRtcTraversalRelay && stats.AudioDataSrtpActive() &&
+          stats.SelectedForcedTurn() == expected) {
+        media["turn_state"] = "relay";
+      } else if (session.closing_ || status == MiniRtcConnectionFailed ||
+          status == MiniRtcConnectionDisconnected || status == MiniRtcConnectionClosed ||
+          status == MiniRtcConnectionIncorrectPassword || status == MiniRtcConnectionNoSuchTransmissionId ||
+          status == MiniRtcConnectionRemoteUnavailable || (connected && stats.HasRecentReport() &&
+            (traversal == MiniRtcTraversalP2P || (stats.SrtpActive() && !stats.AudioDataSrtpActive())))) {
+        media["turn_state"] = "failed";
+        media["turn_error"] = connected ? "secure_relay_not_negotiated" : "turn_connection_failed";
+      } else {
+        media["turn_state"] = "connecting";
+      }
+    }
+    if (session.media_reconnect_queued_) {
+      if (const auto it = pending_reconnects_.find(session.remote_id_); it != pending_reconnects_.end()) {
+        if (it->second.media.turn_once) {
+          media["turn_state"] = "connecting";
+          media["turn_transport"] = *it->second.media.turn_once == MiniRtcTurnMode::MiniRtcTurnForceTcp
+              ? "tcp" : "udp";
+          media.erase("turn_error");
+        } else if (session.turn_once_) {
+          media.erase("turn_transport");
+          media.erase("turn_error");
+          media["turn_state"] = "restoring";
+        }
+        out["status"] = "connecting";
+      }
+    }
+    if (const auto* code = RelayBlock(session)) media["turn_unavailable"] = code;
+    if (const auto* code = MicrophoneBlock(session)) media["microphone_unavailable"] = code;
+    media["microphone_pending"] = connected && session.microphone_pending_;
+    media["microphone_active"] = connected && session.microphone_active_;
+    media["microphone_error"] = session.microphone_error_.load();
+    out["media"] = std::move(media);
+  }
+
   void AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
     std::scoped_lock lock(s.remote_version_mutex_, s.display_resolution_mutex_);
+    s.display_resolution_.Expire(SDL_GetTicks());
+    s.display_resolution_.ExpireVirtual(DisplayResolutionState::Clock::now());
     const auto decoded = s.received_video_stats_.Get();
     out["display_name"] = s.remote_host_name_.empty() ? s.remote_id_ : s.remote_host_name_;
     out["display_count"] = std::max<size_t>(1, s.display_info_list_.size());
@@ -1238,6 +2273,14 @@ class FarlinkCoreEngine : public GuiRuntime {
     });
   }
 
+  bool CanSetHostFileTransfer() const {
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+    return started_ && config_center_ && !managed_host_frontend_ && !unattended_host_;
+#else
+    return false;
+#endif
+  }
+
   bool CanSetLanWakeMacSharing() const {
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     return started_ && config_center_;
@@ -1246,8 +2289,38 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
   }
 
+  bool PrepareInputTarget(const std::string& remote_id) {
+    const auto target = FindRemoteSession(remote_id);
+    if (remote_id == controlled_remote_id_ && target == foreground_input_target_.lock()) {
+      return InteractiveSessionReady(target);
+    }
+    if (!InteractiveSessionReady(target)) return false;
+    RetireInputTarget();
+    controlled_remote_id_ = remote_id;
+    foreground_input_target_ = target;
+    return true;
+  }
+
+  bool CurrentInputTargetReady() {
+    const auto target = foreground_input_target_.lock();
+    return InteractiveSessionReady(target) && FindRemoteSession(controlled_remote_id_) == target;
+  }
+
+  void RetireInputTarget() {
+    if (controlled_remote_id_.empty()) return;
+    // A reconnect may reuse the textual ID. Never send a held key's release
+    // or heartbeat to a replacement peer that did not receive the down.
+    if (const auto target = foreground_input_target_.lock();
+        !target || FindRemoteSession(controlled_remote_id_) != target) {
+      controlled_remote_id_.clear();
+    }
+    keyboard_.ForceReleasePressedKeys();
+    controlled_remote_id_.clear();
+    foreground_input_target_.reset();
+  }
+
   bool InteractiveSessionReady(const std::shared_ptr<RemoteSession>& session) {
-    if (!started_ || unattended_host_ || !session) return false;
+    if (!started_ || unattended_host_ || app_lock_.locked() || !session) return false;
     std::shared_lock lock(remote_sessions_mutex_);
     return !session->closing_ && session->connection_established_ &&
         session->connection_status_ == MiniRtcConnectionConnected &&
@@ -1342,6 +2415,47 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
   }
 
+  void SetClipboardAllowed(RemoteSession& session, bool allowed) {
+    if (session.clipboard_allowed_.exchange(allowed) != allowed) {
+      ++session.input_generation_;
+      if (allowed) clipboard_baseline_ = Clipboard::ChangeCount();
+    }
+  }
+
+  void SetClipboardFocus(const std::shared_ptr<RemoteSession>& session, bool focused) {
+    const auto previous = clipboard_focus_.lock();
+    if (!focused && previous != session) return;
+    if (previous && (!focused || previous != session)) SetClipboardAllowed(*previous, false);
+    if (!focused) {
+      clipboard_focus_.reset();
+      return;
+    }
+    clipboard_focus_ = session;
+    SetClipboardAllowed(*session, session->clipboard_requested_.load());
+  }
+
+  void TickSessionClipboard() {
+    if (!clipboard_available_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_clipboard_poll_) return;
+    next_clipboard_poll_ = now + std::chrono::milliseconds(150);
+    const auto viewer = clipboard_focus_.lock();
+    if (viewer && viewer->clipboard_allowed_ && !InteractiveSessionReady(viewer)) SetClipboardFocus(viewer, false);
+    bool sharing = viewer && viewer->clipboard_allowed_;
+    if (!sharing) {
+      std::shared_lock lock(connection_status_mutex_);
+      for (const auto& [id, entry] : incoming_sessions_.rows()) {
+        if (entry.clipboard_grant) { sharing = true; break; }
+      }
+    }
+    clipboard_.ApplyPendingRemoteText();
+    if (!sharing) return;
+    const auto change = Clipboard::ChangeCount();
+    if (change == clipboard_baseline_) return;
+    clipboard_baseline_ = change;
+    clipboard_.HandleLocalUpdate(true);
+  }
+
   void AttachVideoBridgesToSessions() {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [id, session] : remote_sessions_) {
@@ -1357,11 +2471,24 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   std::string app_version_;
   bool started_ = false;
+  AppLock app_lock_;
+#if defined(_WIN32) || defined(__APPLE__)
+  std::shared_ptr<ShellViewport> shell_viewport_;
+  core_detail::HostFileDrop host_file_drop_;
+#endif
+  bool clipboard_available_ = false;
+  std::weak_ptr<RemoteSession> clipboard_focus_;
+  uint64_t clipboard_baseline_ = 0;
+  std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool sdl_inited_ = false;
   bool signal_rebuild_pending_ = false;
+  bool proxy_rebuild_deferred_ = false;
+  core_detail::LocalPreferencesRuntime local_preferences_{app_version_};
+  std::weak_ptr<RemoteSession> foreground_input_target_;
   std::unordered_map<std::string, bool> cloud_watch_requests_;
   std::set<std::string> dismissed_sessions_;
   std::set<std::string> confirming_display_sources_;
+  std::string last_incoming_confirmations_json_;
   struct FileTransferGrant {
     std::weak_ptr<RemoteSession> session;
     std::weak_ptr<PeerEventHandler> peer;
@@ -1370,6 +2497,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::unordered_map<std::string, FileTransferGrant> file_transfer_grants_;
   std::atomic<uint64_t> state_version_{1};
   std::chrono::steady_clock::time_point last_bump_{};
+  uint64_t next_microphone_input_probe_ = 0;
+  const char* microphone_input_error_ = nullptr;
 
   std::shared_ptr<std::mutex> video_cb_mutex_ = std::make_shared<std::mutex>();
   std::shared_ptr<FarlinkVideoFrameCallback> video_cb_fn_ =
@@ -1383,6 +2512,11 @@ struct FarlinkCore {
   std::unique_ptr<crossdesk::FarlinkCoreEngine> engine;
 };
 
+namespace {
+std::mutex shell_core_mutex;
+std::set<FarlinkCore*> shell_cores;
+}
+
 extern "C" {
 
 uint32_t farlink_core_abi_version(void) { return FARLINK_CORE_ABI_VERSION; }
@@ -1391,6 +2525,10 @@ FarlinkCore* farlink_core_create(const char* app_version) {
   auto* handle = new FarlinkCore();
   handle->engine = std::make_unique<crossdesk::FarlinkCoreEngine>(
       app_version && app_version[0] ? app_version : "1.8.0-beta.8");
+  {
+    std::lock_guard lock(shell_core_mutex);
+    shell_cores.insert(handle);
+  }
   return handle;
 }
 
@@ -1403,6 +2541,10 @@ void farlink_core_tick(FarlinkCore* core, int32_t lan_visible) {
 }
 
 void farlink_core_destroy(FarlinkCore* core) {
+  {
+    std::lock_guard lock(shell_core_mutex);
+    shell_cores.erase(core);
+  }
   delete core;
 }
 
@@ -1586,6 +2728,11 @@ char* farlink_core_files_command_json(FarlinkCore* core, const char* remote_id,
   return crossdesk::DuplicateString(core->engine->FileTransferCommand(remote_id, command_json));
 }
 
+int32_t farlink_core_shell_drag_view(FarlinkCore* core, void* view, const char* command_json) {
+  std::lock_guard lock(shell_core_mutex);
+  return shell_cores.contains(core) ? core->engine->ShellDragView(view, command_json) : -1;
+}
+
 char* farlink_core_session_tool_json(FarlinkCore* core, const char* remote_id,
                                     const char* command_json) {
   if (!core || !core->engine || !remote_id || !command_json) return nullptr;
@@ -1622,6 +2769,14 @@ int32_t farlink_core_update_settings_json(FarlinkCore* core,
                                           const char* patch_json) {
   if (!core || !core->engine || !patch_json) return -1;
   return core->engine->UpdateSettingsJson(patch_json);
+}
+
+int32_t farlink_core_app_lock(FarlinkCore* core, int32_t action,
+                              const char* current_password, const char* new_password,
+                              int32_t idle_minutes, int32_t lock_on_start) {
+  if (!core || !core->engine) return -1;
+  return core->engine->AppLockCommand(action, current_password, new_password,
+                                      idle_minutes, lock_on_start);
 }
 
 }  // extern "C"

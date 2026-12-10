@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,9 @@ struct DisplayResolution {
   int height = 0;
   bool operator==(const DisplayResolution &other) const {
     return width == other.width && height == other.height;
+  }
+  bool operator!=(const DisplayResolution &other) const {
+    return !(*this == other);
   }
 };
 
@@ -43,18 +48,55 @@ struct DisplayResolutionInfo {
   std::optional<bool> is_virtual;
   // A stable native target can be selected even if its physical/virtual kind is unknown.
   bool source_selectable = false;
+  // Effective desktop density, not physical panel DPI or video zoom. Zero
+  // means the host cannot report it. Choices are real reversible OS modes.
+  int scale_percent = 0;
+  std::vector<int> scales;
+  // Backing dimensions aligned with modes when they differ from desktop size.
+  std::vector<DisplayResolution> pixel_modes;
   bool operator==(const DisplayResolutionInfo &other) const {
     return display_id == other.display_id && display_key == other.display_key &&
            current == other.current && modes == other.modes &&
-           is_virtual == other.is_virtual && source_selectable == other.source_selectable;
+           is_virtual == other.is_virtual && source_selectable == other.source_selectable &&
+           scale_percent == other.scale_percent && scales == other.scales &&
+           pixel_modes == other.pixel_modes;
   }
 };
+
+inline DisplayResolution DisplayModePixels(const DisplayResolutionInfo& display, size_t index) {
+  return display.pixel_modes.size() == display.modes.size()
+      ? display.pixel_modes[index] : display.modes[index];
+}
+
+// Prefer an exact backing-pixel match. Otherwise choose the closest area
+// among modes with the same aspect ratio, allowing 2% for rounding.
+inline std::optional<size_t> ClosestDisplayMode(const DisplayResolutionInfo& display,
+                                                DisplayResolution local) {
+  if (!ValidDisplayResolution(local)) return std::nullopt;
+  const int64_t area = int64_t(local.width) * local.height;
+  std::tuple<bool, int64_t, bool> best_rank;
+  std::optional<size_t> best;
+  for (size_t i = 0; i < display.modes.size(); ++i) {
+    const auto pixels = DisplayModePixels(display, i);
+    const int64_t width = int64_t(pixels.width) * local.height;
+    const int64_t height = int64_t(pixels.height) * local.width;
+    if (std::abs(width - height) * 100 > height * 2) continue;
+    const auto delta = std::abs(int64_t(pixels.width) * pixels.height - area);
+    const auto rank = std::make_tuple(pixels != local, delta, display.modes[i] != display.current);
+    if (best && rank >= best_rank) continue;
+    best = i;
+    best_rank = rank;
+  }
+  return best;
+}
 
 // A managed frontend cannot speak for a different process's capture backend.
 inline void OmitDisplaySourceCapabilities(std::vector<DisplayResolutionInfo>& displays) {
   for (auto& display : displays) {
     display.source_selectable = false;
     display.is_virtual.reset();
+    display.scale_percent = 0;
+    display.scales.clear();
   }
 }
 
@@ -64,6 +106,8 @@ struct DisplayResolutionChange {
   DisplayResolution resolution;
   uint32_t request_id = 0;
   bool accepted = false;
+  int scale_percent = 0; // Non-zero requests density at the current desktop mode.
+  bool restore = false;
 };
 
 // Persist the native identity, never the display's position in a session.
@@ -86,10 +130,17 @@ inline bool ValidDisplayResolutionPreference(
 
 inline bool SupportsDisplayResolution(const DisplayResolutionInfo &display,
                                       const DisplayResolutionChange &change) {
-  return display.display_id == change.display_id &&
-         display.display_key == change.display_key &&
-         std::find(display.modes.begin(), display.modes.end(),
-                   change.resolution) != display.modes.end();
+  if (display.display_id != change.display_id || display.display_key != change.display_key)
+    return false;
+  if (change.scale_percent)
+    return display.current == change.resolution && display.scale_percent > 0 &&
+           std::find(display.scales.begin(), display.scales.end(), change.scale_percent) != display.scales.end();
+  return std::find(display.modes.begin(), display.modes.end(), change.resolution) != display.modes.end();
+}
+
+inline bool DisplayChangeApplied(const DisplayResolutionInfo& info, const DisplayResolutionChange& change) {
+  return info.display_id == change.display_id && info.display_key == change.display_key &&
+         (change.scale_percent ? info.scale_percent == change.scale_percent : info.current == change.resolution);
 }
 
 } // namespace crossdesk

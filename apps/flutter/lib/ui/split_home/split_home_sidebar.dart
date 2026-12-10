@@ -9,6 +9,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import 'home_devices_provider.dart';
+import 'incoming_sessions_button.dart';
 
 /// Left collapsible navigation tree faithfully matching `01-home.png` &
 /// `06-all-devices.png`:
@@ -115,6 +116,7 @@ class SplitHomeSidebar extends ConsumerWidget {
               width: double.infinity,
             ),
           ),
+          if (!state.mobileViewer) const IncomingSessionsButton(),
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.symmetric(horizontal: 10),

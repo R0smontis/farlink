@@ -9,6 +9,7 @@
 #include <memory>
 #include <utility>
 
+#include <minirtc.h>
 #include <nlohmann/json.hpp>
 
 #ifdef __APPLE__
@@ -28,11 +29,10 @@ struct RawHttpResponse {
   std::string transport_error;
 };
 
-std::string FormatHostForUrl(const std::string& host) {
-  if (host.find(':') != std::string::npos && host.front() != '[') {
-    return "[" + host + "]";
-  }
-  return host;
+bool ApiAuthority(const AccountEndpoint& endpoint, MiniRtcSignalServerAddress& address) {
+  if (MiniRtcParseSignalServerAddress(endpoint.host.data(), endpoint.host.size(), &address) != 0) return false;
+  if (!address.port) address.port = endpoint.port;
+  return address.port > 0 && address.port <= 65535;
 }
 
 std::string UrlEncodeSegment(std::string_view seg) {
@@ -69,7 +69,8 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
                                    const std::string& bearer_token,
                                    const std::string& json_body) {
   RawHttpResponse resp;
-  if (!endpoint.Valid()) {
+  MiniRtcSignalServerAddress address{};
+  if (!ApiAuthority(endpoint, address)) {
     resp.transport_error = "invalid_endpoint";
     return resp;
   }
@@ -80,9 +81,9 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
     return resp;
   }
 
-  const std::string scheme = endpoint.use_tls ? "https" : "http";
-  const std::string url = scheme + "://" + FormatHostForUrl(endpoint.host) + ":" +
-                          std::to_string(endpoint.port) + path;
+  // Account routes use /api/v1 on the configured HTTPS origin. A WebSocket
+  // target must never turn the configured port into part of the request path.
+  const std::string url = std::string("https://") + address.host + ":" + std::to_string(address.port) + path;
 
   curl_slist* headers = nullptr;
   headers = curl_slist_append(headers, "Accept: application/json");
@@ -106,12 +107,10 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
                    static_cast<long>(std::max(1, endpoint.timeout_seconds)));
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, CurlWriteBody);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &resp.body);
-  if (endpoint.use_tls) {
-    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
-    if (!endpoint.ca_cert_path.empty()) {
-      curl_easy_setopt(curl.get(), CURLOPT_CAINFO, endpoint.ca_cert_path.c_str());
-    }
+  curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
+  if (!endpoint.ca_cert_path.empty()) {
+    curl_easy_setopt(curl.get(), CURLOPT_CAINFO, endpoint.ca_cert_path.c_str());
   }
   if (!json_body.empty()) {
     curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, json_body.data());
@@ -136,7 +135,8 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
                                    const std::string& bearer_token,
                                    const std::string& json_body) {
   RawHttpResponse resp;
-  if (!endpoint.Valid()) {
+  MiniRtcSignalServerAddress address{};
+  if (!ApiAuthority(endpoint, address)) {
     resp.transport_error = "invalid_endpoint";
     return resp;
   }
@@ -171,17 +171,12 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
     resp.body = std::move(r->body);
   };
 
-  if (endpoint.use_tls) {
-    httplib::SSLClient client(endpoint.host, endpoint.port);
-    client.enable_server_certificate_verification(true);
-    if (!endpoint.ca_cert_path.empty()) {
-      client.set_ca_cert_path(endpoint.ca_cert_path);
-    }
-    dispatch(client);
-  } else {
-    httplib::Client client(endpoint.host, endpoint.port);
-    dispatch(client);
-  }
+  std::string host = address.host;
+  if (host.front() == '[') host = host.substr(1, host.size() - 2);
+  httplib::SSLClient client(host, address.port);
+  client.enable_server_certificate_verification(true);
+  if (!endpoint.ca_cert_path.empty()) client.set_ca_cert_path(endpoint.ca_cert_path);
+  dispatch(client);
   return resp;
 }
 #endif
@@ -251,7 +246,14 @@ AccountSessionResult AccountSyncClient::Login(const AccountEndpoint& endpoint,
                            .count();
     const std::string transcript = BuildAccountBindTranscript(
         trimmed_username, params.device_id, params.public_key, ts);
-    const std::string sig = params.sign_transcript(transcript);
+    std::string sig;
+    try {
+      sig = params.sign_transcript(transcript);
+    } catch (const std::runtime_error&) {
+      out.error.code = "sign_failed";
+      out.error.message = "device signing key unavailable";
+      return out;
+    }
     if (sig.empty()) {
       out.error.code = "sign_failed";
       out.error.message = "failed to sign device bind transcript";
@@ -316,12 +318,16 @@ AccountSessionResult AccountSyncClient::Refresh(const AccountEndpoint& endpoint,
 }
 
 AccountApiError AccountSyncClient::Logout(const AccountEndpoint& endpoint,
-                                          const std::string& access_token,
-                                          bool unbind_device) {
-  const nlohmann::json body = {{"unbind_device", unbind_device}};
-  const auto raw = PerformHttpRequest(endpoint, "POST", "/api/v1/auth/logout",
-                                      access_token, body.dump());
-  return ParseApiResponse(raw, nullptr);
+                                          const AccountSession& session) {
+  const auto unbind = [&](const std::string& access) {
+    return ParseApiResponse(PerformHttpRequest(endpoint, "POST", "/api/v1/auth/logout", access,
+                                               R"({"unbind_device":true})"), nullptr);
+  };
+  auto result = unbind(session.access_token);
+  if (result.http_status != 401 || session.refresh_token.empty()) return result;
+  auto refreshed = Refresh(endpoint, session);
+  if (!refreshed.error.Ok()) return refreshed.error;
+  return unbind(refreshed.session.access_token);
 }
 
 AccountDevicesResult AccountSyncClient::ListDevices(
@@ -331,12 +337,15 @@ AccountDevicesResult AccountSyncClient::ListDevices(
   const auto raw =
       PerformHttpRequest(endpoint, "GET", "/api/v1/devices", access_token, "");
   out.error = ParseApiResponse(raw, &parsed);
-  if (!out.error.Ok() || !parsed.is_object()) return out;
-  if (parsed.contains("devices") && parsed["devices"].is_array()) {
-    for (const auto& item : parsed["devices"]) {
-      auto d = AccountDeviceFromJson(item);
-      if (!d.device_id.empty()) out.devices.push_back(std::move(d));
-    }
+  if (!out.error.Ok()) return out;
+  if (!parsed.is_object() || !parsed.contains("devices") || !parsed["devices"].is_array()) {
+    out.error.http_status = 0;
+    out.error.code = "invalid_account_device_list";
+    return out;
+  }
+  for (const auto& item : parsed["devices"]) {
+    auto d = AccountDeviceFromJson(item);
+    if (!d.device_id.empty()) out.devices.push_back(std::move(d));
   }
   return out;
 }

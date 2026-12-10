@@ -11,11 +11,8 @@
 
 #include <openssl/evp.h>
 
-#ifdef __APPLE__
 #include <curl/curl.h>
-#else
-#include <httplib.h>
-#endif
+#include "network/network_proxy.h"
 namespace crossdesk::updates {
 namespace {
 
@@ -48,7 +45,6 @@ CheckResult HttpError(int status, bool limit_reached) {
           .http_status = status};
 }
 
-#ifdef __APPLE__
 CheckError TransportError(CURLcode error) {
   switch (error) {
     case CURLE_OPERATION_TIMEDOUT:
@@ -57,6 +53,9 @@ CheckError TransportError(CURLcode error) {
     case CURLE_SSL_CACERT_BADFILE:
     case CURLE_SSL_CONNECT_ERROR:
       return CheckError::tls;
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_PROXY:
+      return CheckError::proxy;
     case CURLE_FILESIZE_EXCEEDED:
     case CURLE_WRITE_ERROR:
       return CheckError::invalid_response;
@@ -86,21 +85,30 @@ bool RateLimitReached(CURL* client) {
 }
 
 size_t CurlHeaderLocation(char* data, size_t size, size_t count, void* context);
-#else
-CheckError TransportError(httplib::Error error) {
-  switch (error) {
-    case httplib::Error::ConnectionTimeout:
-      return CheckError::timeout;
-    case httplib::Error::SSLLoadingCerts:
-    case httplib::Error::SSLConnection:
-    case httplib::Error::SSLServerVerification:
-    case httplib::Error::SSLServerHostnameVerification:
-      return CheckError::tls;
-    default:
-      return CheckError::network;
-  }
+
+bool ConfigureRoute(CURL* client, std::string_view url, const ConfigCenter::NetworkProxy& proxy) {
+  const auto route = network::ResolveProxy(proxy, url);
+  if (route.mode == MiniRtcProxyUnavailable) return false;
+  // Do not let process environment bypass an explicit route or implicitly
+  // override the in-app choice to connect directly.
+  if (route.mode == MiniRtcProxyDirect) return curl_easy_setopt(client, CURLOPT_PROXY, "") == CURLE_OK;
+  const std::string endpoint = route.host + ':' + std::to_string(route.port);
+  return curl_easy_setopt(client, CURLOPT_PROXY, endpoint.c_str()) == CURLE_OK &&
+         curl_easy_setopt(client, CURLOPT_PROXYTYPE, route.mode == MiniRtcProxySocks5
+                          ? CURLPROXY_SOCKS5_HOSTNAME : CURLPROXY_HTTP) == CURLE_OK &&
+         curl_easy_setopt(client, CURLOPT_NOPROXY, "") == CURLE_OK &&
+         curl_easy_setopt(client, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) == CURLE_OK;
 }
+
+void VerifyTls(CURL* client) {
+  curl_easy_setopt(client, CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(client, CURLOPT_SSL_VERIFYHOST, 2L);
+#ifdef _WIN32
+  curl_easy_setopt(client, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+#elif defined(__linux__)
+  curl_easy_setopt(client, CURLOPT_CAPATH, "/etc/ssl/certs");
 #endif
+}
 
 bool IsRedirect(int status) {
   return status == 301 || status == 302 || status == 303 ||
@@ -113,7 +121,8 @@ bool IsValidFallbackTag(std::string_view tag) {
 
 ReleaseDocument FetchReleaseDocument(
     ReleaseDocumentKind kind, const std::string& user_agent,
-    std::chrono::steady_clock::time_point deadline, std::string_view tag = {}) {
+    std::chrono::steady_clock::time_point deadline, const ConfigCenter::NetworkProxy& proxy,
+    std::string_view tag = {}) {
   ReleaseDocument document;
   const bool api = kind == ReleaseDocumentKind::api;
   const bool latest = kind == ReleaseDocumentKind::latest;
@@ -146,8 +155,6 @@ ReleaseDocument FetchReleaseDocument(
   const auto connect_timeout = std::min(timeout, 3000ms);
   const char* accept = api ? "application/vnd.github+json" :
       kind == ReleaseDocumentKind::atom ? "application/atom+xml" : "text/html";
-#ifdef __APPLE__
-  // The macOS SDK's libcurl verifies against the system trust store.
   static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
   if (initialized != CURLE_OK) {
     document.result.error = CheckError::network;
@@ -165,11 +172,14 @@ ReleaseDocument FetchReleaseDocument(
   }
 
   const std::string url = "https://" + std::string(host) + path;
+  if (!ConfigureRoute(client.get(), url, proxy)) {
+    document.result.error = CheckError::proxy;
+    return document;
+  }
   curl_easy_setopt(client.get(), CURLOPT_URL, url.c_str());
   curl_easy_setopt(client.get(), CURLOPT_USERAGENT, user_agent.c_str());
   curl_easy_setopt(client.get(), CURLOPT_HTTPHEADER, headers.get());
-  curl_easy_setopt(client.get(), CURLOPT_SSL_VERIFYPEER, 1L);
-  curl_easy_setopt(client.get(), CURLOPT_SSL_VERIFYHOST, 2L);
+  VerifyTls(client.get());
   curl_easy_setopt(client.get(), CURLOPT_FOLLOWLOCATION, 0L);
   curl_easy_setopt(client.get(), CURLOPT_CONNECTTIMEOUT_MS,
                    static_cast<long>(connect_timeout.count()));
@@ -185,7 +195,12 @@ ReleaseDocument FetchReleaseDocument(
   }
   const auto error = curl_easy_perform(client.get());
   if (error != CURLE_OK) {
-    document.result.error = TransportError(error);
+    long connect_status = 0;
+    curl_easy_getinfo(client.get(), CURLINFO_HTTP_CONNECTCODE, &connect_status);
+    document.result.error = connect_status >= 300 ||
+        ((proxy.mode == ConfigCenter::NetworkProxy::Mode::http ||
+          proxy.mode == ConfigCenter::NetworkProxy::Mode::socks5) &&
+         error == CURLE_COULDNT_CONNECT) ? CheckError::proxy : TransportError(error);
     return document;
   }
   long status = 0;
@@ -201,69 +216,6 @@ ReleaseDocument FetchReleaseDocument(
   } else if (latest) {
     document.result.error = CheckError::invalid_response;
   }
-#else
-  httplib::SSLClient client(host, 443);
-  if (!client.is_valid()) {
-    document.result.error = CheckError::tls;
-    return document;
-  }
-  client.enable_server_certificate_verification(true);
-  client.enable_server_hostname_verification(true);
-  client.set_follow_location(false);
-  client.set_connection_timeout(connect_timeout);
-  client.set_read_timeout(timeout);
-  client.set_write_timeout(connect_timeout);
-  client.set_max_timeout(timeout);
-#ifdef __linux__
-  // Use the distribution's trust store instead of a build-time OpenSSL path.
-  if (SSL_CTX_load_verify_locations(client.ssl_context(), nullptr, "/etc/ssl/certs") != 1)
-    ERR_clear_error();
-#endif
-  httplib::Headers headers{{"User-Agent", user_agent}, {"Accept", accept}};
-  if (api) headers.emplace("X-GitHub-Api-Version", "2022-11-28");
-  const auto response = client.Get(
-      path, headers,
-      [&](const httplib::Response& header) {
-        document.result.http_status = header.status;
-        if (latest && IsRedirect(header.status)) {
-          document.location = header.get_header_value("Location");
-          if (document.location.empty()) document.result.error = CheckError::invalid_response;
-          return false;
-        }
-        if (header.status != 200) {
-          document.result = HttpError(header.status,
-              header.get_header_value("X-RateLimit-Remaining") == "0" ||
-              header.has_header("Retry-After"));
-          return false;
-        }
-        if (latest) {
-          document.result.error = CheckError::invalid_response;
-          return false;
-        }
-        return true;
-      },
-      [&](const char* data, size_t size) {
-        if (size > document.maximum_bytes - document.body.size()) {
-          document.result.error = CheckError::invalid_response;
-          return false;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        try {
-          document.body.append(data, size);
-        } catch (const std::bad_alloc&) {
-          document.result.error = CheckError::invalid_response;
-          return false;
-        }
-        return true;
-      });
-  if (document.result.error != CheckError::none ||
-      (latest && IsRedirect(document.result.http_status))) return document;
-  if (std::chrono::steady_clock::now() >= deadline) {
-    document.result.error = CheckError::timeout;
-  } else if (!response) {
-    document.result.error = TransportError(response.error());
-  }
-#endif
   return document;
 }
 
@@ -419,7 +371,8 @@ bool MatchesAssetHref(std::string_view href, std::string_view expected) {
 
 CheckResult AddPublicReleaseAssets(
     std::string_view current_version, UpdateChannel channel, CheckResult selected,
-    const std::string& user_agent, std::chrono::steady_clock::time_point deadline) {
+    const std::string& user_agent, std::chrono::steady_clock::time_point deadline,
+    const ConfigCenter::NetworkProxy& proxy) {
   const auto platform = CurrentReleasePlatform();
   std::string prefix;
   std::string suffix;
@@ -436,7 +389,7 @@ CheckResult AddPublicReleaseAssets(
     return selected;
   }
   const auto document = FetchReleaseDocument(
-      ReleaseDocumentKind::assets, user_agent, deadline, selected.tag);
+      ReleaseDocumentKind::assets, user_agent, deadline, proxy, selected.tag);
   if (document.result.error != CheckError::none) return selected;
 
   // The asset list is only evidence that a known filename exists. Never use
@@ -478,12 +431,17 @@ CheckResult CheckForUpdate(std::string_view current_version) {
 }
 
 CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel channel) {
+  return CheckForUpdate(current_version, channel, {});
+}
+
+CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel channel,
+                           const ConfigCenter::NetworkProxy& proxy) {
   const auto validation = SelectRelease(current_version, "[]", channel);
   if (validation.error != CheckError::none) return validation;
   const auto deadline = std::chrono::steady_clock::now() + kCheckDeadline;
   const std::string user_agent = "Farlink/" + std::string(current_version);
   auto api_result = [&] {
-    auto api = FetchReleaseDocument(ReleaseDocumentKind::api, user_agent, deadline);
+    auto api = FetchReleaseDocument(ReleaseDocumentKind::api, user_agent, deadline, proxy);
     if (api.result.error != CheckError::none) return std::move(api.result);
     return SelectRelease(current_version, api.body, channel);
   }();
@@ -492,7 +450,7 @@ CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel chann
   std::optional<CheckResult> no_update;
   for (const auto kind : {ReleaseDocumentKind::atom, ReleaseDocumentKind::latest}) {
     if (std::chrono::steady_clock::now() >= deadline) break;
-    const auto document = FetchReleaseDocument(kind, user_agent, deadline);
+    const auto document = FetchReleaseDocument(kind, user_agent, deadline, proxy);
     if (document.result.error != CheckError::none) continue;
     auto selected = SelectPublicRelease(current_version, channel, kind, document);
     if (!selected) continue;
@@ -501,7 +459,7 @@ CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel chann
       continue;
     }
     return AddPublicReleaseAssets(current_version, channel, std::move(*selected),
-                                  user_agent, deadline);
+                                  user_agent, deadline, proxy);
   }
   // A failed public fallback must not hide API rate limits, TLS failures or
   // the original HTTP status behind an unrelated feed/page parsing error.
@@ -603,7 +561,6 @@ struct DownloadSink {
   }
 };
 
-#ifdef __APPLE__
 size_t CurlSinkWrite(char* data, size_t size, size_t count, void* context) {
   auto& sink = *static_cast<DownloadSink*>(context);
   const size_t bytes = size * count;
@@ -647,11 +604,10 @@ int CurlProgressCallback(void* context, curl_off_t dltotal, curl_off_t dlnow,
   }
   return 0;
 }
-#endif
 
 DownloadResult DownloadTrustedHttps(
     std::string_view user_agent, std::string url, DownloadSink& sink,
-    std::chrono::seconds timeout) {
+    std::chrono::seconds timeout, const ConfigCenter::NetworkProxy& proxy) {
   for (int redirect = 0; redirect <= kMaxRedirects; ++redirect) {
     if (sink.cancel && sink.cancel->load(std::memory_order_acquire)) {
       return {.error = DownloadError::cancelled};
@@ -664,17 +620,16 @@ DownloadResult DownloadTrustedHttps(
       sink.file->seekp(0);
     }
 
-#ifdef __APPLE__
     static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (initialized != CURLE_OK) return {.error = DownloadError::network};
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(
         curl_easy_init(), curl_easy_cleanup);
     if (!client) return {.error = DownloadError::network};
+    if (!ConfigureRoute(client.get(), url, proxy)) return {.error = DownloadError::network};
     std::string location;
     curl_easy_setopt(client.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(client.get(), CURLOPT_USERAGENT, std::string(user_agent).c_str());
-    curl_easy_setopt(client.get(), CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(client.get(), CURLOPT_SSL_VERIFYHOST, 2L);
+    VerifyTls(client.get());
     curl_easy_setopt(client.get(), CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(client.get(), CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(client.get(), CURLOPT_TIMEOUT, static_cast<long>(timeout.count()));
@@ -710,68 +665,6 @@ DownloadResult DownloadTrustedHttps(
       return {.error = DownloadError::http, .http_status = static_cast<int>(status)};
     }
     return {.error = DownloadError::none, .http_status = 200};
-#else
-    httplib::SSLClient client(parsed->host, parsed->port);
-    if (!client.is_valid()) return {.error = DownloadError::tls};
-    client.enable_server_certificate_verification(true);
-    client.enable_server_hostname_verification(true);
-    client.set_follow_location(false);
-    client.set_connection_timeout(10s);
-    client.set_read_timeout(timeout);
-    client.set_write_timeout(10s);
-    client.set_max_timeout(timeout);
-#ifdef __linux__
-    if (SSL_CTX_load_verify_locations(client.ssl_context(), nullptr, "/etc/ssl/certs") != 1)
-      ERR_clear_error();
-#endif
-    const httplib::Headers headers{{"User-Agent", std::string(user_agent)}};
-    int status = 0;
-    std::string location;
-    const auto res = client.Get(
-        parsed->target, headers,
-        [&](const httplib::Response& hdr) {
-          status = hdr.status;
-          if (status == 301 || status == 302 || status == 303 ||
-              status == 307 || status == 308) {
-            location = hdr.get_header_value("Location");
-            return false;
-          }
-          if (status != 200) return false;
-          const std::string cl = hdr.get_header_value("Content-Length");
-          if (!cl.empty()) {
-            try {
-              const uint64_t len = std::stoull(cl);
-              if (len > sink.max_bytes) {
-                sink.overflow = true;
-                return false;
-              }
-              sink.expected_total = len;
-            } catch (...) {
-            }
-          }
-          return true;
-        },
-        [&](const char* data, size_t size) { return sink.Write(data, size); });
-    if (sink.cancelled) return {.error = DownloadError::cancelled};
-    if (sink.io_error) return {.error = DownloadError::io};
-    if (sink.overflow) return {.error = DownloadError::http};
-    if (status == 301 || status == 302 || status == 303 ||
-        status == 307 || status == 308) {
-      const std::string next = ResolveRedirect(url, location);
-      if (next.empty() || !IsTrustedDownloadUrl(next)) {
-        return {.error = DownloadError::invalid_url, .http_status = status};
-      }
-      url = next;
-      continue;
-    }
-    if (status != 0 && status != 200) {
-      return {.error = DownloadError::http, .http_status = status};
-    }
-    if (!res) {
-      return {.error = MapCheckError(TransportError(res.error()))};
-    }
-    return {.error = DownloadError::none, .http_status = 200};
-#endif
   }
   return {.error = DownloadError::http};
 }
@@ -815,7 +708,7 @@ std::optional<std::string> ComputeFileSha256(const std::filesystem::path& path) 
 DownloadResult DownloadVerifiedRelease(
     std::string_view current_version, const CheckResult& release,
     const std::filesystem::path& staging_dir, const std::atomic<bool>& cancel,
-    const std::function<void(DownloadProgress)>& on_progress) {
+    const std::function<void(DownloadProgress)>& on_progress, const ConfigCenter::NetworkProxy& proxy) {
   if (!release.HasVerifiedAsset()) {
     return {.error = DownloadError::invalid_url};
   }
@@ -827,7 +720,7 @@ DownloadResult DownloadVerifiedRelease(
   sums_sink.max_bytes = kMaxChecksumsBytes;
   sums_sink.cancel = &cancel;
   auto sums_res = DownloadTrustedHttps(user_agent, release.checksums_url,
-                                       sums_sink, std::chrono::seconds(20));
+                                       sums_sink, std::chrono::seconds(20), proxy);
   if (sums_res.error != DownloadError::none) return sums_res;
 
   const auto expected = ParseSha256Sums(sums_body, release.asset.name);
@@ -854,7 +747,7 @@ DownloadResult DownloadVerifiedRelease(
     asset_sink.cancel = &cancel;
     asset_sink.on_progress = &on_progress;
     auto asset_res = DownloadTrustedHttps(user_agent, release.asset.download_url,
-                                          asset_sink, kDownloadTimeout);
+                                          asset_sink, kDownloadTimeout, proxy);
     out.flush();
     const bool stream_ok = out.good();
     out.close();

@@ -67,6 +67,8 @@ struct FileTransferState {
     std::string file_label;
     std::string remote_id;
     uint32_t file_id = 0;
+    uint64_t host_generation = 0;
+    uint64_t host_ticket = 0;
   };
   std::queue<QueuedFile> file_send_queue_;
   std::mutex file_queue_mutex_;
@@ -129,6 +131,7 @@ struct RemoteSession {
   // Advertised by peers with a host-side speaker mute backend. The Host
   // mute control must never send host_mute commands without it.
   std::atomic<bool> host_mute_supported_{false};
+  std::atomic<HostMuteState> host_output_mute_{HostMuteState::unknown};
   // UI-thread intent: whether this controller asked the host to mute. The
   // wire command is re-sent on capability advertisement reconnect.
   std::atomic<bool> host_mute_requested_{false};
@@ -160,6 +163,7 @@ struct RemoteSession {
   gallery::PreviewResolutionDebouncer preview_resolution_;
   std::chrono::steady_clock::time_point preview_request_at_{};
   std::atomic<bool> clipboard_allowed_{false};
+  std::atomic<bool> clipboard_requested_{false};
   std::atomic<uint64_t> input_generation_{0};
   std::atomic<bool> audio_allowed_{false};
   std::atomic<int> gallery_preview_width_{0};
@@ -179,6 +183,16 @@ struct RemoteSession {
   std::shared_ptr<lan::Session> lan_session_;
   MiniRtcParams params_;
   bool true_color_444_ = false;  // UI-thread intent, not the negotiated wire format.
+  inline static std::atomic<uint64_t> next_media_binding_{0};
+  std::atomic<uint64_t> media_binding_{++next_media_binding_};
+  bool turn_once_ = false;
+  bool media_reconnect_queued_ = false;
+  std::atomic<bool> host_true_color_ready_{false};
+  std::atomic<bool> supports_microphone_playback_{false};
+  std::atomic<bool> host_microphone_allowed_{false};
+  std::atomic<bool> microphone_pending_{false};
+  std::atomic<bool> microphone_active_{false};
+  std::atomic<const char*> microphone_error_{""};
   MiniRtcPeerPtr* peer_ = nullptr;
   std::shared_ptr<PeerEventHandler> peer_events_;
   std::atomic<bool> closing_{false};

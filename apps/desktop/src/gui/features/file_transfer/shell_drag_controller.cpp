@@ -538,6 +538,7 @@ struct Controller::Impl {
     Message message;
     std::string error;
     if (!ParseMessage(data, size, &message, &error)) return true;
+    if (!callbacks.authorized || !callbacks.authorized(handler, remote)) return true;
     switch (message.kind) {
       case MessageKind::kBegin: OnBegin(handler, remote, message); break;
       case MessageKind::kBeginReply:
@@ -589,7 +590,7 @@ struct Controller::Impl {
         return HasTombstoneLocked(handler, remote, id, true);
       }
     }
-    if (!receiver) return true;
+    if (!receiver || !callbacks.authorized || !callbacks.authorized(handler, remote)) return true;
     try {
       receiver->Receive(data, size);
     } catch (...) {
@@ -620,7 +621,7 @@ struct Controller::Impl {
         return HasTombstoneLocked(handler, remote, ack.file_id, false);
       }
     }
-    if (!sender) return true;
+    if (!sender || !callbacks.authorized || !callbacks.authorized(handler, remote)) return true;
     sender->Ack(data, size);
     Wake();
     return true;
@@ -649,6 +650,13 @@ struct Controller::Impl {
       RemoveStaging(gesture);
     }
     Wake();
+  }
+
+  void RevokeHosted(PeerEventHandler* handler, const std::string& remote) {
+    // Wait out a publication or trash operation that already started. On
+    // return no old gesture can commit, even if the policy is re-enabled.
+    std::lock_guard tick(tick_mutex);
+    Disconnect(handler, remote);
   }
 
   void Run() {
@@ -753,6 +761,10 @@ struct Controller::Impl {
     }
     if (has_job) Resolve(job);
     for (const auto& gesture : gestures) {
+      if (!callbacks.authorized || !callbacks.authorized(gesture->handler, gesture->remote)) {
+        EraseGesture(gesture, true, true);
+        continue;
+      }
       if (!Active(gesture) || gesture->cancelled) continue;
       if (gesture->prepare_pending) PrepareViewerExport(gesture);
       if (!Active(gesture) || gesture->cancelled) continue;
@@ -1099,7 +1111,8 @@ struct Controller::Impl {
       }
     }
     if (!gesture || gesture->cancelled) return;
-    if (!Active(gesture)) return;
+    if (!Active(gesture) || !callbacks.authorized ||
+        !callbacks.authorized(gesture->handler, gesture->remote)) return;
     if (job.kind == Gesture::Kind::kHostExport)
       ResolveHostExport(gesture, job);
     else
@@ -1696,6 +1709,8 @@ struct Controller::Impl {
     std::string reason;
     if (move) {
       for (const auto& source : gesture->sources) {
+        if (gesture->cancelled || !Active(gesture) ||
+            !callbacks.authorized(gesture->handler, gesture->remote)) return;
         const auto result = CommitSource(
             source.path, source.fingerprint,
             callbacks.trash_root ? callbacks.trash_root() : fs::path{});
@@ -1845,6 +1860,7 @@ struct Controller::Impl {
   }
 
   void FinishHostImport(const std::shared_ptr<Gesture>& gesture) {
+    if (!callbacks.authorized(gesture->handler, gesture->remote)) return;
     bool ok = false;
     std::string error;
     fs::path destination;
@@ -2440,6 +2456,10 @@ bool Controller::HandleAck(PeerEventHandler* handler, const std::string& remote,
 void Controller::Disconnect(PeerEventHandler* handler,
                             const std::string& remote) {
   impl_->Disconnect(handler, remote);
+}
+
+void Controller::RevokeHosted(PeerEventHandler* handler, const std::string& remote) {
+  impl_->RevokeHosted(handler, remote);
 }
 
 void Controller::Poll() { impl_->Poll(); }

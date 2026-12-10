@@ -2,16 +2,31 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../theme/farlink_theme.dart';
+import 'app_access_lock.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
+import 'foreground_shortcuts.dart';
+import 'incoming_session.dart';
+import 'local_preferences.dart';
+import 'session_displays.dart';
+import 'session_media.dart';
 import 'session_safety_capabilities.dart';
 import 'native_bridge.dart';
 import 'signaling_binding.dart';
+
+typedef SessionDisplayTool = Map<String, dynamic>? Function(
+  String remoteId, Map<String, dynamic> request,
+);
+
+final sessionDisplayToolProvider = Provider<SessionDisplayTool>(
+  (_) => (id, request) => FarlinkCoreFfi.activeInstance?.sessionTool(id, request),
+);
 
 enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites, settings }
 
@@ -58,14 +73,6 @@ class ToastMessage {
   final bool isError;
 }
 
-const Map<int, int> kDefaultQualityTierBitratesMbps = {
-  0: 30,
-  1: 14,
-  2: 8,
-  3: 4,
-  4: 2,
-};
-
 class FarlinkAppState {
   const FarlinkAppState({
     this.snapshot = const CoreSnapshot(),
@@ -80,13 +87,11 @@ class FarlinkAppState {
     this.quickLaunchByDevice = const {},
     this.themeMode = FarlinkThemeMode.light,
     this.accentColor = FarlinkAccent.signalOrange,
-    this.qualityTierBitratesMbps = kDefaultQualityTierBitratesMbps,
     this.activeSessionId,
     this.smallWindowMode = false,
     this.smallWindowOpacity = 0.92,
     this.fullscreen = false,
     this.showStatsOverlay = false,
-    this.persistStatsOverlay = false,
     this.activeTextureId,
     this.pendingError,
     this.latestToast,
@@ -94,13 +99,20 @@ class FarlinkAppState {
   });
 
   final CoreSnapshot snapshot;
+  AppLockState? get appLock => snapshot.appLock;
+  bool get appLocked => appLock?.locked == true;
   final HomeSection section;
   final int settingsTab;
   final String? selectedDeviceId;
   final bool myDevicesExpanded;
   final bool remoteAssistExpanded;
   final bool addDeviceBannerDismissed;
-  bool get allowRemoteAssist => snapshot.local.allowRemoteAssist;
+  bool? get configuredRemoteAssist => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.reportedRemoteAssist
+      : null;
+  bool? get configuredConfirmIncomingConnections => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.confirmIncomingConnections
+      : null;
   bool get mobileViewer =>
       snapshot.local.platform == 'android' || snapshot.local.platform == 'ios';
   String? get configuredReceiveDirectory => snapshot.coreLoaded && !mobileViewer
@@ -109,18 +121,24 @@ class FarlinkAppState {
   bool? get configuredSaveRemotePreviews => snapshot.coreLoaded && !mobileViewer
       ? snapshot.local.savedRemotePreviews
       : null;
+  bool? get configuredSameAccountControl => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.allowSameAccountControl
+      : null;
+  bool? get configuredHostFileTransfer => snapshot.coreLoaded && !mobileViewer
+      ? snapshot.local.hostFileTransferAllowed
+      : null;
   final int verifyModeIndex;
   final Set<String> favoriteDeviceIds;
   final Map<String, List<QuickLaunchItem>> quickLaunchByDevice;
   final FarlinkThemeMode themeMode;
   final FarlinkAccent accentColor;
-  final Map<int, int> qualityTierBitratesMbps;
+  List<BitrateTier> get bitrateTiers => snapshot.local.preferences.bitrateTiers ?? defaultBitrateTiers;
   final String? activeSessionId;
   final bool smallWindowMode;
   final double smallWindowOpacity;
   final bool fullscreen;
   final bool showStatsOverlay;
-  final bool persistStatsOverlay;
+  bool get persistStatsOverlay => snapshot.local.preferences.showNetworkOverlay == true;
   final int? activeTextureId;
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
@@ -139,13 +157,15 @@ class FarlinkAppState {
 
   RemoteSessionState? get activeSession => _resolveActiveSession();
 
-  // Input routing only uses the session ID, status and view-only flags, which
-  // the native row owns. Don't copy UI preferences per input event. Keep the
-  // same fallback when no native row exists (mobile or a pending desktop row).
+  // Key events need native routing fields, not a merged UI preference copy.
+  RemoteSessionState? get activeKeyboardSession => _activeInputSession;
+
+  // Desktop input follows native rows. Mobile sessions arrive through the platform channel.
   RemoteSessionState? get _activeInputSession =>
       _resolveActiveSession(mergeUiOverrides: false);
 
   RemoteSessionState? _resolveActiveSession({bool mergeUiOverrides = true}) {
+    if (appLocked) return null;
     final id = activeSessionId;
     if (id == null) return null;
     for (final s in snapshot.sessions) {
@@ -153,29 +173,25 @@ class FarlinkAppState {
         if (!mergeUiOverrides) return s;
         final ov = sessionOverrides[id];
         if (ov == null) return s;
-        return s.copyWith(
-          cursorMode: ov.cursorMode,
-          useMacShortcuts: ov.useMacShortcuts,
-          autoLockScreen: ov.autoLockScreen,
-          resolutionMode: ov.resolutionMode,
-          selectedResolution: ov.selectedResolution,
-          displayScalePercent: ov.displayScalePercent,
-          hdrEnabled: ov.hdrEnabled,
-          autoUnlockHost: ov.autoUnlockHost,
-          twoFactorUnlock: ov.twoFactorUnlock,
-          restoreHostAudioOnExit: ov.restoreHostAudioOnExit,
-          sendSystemShortcuts: ov.sendSystemShortcuts,
-          microphoneEnabled: ov.microphoneEnabled,
-        );
+        return s.copyWith(cursorMode: ov.cursorMode);
       }
     }
-    return sessionOverrides[id];
+    final cached = sessionOverrides[id];
+    if (mobileViewer) return cached;
+    if (!mergeUiOverrides || cached == null) return null;
+    if (cached.isConnected) return cached.copyWith(status: 'disconnected');
+    return identical(cached.media, const SessionMediaState())
+        ? cached
+        : cached.copyWith(retireMedia: true);
   }
 
   FarlinkAppState withDesktopSnapshot(
     CoreSnapshot next, {
     required bool userNavigated,
   }) {
+    if (next.appLock?.locked == true) {
+      return copyWith(snapshot: next, clearError: true, clearToast: true);
+    }
     final autoDeviceDetail =
         !userNavigated && section == HomeSection.deviceDetail;
     final firstId = selectedDeviceId == null || autoDeviceDetail
@@ -189,10 +205,17 @@ class FarlinkAppState {
         nextSection = HomeSection.remoteAssist;
       }
     }
+    final preferences = next.local.preferences;
+    final overlayChanged = preferences.showNetworkOverlay != snapshot.local.preferences.showNetworkOverlay;
     return copyWith(
       snapshot: next,
       selectedDeviceId: selectedDeviceId ?? firstId,
       section: nextSection,
+      themeMode: FarlinkThemeMode.values.asNameMap()[preferences.themeMode],
+      accentColor: FarlinkAccent.values.asNameMap()[preferences.accentColor],
+      clearError: appLocked,
+      clearToast: appLocked,
+      showStatsOverlay: overlayChanged ? preferences.showNetworkOverlay : null,
     );
   }
 
@@ -209,19 +232,18 @@ class FarlinkAppState {
     Map<String, List<QuickLaunchItem>>? quickLaunchByDevice,
     FarlinkThemeMode? themeMode,
     FarlinkAccent? accentColor,
-    Map<int, int>? qualityTierBitratesMbps,
     String? activeSessionId,
     bool clearActiveSession = false,
     bool? smallWindowMode,
     double? smallWindowOpacity,
     bool? fullscreen,
     bool? showStatsOverlay,
-    bool? persistStatsOverlay,
     int? activeTextureId,
     bool clearTextureId = false,
     ConnectErrorReport? pendingError,
     bool clearError = false,
     ToastMessage? latestToast,
+    bool clearToast = false,
     Map<String, RemoteSessionState>? sessionOverrides,
   }) {
     return FarlinkAppState(
@@ -238,8 +260,6 @@ class FarlinkAppState {
       quickLaunchByDevice: quickLaunchByDevice ?? this.quickLaunchByDevice,
       themeMode: themeMode ?? this.themeMode,
       accentColor: accentColor ?? this.accentColor,
-      qualityTierBitratesMbps:
-          qualityTierBitratesMbps ?? this.qualityTierBitratesMbps,
       activeSessionId: clearActiveSession
           ? null
           : (activeSessionId ?? this.activeSessionId),
@@ -247,12 +267,11 @@ class FarlinkAppState {
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       fullscreen: fullscreen ?? this.fullscreen,
       showStatsOverlay: showStatsOverlay ?? this.showStatsOverlay,
-      persistStatsOverlay: persistStatsOverlay ?? this.persistStatsOverlay,
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
       pendingError: clearError ? null : (pendingError ?? this.pendingError),
-      latestToast: latestToast ?? this.latestToast,
+      latestToast: clearToast ? null : (latestToast ?? this.latestToast),
       sessionOverrides: sessionOverrides ?? this.sessionOverrides,
     );
   }
@@ -298,11 +317,42 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String _mobileSignal = 'connecting';
   String _mobileDeviceId = '';
   final _pressedKeys = <int>{};
+  String? _pressedKeyPeer;
+  int _microphoneIntent = 0;
   final _pressedButtons = <int>{};
   double _pointerX = 0;
   double _pointerY = 0;
 
   bool get hasLiveCore => _ffi != null || _mobileReady;
+
+  bool get supportsAppLock => state.appLock != null && _ffi?.supportsAppLock == true;
+
+  void recordAppActivity() {
+    final lock = state.appLock;
+    if (lock == null || !lock.enabled || lock.locked) return;
+    if (_ffi?.appLock(AppLockAction.activity) == AppLockResult.locked) {
+      _pullSnapshot(force: true);
+    }
+  }
+
+  AppLockResult changeAppLock(
+    AppLockAction action, {
+    String? currentPassword,
+    String? newPassword,
+    int idleMinutes = 0,
+    bool lockOnStart = false,
+  }) {
+    if (!supportsAppLock) return AppLockResult.unavailable;
+    final result = _ffi!.appLock(
+      action,
+      currentPassword: currentPassword,
+      newPassword: newPassword,
+      idleMinutes: idleMinutes,
+      lockOnStart: lockOnStart,
+    );
+    _pullSnapshot(force: true);
+    return result;
+  }
 
   Future<void> _startMobile() async {
     try {
@@ -368,6 +418,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final name = (args['displayName'] as String?)?.trim() ?? '';
     if (status == 'closed' || status == 'disconnected' || status == 'failed') {
       _pressedKeys.clear();
+      _pressedKeyPeer = null;
       _pressedButtons.clear();
     }
     _updateSessionOverride(
@@ -511,22 +562,45 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (ffi == null) return;
     final ver = ffi.stateVersion();
     if (!force && ver == _lastVersion) return;
-    _lastVersion = ver;
     final raw = ffi.snapshotJson();
     if (raw.isEmpty || raw == '{}') return;
     try {
       final next = CoreSnapshot.fromJsonString(raw);
-      final activeId = state.activeSessionId;
-      if (activeId != null &&
-          next.sessions.any((s) => s.remoteId == activeId && s.isFailed)) {
-        _pressedButtons.clear();
-        _pressedKeys.clear();
+      _lastVersion = next.stateVersion;
+      final active = state._activeInputSession;
+      if (active != null && active.isConnected &&
+          !next.sessions.any((s) => s.remoteId == active.remoteId &&
+              s.media.binding == active.media.binding &&
+              s.isConnected && !s.watchOnly && !s.viewOnlyLocked)) {
+        releaseSessionInput();
       }
-      state = state.withDesktopSnapshot(next, userNavigated: _userNavigated);
+      final before = state;
+      final locking = next.appLock?.locked == true && !before.appLocked;
+      final updated = before.withDesktopSnapshot(next, userNavigated: _userNavigated);
+      if (locking) {
+        ++_microphoneIntent;
+        state = updated.copyWith(
+          clearActiveSession: true,
+          clearTextureId: true,
+          sessionOverrides: const {},
+        );
+        if (before.activeSessionId case final id?) {
+          unawaited(
+            FarlinkNativeBridge.unregisterVideoTexture(id).catchError((Object _) {}),
+          );
+        }
+        if (before.smallWindowMode) {
+          unawaited(setSmallWindowMode(false).catchError((Object _) {}));
+        }
+        if (before.fullscreen) unawaited(setFullscreen(false));
+      } else {
+        state = updated;
+      }
     } catch (_) {}
   }
 
   void emitToast(String title, {String? detail, bool isError = false}) {
+    if (state.appLocked) return;
     state = state.copyWith(
       latestToast: ToastMessage(
         id: ++_toastSeq,
@@ -574,18 +648,96 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void setAllowRemoteAssist(bool enabled) {
-    final rc =
-        _ffi?.updateSettingsJson(
-          jsonEncode({'allow_remote_assist': enabled}),
-        ) ??
-        -1;
-    if (rc != 0) {
-      emitToast('未能更改远程协助设置', isError: true);
+    if (state.configuredRemoteAssist == null) return;
+    _pullSnapshot(force: true);
+    final current = state.configuredRemoteAssist;
+    if (current == null || current == enabled) return;
+    final rc = sendRemoteAssistRequest(enabled);
+    _pullSnapshot(force: true);
+    if (rc != 0 || state.configuredRemoteAssist != enabled) {
+      emitToast('本机未确认远程协助设置已生效', isError: true);
       return;
     }
-    _pullSnapshot(force: true);
     emitToast(enabled ? '已允许远程协助' : '已关闭远程协助');
   }
+
+  @protected
+  int? sendRemoteAssistRequest(bool enabled) => _ffi?.updateSettingsJson(
+    jsonEncode({'allow_remote_assist': enabled}),
+  );
+
+  void setConfirmIncomingConnections(bool enabled) {
+    if (state.configuredConfirmIncomingConnections == null) return;
+    _pullSnapshot(force: true);
+    final current = state.configuredConfirmIncomingConnections;
+    if (current == null || current == enabled) return;
+    final rc = sendConfirmIncomingConnectionsRequest(enabled);
+    _pullSnapshot(force: true);
+    if (rc != 0 || state.configuredConfirmIncomingConnections != enabled) {
+      emitToast('本机未确认入站弹窗设置已生效', isError: true);
+      return;
+    }
+    emitToast(enabled ? '已开启连接前本机弹窗确认' : '已关闭连接前本机弹窗确认');
+  }
+
+  @protected
+  int? sendConfirmIncomingConnectionsRequest(bool enabled) =>
+      _ffi?.updateSettingsJson(
+        jsonEncode({'confirm_incoming_connections': enabled}),
+      );
+
+  void setIncomingConfirmationUi(bool enabled, {bool refresh = true}) {
+    if (!state.snapshot.coreLoaded || state.mobileViewer) return;
+    sendIncomingConfirmationUiRequest(enabled);
+    if (refresh) _pullSnapshot(force: true);
+  }
+
+  @protected
+  Map<String, dynamic>? sendIncomingConfirmationUiRequest(bool enabled) =>
+      _ffi?.sessionTool('', {
+        'op': 'incoming_confirmation_ui',
+        'enabled': enabled,
+      });
+
+  bool decideIncomingRequest(
+    String remoteId,
+    int ticket, {
+    required bool allow,
+  }) {
+    if (!state.snapshot.coreLoaded || state.mobileViewer || state.appLocked) {
+      return false;
+    }
+    final rows = state.snapshot.incomingConfirmationRequests;
+    if (!rows.any((row) => row.remoteId == remoteId && row.ticket == ticket)) {
+      emitToast('该连接请求已过期或变更', isError: true);
+      return false;
+    }
+    final result = sendIncomingConfirmationDecision(
+      remoteId,
+      ticket,
+      allow: allow,
+    );
+    if (result?['ok'] != true) {
+      emitToast(switch (result?['error']) {
+        'session_replaced' => '该连接请求已过期或变更',
+        'app_locked' => '客户端已锁定',
+        _ => '无法处理该连接请求',
+      }, isError: true);
+    }
+    _pullSnapshot(force: true);
+    return result?['ok'] == true;
+  }
+
+  @protected
+  Map<String, dynamic>? sendIncomingConfirmationDecision(
+    String remoteId,
+    int ticket, {
+    required bool allow,
+  }) => _ffi?.sessionTool(remoteId, {
+    'op': 'decide_incoming_request',
+    'ticket': ticket,
+    'allow': allow,
+  });
 
   void setVerifyMode(int idx) {
     state = state.copyWith(verifyModeIndex: idx);
@@ -632,21 +784,107 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       FarlinkThemeMode.dark => FarlinkThemeMode.system,
       FarlinkThemeMode.system => FarlinkThemeMode.light,
     };
-    state = state.copyWith(themeMode: next);
+    setThemeMode(next);
   }
 
-  // TODO(backend): persist theme_mode and accent_color via updateSettingsJson.
   void setThemeMode(FarlinkThemeMode mode) {
-    if (state.themeMode != mode) {
+    if (state.snapshot.local.preferences.themeMode == null) {
       state = state.copyWith(themeMode: mode);
+      return;
     }
+    _savePreference('theme_mode', mode.name, (p) => p.themeMode);
   }
 
   void setAccentColor(FarlinkAccent accent) {
-    if (state.accentColor != accent) {
+    if (state.snapshot.local.preferences.accentColor == null) {
       state = state.copyWith(accentColor: accent);
+      return;
     }
+    _savePreference('accent_color', accent.name, (p) => p.accentColor);
   }
+
+  bool setAutomaticUpdateChecks(bool enabled) =>
+      _savePreference('automatic_update_checks', enabled, (p) => p.automaticUpdateChecks);
+
+  bool setDragDropPrompt(bool enabled) =>
+      _savePreference('drag_drop_prompt', enabled, (p) => p.dragDropPrompt);
+
+  Future<bool> hostDropWindow(String op, int token, {int? id}) async {
+    final handle = _ffi?.rawHandle;
+    final address = _ffi?.shellDragCommandAddress;
+    if (handle == null || address == null) return false;
+    return FarlinkNativeBridge.shellDragView(
+      coreHandleAddress: handle.address, commandAddress: address,
+      request: {'op': op, 'token': token, 'id': ?id},
+    );
+  }
+
+  void confirmHostDrop(IncomingSession target, HostFileDropOffer offer) {
+    final snapshot = state.snapshot;
+    final current = snapshot.local.preferences.hostFileDrop;
+    if (snapshot.local.preferences.dragDropPrompt != true ||
+        current?.id != offer.id || current?.token != offer.token ||
+        !snapshot.incomingSessions.any((s) => s.canSendFiles &&
+            s.remoteId == target.remoteId && s.ticket == target.ticket)) {
+      unawaited(hostDropWindow('dismiss_host_drop', offer.token, id: offer.id));
+      emitToast('发送提示已过期，或对方已断开。', isError: true);
+      return;
+    }
+    try {
+      final client = _ffi?.fileTransfers(target.remoteId);
+      if (client == null) throw const FarlinkFileTransferException('core_unavailable');
+      client.confirmHostDrop(ticket: target.ticket, token: offer.token, id: offer.id);
+      emitToast('文件已加入发送队列');
+    } on FarlinkFileTransferException catch (error) {
+      unawaited(hostDropWindow('dismiss_host_drop', offer.token, id: offer.id));
+      emitToast(switch (error.code) {
+        'file_unreadable' => '只能发送可读的普通文件。',
+        'drop_expired' => '发送提示已过期，请重新拖入文件。',
+        'host_file_transfer_disabled' || 'session_not_allowed' => '该会话已不能接收文件。',
+        _ => '无法加入文件发送队列。',
+      }, isError: true);
+    }
+    _pullSnapshot(force: true);
+  }
+
+  bool setClipboardAssistDetect(bool enabled) =>
+      _savePreference('clipboard_assist_detect', enabled, (p) => p.clipboardAssistDetect);
+
+  bool setOpenAtLogin(bool enabled) =>
+      _savePreference('open_at_login', enabled, (p) => p.openAtLogin);
+
+  bool setCapturePreventSleep(bool enabled) =>
+      _savePreference('capture_prevent_sleep', enabled, (p) => p.capturePreventSleep);
+
+  bool setNetworkProxy(NetworkProxy proxy) => _savePreference(
+      'network_proxy', proxy, (p) => p.proxy, wire: proxy.toJson());
+
+  void checkForUpdate() => _runUpdateCommand('check_for_update');
+  void openUpdateRelease() => _runUpdateCommand('open_update_release');
+
+  void _runUpdateCommand(String key) {
+    if (!state.snapshot.coreLoaded || state.snapshot.local.preferences.updateCheckStatus == null) return;
+    if (sendLocalPreference({key: true}) != 0) {
+      emitToast(key == 'check_for_update' ? '无法开始检查更新' : '无法打开发布页', isError: true);
+      return;
+    }
+    _pullSnapshot(force: true);
+  }
+
+  bool _savePreference<T>(String key, T value, T? Function(LocalPreferences) read,
+      {Object? wire, bool Function(T, T?)? matches}) {
+    final saved = read(state.snapshot.local.preferences);
+    if (!state.snapshot.coreLoaded || state.mobileViewer || saved == null) return false;
+    final rc = sendLocalPreference({key: wire ?? value});
+    _pullSnapshot(force: true);
+    final actual = read(state.snapshot.local.preferences);
+    if (rc == 0 && (matches?.call(value, actual) ?? value == actual)) return true;
+    emitToast(rc == -2 ? '设置值无效，未保存' : '未能确认保存设置', isError: true);
+    return false;
+  }
+
+  @protected
+  int? sendLocalPreference(Map<String, Object?> patch) => _ffi?.updateSettingsJson(jsonEncode(patch));
 
   void clearError() {
     state = state.copyWith(clearError: true);
@@ -720,6 +958,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     required bool watchOnly,
     bool viewOnlyLocked = false,
   }) async {
+    suspendSessionMicrophone();
+    releaseSessionInput();
     final overrides = Map<String, RemoteSessionState>.from(
       state.sessionOverrides,
     );
@@ -826,6 +1066,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   Future<void> disconnectActiveSession() async {
     final id = state.activeSessionId;
     if (id == null) return;
+    suspendSessionMicrophone();
     releaseSessionInput();
     final attempt = _mobileAttempt;
     _mobileAttempt = null;
@@ -993,6 +1234,67 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     });
   }
 
+  bool setAllowSameAccountControl(bool enabled) {
+    if (state.configuredSameAccountControl == null) return false;
+    _pullSnapshot(force: true);
+    final current = state.configuredSameAccountControl;
+    if (current == null) return false;
+    if (current == enabled) return true;
+    final rc = sendSameAccountControlRequest(enabled);
+    _pullSnapshot(force: true);
+    if (rc != 0 || state.configuredSameAccountControl != enabled) {
+      emitToast('未能确认同账号控制设置，请检查本机设置', isError: true);
+      return false;
+    }
+    emitToast('已保存同账号控制设置');
+    return true;
+  }
+
+  @protected
+  int? sendSameAccountControlRequest(bool enabled) => _ffi?.updateSettingsJson(
+    jsonEncode({'allow_same_account_control': enabled}),
+  );
+
+  bool setHostFileTransferAllowed(bool allowed) {
+    if (state.configuredHostFileTransfer == null) return false;
+    _pullSnapshot(force: true);
+    final current = state.configuredHostFileTransfer;
+    if (current == null) return false;
+    if (current == allowed) return true;
+    final rc = sendHostFileTransferRequest(allowed);
+    _pullSnapshot(force: true);
+    if (rc != 0 || state.configuredHostFileTransfer != allowed) {
+      emitToast('本机未确认文件互传设置已生效', isError: true);
+      return false;
+    }
+    emitToast('已保存文件互传设置');
+    return true;
+  }
+
+  @protected
+  int? sendHostFileTransferRequest(bool allowed) => _ffi?.updateSettingsJson(
+    jsonEncode({'host_file_transfer_allowed': allowed}),
+  );
+
+  bool setMicrophonePlaybackAllowed(bool enabled) =>
+      _updateHostMediaSetting('allow_microphone_playback', enabled, microphone: true);
+
+  bool setHostTrueColor444(bool enabled) =>
+      _updateHostMediaSetting('host_true_color_444', enabled, microphone: false);
+
+  bool _updateHostMediaSetting(String key, bool enabled, {required bool microphone}) {
+    final ffi = _ffi;
+    if (ffi == null || state.mobileViewer) return false;
+    final result = ffi.updateSettingsJson(jsonEncode({key: enabled}));
+    _pullSnapshot(force: true);
+    final local = state.snapshot.local;
+    final saved = microphone ? local.microphonePlaybackAllowed : local.hostTrueColor444;
+    if (result == 0 && saved == enabled) return true;
+    final reason = microphone ? local.microphonePlaybackUnavailable : local.hostTrueColorUnavailable;
+    emitToast(sessionMediaReason(reason), isError: true);
+    return false;
+  }
+
   Future<bool> setShareLanWakeMac(bool enabled) async {
     final snapshot = state.snapshot;
     if (state.mobileViewer ||
@@ -1098,13 +1400,55 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   int? sendReceiveDirectoryRequest(String path) =>
       _ffi?.updateSettingsJson(jsonEncode({'file_transfer_save_path': path}));
 
+  bool setForegroundShortcuts(
+    ForegroundShortcuts shortcuts, {
+    required ForegroundShortcuts expected,
+  }) {
+    _pullSnapshot(force: true);
+    final current = state.snapshot.local.foregroundShortcuts;
+    if (current == null || current != expected) return false;
+    if (current == shortcuts) return true;
+    final result = _ffi?.updateSettingsJson(jsonEncode({
+      'foreground_shortcuts': shortcuts.toJson(),
+    }));
+    _pullSnapshot(force: true);
+    return result == 0 && state.snapshot.local.foregroundShortcuts == shortcuts;
+  }
+
+  void setCtrlCommandSwap(String remoteId, bool enabled) {
+    final session = state._activeInputSession;
+    if (session == null || session.remoteId != remoteId || !session.isConnected ||
+        session.watchOnly || session.viewOnlyLocked || session.ctrlCommandSwap == null) {
+      return;
+    }
+    final result = _ffi?.updateSettingsJson(jsonEncode({
+      'ctrl_command_swap': {'remote_id': remoteId, 'enabled': enabled},
+    }));
+    _pullSnapshot(force: true);
+    if (result != 0 || state._activeInputSession?.remoteId != remoteId ||
+        state._activeInputSession?.ctrlCommandSwap != enabled) {
+      emitToast('无法确认 Ctrl / Command 互换设置已保存', isError: true);
+    }
+  }
+
+  void sendWindowsAppSwitch(String remoteId) {
+    final session = state._activeInputSession;
+    if (session == null || session.remoteId != remoteId ||
+        session.platform != 'windows' || !session.isConnected ||
+        session.watchOnly || session.viewOnlyLocked) return;
+    releaseSessionInput();
+    sendKey(keyCode: 0xa4, isDown: true);
+    sendKey(keyCode: 0x09, isDown: true);
+    sendKey(keyCode: 0x09, isDown: false);
+    sendKey(keyCode: 0xa4, isDown: false);
+  }
+
   // --- Session Control Center operations ---
 
   void setSessionQuality({
     int? qualityPreset,
     int? targetFps,
     int? bitrateCapBps,
-    bool? trueColor,
     bool? customBitrate,
   }) {
     final s = state.activeSession;
@@ -1118,7 +1462,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             if (qualityPreset != null) 'preset': qualityPreset,
             if (targetFps != null) 'fps': targetFps,
             if (bitrateCapBps != null) 'bitrate': bitrateCapBps,
-            if (trueColor != null) 'trueColor': trueColor,
           },
           (cur) =>
               cur.copyWith(qualityPreset: qualityPreset, targetFps: targetFps),
@@ -1131,20 +1474,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       qualityPreset: qualityPreset ?? -1,
       targetFps: targetFps ?? -1,
       bitrateCapBps: bitrateCapBps ?? -1,
-      trueColor: trueColor == null ? -1 : (trueColor ? 1 : 0),
     );
-    if (rc != null && rc != 0) {
-      // The core also uses -2 for invalid quality/FPS, so only identify a
-      // true-color rejection when no other setting was sent.
-      final trueColorOnly =
-          trueColor != null &&
-          qualityPreset == null &&
-          targetFps == null &&
-          bitrateCapBps == null;
-      emitToast(
-        rc == -2 && trueColorOnly ? '当前连接不能切换真彩，此次未保存' : '无法应用画质设置',
-        isError: true,
-      );
+    if (rc != 0) {
+      emitToast('无法应用画质设置', isError: true);
       return;
     }
     _updateSessionOverride(
@@ -1160,7 +1492,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         customBitrateMbps: bitrateCapBps != null && bitrateCapBps > 0
             ? (bitrateCapBps ~/ 1000000).clamp(1, 500)
             : cur.customBitrateMbps,
-        trueColor: trueColor,
       ),
     );
     if (_ffi != null) _pullSnapshot(force: true);
@@ -1172,64 +1503,86 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     required int qualityPreset,
     required int targetFps,
     required int bitrateCapBps,
-    required int trueColor,
   }) => _ffi?.sessionSetQuality(
     remoteId: remoteId,
     qualityPreset: qualityPreset,
     targetFps: targetFps,
     bitrateCapBps: bitrateCapBps,
-    trueColor: trueColor,
+    trueColor: -1,
   );
 
-  // TODO(backend): persist quality_tier_bitrates_mbps via updateSettingsJson.
-  void setQualityTierBitrates(Map<int, int> tiers) {
-    final next = <int, int>{};
-    for (final entry in kDefaultQualityTierBitratesMbps.entries) {
-      next[entry.key] = (tiers[entry.key] ?? entry.value).clamp(1, 500);
+  bool setBitrateTiers(List<BitrateTier> tiers) => _savePreference(
+      'bitrate_tiers', tiers, (p) => p.bitrateTiers,
+      wire: tiers.map((tier) => tier.toJson()).toList(), matches: listEquals);
+
+  void setSessionBitrate(int mbps, {bool custom = false}) {
+    final session = state.activeSession;
+    if (session == null) return;
+    if (state.snapshot.local.preferences.bitrateTiers == null) {
+      setSessionQuality(bitrateCapBps: mbps * 1000000, customBitrate: custom);
+      return;
     }
-    state = state.copyWith(qualityTierBitratesMbps: Map.unmodifiable(next));
-    final s = state.activeSession;
-    if (s != null && !s.customBitrateEnabled && s.bitrateCapBps > 0) {
-      final tierMbps = next[s.qualityPreset];
-      if (tierMbps != null) {
-        setSessionQuality(
-          qualityPreset: s.qualityPreset,
-          bitrateCapBps: tierMbps * 1000000,
-          customBitrate: false,
-        );
-      }
+    final result = _ffi?.sessionTool(session.remoteId, {
+      'op': 'set_bitrate', 'bps': mbps * 1000000, 'custom': custom,
+    });
+    if (result?['ok'] != true) {
+      emitToast('无法应用此会话的码率上限', isError: true);
+      return;
     }
-    emitToast('已更新画质档位码率');
+    _pullSnapshot(force: true);
   }
 
-  void selectSessionDisplay(int index) {
+  void selectMobileSessionDisplay(int index) {
     final s = state.activeSession;
-    if (s == null) return;
-    if (state.mobileViewer) {
-      unawaited(
-        _mobileSetting(s, 'display', {
-          'index': index,
-        }, (cur) => cur.copyWith(selectedDisplay: index)),
-      );
+    if (!state.mobileViewer || s == null || !s.isConnected ||
+        s.watchOnly || s.viewOnlyLocked || index < 0 || index >= s.displayCount) return;
+    unawaited(_mobileSetting(s, 'display', {'index': index},
+        (cur) => cur.copyWith(selectedDisplay: index)));
+  }
+
+  void selectSessionDisplay(RemoteSessionState expected,
+      SessionDisplaySource target, SessionDisplayTool tool) {
+    final key = target.key;
+    if (key == null) return;
+    _sendSessionDisplayAction(expected, tool, 'select_display_source',
+        expected.displays.target(target, key));
+  }
+
+  void changeSessionVirtualDisplay(RemoteSessionState expected,
+      SessionDisplayTool tool, {required bool create}) {
+    final key = expected.displays.ownedVirtualKey;
+    _sendSessionDisplayAction(expected, tool,
+        create ? 'create_virtual_display' : 'release_virtual_display', {
+      'display_binding': expected.displays.binding,
+      if (!create) 'display_key': key,
+    });
+  }
+
+  void _sendSessionDisplayAction(RemoteSessionState expected,
+      SessionDisplayTool tool, String op, Map<String, dynamic> fields) {
+    final current = state.activeSession;
+    if (state.mobileViewer || !state.snapshot.coreLoaded || current == null ||
+        !current.isConnected || current.watchOnly || current.viewOnlyLocked ||
+        current.remoteId != expected.remoteId || !expected.displays.available ||
+        current.displays.binding != expected.displays.binding ||
+        current.displays.revision != expected.displays.revision) {
+      emitToast(sessionDisplayActionError('display_replaced'), isError: true);
       return;
     }
-    final rc = _ffi?.sessionSelectDisplay(s.remoteId, index);
-    if (rc != null && rc != 0) {
-      emitToast('无法切换显示屏', isError: true);
-      return;
-    }
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(selectedDisplay: index),
-    );
+    final response = tool(expected.remoteId, {'op': op, ...fields});
     if (_ffi != null) _pullSnapshot(force: true);
-    emitToast('已切换至显示器 ${index + 1}');
+    if (response?['ok'] != true) {
+      emitToast(sessionDisplayActionError(response?['error']), isError: true);
+    }
   }
 
   void setWatchOnly(bool watchOnly) {
     final s = state.activeSession;
     if (s == null || s.viewOnlyLocked) return;
-    if (watchOnly) releaseSessionInput();
+    if (watchOnly) {
+      suspendSessionMicrophone();
+      releaseSessionInput();
+    }
     if (state.mobileViewer) {
       unawaited(
         _mobileSetting(s, 'watchOnly', {
@@ -1238,11 +1591,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       );
       return;
     }
-    _ffi?.sessionSetWatchOnly(s.remoteId, watchOnly);
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(watchOnly: watchOnly),
-    );
+    final result = _ffi?.sessionSetWatchOnly(s.remoteId, watchOnly);
+    _pullSnapshot(force: true);
+    if (result != 0 || state._activeInputSession?.watchOnly != watchOnly) {
+      emitToast('无法切换观看模式', isError: true);
+      return;
+    }
     emitToast(watchOnly ? '已切换至观看模式' : '已返回操作模式');
   }
 
@@ -1336,60 +1690,107 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
-  // TODO(backend): Wire auto-lock screen on disconnect to core session policy.
-  void setAutoLockScreen(bool enabled) {
-    final s = state.activeSession;
-    if (s == null) return;
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(autoLockScreen: enabled),
-    );
+  bool _isSameMediaSession(String remoteId, int? binding) {
+    final current = state._activeInputSession;
+    return !state.mobileViewer && state.snapshot.coreLoaded && binding != null &&
+        current?.isConnected == true && current?.remoteId == remoteId &&
+        current?.media.binding == binding;
   }
 
-  // TODO(backend): Wire resolution/scale, HDR, auto-unlock,
-  // 2FA, shortcut pass-through, and microphone to core/native channels.
-  void updateSessionUiStub({
-    int? resolutionMode,
-    String? selectedResolution,
-    int? displayScalePercent,
-    bool? hdrEnabled,
-    bool? autoUnlockHost,
-    bool? twoFactorUnlock,
-    bool? restoreHostAudioOnExit,
-    bool? sendSystemShortcuts,
-    bool? microphoneEnabled,
-  }) {
-    final s = state.activeSession;
-    if (s == null) return;
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(
-        resolutionMode: resolutionMode,
-        selectedResolution: selectedResolution,
-        displayScalePercent: displayScalePercent,
-        hdrEnabled: hdrEnabled,
-        autoUnlockHost: autoUnlockHost,
-        twoFactorUnlock: twoFactorUnlock,
-        restoreHostAudioOnExit: restoreHostAudioOnExit,
-        sendSystemShortcuts: sendSystemShortcuts,
-        microphoneEnabled: microphoneEnabled,
-      ),
-    );
+  Future<void> toggleSessionMicrophone(String remoteId, int? binding) async {
+    if (!_isSameMediaSession(remoteId, binding)) return;
+    final media = state._activeInputSession!.media;
+    if (media.microphoneRequested) {
+      suspendSessionMicrophone();
+      _pullSnapshot(force: true);
+      return;
+    }
+    if (!media.canToggleMicrophone) return;
+    final intent = ++_microphoneIntent;
+    final allowed = await requestSessionMicrophonePermission();
+    if (!mounted || intent != _microphoneIntent ||
+        !_isSameMediaSession(remoteId, binding)) return;
+    if (!allowed) {
+      emitToast(sessionMediaReason('microphone_permission'), isError: true);
+      return;
+    }
+    final response = sendSessionMediaRequest(remoteId, {
+      'op': 'set_microphone', 'media_binding': binding, 'enabled': true,
+    });
+    _pullSnapshot(force: true);
+    if (response?['ok'] != true) {
+      emitToast(sessionMediaReason(response?['error']), isError: true);
+    }
   }
+
+  @protected
+  Future<bool> requestSessionMicrophonePermission() async {
+    try {
+      return await FarlinkNativeBridge.requestMicrophonePermission();
+    } on Exception {
+      return false;
+    }
+  }
+
+  void suspendSessionMicrophone() {
+    ++_microphoneIntent;
+    final session = state._activeInputSession;
+    if (session == null || !session.media.microphoneRequested) return;
+    sendSessionMediaRequest(session.remoteId, {
+      'op': 'set_microphone', 'media_binding': session.media.binding, 'enabled': false,
+    });
+    // The regular snapshot pull reflects teardown; this also runs during disposal.
+  }
+
+  void setSessionTrueColor(RemoteSessionState expected, bool enabled) {
+    _reconnectSessionMedia(expected, {'op': 'set_true_color', 'enabled': enabled});
+  }
+
+  void useSessionTurnOnce(RemoteSessionState expected, String transport) {
+    _reconnectSessionMedia(expected, {'op': 'turn_once', 'transport': transport});
+  }
+
+  void _reconnectSessionMedia(RemoteSessionState expected, Map<String, dynamic> request) {
+    final remoteId = expected.remoteId;
+    final binding = expected.media.binding;
+    if (!_isSameMediaSession(remoteId, binding)) {
+      emitToast(sessionMediaReason('session_replaced'), isError: true);
+      return;
+    }
+    releaseSessionInput();
+    final response = sendSessionMediaRequest(remoteId, {...request, 'media_binding': binding});
+    if (response?['ok'] != true) {
+      _pullSnapshot(force: true);
+      emitToast(sessionMediaReason(response?['error']), isError: true);
+      return;
+    }
+    if (response?['reconnecting'] == true) ++_microphoneIntent;
+    final nextId = response?['remote_id'];
+    final ffi = _ffi;
+    if (ffi != null && nextId is String && nextId.isNotEmpty && nextId != remoteId) {
+      unawaited(_activateSession(
+        ffi, nextId, displayName: expected.displayName, watchOnly: expected.watchOnly,
+        viewOnlyLocked: expected.viewOnlyLocked,
+      ).whenComplete(() => FarlinkNativeBridge.unregisterVideoTexture(remoteId)));
+      return;
+    }
+    _pullSnapshot(force: true);
+  }
+
+  @protected
+  Map<String, dynamic>? sendSessionMediaRequest(String remoteId, Map<String, dynamic> request) =>
+      _ffi?.sessionTool(remoteId, request);
 
   void toggleStatsOverlay() {
     state = state.copyWith(showStatsOverlay: !state.showStatsOverlay);
   }
 
-  // TODO(backend): persist useNetInfo preference via updateSettingsJson.
   void togglePersistStatsOverlay() {
-    final next = !state.persistStatsOverlay;
-    state = state.copyWith(
-      persistStatsOverlay: next,
-      showStatsOverlay: next ? true : state.showStatsOverlay,
-    );
-    emitToast(next ? '已开启常驻显示网络状态' : '已关闭常驻显示网络状态');
+    setPersistStatsOverlay(!state.persistStatsOverlay);
   }
+
+  bool setPersistStatsOverlay(bool enabled) => _savePreference(
+      'show_network_overlay', enabled, (p) => p.showNetworkOverlay);
 
   Future<void> setFullscreen(bool enabled) async {
     state = state.copyWith(fullscreen: enabled);
@@ -1482,16 +1883,57 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void sendKey({required int keyCode, required bool isDown}) {
     final s = state._activeInputSession;
     if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
+    if (_pressedKeyPeer != null && _pressedKeyPeer != s.remoteId) {
+      if (!isDown) return;
+      releaseSessionInput();
+    }
     if (isDown ? !_pressedKeys.add(keyCode) : !_pressedKeys.remove(keyCode)) {
       return;
     }
+    _pressedKeyPeer = _pressedKeys.isEmpty ? null : s.remoteId;
     if (_mobileAttempt case final attempt?) {
       unawaited(
         _runMobileCommand(attempt, 'key', {'code': keyCode, 'down': isDown}),
       );
     } else {
-      _ffi?.sendKey(remoteId: s.remoteId, keyCode: keyCode, isDown: isDown);
+      sendDesktopKeyEdge(s.remoteId, keyCode, isDown);
     }
+  }
+
+  @protected
+  void sendDesktopKeyEdge(String remoteId, int keyCode, bool isDown) =>
+      _ffi?.sendKey(remoteId: remoteId, keyCode: keyCode, isDown: isDown);
+
+  void setSessionViewportFocused(String remoteId, bool focused) {
+    _ffi?.sessionTool(remoteId, {'op': 'viewport_focus', 'enabled': focused});
+  }
+
+  void setIncomingClipboard(String remoteId, int ticket, bool enabled) {
+    _setClipboardSharing(remoteId, {'op': 'incoming_clipboard', 'ticket': ticket, 'enabled': enabled});
+  }
+
+  void setSessionClipboard(String remoteId, bool enabled) {
+    _setClipboardSharing(remoteId, {'op': 'share_clipboard', 'enabled': enabled});
+  }
+
+  void _setClipboardSharing(String remoteId, Map<String, dynamic> command) {
+    final result = _ffi?.sessionTool(remoteId, command);
+    if (result?['ok'] != true) emitToast('无法更改该连接的剪贴板共享', isError: true);
+    _pullSnapshot(force: true);
+  }
+
+  bool disconnectIncoming(String id, int ticket) {
+    final rows = state.snapshot.incomingSessions;
+    if (!rows.any((row) => row.remoteId == id && row.ticket == ticket && row.canDisconnect)) {
+      emitToast('该连接已变更', isError: true);
+      return false;
+    }
+    final result = _ffi?.sessionTool(id, {'op': 'disconnect_incoming', 'ticket': ticket});
+    if (result?['ok'] != true) {
+      emitToast(result?['error'] == 'session_replaced' ? '该连接已变更' : '无法断开连接', isError: true);
+    }
+    _pullSnapshot(force: true);
+    return result?['ok'] == true;
   }
 
   void sendText(String text) {
@@ -1504,20 +1946,25 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (_pressedKeys.isEmpty && _pressedButtons.isEmpty) return;
     if (_mobileAttempt case final attempt?) {
       unawaited(_runMobileCommand(attempt, 'releaseInput', const {}));
-    } else if (state._activeInputSession case final session?) {
-      for (final key in _pressedKeys) {
-        _ffi?.sendKey(remoteId: session.remoteId, keyCode: key, isDown: false);
+    } else {
+      if (_pressedKeyPeer case final peer?) {
+        for (final key in _pressedKeys) {
+          sendDesktopKeyEdge(peer, key, false);
+        }
       }
-      for (final button in _pressedButtons) {
-        _ffi?.sendMouse(
-          remoteId: session.remoteId,
-          actionFlag: button + 1,
-          normX: _pointerX,
-          normY: _pointerY,
-        );
+      if (state._activeInputSession case final session?) {
+        for (final button in _pressedButtons) {
+          _ffi?.sendMouse(
+            remoteId: session.remoteId,
+            actionFlag: button + 1,
+            normX: _pointerX,
+            normY: _pointerY,
+          );
+        }
       }
     }
     _pressedKeys.clear();
+    _pressedKeyPeer = null;
     _pressedButtons.clear();
   }
 
@@ -1529,11 +1976,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final s = state.activeSession;
     if (s == null) return '';
     final local = state.snapshot.local;
-    final channel = s.secureRelayOnce || s.traversal == 'relay'
-        ? '安全中转连接'
-        : s.lanAddress.isNotEmpty
-        ? '局域网直连'
-        : (s.traversal == 'direct' ? 'P2P 直连' : '未知');
+    final audioDataEncrypted = s.media.audioDataEncrypted;
+    final channel = sessionRouteLabel(
+      traversal: s.traversal, lan: s.lanAddress.isNotEmpty,
+      encrypted: audioDataEncrypted ?? s.network.encrypted,
+    );
     final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '未知';
     final frames = s.fps > 0 ? '${s.fps} fps' : '未知';
     final rttNow = s.network.rttMs != null
@@ -1557,7 +2004,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             4 => '省流',
             _ => '自动',
           };
-    final encMode = s.trueColor ? '真彩 4:4:4' : (s.hdrEnabled ? 'HDR' : '常规色彩');
+    final encMode = s.media.videoFormatLabel;
     final codec = s.network.codecName ?? '未知';
     final encKind = switch (s.network.hardwareEncoder) {
       true => '硬编',
@@ -1574,7 +2021,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       '控制端系统: ${local.platform} | 客户端系统: ${s.platform}',
       '控制端版本: ${local.version} | 客户端版本: ${s.network.remoteVersion ?? '未知'}',
       '控制端IP: ${s.network.clientIp ?? (local.lanAddress.isNotEmpty ? local.lanAddress : '未知')} | 被控端IP: ${s.network.remoteIp ?? (s.lanAddress.isNotEmpty ? s.lanAddress : '未知')}',
-      '加密通道: ${s.network.encrypted == false ? '未加密' : channel} | 连接时间: ${durationText ?? '—'}',
+      '实际路由: $channel | 加密: ${sessionEncryptionLabel(s.network.encrypted, audioDataEncrypted)} | 连接时间: ${durationText ?? '—'}',
+      if (s.media.turnDetail case final turn?) '单次中转: $turn',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax | 帧延时: ${s.network.frameLatencyMs != null ? '${s.network.frameLatencyMs!.toStringAsFixed(1)} ms' : '未知'}',
       '帧率: $frames | 丢包率: $loss | 带宽占用: $bw',
       '画质: $format · $qualityLabel | 编码模式: $encMode | 编解码器: $codec ($encKind/$decKind) | 采集方式: ${s.network.captureMethod ?? '未知'}',
@@ -1592,11 +2040,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     final updated = transform(current);
     // A desktop override can outlive the native row during reconnect.
-    // Keep the typed marker but get the reported phase only from native rows.
-    nextMap[remoteId] =
-        !state.mobileViewer && updated.privacyReport?.lastPhase != null
-        ? updated.copyWith(retirePrivacyReport: true)
-        : updated;
+    // Keep live reports exclusively in the native snapshot.
+    nextMap[remoteId] = state.mobileViewer
+        ? updated
+        : updated.copyWith(retirePrivacyReport: true, retireDisplays: true, retireMedia: true);
     state = state.copyWith(sessionOverrides: nextMap);
   }
 

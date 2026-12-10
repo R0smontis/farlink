@@ -110,6 +110,7 @@ export global UiStrings {
     in-out property <string> privacy-cover-image-browse: "Browse…";
     in-out property <string> privacy-cover-image-unselected: "Not selected";
     in-out property <string> privacy-on-connect: "Privacy screen on connect";
+    in-out property <string> host-file-transfer-label: "Allow file transfers while controlled";
     in-out property <string> file-save-path: "File save path";
     in-out property <string> default-desktop: "Desktop";
     in-out property <string> server-host: "Server host";
@@ -834,6 +835,7 @@ export component MainWindow inherits Window {
     in property <bool> privacy-setting-available: false;
     in-out property <bool> privacy-on-connect-enabled: true;
     in-out property <bool> privacy-local-unlock-allowed: true;
+    in-out property <bool> host-file-transfer-allowed: false;
     in property <bool> privacy-black-screen-available: false;
     in-out property <bool> privacy-black-screen: false;
     // Mirrors PrivacyCoverStyle; custom color/image values remain local.
@@ -841,6 +843,10 @@ export component MainWindow inherits Window {
     in-out property <string> privacy-cover-color-rgb: "000000";
     in-out property <string> privacy-cover-image-path: "";
     in-out property <bool> trusted-devices-only: false;
+    in property <bool> remote-assist-available: false;
+    in-out property <bool> allow-remote-assist: false;
+    in property <bool> same-account-control-available: false;
+    in-out property <bool> allow-same-account-control: false;
     in-out property <bool> trusted-devices-open: false;
     in property <[TrustedDeviceEntry]> trusted-devices;
     in property <[TrustedDeviceEntry]> trust-candidates;
@@ -3490,10 +3496,12 @@ export component MainWindow inherits Window {
                         }
                         SettingsGroup {
                             title: GalleryStrings.texts[120];
-                            rows: 4 + (root.privacy-black-screen-available
+                            rows: 5 + (root.privacy-black-screen-available
                                 ? 1 + (root.privacy-cover-index == 3 ? 1 : 0)
                                     + (root.privacy-cover-index == 4 ? 1 : 0)
                                 : 0)
+                                + (root.remote-assist-available ? 1 : 0)
+                                + (root.same-account-control-available ? 1 : 0)
                                 + (root.mac-permission-settings-visible ? 1 : 0)
                                 + (root.portable-service-settings-visible ? 1 : 0);
                             SettingsToggleRow { label: UiStrings.privacy-on-connect; checked <=> root.privacy-on-connect-enabled; enabled: root.privacy-setting-available; }
@@ -3534,6 +3542,15 @@ export component MainWindow inherits Window {
                                 }
                             }
                             SettingsToggleRow { label: UiStrings.privacy-local-unlock; checked <=> root.privacy-local-unlock-allowed; enabled: root.privacy-setting-available; }
+                            SettingsToggleRow { label: UiStrings.host-file-transfer-label; checked <=> root.host-file-transfer-allowed; enabled: root.privacy-setting-available; }
+                            if root.remote-assist-available: SettingsToggleRow {
+                                label: TrustStrings.assistance;
+                                checked <=> root.allow-remote-assist;
+                            }
+                            if root.same-account-control-available: SettingsToggleRow {
+                                label: TrustStrings.same-account-control;
+                                checked <=> root.allow-same-account-control;
+                            }
                             SettingsToggleRow { label: TrustStrings.only; checked <=> root.trusted-devices-only; }
                             SettingsRow {
                                 label: TrustStrings.title; divider: root.mac-permission-settings-visible || root.portable-service-settings-visible;
@@ -3755,7 +3772,7 @@ export component MainWindow inherits Window {
         notice: root.trusted-devices-notice;
         copy-error: root.trust-copy-error;
         copy-notice: root.trust-copy-notice;
-        account-signed-in: root.account-signed-in;
+        account-signed-in: root.account-signed-in && root.same-account-control-available;
         account-auto-trust: root.account-auto-trust-enabled;
         pairing-input <=> root.trust-pairing-input;
         close => { root.trust-action("close", "", ""); root.trusted-devices-open = false; }

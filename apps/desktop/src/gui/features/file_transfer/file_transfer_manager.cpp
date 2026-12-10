@@ -11,6 +11,9 @@
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 
+#ifdef _WIN32
+#include "interactive_desktop.h"
+#endif
 namespace crossdesk {
 namespace {
 bool TraceShellDrag() {
@@ -19,26 +22,68 @@ bool TraceShellDrag() {
 }
 }  // namespace
 
+uint64_t GuiRuntime::HostFileTransferTicket(const std::string& remote) {
+  if (unattended_host_ || !config_center_ || !config_center_->HostFileTransferAllowed() ||
+      devices_.IsHostScreenLocked()) return 0;
+#ifdef _WIN32
+  if (!IsCurrentSessionUserDesktopActive()) return 0;
+#endif
+  if (!TrustedControllerAllowed(remote)) return 0;
+  if (remote.starts_with("lan/")) {
+    const auto events = ControllerEvents(remote);
+    if (!events || !events->DataAllowed()) return 0;
+  }
+  std::shared_lock lock(connection_status_mutex_);
+  return config_center_->HostFileTransferAllowed()
+      ? incoming_sessions_.FileTransferTicket(remote) : 0;
+}
+
+bool GuiRuntime::HostFileTransferAuthorized(const std::string& remote) {
+  return HostFileTransferTicket(remote) != 0;
+}
+
+int GuiRuntime::SetHostFileTransferAllowed(bool allowed) {
+  if (!config_center_ || unattended_host_) return -1;
+  std::vector<std::string> revoked;
+  {
+    std::unique_lock lock(connection_status_mutex_);
+    if (config_center_->HostFileTransferAllowed() == allowed) return 0;
+    if (config_center_->SetHostFileTransferAllowed(allowed) != 0) return -1;
+    if (!allowed) {
+      incoming_sessions_.RevokeFileTransfers();
+      revoked.reserve(incoming_sessions_.rows().size());
+      for (const auto& [remote, _] : incoming_sessions_.rows()) revoked.push_back(remote);
+    }
+  }
+  if (!allowed) {
+    for (const auto& remote : revoked) transfers_.RevokeHosted(remote);
+    clipboard_.RevokeHostedFiles();
+  }
+  return 0;
+}
+
 FileTransferManager::FileTransferManager(GuiRuntime& owner)
     : owner_(owner), browser_(
         [this](const auto& remote, const auto& message) { return SendBrowser(remote, message); },
         [this](const auto& remote, const auto& path, uint32_t id) {
-          if (!BrowserConnected(remote)) return false;
-          auto props = owner_.FindRemoteSession(remote);
-          return ProcessSelectedFile(path, props, owner_.file_label_, remote, id);
+          const auto peer = BrowserConnection(remote, browser_.WorkerGeneration());
+          if (!peer.events) return false;
+          const auto props = peer.host_ticket ? nullptr : owner_.FindRemoteSession(remote);
+          if (!peer.host_ticket && (!props || props->peer_events_ != peer.events)) return false;
+          return ProcessSelectedFile(path, props, owner_.file_label_, remote, id, peer.host_ticket);
         },
         [this](const auto& remote, uint32_t id, const auto& directory) {
-          if (!BrowserConnected(remote)) return false;
-          std::shared_ptr<PeerEventHandler> events;
-          { std::lock_guard lock(browser_mutex_); events = browser_peers_[remote]; }
-          const auto receiver = ReceiverFor(events.get(), remote);
+          const auto peer = BrowserConnection(remote, browser_.WorkerGeneration());
+          const auto receiver = ReceiverFor(peer.events.get(), remote, peer.host_ticket);
           return receiver && receiver->ReserveDirectory(id, directory);
         },
         [this](const auto& remote, uint32_t id) {
-          if (!BrowserConnected(remote)) return false;
+          if (!BrowserConnection(remote, browser_.WorkerGeneration()).events) return false;
           for (const auto& info : BrowserTransfers(remote))
             if (!info.receiving && info.file_id == id) return CancelSend(id);
           return false;
+        }, [this](const auto& remote) {
+          return BrowserConnection(remote, browser_.WorkerGeneration()).events != nullptr;
         }) {
   shell_drag_ = MakeShellDragController();
 }
@@ -72,8 +117,13 @@ FileTransferManager::FileTransferState& FileTransferManager::state_for(const std
 
 bool FileTransferManager::ProcessSelectedFile(const std::string& path,
     const std::shared_ptr<RemoteSession>& props, const std::string& file_label,
-    const std::string& remote_id, uint32_t file_id) {
-  if (path.empty() || stopping_ || (props && (props->closing_ || props->watch_only_))) return false;
+    const std::string& remote_id, uint32_t file_id, uint64_t host_ticket) {
+  if (path.empty() || stopping_ || (props && (props->closing_ || props->watch_only_ ||
+                                              props->view_only_locked_))) return false;
+  if (props && host_ticket) return false;
+  const auto generation = props ? 0 : browser_.Generation(remote_id);
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote_id);
+  if (!props && (!ticket || (host_ticket && host_ticket != ticket))) return false;
   const auto file_path = PathFromUtf8(path);
   std::error_code ec;
   if (!std::filesystem::is_regular_file(file_path, ec)) return false;
@@ -97,7 +147,8 @@ bool FileTransferManager::ProcessSelectedFile(const std::string& path,
   state.file_transfer_window_visible_ = true;
   {
     std::lock_guard lock(state.file_queue_mutex_);
-    state.file_send_queue_.push({file_path, file_label, props ? props->remote_id_ : remote_id, id});
+    state.file_send_queue_.push({file_path, file_label, props ? props->remote_id_ : remote_id,
+                                 id, generation, ticket});
   }
   ProcessQueue(props);
   return true;
@@ -131,10 +182,18 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
       events = owner_.ControllerEvents(file.remote_id);
       peer = events ? events->DirectPeer() : nullptr;
     }
+    auto allowed = [this, props, &file] {
+      return props ? !props->closing_ && !props->watch_only_ && !props->view_only_locked_
+                   : owner_.HostFileTransferTicket(file.remote_id) == file.host_ticket &&
+                         browser_.Generation(file.remote_id) == file.host_generation;
+    };
     auto session = std::make_shared<file_transfer::Session>(
         [this, peer, events, file, props](const char*, const char* data, size_t size) {
-          if (!peer || !events || (props && props->closing_) ||
-              (!props && !owner_.IsAuthorizedController(file.remote_id))) return -1;
+          if (!peer || !events || (props ? props->closing_ || props->watch_only_ ||
+                                             props->view_only_locked_
+                                        : owner_.HostFileTransferTicket(file.remote_id) != file.host_ticket ||
+                                              browser_.Generation(file.remote_id) != file.host_generation))
+            return -1;
           auto callback = events->EnterCallback();
           if (!callback || !events->DataAllowed()) return -1;
           const auto wire_id = events->WireId(file.remote_id);
@@ -170,18 +229,17 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
       const auto closed = disconnected_.find(events.get());
       const bool disconnected = closed != disconnected_.end() &&
           (closed->second.count("") || closed->second.count(file.remote_id));
-      if (!cancelled && !stopping_ && peer && events && events->IsActive() && !disconnected &&
-          (!props || !props->closing_) && !file.remote_id.empty()) {
+      if (!cancelled && !stopping_ && peer && events && events->IsActive() &&
+          !disconnected && !file.remote_id.empty() && allowed()) {
         started = session->Start(file.file_path, std::string(name.begin(), name.end()),
                                  file_transfer::Session::Clock::now(), id);
-        if (started) senders_.emplace(id, Sender{session, events, file.remote_id});
+        if (started) senders_.emplace(id, Sender{session, events, file.remote_id, file.host_ticket});
       }
     }
     uint64_t previous = UINT64_MAX;
     auto progress = file_transfer::SendState{id, 0, 0,
         cancelled ? file_transfer::Status::Cancelled : file_transfer::Status::Failed};
-    if (cancelled && peer && events && (!props || !props->closing_) &&
-        (props || owner_.IsAuthorizedController(file.remote_id))) {
+    if (cancelled && peer && events && allowed()) {
       auto callback = events->EnterCallback();
       if (callback && events->DataAllowed()) {
         // A queued browser file already reserved a destination on the peer.
@@ -202,7 +260,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           }
         }
         if (cancelled) session->CancelSend();
-        else if (stopping_ || !events->IsActive() || (props && props->closing_)) session->Cancel();
+        else if (stopping_ || !events->IsActive() || !allowed()) session->Cancel();
         const bool pumped = session->Pump();
         progress = session->Snapshot();
         const auto now = std::chrono::steady_clock::now();
@@ -305,6 +363,9 @@ bool FileTransferManager::CancelSend(uint32_t file_id) {
 
 void FileTransferManager::HandleAck(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  const auto props = owner_.FindRemoteSession(remote);
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote);
+  if ((!props && !ticket) || !CanTransfer(handler, remote, ticket)) return;
   if (shell_drag_ && shell_drag_->HandleAck(handler, remote, data, size)) return;
   FileTransferAck ack{};
   if (!DecodeFileTransferAck(data, size, &ack)) return;
@@ -312,7 +373,8 @@ void FileTransferManager::HandleAck(const char* data, size_t size,
   {
     std::lock_guard lock(sessions_mutex_);
     const auto it = senders_.find(ack.file_id);
-    if (it == senders_.end() || it->second.handler.get() != handler || it->second.remote != remote) return;
+    if (it == senders_.end() || it->second.handler.get() != handler ||
+        it->second.remote != remote || it->second.host_ticket != ticket) return;
     session = it->second.session;
   }
   session->Ack(data, size);
@@ -358,7 +420,8 @@ void FileTransferManager::UpdateReceiveProgress(
 }
 
 std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
-    PeerEventHandler* handler, const std::string& remote) {
+    PeerEventHandler* handler, const std::string& remote, uint64_t host_ticket) {
+  if (!CanTransfer(handler, remote, host_ticket)) return {};
   const auto props = owner_.FindRemoteSession(remote);
   MiniRtcPeerPtr* peer;
   std::shared_ptr<PeerEventHandler> events;
@@ -379,9 +442,15 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
     const auto closed = disconnected_.find(handler);
     if (stopping_ || (closed != disconnected_.end() &&
         (closed->second.count("") || closed->second.count(remote)))) return {};
+    if (!props && (!host_ticket || owner_.HostFileTransferTicket(remote) != host_ticket)) return {};
     auto& entry = receivers_[handler][remote];
+    if (entry.session && entry.host_ticket != host_ticket) {
+      entry.session->Cancel();
+      entry = {};
+    }
     if (!entry.session) {
       entry.session = std::make_shared<FileReceiver>(); entry.handler = events;
+      entry.host_ticket = host_ticket;
       entry.default_directory = entry.session->OutputDir();
       // The transfer engine serializes progress callbacks for this receiver.
       entry.session->SetOnReceiveProgress(
@@ -389,8 +458,8 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
           (const file_transfer::ReceiveState& progress) mutable {
             UpdateReceiveProgress(progress, notifications, remote);
           });
-      entry.session->SetOnSendAck([this, peer, events, remote, props](const FileTransferAck& ack) {
-        if (!props && !owner_.IsAuthorizedController(remote)) return -1;
+      entry.session->SetOnSendAck([this, peer, events, remote, host_ticket](const FileTransferAck& ack) {
+        if (!CanTransfer(events.get(), remote, host_ticket)) return -1;
         auto callback = events->EnterCallback();
         if (!callback || !events->DataAllowed()) return -1;
         const auto bytes = EncodeFileTransferAck(ack);
@@ -410,9 +479,23 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
 
 void FileTransferManager::Receive(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  const auto props = owner_.FindRemoteSession(remote);
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote);
+  if ((!props && !ticket) || !CanTransfer(handler, remote, ticket)) {
+    if (!owner_.unattended_host_ && !props &&
+        owner_.IsAuthorizedController(remote) && owner_.ControllerEvents(remote).get() == handler) {
+      FileChunkView chunk;
+      if (DecodeFileChunk(data, size, &chunk)) {
+        const auto ack = EncodeFileTransferAck({kFileAckMagic, chunk.header.file_id,
+                                                0, chunk.header.total_size, 2});
+        owner_.SendControllerData(remote, ack.data(), ack.size(), owner_.file_feedback_label_.c_str());
+      }
+    }
+    return;
+  }
   if (shell_drag_ && shell_drag_->HandleFileData(handler, remote, data, size))
     return;
-  if (auto receiver = ReceiverFor(handler, remote)) receiver->OnData(data, size);
+  if (auto receiver = ReceiverFor(handler, remote, ticket)) receiver->OnData(data, size);
 }
 
 void FileTransferManager::Connected(PeerEventHandler* handler, const std::string& remote) {
@@ -425,11 +508,22 @@ void FileTransferManager::Connected(PeerEventHandler* handler, const std::string
 }
 
 void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& remote) {
-  if (shell_drag_) shell_drag_->Disconnect(handler, remote);
+  CancelPeer(handler, remote, false);
+}
+
+void FileTransferManager::RevokeHosted(const std::string& remote) {
+  if (const auto events = owner_.ControllerEvents(remote))
+    CancelPeer(events.get(), remote, true);
+}
+
+void FileTransferManager::CancelPeer(PeerEventHandler* handler, const std::string& remote,
+                                    bool revoke_host) {
+  if (revoke_host && shell_drag_) shell_drag_->RevokeHosted(handler, remote);
+  else if (shell_drag_) shell_drag_->Disconnect(handler, remote);
   {
     std::lock_guard lock(browser_mutex_);
     for (auto it = browser_peers_.begin(); it != browser_peers_.end();) {
-      if (it->second.get() == handler && (remote.empty() || it->first == remote)) {
+      if (it->second.events.get() == handler && (remote.empty() || it->first == remote)) {
         browser_.Disconnect(it->first);
         browser_opened_.erase(it->first);
         browser_supported_.erase(it->first);
@@ -438,7 +532,7 @@ void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& r
     }
   }
   std::lock_guard lock(sessions_mutex_);
-  disconnected_[handler].insert(remote);
+  if (!revoke_host) disconnected_[handler].insert(remote);
   for (auto& [id, sender] : senders_)
     if (sender.handler.get() == handler && (remote.empty() || sender.remote == remote)) sender.session->Cancel();
   const auto it = receivers_.find(handler);
@@ -483,15 +577,23 @@ void FileTransferManager::SetBrowserSupport(PeerEventHandler* handler,
   const auto props = owner_.FindRemoteSession(remote);
   const auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || events.get() != handler || !events->DataAllowed()) return;
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote);
+  if (!props && !ticket) return;
   std::lock_guard lock(browser_mutex_);
-  if (const auto previous = browser_peers_.find(remote);
-      previous != browser_peers_.end() && previous->second != events) {
-    browser_.Disconnect(remote);
-    browser_opened_.erase(remote);
-  }
-  browser_peers_[remote] = events;
+  if (!props && !CanTransfer(handler, remote, ticket)) return;
+  BindBrowserPeer(remote, {events, ticket});
   if (supported) browser_supported_.insert(remote);
   else browser_supported_.erase(remote);
+}
+
+void FileTransferManager::BindBrowserPeer(const std::string& remote, const BrowserPeer& peer) {
+  auto& current = browser_peers_[remote];
+  if (current.events && (current.events != peer.events || current.host_ticket != peer.host_ticket)) {
+    browser_.Disconnect(remote);
+    browser_opened_.erase(remote);
+    browser_supported_.erase(remote);
+  }
+  current = peer;
 }
 
 bool FileTransferManager::BrowserSupported(const std::string& remote) {
@@ -502,17 +604,11 @@ bool FileTransferManager::BrowserSupported(const std::string& remote) {
 bool FileTransferManager::OpenBrowser(const std::string& remote) {
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
-  if (!events || !events->DataAllowed() || owner_.unattended_host_ ||
-      (props ? props->closing_ || props->watch_only_ || !props->connection_established_
-             : !owner_.IsAuthorizedController(remote))) return false;
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote);
+  if ((!props && !ticket) || !CanTransfer(events.get(), remote, ticket)) return false;
   std::lock_guard lock(browser_mutex_);
-  if (const auto previous = browser_peers_.find(remote);
-      previous != browser_peers_.end() && previous->second != events) {
-    browser_.Disconnect(remote);
-    browser_opened_.erase(remote);
-    browser_supported_.erase(remote);
-  }
-  browser_peers_[remote] = events;
+  if (!CanTransfer(events.get(), remote, ticket)) return false;
+  BindBrowserPeer(remote, {events, ticket});
   // Opening the legacy file picker authorizes a send, not disk browsing.
   if (browser_supported_.count(remote)) browser_opened_.insert(remote);
   return true;
@@ -527,29 +623,37 @@ void FileTransferManager::CancelBrowserTransfer(const std::string& remote, uint3
   }
 }
 
-bool FileTransferManager::BrowserConnected(const std::string& remote) {
-  auto props = owner_.FindRemoteSession(remote);
-  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
-  if (!events || !events->DataAllowed() || owner_.unattended_host_ ||
-      (props ? props->closing_ || props->watch_only_ || !props->connection_established_
-             : !owner_.IsAuthorizedController(remote))) return false;
+FileTransferManager::BrowserPeer FileTransferManager::BrowserConnection(
+    const std::string& remote, uint64_t generation) {
   std::lock_guard lock(browser_mutex_);
+  if (browser_.Generation(remote) != generation) return {};
   const auto it = browser_peers_.find(remote);
-  return it != browser_peers_.end() && it->second == events;
+  if (it == browser_peers_.end() ||
+      !CanTransfer(it->second.events.get(), remote, it->second.host_ticket)) return {};
+  return it->second;
+}
+
+bool FileTransferManager::BrowserConnected(const std::string& remote) {
+  return BrowserConnection(remote, browser_.Generation(remote)).events != nullptr;
 }
 
 bool FileTransferManager::SendBrowser(const std::string& remote, const FileBrowser::Json& message) {
-  if (!BrowserConnected(remote)) return false;
-  auto props = owner_.FindRemoteSession(remote);
-  std::shared_ptr<PeerEventHandler> events;
-  { std::lock_guard lock(browser_mutex_); events = browser_peers_[remote]; }
-  if (!events) return false;
-  auto callback = events->EnterCallback();
-  if (!callback || !events->DataAllowed()) return false;
-  MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer() : props ? props->peer_ : owner_.peer_;
+  const auto peer = BrowserConnection(remote, browser_.WorkerGeneration());
+  const auto props = peer.host_ticket ? nullptr : owner_.FindRemoteSession(remote);
+  return peer.events && (peer.host_ticket || (props && props->peer_events_ == peer.events)) &&
+      SendBrowserFrame(*peer.events, props, remote, message, peer.host_ticket);
+}
+
+bool FileTransferManager::SendBrowserFrame(PeerEventHandler& events,
+    const std::shared_ptr<RemoteSession>& props, const std::string& remote,
+    const FileBrowser::Json& message, uint64_t host_ticket) {
+  auto callback = events.EnterCallback();
+  if (!callback || !events.DataAllowed()) return false;
+  MiniRtcPeerPtr* peer = events.IsDirect() ? events.DirectPeer() : props ? props->peer_ : owner_.peer_;
   const auto data = message.dump(-1, ' ', false, FileBrowser::Json::error_handler_t::replace);
-  if (!peer || data.size() > 60000) return false;
-  const auto wire_id = events->WireId(remote);
+  if (!peer || data.size() > 60000 ||
+      (host_ticket && !CanTransfer(&events, remote, host_ticket))) return false;
+  const auto wire_id = events.WireId(remote);
   return PeerSendReliableDataFrameToPeer(peer, data.data(), data.size(),
       owner_.control_data_label_.c_str(), wire_id.data(), wire_id.size()) == 0;
 }
@@ -562,32 +666,41 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     return false;
   auto message = FileBrowser::Json::parse(data, data + size, nullptr, false);
   if (!message.is_object() || message.value("type", FileBrowser::Json{}) != "file_browser") return false;
+  const auto generation = browser_.Generation(remote);
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
-  if (owner_.unattended_host_ || !events || events.get() != handler || !events->DataAllowed() ||
-      (props ? props->closing_ || !props->connection_established_
-             : !owner_.IsAuthorizedController(remote))) return true;
-  bool opened;
+  if (!events || events.get() != handler || !events->DataAllowed()) return true;
+  const auto op = message.value("op", FileBrowser::Json{});
+  const auto ticket = props ? 0 : owner_.HostFileTransferTicket(remote);
+  if ((!props && !ticket) || !CanTransfer(handler, remote, ticket)) {
+    if (!props && !owner_.unattended_host_ && owner_.IsAuthorizedController(remote) &&
+        (op == "list" || op == "prepare" || op == "copy" || op == "cancel") &&
+        message.contains("id") && message["id"].is_number_unsigned()) {
+      SendBrowserFrame(*events, props, remote, {{"op", "reply"}, {"id", message["id"]},
+          {"type", "file_browser"}, {"version", 1}, {"ok", false},
+          {"error", "host_file_transfer_disabled"}});
+    }
+    return true;
+  }
   {
     std::lock_guard lock(browser_mutex_);
-    browser_peers_[remote] = events;
-    if (message.value("op", FileBrowser::Json{}) == "presentation") {
+    if (generation != browser_.Generation(remote) || !CanTransfer(handler, remote, ticket)) return true;
+    BindBrowserPeer(remote, {events, ticket});
+    if (op == "presentation") {
       // Older browser builds synchronized window visibility. Ignore that
       // optional event: progress now belongs exclusively to the local sender.
       return true;
     }
-    opened = browser_opened_.count(remote);
+    // Browsing a controller's disk still requires that controller to open the
+    // file manager for this connection.
+    if (!props || browser_opened_.count(remote) || op == "reply") {
+      browser_.Handle(remote, std::move(message));
+      return true;
+    }
   }
-  // A controlled computer cannot browse the controller's disk until that
-  // controller explicitly opens this peer's file manager in this connection.
-  const auto op = message.value("op", FileBrowser::Json{});
-  if (props && !opened && op != "reply") {
-    if (message.contains("id")) SendBrowser(remote,
-        {{"op", "reply"}, {"id", message["id"]}, {"type", "file_browser"},
-         {"version", 1}, {"ok", false}, {"error", "browser_not_open"}});
-    return true;
-  }
-  browser_.Handle(remote, std::move(message));
+  if (message.contains("id") && CanTransfer(handler, remote, ticket)) SendBrowserFrame(*events, props, remote,
+      {{"op", "reply"}, {"id", message["id"]}, {"type", "file_browser"},
+       {"version", 1}, {"ok", false}, {"error", "browser_not_open"}});
   return true;
 }
 
@@ -696,23 +809,28 @@ FileTransferManager::MakeShellDragController() {
 #endif
 }
 
+bool FileTransferManager::CanTransfer(PeerEventHandler* handler, const std::string& remote,
+                                      uint64_t host_ticket) {
+  if (!handler || owner_.unattended_host_) return false;
+  const auto props = owner_.FindRemoteSession(remote);
+  const auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
+  if (!events || events.get() != handler || !events->DataAllowed()) return false;
+  if (props) return !host_ticket && props->connection_status_ == MiniRtcConnectionConnected &&
+      !props->closing_ && !props->watch_only_ && !props->view_only_locked_;
+  const auto ticket = owner_.HostFileTransferTicket(remote);
+  return ticket && (!host_ticket || ticket == host_ticket);
+}
+
 bool FileTransferManager::ShellDragAuthorized(PeerEventHandler* handler,
     const std::string& remote) {
-  if (!handler || owner_.unattended_host_) return false;
-  auto props = owner_.FindRemoteSession(remote);
-  auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
-  if (!events || events.get() != handler || !events->DataAllowed()) return false;
-  if (props) {
-    return props->connection_established_ && !props->closing_ &&
-           props->control_mouse_ && !props->watch_only_.load() &&
-           !props->view_only_locked_.load();
-  }
-  return owner_.IsAuthorizedController(remote);
+  if (!CanTransfer(handler, remote)) return false;
+  const auto props = owner_.FindRemoteSession(remote);
+  return !props || props->control_mouse_;
 }
 
 bool FileTransferManager::SendShellControl(PeerEventHandler* handler,
     const std::string& remote, const std::string& message) {
-  if (!handler || message.empty() || owner_.unattended_host_) return false;
+  if (message.empty() || !ShellDragAuthorized(handler, remote)) return false;
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || events.get() != handler || !events->DataAllowed()) return false;

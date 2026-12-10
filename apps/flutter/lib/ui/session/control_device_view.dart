@@ -10,7 +10,10 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
+import '../../core/session_displays.dart';
+import '../../core/foreground_shortcuts.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
@@ -32,7 +35,8 @@ class ControlDeviceView extends ConsumerStatefulWidget {
   ConsumerState<ControlDeviceView> createState() => _ControlDeviceViewState();
 }
 
-class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
+class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
+    with WidgetsBindingObserver, WindowListener {
   final _transformCtrl = TransformationController();
   final _focusNode = FocusNode();
   double _zoomScale = 1.0;
@@ -49,104 +53,273 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   bool _annotating = false;
   bool _pinToolbar = false;
   bool _hideFullscreenBall = false;
-  bool _swapCtrlCommand = false;
-  final _localShortcutKeys = <PhysicalKeyboardKey>{};
-  final _pinnedToolbarKeys = <PhysicalKeyboardKey>{};
+  late final FarlinkController _controller;
+  final _remoteKeys = <PhysicalKeyboardKey, int>{};
+  final _pendingModifiers =
+      <PhysicalKeyboardKey, ({int code, bool usedLocally})>{};
+  final _localKeys = <PhysicalKeyboardKey, KeyEventResult>{};
+  bool _windowFocused = true;
+  bool _appActive = true;
+  bool _localDialogOpen = false;
+  String? _focusedViewportId;
   bool _smallWindowShortcutPending = false;
   int _pointerEpoch = 0;
+  bool _displaySyncScheduled = false;
+  ({String remoteId, int? binding, int? revision, int slot, String key,
+      SessionDisplaySize local})? _lastDisplaySync;
 
-  KeyEventResult _handleLocalShortcut(
-    KeyEvent event,
-    FarlinkController ctrl, {
-    required bool mobileViewer,
-    required bool fullscreen,
-    required bool connected,
-    required int displayCount,
-    required int selectedDisplay,
-    required bool watchOnly,
-    required bool viewOnlyLocked,
-  }) {
-    if (_localShortcutKeys.contains(event.physicalKey)) {
-      if (event is KeyUpEvent) _localShortcutKeys.remove(event.physicalKey);
-      return KeyEventResult.handled;
+  bool get _canFocusViewport =>
+      _windowFocused && _appActive && !_localDialogOpen &&
+      _menuAnchor == null && _safetyAnchor == null;
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    final key = event.physicalKey;
+    if (event is KeyDownEvent) {
+      // A new stroke may follow an up delivered while the viewport was blurred.
+      _localKeys.remove(key);
+    } else if (_localKeys[key] case final result?) {
+      if (event is KeyUpEvent) _localKeys.remove(key);
+      return result;
     }
-    if (event is! KeyDownEvent || mobileViewer) {
-      return KeyEventResult.ignored;
-    }
-    final keys = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.backslash &&
-        keys.isControlPressed &&
-        !keys.isAltPressed &&
-        !keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altLeft) &&
-        !keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altRight) &&
-        !keys.isLogicalKeyPressed(LogicalKeyboardKey.altGraph) &&
-        !keys.isMetaPressed &&
-        !keys.isShiftPressed) {
-      final current = ref.read(farlinkControllerProvider);
-      final shortcut = fullscreenToolbarShortcut(
-        defaultTargetPlatform,
-        current.fullscreen,
-      );
-      if (!current.mobileViewer && shortcut != null) {
-        _pinnedToolbarKeys.add(event.physicalKey);
-        if (!event.synthesized) _togglePinnedToolbar();
+    if (_menuAnchor != null || _safetyAnchor != null) {
+      if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape) {
+        _localKeys[key] = KeyEventResult.handled;
+        if (_menuAnchor != null) _closeControlCenter();
+        if (_safetyAnchor != null) _closeSafetyPopover();
         return KeyEventResult.handled;
       }
-    }
-    if (!keys.isControlPressed ||
-        !keys.isAltPressed ||
-        keys.isMetaPressed ||
-        keys.isShiftPressed) {
       return KeyEventResult.ignored;
     }
-    if (key == LogicalKeyboardKey.enter) {
-      unawaited(ctrl.setFullscreen(!fullscreen));
-    } else if (key == LogicalKeyboardKey.keyN &&
-        connected &&
-        displayCount > 1) {
-      ctrl.selectSessionDisplay((selectedDisplay + 1) % displayCount);
-    } else if (key == LogicalKeyboardKey.keyV && !viewOnlyLocked) {
-      ctrl.setWatchOnly(!watchOnly);
-    } else if (key == LogicalKeyboardKey.keyU) {
-      // Read live window state; two physical presses can arrive before paint.
-      final current = ref.read(farlinkControllerProvider);
-      final shortcut = windowedSmallWindowShortcut(
-        defaultTargetPlatform,
-        current.fullscreen,
-      );
-      if (current.mobileViewer || shortcut == null) {
-        return KeyEventResult.ignored;
+    if (!node.hasPrimaryFocus || !_canFocusViewport) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyUpEvent) {
+      if (_pendingModifiers[key] case final pending?) {
+        if (pending.usedLocally || event.synthesized) {
+          _pendingModifiers.remove(key);
+          return KeyEventResult.handled;
+        }
+        // Preserve modifier-only taps and chords, without replaying a
+        // modifier already used in a local shortcut.
+        _flushPendingModifiers(includeLocallyUsed: false);
       }
-      // Windows layouts can report AltGr as Ctrl + right Alt. That remains
-      // ordinary remote input, not the local Ctrl + left Alt shortcut.
-      if (defaultTargetPlatform == TargetPlatform.windows &&
-          (!keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altLeft) ||
-              keys.isPhysicalKeyPressed(PhysicalKeyboardKey.altRight))) {
-        return KeyEventResult.ignored;
+      final code = _remoteKeys.remove(key);
+      if (code == null) return KeyEventResult.ignored;
+      if (!_remoteKeys.containsValue(code)) {
+        _controller.sendKey(keyCode: code, isDown: false);
       }
-      if (!event.synthesized) {
-        unawaited(
-          _toggleSmallWindowFromKeyboard(ctrl, !current.smallWindowMode),
-        );
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      return _remoteKeys.containsKey(key) || _pendingModifiers.containsKey(key)
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
+    }
+    if (event.synthesized) return KeyEventResult.ignored;
+
+    final state = ref.read(farlinkControllerProvider);
+    final session = state.activeKeyboardSession;
+    if (session == null) return KeyEventResult.ignored;
+    final platform = defaultTargetPlatform;
+    final desktop = !state.mobileViewer && desktopShortcutsAvailable(platform);
+    final modifier = keyboardModifier(key) != 0;
+    if (desktop && !modifier) {
+      final chord = eventChord(event);
+      if (chord.modifiers != 0) {
+        final shortcuts = state.snapshot.local.foregroundShortcuts ??
+            ForegroundShortcuts.defaults;
+        if (platform == TargetPlatform.macOS && keepMacShortcutLocal(chord)) {
+          return _keepChordLocal(key, KeyEventResult.skipRemainingHandlers);
+        }
+        if (!hasAltGr(platform)) {
+          if (shortcuts.local.contains(chord)) {
+            return _keepChordLocal(key, KeyEventResult.ignored);
+          }
+          for (final action in SessionShortcut.values) {
+            if (!action.availableOn(platform) || shortcuts.chord(action) != chord) continue;
+            if (_runLocalShortcut(action, state, session)) {
+              return _keepChordLocal(key, KeyEventResult.handled);
+            }
+            break;
+          }
+        }
       }
+    }
+    if (!session.isConnected || session.watchOnly || session.viewOnlyLocked) {
+      return KeyEventResult.ignored;
+    }
+    final code = remoteKeyCode(key, swapCtrlCommand: session.ctrlCommandSwap == true);
+    if (code == null) return KeyEventResult.ignored;
+    if (desktop && modifier) {
+      // Wait for a main key or pointer action before committing these edges.
+      _pendingModifiers[key] = (code: code, usedLocally: false);
     } else {
-      return KeyEventResult.ignored;
+      _flushPendingModifiers();
+      _pressRemoteKey(key, code);
     }
-    _localShortcutKeys.add(event.physicalKey);
     return KeyEventResult.handled;
+  }
+
+  KeyEventResult _keepChordLocal(PhysicalKeyboardKey key, KeyEventResult result) {
+    _pendingModifiers.updateAll((_, pending) => (code: pending.code, usedLocally: true));
+    _localKeys[key] = result;
+    return result;
+  }
+
+  void _flushPendingModifiers({bool includeLocallyUsed = true}) {
+    if (_pendingModifiers.isEmpty) return;
+    _pendingModifiers.removeWhere((key, pending) {
+      if (!includeLocallyUsed && pending.usedLocally) return false;
+      _pressRemoteKey(key, pending.code);
+      return true;
+    });
+  }
+
+  void _pressRemoteKey(PhysicalKeyboardKey key, int code) {
+    final alreadyDown = _remoteKeys.containsValue(code);
+    _remoteKeys[key] = code;
+    if (!alreadyDown) _controller.sendKey(keyCode: code, isDown: true);
+  }
+
+  bool _runLocalShortcut(
+    SessionShortcut action,
+    FarlinkAppState state,
+    RemoteSessionState session,
+  ) {
+    switch (action) {
+      case SessionShortcut.fullscreen:
+        unawaited(_controller.setFullscreen(!state.fullscreen));
+      case SessionShortcut.nextDisplay:
+        if (!_selectNextDisplay(state, session)) return false;
+      case SessionShortcut.watch:
+        if (session.viewOnlyLocked) return false;
+        _controller.setWatchOnly(!session.watchOnly);
+      case SessionShortcut.smallWindow:
+        if (state.fullscreen) return false;
+        unawaited(_toggleSmallWindowFromKeyboard(_controller, !state.smallWindowMode));
+      case SessionShortcut.toolbar:
+        if (!state.fullscreen) return false;
+        _togglePinnedToolbar();
+    }
+    return true;
+  }
+
+  bool _selectNextDisplay(FarlinkAppState state, RemoteSessionState session) {
+    if (!session.isConnected || session.watchOnly || session.viewOnlyLocked) return false;
+    final target = session.displays.next;
+    if (!state.snapshot.coreLoaded || target == null) return false;
+    _controller.selectSessionDisplay(session, target, ref.read(sessionDisplayToolProvider));
+    return true;
   }
 
   void _togglePinnedToolbar() => setState(() => _pinToolbar = !_pinToolbar);
 
-  bool _consumePinnedToolbarKey(KeyEvent event) {
-    if (!_pinnedToolbarKeys.contains(event.physicalKey)) return false;
-    // Fullscreen/focus/overlay changes can happen while the local key is held.
-    // A fresh HardwareKeyboard down also retires an old up missed while away.
-    if (event is KeyDownEvent || event is KeyUpEvent) {
-      _pinnedToolbarKeys.remove(event.physicalKey);
+  void _releaseInput() {
+    _pendingModifiers.clear();
+    _remoteKeys.clear();
+    _controller.releaseSessionInput();
+  }
+
+  void _syncViewportFocus() {
+    final session = ref.read(farlinkControllerProvider).activeKeyboardSession;
+    final next = _focusNode.hasPrimaryFocus && _canFocusViewport &&
+            session != null && session.isConnected && !session.watchOnly &&
+            !session.viewOnlyLocked
+        ? session.remoteId
+        : null;
+    _setViewportFocus(next);
+  }
+
+  void _setViewportFocus(String? next) {
+    final previous = _focusedViewportId;
+    if (next == previous) return;
+    _focusedViewportId = next;
+    if (previous != null && _controller.mounted) {
+      _controller.setSessionViewportFocused(previous, false);
     }
-    return event is! KeyDownEvent;
+    if (next != null) _controller.setSessionViewportFocused(next, true);
+  }
+
+  void _onPrimaryFocusChanged() {
+    if (!_focusNode.hasPrimaryFocus) _releaseInput();
+    _syncViewportFocus();
+  }
+
+  @override
+  void onWindowFocus() {
+    _windowFocused = true;
+    _syncViewportFocus();
+    _scheduleDisplayFollowSync();
+  }
+
+  @override
+  void onWindowBlur() {
+    _windowFocused = false;
+    _controller.suspendSessionMicrophone();
+    _releaseInput();
+    _setViewportFocus(null);
+  }
+
+  @override
+  void onWindowMinimize() => onWindowBlur();
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
+    if (!_appActive) {
+      _controller.suspendSessionMicrophone();
+      _releaseInput();
+    }
+    _syncViewportFocus();
+    if (_appActive) _scheduleDisplayFollowSync();
+  }
+
+  @override
+  void didChangeMetrics() => _scheduleDisplayFollowSync();
+
+  void _scheduleDisplayFollowSync() {
+    if (_displaySyncScheduled || !mounted) return;
+    final state = ref.read(farlinkControllerProvider);
+    final session = state.activeSession;
+    final follow = session?.displays.follow;
+    if (session == null || follow == null) {
+      _lastDisplaySync = null;
+      return;
+    }
+    final remoteId = session.remoteId;
+    final binding = session.displays.binding;
+    final revision = session.displays.revision;
+    _displaySyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _displaySyncScheduled = false;
+      if (!mounted || !_windowFocused || !_appActive ||
+          ModalRoute.of(context)?.isCurrent != true) return;
+      final current = ref.read(farlinkControllerProvider);
+      final active = current.activeSession;
+      if (current.mobileViewer || !current.snapshot.coreLoaded ||
+          current.activeSessionId != remoteId || active == null ||
+          active.remoteId != remoteId || !active.isConnected ||
+          active.watchOnly || active.viewOnlyLocked || active.displays.busy ||
+          active.displays.binding != binding || active.displays.revision != revision ||
+          active.displays.follow != follow) return;
+      final source = active.displays.byId(follow.slot);
+      if (source?.modeKey != follow.key) return;
+      final size = View.of(context).display.size;
+      final local = parseSessionDisplaySize([size.width.round(), size.height.round()]);
+      if (local == null || local == follow.localSize) return;
+      final request = (remoteId: remoteId, binding: binding, revision: revision,
+          slot: follow.slot, key: follow.key, local: local);
+      if (_lastDisplaySync == request) return;
+      final result = ref.read(sessionDisplayToolProvider)(remoteId, {
+        'op': 'sync_display_mode', ...active.displays.target(source!, follow.key),
+        'local_width': local.width, 'local_height': local.height,
+      });
+      if (result?['ok'] == true) {
+        _lastDisplaySync = request;
+      } else {
+        _controller.emitToast(sessionDisplayActionError(result?['error']), isError: true);
+      }
+    });
   }
 
   Future<void> _toggleSmallWindowFromKeyboard(
@@ -190,6 +363,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   @override
   void initState() {
     super.initState();
+    _controller = ref.read(farlinkControllerProvider.notifier);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
+    _focusNode.addListener(_onPrimaryFocusChanged);
+    if (desktopShortcutsAvailable(defaultTargetPlatform)) {
+      windowManager.addListener(this);
+    }
     _setClockRunning(
       ref.read(farlinkControllerProvider).activeSession?.isConnected == true,
     );
@@ -209,7 +390,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     final surface =
         _surfaceKey.currentContext!.findRenderObject()! as RenderBox;
     final button = anchor.findRenderObject()! as RenderBox;
-    ref.read(farlinkControllerProvider.notifier).releaseSessionInput();
+    _releaseInput();
+    _setViewportFocus(null);
     setState(() {
       _safetyAnchor = null;
       _menuAnchor =
@@ -221,13 +403,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   void _closeControlCenter() {
     setState(() => _menuAnchor = null);
     _focusNode.requestFocus();
+    _syncViewportFocus();
   }
 
   void _openSafetyPopover(BuildContext anchor) {
     final surface =
         _surfaceKey.currentContext!.findRenderObject()! as RenderBox;
     final button = anchor.findRenderObject()! as RenderBox;
-    ref.read(farlinkControllerProvider.notifier).releaseSessionInput();
+    _releaseInput();
+    _setViewportFocus(null);
     setState(() {
       _menuAnchor = null;
       _safetyAnchor =
@@ -238,19 +422,31 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
   void _closeSafetyPopover() {
     setState(() => _safetyAnchor = null);
     _focusNode.requestFocus();
+    _syncViewportFocus();
   }
 
   Future<void> _enterRemoteText(FarlinkController ctrl) async {
-    ctrl.releaseSessionInput();
+    _releaseInput();
+    _localDialogOpen = true;
+    _setViewportFocus(null);
     final text = await showShadDialog<String>(
       context: context,
       builder: (_) => const _SendTextDialog(),
     );
-    if (mounted && text != null && text.isNotEmpty) ctrl.sendText(text);
+    if (!mounted) return;
+    _localDialogOpen = false;
+    _syncViewportFocus();
+    if (text != null && text.isNotEmpty) ctrl.sendText(text);
   }
 
   @override
   void dispose() {
+    windowManager.removeListener(this);
+    WidgetsBinding.instance.removeObserver(this);
+    _focusNode.removeListener(_onPrimaryFocusChanged);
+    if (_controller.mounted) _controller.suspendSessionMicrophone();
+    if (_controller.mounted && _remoteKeys.isNotEmpty) _releaseInput();
+    _setViewportFocus(null);
     _hotZoneHideTimer?.cancel();
     _clockTick?.cancel();
     _elapsed.dispose();
@@ -362,36 +558,61 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                   width: s.width,
                   height: s.height,
                   credentialRejected: s.credentialRejected,
-                  selectedDisplay: s.selectedDisplay,
-                  displayCount: s.displayCount,
+                  displayLabel: s.displays.activeLabel,
+                  displayBinding: s.displays.binding,
+                  displayRevision: s.displays.revision,
+                  displayFollow: s.displays.follow,
+                  displayBusy: s.displays.busy,
+                  displayCoreLoaded: value.snapshot.coreLoaded,
+                  shellDisplayRevision: (s.displays.revision, s.displays.received ?? s.selectedDisplay),
+                  canSwitchDisplay: value.snapshot.coreLoaded && s.displays.next != null &&
+                      s.isConnected && !s.watchOnly && !s.viewOnlyLocked,
+                  ownsVirtual: s.displays.ownedVirtualKey != null,
+                  canChangeVirtual: value.snapshot.coreLoaded && s.isConnected &&
+                      !s.watchOnly && !s.viewOnlyLocked && !s.displays.busy &&
+                      (s.displays.canCreateVirtual || s.displays.ownedVirtualKey != null),
                   watchOnly: s.watchOnly,
+                  shellFileDrag: s.shellFileDragSupported && !s.gameMouseActive,
                   viewOnlyLocked: s.viewOnlyLocked,
                   privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
                   ),
-                  microphoneEnabled: s.microphoneEnabled,
+                  microphoneBinding: s.media.binding,
+                  microphoneActive: s.media.microphoneActive,
+                  microphoneRequested: s.media.microphoneRequested,
+                  canToggleMicrophone: value.snapshot.coreLoaded && s.media.canToggleMicrophone,
+                  microphoneDetail: s.media.microphoneDetail,
                 ),
         );
       }),
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final session = state.session;
+    _scheduleDisplayFollowSync();
     final tokens = FarlinkTokens.of(context);
-    if (session == null) return const SizedBox.shrink();
     ref.listen(
       farlinkControllerProvider.select((value) {
         final current = value.activeSession;
         return (
           selectedId: value.activeSessionId,
           routedId: current?.remoteId,
+          binding: current?.media.binding,
           connected: current?.isConnected,
           watchOnly: current?.watchOnly,
+          viewOnlyLocked: current?.viewOnlyLocked,
         );
       }),
       (previous, next) {
         // Watch ownership, not texture or error metadata. Invalidate the
         // surface immediately even if a reconnect reuses both IDs before paint.
         _pointerEpoch++;
+        if (_remoteKeys.isNotEmpty || _pendingModifiers.isNotEmpty) {
+          _releaseInput();
+        }
+        // Invalidate the viewport lease on mode change or a replacement peer,
+        // even if the view remains primary and uses the same texture.
+        _setViewportFocus(null);
+        _syncViewportFocus();
         if (previous?.connected != next.connected) {
           _setClockRunning(next.connected == true);
         }
@@ -402,6 +623,26 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
         }
       },
     );
+    ref.listen(
+      farlinkControllerProvider.select((value) {
+        final displays = value.activeSession?.displays;
+        return (displays?.binding, displays?.error, displays?.virtualError, displays?.followError);
+      }),
+      (previous, next) {
+        if (_menuAnchor != null || previous?.$1 != next.$1) return;
+        final sourceError = next.$2;
+        final virtualError = next.$3;
+        final followError = next.$4;
+        if (sourceError != null && sourceError.isNotEmpty && sourceError != previous?.$2) {
+          ctrl.emitToast(sessionDisplayActionError(sourceError), isError: true);
+        } else if (virtualError != null && virtualError.isNotEmpty && virtualError != previous?.$3) {
+          ctrl.emitToast(sessionDisplayActionError(virtualError), isError: true);
+        } else if (followError != null && followError.isNotEmpty && followError != previous?.$4) {
+          ctrl.emitToast(sessionDisplayActionError(followError), isError: true);
+        }
+      },
+    );
+    if (session == null) return const SizedBox.shrink();
     final pointerEpoch = _pointerEpoch;
 
     final showTopBar = !state.fullscreen || _hotZoneVisible || _pinToolbar;
@@ -427,60 +668,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
-      onFocusChange: (focused) {
-        if (!focused) {
-          ctrl.releaseSessionInput();
-          _localShortcutKeys.clear();
-        }
-      },
-      onKeyEvent: (_, event) {
-        if (_consumePinnedToolbarKey(event)) return KeyEventResult.handled;
-        if ((_menuAnchor != null || _safetyAnchor != null) &&
-            event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.escape) {
-          if (_menuAnchor != null) _closeControlCenter();
-          if (_safetyAnchor != null) _closeSafetyPopover();
-          return KeyEventResult.handled;
-        }
-        if (_menuAnchor == null &&
-            _safetyAnchor == null &&
-            _handleLocalShortcut(
-                  event,
-                  ctrl,
-                  mobileViewer: state.mobileViewer,
-                  fullscreen: state.fullscreen,
-                  connected: session.isConnected,
-                  displayCount: session.displayCount,
-                  selectedDisplay: session.selectedDisplay,
-                  watchOnly: session.watchOnly,
-                  viewOnlyLocked: session.viewOnlyLocked,
-                ) ==
-                KeyEventResult.handled) {
-          return KeyEventResult.handled;
-        }
-        if (_menuAnchor != null ||
-            _safetyAnchor != null ||
-            session.watchOnly ||
-            session.viewOnlyLocked) {
-          return KeyEventResult.ignored;
-        }
-        if (event is KeyDownEvent || event is KeyUpEvent) {
-          var code = remoteKeyCode(event.physicalKey);
-          if (_swapCtrlCommand) {
-            code = switch (code) {
-              0xa2 => 0x5b,
-              0xa3 => 0x5c,
-              0x5b => 0xa2,
-              0x5c => 0xa3,
-              _ => code,
-            };
-          }
-          if (code == null) return KeyEventResult.ignored;
-          ctrl.sendKey(keyCode: code, isDown: event is KeyDownEvent);
-          return KeyEventResult.handled;
-        }
-        return KeyEventResult.ignored;
-      },
+      onKeyEvent: _handleKeyEvent,
       child: ColoredBox(
         color: const Color(0xFF0A0B0E),
         child: SafeArea(
@@ -509,10 +697,24 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       smallWindowMode: state.smallWindowMode,
                       mobileInsets: mobileInsets,
                       pointerEpoch: pointerEpoch,
+                      shellRemote: session.shellFileDrag && !session.viewOnlyLocked &&
+                              _menuAnchor == null && _safetyAnchor == null && !_localDialogOpen
+                          ? session.remoteId
+                          : null,
+                      shellClipKey: _surfaceKey,
+                      shellTopInset: state.fullscreen ? (showTopBar ? barHeight : 12) : barHeight,
+                      shellDisplayRevision: session.shellDisplayRevision,
                       transformController: _transformCtrl,
                       onScaleChanged: _updateZoomScale,
-                      onPointerEvent: (flag, nx, ny, wheel) {
+                      onPointerEvent: (flag, nx, ny, wheel, isHover) {
                         if (!mounted || pointerEpoch != _pointerEpoch) return;
+                        if ((flag == 1 || flag == 3 || flag == 5) &&
+                            _canFocusViewport && !_focusNode.hasPrimaryFocus) {
+                          _focusNode.requestFocus();
+                        }
+                        if (!isHover) {
+                          _flushPendingModifiers();
+                        }
                         ctrl.sendMouse(
                           actionFlag: flag,
                           normX: nx,
@@ -574,24 +776,36 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                             status: session.status,
                             traversal: session.traversal,
                             onOpenNetwork: ctrl.toggleStatsOverlay,
-                            displayNumber: session.selectedDisplay + 1,
+                            displayLabel: session.displayLabel,
                             privacyBadge: session.privacyBadge,
-                            microphoneEnabled: session.microphoneEnabled,
+                            microphoneActive: session.microphoneActive,
+                            microphoneRequested: session.microphoneRequested,
+                            microphoneDetail: session.microphoneDetail,
                             onOpenSafety: _openSafetyPopover,
-                            onToggleMicrophone: () {
-                              final next = !session.microphoneEnabled;
-                              ctrl.updateSessionUiStub(microphoneEnabled: next);
-                              ctrl.emitToast(
-                                next ? '已开启麦克风（UI 预览，后端待接入）' : '已关闭麦克风',
-                              );
-                            },
-                            onSwitchDisplay:
-                                session.displayCount > 1 && session.isConnected
-                                ? () => ctrl.selectSessionDisplay(
-                                    (session.selectedDisplay + 1) %
-                                        session.displayCount,
-                                  )
+                            onToggleMicrophone: session.canToggleMicrophone
+                                ? () => ctrl.toggleSessionMicrophone(
+                                      session.remoteId, session.microphoneBinding,
+                                    )
                                 : null,
+                            onSwitchDisplay: session.canSwitchDisplay ? () {
+                              final current = ref.read(farlinkControllerProvider);
+                              final active = current.activeSession;
+                              if (active != null && active.remoteId == session.remoteId &&
+                                  active.displays.binding == session.displayBinding &&
+                                  active.displays.revision == session.displayRevision) {
+                                _selectNextDisplay(current, active);
+                              }
+                            } : null,
+                            ownsVirtualDisplay: session.ownsVirtual,
+                            onChangeVirtualDisplay: session.canChangeVirtual ? () {
+                              final active = ref.read(farlinkControllerProvider).activeSession;
+                              if (active == null || active.remoteId != session.remoteId ||
+                                  active.displays.binding != session.displayBinding ||
+                                  active.displays.revision != session.displayRevision ||
+                                  (active.displays.ownedVirtualKey != null) != session.ownsVirtual) return;
+                              ctrl.changeSessionVirtualDisplay(active, ref.read(sessionDisplayToolProvider),
+                                  create: !session.ownsVirtual);
+                            } : null,
                             windowsTitleBar: windowsTitleBar,
                             duration: _elapsed,
                             onWindowsClose: ctrl.disconnectActiveSession,
@@ -716,11 +930,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
                       onToggleFullscreenBall: () => setState(
                         () => _hideFullscreenBall = !_hideFullscreenBall,
                       ),
-                      swapCtrlCommand: _swapCtrlCommand,
-                      onToggleCtrlCommand: () {
-                        ctrl.releaseSessionInput();
-                        setState(() => _swapCtrlCommand = !_swapCtrlCommand);
-                      },
                     ),
                   ),
               ],
@@ -731,6 +940,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView> {
     );
   }
 }
+
+typedef _RemotePointerDispatch = void Function(
+  int flag,
+  double x,
+  double y,
+  double wheel,
+  bool isHover,
+);
 
 class _VideoViewport extends StatelessWidget {
   const _VideoViewport({
@@ -747,6 +964,10 @@ class _VideoViewport extends StatelessWidget {
     required this.smallWindowMode,
     required this.mobileInsets,
     required this.pointerEpoch,
+    required this.shellRemote,
+    required this.shellClipKey,
+    required this.shellTopInset,
+    required this.shellDisplayRevision,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -767,10 +988,13 @@ class _VideoViewport extends StatelessWidget {
   final bool smallWindowMode;
   final EdgeInsets? mobileInsets;
   final int pointerEpoch;
+  final String? shellRemote;
+  final GlobalKey shellClipKey;
+  final double shellTopInset;
+  final (int?, int) shellDisplayRevision;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
-  final void Function(int flag, double nx, double ny, double wheel)
-  onPointerEvent;
+  final _RemotePointerDispatch onPointerEvent;
   final VoidCallback onReconnect;
   final VoidCallback onDisconnect;
 
@@ -886,6 +1110,10 @@ class _VideoViewport extends StatelessWidget {
                     key: ValueKey(pointerEpoch),
                     textureId: textureId!,
                     size: fitted,
+                    shellRemote: shellRemote,
+                    shellClipKey: shellClipKey,
+                    shellTopInset: shellTopInset,
+                    shellDisplayRevision: shellDisplayRevision,
                     mobileLayout: insets == null
                         ? null
                         : (
@@ -946,11 +1174,19 @@ class _RemotePointerSurface extends StatefulWidget {
     required this.size,
     required this.mobileLayout,
     required this.send,
+    required this.shellRemote,
+    required this.shellClipKey,
+    required this.shellTopInset,
+    required this.shellDisplayRevision,
   });
   final int textureId;
   final Size size;
   final _MobilePictureLayout? mobileLayout;
-  final void Function(int, double, double, double) send;
+  final _RemotePointerDispatch send;
+  final String? shellRemote;
+  final GlobalKey shellClipKey;
+  final double shellTopInset;
+  final (int?, int) shellDisplayRevision;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -962,10 +1198,89 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   bool _useCurrentTouchTransform = false;
   Offset? _lastTouchPoint;
   Size? _lastTouchSize;
+  final int _shellToken = FarlinkNativeBridge.allocateShellToken();
+  bool _shellUpdateQueued = false;
+  bool _shellBound = false;
+  bool _shellExportPointer = false;
+  bool _shellRouteVisible = true;
+  (String, Rect, Rect)? _shellGeometry;
+
+  Future<bool> _shellCommand(String op, [Map<String, Object> fields = const {}]) async {
+    final core = FarlinkCoreFfi.activeInstance;
+    final handle = core?.rawHandle;
+    final command = core?.shellDragCommandAddress;
+    if (handle == null || command == null) return false;
+    return FarlinkNativeBridge.shellDragView(
+      coreHandleAddress: handle.address,
+      commandAddress: command,
+      request: {'op': op, 'token': _shellToken, ...fields},
+    );
+  }
+
+  void _clearShell() {
+    if (_shellGeometry == null) return;
+    _shellBound = false;
+    _shellGeometry = null;
+    unawaited(_shellCommand('clear'));
+  }
+
+  void _scheduleShellGeometry() {
+    if (!_shellRouteVisible || widget.shellRemote == null || _shellUpdateQueued) return;
+    _shellUpdateQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _shellUpdateQueued = false;
+      if (mounted) _updateShellGeometry();
+    });
+  }
+
+  void _updateShellGeometry() {
+    final remote = widget.shellRemote;
+    final box = context.findRenderObject();
+    final clip = widget.shellClipKey.currentContext?.findRenderObject();
+    if (!_shellRouteVisible || remote == null || box is! RenderBox || clip is! RenderBox ||
+        !box.hasSize || !clip.hasSize) {
+      _clearShell();
+      return;
+    }
+    final picture = Rect.fromPoints(
+      box.localToGlobal(Offset.zero),
+      box.localToGlobal(box.size.bottomRight(Offset.zero)),
+    );
+    final clipOrigin = clip.localToGlobal(Offset.zero);
+    final visible = (clipOrigin & clip.size).intersect(Rect.fromLTRB(
+      clipOrigin.dx, clipOrigin.dy + widget.shellTopInset,
+      clipOrigin.dx + clip.size.width, clipOrigin.dy + clip.size.height,
+    ));
+    if (picture.isEmpty || !picture.isFinite || visible.isEmpty || !visible.isFinite) {
+      _clearShell();
+      return;
+    }
+    final geometry = (remote, picture, visible);
+    if (geometry == _shellGeometry) return;
+    _shellGeometry = geometry;
+    List<double> bounds(Rect rect) => [rect.left, rect.top, rect.width, rect.height];
+    unawaited(_shellCommand('viewport', {
+      'remote': remote,
+      'picture': bounds(picture),
+      'visible': bounds(visible),
+    }).then((bound) {
+      if (mounted && _shellGeometry == geometry) _shellBound = bound;
+    }));
+  }
+
+  @override
+  void dispose() {
+    _clearShell();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(covariant _RemotePointerSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.shellRemote != oldWidget.shellRemote ||
+        widget.shellDisplayRevision != oldWidget.shellDisplayRevision) {
+      _clearShell();
+    }
     if (_pointer != null &&
         widget.mobileLayout != null &&
         (widget.size != oldWidget.size ||
@@ -1011,6 +1326,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       (location.dx / picture.width).clamp(0, 1),
       (location.dy / picture.height).clamp(0, 1),
       wheel,
+      flag == 0 && _buttons == 0,
     );
   }
 
@@ -1029,6 +1345,11 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
 
   void _finish(PointerEvent event) {
     if (_pointer != event.pointer) return;
+    if (_shellExportPointer) {
+      _shellExportPointer = false;
+      _pointer = null;
+      return;
+    }
     if (mounted) {
       final location = _capturedLocation(event);
       if (location != null) {
@@ -1046,40 +1367,62 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   }
 
   @override
-  Widget build(BuildContext context) => Listener(
-    behavior: HitTestBehavior.opaque,
-    onPointerHover: (event) => _send(0, event.localPosition),
-    onPointerDown: (event) {
-      if (_pointer != null) return;
-      final location = _capturedLocation(event);
-      if (location == null) return;
-      _pointer = event.pointer;
-      _buttonsChanged(event.buttons, location);
-    },
-    onPointerMove: (event) {
-      if (_pointer != event.pointer) return;
-      final location = _capturedLocation(event);
-      if (location == null) return;
-      _buttonsChanged(event.buttons, location);
-      _send(0, location);
-    },
-    onPointerUp: _finish,
-    onPointerCancel: _finish,
-    onPointerSignal: (event) {
-      if (event is PointerScrollEvent) {
-        if (event.scrollDelta.dy != 0) {
-          _send(7, event.localPosition, -event.scrollDelta.dy);
+  Widget build(BuildContext context) {
+    _shellRouteVisible = ModalRoute.isCurrentOf(context) != false;
+    if (_shellRouteVisible) {
+      _scheduleShellGeometry();
+    } else {
+      _clearShell();
+    }
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerHover: (event) => _send(0, event.localPosition),
+      onPointerDown: (event) {
+        if (_pointer != null) return;
+        final location = _capturedLocation(event);
+        if (location == null) return;
+        _pointer = event.pointer;
+        if (_shellBound &&
+            event.kind == PointerDeviceKind.mouse &&
+            HardwareKeyboard.instance.isAltPressed &&
+            (event.buttons == kPrimaryMouseButton ||
+                event.buttons == kSecondaryMouseButton)) {
+          // Reserve the explicit local export before forwarding any press.
+          _shellExportPointer = true;
+          unawaited(_shellCommand('arm', {
+            'x': (location.dx / widget.size.width).clamp(0, 1),
+            'y': (location.dy / widget.size.height).clamp(0, 1),
+            'secondary': event.buttons == kSecondaryMouseButton,
+          }));
+          return;
         }
-        if (event.scrollDelta.dx != 0) {
-          _send(8, event.localPosition, -event.scrollDelta.dx);
+        _buttonsChanged(event.buttons, location);
+      },
+      onPointerMove: (event) {
+        if (_pointer != event.pointer || _shellExportPointer) return;
+        final location = _capturedLocation(event);
+        if (location == null) return;
+        _buttonsChanged(event.buttons, location);
+        _send(0, location);
+      },
+      onPointerUp: _finish,
+      onPointerCancel: _finish,
+      onPointerSignal: (event) {
+        if (event is PointerScrollEvent) {
+          if (event.scrollDelta.dy != 0) {
+            _send(7, event.localPosition, -event.scrollDelta.dy);
+          }
+          if (event.scrollDelta.dx != 0) {
+            _send(8, event.localPosition, -event.scrollDelta.dx);
+          }
         }
-      }
-    },
-    child: Texture(
-      textureId: widget.textureId,
-      filterQuality: FilterQuality.medium,
-    ),
-  );
+      },
+      child: Texture(
+        textureId: widget.textureId,
+        filterQuality: FilterQuality.medium,
+      ),
+    );
+  }
 }
 
 class _SendTextDialog extends StatefulWidget {
@@ -1129,12 +1472,16 @@ class _SessionTopBar extends StatelessWidget {
     required this.mobile,
     required this.onOpenMenu,
     required this.onOpenNetwork,
-    required this.displayNumber,
+    required this.displayLabel,
     required this.privacyBadge,
-    required this.microphoneEnabled,
+    required this.microphoneActive,
+    required this.microphoneRequested,
+    required this.microphoneDetail,
     required this.onOpenSafety,
     required this.onToggleMicrophone,
     required this.onSwitchDisplay,
+    required this.ownsVirtualDisplay,
+    required this.onChangeVirtualDisplay,
     required this.windowsTitleBar,
     required this.duration,
     required this.onWindowsClose,
@@ -1155,12 +1502,16 @@ class _SessionTopBar extends StatelessWidget {
   final bool mobile;
   final void Function(BuildContext) onOpenMenu;
   final VoidCallback onOpenNetwork;
-  final int displayNumber;
+  final String displayLabel;
   final PrivacyStatusBadge privacyBadge;
-  final bool microphoneEnabled;
+  final bool microphoneActive;
+  final bool microphoneRequested;
+  final String? microphoneDetail;
   final void Function(BuildContext) onOpenSafety;
-  final VoidCallback onToggleMicrophone;
+  final VoidCallback? onToggleMicrophone;
   final VoidCallback? onSwitchDisplay;
+  final bool ownsVirtualDisplay;
+  final VoidCallback? onChangeVirtualDisplay;
   final bool windowsTitleBar;
   final ValueListenable<Duration> duration;
   final VoidCallback onWindowsClose;
@@ -1185,7 +1536,6 @@ class _SessionTopBar extends StatelessWidget {
         !mobile &&
         (constraints.maxWidth - leadingInset - rightInset < labelBudget ||
             scaledText > 15);
-    final displayLabel = '显示屏 $displayNumber';
     final watchLabel = watchOnly ? '返回控制' : '观看模式';
     final networkStatus = switch (status) {
       'connected' when traversal == 'direct' => '直连',
@@ -1388,18 +1738,21 @@ class _SessionTopBar extends StatelessWidget {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 2),
-                      ShadTooltip(
-                        builder: (_) => const Text('创建虚拟屏幕（暂不支持）'),
-                        child: const ShadButton.ghost(
-                          key: ValueKey('virtual-display-unavailable'),
-                          size: ShadButtonSize.sm,
-                          width: 24,
-                          height: 24,
-                          padding: EdgeInsets.zero,
-                          child: Icon(LucideIcons.plus, size: 14),
+                      if (onChangeVirtualDisplay != null) ...[
+                        const SizedBox(width: 2),
+                        ShadTooltip(
+                          builder: (_) => Text(ownsVirtualDisplay ? '销毁会话虚拟屏幕' : '创建虚拟屏幕'),
+                          child: ShadButton.ghost(
+                            size: ShadButtonSize.sm,
+                            width: 24,
+                            height: 24,
+                            padding: EdgeInsets.zero,
+                            onPressed: onChangeVirtualDisplay,
+                            child: Icon(ownsVirtualDisplay ? LucideIcons.minus : LucideIcons.plus,
+                                size: 14, semanticLabel: ownsVirtualDisplay ? '销毁会话虚拟屏幕' : '创建虚拟屏幕'),
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                     const SizedBox(width: 6),
                     networkButton,
@@ -1421,21 +1774,25 @@ class _SessionTopBar extends StatelessWidget {
               ),
             ),
           if (!mobile)
-            Semantics(
-              label: microphoneEnabled ? '关闭麦克风' : '开启麦克风',
-              button: true,
-              child: ShadButton.ghost(
-                size: ShadButtonSize.sm,
-                width: 26,
-                height: 26,
-                padding: EdgeInsets.zero,
-                onPressed: onToggleMicrophone,
-                child: Icon(
-                  microphoneEnabled ? LucideIcons.mic : LucideIcons.micOff,
-                  size: 14,
-                  color: microphoneEnabled
-                      ? tokens.brandBlue
-                      : tokens.textSecondary,
+            ShadTooltip(
+              builder: (_) => Text(microphoneDetail ??
+                  (microphoneRequested ? '关闭麦克风' : '开启麦克风')),
+              child: Semantics(
+                label: microphoneRequested ? '关闭麦克风' : '开启麦克风',
+                hint: microphoneDetail,
+                button: true,
+                enabled: onToggleMicrophone != null,
+                child: ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  width: 26,
+                  height: 26,
+                  padding: EdgeInsets.zero,
+                  onPressed: onToggleMicrophone,
+                  child: Icon(
+                    microphoneActive ? LucideIcons.mic : LucideIcons.micOff,
+                    size: 14,
+                    color: microphoneActive ? tokens.brandBlue : tokens.textSecondary,
+                  ),
                 ),
               ),
             ),

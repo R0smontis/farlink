@@ -83,6 +83,8 @@ class HostAudioMute {
   // True when this platform has a working backend. On platforms without
   // one every other method is a safe no-op.
   static bool Supported();
+  // Reports the current default output, even if the session muted another device.
+  static std::optional<bool> ReadDefault();
 
   // Mutes the host default output device, remembering its original state.
   // Returns true when the device is now muted by us. Repeated calls are

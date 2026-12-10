@@ -26,9 +26,10 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  const auto view = flutter_controller_->view()->GetNativeWindow();
   farlink_native_plugin_ =
-      std::make_unique<FarlinkNativePlugin>(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+      std::make_unique<FarlinkNativePlugin>(flutter_controller_->engine(), view);
+  SetChildContent(view);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();

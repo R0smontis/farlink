@@ -20,11 +20,26 @@ namespace {
 // fragmentation window (MTU is configured to 1200 bytes).
 constexpr size_t kMaxClipboardTextBytes = 128 * 1024;
 
+std::optional<std::string> ReadPublicClipboardText() {
+  if (Clipboard::HasPrivateText()) return std::nullopt;
+#if defined(__APPLE__) || defined(_WIN32)
+  auto text = Clipboard::GetText();
+#else
+  char* raw = SDL_GetClipboardText();
+  if (!raw) return std::nullopt;
+  std::string text(raw);
+  SDL_free(raw);
+#endif
+  if (Clipboard::HasPrivateText()) return std::nullopt;
+  return text;
+}
+
 } // namespace
 
 struct ClipboardController::WebSession {
   std::weak_ptr<PeerEventHandler> events;
   web_clipboard::Assembler assembler;
+  uint64_t grant = 0;
   std::atomic<bool> ready{false};
 };
 
@@ -50,11 +65,7 @@ void ClipboardController::Initialize() {
   local_files_ = false;
   deferred_file_session_.reset();
 
-  if (!Clipboard::HasPrivateText()) {
-    char* text = SDL_GetClipboardText();
-    if (text && !Clipboard::HasPrivateText()) last_text_.assign(text);
-    SDL_free(text);
-  }
+  if (auto text = ReadPublicClipboardText()) last_text_ = std::move(*text);
 
   events_enabled_.store(true, std::memory_order_release);
 }
@@ -83,6 +94,7 @@ bool ClipboardController::WebSessionActive(
     const std::string& remote_id, const std::shared_ptr<WebSession>& session) {
   if (!session || !events_enabled_.load(std::memory_order_acquire) ||
       !owner_.IsAuthorizedController(remote_id)) return false;
+  if (!owner_.HostClipboardGrant(remote_id)) return false;
   const auto events = session->events.lock();
   if (!events || events != owner_.ControllerEvents(remote_id) ||
       !events->DataAllowed()) return false;
@@ -100,6 +112,8 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
                                       const std::string& remote_id,
                                       PeerEventHandler* source) {
   namespace clip = web_clipboard;
+  const auto grant = owner_.HostClipboardGrant(remote_id);
+  if (!grant) return;
   if (!events_enabled_.load(std::memory_order_acquire) || owner_.unattended_host_ ||
       !owner_.IsAuthorizedController(remote_id) || !data ||
       size < clip::kHeaderBytes || size > clip::kHeaderBytes + clip::kChunkBytes)
@@ -125,6 +139,10 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
       if (found == web_sessions_.end() || found->second->events.lock() != events) return;
       session = found->second;
     }
+    if (session->grant != grant) {
+      session->assembler = {};
+      session->grant = grant;
+    }
     if (!hello && kind != clip::kRead && kind != clip::kClear) {
       if (!session->ready.load(std::memory_order_acquire) ||
           kind != clip::kText || !request) return;
@@ -143,8 +161,8 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
       (!session->ready.load(std::memory_order_acquire) || !request ||
        size != clip::kHeaderBytes)) return;
   if (kind == clip::kRead) {
-    const auto send = [this, remote_id, session](const std::string& frame) {
-      return WebSessionActive(remote_id, session) &&
+    const auto send = [this, remote_id, session, grant](const std::string& frame) {
+      return owner_.HostClipboardGrant(remote_id) == grant && WebSessionActive(remote_id, session) &&
           owner_.SendControllerData(remote_id, frame.data(), frame.size(), clip::kStream) == 0;
     };
     if (!QueueRead([send, request](std::optional<std::string> text) {
@@ -158,8 +176,8 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
   if (kind == clip::kClear) message = clip::Frame(clip::kText, request);
   if (message.empty()) return;
   const std::weak_ptr<WebSession> weak = session;
-  auto allowed = [this, remote_id, weak] {
-    return WebSessionActive(remote_id, weak.lock());
+  auto allowed = [this, remote_id, weak, grant] {
+    return owner_.HostClipboardGrant(remote_id) == grant && WebSessionActive(remote_id, weak.lock());
   };
   auto complete = [this, remote_id, request, allowed](bool applied) {
     if (!allowed()) return;
@@ -173,6 +191,7 @@ void ClipboardController::ReceiveWeb(const char* data, size_t size,
 
 int ClipboardController::SendToController(const std::string& remote_id,
                                           const std::string& text) {
+  if (!owner_.HostClipboardGrant(remote_id)) return 0;
   std::shared_ptr<WebSession> session;
   {
     std::lock_guard lock(web_sessions_mutex_);
@@ -280,10 +299,7 @@ void ClipboardController::ApplyPendingRemoteText() {
     reads.swap(pending_reads_);
   }
   if (!reads.empty()) {
-    char* value = Clipboard::HasPrivateText() ? nullptr : SDL_GetClipboardText();
-    const std::optional<std::string> text = value && !Clipboard::HasPrivateText()
-        ? std::optional<std::string>{value} : std::nullopt;
-    SDL_free(value);
+    const auto text = ReadPublicClipboardText();
     for (auto& complete : reads) complete(text);
   }
 }
@@ -320,11 +336,13 @@ void ClipboardController::ApplyPendingWrite() {
 
   ClearFileOffer();
 
-  // SDL clipboard functions must run on the thread that initialized SDL.
-  // Always apply remote writes: the local OS clipboard may have changed since
-  // the last poll, even when the received text still matches last_text_.
-  if (!SDL_SetClipboardText(pending_text->c_str())) {
-    LOG_ERROR("Failed to set remote clipboard text: {}", SDL_GetError());
+#if defined(__APPLE__) || defined(_WIN32)
+  const bool written = Clipboard::SetText(*pending_text);
+#else
+  const bool written = SDL_SetClipboardText(pending_text->c_str());
+#endif
+  if (!written) {
+    LOG_WARN("Cannot update the local text clipboard");
     if (complete) complete(false);
     return;
   }
@@ -425,25 +443,21 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
     last_files_.clear(); local_files_ = false; deferred_file_session_.reset();
     SendLocalFiles(true);
   }
-  if (!SDL_HasClipboardText()) {
+#if defined(__APPLE__) || defined(_WIN32)
+  const bool has_text = Clipboard::HasText();
+#else
+  const bool has_text = SDL_HasClipboardText();
+#endif
+  if (!has_text) {
     if (!last_text_.empty()) ++clipboard_revision_;
     last_text_.clear();
     deferred_local_session_.reset();
     return;
   }
 
-  char *clipboard_text = SDL_GetClipboardText();
-  if (!clipboard_text) {
-    LOG_WARN("Failed to read local clipboard text: {}", SDL_GetError());
-    return;
-  }
-  if (Clipboard::HasPrivateText()) {
-    SDL_free(clipboard_text);
-    return;
-  }
-
-  std::string text(clipboard_text);
-  SDL_free(clipboard_text);
+  auto public_text = ReadPublicClipboardText();
+  if (!public_text) return;
+  auto& text = *public_text;
   if (text == last_text_) {
     SendDeferredLocalText();
     return;

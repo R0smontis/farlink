@@ -78,12 +78,19 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
       Require(IsHex(legacy_key.value, 32));
     } else Require(!saved.contains("private_key"));
     for (const auto& row : saved.at("devices")) {
-      const auto src = row.value("source", std::string("manual")) == "account"
-                           ? Source::Account
-                           : Source::Manual;
+      const auto source = row.value("source", std::string("manual"));
+      Require(source == "manual" || source == "account", "Unknown trusted-device source");
+      const auto src = source == "manual" ? Source::Manual : Source::Account;
       Device device{row.at("public_key"), row.at("name"), row.at("device_id"), src};
       Require(IsHex(device.public_key, 32) && Label(device.name) && Label(device.device_id));
       Require(devices_.emplace(device.public_key, device).second);
+    }
+    if (const auto denied = saved.find("denied_account_keys"); denied != saved.end()) {
+      Require(denied->is_array());  // The private file size bounds historical removals.
+      for (const auto& item : *denied) {
+        const auto& key = item.get_ref<const std::string&>();
+        Require(IsHex(key, 32) && denied_account_keys_.insert(key).second);
+      }
     }
   }
 
@@ -137,7 +144,7 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
   public_key_ = Hex(public_key.data(), public_key.size());
   // The identity update is durable before removing the legacy secret. If this
   // write fails, reopening can safely retry with the same key and device list.
-  if (!exists || !legacy_key.value.empty()) Save(devices_);
+  if (!exists || !legacy_key.value.empty()) Save(devices_, denied_account_keys_);
   if (!exists) {
     device_identity_store::Update(directory, [](nlohmann::json& identity, bool present) {
       Require(present && identity.contains("trust_private_key"),
@@ -272,13 +279,17 @@ const char* TrustedDevices::ProofFailureReason(ProofFailure failure) {
   return "invalid_proof";
 }
 
-bool TrustedDevices::Contains(const std::string& public_key,
-                              bool allow_account_trust) const {
+std::optional<TrustedDevices::Source> TrustedDevices::SourceOf(const std::string& key) const {
   std::lock_guard lock(mutex_);
-  const auto it = devices_.find(public_key);
-  if (it == devices_.end()) return false;
-  if (it->second.source == Source::Account && !allow_account_trust) return false;
-  return true;
+  const auto it = devices_.find(key);
+  if (it == devices_.end()) return std::nullopt;
+  // A locally denied key cannot return as an account grant on sync or load.
+  return it->second.source == Source::Account && denied_account_keys_.count(key)
+      ? std::nullopt : std::optional(it->second.source);
+}
+bool TrustedDevices::Contains(const std::string& key, bool allow_account_trust) const {
+  const auto source = SourceOf(key);
+  return source && (*source == Source::Manual || allow_account_trust);
 }
 std::vector<TrustedDevices::Device> TrustedDevices::List() const {
   std::lock_guard lock(mutex_);
@@ -286,7 +297,8 @@ std::vector<TrustedDevices::Device> TrustedDevices::List() const {
   for (const auto& [key, device] : devices_) result.push_back(device);
   return result;
 }
-void TrustedDevices::Save(const std::map<std::string, Device>& devices) const {
+void TrustedDevices::Save(const std::map<std::string, Device>& devices,
+                          const std::set<std::string>& denied_account_keys) const {
   nlohmann::json saved{{"version", 2}, {"devices", nlohmann::json::array()}};
   for (const auto& [key, device] : devices)
     saved["devices"].push_back({
@@ -295,19 +307,28 @@ void TrustedDevices::Save(const std::map<std::string, Device>& devices) const {
         {"device_id", device.device_id},
         {"source", device.source == Source::Account ? "account" : "manual"},
     });
+  if (!denied_account_keys.empty()) saved["denied_account_keys"] = denied_account_keys;
   const auto text = saved.dump(2);
   Require(text.size() <= 64 * 1024);
   private_file::Write(path_, text);
 }
 void TrustedDevices::Add(const Device& device) {
-  Require(IsHex(device.public_key, 32) && Label(device.name) && Label(device.device_id));
+  Require(device.source == Source::Manual && IsHex(device.public_key, 32) &&
+          Label(device.name) && Label(device.device_id));
   std::lock_guard lock(mutex_);
   const auto existing = devices_.find(device.public_key);
   if (existing != devices_.end() && existing->second == device) return;
   Require(existing != devices_.end() || devices_.size() < kMaxTrustedDevices);
   auto next = devices_;
   next[device.public_key] = device;
-  Save(next);
+  if (denied_account_keys_.count(device.public_key)) {
+    auto denied = denied_account_keys_;
+    denied.erase(device.public_key);
+    Save(next, denied);
+    denied_account_keys_.swap(denied);
+  } else {
+    Save(next, denied_account_keys_);
+  }
   devices_.swap(next);
 }
 void TrustedDevices::Remove(const std::string& public_key) {
@@ -315,41 +336,11 @@ void TrustedDevices::Remove(const std::string& public_key) {
   if (devices_.find(public_key) == devices_.end()) return;
   auto next = devices_;
   next.erase(public_key);
-  Save(next);
+  auto denied = denied_account_keys_;
+  denied.insert(public_key);
+  Save(next, denied);
+  denied_account_keys_.swap(denied);
   devices_.swap(next);
-}
-bool TrustedDevices::UpsertAccountDevice(const Device& raw) {
-  if (!IsHex(raw.public_key, 32) || !Label(raw.name) || !Label(raw.device_id)) {
-    return false;
-  }
-  if (raw.public_key == public_key_) return false;
-  Device device = raw;
-  device.source = Source::Account;
-  std::lock_guard lock(mutex_);
-  const auto existing = devices_.find(device.public_key);
-  // Never downgrade or overwrite a manually paired device with an account entry.
-  if (existing != devices_.end() && existing->second.source == Source::Manual) {
-    return false;
-  }
-  if (existing != devices_.end() && existing->second == device) return false;
-  if (existing == devices_.end() && devices_.size() >= kMaxTrustedDevices) {
-    return false;
-  }
-  auto next = devices_;
-  next[device.public_key] = std::move(device);
-  Save(next);
-  devices_.swap(next);
-  return true;
-}
-bool TrustedDevices::RemoveAccountDevice(const std::string& public_key) {
-  std::lock_guard lock(mutex_);
-  const auto it = devices_.find(public_key);
-  if (it == devices_.end() || it->second.source != Source::Account) return false;
-  auto next = devices_;
-  next.erase(public_key);
-  Save(next);
-  devices_.swap(next);
-  return true;
 }
 bool TrustedDevices::ReconcileAccountDevices(const std::vector<Device>& account_devices) {
   std::lock_guard lock(mutex_);
@@ -363,7 +354,7 @@ bool TrustedDevices::ReconcileAccountDevices(const std::vector<Device>& account_
     if (!IsHex(raw.public_key, 32) || !Label(raw.name) || !Label(raw.device_id)) {
       continue;
     }
-    if (raw.public_key == public_key_) continue;
+    if (raw.public_key == public_key_ || denied_account_keys_.count(raw.public_key)) continue;
     if (next.find(raw.public_key) != next.end()) continue;  // preserve Manual
     if (next.size() >= kMaxTrustedDevices) break;
     Device item = raw;
@@ -371,20 +362,7 @@ bool TrustedDevices::ReconcileAccountDevices(const std::vector<Device>& account_
     next.emplace(item.public_key, std::move(item));
   }
   if (next == devices_) return false;
-  Save(next);
-  devices_.swap(next);
-  return true;
-}
-bool TrustedDevices::ClearAccountDevices() {
-  std::lock_guard lock(mutex_);
-  std::map<std::string, Device> next;
-  for (const auto& [key, existing] : devices_) {
-    if (existing.source == Source::Manual) {
-      next.emplace(key, existing);
-    }
-  }
-  if (next == devices_) return false;
-  Save(next);
+  Save(next, denied_account_keys_);
   devices_.swap(next);
   return true;
 }
@@ -397,7 +375,22 @@ void TrustedDevices::Replace(const std::vector<Device>& devices) {
   }
   std::lock_guard lock(mutex_);
   if (next == devices_) return;
-  Save(next);
+  Save(next, denied_account_keys_);
   devices_.swap(next);
+}
+std::optional<TrustedDevices::Device> TrustedDevices::ReadHostTrustEntry(
+    const nlohmann::json& entry) const {
+  Device device{entry.at("key"), entry.at("name"), entry.at("device")};
+  const auto source = entry.find("source");
+  if (source == entry.end()) {
+    const auto existing = SourceOf(device.public_key);
+    if (!existing) return std::nullopt;
+    device.source = *existing;
+  } else if (*source == "account") {
+    device.source = Source::Account;
+  } else if (*source != "manual") {
+    return std::nullopt;
+  }
+  return device;
 }
 }  // namespace crossdesk

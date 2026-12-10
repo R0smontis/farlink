@@ -107,7 +107,7 @@ func (h *Hub) dispatch(c *Client, typeName string, msg map[string]any) {
 		h.handleJoinTransmission(c, msg)
 	case "user_leave_transmission":
 		h.handleLeaveTransmission(c, msg)
-	case "disconnect_peer":
+	case "disconnect_peer", "disconnect_session":
 		h.handleDisconnectPeer(c, msg)
 	case "offer", "answer", "new_candidate", "new_candidate_mid":
 		h.handleRelay(c, typeName, msg)
@@ -463,9 +463,15 @@ func (h *Hub) handleDeviceKeyLogin(c *Client, rawUserID string, dk map[string]an
 		} else if err != nil || !auth.VerifyPassword(password, dev.PasswordHash) {
 			_ = c.sendJSON(map[string]any{"type": "login", "status": "fail"})
 			return
-		} else if bindErr := h.store.BindDevicePublicKey(id, pubKey, now); bindErr != nil {
-			_ = c.sendJSON(map[string]any{"type": "login", "status": "fail"})
-			return
+		} else {
+			removed, bindErr := h.store.BindDevicePublicKey(id, pubKey, now)
+			if bindErr != nil {
+				_ = c.sendJSON(map[string]any{"type": "login", "status": "fail"})
+				return
+			}
+			for _, old := range removed {
+				h.NotifyDeviceUnbound(old, "key_changed", "")
+			}
 		}
 	} else {
 		if err != nil || dev.PublicKey != pubKey {
@@ -687,8 +693,12 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	h.limiter.Reset(limitKey)
 
 	_, _, _, _, hostIceVer, hostResumeVer, _ := hostClient.identity()
-	routeGen, _ := auth.RandomHex(16)
-	ticketToken, _ := auth.RandomHex(32)
+	routeGen, routeErr := auth.RandomHex(16)
+	ticketToken, ticketErr := auth.RandomHex(32)
+	if routeErr != nil || ticketErr != nil {
+		sendFail("SESSION_UNAVAILABLE", "Cannot create session", 0)
+		return
+	}
 	sKey := sessionKey(hostID, guestID)
 
 	h.mu.Lock()
@@ -706,11 +716,12 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 
 	// Send session_ticket before SDP when client advertised session_resume_version >= 1
 	ticket := map[string]any{
-		"type":            "session_ticket",
-		"transmission_id": hostID,
-		"host_id":         hostID,
-		"guest_id":        guestID,
-		"token":           ticketToken,
+		"type":             "session_ticket",
+		"transmission_id":  hostID,
+		"host_id":          hostID,
+		"guest_id":         guestID,
+		"token":            ticketToken,
+		"route_generation": routeGen,
 	}
 	if hostResumeVer >= 1 {
 		_ = hostClient.sendJSON(ticket)
@@ -814,22 +825,31 @@ func (h *Hub) handleLeaveTransmission(c *Client, msg map[string]any) {
 func (h *Hub) handleDisconnectPeer(c *Client, msg map[string]any) {
 	senderID, _, _, _, _, _, _ := c.identity()
 	remoteID := asString(msg["remote_user_id"])
-	if remoteID == "" {
+	scoped := msg["type"] == "disconnect_session"
+	generation := asString(msg["route_generation"])
+	if remoteID == "" || (scoped && generation == "") {
 		return
 	}
 	h.mu.Lock()
-	delete(h.sessions, sessionKey(senderID, remoteID))
-	delete(h.routeGen, sessionKey(senderID, remoteID))
-	delete(h.sessions, sessionKey(remoteID, senderID))
-	delete(h.routeGen, sessionKey(remoteID, senderID))
+	key := sessionKey(senderID, remoteID)
+	sess := h.sessions[key]
+	if h.clientsByID[senderID] != c || sess == nil || sess.HostID != senderID ||
+		sess.GuestID != remoteID || (scoped && sess.RouteGeneration != generation) {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.sessions, key)
+	delete(h.routeGen, key)
 	target := h.clientsByID[remoteID]
 	h.mu.Unlock()
 
 	if target != nil {
-		_ = target.sendJSON(map[string]any{
-			"type":    "user_leave_transmission",
-			"user_id": senderID,
-		})
+		notice := map[string]any{"type": "user_leave_transmission", "user_id": senderID}
+		if scoped {
+			notice["type"] = "session_disconnected"
+			notice["route_generation"] = generation
+		}
+		_ = target.sendJSON(notice)
 	}
 }
 
@@ -839,13 +859,15 @@ func (h *Hub) handleSessionReport(c *Client, msg map[string]any) {
 	token := asString(msg["token"])
 	alive := asBool(msg["alive"])
 	route := asString(msg["route"])
-	if hostID == "" || guestID == "" {
+	senderID, _, _, _, _, _, _ := c.identity()
+	if hostID == "" || guestID == "" || token == "" || (senderID != hostID && senderID != guestID) {
 		return
 	}
 	key := sessionKey(hostID, guestID)
 	h.mu.Lock()
 	sess, ok := h.sessions[key]
-	if ok && (sess.Token == "" || sess.Token == token) {
+	accepted := ok && h.clientsByID[senderID] == c && sess.Token == token
+	if accepted {
 		if alive {
 			sess.Alive = true
 			sess.Recovering = false
@@ -860,7 +882,7 @@ func (h *Hub) handleSessionReport(c *Client, msg map[string]any) {
 	}
 	h.mu.Unlock()
 
-	if alive {
+	if alive && accepted {
 		_ = c.sendJSON(map[string]any{"type": "session_resumed"})
 	}
 }

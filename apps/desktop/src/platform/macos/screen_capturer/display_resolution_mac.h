@@ -83,6 +83,34 @@ public:
   MacResolutionModes(const MacResolutionModes &) = delete;
   MacResolutionModes &operator=(const MacResolutionModes &) = delete;
 
+  static int Density(CGDisplayModeRef mode) {
+    const auto size = MacDisplayResolution(mode);
+    if (!ValidDisplayResolution(size)) return 0;
+    const double x = double(CGDisplayModeGetPixelWidth(mode)) / size.width;
+    const double y = double(CGDisplayModeGetPixelHeight(mode)) / size.height;
+    if (x < 1 || x > 4 || std::abs(x - y) > 0.001) return 0;
+    return int(std::lround(x * 100));
+  }
+
+  // Change logical points per backing pixel without changing the backing
+  // framebuffer, orientation, or refresh rate. Offer only actual OS modes.
+  std::map<int, CGDisplayModeRef> DensityChoices() const {
+    std::map<int, CGDisplayModeRef> result;
+    if (!modes_ || !Density(current)) return result;
+    result.emplace(Density(current), current);
+    for (CFIndex i = 0; i < CFArrayGetCount(modes_); ++i) {
+      auto mode = static_cast<CGDisplayModeRef>(
+          const_cast<void*>(CFArrayGetValueAtIndex(modes_, i)));
+      if (CGDisplayModeGetPixelWidth(mode) != CGDisplayModeGetPixelWidth(current) ||
+          CGDisplayModeGetPixelHeight(mode) != CGDisplayModeGetPixelHeight(current) ||
+          CGDisplayModeGetRefreshRate(mode) != CGDisplayModeGetRefreshRate(current) ||
+          !CGDisplayModeIsUsableForDesktopGUI(mode) ||
+          (CGDisplayModeGetIOFlags(mode) & (kDisplayModeInterlacedFlag | kDisplayModeStretchedFlag))) continue;
+      if (const int scale = Density(mode)) result.emplace(scale, mode);
+    }
+    return result;
+  }
+
   std::vector<CGDisplayModeRef> Choices() const {
     std::vector<CGDisplayModeRef> result;
     const auto current_size = MacDisplayResolution(current);
@@ -152,14 +180,26 @@ QueryMacDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     if (!ValidDisplayResolution(info.current))
       continue;
     info.source_selectable = true;
+    info.scale_percent = MacResolutionModes::Density(modes.current);
+    const auto densities = modes.DensityChoices();
+    if (densities.size() > 1)
+      for (const auto& item : densities) info.scales.push_back(item.first);
     if (CGDisplayIsBuiltin(id)) {
       info.is_virtual = false;
     } else if (CGDisplayVendorNumber(id) == mac_virtual_display_policy::kFarlinkVendorID &&
                CGDisplayModelNumber(id) == mac_virtual_display_policy::kFarlinkProductID) {
       info.is_virtual = true;
     }
-    for (auto mode : modes.Choices())
-      info.modes.push_back(MacDisplayResolution(mode));
+    for (auto mode : modes.Choices()) {
+      const auto logical = MacDisplayResolution(mode);
+      const auto width = CGDisplayModeGetPixelWidth(mode);
+      const auto height = CGDisplayModeGetPixelHeight(mode);
+      const auto pixels = width > 32768 || height > 32768 || !width || !height
+          ? logical : DisplayResolution{int(width), int(height)};
+      if (pixels != logical && info.pixel_modes.empty()) info.pixel_modes = info.modes;
+      if (pixels != logical || !info.pixel_modes.empty()) info.pixel_modes.push_back(pixels);
+      info.modes.push_back(logical);
+    }
     result.push_back(std::move(info));
   }
   return result;
@@ -176,6 +216,21 @@ inline bool ApplyMacDisplayResolution(const std::vector<DisplayInfo> &displays,
       key != change.display_key)
     return false;
   MacResolutionModes modes(id);
+  if (change.scale_percent) {
+    if (!(MacDisplayResolution(modes.current) == change.resolution)) return false;
+    const auto densities = modes.DensityChoices();
+    const auto found = densities.find(change.scale_percent);
+    if (found == densities.end()) return false;
+    if (MacResolutionModes::Density(modes.current) == change.scale_percent) return true;
+    if (CGDisplaySetDisplayMode(id, found->second, nullptr) != kCGErrorSuccess) return false;
+    auto applied = CGDisplayCopyDisplayMode(id);
+    const bool ok = applied &&
+        CGDisplayModeGetIODisplayModeID(applied) == CGDisplayModeGetIODisplayModeID(found->second) &&
+        MacResolutionModes::Density(applied) == change.scale_percent;
+    if (applied) CGDisplayModeRelease(applied);
+    if (!ok) CGDisplaySetDisplayMode(id, modes.current, nullptr);
+    return ok;
+  }
   for (auto mode : modes.Choices()) {
     if (!(MacDisplayResolution(mode) == change.resolution))
       continue;

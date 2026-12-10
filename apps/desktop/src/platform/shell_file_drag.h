@@ -30,6 +30,7 @@ struct DropCallbacks {
   std::function<void(std::vector<std::string>, float, float, Operation)> dropped;
   bool chinese;
   std::function<bool()> can_choose_move;
+  bool passive_secondary_drags = true;
 };
 
 class DropTarget {

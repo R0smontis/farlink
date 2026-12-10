@@ -1,4 +1,6 @@
+import AVFoundation
 import Cocoa
+import CoreGraphics
 import CoreVideo
 import FlutterMacOS
 
@@ -20,6 +22,10 @@ private typealias FarlinkSetVideoCallbackC = @convention(c) (
   FarlinkVideoFrameCallbackC?,
   UnsafeMutableRawPointer?
 ) -> Void
+
+private typealias FarlinkShellDragViewC = @convention(c) (
+  UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<CChar>?
+) -> Int32
 
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
@@ -104,6 +110,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 final class FarlinkNativePlugin: NSObject, FlutterPlugin {
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
+  private weak var view: NSView?
   private let textureRegistry: FlutterTextureRegistry
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
@@ -111,9 +118,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
   private var savedMinSize: NSSize?
   private static var sharedForCallback: FarlinkNativePlugin?
 
-  init(channel: FlutterMethodChannel, window: NSWindow?, registry: FlutterTextureRegistry) {
+  init(channel: FlutterMethodChannel, view: NSView?, registry: FlutterTextureRegistry) {
     self.channel = channel
-    self.window = window
+    self.view = view
+    self.window = view?.window
     self.textureRegistry = registry
     super.init()
     FarlinkNativePlugin.sharedForCallback = self
@@ -126,7 +134,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
     )
     let instance = FarlinkNativePlugin(
       channel: channel,
-      window: registrar.view?.window,
+      view: registrar.view,
       registry: registrar.textures
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
@@ -135,6 +143,31 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
+    case "requestMicrophonePermission":
+      switch AVCaptureDevice.authorizationStatus(for: .audio) {
+      case .authorized:
+        result(true)
+      case .notDetermined:
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+          DispatchQueue.main.async { result(granted) }
+        }
+      default:
+        result(false)
+      }
+
+    case "shellDragView":
+      guard let view,
+            let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
+            let commandAddr = (args["commandAddress"] as? NSNumber)?.int64Value,
+            let request = args["request"] as? String,
+            let core = UnsafeMutableRawPointer(bitPattern: Int(coreAddr)),
+            let command = UnsafeMutableRawPointer(bitPattern: Int(commandAddr)) else {
+        result(false)
+        return
+      }
+      let invoke = unsafeBitCast(command, to: FarlinkShellDragViewC.self)
+      result(request.withCString { invoke(core, Unmanaged.passUnretained(view).toOpaque(), $0) == 0 })
+
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
@@ -152,6 +185,16 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
         unregisterTexture(remoteId: remoteId)
       }
       result(nil)
+
+    case "windowDisplayPixels":
+      let displayKey = NSDeviceDescriptionKey("NSScreenNumber")
+      guard let screen = window?.screen,
+            let id = screen.deviceDescription[displayKey] as? NSNumber,
+            let mode = CGDisplayCopyDisplayMode(id.uint32Value) else {
+        result(nil)
+        return
+      }
+      result(["width": mode.pixelWidth, "height": mode.pixelHeight])
 
     case "trafficLightCenter":
       guard let window = window ?? NSApp.keyWindow,

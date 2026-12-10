@@ -15,6 +15,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,28 +66,50 @@ class TrustedDevices {
   static constexpr size_t kMaxPairingInfoSize = 2048;
   std::string PairingInfo(const std::string& device_id, const std::string& name) const;
   static std::optional<Device> ParsePairingInfo(std::string_view text);
+  std::optional<Source> SourceOf(const std::string& verified_key) const;
   bool Contains(const std::string& public_key,
-                bool allow_account_trust = true) const;
+                bool allow_account_trust = false) const;
   std::vector<Device> List() const;
   // Call only after a local add action for a verified peer or valid pairing info.
   void Add(const Device& device);
   void Remove(const std::string& public_key);
   // Account Auto-Mesh helpers: strictly isolated to Source::Account entries.
   // Manual pairings are never modified or removed by account sync or sign-out.
-  bool UpsertAccountDevice(const Device& device);
-  bool RemoveAccountDevice(const std::string& public_key);
   bool ReconcileAccountDevices(const std::vector<Device>& account_devices);
-  bool ClearAccountDevices();
   // Replace a complete snapshot from the authenticated machine host.
   // Validation and persistence finish before the in-memory list changes.
   void Replace(const std::vector<Device>& devices);
+  // A legacy host omitted source. Only reuse provenance already known locally.
+  std::optional<Device> ReadHostTrustEntry(const nlohmann::json& entry) const;
  private:
-  void Save(const std::map<std::string, Device>& devices) const;
+  void Save(const std::map<std::string, Device>& devices,
+            const std::set<std::string>& denied_account_keys) const;
   std::filesystem::path path_;
   std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key_{nullptr, EVP_PKEY_free};
   std::string public_key_;
   mutable std::mutex mutex_;
   std::map<std::string, Device> devices_;
+  std::set<std::string> denied_account_keys_;
+};
+
+// A connection has already passed transport authentication. Only latch an
+// account grant when device trust was actually needed to admit it, not when
+// an independently authorized controller sends an optional identity proof.
+class ControllerAdmission {
+ public:
+  bool Allows(bool trusted_only, bool allow_account,
+              std::optional<TrustedDevices::Source> verified_source) {
+    if (verified_source == TrustedDevices::Source::Manual) {
+      used_account_grant_ = false;
+      return true;
+    }
+    if (!trusted_only && !used_account_grant_) return true;
+    if (!allow_account || verified_source != TrustedDevices::Source::Account) return false;
+    used_account_grant_ = true;
+    return true;
+  }
+ private:
+  bool used_account_grant_ = false;
 };
 
 }  // namespace crossdesk

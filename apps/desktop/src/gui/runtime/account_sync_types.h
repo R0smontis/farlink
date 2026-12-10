@@ -25,6 +25,31 @@ struct ServerCapabilities {
   int presence_version = 1;
 };
 
+// A device list may grant trust only while its authenticated revocation feed is current.
+class AccountDeviceFeed {
+ public:
+  bool SetSubscribed(bool value) {
+    if (subscribed_ == value) return false;
+    subscribed_ = value;
+    Invalidate();
+    return true;
+  }
+  void Invalidate() { verified_ = false; ++revision_; }
+  void NoteChange() { ++revision_; }  // Keep surviving grants after a targeted withdrawal.
+  void ReplaceList(uint64_t request, bool authenticated) {
+    verified_ = authenticated && subscribed_ && request == revision_;
+    ++revision_;
+  }
+  bool Verified() const { return verified_; }
+  bool Subscribed() const { return subscribed_; }
+  uint64_t Revision() const { return revision_; }
+
+ private:
+  uint64_t revision_ = 0;
+  bool subscribed_ = false;
+  bool verified_ = false;
+};
+
 struct AccountDevice {
   std::string device_id;
   std::string public_key;
@@ -32,7 +57,7 @@ struct AccountDevice {
   std::string host_name;
   std::string platform;
   std::vector<std::string> groups;
-  bool auto_trust_enabled = true;
+  bool auto_trust_enabled = false;
   bool online = false;
   int64_t last_seen = 0;
   int64_t created_at = 0;
@@ -96,6 +121,37 @@ struct AccountServerEvent {
   std::string reason;
   int64_t timestamp = 0;
 };
+
+inline bool HasAccountBinding(const AccountSession& session, std::string_view local_key) {
+  return !local_key.empty() && !session.bound_device_id.empty() &&
+      std::any_of(session.devices.begin(), session.devices.end(), [&](const AccountDevice& device) {
+        return device.device_id == session.bound_device_id && device.public_key == local_key &&
+               device.auto_trust_enabled;
+      });
+}
+
+// Push messages may remove or disable a known grant, never introduce a key.
+inline bool WithdrawAccountGrant(std::vector<AccountDevice>& devices, const AccountServerEvent& event) {
+  if (event.kind == AccountServerEvent::Kind::DeviceRevoked) {
+    const auto removed = std::remove_if(devices.begin(), devices.end(), [&](const AccountDevice& device) {
+      return (!event.device_id.empty() && device.device_id == event.device_id) ||
+             (!event.public_key.empty() && device.public_key == event.public_key);
+    });
+    if (removed == devices.end()) return false;
+    devices.erase(removed, devices.end());
+    return true;
+  }
+  if (event.kind != AccountServerEvent::Kind::DeviceUpdated) return false;
+  bool changed = false;
+  for (auto& device : devices) {
+    if (device.device_id == event.device_id && device.auto_trust_enabled &&
+        (!event.device.auto_trust_enabled || device.public_key != event.public_key)) {
+      device.auto_trust_enabled = false;
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 struct AccountNotification {
   std::string device_id;
@@ -200,7 +256,7 @@ inline AccountDevice AccountDeviceFromJson(const nlohmann::json& j) {
       }
     }
   }
-  d.auto_trust_enabled = JsonBool(j, "auto_trust_enabled", true);
+  d.auto_trust_enabled = JsonBool(j, "auto_trust_enabled");
   d.online = JsonBool(j, "online", false);
   d.last_seen = JsonInt64(j, "last_seen", 0);
   d.created_at = JsonInt64(j, "created_at", 0);

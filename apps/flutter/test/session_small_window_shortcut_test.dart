@@ -109,7 +109,6 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
 
-      // Ignore the old menu-close Escape release; start a fresh input trace.
       ctrl.keys.clear();
       final firstCommand = Completer<void>();
       ctrl.pending = firstCommand;
@@ -133,12 +132,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(ctrl.windowCommands, [true, false]);
       expect(ctrl.current.smallWindowMode, isFalse);
-      expect(ctrl.keys, [
-        (0xa2, true),
-        (0xa4, true),
-        (0xa4, false),
-        (0xa2, false),
-      ]);
+      expect(ctrl.keys, isEmpty);
       expect(HardwareKeyboard.instance.isControlPressed, isFalse);
       expect(HardwareKeyboard.instance.isAltPressed, isFalse);
 

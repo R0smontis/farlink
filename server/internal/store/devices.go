@@ -121,12 +121,23 @@ func (s *Store) GetDeviceByPublicKey(publicKey string) (*SignalDevice, error) {
 	return &d, nil
 }
 
-func (s *Store) BindDevicePublicKey(deviceID, publicKey string, now time.Time) error {
-	_, err := s.db.Exec(
-		`UPDATE signal_devices SET public_key = ?, last_seen = ? WHERE device_id = ?`,
-		publicKey, now.Unix(), deviceID,
-	)
-	return err
+func (s *Store) BindDevicePublicKey(deviceID, publicKey string, now time.Time) ([]AccountDevice, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE signal_devices SET public_key = ?, last_seen = ? WHERE device_id = ?`, publicKey, now.Unix(), deviceID); err != nil {
+		return nil, err
+	}
+	removed, err := removeAccountBindings(tx, `device_id = ? AND public_key != ?`, deviceID, publicKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return removed, nil
 }
 
 func (s *Store) UpdateDevicePassword(deviceID, newPlainPassword string, now time.Time) error {

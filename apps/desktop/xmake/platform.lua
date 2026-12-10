@@ -109,6 +109,6 @@ function setup_platform_settings()
         add_frameworks("Cocoa", "CoreGraphics", "ColorSync", "Metal", "QuartzCore", "IOKit",
             "IOSurface",
             "ScreenCaptureKit", "AVFoundation", "CoreMedia", "CoreVideo",
-            "CoreAudio", "AudioToolbox")
+            "CoreAudio", "AudioToolbox", "VideoToolbox")
     end
 end

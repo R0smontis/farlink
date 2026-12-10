@@ -4,6 +4,7 @@
 #include <flutter/plugin_registrar.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
+#include <windows.h>
 
 #include <array>
 #include <cstdint>
@@ -192,7 +193,8 @@ struct FarlinkNativePlugin::VideoRegistration {
   std::shared_ptr<flutter::TextureVariant> texture;
 };
 
-FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine) {
+FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
+                                         void* view) : view_(view) {
   if (!engine) return;
   const auto registrar_ref = engine->GetRegistrarForPlugin("FarlinkNativePlugin");
   auto* registrar = flutter::PluginRegistrarManager::GetInstance()
@@ -219,6 +221,39 @@ void FarlinkNativePlugin::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto* args = call.arguments();
   const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+  if (call.method_name() == "windowDisplayPixels") {
+    const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(view_), MONITOR_DEFAULTTONULL);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!monitor || !GetMonitorInfoW(monitor, &info) ||
+        !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) ||
+        !mode.dmPelsWidth || !mode.dmPelsHeight) {
+      result->Success();
+      return;
+    }
+    result->Success(flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue("width"), flutter::EncodableValue(static_cast<int>(mode.dmPelsWidth))},
+        {flutter::EncodableValue("height"), flutter::EncodableValue(static_cast<int>(mode.dmPelsHeight))},
+    }));
+    return;
+  }
+  if (call.method_name() == "shellDragView") {
+    using Command = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
+    int64_t core_address = 0, command_address = 0;
+    std::string request;
+    if (!map || !view_ || !ReadInt64(*map, "coreHandleAddress", &core_address) ||
+        !ReadInt64(*map, "commandAddress", &command_address) ||
+        !ReadString(*map, "request", &request) || core_address <= 0 || command_address <= 0) {
+      result->Success(flutter::EncodableValue(false));
+      return;
+    }
+    auto* core = reinterpret_cast<FarlinkCore*>(static_cast<uintptr_t>(core_address));
+    auto command = reinterpret_cast<Command>(static_cast<uintptr_t>(command_address));
+    result->Success(flutter::EncodableValue(command(core, view_, request.c_str()) == 0));
+    return;
+  }
   if (call.method_name() == "registerVideoTexture") {
     std::string remote_id;
     int64_t core_address = 0;

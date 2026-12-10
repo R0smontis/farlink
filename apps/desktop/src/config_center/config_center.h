@@ -9,6 +9,7 @@
 
 #include <display_resolution.h>
 #include <minirtc.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -162,6 +163,35 @@ class ConfigCenter {
   int SetDesktopRealtimeRateControl(bool enabled);
   int SetDesktopPreferences(const DesktopPreferences& preferences);
   int SetShowNetworkOverlay(bool visible);
+  struct FrontendPreferences {
+    std::string theme_mode = "light";
+    std::string accent_color = "signalOrange";
+    bool open_at_login = false;
+    bool capture_prevent_sleep = true;
+    bool drag_drop_prompt = true;
+    bool clipboard_assist_detect = false;
+    bool operator==(const FrontendPreferences& other) const {
+      return theme_mode == other.theme_mode && accent_color == other.accent_color &&
+             open_at_login == other.open_at_login &&
+             capture_prevent_sleep == other.capture_prevent_sleep &&
+             drag_drop_prompt == other.drag_drop_prompt &&
+             clipboard_assist_detect == other.clipboard_assist_detect;
+    }
+  };
+  FrontendPreferences GetFrontendPreferences() const;
+  int SetFrontendPreferences(const FrontendPreferences& preferences);
+  struct NetworkProxy {
+    enum class Mode { direct, system, http, socks5 };
+    Mode mode = Mode::direct;
+    std::string host;
+    int port = 0;
+    bool IsValid() const;
+    bool operator==(const NetworkProxy& other) const {
+      return mode == other.mode && host == other.host && port == other.port;
+    }
+  };
+  NetworkProxy GetNetworkProxy() const;
+  int SetNetworkProxy(const NetworkProxy& proxy);
   int SetVideoGapCompensation(bool enabled);
   int SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT video_encode_format);
   int SetVideoFrameRatePreference(int frame_rate);
@@ -189,10 +219,13 @@ class ConfigCenter {
   int SetPrivacyCoverColorRgb(std::uint32_t color_rgb);
   int SetPrivacyCoverImagePath(const std::string& path);
   int SetTrustedDevicesOnly(bool enabled);
-  int SetFlutterRemoteAssistAllowed(bool enabled);
+  int SetRemoteAssistAllowed(bool enabled);
+  int SetConfirmIncomingConnections(bool enabled);
+  int SetHostFileTransferAllowed(bool allowed);
   int SetShareLanWakeMac(bool enabled);
   int SetHeadlessVirtualDisplay(bool enabled);
   int SetAccountAutoTrustEnabled(bool enabled);
+  int SetAllowSameAccountControl(bool allowed);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
   int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
@@ -228,6 +261,7 @@ class ConfigCenter {
   int SetFloatingBallDockedRight(const std::string& device, bool docked_right);
   int SetFloatingBallPosY(const std::string& device, int pos_y);
   int SetBitrateTiers(const std::vector<BitrateTierConfig>& tiers);
+  int SetSessionBitrate(const std::string& device, int bps, bool custom);
   // Move between final positions in the tier list. Auto stays at index zero.
   int MoveBitrateTier(int from, int to);
   int SetNetworkOverlayConfig(const NetworkOverlayConfig& config);
@@ -288,6 +322,12 @@ class ConfigCenter {
   bool IsReceiverPaddingProbingDisabled() const;
   bool IsForceRelay() const;
   bool IsEnableSrtp() const;
+  struct SignalEndpoint {
+    std::string host;
+    int port;
+    std::string ca_cert_path;
+  };
+  SignalEndpoint GetActiveSignalEndpoint() const;
   std::string GetSignalServerHost() const;
   int GetSignalServerPort() const;
   std::string GetSignalServerCaCertPath() const;
@@ -303,10 +343,13 @@ class ConfigCenter {
   std::uint32_t GetPrivacyCoverColorRgb() const { return privacy_cover_color_rgb_.load(); }
   std::string GetPrivacyCoverImagePath() const;
   bool IsTrustedDevicesOnly() const;
-  bool IsFlutterRemoteAssistAllowed() const { return flutter_remote_assist_allowed_.load(); }
+  bool IsRemoteAssistAllowed() const { return remote_assist_allowed_.load(); }
+  bool ConfirmIncomingConnections() const { return confirm_incoming_connections_.load(); }
+  bool HostFileTransferAllowed() const { return host_file_transfer_allowed_.load(); }
   bool ShareLanWakeMac() const { return share_lan_wake_mac_.load(); }
   bool HeadlessVirtualDisplay() const { return headless_virtual_display_.load(); }
   bool IsAccountAutoTrustEnabled() const;
+  bool AllowSameAccountControl() const { return allow_same_account_control_.load(); }
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
@@ -316,6 +359,8 @@ class ConfigCenter {
   // existing physical-key mapping; stored per controlled device.
   bool IsCtrlCommandSwapEnabled(const std::string& device) const;
   int SetCtrlCommandSwapEnabled(const std::string& device, bool enabled);
+  nlohmann::json GetForegroundShortcuts() const;
+  int SetForegroundShortcuts(const nlohmann::json& shortcuts);
   int GetVideoBitrateCapBps(const std::string& device) const;
   bool IsCustomBitrateEnabled(const std::string& device) const;
   int GetCustomBitrateMbps(const std::string& device) const;
@@ -348,6 +393,7 @@ class ConfigCenter {
       const std::string& device) const;
   bool RememberRemoteDisplayPreference(
       const std::string& device, const DisplayResolutionPreference& preference);
+  bool ForgetRemoteDisplayPreference(const std::string& device, const std::string& key);
   gallery::StreamSettings GetDeskHubStreamSettings() const;
   int SetDeskHubStreamSettings(const gallery::StreamSettings& settings);
   std::string GetDeskHubWorkspace() const;
@@ -402,6 +448,8 @@ class ConfigCenter {
   bool show_network_overlay_ = false;
   bool silent_autostart_ = true;
   bool automatic_update_checks_ = true;
+  FrontendPreferences frontend_preferences_;
+  NetworkProxy network_proxy_;
   std::optional<UPDATE_CHANNEL> update_channel_;
   long last_update_check_minute_ = 0;
   int default_bitrate_mbps_ = 0;
@@ -443,10 +491,13 @@ class ConfigCenter {
   std::atomic<std::uint32_t> privacy_cover_color_rgb_{0};
   std::string privacy_cover_image_path_;
   std::atomic<bool> trusted_devices_only_{false};
-  std::atomic<bool> flutter_remote_assist_allowed_{true};
+  std::atomic<bool> remote_assist_allowed_{false};
+  std::atomic<bool> confirm_incoming_connections_{false};
+  std::atomic<bool> host_file_transfer_allowed_{false};
   std::atomic<bool> share_lan_wake_mac_{true};
   std::atomic<bool> headless_virtual_display_{false};
   std::atomic<bool> account_auto_trust_enabled_{true};
+  std::atomic<bool> allow_same_account_control_{false};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};
   std::atomic<int> mouse_sensitivity_percent_{100};

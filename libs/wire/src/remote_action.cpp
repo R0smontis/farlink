@@ -18,8 +18,17 @@ json DisplayResolutionsJson(const std::vector<DisplayResolutionInfo>& displays) 
   json result = json::array();
   for (const auto& display : displays) {
     json modes = json::array();
-    for (const auto& mode : display.modes)
+    for (size_t i = 0; i < display.modes.size(); ++i) {
+      const auto& mode = display.modes[i];
       modes.push_back({{"width", mode.width}, {"height", mode.height}});
+      if (display.pixel_modes.size() == display.modes.size()) {
+        const auto& pixels = display.pixel_modes[i];
+        if (pixels != mode) {
+          modes.back()["pixel_width"] = pixels.width;
+          modes.back()["pixel_height"] = pixels.height;
+        }
+      }
+    }
     result.push_back({{"display_id", display.display_id},
                       {"display_key", display.display_key},
                       {"width", display.current.width},
@@ -27,6 +36,8 @@ json DisplayResolutionsJson(const std::vector<DisplayResolutionInfo>& displays) 
     if (display.is_virtual.has_value())
       result.back()["is_virtual"] = *display.is_virtual;
     if (display.source_selectable) result.back()["source_selectable"] = true;
+    if (display.scale_percent > 0) result.back()["scale_percent"] = display.scale_percent;
+    if (!display.scales.empty()) result.back()["scales"] = display.scales;
   }
   return result;
 }
@@ -76,13 +87,33 @@ bool ReadDisplayResolutions(const json& values,
       display.is_virtual = kind->get<bool>();
     display.source_selectable = value.contains("source_selectable") &&
                                 value["source_selectable"] == true;
+    if (value.contains("scale_percent")) {
+      int64_t percent = 0;
+      if (!ReadInteger(value, "scale_percent", 25, 500, percent)) return false;
+      display.scale_percent = static_cast<int>(percent);
+    }
+    if (const auto scales = value.find("scales"); scales != value.end()) {
+      if (!display.source_selectable || !display.scale_percent || !scales->is_array() ||
+          scales->size() > 32) return false;
+      for (const auto& scale : *scales) {
+        if (!scale.is_number_integer() || scale < 25 || scale > 500) return false;
+        display.scales.push_back(scale.get<int>());
+      }
+    }
     const auto& modes = value.at("modes");
     if (!modes.is_array() || modes.size() > kMaxDisplayResolutionModes) return false;
     for (const auto& mode : modes) {
       DisplayResolution parsed;
       if (!ReadResolution(mode, parsed)) return false;
-      if (std::find(display.modes.begin(), display.modes.end(), parsed) ==
-          display.modes.end()) display.modes.push_back(parsed);
+      int64_t width = 0, height = 0;
+      const bool have_pixels = mode.contains("pixel_width") || mode.contains("pixel_height");
+      if (have_pixels && (!ReadInteger(mode, "pixel_width", 1, 32768, width) ||
+                          !ReadInteger(mode, "pixel_height", 1, 32768, height))) return false;
+      if (std::find(display.modes.begin(), display.modes.end(), parsed) != display.modes.end()) continue;
+      if (have_pixels && display.pixel_modes.empty()) display.pixel_modes = display.modes;
+      if (have_pixels || !display.pixel_modes.empty())
+        display.pixel_modes.push_back(have_pixels ? DisplayResolution{int(width), int(height)} : parsed);
+      display.modes.push_back(parsed);
     }
     result.push_back(std::move(display));
   }
@@ -101,6 +132,8 @@ void ResetHostInfo(HostInfo& info) {
   info.right = nullptr;
   info.bottom = nullptr;
   info.supports_privacy_screen = false;
+  info.supports_session_virtual_display = false;
+  info.supports_display_mode_restore = false;
   info.supports_video_settings = false;
   info.supports_video_codec_status = false;
   info.supports_text_input = false;
@@ -118,10 +151,14 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_clipboard_image = false;
   info.mac_address[0] = '\0';
   info.supports_host_mute = false;
+  info.accepts_host_mute_status = false;
   info.supports_port_forward = false;
   info.supports_settings_sync = false;
   info.supports_binary_input = false;
   info.supports_cursor_modes = false;
+  info.supports_microphone_playback = false;
+  info.microphone_playback_allowed = false;
+  info.true_color_444_ready = false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -314,6 +351,28 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
     case ControlType::video_codec_status:
       object["video_codec"] = {{"encoder", action.vcs.encoder}};
       break;
+    case ControlType::microphone_request:
+    case ControlType::microphone_status:
+      object["microphone"] = {{"id", action.microphone.id}};
+      if (action.type == ControlType::microphone_request)
+        object["microphone"]["enable"] = action.microphone.enable;
+      else
+        object["microphone"]["reply"] = action.microphone.reply;
+      break;
+    case ControlType::session_virtual_display:
+    case ControlType::session_virtual_display_status: {
+      const auto& v = action.virtual_display;
+      if (!v.request_id || v.display_key.size() > 1024) return {};
+      object["virtual_display"] = {{"request_id", v.request_id}, {"create", v.create},
+                                   {"display_key", v.display_key}};
+      if (action.type == ControlType::session_virtual_display_status)
+        object["virtual_display"]["accepted"] = v.accepted;
+      break;
+    }
+    case ControlType::restore_display_resolution:
+    case ControlType::restore_display_resolution_status:
+    case ControlType::display_scale:
+    case ControlType::display_scale_status:
     case ControlType::display_resolution:
     case ControlType::display_resolution_status: {
       const auto& change = action.resolution_change;
@@ -325,7 +384,13 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"display_id", change.display_id}, {"display_key", change.display_key},
           {"width", change.resolution.width}, {"height", change.resolution.height},
           {"request_id", change.request_id}, {"accepted", change.accepted}};
-      if (action.type == ControlType::display_resolution_status)
+      if (action.type == ControlType::display_scale || action.type == ControlType::display_scale_status) {
+        if (change.scale_percent < 25 || change.scale_percent > 500) return {};
+        object["display_resolution"]["scale_percent"] = change.scale_percent;
+      }
+      if (action.type == ControlType::display_resolution_status ||
+          action.type == ControlType::display_scale_status ||
+          action.type == ControlType::restore_display_resolution_status)
         object["display_resolutions"] = DisplayResolutionsJson(action.display_resolutions);
       break;
     }
@@ -350,6 +415,10 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       break;
     case ControlType::host_mute:
       object["host_mute"] = action.a;
+      break;
+    case ControlType::host_mute_status:
+      if (action.host_mute_state > HostMuteState::muted) return {};
+      object["host_mute_status"] = static_cast<int>(action.host_mute_state);
       break;
     case ControlType::cursor_mode_request: {
       const int mode = static_cast<int>(action.cursor_mode);
@@ -423,6 +492,11 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"display_num", action.i.display_num},
           {"displays", displays},
           {"supports_privacy_screen", action.i.supports_privacy_screen},
+          {"supports_session_virtual_display", action.i.supports_session_virtual_display},
+          {"supports_display_mode_restore", action.i.supports_display_mode_restore},
+          {"supports_microphone_playback", action.i.supports_microphone_playback},
+          {"microphone_playback_allowed", action.i.microphone_playback_allowed},
+          {"true_color_444_ready", action.i.true_color_444_ready},
           {"supports_video_settings", action.i.supports_video_settings},
           {"supports_video_codec_status", action.i.supports_video_codec_status},
           {"supports_text_input", action.i.supports_text_input},
@@ -439,6 +513,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_relative_mouse", action.i.supports_relative_mouse},
           {"supports_clipboard_image", action.i.supports_clipboard_image},
           {"supports_host_mute", action.i.supports_host_mute},
+          {"accepts_host_mute_status", action.i.accepts_host_mute_status},
           {"supports_port_forward", action.i.supports_port_forward},
           {"supports_settings_sync", action.i.supports_settings_sync},
           {"supports_binary_input", action.i.supports_binary_input},
@@ -472,6 +547,44 @@ bool RemoteAction::FromJson(const std::string& json_string,
     output.cursor_image_rgba_rle_b64.clear();
     output.type = static_cast<ControlType>(object.at("type").get<int>());
     switch (output.type) {
+      case ControlType::microphone_request:
+      case ControlType::microphone_status: {
+        const auto& value = object.at("microphone");
+        int64_t id = 0;
+        if (!ReadInteger(value, "id", 1, UINT32_MAX, id)) return false;
+        output.microphone = {};
+        output.microphone.id = static_cast<uint32_t>(id);
+        if (output.type == ControlType::microphone_request) {
+          const auto& enable = value.at("enable");
+          if (!enable.is_boolean()) return false;
+          output.microphone.enable = enable.get<bool>();
+        } else {
+          int64_t reply = 0;
+          if (!ReadInteger(value, "reply", 0, static_cast<int>(MicrophoneReply::not_allowed), reply))
+            return false;
+          output.microphone.reply = static_cast<MicrophoneReply>(reply);
+        }
+        break;
+      }
+      case ControlType::session_virtual_display:
+      case ControlType::session_virtual_display_status: {
+        const auto& value = object.at("virtual_display");
+        int64_t id = 0;
+        if (!ReadInteger(value, "request_id", 1, UINT32_MAX, id)) return false;
+        auto& v = output.virtual_display;
+        v.request_id = uint32_t(id);
+        v.create = value.at("create").get<bool>();
+        v.display_key = value.at("display_key").get<std::string>();
+        v.accepted = output.type == ControlType::session_virtual_display_status && value.at("accepted").get<bool>();
+        if (v.display_key.size() > 1024 || v.display_key.find('\0') != std::string::npos ||
+            (!v.create && v.display_key.empty()) ||
+            (v.create && (v.accepted == v.display_key.empty()))) return false;
+        break;
+      }
+      case ControlType::restore_display_resolution:
+      case ControlType::restore_display_resolution_status:
+      case ControlType::display_scale:
+      case ControlType::display_scale_status:
       case ControlType::display_resolution:
       case ControlType::display_resolution_status: {
         const auto& value = object.at("display_resolution");
@@ -482,7 +595,17 @@ bool RemoteAction::FromJson(const std::string& json_string,
             !ReadInteger(value, "request_id", 1, UINT32_MAX, request_id)) return false;
         change.request_id = uint32_t(request_id);
         change.accepted = false;
-        if (output.type == ControlType::display_resolution_status) {
+        change.scale_percent = 0;
+        change.restore = output.type == ControlType::restore_display_resolution ||
+                         output.type == ControlType::restore_display_resolution_status;
+        if (output.type == ControlType::display_scale || output.type == ControlType::display_scale_status) {
+          int64_t percent = 0;
+          if (!ReadInteger(value, "scale_percent", 25, 500, percent)) return false;
+          change.scale_percent = static_cast<int>(percent);
+        }
+        if (output.type == ControlType::display_resolution_status ||
+            output.type == ControlType::display_scale_status ||
+            output.type == ControlType::restore_display_resolution_status) {
           change.accepted = value.at("accepted").get<bool>();
           if (!ReadDisplayResolutions(object.at("display_resolutions"),
                                        output.display_resolutions)) return false;
@@ -662,6 +785,13 @@ bool RemoteAction::FromJson(const std::string& json_string,
       case ControlType::host_mute:
         output.a = object.at("host_mute").get<bool>();
         break;
+      case ControlType::host_mute_status: {
+        int64_t state;
+        if (!ReadInteger(object, "host_mute_status", 0, static_cast<int>(HostMuteState::muted), state))
+          return false;
+        output.host_mute_state = static_cast<HostMuteState>(state);
+        break;
+      }
       case ControlType::cursor_mode_request: {
         const auto& request = object.at("cursor_mode_request");
         const auto& mode = request.at("mode");
@@ -780,6 +910,13 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_privacy_screen =
             privacy_support != host_info_object.end() &&
             privacy_support->is_boolean() && privacy_support->get<bool>();
+        output.i.supports_session_virtual_display =
+            host_info_object.contains("supports_session_virtual_display") && host_info_object["supports_session_virtual_display"] == true;
+        output.i.supports_display_mode_restore =
+            host_info_object.value("supports_display_mode_restore", json{}) == true;
+        output.i.supports_microphone_playback = host_info_object.value("supports_microphone_playback", json{}) == true;
+        output.i.microphone_playback_allowed = host_info_object.value("microphone_playback_allowed", json{}) == true;
+        output.i.true_color_444_ready = host_info_object.value("true_color_444_ready", json{}) == true;
         output.i.supports_text_input =
             host_info_object.value("supports_text_input", false);
         output.i.supports_video_settings =
@@ -821,6 +958,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         output.i.supports_host_mute =
             host_info_object.value("supports_host_mute", false);
+        if (const auto accepts = host_info_object.find("accepts_host_mute_status");
+            accepts != host_info_object.end()) output.i.accepts_host_mute_status = *accepts == true;
         output.i.supports_port_forward =
             host_info_object.value("supports_port_forward", false);
         if (const auto sync = host_info_object.find("supports_settings_sync");

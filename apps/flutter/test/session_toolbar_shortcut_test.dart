@@ -139,7 +139,7 @@ void main() {
       await tester.sendKeyUpEvent(_slash);
       await tester.pumpAndSettle();
       expect(_toolbarVisible(tester), isTrue);
-      expect(ctrl.input, [(0xa2, true), (0xa2, false)]);
+      expect(ctrl.input, isEmpty);
 
       await tester.tap(
         find.descendant(

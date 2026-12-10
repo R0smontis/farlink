@@ -44,6 +44,7 @@ namespace crossdesk {
 struct ConfigCenter::IniStorage : CSimpleIniA {
   nlohmann::json stream_window_sizes = nlohmann::json::object();
   nlohmann::json recent_aliases = nlohmann::json::object();
+  nlohmann::json foreground_shortcuts = nlohmann::json::object();
 };
 
 namespace {
@@ -92,6 +93,47 @@ auto ParseDeviceNumber(int lower, int upper, int multiple = 1) {
     if (number < lower || number > upper || number % multiple != 0) return std::nullopt;
     return static_cast<int>(number);
   };
+}
+
+bool ValidForegroundShortcuts(const Json& shortcuts) {
+  // USB keyboard usages and modifier bits (Control, Alt, Shift, Command).
+  using Chord = std::pair<int, int>;
+  constexpr std::pair<std::string_view, Chord> defaults[] = {
+      {"fullscreen", {3, 0x28}}, {"next_display", {3, 0x11}},
+      {"watch", {3, 0x19}}, {"small_window", {3, 0x18}},
+      {"toolbar", {1, 0x31}},
+  };
+  if (!shortcuts.is_object()) return false;
+  std::set<Chord> used;
+  const auto add = [&](const Json& value) {
+    if (!value.is_array() || value.size() != 2) return false;
+    const auto mods = ParseDeviceNumber(1, 15)(value[0]);
+    const auto key = ParseDeviceNumber(0x04, 0x52)(value[1]);
+    if (!mods || *mods == 4 || !key) return false;
+    // Letters, digits, common controls/punctuation, function and arrow keys.
+    if (*key > 0x38 && !(*key >= 0x3a && *key <= 0x45) &&
+        !(*key >= 0x49 && *key <= 0x52)) return false;
+    // Escape always remains available for closing dialogs/menus.
+    return *key != 0x29 && used.emplace(*mods, *key).second;
+  };
+  std::size_t known = 0;
+  for (const auto& [action, chord] : defaults) {
+    const auto it = shortcuts.find(action);
+    if (it == shortcuts.end()) {
+      if (!used.insert(chord).second) return false;
+    } else {
+      ++known;
+      if (!add(*it)) return false;
+    }
+  }
+  if (const auto local = shortcuts.find("local"); local != shortcuts.end()) {
+    ++known;
+    if (!local->is_array() || local->size() > 16) return false;
+    for (const auto& chord : *local) {
+      if (!add(chord)) return false;
+    }
+  }
+  return known == shortcuts.size();
 }
 
 std::optional<std::vector<DisplayResolutionPreference>> ParseDisplayResolutions(const Json& value) {
@@ -315,6 +357,15 @@ std::vector<ConfigCenter::NetworkOverlayPreset> ReadPortableOverlayPresets(const
   return presets;
 }
 
+bool ValidThemeMode(std::string_view value) {
+  return value == "system" || value == "light" || value == "dark";
+}
+
+bool ValidAccentColor(std::string_view value) {
+  return value == "signalOrange" || value == "mikuTeal" || value == "indigo" ||
+         value == "glacierBlue" || value == "sakuraRose" || value == "graphite";
+}
+
 constexpr std::size_t kMaxBitrateTiers = 12;
 
 void NormalizeBitrateTiers(std::vector<ConfigCenter::BitrateTierConfig>& tiers) {
@@ -358,7 +409,10 @@ int ConfigCenter::Load() {
     // Refuse to overwrite an existing profile that could not be read.
     writable_ = false;
     trusted_devices_only_.store(true);
-    flutter_remote_assist_allowed_ = false;
+    remote_assist_allowed_.store(false);
+    confirm_incoming_connections_.store(true);
+    allow_same_account_control_.store(false);
+    host_file_transfer_allowed_.store(false);
     share_lan_wake_mac_.store(false);
     discover_paired_shortcuts_.store(false);
     LOG_ERROR("Cannot read existing configuration; restricting incoming connections");
@@ -390,6 +444,31 @@ int ConfigCenter::Load() {
       ini_->Delete(section_, "lock_on_disconnect");
   silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
   automatic_update_checks_ = ini_->GetBoolValue(section_, "automatic_update_checks", true);
+  const auto* theme = ini_->GetValue(section_, "flutter_theme_mode", "light");
+  const auto* accent = ini_->GetValue(section_, "flutter_accent_color", "signalOrange");
+  frontend_preferences_ = {
+      ValidThemeMode(theme) ? theme : "light",
+      ValidAccentColor(accent) ? accent : "signalOrange",
+      ini_->GetBoolValue(section_, "flutter_open_at_login", false),
+      ini_->GetBoolValue(section_, "capture_prevent_sleep", true),
+      ini_->GetBoolValue(section_, "flutter_drag_drop_prompt", true),
+      ini_->GetBoolValue(section_, "flutter_clipboard_assist_detect", false),
+  };
+  // A broken explicit proxy must never turn into a direct connection. Keep
+  // its mode editable and clear unusable (possibly credential-bearing) input.
+  const std::string_view proxy_mode = ini_->GetValue(section_, "network_proxy_mode", "0");
+  using ProxyMode = NetworkProxy::Mode;
+  if (proxy_mode == "0" || proxy_mode == "1") {
+    network_proxy_ = {proxy_mode == "0" ? ProxyMode::direct : ProxyMode::system, {}, 0};
+  } else {
+    const auto mode = proxy_mode == "3" ? ProxyMode::socks5 : ProxyMode::http;
+    network_proxy_ = {mode, {}, 0};
+    const long port = ini_->GetLongValue(section_, "network_proxy_port", 0);
+    if ((proxy_mode == "2" || proxy_mode == "3") && port > 0 && port <= 65535) {
+      NetworkProxy saved{mode, ini_->GetValue(section_, "network_proxy_host", ""), static_cast<int>(port)};
+      if (saved.IsValid()) network_proxy_ = std::move(saved);
+    }
+  }
   update_channel_.reset();
   if (const char* channel = ini_->GetValue(section_, "update_channel", nullptr)) {
     if (std::strcmp(channel, "stable") == 0) {
@@ -584,7 +663,13 @@ int ConfigCenter::Load() {
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
-  flutter_remote_assist_allowed_ = ini_->GetBoolValue(section_, "flutter_remote_assist_allowed", true);
+  // Keep the existing on-disk key now that all desktop hosts enforce it.
+  remote_assist_allowed_.store(std::string_view(
+      ini_->GetValue(section_, "flutter_remote_assist_allowed", "false")) == "true");
+  const char* confirmation = ini_->GetValue(section_, "confirm_incoming_connections", nullptr);
+  confirm_incoming_connections_.store(confirmation && std::string_view(confirmation) != "false");
+  host_file_transfer_allowed_.store(std::string_view(
+      ini_->GetValue(section_, "host_file_transfer_allowed", "")) == "true");
   // Profiles predating the preference keep the original direct-LAN behavior.
   // A malformed explicit value cannot accidentally opt a host into sharing.
   const char* share_lan_wake_mac = ini_->GetValue(section_, "share_lan_wake_mac", nullptr);
@@ -594,10 +679,16 @@ int ConfigCenter::Load() {
       ini_->GetValue(section_, "headless_virtual_display", "")) == "true";
   account_auto_trust_enabled_.store(
       ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
+  allow_same_account_control_.store(std::string_view(
+      ini_->GetValue(section_, "allow_same_account_control", "false")) == "true");
   save_remote_previews_.store(
       ini_->GetBoolValue(section_, "save_remote_previews", true));
   pause_video_when_minimized_.store(
       ini_->GetBoolValue(section_, "pause_video_when_minimized", true));
+  if (const auto* text = ini_->GetValue(section_, "foreground_shortcuts", nullptr)) {
+    auto shortcuts = Json::parse(text, nullptr, false);
+    if (ValidForegroundShortcuts(shortcuts)) ini_->foreground_shortcuts = std::move(shortcuts);
+  }
   auto read_sensitivity = [&](const char* key) {
     const long percent = ini_->GetLongValue(section_, key, 100);
     return IsValidInputSensitivity(percent) ? static_cast<int>(percent) : 100;
@@ -971,9 +1062,13 @@ int ConfigCenter::Save() {
   ini_->SetValue(section_, "privacy_cover_image_path",
                  privacy_cover_image_path_.c_str());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  ini_->SetBoolValue(section_, "flutter_remote_assist_allowed", IsRemoteAssistAllowed());
+  ini_->SetBoolValue(section_, "confirm_incoming_connections", ConfirmIncomingConnections());
+  ini_->SetBoolValue(section_, "host_file_transfer_allowed", HostFileTransferAllowed());
   ini_->SetBoolValue(section_, "headless_virtual_display", headless_virtual_display_.load());
   ini_->SetBoolValue(section_, "account_auto_trust_enabled",
                      account_auto_trust_enabled_.load());
+  ini_->SetBoolValue(section_, "allow_same_account_control", AllowSameAccountControl());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
   ini_->SetBoolValue(section_, "pause_video_when_minimized",
@@ -1032,8 +1127,11 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   host.SetBoolValue(section_, "nvenc_single_pass", realtime_rc);
   host.SetLongValue(section_, "video_encode_format", static_cast<long>(video_encode_format_));
   host.SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
+  host.SetBoolValue(section_, "flutter_remote_assist_allowed", IsRemoteAssistAllowed());
+  host.SetBoolValue(section_, "confirm_incoming_connections", ConfirmIncomingConnections());
   host.SetBoolValue(section_, "account_auto_trust_enabled",
                     account_auto_trust_enabled_.load());
+  host.SetBoolValue(section_, "allow_same_account_control", AllowSameAccountControl());
   host.SetBoolValue(section_, "enable_privacy_screen", false);
   host.SetBoolValue(section_, "save_remote_previews", false);
   host.SetBoolValue(section_, "enable_ip_direct", false);
@@ -1063,8 +1161,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
       section_, "disable_receiver_padding_probing",
       kDefaultDisableReceiverPaddingProbing);
   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
+  const bool allow_assistance = std::string_view(host.GetValue(section_,
+      "flutter_remote_assist_allowed", IsRemoteAssistAllowed() ? "true" : "false")) == "true";
+  const bool confirm_incoming = std::string_view(host.GetValue(section_,
+      "confirm_incoming_connections", ConfirmIncomingConnections() ? "true" : "false")) != "false";
   const bool account_auto_trust =
       host.GetBoolValue(section_, "account_auto_trust_enabled", true);
+  const bool allow_account_control = std::string_view(host.GetValue(
+      section_, "allow_same_account_control", AllowSameAccountControl() ? "true" : "false")) == "true";
   MiniRtcSignalServerAddress address{};
   if (!IsValidTurnModeValue(turn) || codec < 0 || codec > static_cast<long>(VIDEO_ENCODE_FORMAT::H265) ||
       (self_hosted && (port < 1 || port > 65535 ||
@@ -1078,6 +1182,9 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
                    {"disable_receiver_padding_probing",
                     disable_receiver_padding_probing ? "true" : "false"},
                    {"trusted_devices_only", trusted ? "true" : "false"},
+                   {"flutter_remote_assist_allowed", allow_assistance ? "true" : "false"},
+                   {"confirm_incoming_connections", confirm_incoming ? "true" : "false"},
+                   {"allow_same_account_control", allow_account_control ? "true" : "false"},
                    {"account_auto_trust_enabled",
                     account_auto_trust ? "true" : "false"}}) != 0) return -1;
   enable_self_hosted_ = self_hosted;
@@ -1090,7 +1197,10 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
   desktop_realtime_rate_control_.store(realtime_rc);
   video_encode_format_ = static_cast<VIDEO_ENCODE_FORMAT>(codec);
   trusted_devices_only_.store(trusted);
+  remote_assist_allowed_.store(allow_assistance);
+  confirm_incoming_connections_.store(confirm_incoming);
   account_auto_trust_enabled_.store(account_auto_trust);
+  allow_same_account_control_.store(allow_account_control);
   return 0;
 }
 
@@ -1215,6 +1325,54 @@ int ConfigCenter::SetShowNetworkOverlay(bool visible) {
   return 0;
 }
 
+ConfigCenter::FrontendPreferences ConfigCenter::GetFrontendPreferences() const {
+  std::lock_guard lock(preferences_mutex_);
+  return frontend_preferences_;
+}
+
+int ConfigCenter::SetFrontendPreferences(const FrontendPreferences& p) {
+  if (!ValidThemeMode(p.theme_mode) || !ValidAccentColor(p.accent_color)) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  if (p == frontend_preferences_) return 0;
+  const auto boolean = [](bool value) { return value ? "true" : "false"; };
+  if (StoreValues({{"flutter_theme_mode", p.theme_mode},
+                   {"flutter_accent_color", p.accent_color},
+                   {"flutter_open_at_login", boolean(p.open_at_login)},
+                   {"capture_prevent_sleep", boolean(p.capture_prevent_sleep)},
+                   {"flutter_drag_drop_prompt", boolean(p.drag_drop_prompt)},
+                   {"flutter_clipboard_assist_detect", boolean(p.clipboard_assist_detect)}}) != 0)
+    return -1;
+  frontend_preferences_ = p;
+  return 0;
+}
+
+bool ConfigCenter::NetworkProxy::IsValid() const {
+  if (mode == Mode::direct || mode == Mode::system) return host.empty() && port == 0;
+  if (mode != Mode::http && mode != Mode::socks5) return false;
+  if (port < 1 || port > 65535 || host.empty() || host.size() > 253 ||
+      host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]") !=
+          std::string::npos) return false;
+  MiniRtcSignalServerAddress parsed{};
+  return MiniRtcParseSignalServerAddress(host.data(), host.size(), &parsed) == 0 &&
+         host == parsed.host;
+}
+
+ConfigCenter::NetworkProxy ConfigCenter::GetNetworkProxy() const {
+  std::lock_guard lock(preferences_mutex_);
+  return network_proxy_;
+}
+
+int ConfigCenter::SetNetworkProxy(const NetworkProxy& p) {
+  if (!p.IsValid()) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  if (p == network_proxy_) return 0;
+  if (StoreValues({{"network_proxy_mode", std::to_string(static_cast<int>(p.mode))},
+                   {"network_proxy_host", p.host},
+                   {"network_proxy_port", std::to_string(p.port)}}) != 0) return -1;
+  network_proxy_ = p;
+  return 0;
+}
+
 int ConfigCenter::SetVideoGapCompensation(bool enabled) {
   std::lock_guard lock(preferences_mutex_);
   if (video_gap_compensation_ == enabled) return 0;
@@ -1273,6 +1431,7 @@ int ConfigCenter::SetServerHost(const std::string& host) {
   if (MiniRtcParseSignalServerAddress(host.data(), host.size(), &address) != 0) return -1;
   if (address.port) return SetServerEndpoint(host, address.port);
   const auto normalized = std::string(address.host) + address.target;
+  std::lock_guard lock(preferences_mutex_);
   if (StoreValues({{"signal_server_host", normalized}}) != 0) return -1;
   signal_server_host_ = normalized;
   return 0;
@@ -1300,6 +1459,7 @@ int ConfigCenter::SetServerEndpoint(const std::string& host, int port) {
   if (address.port) port = address.port;
   if (port < 1 || port > 65535) return -1;
   const auto normalized = std::string(address.host) + address.target;
+  std::lock_guard lock(preferences_mutex_);
   if (StoreValues({{"signal_server_host", normalized},
                    {"signal_server_port", std::to_string(port)}}) != 0) return -1;
   signal_server_host_ = normalized;
@@ -1308,12 +1468,14 @@ int ConfigCenter::SetServerEndpoint(const std::string& host, int port) {
 }
 
 int ConfigCenter::SetServerPort(int port) {
+  std::lock_guard lock(preferences_mutex_);
   if (port < 1 || port > 65535 || StoreValues({{"signal_server_port", std::to_string(port)}}) != 0) return -1;
   signal_server_port_ = port;
   return 0;
 }
 
 int ConfigCenter::SetSelfHosted(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
   if (enabled && (signal_server_host_.empty() || signal_server_port_ < 1 || signal_server_port_ > 65535)) return -1;
   if (StoreValues({{"enable_self_hosted", enabled ? "true" : "false"}}) != 0) return -1;
   enable_self_hosted_ = enabled;
@@ -1535,10 +1697,25 @@ int ConfigCenter::SetTrustedDevicesOnly(bool enabled) {
   return 0;
 }
 bool ConfigCenter::IsTrustedDevicesOnly() const { return trusted_devices_only_.load(); }
-int ConfigCenter::SetFlutterRemoteAssistAllowed(bool enabled) {
-  if (StoreValues({{"flutter_remote_assist_allowed", enabled ? "true" : "false"}}) != 0)
-    return -1;
-  flutter_remote_assist_allowed_ = enabled;
+int ConfigCenter::SetRemoteAssistAllowed(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"flutter_remote_assist_allowed", enabled ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  remote_assist_allowed_.store(enabled);
+  return 0;
+}
+int ConfigCenter::SetConfirmIncomingConnections(bool enabled) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"confirm_incoming_connections", enabled ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  confirm_incoming_connections_.store(enabled);
+  return 0;
+}
+int ConfigCenter::SetHostFileTransferAllowed(bool allowed) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"host_file_transfer_allowed", allowed ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  host_file_transfer_allowed_.store(allowed);
   return 0;
 }
 int ConfigCenter::SetShareLanWakeMac(bool enabled) {
@@ -1564,6 +1741,13 @@ int ConfigCenter::SetAccountAutoTrustEnabled(bool enabled) {
 }
 bool ConfigCenter::IsAccountAutoTrustEnabled() const {
   return account_auto_trust_enabled_.load();
+}
+int ConfigCenter::SetAllowSameAccountControl(bool allowed) {
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"allow_same_account_control", allowed ? "true" : "false"};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  allow_same_account_control_.store(allowed);
+  return 0;
 }
 
 int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
@@ -1644,6 +1828,20 @@ int ConfigCenter::SetCtrlCommandSwapEnabled(const std::string& device,
   return 0;
 }
 
+nlohmann::json ConfigCenter::GetForegroundShortcuts() const {
+  std::lock_guard lock(preferences_mutex_);
+  return ini_->foreground_shortcuts;
+}
+
+int ConfigCenter::SetForegroundShortcuts(const nlohmann::json& shortcuts) {
+  if (!ValidForegroundShortcuts(shortcuts)) return -2;
+  std::lock_guard lock(preferences_mutex_);
+  if (shortcuts == ini_->foreground_shortcuts) return 0;
+  if (StoreValues({{"foreground_shortcuts", shortcuts.dump()}}) != 0) return -1;
+  ini_->foreground_shortcuts = shortcuts;
+  return 0;
+}
+
 int ConfigCenter::SetKeyboardShortcutMode(const std::string& device, int mode) {
   if (device.empty() || mode < 0 || mode > 1) return -1;
   std::lock_guard lock(preferences_mutex_);
@@ -1696,6 +1894,32 @@ int ConfigCenter::SetVideoBitrateCapBps(const std::string& device, int bps) {
   if (StoreValues({{"device_video_bitrate_cap_bps", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_video_bitrate_cap_bps_ = std::move(devices);
+  return 0;
+}
+
+int ConfigCenter::SetSessionBitrate(const std::string& device, int bps, bool custom) {
+  if (device.empty() || bps < 0 || bps > 500'000'000 || bps % 1'000'000 != 0 ||
+      (custom && bps == 0)) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto key = DeviceSelector(device);
+  auto caps = device_video_bitrate_cap_bps_;
+  auto modes = device_custom_bitrate_enabled_;
+  caps[key] = bps;
+  modes[key] = custom ? 1 : 0;
+  SettingValue values[] = {
+      {"device_video_bitrate_cap_bps", Json(caps).dump()},
+      {"device_custom_bitrate_enabled", Json(modes).dump()},
+      {"device_custom_bitrate_mbps", {}},
+  };
+  auto custom_caps = custom ? device_custom_bitrate_mbps_ : std::map<std::string, int>{};
+  if (custom) {
+    custom_caps[key] = bps / 1'000'000;
+    values[2].second = Json(custom_caps).dump();
+  }
+  if (StoreValuesLocked(values, custom ? 3 : 2) != 0) return -1;
+  device_video_bitrate_cap_bps_ = std::move(caps);
+  device_custom_bitrate_enabled_ = std::move(modes);
+  if (custom) device_custom_bitrate_mbps_ = std::move(custom_caps);
   return 0;
 }
 
@@ -2271,6 +2495,28 @@ bool ConfigCenter::RememberRemoteDisplayPreference(
   return true;
 }
 
+bool ConfigCenter::ForgetRemoteDisplayPreference(const std::string& device,
+                                                 const std::string& key) {
+  if (device.empty()) return true;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  const auto found = remote_display_preferences_.find(selector);
+  if (found == remote_display_preferences_.end()) return true;
+  const auto matches = [&](const auto& saved) {
+    return MatchesDisplayPreferenceKey(key, saved.display_key);
+  };
+  if (std::none_of(found->second.begin(), found->second.end(), matches)) return true;
+  auto updated = found->second;
+  updated.erase(std::remove_if(updated.begin(), updated.end(), matches), updated.end());
+  auto devices = DisplayResolutionsJson(remote_display_preferences_);
+  if (updated.empty()) devices.erase(selector);
+  else devices[selector] = DisplayResolutionPreferencesJson(updated);
+  if (StoreValues({{"device_display_resolutions", devices.dump()}}) != 0) return false;
+  if (updated.empty()) remote_display_preferences_.erase(found);
+  else found->second = std::move(updated);
+  return true;
+}
+
 gallery::StreamSettings ConfigCenter::GetDeskHubStreamSettings() const {
   std::lock_guard lock(preferences_mutex_);
   return {deskhub_resolution_, deskhub_frame_rate_, deskhub_bandwidth_mbps_};
@@ -2379,6 +2625,12 @@ bool ConfigCenter::IsForceRelay() const {
 }
 
 bool ConfigCenter::IsEnableSrtp() const { return true; }
+
+ConfigCenter::SignalEndpoint ConfigCenter::GetActiveSignalEndpoint() const {
+  std::lock_guard lock(preferences_mutex_);
+  if (enable_self_hosted_) return {signal_server_host_, signal_server_port_, signal_server_ca_cert_};
+  return {signal_server_host_default_, server_port_default_, {}};
+}
 
 std::string ConfigCenter::GetSignalServerHost() const {
   return signal_server_host_;

@@ -61,11 +61,63 @@ void CheckSwitch() {
 
   state.BeginSource(1, "virtual", start);
   screens[1].display_key = "different";
+  const auto topology = state.revision;
   state.ReplaceDisplays(screens);
   screens[1].display_key = "virtual";
   state.ReplaceDisplays(screens);
+  Check(state.revision == topology + 2, "same-slot ABA did not retire the old topology");
   Check(!state.selecting && std::string_view(state.source_error) == "display_replaced",
         "a removed source was resurrected after replug");
+}
+
+void CheckModesAndOwnership() {
+  DisplayResolutionState state;
+  std::vector<DisplayResolutionInfo> modes{
+      {0, "physical", {1920, 1080}, {{1920, 1080}, {1280, 720}}, false, true, 100, {}},
+      {7, "owned", {1920, 1080}, {}, true, true, 100, {100, 200}}};
+  state.ReplaceDisplays(modes);
+  DisplayResolutionChange scale{7, "owned", {1920, 1080}, 0, false, 200};
+  auto wrong_target = scale;
+  wrong_target.display_id = 0;
+  wrong_target.display_key = "physical";
+  Check(!state.Begin(wrong_target, 1), "a readable monitor scale was treated as editable");
+  Check(state.Begin(scale, 2), "real density mode was not selectable");
+  scale.request_id = state.requested.request_id;
+  scale.accepted = true;
+  Check(!state.Complete(scale, modes) && state.failed,
+        "an acknowledgement without matching effective scale succeeded");
+  Check(state.Begin(scale, 3), "density retry was blocked");
+  Check(!state.Complete(scale, modes) && state.pending,
+        "late acknowledgement completed a newer density request");
+  modes[1].scale_percent = 200;
+  modes[1].current = {960, 540};
+  scale.request_id = state.requested.request_id;
+  Check(state.Complete(scale, modes) && !state.failed,
+        "HiDPI backing scale was not confirmed with its new logical dimensions");
+
+  const auto now = DisplayResolutionState::Clock::now();
+  using Request = DisplayResolutionState::VirtualRequest;
+  state.virtual_request = Request{1, true, now, {}};
+  state.CompleteVirtual(1, true, true, {}, now + 1ms);
+  Check(state.virtual_key.empty() && std::string_view(state.virtual_error) == "virtual_rejected",
+        "creation was confirmed without a native identity");
+  state.virtual_request = Request{2, true, now, {}};
+  state.CompleteVirtual(2, true, true, "owned", now + 1ms);
+  Check(state.virtual_key == "owned", "confirmed creation lost its lease key");
+  state.virtual_request = Request{3, false, now, "owned"};
+  state.CompleteVirtual(3, false, true, "foreign", now + 1ms);
+  Check(state.virtual_request && state.virtual_key == "owned",
+        "wrong-key response released the session-owned monitor");
+  state.CompleteVirtual(3, false, false, "owned", now + 2ms);
+  Check(!state.virtual_request && state.virtual_key == "owned",
+        "native teardown failure was mistaken for release");
+  state.virtual_request = Request{4, false, now, "owned"};
+  state.CompleteVirtual(4, false, true, "owned", now + 10s);
+  Check(state.virtual_key == "owned" && std::string_view(state.virtual_error) == "virtual_unconfirmed",
+        "late release acknowledgement discarded a possibly attached monitor");
+  state.virtual_request = Request{5, false, now + 11s, "owned"};
+  state.CompleteVirtual(5, false, true, "owned", now + 12s);
+  Check(state.virtual_key.empty(), "verified release did not remove ownership");
 }
 
 void CheckSnapshot() {
@@ -87,6 +139,11 @@ void CheckSnapshot() {
   Check(row.at("received_display") == 1 && row.at("virtual_screen_active").is_null() &&
         row.at("display_sources")[1].at("display_key") == "e",
         "unclassified external monitor must remain selectable without claiming physical or virtual");
+  displays[0].width = 0;
+  project(true);
+  Check(row.at("display_sources").size() == 1 && row.at("display_sources")[0].at("display_id") == 1,
+        "empty capture slot was advertised or sparse IDs were renumbered");
+  displays[0].width = 1920;
   modes[1].is_virtual = true;
   state.ReplaceDisplays(modes);
   stats.Record(1920, 1080, state.topology_changed_at - 1ms, 1);
@@ -113,6 +170,7 @@ void CheckSnapshot() {
 
 int main() {
   CheckSwitch();
+  CheckModesAndOwnership();
   CheckSnapshot();
   std::puts("display_sources_snapshot_test: PASS");
 }

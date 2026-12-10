@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_displays.dart';
 import 'package:farlink_app/main.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -12,14 +13,22 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 class _Session extends FarlinkController {
   _Session({required String platform, bool smallWindow = false})
     : super(autoStartCore: false) {
-    const peer = RemoteSessionState(
+    final peer = RemoteSessionState(
       remoteId: 'topbar-width-fixture',
       displayName: '用于验证窄窗口的远端桌面',
       status: 'connected',
       width: 1280,
       height: 720,
       traversal: 'direct',
-      displayCount: 2,
+      displays: SessionDisplays.parse({
+        'display_binding': 1,
+        'display_revision': 1,
+        'received_display': 0,
+        'display_sources': [
+          {'display_id': 0, 'name': 'Main', 'display_key': 'native-main'},
+          {'display_id': 3, 'name': 'Second', 'display_key': 'native-second'},
+        ],
+      }),
     );
     state = FarlinkAppState(
       activeSessionId: peer.remoteId,
@@ -27,7 +36,7 @@ class _Session extends FarlinkController {
       snapshot: CoreSnapshot(
         coreLoaded: true,
         local: LocalDeviceState(platform: platform),
-        sessions: const [peer],
+        sessions: [peer],
       ),
     );
   }
@@ -35,12 +44,14 @@ class _Session extends FarlinkController {
   final nativeRestoreStarted = Completer<void>();
   final restore = Completer<void>();
   final requests = <bool>[];
-  final displayRequests = <int>[];
+  final displayRequests = <Map<String, dynamic>>[];
   final watchRequests = <bool>[];
   int networkRequests = 0;
 
-  @override
-  void selectSessionDisplay(int index) => displayRequests.add(index);
+  Map<String, dynamic> displayTool(String id, Map<String, dynamic> command) {
+    displayRequests.add(command);
+    return {'ok': true};
+  }
 
   @override
   void setWatchOnly(bool watchOnly) => watchRequests.add(watchOnly);
@@ -103,7 +114,10 @@ Future<void> _mount(
   addTearDown(() => messenger.setMockMethodCallHandler(native, null));
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [farlinkControllerProvider.overrideWith((_) => fixture)],
+      overrides: [
+        farlinkControllerProvider.overrideWith((_) => fixture),
+        sessionDisplayToolProvider.overrideWithValue(fixture.displayTool),
+      ],
       child: const FarlinkApp(),
     ),
   );
@@ -146,7 +160,10 @@ void main() {
       await tester.tap(_namedIcon('显示屏 1'));
       await tester.tap(_namedIcon('网络状态：直连'));
       await tester.tap(_namedIcon('观看模式'));
-      expect(session.displayRequests, [1]);
+      expect(session.displayRequests.single, {
+        'op': 'select_display_source', 'display_binding': 1, 'display_revision': 1,
+        'display_id': 3, 'display_key': 'native-second',
+      });
       expect(session.networkRequests, 1);
       expect(session.watchRequests, [true]);
       await tester.tap(compactMenu);

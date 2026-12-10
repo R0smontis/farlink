@@ -25,6 +25,7 @@
 #include "features/input/trackpad_scroll_policy.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
+#include "network/network_proxy.h"
 #ifdef _WIN32
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/service/autostart_control.h"
@@ -91,6 +92,7 @@ GuiRuntime::~GuiRuntime() {
   lan_.reset();
   transfers_.Shutdown();
   WaitForSessionCleanup();
+  HandleSessionVirtualDisplay(true);
   RestoreHostDisplayResolutions(true);
 }
 
@@ -549,8 +551,7 @@ int GuiRuntime::CreateConnectionPeer() {
   params_.enable_srtp = config_center_->IsEnableSrtp();
   params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
   params_.video_content_type = MiniRtcVideoContentType::ScreenContent;
-  // W2C: requires minirtc feat/w2c-truecolor-444
-  params_.video_chroma_format = config_center_->IsVideoTrueColor444()
+  params_.video_chroma_format = HostTrueColorReady()
       ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
   // Bootstrap outgoing media with fixed defaults. Live overrides come only
   // from the authorized controller and apply to its connection on this host.
@@ -592,6 +593,9 @@ int GuiRuntime::CreateConnectionPeer() {
     peer_ = MiniRtcCreatePeerWithVideoCodec(&params_, dll_log_path_.c_str(), preferred_video_codec_);
   }
   if (peer_) {
+    MiniRtcRequirePeerAdmission(peer_,
+        !managed_host_frontend_ && !unattended_host_ &&
+        config_center_->ConfirmIncomingConnections());
     LOG_INFO("Create peer instance successful");
     LOG_DEBUG("Local client id: [{}]", client_id_);
 #ifdef _WIN32
@@ -622,8 +626,10 @@ int GuiRuntime::CreateConnectionPeer() {
     // An incoming connection snapshots the stream names as soon as signaling
     // starts. Register them before Init can deliver the first join.
     devices_.EnsureCaptureReady();
-    RegisterStreams(peer_, std::max<size_t>(1, devices_.display_info_list().size()));
+    RegisterStreams(peer_, std::max<size_t>(1, devices_.HostVideoStreamCount()));
     MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
+    signal_proxy_mode_ = network::ApplySignalingProxy(peer_, config_center_->GetNetworkProxy(),
+                                                     signal_server_ip, signal_server_port);
     const int ret = MiniRtcInit(peer_);
     if (ret == 0) LOG_INFO("Peer initialization finished");
     return ret;
@@ -756,46 +762,5 @@ void GuiRuntime::HandleRecentConnections() {
 }
 
 
-void GuiRuntime::SdlCaptureAudioIn(void *userdata, Uint8 *stream, int len) {
-  GuiRuntime *runtime = static_cast<GuiRuntime *>(userdata);
-  if (!runtime) {
-    return;
-  }
-
-  if (1) {
-    std::shared_lock lock(runtime->remote_sessions_mutex_);
-    uint64_t captured_timestamp = 0;
-    for (const auto &it : runtime->remote_sessions_) {
-      auto props = it.second;
-      if (props->connection_status_.load() == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-        if (props->peer_) {
-          if (captured_timestamp == 0) {
-            const int64_t timestamp_us = MiniRtcGetSystemTimeMicros(props->peer_);
-            if (timestamp_us > 0) {
-              captured_timestamp = static_cast<uint64_t>(timestamp_us);
-            }
-          }
-          MiniRtcAudioFrame frame{};
-          frame.data = reinterpret_cast<const char *>(stream);
-          frame.size = static_cast<size_t>(len);
-          frame.captured_timestamp = captured_timestamp;
-          MiniRtcSendAudioFrame(props->peer_, &frame,
-                         runtime->audio_label_.c_str());
-        }
-      }
-    }
-
-  } else {
-    memcpy(runtime->audio_buffer_, stream, len);
-    runtime->audio_len_ = len;
-    SDL_Delay(10);
-    runtime->audio_buffer_fresh_ = true;
-  }
-}
-
-void GuiRuntime::SdlCaptureAudioOut([[maybe_unused]] void *userdata,
-                                    [[maybe_unused]] Uint8 *stream,
-                                    [[maybe_unused]] int len) {
-}
 
 } // namespace crossdesk

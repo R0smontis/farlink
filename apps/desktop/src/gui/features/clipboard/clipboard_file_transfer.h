@@ -36,7 +36,7 @@ class ClipboardFileTransfer {
   };
   using OnReceiveProgress = std::function<void(const ReceiveProgress&)>;
   ClipboardFileTransfer(Send send, Begin begin, Offer offer, Progress progress = {},
-                        OnReceiveProgress receive_progress = {});
+                        OnReceiveProgress receive_progress = {}, std::function<bool()> allowed = {});
   ~ClipboardFileTransfer();
   void Copy(std::vector<std::string> paths);
   void Receive(const char* data, size_t size);
@@ -68,6 +68,7 @@ class ClipboardFileTransfer {
   Offer offer_;
   Progress progress_;
   OnReceiveProgress receive_progress_;
+  std::function<bool()> allowed_;
   std::mutex mutex_, stop_mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;

@@ -199,6 +199,12 @@ function setup_targets()
         add_includedirs("apps/desktop/src/platform/macos/virtual_display")
         add_files("apps/desktop/tests/mac_virtual_display_policy_test.cpp")
 
+    target("incoming_sessions_test")
+        set_kind("binary")
+        set_default(false)
+        add_includedirs("apps/desktop/src/gui")
+        add_files("apps/desktop/tests/incoming_sessions_test.cpp")
+
     target("display_sources_snapshot_test")
         set_kind("binary")
         set_default(false)
@@ -891,6 +897,20 @@ function setup_targets()
             add_syslinks("ws2_32")
         end
 
+    target("signaling_proxy_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("ws", "log")
+        add_packages("asio", "websocketpp", "openssl3", "spdlog")
+        add_defines("ASIO_STANDALONE", "_WEBSOCKETPP_CPP11_STL_")
+        add_includedirs("deps/submodules/minirtc/src/api", "deps/submodules/minirtc/src/ws")
+        add_files("apps/desktop/tests/signaling_proxy_test.cpp")
+        if is_os("windows") then
+            add_syslinks("ws2_32", "crypt32")
+        elseif is_os("macosx") then
+            add_frameworks("Security", "CoreFoundation")
+        end
+
     target("config_portable_preferences_test")
         set_kind("binary")
         set_default(false)
@@ -981,6 +1001,22 @@ function setup_targets()
             "deps/submodules/minirtc/src/rtcp/rtcp_packet/rtcp_report_block.cpp",
             "deps/submodules/minirtc/src/rtcp/rtcp_packet/rtcp_common_header.cpp",
             "deps/submodules/minirtc/src/log/log.cpp")
+
+    -- Physical-output-only acceptance: feeds known zero PCM through the real
+    -- session_microphone.cpp playback admission and SDL queue. It never opens
+    -- an input device and uses a hermetic GuiRuntime owner fixture.
+    target("session_microphone_playback_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_packages("libsdl3", "nlohmann_json")
+        add_includedirs("apps/desktop/tests/fixtures/microphone",
+            "apps/desktop/src/gui",
+            "apps/desktop/src",
+            "deps/submodules/minirtc/src/api",
+            "libs/wire/include")
+        add_files("apps/desktop/tests/session_microphone_playback_test.cpp",
+            "apps/desktop/src/gui/runtime/session_microphone.cpp")
 
     target("audio_output_trim_test")
         set_kind("binary")
@@ -1150,6 +1186,7 @@ function setup_targets()
         set_kind("binary")
         set_default(false)
         add_deps("minirtc")
+        add_packages("libsdl3")
         add_packages("nlohmann_json")
         add_includedirs("deps/submodules/minirtc/src/api")
         add_files("apps/desktop/tests/minirtc_direct_harness.cpp")
@@ -1548,7 +1585,7 @@ function setup_targets()
             add_syslinks("Advapi32", "Ole32", "OleAut32", "Taskschd", {public = true})
         elseif is_os("macosx") then
             add_files("apps/desktop/src/platform/macos/autostart.mm")
-            add_frameworks("Foundation", {public = true})
+            add_frameworks("Foundation", "ServiceManagement", {public = true})
         elseif is_os("linux") then
             add_files("apps/desktop/src/platform/linux/autostart.cpp")
         end
@@ -1613,7 +1650,7 @@ function setup_targets()
 
     target("config_center")
         set_kind("object")
-        add_packages("nlohmann_json")
+        add_packages("nlohmann_json", {public = true})
         add_deps("rd_log", "autostart", "minirtc")
         add_packages("openssl3", {public = true})
         if is_os("linux") then
@@ -1683,13 +1720,25 @@ function setup_targets()
         add_includedirs("apps/desktop/src", "apps/desktop/src/tools", {public = true})
         add_includedirs("libs/controller/include", {public = true})
 
+    target("farlink_network_proxy")
+        set_kind("static")
+        set_languages("c++20")
+        add_deps("config_center")
+        add_files("apps/desktop/src/network/network_proxy.cpp")
+        if is_os("macosx") then
+            add_frameworks("CFNetwork", {public = true})
+        elseif is_os("windows") then
+            add_syslinks("Winhttp", {public = true})
+        end
+    target_end()
+
     target("farlink_update_check")
         set_kind("static")
         set_languages("c++20")
         if is_config("CROSSDESK_PORTABLE", true) then
             add_defines("CROSSDESK_PORTABLE=1")
         end
-        add_deps("private_file")
+        add_deps("private_file", "farlink_network_proxy")
         add_packages("nlohmann_json", "openssl3")
         add_includedirs("apps/desktop/src/gui/features/update", {public = true})
         add_files("apps/desktop/src/gui/features/update/release_check.cpp",
@@ -1699,12 +1748,7 @@ function setup_targets()
         if is_os("macosx") then
             add_syslinks("curl", {public = true})
         else
-            add_packages("cpp-httplib")
-            if is_os("windows") then
-                add_syslinks("Crypt32", "Ws2_32", {public = true})
-            elseif is_os("linux") then
-                add_syslinks("resolv", {public = true})
-            end
+            add_packages("libcurl", {public = true})
         end
     target_end()
 
@@ -1956,11 +2000,13 @@ function setup_targets()
         add_files("apps/desktop/src/gui/runtime/peer_event_handler.cpp",
             {defines = version_define})
         if is_os("macosx") then
-            add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm",
-                "apps/desktop/src/platform/macos/gui/shell_file_drag.mm")
+            add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm")
+            add_files("apps/desktop/src/platform/macos/gui/shell_file_drag.mm",
+                {mxxflags = "-fobjc-arc"})
             add_includedirs("apps/desktop/src/platform/macos/input")
             add_frameworks("Cocoa", "CoreGraphics", "CoreVideo", "CoreAudio",
-                "ApplicationServices", "ScreenCaptureKit", "IOKit")
+                "ApplicationServices", "ScreenCaptureKit", "IOKit",
+                "Security", "UniformTypeIdentifiers")
             add_syslinks("curl")
         elseif is_os("windows") then
             add_cxxflags("/bigobj")

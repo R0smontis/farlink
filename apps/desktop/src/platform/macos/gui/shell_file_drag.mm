@@ -835,7 +835,7 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
                   CrossDeskShellDropTarget* target = weak_lifecycle_self;
                   if (target) [target invalidate];
                 }];
-    [self installPassiveMonitors];
+    if (_callbacks.passive_secondary_drags) [self installPassiveMonitors];
   }
   return self;
 }

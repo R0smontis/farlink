@@ -6,11 +6,22 @@
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreGraphics/CoreGraphics.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/NSRunningApplication.h>
 #import <Foundation/Foundation.h>
 #include <cstdlib>
 #include <string>
 
 namespace crossdesk {
+
+bool MacMicrophoneForeground() {
+  return NSRunningApplication.currentApplication.active;
+}
+
+bool MacMicrophoneAuthorized(bool may_request) {
+  const auto status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+  return status == AVAuthorizationStatusAuthorized || (may_request && status == AVAuthorizationStatusNotDetermined);
+}
 
 namespace {
 constexpr uint32_t kPermissionRefreshIntervalVisibleMs = 500;

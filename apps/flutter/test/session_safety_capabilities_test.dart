@@ -23,6 +23,7 @@ class _Controller extends FarlinkController {
 RemoteSessionState _session({
   bool supported = true,
   bool requested = false,
+  bool? outputMuted,
   bool privacy = false,
   bool watchOnly = false,
   bool locked = false,
@@ -34,9 +35,10 @@ RemoteSessionState _session({
   if (supported) 'privacy_available': true,
   'privacy_active': privacy,
   'host_mute': requested,
+  if (outputMuted != null) 'host_output_muted': outputMuted,
   'watch_only': watchOnly,
   'view_only_locked': locked,
-}).copyWith(autoLockScreen: true);
+});
 
 Future<void> _mount(WidgetTester tester, _Controller controller) async {
   tester.view.physicalSize = const Size(1000, 760);
@@ -106,6 +108,14 @@ void main() {
     expect(find.text('已防护'), findsNothing);
     expect(find.text('防窥未确认'), findsOneWidget);
 
+    controller.publish(_session(requested: true, outputMuted: false));
+    await tester.pumpAndSettle();
+    expect(find.text('被控端未静音'), findsOneWidget);
+    controller.publish(_session(outputMuted: true));
+    await tester.pumpAndSettle();
+    expect(find.text('被控端已静音'), findsOneWidget);
+    expect(tester.widget<ShadSwitch>(find.byType(ShadSwitch).first).value, isFalse);
+
     controller.publish(_session(requested: true, privacy: true, locked: true));
     await tester.pumpAndSettle();
     expect(find.text('已报告防窥'), findsOneWidget);
@@ -135,6 +145,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('安全'));
     await tester.pumpAndSettle();
+    expect(find.text('自动解锁被控端'), findsNothing);
+    expect(find.text('双重验证'), findsNothing);
+    expect(find.text('远程结束后，被控端自动锁屏'), findsNothing);
 
     final restore = find.text('结束后恢复原静音状态');
     expect(restore, findsOneWidget);

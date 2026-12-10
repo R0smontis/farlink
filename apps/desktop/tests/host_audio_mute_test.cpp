@@ -180,6 +180,20 @@ MockBackend TwoDeviceWorld() {
   return b;
 }
 
+void TestReadCurrentOutputAfterDefaultChanges() {
+  auto backend = TwoDeviceWorld();
+  HostMutePolicy policy;
+  EXPECT_TRUE(policy.Mute(backend));
+  EXPECT_TRUE(HostMutePolicy::ReadDefault(backend) == true);
+  backend.default_key = "dev-headphones";
+  EXPECT_TRUE(HostMutePolicy::ReadDefault(backend) == false);
+  backend.fail_read = true;
+  EXPECT_FALSE(HostMutePolicy::ReadDefault(backend).has_value());
+  EXPECT_EQ(backend.CountOps("write:"), 1);
+  policy.Restore(backend);
+  EXPECT_FALSE(backend.Find("dev-speaker")->muted);
+}
+
 void TestBasicMuteRestore() {
   MockBackend b = TwoDeviceWorld();
   HostMutePolicy policy;
@@ -552,6 +566,7 @@ void TestMacReadOnlyProbe() {
 int main() {
   std::printf("host_audio_mute_test: part 1 — mock state machine\n");
   TestBasicMuteRestore();
+  TestReadCurrentOutputAfterDefaultChanges();
   TestIdempotentMute();
   TestIdempotentRestore();
   TestAlreadyMutedDeviceNeverUnmuted();

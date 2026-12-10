@@ -81,6 +81,28 @@ int main() {
            "loading or importing a legacy preference must not republish it to the host");
   }
   {
+    const auto path = (dir / "inbound-policy.ini").string();
+    ConfigCenter local(path);
+    ConfigCenter machine((dir / "managed-inbound-policy.ini").string());
+    Expect(!local.IsRemoteAssistAllowed() && !local.AllowSameAccountControl(),
+           "a fresh host needs explicit local consent for incoming assistance and account trust");
+    Expect(local.SetRemoteAssistAllowed(true) == 0 && local.SetAllowSameAccountControl(true) == 0 &&
+               machine.ApplySharedHostConfig(local.ExportSharedHostConfig()) == 0 &&
+               machine.IsRemoteAssistAllowed() && machine.AllowSameAccountControl(),
+           "the machine host receives the local policy through shared host settings");
+    Expect(local.SetRemoteAssistAllowed(false) == 0 && local.SetAllowSameAccountControl(false) == 0 &&
+               machine.ApplySharedHostConfig(local.ExportSharedHostConfig()) == 0,
+           "a machine host can apply and persist revocation of both policies");
+    ConfigCenter reopened((dir / "managed-inbound-policy.ini").string());
+    Expect(reopened.ApplySharedHostConfig("[Settings]\nshared_identity_config_version=1\n") == 0 &&
+               !reopened.IsRemoteAssistAllowed() && !reopened.AllowSameAccountControl(),
+           "a legacy IPC settings snapshot cannot reopen a restricted host");
+    SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=unknown\nallow_same_account_control=yes\n");
+    ConfigCenter malformed(path);
+    Expect(!malformed.IsRemoteAssistAllowed() && !malformed.AllowSameAccountControl(),
+           "malformed local preferences do not opt a host in");
+  }
+  {
     const auto path = (dir / "desktop_prefs.ini").string();
     ConfigCenter writer(path);
     auto prefs = writer.GetDesktopPreferences();

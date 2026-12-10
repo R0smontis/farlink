@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_init.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +15,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <array>
 #include <thread>
 #include <vector>
 
@@ -87,6 +90,10 @@ struct PeerHarness {
   std::atomic<int64_t> first_frame_at_us{0};
   std::atomic<int> frames_received{0};
   std::atomic<int> audio_frames_received{0};
+  std::atomic<int> nonzero_audio_samples{0};
+  std::atomic<int> audio_output_errors{0};
+  std::atomic<int> audio_bytes_queued{0};
+  SDL_AudioStream* playback_stream = nullptr;
   std::atomic<uint64_t> last_capture_timestamp_us{0};
 
   std::thread pump_thread;
@@ -129,6 +136,30 @@ void OnAudioFrame(const char* data, size_t size, const char* user_id,
                   size_t user_id_size, const char* src_id, size_t src_id_size,
                   void* user_data) {
   auto* harness = static_cast<PeerHarness*>(user_data);
+  if (!harness || !data || !harness->playback_stream ||
+      (size != 960 && size != 1920)) {
+    if (harness) harness->audio_output_errors.fetch_add(1);
+    return;
+  }
+  const auto* samples = reinterpret_cast<const int16_t*>(data);
+  for (size_t i = 0; i < size / sizeof(*samples); ++i) {
+    if (samples[i] != 0) harness->nonzero_audio_samples.fetch_add(1);
+  }
+  const SDL_AudioSpec input{SDL_AUDIO_S16, size == 960 ? 1 : 2, 48000};
+  SDL_AudioSpec current{};
+  if (!SDL_GetAudioStreamFormat(harness->playback_stream, &current, nullptr) ||
+      (current.channels != input.channels &&
+       !SDL_SetAudioStreamFormat(harness->playback_stream, &input, nullptr))) {
+    harness->audio_output_errors.fetch_add(1);
+    return;
+  }
+  const int queued = SDL_GetAudioStreamQueued(harness->playback_stream);
+  if (queued < 0 || queued > 30 * static_cast<int>(size) ||
+      !SDL_PutAudioStreamData(harness->playback_stream, data, static_cast<int>(size))) {
+    harness->audio_output_errors.fetch_add(1);
+    return;
+  }
+  harness->audio_bytes_queued.fetch_add(static_cast<int>(size));
   harness->audio_frames_received.fetch_add(1);
 }
 
@@ -165,6 +196,16 @@ void PumpLoop(PeerHarness* harness) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!SDL_Init(SDL_INIT_AUDIO)) {
+    std::fprintf(stderr, "SDL audio init failed: %s\n", SDL_GetError());
+    return 1;
+  }
+  const char* audio_driver = SDL_GetCurrentAudioDriver();
+  if (!audio_driver || std::strcmp(audio_driver, "dummy") == 0 ||
+      std::strcmp(audio_driver, "disk") == 0) {
+    std::fprintf(stderr, "physical playback device required\n");
+    return 1;
+  }
   // Two endpoint addresses on the host's LAN IP. Default: use the primary
   // en0 address discovered at runtime; an explicit pair can be passed for
   // repeatability. Ports are zero: ICE picks ephemeral host candidates.
@@ -193,6 +234,15 @@ int main(int argc, char** argv) {
   offerer.channel = answerer.channel = &channel;
   offerer.endpoint_index = 0;
   answerer.endpoint_index = 1;
+  const SDL_AudioSpec output_spec{SDL_AUDIO_S16, 2, 48000};
+  answerer.playback_stream = SDL_OpenAudioDeviceStream(
+      SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &output_spec, nullptr, nullptr);
+  if (!answerer.playback_stream || !SDL_ResumeAudioStreamDevice(answerer.playback_stream)) {
+    std::fprintf(stderr, "SDL playback open failed: %s\n", SDL_GetError());
+    if (answerer.playback_stream) SDL_DestroyAudioStream(answerer.playback_stream);
+    SDL_Quit();
+    return 1;
+  }
   offerer.send_context = {&channel, 0};
   answerer.send_context = {&channel, 1};
 
@@ -311,11 +361,40 @@ int main(int argc, char** argv) {
   }
   const int64_t connected_us = offerer.connected_at_us.load() - t_offer_start;
   (void)frame_count;
+  // Send only known zero-valued synthetic PCM. This exercises the real direct
+  // ICE/DTLS/SRTP audio path and physical SDL playback without opening an input
+  // device or reading microphone/desktop content.
+  std::array<int16_t, 960> silence{};
+  std::atomic<bool> stop_audio{false};
+  std::thread audio_sender([&] {
+    while (!stop_audio.load()) {
+      MiniRtcAudioFrame frame{};
+      frame.data = reinterpret_cast<const char*>(silence.data());
+      frame.size = sizeof(silence);
+      frame.captured_timestamp = MiniRtcGetSystemTimeMicros(offerer.peer);
+      MiniRtcSendAudioFrame(offerer.peer, &frame, "audio0");
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  });
 
   const int64_t frame_deadline = NowUs() + 5'000'000;
-  while (!answerer.first_frame.load() && NowUs() < frame_deadline) {
+  while ((!answerer.first_frame.load() || answerer.audio_frames_received.load() < 25) &&
+         NowUs() < frame_deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
+
+  stop_audio.store(true);
+  audio_sender.join();
+  const int received_audio = answerer.audio_frames_received.load();
+  const int queued_audio_bytes = answerer.audio_bytes_queued.load();
+  const int64_t drain_deadline = NowUs() + 2'000'000;
+  while (SDL_GetAudioStreamQueued(answerer.playback_stream) > 0 &&
+         NowUs() < drain_deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const bool queue_drained = SDL_GetAudioStreamQueued(answerer.playback_stream) == 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const bool stopped_after_withdrawal =
+      answerer.audio_frames_received.load() == received_audio;
 
   const int64_t first_frame_us =
       answerer.first_frame_at_us.load() - t_offer_start;
@@ -328,6 +407,11 @@ int main(int argc, char** argv) {
               answerer.frames_received.load());
   std::printf("HARNESS-RESULT answerer_connected=%d offerer_connected=%d\n",
               (int)answerer.connected.load(), (int)offerer.connected.load());
+  std::printf("HARNESS-RESULT audio_frames_received=%d queued_audio_bytes=%d queue_drained=%d\n",
+              received_audio, queued_audio_bytes, (int)queue_drained);
+  std::printf("HARNESS-RESULT nonzero_audio_samples=%d audio_output_errors=%d stopped_after_withdrawal=%d\n",
+              answerer.nonzero_audio_samples.load(), answerer.audio_output_errors.load(),
+              (int)stopped_after_withdrawal);
 
   stop_sending.store(true);
   offerer.stop.store(true);
@@ -338,5 +422,10 @@ int main(int argc, char** argv) {
   if (answerer.pump_thread.joinable()) answerer.pump_thread.join();
   MiniRtcDestroyPeer(&offerer.peer);
   MiniRtcDestroyPeer(&answerer.peer);
-  return answerer.first_frame.load() ? 0 : 1;
+  SDL_DestroyAudioStream(answerer.playback_stream);
+  SDL_Quit();
+  return answerer.first_frame.load() && received_audio >= 25 && queued_audio_bytes > 0 &&
+                 queue_drained && answerer.audio_output_errors.load() == 0 &&
+                 stopped_after_withdrawal
+             ? 0 : 1;
 }

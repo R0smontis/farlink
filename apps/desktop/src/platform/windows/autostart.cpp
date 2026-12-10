@@ -147,8 +147,8 @@ bool ParseRunCommand(const std::wstring& command, std::wstring* executable,
   return true;
 }
 
-bool EnableRunEntry(const std::wstring& app_name,
-                    const std::wstring& executable) {
+bool EnableRunEntry(const std::wstring& app_name, const std::wstring& executable,
+                    bool mark_autostart = true) {
   HKEY key = nullptr;
   const LONG opened = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0,
                                       KEY_SET_VALUE, nullptr, &key, nullptr);
@@ -156,8 +156,8 @@ bool EnableRunEntry(const std::wstring& app_name,
     LOG_ERROR("Windows autostart open Run key failed: error={}", opened);
     return false;
   }
-  const std::wstring command =
-      L"\"" + executable + L"\" " + kAutostartArgument;
+  std::wstring command = L"\"" + executable + L"\"";
+  if (mark_autostart) command += std::wstring(L" ") + kAutostartArgument;
   const LONG result = RegSetValueExW(
       key, app_name.c_str(), 0, REG_SZ,
       reinterpret_cast<const BYTE*>(command.c_str()),
@@ -277,6 +277,55 @@ bool IsOwnRunCommand(const std::wstring& command, const std::wstring& path,
 
 std::string GetAutostartExecutablePath() {
   return std::filesystem::path(CurrentExecutablePath()).u8string();
+}
+
+namespace {
+constexpr wchar_t kFlutterRunEntry[] = L"Farlink Flutter";
+
+std::wstring FlutterExecutable() {
+  const auto executable = CurrentExecutablePath();
+  return _wcsicmp(std::filesystem::path(executable).filename().c_str(), L"farlink_app.exe") == 0
+      ? executable : std::wstring{};
+}
+
+VisibleLoginItem ReadFlutterLoginItem(const std::wstring& executable) {
+  if (executable.empty()) return VisibleLoginItem::unsupported;
+  std::wstring command;
+  const LONG entry = ReadRunEntry(kFlutterRunEntry, &command);
+  if (entry == ERROR_FILE_NOT_FOUND || entry == ERROR_PATH_NOT_FOUND)
+    return VisibleLoginItem::absent;
+  bool marked = false;
+  if (entry != ERROR_SUCCESS || !IsOwnRunCommand(command, executable, &marked) || marked)
+    return VisibleLoginItem::unavailable;
+
+  // Windows keeps the user's Startup Apps decision separate from the Run value.
+  constexpr wchar_t kApproved[] =
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+  BYTE approval[12] = {};
+  DWORD size = sizeof(approval);
+  const LONG result = RegGetValueW(HKEY_CURRENT_USER, kApproved, kFlutterRunEntry,
+      RRF_RT_REG_BINARY, nullptr, approval, &size);
+  if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
+    return VisibleLoginItem::enabled;
+  if (result != ERROR_SUCCESS || size != sizeof(approval))
+    return VisibleLoginItem::unavailable;
+  if (approval[0] == 2 || approval[0] == 6) return VisibleLoginItem::enabled;
+  return VisibleLoginItem::needs_approval;
+}
+}  // namespace
+
+VisibleLoginItem GetVisibleLoginItem() {
+  return ReadFlutterLoginItem(FlutterExecutable());
+}
+
+bool SetVisibleLoginItem(bool enabled) {
+  const auto executable = FlutterExecutable();
+  const auto state = ReadFlutterLoginItem(executable);
+  if (state == VisibleLoginItem::unsupported || state == VisibleLoginItem::unavailable)
+    return false;
+  if (enabled) return state != VisibleLoginItem::absent ||
+                      EnableRunEntry(kFlutterRunEntry, executable, false);
+  return state == VisibleLoginItem::absent || RemoveRunEntry(kFlutterRunEntry);
 }
 
 bool EnableAutostart(const std::string& app_name,

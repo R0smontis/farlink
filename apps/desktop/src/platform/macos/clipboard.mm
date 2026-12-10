@@ -33,12 +33,12 @@ std::string Clipboard::GetText() {
 bool Clipboard::SetText(const std::string& text) {
   @autoreleasepool {
     NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
-    [pasteboard clearContents];
     NSString* string = [NSString stringWithUTF8String:text.c_str()];
     if (string == nil) {
       LOG_ERROR("Clipboard::SetText: failed to create NSString");
       return false;
     }
+    [pasteboard clearContents];
     BOOL success = [pasteboard setString:string forType:NSPasteboardTypeString];
     return success == YES;
   }

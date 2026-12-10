@@ -1,5 +1,12 @@
 import 'dart:convert';
 
+import 'app_access_lock.dart';
+import 'foreground_shortcuts.dart';
+import 'incoming_session.dart';
+import 'local_preferences.dart';
+import 'session_displays.dart';
+import 'session_media.dart';
+
 enum CaptureSleepProtection {
   unsupported,
   notRequested,
@@ -27,9 +34,18 @@ class LocalDeviceState {
     this.serverHost = '',
     this.serverPort = 0,
     this.trustedDevicesOnly = false,
-    this.allowRemoteAssist = false,
+    this.allowSameAccountControl,
+    this.sameAccountControlEffective,
+    bool? allowRemoteAssist,
+    this.confirmIncomingConnections,
+    this.incomingConfirmationUi,
     bool? saveRemotePreviews,
     this.privacyOnConnect = false,
+    this.hostFileTransferAllowed,
+    this.microphonePlaybackAllowed,
+    this.microphonePlaybackUnavailable,
+    this.hostTrueColor444,
+    this.hostTrueColorUnavailable,
     this.fileTransferSavePath,
     this.lanAvailable = false,
     bool? lanListening,
@@ -37,9 +53,12 @@ class LocalDeviceState {
     this.lanPort = 52888,
     this.lanPassword = '',
     this.shareLanWakeMac,
+    this.foregroundShortcuts,
     this.fingerprint = '',
     this.captureSleepProtection = CaptureSleepProtection.unsupported,
-  }) : savedRemotePreviews = saveRemotePreviews,
+    this.preferences = const LocalPreferences(),
+  }) : reportedRemoteAssist = allowRemoteAssist,
+       savedRemotePreviews = saveRemotePreviews,
        reportedLanListening = lanListening;
 
   final String deviceId;
@@ -53,11 +72,21 @@ class LocalDeviceState {
   final String serverHost;
   final int serverPort;
   final bool trustedDevicesOnly;
-  final bool allowRemoteAssist;
+  final bool? allowSameAccountControl;
+  final bool? sameAccountControlEffective;
+  final bool? reportedRemoteAssist;
+  bool get allowRemoteAssist => reportedRemoteAssist ?? false;
+  final bool? confirmIncomingConnections;
+  final bool? incomingConfirmationUi;
   // Keep the effective legacy default distinct from a reported preference.
   final bool? savedRemotePreviews;
   bool get saveRemotePreviews => savedRemotePreviews ?? true;
   final bool privacyOnConnect;
+  final bool? hostFileTransferAllowed;
+  final bool? microphonePlaybackAllowed;
+  final String? microphonePlaybackUnavailable;
+  final bool? hostTrueColor444;
+  final String? hostTrueColorUnavailable;
   // An empty path requests the native default. An absent field is unsupported.
   final String? fileTransferSavePath;
   final bool lanAvailable;
@@ -69,8 +98,10 @@ class LocalDeviceState {
   final String lanPassword;
   // Null is an unsupported or older native core, not a disabled preference.
   final bool? shareLanWakeMac;
+  final ForegroundShortcuts? foregroundShortcuts;
   final String fingerprint;
   final CaptureSleepProtection captureSleepProtection;
+  final LocalPreferences preferences;
 
   factory LocalDeviceState.fromJson(Map<String, dynamic> j) {
     final receivePath = j['file_transfer_save_path'];
@@ -86,12 +117,39 @@ class LocalDeviceState {
       serverHost: j['server_host'] as String? ?? '',
       serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
       trustedDevicesOnly: j['trusted_devices_only'] as bool? ?? false,
-      allowRemoteAssist: j['allow_remote_assist'] as bool? ?? false,
+      allowSameAccountControl: switch (j['allow_same_account_control']) {
+        final bool allowed => allowed,
+        _ => null,
+      },
+      sameAccountControlEffective: switch (j['same_account_control_effective']) {
+        final bool effective => effective,
+        _ => null,
+      },
+      allowRemoteAssist: switch (j['allow_remote_assist']) {
+        final bool allowed => allowed,
+        _ => null,
+      },
+      confirmIncomingConnections: switch (j['confirm_incoming_connections']) {
+        final bool value => value,
+        _ => null,
+      },
+      incomingConfirmationUi: switch (j['incoming_confirmation_ui']) {
+        final bool value => value,
+        _ => null,
+      },
       saveRemotePreviews: switch (j['save_remote_previews']) {
         final bool value => value,
         _ => null,
       },
       privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,
+      hostFileTransferAllowed: switch (j['host_file_transfer_allowed']) {
+        final bool value => value,
+        _ => null,
+      },
+      microphonePlaybackAllowed: j['microphone_playback_allowed'] as bool?,
+      microphonePlaybackUnavailable: j['microphone_playback_unavailable'] as String?,
+      hostTrueColor444: j['host_true_color_444'] as bool?,
+      hostTrueColorUnavailable: j['host_true_color_unavailable'] as String?,
       fileTransferSavePath: receivePath is String ? receivePath : null,
       lanAvailable: j['lan_available'] as bool? ?? false,
       lanListening: switch (j['lan_listening']) {
@@ -101,11 +159,13 @@ class LocalDeviceState {
       lanAddress: j['lan_address'] as String? ?? '',
       lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
       lanPassword: j['lan_password'] as String? ?? '',
+      foregroundShortcuts: ForegroundShortcuts.fromCore(j['foreground_shortcuts']),
       shareLanWakeMac: switch (j['share_lan_wake_mac']) {
         final bool value => value,
         _ => null,
       },
       fingerprint: j['fingerprint'] as String? ?? '',
+      preferences: LocalPreferences.fromCore(j['preferences']),
       captureSleepProtection: CaptureSleepProtection.fromCore(
         j['capture_sleep_protection'],
       ),
@@ -378,6 +438,9 @@ class RemoteSessionState {
     this.audioMuted = false,
     this.hostMute = false,
     this.hostMuteSupported = false,
+    this.hostOutputMuted,
+    this.shellFileDragSupported = false,
+    this.clipboardRequested,
     this.trueColor = false,
     this.qualityPreset = 0,
     this.bitrateCapBps = 0,
@@ -385,6 +448,7 @@ class RemoteSessionState {
     this.customBitrateMbps = 50,
     this.selectedDisplay = 0,
     this.displayCount = 1,
+    this.displays = SessionDisplays.unavailable,
     this.targetFps = 60,
     this.privacyActive = false,
     this.privacyAvailable = false,
@@ -394,18 +458,8 @@ class RemoteSessionState {
     this.cursorMode = 0,
     this.volumePercent = 100,
     this.smallWindowOpacity = 1.0,
-    this.useMacShortcuts = true,
-    this.secureRelayOnce = false,
-    this.autoLockScreen = false,
-    this.resolutionMode = 0,
-    this.selectedResolution = '',
-    this.displayScalePercent = 100,
-    this.hdrEnabled = false,
-    this.autoUnlockHost = false,
-    this.twoFactorUnlock = false,
-    this.restoreHostAudioOnExit = true,
-    this.sendSystemShortcuts = true,
-    this.microphoneEnabled = false,
+    this.ctrlCommandSwap,
+    this.media = const SessionMediaState(),
   });
 
   final String remoteId;
@@ -427,6 +481,9 @@ class RemoteSessionState {
   final bool audioMuted;
   final bool hostMute;
   final bool hostMuteSupported;
+  final bool? hostOutputMuted;
+  final bool shellFileDragSupported;
+  final bool? clipboardRequested;
   final bool trueColor;
   final int qualityPreset;
   final int bitrateCapBps;
@@ -434,6 +491,7 @@ class RemoteSessionState {
   final int customBitrateMbps;
   final int selectedDisplay;
   final int displayCount;
+  final SessionDisplays displays;
   final int targetFps;
   final bool privacyActive;
   final bool privacyAvailable;
@@ -443,19 +501,9 @@ class RemoteSessionState {
   final int cursorMode;
   final int volumePercent;
   final double smallWindowOpacity;
-  final bool useMacShortcuts;
-  final bool secureRelayOnce;
-  final bool autoLockScreen;
-  // UI-only / pending backend integration fields
-  final int resolutionMode;
-  final String selectedResolution;
-  final int displayScalePercent;
-  final bool hdrEnabled;
-  final bool autoUnlockHost;
-  final bool twoFactorUnlock;
-  final bool restoreHostAudioOnExit;
-  final bool sendSystemShortcuts;
-  final bool microphoneEnabled;
+  // Null means the core or current platform pair does not offer the swap.
+  final bool? ctrlCommandSwap;
+  final SessionMediaState media;
 
   bool get isConnected => status == 'connected';
   bool get isConnecting => status == 'connecting';
@@ -486,22 +534,13 @@ class RemoteSessionState {
     int? targetFps,
     bool? privacyActive,
     bool retirePrivacyReport = false,
+    bool retireDisplays = false,
     bool? gameMouseActive,
     int? cursorMode,
     int? volumePercent,
     double? smallWindowOpacity,
-    bool? useMacShortcuts,
-    bool? secureRelayOnce,
-    bool? autoLockScreen,
-    int? resolutionMode,
-    String? selectedResolution,
-    int? displayScalePercent,
-    bool? hdrEnabled,
-    bool? autoUnlockHost,
-    bool? twoFactorUnlock,
-    bool? restoreHostAudioOnExit,
-    bool? sendSystemShortcuts,
-    bool? microphoneEnabled,
+    bool? ctrlCommandSwap,
+    bool retireMedia = false,
   }) {
     return RemoteSessionState(
       remoteId: remoteId,
@@ -523,6 +562,9 @@ class RemoteSessionState {
       audioMuted: audioMuted ?? this.audioMuted,
       hostMute: hostMute ?? this.hostMute,
       hostMuteSupported: hostMuteSupported,
+      hostOutputMuted: hostOutputMuted,
+      shellFileDragSupported: shellFileDragSupported,
+      clipboardRequested: clipboardRequested,
       trueColor: trueColor ?? this.trueColor,
       qualityPreset: qualityPreset ?? this.qualityPreset,
       bitrateCapBps: bitrateCapBps ?? this.bitrateCapBps,
@@ -530,6 +572,9 @@ class RemoteSessionState {
       customBitrateMbps: customBitrateMbps ?? this.customBitrateMbps,
       selectedDisplay: selectedDisplay ?? this.selectedDisplay,
       displayCount: displayCount ?? this.displayCount,
+      displays: retireDisplays || (status != null && status != this.status)
+          ? SessionDisplays.unavailable
+          : displays,
       targetFps: targetFps ?? this.targetFps,
       privacyActive: privacyActive ?? this.privacyActive,
       privacyAvailable: privacyAvailable ?? this.privacyAvailable,
@@ -545,19 +590,10 @@ class RemoteSessionState {
       cursorMode: cursorMode ?? this.cursorMode,
       volumePercent: volumePercent ?? this.volumePercent,
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
-      useMacShortcuts: useMacShortcuts ?? this.useMacShortcuts,
-      secureRelayOnce: secureRelayOnce ?? this.secureRelayOnce,
-      autoLockScreen: autoLockScreen ?? this.autoLockScreen,
-      resolutionMode: resolutionMode ?? this.resolutionMode,
-      selectedResolution: selectedResolution ?? this.selectedResolution,
-      displayScalePercent: displayScalePercent ?? this.displayScalePercent,
-      hdrEnabled: hdrEnabled ?? this.hdrEnabled,
-      autoUnlockHost: autoUnlockHost ?? this.autoUnlockHost,
-      twoFactorUnlock: twoFactorUnlock ?? this.twoFactorUnlock,
-      restoreHostAudioOnExit:
-          restoreHostAudioOnExit ?? this.restoreHostAudioOnExit,
-      sendSystemShortcuts: sendSystemShortcuts ?? this.sendSystemShortcuts,
-      microphoneEnabled: microphoneEnabled ?? this.microphoneEnabled,
+      ctrlCommandSwap: ctrlCommandSwap ?? this.ctrlCommandSwap,
+      media: retireMedia || (status != null && status != this.status)
+          ? const SessionMediaState()
+          : media,
     );
   }
 
@@ -583,19 +619,28 @@ class RemoteSessionState {
       volumePercent: (j['volume_percent'] as num?)?.toInt() ?? 100,
       hostMute: j['host_mute'] as bool? ?? false,
       hostMuteSupported: j['host_mute_supported'] as bool? ?? false,
+      hostOutputMuted: j['host_output_muted'] is bool ? j['host_output_muted'] as bool : null,
+      shellFileDragSupported: j['shell_file_drag_supported'] == true,
+      clipboardRequested: j['clipboard_requested'] is bool ? j['clipboard_requested'] as bool : null,
       trueColor: j['true_color'] as bool? ?? false,
+      media: SessionMediaState.fromCore(j['media']),
       qualityPreset: (j['quality_preset'] as num?)?.toInt() ?? 0,
       bitrateCapBps: (j['bitrate_cap_bps'] as num?)?.toInt() ?? 0,
       customBitrateEnabled: j['custom_bitrate_enabled'] as bool? ?? false,
       customBitrateMbps: (j['custom_bitrate_mbps'] as num?)?.toInt() ?? 50,
       selectedDisplay: (j['selected_display'] as num?)?.toInt() ?? 0,
       displayCount: (j['display_count'] as num?)?.toInt() ?? 1,
+      displays: SessionDisplays.parse(j),
       targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
       privacyActive: j['privacy_active'] as bool? ?? false,
       privacyAvailable: j['privacy_available'] as bool? ?? false,
       privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),
       credentialRejected: j['credential_rejected'] as bool? ?? false,
       platform: j['platform'] as String? ?? 'unknown',
+      ctrlCommandSwap: switch (j['ctrl_command_swap']) {
+        final bool value => value,
+        _ => null,
+      },
     );
   }
 }
@@ -664,6 +709,7 @@ class CoreSnapshot {
     this.stateVersion = 0,
     this.coreLoaded = false,
     this.canBindSignalingServer = false,
+    this.appLock,
     this.coreError = '',
     this.local = const LocalDeviceState(),
     this.permissions = const PermissionState(),
@@ -671,16 +717,21 @@ class CoreSnapshot {
     this.trustedDevices = const [],
     this.devices = const [],
     this.sessions = const [],
+    this.incomingSessions = const [],
+    this.incomingConfirmationRequests = const [],
   });
 
   final int abiVersion;
   final int stateVersion;
   final bool coreLoaded;
   final bool canBindSignalingServer;
+  final AppLockState? appLock;
   final String coreError;
   final LocalDeviceState local;
   final PermissionState permissions;
   final AccountState account;
+  final List<IncomingSession> incomingSessions;
+  final List<IncomingConfirmationRequest> incomingConfirmationRequests;
   final List<TrustedDeviceEntry> trustedDevices;
   final List<DeviceEntry> devices;
   final List<RemoteSessionState> sessions;
@@ -747,11 +798,25 @@ class CoreSnapshot {
 
   factory CoreSnapshot.fromJsonString(String raw) {
     final j = jsonDecode(raw) as Map<String, dynamic>;
+    final appLock = AppLockState.fromCore(j['app_lock']);
+    if (appLock?.locked == true) {
+      return CoreSnapshot(
+        abiVersion: (j['abi_version'] as num?)?.toInt() ?? 1,
+        stateVersion: (j['state_version'] as num?)?.toInt() ?? 0,
+        coreLoaded: true,
+        appLock: appLock,
+        incomingSessions: IncomingSession.decode(j['incoming_sessions']),
+      incomingConfirmationRequests: IncomingConfirmationRequest.decode(
+        j['incoming_confirmation_requests'],
+      ),
+      );
+    }
     return CoreSnapshot(
       abiVersion: (j['abi_version'] as num?)?.toInt() ?? 1,
       stateVersion: (j['state_version'] as num?)?.toInt() ?? 0,
       coreLoaded: true,
       canBindSignalingServer: j['can_bind_signaling_server'] == true,
+      appLock: appLock,
       local: LocalDeviceState.fromJson(
         j['local'] as Map<String, dynamic>? ?? const {},
       ),
@@ -769,6 +834,10 @@ class CoreSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(DeviceEntry.fromJson)
           .toList(),
+      incomingSessions: IncomingSession.decode(j['incoming_sessions']),
+      incomingConfirmationRequests: IncomingConfirmationRequest.decode(
+        j['incoming_confirmation_requests'],
+      ),
       sessions: (j['sessions'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(RemoteSessionState.fromJson)

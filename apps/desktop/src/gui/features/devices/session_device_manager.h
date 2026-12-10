@@ -68,6 +68,7 @@ public:
   CaptureSleepProtection SystemSleepProtection() const {
     return screen_sharing_power_.SystemSleepProtection();
   }
+  void ApplyCaptureSleepPreference(bool enabled);
   void SetTrueColorEnabled(bool enabled);
   // UI thread: the shared capture-cursor policy resolved from controller
   // requests and forced-embedded viewers. The next capture start and any live
@@ -142,6 +143,13 @@ public:
   bool SendMouseCommand(const RemoteAction &action, int selected_display);
   int SwitchDisplay(int display_id, const std::string* expected = nullptr);
   InputOutcome ResetToInitialDisplay();
+  size_t HostVideoStreamCount() const;
+  bool SessionVirtualSupported() const { return session_virtual_slot_reserved_.load(); }
+#ifdef __APPLE__
+  uint32_t CreateSessionVirtualDisplay();
+  bool BindSessionVirtualDisplay(uint32_t id, std::string& key);
+  void ReleaseSessionVirtualDisplay(uint32_t id);
+#endif
 
   // Snapshot of the capture displays. The UI thread refreshes the list every
   // tick while transport threads build host information and map mouse input
@@ -212,6 +220,7 @@ private:
   mutable std::mutex display_info_mutex_;
   std::vector<DisplayInfo> display_info_list_;
   size_t registered_display_stream_count_ = 0;
+  std::atomic<bool> session_virtual_slot_reserved_{false};
   CapturedKeyboardQueue captured_keyboard_inputs_;
 #if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};

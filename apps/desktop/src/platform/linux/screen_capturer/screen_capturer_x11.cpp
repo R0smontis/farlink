@@ -13,9 +13,11 @@
 #include <cerrno>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <display_stream_id.h>
+#include "display_resolution_linux.h"
 #include "libyuv.h"
 #include "rd_log.h"
 #include "x11_error_trap.h"
@@ -213,6 +215,30 @@ int ScreenCapturerX11::SwitchTo(int monitor_index) {
       monitor_index >= static_cast<int>(display_info_list_.size())) return -1;
   if (monitor_index_.exchange(monitor_index) != monitor_index) Wake();
   return 0;
+}
+
+int ScreenCapturerX11::SwitchToKeyed(int monitor_index, const std::string& key) {
+  std::optional<DisplayInfo> display;
+  {
+    std::lock_guard lock(display_info_mutex_);
+    if (monitor_index < 0 || monitor_index >= static_cast<int>(display_info_list_.size()) ||
+        root_fallback_) return -1;
+    const auto& current = display_info_list_[monitor_index];
+    if (!current.handle || current.width <= 0 || current.height <= 0) return -1;
+    display.emplace(current);
+  }
+  const bool selected = WithLinuxDisplayIdentity(*display, key, [&] {
+    // RandR takes its error-trap lock before updating the capture list.
+    std::lock_guard lock(display_info_mutex_);
+    if (monitor_index >= static_cast<int>(display_info_list_.size()) || root_fallback_)
+      return false;
+    const auto& current = display_info_list_[monitor_index];
+    if (current.handle != display->handle || current.name != display->name ||
+        current.width <= 0 || current.height <= 0) return false;
+    if (monitor_index_.exchange(monitor_index) != monitor_index) Wake();
+    return true;
+  });
+  return selected ? 0 : -1;
 }
 
 int ScreenCapturerX11::ResetToInitialMonitor() {

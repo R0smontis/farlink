@@ -1,15 +1,16 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../core/app_access_lock.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart' show CaptureSleepProtection;
+import '../../core/local_preferences.dart';
+import '../../core/session_media.dart';
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/signaling_binding_dialog.dart';
-import '../session/control_center_menu.dart'
-    show fullscreenToolbarShortcut, windowedSmallWindowShortcut;
+import '../session/keyboard_shortcut_settings.dart';
 import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
@@ -24,24 +25,10 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
-  // General tab local UI-stub states (backend pending)
-  bool _autoLaunch = true;
-  bool _autoUpdate = true;
-  bool _dragFloatWindow = true;
-  bool _clipboardAssistDetect = true;
-
-  // Security tab local UI-stub states (backend pending)
-  bool _allowSameAccount = true;
-  bool _allowFileTransferInAssist = true;
-  bool _clientLockEnabled = false;
-  bool _clientLockExpanded = false;
-  int _clientLockTimeoutIdx = 1;
-  final _clientLockPassCtrl = TextEditingController();
-
-  // Network tab local UI-stub states (backend pending)
-  int _proxyMode = 0; // 0=不使用代理, 1=跟随系统代理, 2=HTTP, 3=SOCKS5
+  NetworkProxyMode? _proxyDraftMode;
   final _proxyHostCtrl = TextEditingController();
   final _proxyPortCtrl = TextEditingController();
+  String? _proxyError;
 
   // Existing Farlink-backed states
   late final TextEditingController _hostCtrl;
@@ -54,6 +41,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   void initState() {
     super.initState();
     final local = ref.read(farlinkControllerProvider).snapshot.local;
+    _loadProxyEndpoint(local.preferences.proxy);
     _hostCtrl = TextEditingController(text: local.serverHost);
     _portCtrl = TextEditingController(text: '${local.serverPort}');
     _selfHosted = local.selfHosted;
@@ -70,7 +58,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   @override
   void dispose() {
     _scrollCtrl.dispose();
-    _clientLockPassCtrl.dispose();
     _proxyHostCtrl.dispose();
     _proxyPortCtrl.dispose();
     _hostCtrl.dispose();
@@ -122,10 +109,44 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     });
   }
 
+  void _loadProxyEndpoint(NetworkProxy? proxy) {
+    _proxyHostCtrl.text = proxy?.host ?? '';
+    _proxyPortCtrl.text = proxy == null || proxy.port == 0 ? '' : '${proxy.port}';
+  }
+
+  void _editProxy(NetworkProxyMode mode) {
+    setState(() {
+      _proxyDraftMode = mode;
+      _proxyError = null;
+    });
+  }
+
+  void _saveProxy(FarlinkController ctrl, NetworkProxyMode mode) {
+    final host = mode.needsEndpoint ? _proxyHostCtrl.text.trim() : '';
+    final port = mode.needsEndpoint ? int.tryParse(_proxyPortCtrl.text.trim()) : 0;
+    if (mode.needsEndpoint && (host.isEmpty || port == null || port < 1 || port > 65535)) {
+      setState(() => _proxyError = '请输入代理主机地址与端口（1–65535）。');
+      return;
+    }
+    final saved = ctrl.setNetworkProxy(NetworkProxy(mode, host: host, port: port!));
+    setState(() {
+      if (saved) {
+        _proxyDraftMode = null;
+        _loadProxyEndpoint(ref.read(farlinkControllerProvider).snapshot.local.preferences.proxy);
+      }
+      _proxyError = saved ? null : '代理设置未保存。请检查地址和端口后重试。';
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
+    ref.listen(farlinkControllerProvider.select((s) => s.snapshot.local.preferences.proxy),
+      (_, proxy) {
+        if (_proxyDraftMode == null) _loadProxyEndpoint(proxy);
+      },
+    );
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final tab = state.settingsTab.clamp(0, 3);
@@ -227,7 +248,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 switch (tab) {
                   0 => _buildGeneralTab(tokens, state, ctrl, isDark),
                   1 => _buildSecurityTab(tokens, state, ctrl, isDark),
-                  2 => _buildKeyboardTab(tokens, state.mobileViewer, isDark),
+                  2 => const KeyboardShortcutSettings(),
                   _ => _buildNetworkTab(tokens, state, ctrl, isDark),
                 },
               ],
@@ -245,6 +266,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    final preferences = local.preferences;
+    final loginDetail = switch (preferences.loginItemStatus) {
+      'enabled' => '系统已登记登录时打开 FarLink。',
+      'absent' => '当前没有 FarLink 登录项。',
+      'needs_approval' => '请在系统设置中批准 FarLink 登录项。',
+      'unavailable' => '无法确认当前登录项。',
+      _ => '当前客户端不提供登录项设置。',
+    };
+    final updateStatus = preferences.updateCheckStatus;
+    final updateDetail = switch (updateStatus) {
+      'checking' => '正在检查更新…',
+      'current' => '当前已是最新版本。',
+      'available' => '可更新至 ${preferences.updateReleaseTag}。',
+      'proxy_failed' => '更新检查无法通过配置的代理连接。',
+      'failed' => '更新检查失败，请稍后重试。',
+      null => '当前客户端不提供更新检查。',
+      _ => '开启后，FarLink 运行期间会定期检查新版本。',
+    };
     final savePreviews = state.configuredSaveRemotePreviews;
     final wakeSharing = local.shareLanWakeMac;
     final wakeSharingSupported =
@@ -332,6 +371,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ],
               ),
             ),
+            if (preferences.themeMode == null || preferences.accentColor == null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+                child: Text('当前客户端的外观更改仅本次有效。',
+                    style: TextStyle(fontSize: 12, color: tokens.textMuted)),
+              ),
           ],
         ),
         const SizedBox(height: 10),
@@ -341,8 +386,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.power,
               title: '开机自动启动',
-              value: _autoLaunch,
-              onChanged: (v) => setState(() => _autoLaunch = v),
+              subtitle: loginDetail,
+              value: preferences.openAtLogin,
+              enabled: preferences.loginItemStatus != 'unavailable',
+              onChanged: ctrl.setOpenAtLogin,
             ),
             _WinSwitchRow(
               indentWithoutIcon: true,
@@ -366,10 +413,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _WinCard(
           isDark: isDark,
           children: [
-            _CaptureSleepProtectionRow(
-              status: state.snapshot.coreLoaded && !state.mobileViewer
-                  ? local.captureSleepProtection
-                  : CaptureSleepProtection.unsupported,
+            _WinSwitchRow(
+              icon: LucideIcons.monitor,
+              title: '桌面采集的休眠保护',
+              subtitle: switch (local.captureSleepProtection) {
+                CaptureSleepProtection.notRequested => '当前未请求阻止系统休眠。',
+                CaptureSleepProtection.requestAccepted => '系统已接受本次采集的休眠保护请求。',
+                CaptureSleepProtection.requestUnconfirmed => '无法确认系统已接受休眠保护请求。',
+                CaptureSleepProtection.unsupported => '当前客户端无法报告休眠保护请求状态。',
+              },
+              value: preferences.capturePreventSleep,
+              onChanged: ctrl.setCapturePreventSleep,
             ),
           ],
         ),
@@ -379,11 +433,32 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           children: [
             _WinSwitchRow(
               icon: LucideIcons.refreshCw,
-              title: '自动更新',
-              subtitle: '开启后会在电脑闲时自动更新，避免打扰（电脑休眠时无法更新）',
-              value: _autoUpdate,
-              onChanged: (v) => setState(() => _autoUpdate = v),
+              title: '自动检查更新',
+              subtitle: updateDetail,
+              value: preferences.automaticUpdateChecks,
+              onChanged: ctrl.setAutomaticUpdateChecks,
             ),
+            if (updateStatus != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ShadButton.outline(
+                      size: ShadButtonSize.sm,
+                      onPressed: updateStatus == 'checking' ? null : ctrl.checkForUpdate,
+                      child: const Text('检查更新'),
+                    ),
+                    if (updateStatus == 'available')
+                      ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        onPressed: ctrl.openUpdateRelease,
+                        child: const Text('查看新版本'),
+                      ),
+                  ],
+                ),
+              ),
           ],
         ),
         const SizedBox(height: 10),
@@ -393,9 +468,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.pictureInPicture2,
               title: '被控时拖拽文件显示发送浮窗',
-              subtitle: '开启后，可在被控时向主控端发送文件',
-              value: _dragFloatWindow,
-              onChanged: (v) => setState(() => _dragFloatWindow = v),
+              subtitle: preferences.dragDropPrompt == null
+                  ? '当前客户端不提供被控端拖放提示。'
+                  : '将文件拖入 FarLink 后，可确认发送给当前主控端。',
+              value: preferences.dragDropPrompt,
+              onChanged: ctrl.setDragDropPrompt,
             ),
           ],
         ),
@@ -406,9 +483,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.clipboardCheck,
               title: '远程协助剪贴板识别',
-              subtitle: '开启后，可检测剪贴板中邀请协助的信息，快速发起远控',
-              value: _clipboardAssistDetect,
-              onChanged: (v) => setState(() => _clipboardAssistDetect = v),
+              subtitle: preferences.clipboardAssistDetect == null
+                  ? '当前客户端不提供协助信息识别。'
+                  : '在前台打开远程协助时提示使用剪贴板中的设备信息。',
+              value: preferences.clipboardAssistDetect,
+              onChanged: ctrl.setClipboardAssistDetect,
             ),
           ],
         ),
@@ -443,7 +522,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
-    const lockTimeouts = ['不自动锁定', '5 分钟', '15 分钟', '30 分钟'];
+    final sameAccount = state.configuredSameAccountControl;
+    final hostFileTransfer = state.configuredHostFileTransfer;
+    final microphonePlayback = local.microphonePlaybackAllowed;
+    final playbackBlock = local.microphonePlaybackUnavailable;
+    final trueColor = local.hostTrueColor444;
+    final trueColorBlock = local.hostTrueColorUnavailable;
+    final appLock = ctrl.supportsAppLock ? state.appLock : null;
+    final appLockSubtitle = switch (appLock) {
+      null => '当前桌面核心不支持客户端锁定。',
+      AppLockState(enabled: false) => '使用本机应用口令保护客户端。',
+      AppLockState(:final idleMinutes, :final lockOnStart) =>
+        '空闲 $idleMinutes 分钟后锁定 · 启动时${lockOnStart ? '锁定' : '保持解锁'}',
+    };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -454,8 +545,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.monitorSmartphone,
               title: '允许同账号控制本设备',
-              value: _allowSameAccount,
-              onChanged: (v) => setState(() => _allowSameAccount = v),
+              subtitle: switch ((sameAccount, local.sameAccountControlEffective)) {
+                (null, _) => '当前核心不支持同账号控制。',
+                (true, false) => '已开启，须允许远程协助且账号设备已验证后才会生效。',
+                _ => '关闭会断开依赖账号信任的连接；手动配对和独立授权不受影响。',
+              },
+              value: sameAccount,
+              onChanged: ctrl.setAllowSameAccountControl,
             ),
           ],
         ),
@@ -466,8 +562,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.scan,
               title: '允许他人远程协助',
-              value: state.allowRemoteAssist,
-              enabled: state.snapshot.coreLoaded,
+              subtitle: state.configuredRemoteAssist == null
+                  ? '当前核心未报告入站协助设置。'
+                  : '关闭会停止接收入站连接并断开现有协助；仍可主动连接其他设备。',
+              value: state.configuredRemoteAssist,
               onChanged: ctrl.setAllowRemoteAssist,
             ),
           ],
@@ -476,12 +574,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _WinCard(
           isDark: isDark,
           children: [
+            _WinSwitchRow(
+              icon: LucideIcons.shieldCheck,
+              title: '连接前本机弹窗确认',
+              subtitle: state.configuredConfirmIncomingConnections == null
+                  ? '当前核心不支持连接前本机弹窗确认。'
+                  : '开启后，新的入站远控需在本机窗口手动确认，30 秒未确认或客户端锁定时自动拒绝。',
+              value: state.configuredConfirmIncomingConnections,
+              onChanged: ctrl.setConfirmIncomingConnections,
+            ),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               child: Row(
                 children: [
                   Icon(
-                    LucideIcons.shieldCheck,
+                    LucideIcons.lock,
                     size: 18,
                     color: tokens.textPrimary,
                   ),
@@ -500,7 +607,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '当前版本不支持选择密码类型或开启连接前弹窗确认。',
+                          '当前版本暂不支持选择密码类型。',
                           style: TextStyle(
                             fontSize: 12,
                             color: tokens.textMuted,
@@ -521,13 +628,46 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             _WinSwitchRow(
               icon: LucideIcons.folderSync,
               title: '被远程协助时允许文件互传',
-              subtitle: '开启后，可通过复制粘贴、拖拽与主控端双向传输文件',
-              value: _allowFileTransferInAssist,
-              onChanged: (v) =>
-                  setState(() => _allowFileTransferInAssist = v),
+              subtitle: hostFileTransfer == null
+                  ? '当前核心无法设置本机的文件互传权限。'
+                  : '允许通过文件窗口、拖拽和剪贴板互传文件。关闭会立即撤权，重新开启后需重新连接。',
+              value: hostFileTransfer ?? false,
+              enabled: hostFileTransfer != null,
+              onChanged: ctrl.setHostFileTransferAllowed,
             ),
           ],
         ),
+        if (microphonePlayback != null || trueColor != null) ...[
+          const SizedBox(height: 10),
+          _WinCard(
+            isDark: isDark,
+            children: [
+              if (microphonePlayback != null)
+                _WinSwitchRow(
+                  icon: LucideIcons.mic,
+                  title: '允许播放控制端麦克风',
+                  subtitle: playbackBlock == null
+                      ? '仅在本次运行期间有效。关闭会立即停止播放。'
+                      : sessionMediaReason(playbackBlock),
+                  value: microphonePlayback,
+                  enabled: microphonePlayback || playbackBlock == null,
+                  onChanged: ctrl.setMicrophonePlaybackAllowed,
+                ),
+              if (trueColor != null)
+                _WinSwitchRow(
+                  icon: LucideIcons.monitor,
+                  title: '允许发送真彩 4:4:4',
+                  subtitle: trueColorBlock == null
+                      ? '在新的远控会话中与控制端协商。'
+                      : sessionMediaReason(trueColorBlock),
+                  value: trueColor,
+                  enabled: trueColorBlock == null ||
+                      (trueColor && trueColorBlock != 'active_session'),
+                  onChanged: ctrl.setHostTrueColor444,
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 10),
         _WinCard(
           isDark: isDark,
@@ -549,265 +689,40 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
-        _WinCard(
-          isDark: isDark,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        LucideIcons.lock,
-                        size: 18,
-                        color: tokens.textPrimary,
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '客户端锁定',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
-                                color: tokens.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              '防止客户端设置被修改，保障数据与使用安全',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: tokens.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Text(
-                        _clientLockEnabled ? '开' : '关',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: tokens.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      ShadSwitch(
-                        value: _clientLockEnabled,
-                        onChanged: (v) => setState(() {
-                          _clientLockEnabled = v;
-                          if (v) _clientLockExpanded = true;
-                        }),
-                      ),
-                      const SizedBox(width: 8),
-                      ShadButton.ghost(
-                        size: ShadButtonSize.sm,
-                        width: 28,
-                        height: 28,
-                        padding: EdgeInsets.zero,
-                        onPressed: () => setState(
-                          () => _clientLockExpanded = !_clientLockExpanded,
-                        ),
-                        child: Icon(
-                          _clientLockExpanded
-                              ? LucideIcons.chevronUp
-                              : LucideIcons.chevronDown,
-                          size: 15,
-                          color: tokens.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (_clientLockExpanded) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      margin: const EdgeInsets.only(left: 32),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? tokens.workspaceBg
-                            : const Color(0xFFF8F9FA),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: tokens.separator),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  '自动锁定时间',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: tokens.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              _WinDropdownButton(
-                                items: lockTimeouts,
-                                selectedIndex: _clientLockTimeoutIdx,
-                                onSelected: (i) =>
-                                    setState(() => _clientLockTimeoutIdx = i),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: ShadInput(
-                                  controller: _clientLockPassCtrl,
-                                  obscureText: true,
-                                  placeholder: const Text('设置客户端锁定密码（待接入后端）'),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              ShadButton.outline(
-                                size: ShadButtonSize.sm,
-                                onPressed: () =>
-                                    ctrl.emitToast('客户端锁定后端功能待接入'),
-                                child: const Text('应用'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildKeyboardTab(
-    FarlinkTokens tokens,
-    bool mobileViewer,
-    bool isDark,
-  ) {
-    final platform = defaultTargetPlatform;
-    final prefix = mobileViewer
-        ? null
-        : switch (platform) {
-            TargetPlatform.macOS => '⌃⌥',
-            TargetPlatform.windows || TargetPlatform.linux => 'Ctrl+Alt+',
-            _ => null,
-          };
-    final shortcuts = <(String, String, String?)>[
-      if (prefix != null) ...[
-        (
-          '切换全屏显示',
-          '$prefix${platform == TargetPlatform.macOS ? '↵' : 'Enter'}',
-          null,
-        ),
-        ('切换下一个屏幕', '${prefix}N', '已连接且有多个显示屏'),
-        ('切换观看 / 操作模式', '${prefix}V', '会话未锁定为仅观看'),
-        if (windowedSmallWindowShortcut(platform, false) case final shortcut?)
-          (
-            '进入或退出小窗模式',
-            shortcut,
-            platform == TargetPlatform.windows ? '仅窗口模式，使用左 Alt' : '仅窗口模式',
-          ),
-        if (fullscreenToolbarShortcut(platform, true) case final shortcut?)
-          ('固定或取消固定全屏工具栏', shortcut, '仅全屏模式'),
-      ],
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '仅控制端响应的快捷键',
-          style: TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.w600,
-            color: tokens.textPrimary,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          '不支持添加或编辑自定义快捷键。',
-          style: TextStyle(fontSize: 12, color: tokens.textMuted),
-        ),
-        const SizedBox(height: 18),
-        Text(
-          '功能快捷键',
-          style: TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.w600,
-            color: tokens.textPrimary,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          shortcuts.isEmpty
-              ? '当前平台未提供这些桌面会话快捷键。'
-              : '远控画面获得焦点且会话菜单关闭时，组合键的主键由本机处理。',
-          style: TextStyle(fontSize: 12, color: tokens.textMuted),
-        ),
-        if (shortcuts.isNotEmpty) ...[
+        if (!state.mobileViewer) ...[
           const SizedBox(height: 10),
           _WinCard(
             isDark: isDark,
             children: [
-              for (final (label, keys, condition) in shortcuts)
+              _WinSwitchRow(
+                icon: LucideIcons.lock,
+                title: '客户端锁定',
+                subtitle: appLockSubtitle,
+                value: appLock?.enabled ?? false,
+                enabled: appLock != null,
+                onChanged: (enabled) {
+                  if (appLock != null) _editAppLock(ctrl, appLock, disable: !enabled);
+                },
+              ),
+              if (appLock?.enabled == true)
                 Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 11,
-                  ),
-                  child: Row(
+                  padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              label,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: tokens.textPrimary,
-                              ),
-                            ),
-                            if (condition != null)
-                              Text(
-                                condition,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: tokens.textMuted,
-                                ),
-                              ),
-                          ],
-                        ),
+                      ShadButton.outline(
+                        onPressed: () => _editAppLock(ctrl, appLock!),
+                        child: const Text('修改锁定设置'),
                       ),
-                      const SizedBox(width: 10),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: tokens.keycapBg,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          keys,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: tokens.keycapText,
-                          ),
-                        ),
+                      ShadButton.outline(
+                        onPressed: () {
+                          final result = ctrl.changeAppLock(AppLockAction.lock);
+                          if (result != AppLockResult.ok) {
+                            ctrl.emitToast(result.errorMessage, isError: true);
+                          }
+                        },
+                        child: const Text('立即锁定'),
                       ),
                     ],
                   ),
@@ -819,6 +734,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
+  void _editAppLock(
+    FarlinkController controller,
+    AppLockState lock, {
+    bool disable = false,
+  }) {
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => _AppLockSettingsDialog(
+        controller: controller,
+        lock: lock,
+        disable: disable,
+      ),
+    );
+  }
+
   Widget _buildNetworkTab(
     FarlinkTokens tokens,
     FarlinkAppState state,
@@ -826,6 +756,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     const proxyModes = ['不使用代理', '跟随系统代理', 'HTTP 代理', 'SOCKS5 代理'];
+    final preferences = state.snapshot.local.preferences;
+    final savedProxy = preferences.proxy;
+    final mode = _proxyDraftMode ?? savedProxy?.mode ?? NetworkProxyMode.direct;
+    final proxyDetail = switch (preferences.signalProxyStatus) {
+      'direct' => '当前信令连接使用直连。',
+      'http' => '当前信令连接通过 HTTP 代理。',
+      'socks5' => '当前信令连接通过 SOCKS5 代理。',
+      'pending' => '正在建立新的信令连接。',
+      'deferred' => '现有会话继续使用原连接。会话结束后将应用新代理。',
+      'managed' => '用于本应用发起的连接和更新检查。主机服务独立连接。',
+      'unavailable' => '无法使用配置的代理建立信令连接。',
+      'failed' => '信令连接失败，请检查代理与服务器。',
+      _ => '适用于信令连接和更新检查。',
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -855,14 +799,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           ),
                         ),
                       ),
-                      _WinDropdownButton(
-                        items: proxyModes,
-                        selectedIndex: _proxyMode,
-                        onSelected: (i) => setState(() => _proxyMode = i),
-                      ),
+                      if (savedProxy != null)
+                        _WinDropdownButton(
+                          items: proxyModes,
+                          selectedIndex: mode.index,
+                          onSelected: (i) => _editProxy(NetworkProxyMode.values[i]),
+                        ),
                     ],
                   ),
-                  if (_proxyMode >= 2) ...[
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 32),
+                    child: Text(
+                      savedProxy == null ? '当前客户端不提供代理设置。' : proxyDetail,
+                      style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                    ),
+                  ),
+                  if (savedProxy != null && mode.needsEndpoint) ...[
                     const SizedBox(height: 12),
                     Padding(
                       padding: const EdgeInsets.only(left: 32),
@@ -872,19 +825,41 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             flex: 3,
                             child: ShadInput(
                               controller: _proxyHostCtrl,
-                              placeholder: const Text('代理主机地址（待接入后端）'),
+                              onChanged: (_) => _editProxy(mode),
+                              placeholder: const Text('代理主机地址'),
                             ),
                           ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: ShadInput(
                               controller: _proxyPortCtrl,
+                              onChanged: (_) => _editProxy(mode),
+                              keyboardType: TextInputType.number,
                               placeholder: const Text('端口'),
                             ),
                           ),
                         ],
                       ),
                     ),
+                  ],
+                  if (savedProxy != null && _proxyDraftMode != null) ...[
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 32),
+                        child: ShadButton(
+                          size: ShadButtonSize.sm,
+                          onPressed: () => _saveProxy(ctrl, mode),
+                          child: const Text('保存代理设置'),
+                        ),
+                      ),
+                    ),
+                    if (_proxyError case final error?)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 32, top: 8),
+                        child: Text(error, style: TextStyle(color: tokens.danger)),
+                      ),
                   ],
                 ],
               ),
@@ -961,6 +936,151 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 }
 
+class _AppLockSettingsDialog extends StatefulWidget {
+  const _AppLockSettingsDialog({
+    required this.controller,
+    required this.lock,
+    required this.disable,
+  });
+
+  final FarlinkController controller;
+  final AppLockState lock;
+  final bool disable;
+
+  @override
+  State<_AppLockSettingsDialog> createState() => _AppLockSettingsDialogState();
+}
+
+class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
+  final _currentPassword = TextEditingController();
+  final _newPassword = TextEditingController();
+  final _confirmPassword = TextEditingController();
+  late int _idleMinutes = widget.lock.idleMinutes;
+  late bool _lockOnStart = widget.lock.lockOnStart;
+  String? _error;
+
+  @override
+  void dispose() {
+    _currentPassword.dispose();
+    _newPassword.dispose();
+    _confirmPassword.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    if (widget.lock.enabled && _currentPassword.text.isEmpty) {
+      setState(() => _error = '请输入当前本机应用口令。');
+      return;
+    }
+    if (!widget.disable && _newPassword.text != _confirmPassword.text) {
+      setState(() => _error = '两次输入的新口令不一致。');
+      return;
+    }
+    final result = widget.controller.changeAppLock(
+      widget.disable ? AppLockAction.disable : AppLockAction.configure,
+      currentPassword: widget.lock.enabled ? _currentPassword.text : null,
+      newPassword: widget.disable ? null : _newPassword.text,
+      idleMinutes: _idleMinutes,
+      lockOnStart: _lockOnStart,
+    );
+    _currentPassword.clear();
+    if (result == AppLockResult.ok) {
+      _newPassword.clear();
+      _confirmPassword.clear();
+      Navigator.of(context).pop();
+    } else {
+      setState(() => _error = result.errorMessage);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.lock.enabled;
+    final tokens = FarlinkTokens.of(context);
+    return ShadDialog(
+      title: Text(widget.disable ? '关闭客户端锁定' : enabled ? '修改锁定设置' : '启用客户端锁定'),
+      description: Text(widget.disable
+          ? '请输入本机应用口令确认关闭。'
+          : '本机应用口令至少 6 个字符，用于解锁此客户端。'),
+      actions: [
+        ShadButton.outline(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ShadButton(
+          onPressed: _save,
+          child: Text(widget.disable ? '确认关闭' : '保存'),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: [
+          if (enabled)
+            _passwordField('当前本机应用口令', _currentPassword, autofocus: true),
+          if (!widget.disable) ...[
+            _passwordField(
+              enabled ? '新口令（留空则保留）' : '本机应用口令',
+              _newPassword,
+              autofocus: !enabled,
+            ),
+            _passwordField('确认新口令', _confirmPassword),
+            Row(
+              children: [
+                const Expanded(child: Text('自动锁定时间')),
+                _WinDropdownButton(
+                  items: [for (final minutes in AppLockState.idleOptions) '$minutes 分钟'],
+                  selectedIndex: AppLockState.idleOptions.indexOf(_idleMinutes),
+                  onSelected: (index) => setState(() {
+                    _idleMinutes = AppLockState.idleOptions[index];
+                  }),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const Expanded(child: Text('启动时锁定')),
+                ShadSwitch(
+                  value: _lockOnStart,
+                  onChanged: (value) => setState(() => _lockOnStart = value),
+                ),
+              ],
+            ),
+          ],
+          if (_error case final message?)
+            Semantics(
+              liveRegion: true,
+              child: Text(message, style: TextStyle(color: tokens.danger)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _passwordField(
+    String label,
+    TextEditingController controller, {
+    bool autofocus = false,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: 4,
+    children: [
+      Text(label),
+      Semantics(
+        label: label,
+        child: ShadInput(
+          controller: controller,
+          autofocus: autofocus,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+        ),
+      ),
+    ],
+  );
+}
+
 class _WinCard extends StatelessWidget {
   const _WinCard({required this.children, required this.isDark});
 
@@ -993,52 +1113,6 @@ class _WinCard extends StatelessWidget {
   }
 }
 
-class _CaptureSleepProtectionRow extends StatelessWidget {
-  const _CaptureSleepProtectionRow({required this.status});
-
-  final CaptureSleepProtection status;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    final detail = switch (status) {
-      CaptureSleepProtection.notRequested => '本客户端当前未请求阻止系统休眠。',
-      CaptureSleepProtection.requestAccepted =>
-        '系统已接受本次采集的休眠保护请求。实际休眠仍由系统决定。',
-      CaptureSleepProtection.requestUnconfirmed => '本客户端未能确认系统接受休眠保护请求。',
-      CaptureSleepProtection.unsupported => '当前客户端无法报告休眠保护请求状态。',
-    };
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Icon(LucideIcons.monitor, size: 18, color: tokens.textPrimary),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '桌面采集的休眠保护',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
-                    color: tokens.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  detail,
-                  style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
 
 class _WinSwitchRow extends StatelessWidget {
   const _WinSwitchRow({

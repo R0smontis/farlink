@@ -236,8 +236,15 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
   } else if (type == "account_device_joined" ||
              type == "account_device_updated" ||
              type == "account_device_revoked") {
+    // Account pushes can only withdraw grants, and belong to the current
+    // authenticated host signaling peer, never to viewer or LAN transports.
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      if (runtime->peer_events_.get() != handler || runtime->unattended_host_ ||
+          runtime->managed_host_frontend_ || !runtime->signal_connected_.load()) return;
+    }
     if (auto event = ParseAccountServerEvent(j)) {
-      runtime->EnqueueAccountServerEvent(std::move(*event));
+      runtime->ReceiveAccountServerEvent(*event, *handler);
     }
   }
 }
@@ -253,6 +260,10 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
 
   std::string client_id(user_id, user_id_size);
   if (client_id == runtime->client_id_) {
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      if (runtime->peer_events_.get() != handler) return;
+    }
     runtime->signal_status_ = status;
     runtime->device_presence_cache_.SetSignalConnected(
         status == MiniRtcSignalStatus::MiniRtcSignalConnected);
@@ -289,6 +300,9 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
     } else if (MiniRtcSignalStatus::MiniRtcSignalTlsCertError == status) {
       runtime->signal_connected_ = false;
     }
+    const auto& caps = handler->device_login_.Capabilities();
+    runtime->AccountSignalChanged(status == MiniRtcSignalStatus::MiniRtcSignalConnected &&
+                                  caps.account_sync_v1 && caps.auto_mesh_v1, handler);
   } else {
     if (client_id.rfind("C-", 0) != 0) {
       return;
@@ -363,16 +377,46 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 
   if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
     if (props && props->peer_events_.get() == handler) {
+      if (props->connection_status_ == MiniRtcConnectionConnected)
+        props->media_binding_ = ++GuiRuntime::RemoteSession::next_media_binding_;
+      runtime->StopSessionMicrophone(*props, false);
+      props->host_true_color_ready_ = false;
+      props->supports_microphone_playback_ = false;
+      props->host_microphone_allowed_ = false;
       props->supports_settings_sync_ = false;
       std::lock_guard lock(props->settings_sync_mutex_);
       props->settings_sync_.Cancel();
     } else if (!props) {
+      runtime->WithdrawMicrophonePlayback(remote_id, handler);
       runtime->WithdrawSettingsSync(remote_id, handler);
     }
   }
+  uint64_t controller_instance = 0;
   if (!props) {
     if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-      if (!runtime->BeginControllerTrust(remote_id, handler)) return;
+      if (!handler->DataAllowed()) return;
+      if (!handler->IsDirect()) {
+#ifdef _WIN32
+        if (runtime->managed_host_frontend_) {
+          std::lock_guard lock(runtime->local_host_state_mutex_);
+          const auto mirror = runtime->mirrored_controllers_.find(remote_id);
+          if (mirror != runtime->mirrored_controllers_.end() &&
+              runtime->local_host_status_.values.value("disconnect_by_instance", false))
+            controller_instance = mirror->second;
+        } else
+#endif
+        {
+          std::shared_lock lock(runtime->remote_sessions_mutex_);
+          if (runtime->peer_events_.get() == handler)
+            controller_instance = MiniRtcGetConnectedPeerInstance(runtime->peer_, remote_id.c_str());
+        }
+      }
+      if (!runtime->BeginControllerTrust(remote_id, handler, controller_instance)) return;
+      if (!handler->IsDirect() && controller_instance) {
+        std::shared_lock lock(runtime->remote_sessions_mutex_);
+        if (runtime->peer_events_.get() == handler && runtime->peer_)
+          MiniRtcAdmitPeerInstance(runtime->peer_, remote_id.c_str(), controller_instance);
+      }
       runtime->BeginDisplayResolutionStartup(remote_id, handler);
     } else {
       runtime->ForgetControllerTrust(remote_id, handler);
@@ -393,7 +437,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         if (info.contains("epoch")) info.clear();
       } else if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
         auto& info = runtime->local_controller_info_[remote_id];
-        if (!info.contains("epoch")) info["epoch"] = ++runtime->next_controller_epoch_;
+        if (controller_instance) info["epoch"] = controller_instance;
       } else if (disconnected) {
         runtime->local_controller_info_.erase(remote_id);
       }
@@ -498,11 +542,14 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // re-armed on the next capable advertisement exactly like the video
         // frame-rate preference. Only the capability clears here.
         props->host_mute_supported_ = false;
+        props->host_output_mute_ = HostMuteState::unknown;
         props->preview_needs_sync_ = true;
         props->preview_ack_ = 0;
         props->preview_accepted_ = false;
         props->audio_allowed_ = false;
         props->clipboard_allowed_ = false;
+        props->clipboard_requested_ = false;
+        ++props->input_generation_;
         runtime->ResetRemoteServiceStatus(*props);
         {
           std::lock_guard lock(props->video_settings_mutex_);
@@ -591,15 +638,26 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       runtime->HandleServerControllerDisconnected(remote_id, "connection_closed");
       return;
     }
+    if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+      bool replaced;
+      {
+        std::unique_lock lock(runtime->connection_status_mutex_);
+        replaced = runtime->incoming_sessions_.RetireReplaced(remote_id, controller_instance);
+      }
+      if (replaced) runtime->transfers_.RevokeHosted(remote_id);
+    }
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        runtime->incoming_sessions_.Connected(remote_id, controller_instance);
         runtime->preview_subscriptions_.Remove(remote_id);
         // Local privacy requires explicit desktop capability. Host info may
         // arrive before Connected; consume that saved capability here.
         const bool automatic_enable = runtime->privacy_sessions_.Connected(
             remote_id, runtime->config_center_->IsEnablePrivacyScreen());
         runtime->ApplyPrivacyAdmission(automatic_enable);
+      } else {
+        runtime->incoming_sessions_.Remove(remote_id);
       }
       runtime->connection_status_[remote_id] = status;
       runtime->incoming_controllers_changed_ = true;
@@ -673,6 +731,8 @@ void PeerEventHandler::OnNetStatusReport(
     }
     if (net_traffic_stats)
       runtime->NoteControllerSrtp(remote_id, net_traffic_stats->srtp_active);
+    if (net_traffic_stats && runtime->ControllerEvents(remote_id).get() == handler)
+      runtime->NoteMicrophoneRoute(remote_id, handler, net_traffic_stats->audio_data_srtp_active);
     if (net_traffic_stats && report_codecs) {
       RemoteAction action{};
       action.type = ControlType::video_codec_status;
@@ -699,6 +759,8 @@ void PeerEventHandler::OnNetStatusReport(
   // only display client side net status if connected to itself
   if (!(runtime->peer_reserved_ && !strstr(client_id, "C-"))) {
     props->net_traffic_stats_.Store(*net_traffic_stats);
+    if (!net_traffic_stats->audio_data_srtp_active)
+      runtime->StopSessionMicrophone(*props, false, "encryption_required");
     // Bind the live D8 HUD media-timing fields: the transport now carries the
     // video/audio playout (jitter buffer) target delays, so surface them in
     // the stream stats overlay. Negative means unavailable/disabled, which the
@@ -754,6 +816,12 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.display_resolutions = QueryHostDisplayResolutions();
   const bool owns_capture = !managed_host_frontend_ || direct_controller;
   if (!owns_capture) OmitDisplaySourceCapabilities(action.display_resolutions);
+  action.i.supports_session_virtual_display = owns_capture && !unattended_host_ && devices_.SessionVirtualSupported();
+  action.i.supports_display_mode_restore = owns_capture && !unattended_host_ && !action.display_resolutions.empty();
+  action.i.supports_microphone_playback = owns_capture && MicrophonePlaybackSupported();
+  action.i.microphone_playback_allowed = action.i.supports_microphone_playback &&
+      microphone_playback_allowed_.load();
+  action.i.true_color_444_ready = owns_capture && HostTrueColorReady();
   action.preferred_display_resolutions = preferences;
   action.i.supports_video_settings = true;
   action.i.supports_video_codec_status = true;
@@ -812,6 +880,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // capability statement about this host, not about session features, so it
   // deliberately does not follow UserSessionFeaturesAvailable.
   action.i.supports_host_mute = HostAudioMute::Supported();
+  action.i.accepts_host_mute_status = advertise_trust;
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}]", i + 1, action.i.display_list[i]);
   auto message = action.to_json();

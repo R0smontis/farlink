@@ -246,7 +246,7 @@ API_AVAILABLE(macos(14.0))
                 configuration:(SCStreamConfiguration*)configuration error:(NSError*)error;
 @end
 
-class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
+class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCapture {
  public:
   explicit ScreenCapturerSckImpl();
 
@@ -266,6 +266,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
   int SwitchTo(int monitor_index) override;
   int SwitchToKeyed(int monitor_index, const std::string& key) override;
   int SwitchToImpl(int monitor_index, const std::string* expected);
+  bool BindSessionDisplay(uint32_t id, std::string& key) override;
+  bool UnbindSessionDisplay(uint32_t id) override;
 
   int Destroy() override;
 
@@ -284,6 +286,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public ScreenCapturer {
  private:
   std::vector<DisplayInfo> display_info_list_;
   std::map<int, CGDirectDisplayID> display_id_map_;
+  int session_display_slot_ = -1;
   int fps_ = 60;
   bool show_cursor_ = false;
   bool capture_requested_ = false;
@@ -511,6 +514,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   fps_ = fps > 0 ? fps : 60;
   display_info_list_.clear();
   display_id_map_.clear();
+  session_display_slot_ = -1;
   native_output_logged_ = false;
 
   if (@available(macOS 10.15, *)) {
@@ -656,6 +660,58 @@ bool ScreenCapturerSckImpl::CaptureCursorEmbedded() {
   std::lock_guard<std::mutex> lock(lock_);
   return capture_requested_ && applied_configuration_ != nil &&
          applied_configuration_.showsCursor;
+}
+
+bool ScreenCapturerSckImpl::BindSessionDisplay(uint32_t id, std::string& key) {
+  std::lock_guard lock(lock_);
+  if (!capture_requested_ || !id || !CGDisplayIsActive(id) || !CGDisplayIsOnline(id) ||
+      CGDisplayIsInMirrorSet(id) || CGDisplayIsMain(id) ||
+      CGDisplayVendorNumber(id) != mac_virtual_display_policy::kFarlinkVendorID ||
+      CGDisplayModelNumber(id) != mac_virtual_display_policy::kFarlinkProductID) return false;
+  const auto bounds = CGDisplayBounds(id);
+  if (CGRectIsEmpty(bounds)) return false;
+  DisplayInfo info(reinterpret_cast<void*>(uintptr_t(id)), GetDisplayName(id), false,
+      int(CGRectGetMinX(bounds)), int(CGRectGetMinY(bounds)),
+      int(CGRectGetMaxX(bounds)), int(CGRectGetMaxY(bounds)));
+  CGDirectDisplayID resolved = 0;
+  if (!ResolveMacResolutionDisplay(info, resolved, key) || id != resolved) return false;
+  auto mode = CGDisplayCopyDisplayMode(id);
+  const auto size = MacDisplayResolution(mode);
+  if (mode) CGDisplayModeRelease(mode);
+  if (!ValidDisplayResolution(size)) return false;
+  if (session_display_slot_ >= 0)
+    return display_id_map_.at(session_display_slot_) == id;
+  if (display_info_list_.size() >= kMaxResolutionDisplays ||
+      std::any_of(display_id_map_.begin(), display_id_map_.end(),
+                  [id](const auto& e) { return e.second == id; })) return false;
+  session_display_slot_ = int(display_info_list_.size());
+  display_id_map_.emplace(session_display_slot_, id);
+  display_info_list_.push_back(std::move(info));
+  cached_content_ = nil;
+  return true;
+}
+
+bool ScreenCapturerSckImpl::UnbindSessionDisplay(uint32_t id) {
+  bool reset = false, reconfigure = false;
+  {
+    std::lock_guard lock(lock_);
+    if (session_display_slot_ < 0 || display_id_map_.at(session_display_slot_) != id) return false;
+    reset = current_monitor_index_ == session_display_slot_;
+    display_id_map_.erase(session_display_slot_);
+    display_info_list_.pop_back();
+    session_display_slot_ = -1;
+    cached_content_ = nil;
+    if (reset) {
+      selected_key_.clear();
+      current_monitor_index_ = initial_monitor_index_;
+      current_display_ = display_id_map_.at(initial_monitor_index_);
+      current_stream_id_ = MakeDisplayStreamId(initial_monitor_index_);
+      if (!stream_) active_stream_id_ = current_stream_id_;
+      reconfigure = capture_requested_;
+    }
+  }
+  if (reconfigure) StartOrReconfigureCapturer();
+  return reset;
 }
 
 int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
@@ -1520,6 +1576,6 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
 
 @end
 
-std::unique_ptr<ScreenCapturer> ScreenCapturerSck::CreateScreenCapturerSck() {
+std::unique_ptr<MacSessionCapture> ScreenCapturerSck::CreateScreenCapturerSck() {
   return std::make_unique<ScreenCapturerSckImpl>();
 }

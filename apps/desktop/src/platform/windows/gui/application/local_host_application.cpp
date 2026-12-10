@@ -15,9 +15,6 @@
 namespace crossdesk {
 namespace {
 using Json = nlohmann::json;
-Json DeviceInfo(const TrustedDevices::Device& device) {
-  return {{"key", device.public_key}, {"name", device.name}, {"device", device.device_id}};
-}
 TrustedDevices::Device ReadDevice(const Json& message) {
   return {message.at("key").get<std::string>(), message.at("name").get<std::string>(),
           message.at("device").get<std::string>()};
@@ -78,6 +75,8 @@ void GuiApplication::TickLocalHost() {
         if (op == "attached" || op == "hello" || op == "detached") {
           local_gui_ready_ = op != "detached";
           local_gui_settings_sync_ = op == "hello" && message.value("settings_sync", false);
+          local_gui_file_transfer_ = op == "hello" &&
+              message.value("host_file_transfer_allowed", false);
           if (op == "detached") {
             SharedDxgiCursorState().SetExternalCursorHidden(false);
             devices_.SetNativeCursorPolicy(true, true);
@@ -93,6 +92,11 @@ void GuiApplication::TickLocalHost() {
           continue;
         }
         if (!local_gui_ready_) continue;
+        if (op == "file_policy") {
+          const auto& allowed = message.at("allowed");
+          if (allowed.is_boolean()) local_gui_file_transfer_ = allowed.get<bool>();
+          continue;
+        }
         if (op == "settings_sync_result") {
           HandleSettingsSyncRelay(message);
           continue;
@@ -107,7 +111,7 @@ void GuiApplication::TickLocalHost() {
           }
           continue;
         }
-        if (op == "data" || op == "audio" || op == "disconnect") {
+        if (op == "data" || op == "audio" || op == "disconnect" || op == "disconnect_bound") {
           const auto id = message.at("id").get<std::string>();
           if (!IsAuthorizedController(id)) continue;
           {
@@ -115,6 +119,10 @@ void GuiApplication::TickLocalHost() {
             const auto found = local_controller_info_.find(id);
             if (found == local_controller_info_.end() || !found->second.contains("epoch") ||
                 message.at("epoch") != found->second.at("epoch")) continue;
+          }
+          if (op == "disconnect_bound") {
+            MiniRtcDisconnectPeerInstance(peer_, id.c_str(), message.at("epoch").get<uint64_t>());
+            continue;
           }
           if (op == "disconnect") { CloseServerController(id); continue; }
           const auto& bytes = message.at("bytes").get_binary();
@@ -134,6 +142,8 @@ void GuiApplication::TickLocalHost() {
                      stream == clipboard_label_ || stream == web_clipboard::kStream ||
                      stream == kClipboardFilesStream ||
                      stream == control_data_label_) {
+            if (!local_gui_file_transfer_.load() && IsUserSessionFileFrame(
+                  stream, reinterpret_cast<const char*>(bytes.data()), bytes.size())) continue;
             SendControllerData(id, reinterpret_cast<const char*>(bytes.data()), bytes.size(), stream.c_str());
           }
         } else if (op == "signal") {
@@ -161,7 +171,7 @@ void GuiApplication::TickLocalHost() {
                                            host_cursor_preference_);
             ok = PublishSharedIdentity(true);
             ApplySettingsFromConfig(reconnect);
-            TickControllerTrust();
+            PublishLocalHostStatus();
           }
           if (!local_host_->Send({{"op", "config_result"}, {"ok", ok},
                                   {"request", message.at("request")}})) {
@@ -212,13 +222,16 @@ void GuiApplication::TickLocalHost() {
         local_config_sent_ = false;
         local_cursor_hidden_sent_.reset();
         local_cursor_request_sent_.reset();
+        local_file_transfer_sent_.reset();
         local_cursor_policy_ready_ = false;
+        mirrored_assistance_.store(std::nullopt);
         std::lock_guard lock(local_host_state_mutex_);
         mirrored_drag_display_ = -1;
       }
       if (op == "attached") {
         local_host_->Send({{"op", "hello"},
             {"settings_sync", true},
+            {"host_file_transfer_allowed", config_center_->HostFileTransferAllowed()},
             {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
             {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
       } else if (op == "detached") {
@@ -238,6 +251,9 @@ void GuiApplication::TickLocalHost() {
         // settings request is pending. Detach/attach clears this snapshot.
         local_host_status_.Merge(message);
         const auto& status = local_host_status_.values;
+        const auto assistance = status.find("allow_remote_assist");
+        mirrored_assistance_.store(assistance != status.end() && assistance->is_boolean()
+            ? std::optional(assistance->get<bool>()) : std::nullopt);
         if (message.contains("drag_display")) {
           const auto layout = message.at("drag_display").get<std::array<int, 5>>();
           std::lock_guard lock(local_host_state_mutex_);
@@ -314,9 +330,13 @@ void GuiApplication::TickLocalHost() {
         }
         if (trusted_devices_ && local_host_status_.trusted_dirty) {
           std::vector<TrustedDevices::Device> current;
-          for (const auto& item : status.at("trusted")) current.push_back(ReadDevice(item));
+          for (const auto& item : status.at("trusted")) {
+            if (auto device = trusted_devices_->ReadHostTrustEntry(item))
+              current.push_back(std::move(*device));
+          }
           trusted_devices_->Replace(current);
           local_host_status_.trusted_dirty = false;
+          NoteTrustedDevicesChanged();
         }
         if (IsCurrentSessionUserDesktopActive()) {
           privacy_.CaptureChanged(status.at("capture"));
@@ -356,6 +376,10 @@ void GuiApplication::TickLocalHost() {
   if (managed_host_frontend_ && !pending_local_config_.is_null() && !local_config_sent_)
     local_config_sent_ = local_host_->Send(pending_local_config_);
   if (managed_host_frontend_) {
+    const bool file_transfer_allowed = config_center_->HostFileTransferAllowed();
+    if (local_file_transfer_sent_ != file_transfer_allowed &&
+        local_host_->Send({{"op", "file_policy"}, {"allowed", file_transfer_allowed}}))
+      local_file_transfer_sent_ = file_transfer_allowed;
     // Report only the GUI's own helper and privacy intent. Echoing a borrowed
     // host owner back as GUI-owned would create a feedback loop on release.
     const bool hidden = SharedDxgiCursorState().LocalPrivacyCursorHidden();

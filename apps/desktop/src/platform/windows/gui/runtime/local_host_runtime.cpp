@@ -21,6 +21,20 @@ bool GuiRuntime::SendLocalHostCommand(Json message) {
   return local_host_ && local_host_->Send(message);
 }
 
+bool GuiRuntime::IsUserSessionFileFrame(std::string_view stream,
+                                       const char* data, size_t size) const {
+  if (stream == file_label_ || stream == file_feedback_label_ ||
+      stream == kClipboardFilesStream) return true;
+  if ((stream != control_data_label_ && stream != kWebControlStream) || size > 65536)
+    return false;
+  const std::string_view bytes(data, size);
+  if (bytes.find("file_browser") == std::string_view::npos &&
+      bytes.find("shell_drag") == std::string_view::npos) return false;
+  const auto frame = Json::parse(bytes, nullptr, false);
+  const auto type = frame.is_object() ? frame.value("type", Json{}) : Json{};
+  return type == "file_browser" || type == "shell_drag";
+}
+
 bool GuiRuntime::ForwardUserSessionData(const std::string& id,
                                         const std::string& stream,
                                         const char* data, size_t size,
@@ -41,6 +55,9 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
   const bool preview = type == "deskhub_preview";
   const bool user_control = type == "file_browser" || type == "shell_drag" ||
       type == static_cast<int>(ControlType::privacy_command);
+  if (!local_gui_file_transfer_.load() &&
+      (stream == file_label_ || stream == file_feedback_label_ ||
+       stream == kClipboardFilesStream || type == "file_browser" || type == "shell_drag")) return true;
   const bool audio = type == static_cast<int>(ControlType::audio_capture);
   uint64_t epoch = 0;
   {
@@ -101,6 +118,8 @@ void GuiRuntime::PublishLocalHostStatus() {
     password_pending = password_change_pending_ || credential_recovery_in_progress_;
   }
   Json status{{"op", "status"}, {"online", signal_connected_.load()},
+              {"disconnect_by_instance", true},
+              {"allow_remote_assist", IncomingAssistanceAllowed()},
               {"identity", settings_.ActiveIdentity()},
               {"self_hosted", config_center_->IsSelfHosted()},
               {"controllers", std::move(controllers)},
@@ -121,8 +140,12 @@ void GuiRuntime::PublishLocalHostStatus() {
     status["config"] = config_center_->ExportSharedHostConfig();
     auto& trusted = status["trusted"] = Json::array();
     if (trusted_devices_) {
-      for (const auto& device : trusted_devices_->List())
-        trusted.push_back(DeviceInfo(device));
+      for (const auto& device : trusted_devices_->List()) {
+        if (device.source != TrustedDevices::Source::Manual) continue;
+        auto entry = DeviceInfo(device);
+        entry["source"] = "manual";
+        trusted.push_back(std::move(entry));
+      }
     }
   }
   for (const char* field : {"config", "trusted", "controllers", "drag_display"}) {

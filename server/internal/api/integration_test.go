@@ -370,20 +370,6 @@ func TestAccountInviteTOTPAutoMeshAndRealTimeRevocation(t *testing.T) {
 	wsB := env.dialWS()
 	devBID, _, _ := deviceKeyLogin(t, wsB, "", pubB, privB)
 
-	makeBind := func(username, devID, pubHex string, priv ed25519.PrivateKey, hostName, platform string) map[string]any {
-		ts := time.Now().Unix()
-		transcript, _ := auth.AccountBindTranscript(strings.ToLower(username), devID, pubHex, ts)
-		sig := hex.EncodeToString(ed25519.Sign(priv, transcript))
-		return map[string]any{
-			"device_id":  devID,
-			"public_key": pubHex,
-			"host_name":  hostName,
-			"platform":   platform,
-			"timestamp":  ts,
-			"signature":  sig,
-		}
-	}
-
 	// 4. Device A logs in with Ed25519 binding signature
 	code, loginA := env.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
 		"username": "alice",
@@ -465,6 +451,10 @@ func TestAccountInviteTOTPAutoMeshAndRealTimeRevocation(t *testing.T) {
 	if code != http.StatusOK || len(meshCheck["peers"].([]any)) != 0 {
 		t.Fatalf("expected empty trust-mesh for B after A disabled auto_trust, got %d %v", code, meshCheck)
 	}
+	code, _ = env.httpJSON("PUT", "/api/v1/devices/"+devAID, tokenB, map[string]any{"auto_trust_enabled": true})
+	if code != http.StatusForbidden {
+		t.Fatalf("another device could change the local opt-out, HTTP %d", code)
+	}
 
 	// 7. Device A revokes Device B -> BOTH wsA and wsB receive account_device_revoked AND tokenB becomes 401!
 	code, _ = env.httpJSON("DELETE", "/api/v1/devices/"+devBID, tokenA, nil)
@@ -482,6 +472,10 @@ func TestAccountInviteTOTPAutoMeshAndRealTimeRevocation(t *testing.T) {
 	code, _ = env.httpJSON("GET", "/api/v1/devices", tokenB, nil)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("revoked device B access token should be 401, got %d", code)
+	}
+	code, _ = env.httpJSON("POST", "/api/v1/auth/refresh", "", map[string]any{"refresh_token": loginB["refresh_token"]})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("refresh after device revocation returned %d", code)
 	}
 
 	// 8. Refresh token rotation: succeeds once, replaying old refresh token fails
@@ -507,6 +501,75 @@ func TestAccountInviteTOTPAutoMeshAndRealTimeRevocation(t *testing.T) {
 	code, listGrp := env.httpJSON("GET", "/api/v1/groups", newTokenA, nil)
 	if code != http.StatusOK || len(listGrp["groups"].([]any)) != 1 {
 		t.Fatalf("list groups failed: %d %v", code, listGrp)
+	}
+}
+
+func makeBind(username, id, publicKey string, key ed25519.PrivateKey, host, platform string) map[string]any {
+	ts := time.Now().Unix()
+	transcript, _ := auth.AccountBindTranscript(strings.ToLower(username), id, publicKey, ts)
+	return map[string]any{
+		"device_id": id, "public_key": publicKey, "host_name": host, "platform": platform,
+		"timestamp": ts, "signature": hex.EncodeToString(ed25519.Sign(key, transcript)),
+		"auto_trust_enabled": true,
+	}
+}
+
+func TestRebindingDeviceWithdrawsOldAccountTrust(t *testing.T) {
+	env := newTestEnv(t)
+	const password = "TestPassword123!"
+	for _, name := range []string{"previous", "current"} {
+		if _, err := env.store.CreateUser(name, password, false, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	login := func(account, id, publicKey string, key ed25519.PrivateKey, optIn bool) map[string]any {
+		device := makeBind(account, id, publicKey, key, "Test device", "macos")
+		if !optIn {
+			delete(device, "auto_trust_enabled")
+		}
+		code, result := env.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
+			"username": account, "password": password, "device": device,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("login returned %d", code)
+		}
+		return result
+	}
+	observerKey, observerPrivate := genEd25519(t)
+	observer := env.dialWS()
+	observerID, _, _ := deviceKeyLogin(t, observer, "", observerKey, observerPrivate)
+	observerSession := login("previous", observerID, observerKey, observerPrivate, true)
+	deviceKey, devicePrivate := genEd25519(t)
+	deviceID, _, _ := deviceKeyLogin(t, env.dialWS(), "", deviceKey, devicePrivate)
+	status, _ := env.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
+		"username": "previous", "password": password,
+		"device": makeBind("previous", observerID, deviceKey, devicePrivate, "Test device", "macos"),
+	})
+	if status != http.StatusUnauthorized {
+		t.Fatalf("device ID and registered key mismatch returned %d", status)
+	}
+	oldSession := login("previous", deviceID, deviceKey, devicePrivate, true)
+	if event := readJSON(t, observer); event["type"] != "account_device_joined" {
+		t.Fatal("previous account did not see its enrolled device")
+	}
+	currentSession := login("current", deviceID, deviceKey, devicePrivate, false)
+	if currentSession["device"].(map[string]any)["auto_trust_enabled"] != false {
+		t.Fatal("missing local opt-in granted trust in the new account")
+	}
+	if event := readJSON(t, observer); event["type"] != "account_device_revoked" || event["public_key"] != deviceKey {
+		t.Fatal("previous account missed the withdrawal of the rebound key")
+	}
+	code, response := env.httpJSON("GET", "/api/v1/devices/trust-mesh", observerSession["access_token"].(string), nil)
+	if code != http.StatusOK || len(response["peers"].([]any)) != 0 {
+		t.Fatal("previous account still trusts the rebound device")
+	}
+	code, _ = env.httpJSON("GET", "/api/v1/devices", oldSession["access_token"].(string), nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("old binding still authorized access, HTTP %d", code)
+	}
+	code, _ = env.httpJSON("POST", "/api/v1/auth/refresh", "", map[string]any{"refresh_token": oldSession["refresh_token"]})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("old binding still authorized refresh, HTTP %d", code)
 	}
 }
 
@@ -552,21 +615,10 @@ func TestIceConfigEmptyServersArrayAndControllerPeerIsolation(t *testing.T) {
 	idB, _, _ := deviceKeyLogin(t, wsB, "", pubB, privB)
 
 	bind := func(id, pub string, priv ed25519.PrivateKey) string {
-		ts := time.Now().Unix()
-		transcript, _ := auth.AccountBindTranscript("iso_user", id, pub, ts)
-		sig := hex.EncodeToString(ed25519.Sign(priv, transcript))
 		c, resp := env.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
 			"username": "iso_user",
 			"password": "StrongPass123!",
-			"device": map[string]any{
-				"device_id":          id,
-				"public_key":         pub,
-				"host_name":          "host-" + id,
-				"platform":           "macos",
-				"timestamp":          ts,
-				"signature":          sig,
-				"auto_trust_enabled": true,
-			},
+			"device":   makeBind("iso_user", id, pub, priv, "host-"+id, "macos"),
 		})
 		if c != http.StatusOK {
 			t.Fatalf("login %s failed: %d %v", id, c, resp)

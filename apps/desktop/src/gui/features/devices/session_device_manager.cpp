@@ -93,6 +93,7 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
                 SpeakerCapturerFactory().Create());
           },
           [this](unsigned char *data, size_t size, const char *) {
+            if (owner_.SuppressSystemAudioForVoice()) return;
             MiniRtcAudioFrame frame{};
             frame.data = reinterpret_cast<const char *>(data);
             frame.size = size;
@@ -392,6 +393,14 @@ int SessionDeviceManager::InitializeScreenCapturer() {
     LOG_INFO("Init screen capturer success");
     auto latest_display_info = screen_capturer_->GetDisplayInfoList();
     registered_display_stream_count_ = latest_display_info.size();
+#ifdef __APPLE__
+    if (dynamic_cast<ScreenCapturerSck*>(screen_capturer_) && ScreenCapturerSck::SessionVirtualSupported() &&
+        !latest_display_info.empty() && latest_display_info.size() < kMaxResolutionDisplays &&
+        latest_display_info.front().handle && latest_display_info.front().width > 0) {
+      ++registered_display_stream_count_;
+      session_virtual_slot_reserved_ = true;
+    }
+#endif
     if (!latest_display_info.empty()) {
       SetDisplayInfoList(std::move(latest_display_info));
     }
@@ -425,6 +434,10 @@ void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
   if (screen_capturer_) screen_capturer_->SetTrueColorEnabled(enabled);
 }
 
+void SessionDeviceManager::ApplyCaptureSleepPreference(bool enabled) {
+  screen_sharing_power_.SetSharing(enabled && owner_.screen_capturer_is_started_);
+}
+
 int SessionDeviceManager::StartScreenCapturer() {
 #ifdef __APPLE__
   if (!owner_.EnsureMacScreenRecordingPermission()) {
@@ -444,7 +457,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   cursor_capture_dirty_.store(false, std::memory_order_relaxed);
   const bool show_cursor = ShouldCaptureCursor();
   LOG_INFO("Start screen capturer, show cursor: {}", show_cursor);
-  screen_sharing_power_.SetSharing(true);
+  screen_sharing_power_.SetSharing(owner_.config_center_->GetFrontendPreferences().capture_prevent_sleep);
   // Start may reuse the initialized backend after a disconnected interval.
   // Begin a new measurement window before it can deliver its first callback.
   if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
@@ -1224,6 +1237,35 @@ bool SessionDeviceManager::SendMouseCommand(const RemoteAction &action,
   return false;
 }
 
+size_t SessionDeviceManager::HostVideoStreamCount() const {
+  std::lock_guard lock(display_info_mutex_);
+  return std::max(registered_display_stream_count_, display_info_list_.size());
+}
+
+#ifdef __APPLE__
+uint32_t SessionDeviceManager::CreateSessionVirtualDisplay() {
+  auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_);
+  return mac && SessionVirtualSupported() && owner_.screen_capturer_is_started_
+      ? mac->CreateSessionVirtualDisplay() : 0;
+}
+
+bool SessionDeviceManager::BindSessionVirtualDisplay(uint32_t id, std::string& key) {
+  auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_);
+  if (!mac || !mac->BindSessionVirtualDisplay(id, key)) return false;
+  return SyncDisplayInfo();
+}
+
+void SessionDeviceManager::ReleaseSessionVirtualDisplay(uint32_t id) {
+  auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_);
+  if (!mac) return;
+  if (mac->ReleaseSessionVirtualDisplay(id)) {
+    owner_.selected_display_ = 0;
+    ReleaseRemoteMouseButtons();
+  }
+  SyncDisplayInfo();
+}
+#endif
+
 int SessionDeviceManager::SwitchDisplay(int display_id, const std::string* expected) {
   if (!screen_capturer_) return -1;
   const int ret = expected ? screen_capturer_->SwitchToKeyed(display_id, *expected)
@@ -1272,6 +1314,7 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
+  session_virtual_slot_reserved_ = false;
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);
   speaker_capture_.Shutdown();

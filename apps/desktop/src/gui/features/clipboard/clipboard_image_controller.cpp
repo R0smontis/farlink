@@ -44,7 +44,7 @@ bool ClipboardController::ImageSessionActive(
         viewer->peer_events_ != events ||
         !viewer->clipboard_image_supported_.load(std::memory_order_acquire))
       return false;
-  } else if (!owner_.IsAuthorizedController(remote_id) ||
+  } else if (!owner_.HostClipboardGrant(remote_id) || !owner_.IsAuthorizedController(remote_id) ||
              owner_.ControllerEvents(remote_id) != events) {
     return false;
   }
@@ -106,12 +106,24 @@ void ClipboardController::ReceiveImageFrame(const char* data, size_t size,
   // assemble an image payload inside this process. The session itself is
   // preserved in image_sessions_ so regaining clipboard access does not
   // require a fresh capability negotiation; only the inbound frames drop.
+  uint64_t generation;
   if (session->controlling) {
     const auto viewer = session->viewer.lock();
     if (!viewer || !viewer->clipboard_allowed_.load()) return;
+    generation = viewer->input_generation_.load();
+  } else {
+    generation = owner_.HostClipboardGrant(remote_id);
+    if (!generation) return;
   }
-  const auto result =
-      session->assembler.Receive(std::string_view(data, size));
+  clipboard_image::Assembler::Result result;
+  {
+    std::lock_guard lock(session->assembly_mutex);
+    if (session->generation != generation) {
+      session->assembler = {};
+      session->generation = generation;
+    }
+    result = session->assembler.Receive(std::string_view(data, size));
+  }
   if (!result.transfer_id || result.png.empty()) return;
 
   // Only the newest clipboard value matters. A completed image supersedes any
@@ -124,8 +136,7 @@ void ClipboardController::ReceiveImageFrame(const char* data, size_t size,
     pending_image_session_ = session->viewer;
     // Snapshot the input generation alongside the session so ApplyPendingImage
     // can reject stale payloads exactly like ApplyPendingWrite does for text.
-    const auto viewer = session->viewer.lock();
-    pending_image_generation_ = viewer ? viewer->input_generation_.load() : 0;
+    pending_image_generation_ = generation;
   }
   SDL_Event event{};
   event.type = event_type_;
@@ -166,7 +177,7 @@ void ClipboardController::ApplyPendingImage() {
           props->input_generation_.load() != generation) {
         return;
       }
-    } else if (!owner_.IsAuthorizedController(source_id)) {
+    } else if (owner_.HostClipboardGrant(source_id) != generation || !owner_.IsAuthorizedController(source_id)) {
       return;
     }
   }

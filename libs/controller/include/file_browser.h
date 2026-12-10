@@ -33,7 +33,9 @@ class FileBrowser {
   using Reserve = std::function<bool(const std::string&, uint32_t, const std::filesystem::path&)>;
   using Cancel = std::function<bool(const std::string&, uint32_t)>;
   struct Event { uint32_t id; Json result; };
-  FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel = {});
+  using Allow = std::function<bool(const std::string&)>;
+  FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel = {},
+              Allow allow = {});
   ~FileBrowser();
   uint32_t List(const std::string& peer, const std::string& path, bool local);
   void CancelList(const std::string& peer, uint32_t id);
@@ -43,6 +45,8 @@ class FileBrowser {
   void Handle(const std::string& peer, Json message);
   void Disconnect(const std::string& peer);
   uint64_t Generation(const std::string& peer);
+  // Valid only inside a callback invoked by this browser's worker.
+  uint64_t WorkerGeneration() const { return active_generation_; }
   std::vector<Event> TakeEvents(const std::string& peer);
   void Stop();
   static Json Directory(const std::string& path, const std::function<bool()>& cancelled = {});
@@ -97,6 +101,7 @@ class FileBrowser {
   Enqueue enqueue_;
   Reserve reserve_;
   Cancel cancel_;
+  Allow allow_;
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;

@@ -266,12 +266,15 @@ int main() {
     Session s;
     s.accept_runtime.verified_keys[s.conn] = "trusted/pinned-key";
     MutableLaunchOptions().port_forward_reverse_rules.push_back({0, echo.port});
-    // Simulate proof completion: the runtime calls ApplyVerifiedReverseBinding.
-    s.accept.ApplyVerifiedReverseBinding(s.conn);
+    s.accept.RefreshVerifiedReverseBinding(s.conn);
     s.RunFor(150ms);
     const auto snap = s.accept.Snapshot(s.conn);
     Expect(snap.active && !snap.engine.rules.empty(),
            "R3: verified trusted key binds reverse rules without explicit approval");
+    s.accept_runtime.verified_keys.erase(s.conn);
+    s.accept.RefreshVerifiedReverseBinding(s.conn);
+    Expect(s.accept.Snapshot(s.conn).engine.rules.empty(),
+           "R3: losing only the key grant closes its listener on a still-authorized transport");
     MutableLaunchOptions() = LaunchOptions{};
     echo.Stop();
   }
@@ -284,7 +287,7 @@ int main() {
     Session s;
     s.accept_runtime.verified_keys[s.conn] = "trusted/pinned-key";
     MutableLaunchOptions().port_forward_reverse_rules.push_back({0, echo.port});
-    s.accept.ApplyVerifiedReverseBinding(s.conn);
+    s.accept.RefreshVerifiedReverseBinding(s.conn);
     s.RunFor(150ms);
     const auto snap = s.accept.Snapshot(s.conn);
     Expect(!snap.engine.rules.empty(), "R4: reverse rule active before revocation");
@@ -353,7 +356,7 @@ int main() {
     Session s;
     s.accept_runtime.verified_keys[s.conn] = "trusted/pinned-key";
     MutableLaunchOptions().port_forward_reverse_rules.push_back({0, echo.port});
-    s.accept.ApplyVerifiedReverseBinding(s.conn);
+    s.accept.RefreshVerifiedReverseBinding(s.conn);
     s.RunFor(150ms);
     const auto snap = s.accept.Snapshot(s.conn);
     Expect(!snap.engine.rules.empty(), "R5: reverse rule active");

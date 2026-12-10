@@ -7,6 +7,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import 'home_devices_provider.dart';
+import 'host_file_drop_prompt.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
@@ -510,7 +511,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
               onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
               onOpenAccessibility: () => ctrl.openPermissionSettings(1),
             ),
-            Expanded(child: body),
+            Expanded(child: HostFileDropPrompt(child: body)),
           ],
         ),
       ),

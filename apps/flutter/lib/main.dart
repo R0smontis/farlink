@@ -9,9 +9,11 @@ import 'package:window_manager/window_manager.dart';
 import 'core/farlink_controller.dart';
 import 'core/farlink_models.dart';
 import 'theme/farlink_theme.dart';
+import 'ui/app_lock_host.dart';
 import 'ui/dialogs/file_transfer_dialog.dart';
 import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
+import 'ui/split_home/incoming_confirmation_prompt.dart';
 import 'ui/split_home/split_home_shell.dart';
 
 Future<void> main() async {
@@ -46,12 +48,10 @@ class FarlinkApp extends ConsumerWidget {
     final accentColor = ref.watch(
       farlinkControllerProvider.select((s) => s.accentColor),
     );
-    final platformBrightness =
-        WidgetsBinding.instance.platformDispatcher.platformBrightness;
     final resolvedBrightness = switch (themeMode) {
       FarlinkThemeMode.light => Brightness.light,
       FarlinkThemeMode.dark => Brightness.dark,
-      FarlinkThemeMode.system => platformBrightness,
+      FarlinkThemeMode.system => MediaQuery.platformBrightnessOf(context),
     };
 
     return ShadApp(
@@ -61,7 +61,7 @@ class FarlinkApp extends ConsumerWidget {
       builder: (_, child) => FarlinkThemeScope(
         tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
         accent: accentColor,
-        child: child ?? const SizedBox.shrink(),
+        child: AppLockHost(child: child ?? const SizedBox.shrink()),
       ),
       home: const _FarlinkRootHost(),
     );
@@ -167,8 +167,10 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
       });
     }
 
-    return hasSession
-        ? const ControlDeviceView()
-        : const SafeArea(child: SplitHomeShell());
+    return IncomingConfirmationPrompt(
+      child: hasSession
+          ? const ControlDeviceView()
+          : const SafeArea(child: SplitHomeShell()),
+    );
   }
 }

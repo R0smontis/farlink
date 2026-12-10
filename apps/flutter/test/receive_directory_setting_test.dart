@@ -26,6 +26,21 @@ class _CoreFixture extends FarlinkController {
   final writes = <String>[];
   int? reply = 0;
   bool applyWrite = true;
+  final hostFileWrites = <bool>[];
+
+  void publishHostFileTransfer(Object? allowed, {String platform = 'windows'}) {
+    state = state.copyWith(snapshot: _snapshot({
+      'platform': platform,
+      'host_file_transfer_allowed': allowed,
+    }));
+  }
+
+  @override
+  int? sendHostFileTransferRequest(bool allowed) {
+    hostFileWrites.add(allowed);
+    if (reply == 0 && applyWrite) publishHostFileTransfer(allowed);
+    return reply;
+  }
 
   void publish(Object? path, {String platform = 'windows'}) {
     state = state.copyWith(
@@ -50,6 +65,7 @@ Future<void> _mount(
   WidgetTester tester,
   _CoreFixture fixture, {
   Future<bool> Function(String, bool Function())? open,
+  int tab = 0,
 }) async {
   tester.view.physicalSize = const Size(960, 860);
   tester.view.devicePixelRatio = 1;
@@ -65,12 +81,14 @@ Future<void> _mount(
       ],
       child: ShadApp(
         theme: buildFarlinkTheme(Brightness.light),
-        home: const SettingsPage(),
+        home: SettingsPage(initialTab: tab),
       ),
     ),
   );
   await tester.pumpAndSettle();
-  await tester.ensureVisible(find.text('传输文件存储路径'));
+  await tester.ensureVisible(find.text(tab == 1
+      ? '被远程协助时允许文件互传'
+      : '传输文件存储路径'));
   await tester.pumpAndSettle();
 }
 
@@ -101,6 +119,39 @@ Future<void> _edit(WidgetTester tester, String path) async {
 }
 
 void main() {
+  testWidgets('host file switch follows native readback and rejects old cores', (
+    tester,
+  ) async {
+    final fixture = _CoreFixture();
+    await _mount(tester, fixture, tab: 1);
+    final toggle = find.ancestor(
+      of: find.text('被远程协助时允许文件互传'),
+      matching: find.byType(Row),
+    ).first;
+    final hostSwitch = find.descendant(of: toggle, matching: find.byType(ShadSwitch));
+    ShadSwitch switchState() => tester.widget<ShadSwitch>(hostSwitch);
+    expect(switchState().enabled, isFalse);
+    expect(fixture.setHostFileTransferAllowed(true), isFalse);
+    expect(fixture.hostFileWrites, isEmpty);
+
+    fixture.publishHostFileTransfer(true, platform: 'android');
+    await tester.pumpAndSettle();
+    expect(switchState().enabled, isFalse);
+    fixture.publishHostFileTransfer(false);
+    await tester.pumpAndSettle();
+    expect(switchState().enabled, isTrue);
+    fixture.applyWrite = false;
+    await _tap(tester, hostSwitch);
+    expect(fixture.hostFileWrites, [true]);
+    expect(switchState().value, isFalse);
+
+    fixture.applyWrite = true;
+    await _tap(tester, hostSwitch);
+    expect(switchState().value, isTrue);
+    await _tap(tester, hostSwitch);
+    expect(switchState().value, isFalse);
+  });
+
   test(
     'path readback distinguishes absent/malformed from default and desktop',
     () {

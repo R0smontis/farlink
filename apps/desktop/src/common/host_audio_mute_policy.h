@@ -36,6 +36,7 @@
 #ifndef CROSSDESK_HOST_AUDIO_MUTE_POLICY_H_
 #define CROSSDESK_HOST_AUDIO_MUTE_POLICY_H_
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -44,6 +45,14 @@ namespace crossdesk {
 class HostMutePolicy {
  public:
   bool active() const { return active_; }
+
+  template <typename Backend>
+  static std::optional<bool> ReadDefault(Backend& backend) {
+    std::string key;
+    bool muted;
+    if (backend.GetDefaultDevice(key) && backend.ReadMute(key, muted)) return muted;
+    return std::nullopt;
+  }
 
   // Mutes the current default output device through backend, remembering
   // the device key and its original state. Idempotent: repeated calls while

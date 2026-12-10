@@ -26,6 +26,7 @@ const char* StatusKey(CheckError error) {
     case CheckError::none: return "已是最新版本";
     case CheckError::invalid_version: return "无法识别当前版本。";
     case CheckError::network: return "无法连接 GitHub。请检查网络后重试。";
+    case CheckError::proxy: return "无法连接 GitHub。请检查网络后重试。";
     case CheckError::timeout: return "连接 GitHub 超时。请重试。";
     case CheckError::tls: return "无法验证 GitHub 的安全连接。";
     case CheckError::rate_limited: return "GitHub 暂时限制更新查询。请稍后重试。";
@@ -115,7 +116,9 @@ void UpdateCheckUi::Start(bool manual) {
     // Only the worker owns the HTTPS request. Dropping the future on quit
     // neither waits on DNS nor lets the worker touch the destroyed UI.
     std::packaged_task<CheckResult()> work(
-        [version = version_, channel] { return CheckForUpdate(version, channel); });
+        [version = version_, channel, proxy = config_.GetNetworkProxy()] {
+          return CheckForUpdate(version, channel, proxy);
+        });
     auto pending = work.get_future();
     std::thread(std::move(work)).detach();
     pending_ = std::move(pending);
@@ -145,7 +148,7 @@ void UpdateCheckUi::StartDownload() {
   const CheckResult release = *result_;
   try {
     std::packaged_task<DownloadResult()> work(
-        [version = version_, release, staging, shared] {
+        [version = version_, release, staging, shared, proxy = config_.GetNetworkProxy()] {
           return DownloadVerifiedRelease(
               version, release, staging, shared->cancel,
               [shared](DownloadProgress progress) {
@@ -154,7 +157,7 @@ void UpdateCheckUi::StartDownload() {
                 if (progress.total > 0) {
                   shared->total.store(progress.total, std::memory_order_relaxed);
                 }
-              });
+              }, proxy);
         });
     auto future = work.get_future();
     std::thread(std::move(work)).detach();

@@ -69,8 +69,12 @@ void PortForwardController::RefreshHostConsent(const std::string& remote_id) {
 PortForwardClient* PortForwardController::EnsureClient(
     const std::string& remote_id) {
   auto found = clients_.find(remote_id);
-  if (found != clients_.end()) return found->second.engine.get();
-
+  if (found != clients_.end()) {
+    if (!found->second.reverse_rules_applied &&
+        !owner_.PortForwardConnectionInitiator(remote_id) && ReverseBindingApproved(remote_id))
+      ApplyReverseRules(remote_id, found->second);
+    return found->second.engine.get();
+  }
   // Admission happens once at attach time and on every frame through the
   // runtime's session lookup; a session that loses any requirement is
   // detached by the disconnect/reset paths.
@@ -90,14 +94,6 @@ PortForwardClient* PortForwardController::EnsureClient(
       parity);
   auto [it, inserted] = clients_.emplace(remote_id, std::move(endpoint));
   if (inserted) ApplyConfiguredRules(remote_id, it->second);
-  // Approval or verification can arrive after the endpoint exists (the
-  // endpoint is created by incoming handshake traffic before the trust proof
-  // completes). Binding is monotonic and one-shot: once qualified, the rules
-  // attach exactly once.
-  if (!it->second.reverse_rules_applied &&
-      !owner_.PortForwardConnectionInitiator(remote_id) &&
-      ReverseBindingApproved(remote_id))
-    ApplyReverseRules(remote_id, it->second);
   return it->second.engine.get();
 }
 
@@ -167,6 +163,7 @@ void PortForwardController::ApplyReverseRules(const std::string& remote_id,
         static_cast<std::uint16_t>(rule.remote_port), &error);
     if (bound) {
       endpoint.rules[bound] = static_cast<std::uint16_t>(rule.remote_port);
+      endpoint.reverse_ports.insert(bound);
       LOG_INFO("Port forward: reverse rule 127.0.0.1:{} -> controller 127.0.0.1:{} active",
                bound, rule.remote_port);
     } else {
@@ -305,10 +302,21 @@ bool PortForwardController::ReverseBindingApproved(const std::string& remote_id)
   return approved != reverse_approved_.end() && approved->second;
 }
 
-void PortForwardController::ApplyVerifiedReverseBinding(
+void PortForwardController::RefreshVerifiedReverseBinding(
     const std::string& remote_id) {
   std::lock_guard lock(mutex_);
-  if (!ReverseBindingApproved(remote_id)) return;
+  if (!ReverseBindingApproved(remote_id)) {
+    if (auto it = clients_.find(remote_id); it != clients_.end()) {
+      auto& endpoint = it->second;
+      for (const auto port : endpoint.reverse_ports) {
+        endpoint.engine->RemoveRule(port);
+        endpoint.rules.erase(port);
+      }
+      endpoint.reverse_ports.clear();
+      endpoint.reverse_rules_applied = false;
+    }
+    return;
+  }
   if (!ClientAdmitted(remote_id)) return;
   // The verified identity itself is the approval — no separate operator
   // action needed for a controller the operator already pinned. Create the
@@ -434,6 +442,7 @@ bool PortForwardController::RemoveClientRule(const std::string& remote_id,
   std::lock_guard lock(mutex_);
   auto found = clients_.find(remote_id);
   if (found == clients_.end()) return false;
+  found->second.reverse_ports.erase(local_port);
   found->second.rules.erase(local_port);
   return found->second.engine->RemoveRule(local_port);
 }

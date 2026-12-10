@@ -21,6 +21,13 @@
 
 namespace crossdesk {
 
+// Keep the platform-only slot hook off the shared ScreenCapturer plugin ABI.
+class MacSessionCapture : public ScreenCapturer {
+ public:
+  virtual bool BindSessionDisplay(uint32_t id, std::string& key) = 0;
+  virtual bool UnbindSessionDisplay(uint32_t id) = 0;
+};
+
 class ScreenCapturerSck : public ScreenCapturer {
  public:
   ScreenCapturerSck();
@@ -51,6 +58,11 @@ class ScreenCapturerSck : public ScreenCapturer {
   int ResetToInitialMonitor() override;
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;
+  static bool SessionVirtualSupported();
+  uint32_t CreateSessionVirtualDisplay();
+  bool BindSessionVirtualDisplay(uint32_t id, std::string& key);
+  bool ReleaseSessionVirtualDisplay(uint32_t id);
+  static bool SessionDisplayGone(uint32_t id);
 
   void OnFrame();
 
@@ -58,7 +70,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   void CleanUp();
 
  private:
-  std::unique_ptr<ScreenCapturer> CreateScreenCapturerSck();
+  std::unique_ptr<MacSessionCapture> CreateScreenCapturerSck();
 
  private:
   int _fps;
@@ -71,7 +83,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   std::atomic_bool running_;
 
  private:
-  std::unique_ptr<ScreenCapturer> screen_capturer_sck_impl_;
+  std::unique_ptr<MacSessionCapture> screen_capturer_sck_impl_;
   PrivacyController* privacy_ = nullptr;
   bool true_color_enabled_ = false;
 
@@ -114,6 +126,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   bool virtual_display_enabled_ = false;
   MacVirtualDisplaySpec virtual_display_spec_;
   MacVirtualDisplayProvisioner virtual_display_;
+  MacVirtualDisplayProvisioner session_virtual_display_;
 };
 }  // namespace crossdesk
 #endif

@@ -137,7 +137,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
   const auto remote_id = handler->ConnectionKey(user_id, user_id_size);
   const auto viewer = runtime->FindRemoteSession(remote_id);
   if (viewer && viewer->peer_events_.get() != handler) return;
-  if (!viewer && !runtime->incoming_assistance_allowed_.load()) return;
+  if (!viewer && !runtime->IncomingAssistanceAllowed()) return;
   if (source_id == kSettingsSyncStream) {
     runtime->HandleSettingsSyncFrame(remote_id, handler, {data, size});
     return;
@@ -193,6 +193,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (viewer && !viewer->clipboard_allowed_.load()) {
         return;
       }
+      const auto grant = viewer ? 0 : runtime->HostClipboardGrant(remote_id);
+      if (!viewer && !grant) return;
       // Chunked binary image frames are distinguished by their magic prefix,
       // which cannot begin a valid UTF-8 text paste. Peers advertising
       // supports_clipboard_image use this path; everything else is text.
@@ -203,8 +205,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
       runtime->clipboard_.QueueRemoteText(
           data, size, viewer ? remote_id : std::string{}, {},
-          viewer ? std::function<bool()>{} : [runtime, remote_id] {
-            return runtime->IsAuthorizedController(remote_id);
+          viewer ? std::function<bool()>{} : [runtime, remote_id, grant] {
+            return runtime->HostClipboardGrant(remote_id) == grant && runtime->IsAuthorizedController(remote_id);
           });
     }
     return;
@@ -362,6 +364,24 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   }
 
+  if (remote_action.type == ControlType::host_mute_status) {
+    if (viewer && source_id == viewer->control_data_label_ && !viewer->closing_ &&
+        viewer->connection_status_ == MiniRtcConnectionConnected)
+      viewer->host_output_mute_ = remote_action.host_mute_state;
+    return;
+  }
+  if (remote_action.type == ControlType::microphone_request) {
+    if (!viewer && source_id == runtime->control_data_label_)
+      runtime->HandleMicrophoneRequest(remote_id, handler, remote_action.microphone);
+    return;
+  }
+  if (remote_action.type == ControlType::microphone_status) {
+    if (viewer && viewer->peer_events_.get() == handler && source_id == viewer->control_data_label_ &&
+        viewer->connection_status_ == MiniRtcConnectionConnected && !viewer->closing_)
+      runtime->HandleMicrophoneStatus(*viewer, remote_action.microphone);
+    return;
+  }
+
   if (remote_action.type == ControlType::display_source_status) {
     if (viewer && source_id == viewer->control_data_label_ && !viewer->closing_ &&
         viewer->connection_status_ == MiniRtcConnectionConnected) {
@@ -371,22 +391,53 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
-  if (remote_action.type == ControlType::display_resolution_status) {
-    if (auto props = runtime->FindRemoteSession(remote_id);
-        props && source_id == props->control_data_label_ && !props->closing_ &&
-        props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-      std::lock_guard lock(props->display_resolution_mutex_);
-      if (props->display_resolution_.Complete(remote_action.resolution_change,
-              std::move(remote_action.display_resolutions)) &&
-          !runtime->config_center_->RememberRemoteDisplayPreference(props->device_preference_key_,
-              {remote_action.resolution_change.display_key,
-               remote_action.resolution_change.resolution}))
-        LOG_WARN("Could not save remote display resolution");
+  if (remote_action.type == ControlType::session_virtual_display_status) {
+    if (viewer && viewer->peer_events_.get() == handler && source_id == viewer->control_data_label_ &&
+        !viewer->closing_ && viewer->connection_status_ == MiniRtcConnectionConnected) {
+      const auto& v = remote_action.virtual_display;
+      std::lock_guard lock(viewer->display_resolution_mutex_);
+      viewer->display_resolution_.CompleteVirtual(v.request_id, v.create, v.accepted, v.display_key,
+                                                  DisplayResolutionState::Clock::now());
     }
     return;
   }
-  if (remote_action.type == ControlType::display_resolution) {
-    if (source_id == runtime->control_data_label_ || source_id == kWebControlStream)
+  if (remote_action.type == ControlType::session_virtual_display) {
+    if (!viewer && source_id == runtime->control_data_label_ &&
+        (!runtime->managed_host_frontend_ || handler->IsDirect()) && !runtime->unattended_host_)
+      runtime->QueueSessionVirtualDisplay(remote_id, handler, remote_action.virtual_display);
+    return;
+  }
+  if (remote_action.type == ControlType::display_resolution_status ||
+      remote_action.type == ControlType::display_scale_status ||
+      remote_action.type == ControlType::restore_display_resolution_status) {
+    if (auto props = viewer; props && props->peer_events_.get() == handler &&
+        source_id == props->control_data_label_ && !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+      std::lock_guard lock(props->display_resolution_mutex_);
+      props->display_resolution_.Expire(SDL_GetTicks());
+      if (props->display_resolution_.Complete(remote_action.resolution_change,
+              std::move(remote_action.display_resolutions))) {
+        const auto& change = remote_action.resolution_change;
+        if (change.restore) {
+          if (!runtime->config_center_->ForgetRemoteDisplayPreference(props->device_preference_key_, change.display_key))
+            LOG_WARN("Could not clear remembered remote display resolution");
+        } else if (props->display_resolution_.remember_requested &&
+                   !props->device_preference_key_.empty() &&
+                   !runtime->config_center_->RememberRemoteDisplayPreference(props->device_preference_key_,
+                       {change.display_key, change.resolution})) {
+          LOG_WARN("Could not save remote display resolution");
+        }
+      }
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::display_resolution ||
+      remote_action.type == ControlType::display_scale ||
+      remote_action.type == ControlType::restore_display_resolution) {
+    if (!viewer && (source_id == runtime->control_data_label_ ||
+        (remote_action.type == ControlType::display_resolution && source_id == kWebControlStream)) &&
+        (remote_action.type == ControlType::display_resolution || (!runtime->unattended_host_ &&
+         (!runtime->managed_host_frontend_ || handler->IsDirect()))))
       runtime->QueueDisplayResolutionChange(remote_id, handler, remote_action.resolution_change);
     return;
   }
@@ -713,6 +764,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // Negotiate live settings only on the reliable control stream. Old
       // hosts omit this capability and retain their existing video behavior.
       if (props && source_id == props->control_data_label_) {
+        if (props->peer_events_.get() == handler) {
+          props->supports_microphone_playback_ = remote_action.i.supports_microphone_playback;
+          props->host_microphone_allowed_ = remote_action.i.microphone_playback_allowed;
+          props->host_true_color_ready_ = remote_action.i.true_color_444_ready;
+        }
         std::lock_guard lock(props->video_settings_mutex_);
         const bool first_advertisement = !props->video_settings_supported_;
         props->preview_subscription_supported_ =
@@ -738,6 +794,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         // never receives a command.
         const bool was_host_mute_capable = props->host_mute_supported_.load();
         props->host_mute_supported_ = remote_action.i.supports_host_mute;
+        if (!remote_action.i.supports_host_mute) props->host_output_mute_ = HostMuteState::unknown;
         if (props->host_mute_supported_.load() && !was_host_mute_capable &&
             props->host_mute_requested_.load() && props->control_mouse_ &&
             !props->watch_only_.load() && !props->view_only_locked_.load()) {
@@ -798,6 +855,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::scoped_lock lock(props->remote_version_mutex_, props->display_resolution_mutex_);
         if (source_id == props->control_data_label_) {
           props->display_resolution_.ReplaceDisplays(std::move(remote_action.display_resolutions));
+          props->display_resolution_.virtual_supported = remote_action.i.supports_session_virtual_display;
+          props->display_resolution_.mode_restore_supported = remote_action.i.supports_display_mode_restore;
           props->remote_host_info_received_ = true;
         }
         if (props->remote_host_name_.empty()) {
@@ -828,6 +887,13 @@ void PeerEventHandler::OnReceiveDataBuffer(
         runtime->connection_host_names_[remote_id] = host_name;
         runtime->incoming_controllers_changed_ = true;
         if (source_id == runtime->control_data_label_) {
+          if (remote_action.i.accepts_host_mute_status && HostAudioMute::Supported() &&
+              (!runtime->managed_host_frontend_ || handler->IsDirect())) {
+            if (runtime->host_mute_reports_.try_emplace(remote_id, std::nullopt).second)
+              runtime->host_mute_report_due_ = true;
+          } else {
+            runtime->host_mute_reports_.erase(remote_id);
+          }
           if (remote_action.i.supports_video_codec_status)
             runtime->codec_status_controllers_.insert(remote_id);
           else
@@ -872,7 +938,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // mute is reference-counted per controller in the runtime, and the
       // original speaker state restores when the last requester unmutes or
       // disconnects, so a mute can never outlive its session.
-      if (!runtime->IsAuthorizedController(remote_id)) return;
+      if (viewer || source_id != runtime->control_data_label_ || !runtime->IsAuthorizedController(remote_id)) return;
       runtime->ApplyHostMuteCommand(remote_id, remote_action.a);
     }
   }

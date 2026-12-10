@@ -38,11 +38,12 @@ class FileTransferManager {
   // A reserved ID keeps a DeskHub notification stable while waiting for a slot.
   bool ProcessSelectedFile(const std::string& path, const std::shared_ptr<RemoteSession>& props,
                            const std::string& file_label, const std::string& remote_id = "",
-                           uint32_t file_id = 0);
+                           uint32_t file_id = 0, uint64_t host_ticket = 0);
   void HandleAck(const char* data, size_t size, PeerEventHandler* handler, const std::string& remote);
   void Receive(const char* data, size_t size, PeerEventHandler* handler, const std::string& remote);
   void Connected(PeerEventHandler* handler, const std::string& remote);
   void Cancel(PeerEventHandler* handler, const std::string& remote = "");
+  void RevokeHosted(const std::string& remote);
   bool CancelSend(uint32_t file_id);
   void Poll();
   void Shutdown();
@@ -77,15 +78,30 @@ class FileTransferManager {
     std::shared_ptr<file_transfer::Session> session;
     std::shared_ptr<PeerEventHandler> handler;
     std::string remote;
+    uint64_t host_ticket = 0;
   };
   struct Receiver {
     std::shared_ptr<FileReceiver> session;
     std::shared_ptr<PeerEventHandler> handler;
     std::filesystem::path default_directory;
+    uint64_t host_ticket = 0;
   };
+  struct BrowserPeer {
+    std::shared_ptr<PeerEventHandler> events;
+    uint64_t host_ticket = 0;
+  };
+  BrowserPeer BrowserConnection(const std::string& remote, uint64_t generation);
+  void BindBrowserPeer(const std::string& remote, const BrowserPeer& peer);
   void ProcessQueue(std::shared_ptr<RemoteSession> props);
-  std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote);
+  std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote,
+                                            uint64_t host_ticket);
   bool SendBrowser(const std::string& remote, const FileBrowser::Json& message);
+  bool CanTransfer(PeerEventHandler* handler, const std::string& remote,
+                   uint64_t host_ticket = 0);
+  bool SendBrowserFrame(PeerEventHandler& events, const std::shared_ptr<RemoteSession>& props,
+                        const std::string& remote, const FileBrowser::Json& message,
+                        uint64_t host_ticket = 0);
+  void CancelPeer(PeerEventHandler* handler, const std::string& remote, bool revoke_host);
   std::unique_ptr<shell_drag::Controller> MakeShellDragController();
   bool ShellDragAuthorized(PeerEventHandler* handler, const std::string& remote);
   bool SendShellControl(PeerEventHandler* handler, const std::string& remote,
@@ -118,7 +134,7 @@ class FileTransferManager {
   // Guarded by received_state_.file_transfer_list_mutex_.
   std::unordered_map<uint32_t, ReceiveRateSample> receive_rate_samples_;
   std::mutex browser_mutex_;
-  std::map<std::string, std::shared_ptr<PeerEventHandler>> browser_peers_;
+  std::map<std::string, BrowserPeer> browser_peers_;
   std::set<std::string> browser_opened_;
   std::set<std::string> browser_supported_;
   FileBrowser browser_;

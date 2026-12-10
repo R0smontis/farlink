@@ -1,5 +1,6 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:flutter/widgets.dart';
@@ -21,6 +22,7 @@ class _RelayController extends FarlinkController {
             status: 'connected',
             traversal: 'relay',
             network: SessionNetworkStats(encrypted: false),
+            media: SessionMediaState(binding: 1, turnUnavailable: 'encryption_required'),
           ),
         ],
       ),
@@ -31,7 +33,7 @@ class _RelayController extends FarlinkController {
 }
 
 void main() {
-  testWidgets('relay is unavailable as an in-session action', (tester) async {
+  testWidgets('unencrypted sessions cannot request a one-time TURN route', (tester) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -51,8 +53,6 @@ void main() {
             onTogglePinnedToolbar: () {},
             fullscreenBallHidden: false,
             onToggleFullscreenBall: () {},
-            swapCtrlCommand: false,
-            onToggleCtrlCommand: () {},
           ),
         ),
       ),
@@ -63,8 +63,9 @@ void main() {
 
     final relay = find.text('使用安全中转连接');
     await tester.ensureVisible(relay);
-    expect(find.text('不可切换'), findsOneWidget);
-    expect(find.text('当前会话不能切换中转；实际连接方式见网络状态。'), findsOneWidget);
+    expect(find.text('需要已确认加密的会话。'), findsOneWidget);
+    expect(find.text('TURN/UDP'), findsNothing);
+    expect(find.text('TURN/TCP'), findsNothing);
     final gesture = tester
         .element(relay)
         .findAncestorWidgetOfExactType<GestureDetector>();

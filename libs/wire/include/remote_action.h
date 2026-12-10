@@ -55,7 +55,20 @@ enum ControlType {
   // Older hosts drop this type instead of accidentally switching a rebound slot.
   select_display_source = 20,
   display_source_status = 21,
+  // Separate types: a legacy host must not interpret a density change as a
+  // resolution request, or a virtual display request as a slot switch.
+  display_scale = 30,
+  display_scale_status = 31,
+  session_virtual_display = 32,
+  session_virtual_display_status = 33,
+  microphone_request = 34,
+  microphone_status = 35,
+  restore_display_resolution = 36,
+  restore_display_resolution_status = 37,
+  host_mute_status = 38,
 };
+
+enum class HostMuteState : uint8_t { unknown, unmuted, muted };
 
 // Who draws the remote cursor and hence whether it is burned into the video.
 // The values are wire values; append only.
@@ -200,6 +213,8 @@ struct HostInfo {
   int* bottom;
   // Optional capability; absent in legacy desktop and web host information.
   bool supports_privacy_screen;
+  bool supports_session_virtual_display;
+  bool supports_display_mode_restore;
   bool supports_video_settings;
   bool supports_video_codec_status;
   bool supports_text_input;
@@ -233,6 +248,7 @@ struct HostInfo {
   // control. Controllers must never send host_mute commands to a peer that
   // does not advertise it; legacy peers drop the unknown type harmlessly.
   bool supports_host_mute;
+  bool accepts_host_mute_status;
   // Optional capability; absent means the peer neither exposes host-side
   // loopback port forwarding nor understands controller-side forwarding rules.
   bool supports_port_forward;
@@ -251,6 +267,9 @@ struct HostInfo {
   // Optional capability; when true, peer can accept/emit CursorState RGBA
   // bitmap payloads (RLE+Base64) cached by image_hash.
   bool supports_cursor_image;
+  bool supports_microphone_playback;
+  bool microphone_playback_allowed;
+  bool true_color_444_ready;
 };
 
 struct ServiceStatus {
@@ -305,6 +324,23 @@ inline bool ValidVideoSettings(const VideoSettings& settings) {
 
 inline constexpr std::size_t kMaxTextInputBytes = 16 * 1024;
 
+struct SessionVirtualDisplayCommand {
+  uint32_t request_id = 0;
+  bool create = false;
+  bool accepted = false;
+  std::string display_key; // Required for release; returned for a confirmed creation.
+};
+
+enum class MicrophoneReply : uint8_t {
+  off, ready, playing, disabled, no_output, busy, not_allowed,
+};
+
+struct MicrophoneMessage {
+  uint32_t id = 0;
+  bool enable = false;
+  MicrophoneReply reply = MicrophoneReply::off;
+};
+
 struct RemoteAction {
   ControlType type = ControlType::invalid;
   union {
@@ -314,6 +350,7 @@ struct RemoteAction {
     CursorState cs;
     HostInfo i;
     bool a;
+    HostMuteState host_mute_state;
     int d;
     ServiceStatus ss;
     ServiceCommand c;
@@ -329,6 +366,8 @@ struct RemoteAction {
   std::vector<DisplayResolutionInfo> display_resolutions;
   // Source selection shares the identity and request ID, not the resolution.
   DisplayResolutionChange resolution_change;
+  SessionVirtualDisplayCommand virtual_display;
+  MicrophoneMessage microphone;
   // Controller preferences sent with its initial host information.
   std::vector<DisplayResolutionPreference> preferred_display_resolutions;
   // Only meaningful for cursor_mode_request and cursor_mode_state. The state

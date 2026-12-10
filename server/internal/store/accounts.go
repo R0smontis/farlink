@@ -312,6 +312,14 @@ func (s *Store) RegisterWithInvite(inviteCode, username, plainPassword string, n
 
 // CreateSession issues an access + refresh token pair for (userID, deviceID, publicKey).
 func (s *Store) CreateSession(userID int64, deviceID, publicKey string, accessTTLSec, refreshTTLSec int, now time.Time) (accessToken, refreshToken string, sess UserSession, err error) {
+	return createBoundSession(s.db, userID, deviceID, publicKey, accessTTLSec, refreshTTLSec, now)
+}
+
+type sessionDB interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func createBoundSession(db sessionDB, userID int64, deviceID, publicKey string, accessTTLSec, refreshTTLSec int, now time.Time) (accessToken, refreshToken string, sess UserSession, err error) {
 	accessToken, err = auth.RandomHex(32)
 	if err != nil {
 		return "", "", UserSession{}, err
@@ -323,15 +331,18 @@ func (s *Store) CreateSession(userID int64, deviceID, publicKey string, accessTT
 	ts := now.Unix()
 	accessExp := now.Add(time.Duration(accessTTLSec) * time.Second).Unix()
 	refreshExp := now.Add(time.Duration(refreshTTLSec) * time.Second).Unix()
-	res, err := s.db.Exec(
-		`INSERT INTO user_sessions (user_id, device_id, public_key, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, revoked, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-		userID, deviceID, publicKey, auth.HashToken(accessToken), auth.HashToken(refreshToken), accessExp, refreshExp, ts,
-	)
+	var id int64
+	err = db.QueryRow(`INSERT INTO user_sessions (user_id, device_id, public_key, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, revoked, created_at)
+		SELECT a.user_id, a.device_id, a.public_key, ?, ?, ?, ?, 0, ? FROM account_devices a
+		JOIN signal_devices d USING(device_id, public_key) JOIN users u ON u.id = a.user_id
+		WHERE a.user_id = ? AND a.device_id = ? AND a.public_key = ? AND u.disabled = 0 RETURNING id`,
+		auth.HashToken(accessToken), auth.HashToken(refreshToken), accessExp, refreshExp, ts, userID, deviceID, publicKey).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", UserSession{}, ErrNotFound
+	}
 	if err != nil {
 		return "", "", UserSession{}, err
 	}
-	id, _ := res.LastInsertId()
 	sess = UserSession{
 		ID:               id,
 		UserID:           userID,
@@ -349,21 +360,18 @@ func (s *Store) AuthenticateAccessToken(accessToken string, now time.Time) (*Use
 		return nil, nil, ErrNotFound
 	}
 	var sess UserSession
-	var revokedInt int
 	err := s.db.QueryRow(
-		`SELECT id, user_id, device_id, public_key, access_expires_at, refresh_expires_at, revoked, created_at
-		 FROM user_sessions WHERE access_token_hash = ?`,
-		auth.HashToken(accessToken),
-	).Scan(&sess.ID, &sess.UserID, &sess.DeviceID, &sess.PublicKey, &sess.AccessExpiresAt, &sess.RefreshExpiresAt, &revokedInt, &sess.CreatedAt)
+		`SELECT s.id, s.user_id, s.device_id, s.public_key, s.access_expires_at, s.refresh_expires_at, s.created_at
+		 FROM user_sessions s JOIN account_devices a USING(user_id, device_id, public_key)
+		 JOIN signal_devices d USING(device_id, public_key)
+		 WHERE s.access_token_hash = ? AND s.revoked = 0 AND s.access_expires_at > ?`,
+		auth.HashToken(accessToken), now.Unix(),
+	).Scan(&sess.ID, &sess.UserID, &sess.DeviceID, &sess.PublicKey, &sess.AccessExpiresAt, &sess.RefreshExpiresAt, &sess.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrNotFound
 		}
 		return nil, nil, err
-	}
-	sess.Revoked = revokedInt != 0
-	if sess.Revoked || sess.AccessExpiresAt <= now.Unix() {
-		return nil, nil, ErrNotFound
 	}
 	u, err := s.GetUserByID(sess.UserID)
 	if err != nil || u.Disabled {
@@ -378,30 +386,33 @@ func (s *Store) RotateSession(refreshToken string, accessTTLSec, refreshTTLSec i
 		return "", "", nil, UserSession{}, ErrNotFound
 	}
 	var old UserSession
-	var revokedInt int
-	err = s.db.QueryRow(
-		`SELECT id, user_id, device_id, public_key, access_expires_at, refresh_expires_at, revoked, created_at
-		 FROM user_sessions WHERE refresh_token_hash = ?`,
-		auth.HashToken(refreshToken),
-	).Scan(&old.ID, &old.UserID, &old.DeviceID, &old.PublicKey, &old.AccessExpiresAt, &old.RefreshExpiresAt, &revokedInt, &old.CreatedAt)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", "", nil, UserSession{}, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRow(`UPDATE user_sessions SET revoked = 1
+		WHERE refresh_token_hash = ? AND revoked = 0 AND refresh_expires_at > ?
+		RETURNING user_id, device_id, public_key`, auth.HashToken(refreshToken), now.Unix()).
+		Scan(&old.UserID, &old.DeviceID, &old.PublicKey)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", nil, UserSession{}, ErrNotFound
 		}
 		return "", "", nil, UserSession{}, err
 	}
-	if revokedInt != 0 || old.RefreshExpiresAt <= now.Unix() {
-		return "", "", nil, UserSession{}, ErrNotFound
+	accessToken, newRefreshToken, sess, err = createBoundSession(tx, old.UserID, old.DeviceID, old.PublicKey, accessTTLSec, refreshTTLSec, now)
+	if err != nil {
+		return "", "", nil, UserSession{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", nil, UserSession{}, err
 	}
 	u, err := s.GetUserByID(old.UserID)
 	if err != nil || u.Disabled {
 		return "", "", nil, UserSession{}, ErrNotFound
 	}
-	if _, err := s.db.Exec(`UPDATE user_sessions SET revoked = 1 WHERE id = ?`, old.ID); err != nil {
-		return "", "", nil, UserSession{}, err
-	}
-	accessToken, newRefreshToken, sess, err = s.CreateSession(old.UserID, old.DeviceID, old.PublicKey, accessTTLSec, refreshTTLSec, now)
-	return accessToken, newRefreshToken, u, sess, err
+	return accessToken, newRefreshToken, u, sess, nil
 }
 
 func (s *Store) RevokeSession(sessionID int64) error {

@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 
 /// The remote input wire uses Windows virtual-key codes on all hosts.
-int? remoteKeyCode(PhysicalKeyboardKey key) {
+int? remoteKeyCode(PhysicalKeyboardKey key, {bool swapCtrlCommand = false}) {
   final usage = key.usbHidUsage - 0x00070000;
   if (usage >= 0x04 && usage <= 0x1d) return 0x41 + usage - 0x04;
   if (usage >= 0x1e && usage <= 0x26) return 0x31 + usage - 0x1e;
@@ -49,14 +49,14 @@ int? remoteKeyCode(PhysicalKeyboardKey key) {
     0x63 => 0x6e,
     0x64 => 0xe2,
     0x65 => 0x5d,
-    0xe0 => 0xa2,
+    0xe0 => swapCtrlCommand ? 0x5b : 0xa2,
     0xe1 => 0xa0,
     0xe2 => 0xa4,
-    0xe3 => 0x5b,
-    0xe4 => 0xa3,
+    0xe3 => swapCtrlCommand ? 0xa2 : 0x5b,
+    0xe4 => swapCtrlCommand ? 0x5c : 0xa3,
     0xe5 => 0xa1,
     0xe6 => 0xa5,
-    0xe7 => 0x5c,
+    0xe7 => swapCtrlCommand ? 0xa3 : 0x5c,
     _ => null,
   };
 }

@@ -9,25 +9,18 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_ffi.dart';
 
-typedef _SessionTool = Map<String, dynamic>? Function(
-  String remoteId,
-  Map<String, dynamic> request,
-);
-
-final sessionDisplayToolProvider = Provider<_SessionTool>(
-  (_) =>
-      (id, request) => FarlinkCoreFfi.activeInstance?.sessionTool(id, request),
-);
+import '../../core/session_displays.dart';
 
 Future<void> showSessionToolsDialog(
   BuildContext context, {
   required String remoteId,
   required bool displayModes,
-  int? selectedDisplay,
+  SessionDisplays? displays,
+  bool scale = false,
 }) async {
   ValueNotifier<bool>? binding;
   ProviderSubscription<bool>? subscription;
-  if (displayModes) {
+  if (displayModes && displays != null) {
     final container = ProviderScope.containerOf(context, listen: false);
     final selection = farlinkControllerProvider.select((state) {
       final session = state.activeSession;
@@ -36,7 +29,8 @@ Future<void> showSessionToolsDialog(
           state.activeSessionId == remoteId &&
           session != null &&
           session.remoteId == remoteId &&
-          session.selectedDisplay == selectedDisplay &&
+          session.displays.binding == displays.binding &&
+          session.displays.revision == displays.revision &&
           session.isConnected &&
           !session.watchOnly &&
           !session.viewOnlyLocked;
@@ -51,8 +45,12 @@ Future<void> showSessionToolsDialog(
   try {
     await showShadDialog<void>(
       context: context,
-      builder: (_) =>
-          _SessionToolsDialog(remoteId: remoteId, displayBinding: binding),
+      builder: (_) => _SessionToolsDialog(
+        remoteId: remoteId,
+        displayBinding: binding,
+        displays: displayModes ? displays : null,
+        scale: scale,
+      ),
     );
   } finally {
     subscription?.close();
@@ -66,12 +64,27 @@ Future<void> showSessionToolsDialog(
 typedef _DisplayMode = ({int width, int height});
 
 class _DisplayModes {
-  const _DisplayModes(this.current, this.modes, this.pending, this.failed);
+  const _DisplayModes(this.current, this.modes, this.pending, this.failed,
+      this.failedScale, this.scale, this.scales, {
+      this.canFollow, this.following = false, this.followLocalSize,
+      this.followError = '', this.canRestore, this.followingHost = false,
+      this.failedRestore = false,
+  });
 
   final _DisplayMode current;
   final List<_DisplayMode> modes;
   final bool pending;
   final bool failed;
+  final bool failedScale;
+  final int? scale;
+  final List<int> scales;
+  final bool? canFollow;
+  final bool following;
+  final SessionDisplaySize? followLocalSize;
+  final String followError;
+  final bool? canRestore;
+  final bool followingHost;
+  final bool failedRestore;
 
   static _DisplayMode? _size(Object? raw) {
     if (raw is! List || raw.length != 2) return null;
@@ -104,7 +117,26 @@ class _DisplayModes {
       if (mode == null) return null;
       modes.add(mode);
     }
-    return _DisplayModes(current, modes.toList(), pending, failed);
+    final scale = response['scale_percent'];
+    final rawScales = response['scales'];
+    final effectiveScale = scale is int && scale >= 25 && scale <= 500 ? scale : null;
+    final scales = <int>{};
+    if (effectiveScale != null && rawScales is List && rawScales.length <= 32 &&
+        rawScales.every((value) => value is int && value >= 25 && value <= 500)) {
+      scales.addAll(rawScales.cast<int>());
+    }
+    final canFollow = response['can_follow'];
+    final canRestore = response['can_restore'];
+    final localSize = parseSessionDisplaySize(response['follow_local_size']);
+    return _DisplayModes(current, modes.toList(), pending, failed,
+        response['failed_scale'] == true, effectiveScale, scales.toList(),
+        canFollow: canFollow is bool ? canFollow : null,
+        following: canFollow is bool && response['following'] == true && localSize != null,
+        followLocalSize: localSize,
+        followError: response['follow_error'] is String ? response['follow_error'] as String : '',
+        canRestore: canRestore is bool ? canRestore : null,
+        followingHost: canRestore is bool && response['following_host'] == true,
+        failedRestore: response['failed_restore'] == true);
   }
 }
 
@@ -112,11 +144,15 @@ class _SessionToolsDialog extends ConsumerStatefulWidget {
   const _SessionToolsDialog({
     required this.remoteId,
     required this.displayBinding,
+    required this.displays,
+    required this.scale,
   });
 
   final String remoteId;
   final ValueNotifier<bool>? displayBinding;
-  bool get displayModes => displayBinding != null;
+  final SessionDisplays? displays;
+  final bool scale;
+  bool get displayModes => displays != null;
 
   @override
   ConsumerState<_SessionToolsDialog> createState() =>
@@ -128,12 +164,19 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
   final _remote = TextEditingController();
   Timer? _refresh;
   Map<String, dynamic>? _data;
+  List<SessionDisplaySource> _screens = const [];
+  SessionDisplaySource? _target;
   String? _error;
 
   @override
   void initState() {
     super.initState();
     widget.displayBinding?.addListener(_retireDisplayBinding);
+    if (widget.displays case final displays?) {
+      _screens = displays.sources.where((source) => source.modeKey != null).toList();
+      final active = displays.active;
+      _target = active?.modeKey != null ? active : _screens.firstOrNull;
+    }
     _data = _command(widget.displayModes ? 'display_modes' : 'ports');
     if (widget.displayModes && !_shouldPollDisplayModes) return;
     _refresh = Timer.periodic(
@@ -168,9 +211,17 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
   ]) {
     final request = <String, dynamic>{'op': op, ...fields};
     if (widget.displayModes) {
-      return _displayBindingValid
-          ? ref.read(sessionDisplayToolProvider)(widget.remoteId, request)
-          : null;
+      final displays = widget.displays!;
+      final target = _target;
+      final key = target?.modeKey;
+      if (!_displayBindingValid || target == null || key == null) return null;
+      final identity = displays.target(target, key);
+      final response = ref.read(sessionDisplayToolProvider)(widget.remoteId, {...request, ...identity});
+      if (op == 'display_modes' && response?['ok'] == true &&
+          identity.entries.any((entry) => response![entry.key] != entry.value)) {
+        return const {'ok': false, 'error': 'display_replaced'};
+      }
+      return response;
     }
     return FarlinkCoreFfi.activeInstance?.sessionTool(widget.remoteId, request);
   }
@@ -182,16 +233,11 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
     if (widget.displayModes && !_shouldPollDisplayModes) _refresh?.cancel();
   }
 
-  String _message(String? code) => switch (code) {
-    null => '当前客户端不支持此功能',
-    'session_not_allowed' => '需要处于可操作的已连接会话',
-    'display_unavailable' => '被控端未提供此显示屏的分辨率列表',
-    'unsupported' => '当前客户端不支持此功能',
-    'invalid_display_mode' => '被控端不支持该分辨率',
-    'display_busy' => '正在等待被控端确认',
+  String _message(Object? code) => switch (code) {
     'invalid_port' => '端口须为 1–65535',
     'port_rule_not_found' => '此规则已移除',
-    'send_failed' => '无法将请求发送给被控端',
+    _ when widget.displayModes || code == null || code == 'unsupported' =>
+      sessionDisplayActionError(code),
     _ => '操作失败：$code',
   };
 
@@ -200,7 +246,7 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
     setState(
       () => _error = result?['ok'] == true
           ? null
-          : _message(result?['error'] as String?),
+          : _message(result?['error']),
     );
     _readback();
   }
@@ -220,66 +266,149 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
     _apply('add_port', {'local_port': local, 'remote_port': remote});
   }
 
-  void _applyDisplayMode(_DisplayMode mode, _DisplayModes shown) {
-    if (!_displayBindingValid ||
-        ModalRoute.of(context)?.isCurrent != true ||
-        shown.pending ||
-        mode == shown.current) {
-      return;
-    }
+  void _chooseScreen(int? id) {
+    final target = widget.displays?.byId(id);
+    if (!_displayBindingValid || target?.modeKey == null || _target == target) return;
+    _target = target;
+    _error = null;
+    _readback();
+  }
+
+  void _applyDisplayChoice(_DisplayModes shown, SessionDisplaySource target,
+      { _DisplayMode? mode, int? scale }) {
+    if (!_displayBindingValid || target != _target ||
+        ModalRoute.of(context)?.isCurrent != true || shown.pending) return;
     final response = _command('display_modes');
     if (!mounted || !_displayBindingValid) return;
     final fresh = _DisplayModes.parse(response);
-    if (fresh == null ||
-        fresh.pending ||
-        fresh.current != shown.current ||
-        !listEquals(fresh.modes, shown.modes)) {
+    if (fresh == null || fresh.pending || fresh.current != shown.current ||
+        (scale != null
+            ? fresh.scale != shown.scale || !listEquals(fresh.scales, shown.scales)
+            : !listEquals(fresh.modes, shown.modes))) {
       setState(() {
         _data = response;
-        _error = fresh != null && !fresh.pending ? '分辨率列表已更新，请重新选择' : null;
+        _error = fresh != null && !fresh.pending
+            ? (scale == null ? '分辨率列表已更新，请重新选择' : '显示缩放列表已更新，请重新选择')
+            : null;
       });
       return;
     }
+    if (mode != null && (mode != fresh.current || fresh.following) && fresh.modes.contains(mode)) {
+      _apply('set_display_mode', {'width': mode.width, 'height': mode.height});
+    } else if (scale != null && scale != fresh.scale && fresh.scales.contains(scale)) {
+      _apply('set_display_scale', {'scale_percent': scale});
+    }
+  }
 
-    // This is the legacy picker action, not an optimistic UI preference.
-    // Leave the checkmark on the last host readback until it changes.
-    _apply('set_display_mode', {'width': mode.width, 'height': mode.height});
+  void _applyFollowChoice(_DisplayModes shown, SessionDisplaySource target,
+      {bool host = false}) {
+    if (!_displayBindingValid || target != _target || shown.pending ||
+        ModalRoute.of(context)?.isCurrent != true) return;
+    final response = _command('display_modes');
+    if (!mounted || !_displayBindingValid) return;
+    final fresh = _DisplayModes.parse(response);
+    if (fresh == null || fresh.pending || fresh.following != shown.following ||
+        fresh.followingHost != shown.followingHost ||
+        (host ? fresh.canRestore != true : fresh.canFollow == null ||
+            (!fresh.following && fresh.canFollow != true))) {
+      setState(() => _data = response);
+      return;
+    }
+    if (host) {
+      if (!fresh.followingHost) _apply('follow_host_mode', const {});
+    } else if (fresh.following) {
+      _apply('stop_display_follow', const {});
+    } else {
+      final size = View.of(context).display.size;
+      final local = parseSessionDisplaySize([size.width.round(), size.height.round()]);
+      if (local == null) {
+        setState(() => _error = _message('local_display_unavailable'));
+        return;
+      }
+      _apply('follow_display_mode', {
+        'local_width': local.width, 'local_height': local.height,
+      });
+    }
+  }
+
+  String _screenLabel(SessionDisplaySource source) {
+    final name = source.name.isEmpty ? '' : ' · ${source.name}';
+    final kind = source.isVirtual == true ? '（虚拟）' : '';
+    return '${source.label}$kind$name';
   }
 
   List<Widget> _modes(Map<String, dynamic>? data) {
     if (!_displayBindingValid) {
-      return const [Text('会话或显示屏已变更，请重新打开分辨率管理')];
+      return const [Text('会话或显示屏已变更，请重新打开显示设置')];
     }
+    final target = _target;
+    if (target == null) return const [Text('被控端未提供系统显示模式')];
     final inventory = _DisplayModes.parse(data);
-    if (inventory == null) {
-      if (data?['ok'] == true) {
-        return const [Text('被控端分辨率列表不可用')];
-      }
-      final error = data?['error'];
-      return [Text(_message(error is String ? error : null))];
-    }
-    final current = inventory.current;
+    final scale = inventory?.scale;
+    final current = inventory?.current;
+    Widget choice(String label, bool selected, VoidCallback activate,
+        {bool available = true, bool toggle = false}) => Semantics(
+      selected: selected,
+      child: ShadButton.ghost(
+        mainAxisAlignment: MainAxisAlignment.start,
+        enabled: inventory?.pending == false && available && (!selected || toggle),
+        onPressed: activate,
+        leading: SizedBox(width: 18, child: selected ? const Icon(LucideIcons.check, size: 16) : null),
+        child: Text(label),
+      ),
+    );
     return [
-      Text('当前分辨率：${current.width} × ${current.height}'),
-      if (inventory.pending) const Text('等待被控端确认…'),
-      if (inventory.failed) const Text('被控端未能切换到请求的分辨率'),
-      if (inventory.modes.isEmpty) const Text('被控端未提供可选分辨率'),
-      for (final mode in inventory.modes)
-        Semantics(
-          selected: mode == current,
-          child: ShadButton.ghost(
-            mainAxisAlignment: MainAxisAlignment.start,
-            enabled: !inventory.pending && mode != current,
-            onPressed: () => _applyDisplayMode(mode, inventory),
-            leading: SizedBox(
-              width: 18,
-              child: mode == current
-                  ? const Icon(LucideIcons.check, size: 16)
-                  : null,
-            ),
-            child: Text('${mode.width} × ${mode.height}'),
-          ),
-        ),
+      if (_screens.length > 1)
+        ShadSelect<int>(
+          key: ValueKey(target.id),
+          initialValue: target.id,
+          selectedOptionBuilder: (_, id) => Text(_screenLabel(widget.displays!.byId(id)!)),
+          options: [for (final screen in _screens)
+            ShadOption(value: screen.id, child: Text(_screenLabel(screen)))],
+          onChanged: _chooseScreen,
+        )
+      else
+        Text(_screenLabel(target)),
+      const SizedBox(height: 8),
+      if (inventory == null)
+        Text(data?['ok'] == true ? '被控端分辨率列表不可用' : _message(data?['error']))
+      else ...[
+        if (widget.scale)
+          Text(scale == null ? '被控端未提供显示缩放' : '当前缩放：$scale%')
+        else
+          Text('当前分辨率：${current!.width} × ${current.height}'),
+        if (inventory.pending) Semantics(liveRegion: true, child: const Text('等待被控端确认…')),
+        if (inventory.followError.isNotEmpty && !widget.scale)
+          Text(_message(inventory.followError))
+        else if (inventory.failed && inventory.failedRestore && !widget.scale)
+          const Text('被控端未能恢复原分辨率')
+        else if (inventory.failed && !inventory.failedRestore && inventory.failedScale == widget.scale)
+          Text(widget.scale ? '被控端未能切换到请求的显示缩放' : '被控端未能切换到请求的分辨率'),
+        if (widget.scale) ...[
+          if (scale != null && inventory.scales.length < 2) const Text('该显示屏的缩放不可调整'),
+          if (inventory.scales.length > 1)
+            for (final percent in inventory.scales)
+              choice('$percent%', percent == scale,
+                  () => _applyDisplayChoice(inventory, target, scale: percent)),
+        ] else ...[
+          if (inventory.canFollow != null)
+            choice('跟随当前显示屏', inventory.following,
+                () => _applyFollowChoice(inventory, target),
+                available: inventory.canFollow == true || inventory.following, toggle: true),
+          if (inventory.following)
+            if (inventory.followLocalSize case final local?)
+              Text('跟随尺寸：${local.width} × ${local.height}'),
+          if (inventory.canRestore != null)
+            choice('跟随被控端', inventory.followingHost,
+                () => _applyFollowChoice(inventory, target, host: true),
+                available: inventory.canRestore == true),
+          if (inventory.modes.isEmpty) const Text('被控端未提供可选分辨率'),
+          for (final mode in inventory.modes)
+            choice('${mode.width} × ${mode.height}', mode == current,
+                () => _applyDisplayChoice(inventory, target, mode: mode),
+                toggle: inventory.following),
+        ],
+      ],
     ];
   }
 
@@ -342,7 +471,7 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
   Widget build(BuildContext context) {
     final data = _data;
     return ShadDialog(
-      title: Text(widget.displayModes ? '显示分辨率' : '端口映射'),
+      title: Text(!widget.displayModes ? '端口映射' : widget.scale ? '主机显示缩放' : '显示分辨率'),
       actions: [
         ShadButton.outline(
           onPressed: () => Navigator.of(context).pop(),
@@ -360,7 +489,7 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
               else if (data?['ok'] == true)
                 ..._ports(data!)
               else
-                Text(_message(data?['error'] as String?)),
+                Text(_message(data?['error'])),
               if (_error case final error?)
                 Text(
                   error,

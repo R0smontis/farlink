@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "config_center.h"
+
 namespace crossdesk::updates {
 
 inline constexpr auto kCheckDeadline = std::chrono::seconds(8);
@@ -23,6 +25,7 @@ enum class CheckError {
   rate_limited,
   http,
   invalid_response,
+  proxy,
 };
 
 enum class UpdateAssetKind {
@@ -128,9 +131,12 @@ CheckResult SelectRelease(std::string_view current_version,
 CheckResult CheckForUpdate(std::string_view current_version);
 CheckResult CheckForUpdate(std::string_view current_version,
                            UpdateChannel channel);
+CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel channel,
+                           const ConfigCenter::NetworkProxy& proxy);
 DownloadResult DownloadVerifiedRelease(
     std::string_view current_version, const CheckResult& release,
     const std::filesystem::path& staging_dir, const std::atomic<bool>& cancel,
-    const std::function<void(DownloadProgress)>& on_progress);
+    const std::function<void(DownloadProgress)>& on_progress,
+    const ConfigCenter::NetworkProxy& proxy = {});
 
 }  // namespace crossdesk::updates

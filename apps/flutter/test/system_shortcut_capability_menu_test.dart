@@ -1,72 +1,85 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/foreground_shortcuts.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 class _Fixture extends FarlinkController {
-  _Fixture() : super(autoStartCore: false) {
-    const peer = RemoteSessionState(
+  _Fixture({required bool supported, bool watchOnly = false}) : super(autoStartCore: false) {
+    final peer = RemoteSessionState(
       remoteId: 'keyboard-capability-fixture',
       displayName: 'Fixture peer',
       status: 'connected',
       width: 1280,
       height: 720,
       platform: 'windows',
-      sendSystemShortcuts: true,
+      ctrlCommandSwap: supported ? false : null,
+      watchOnly: watchOnly,
     );
     state = FarlinkAppState(
       activeSessionId: peer.remoteId,
-      snapshot: const CoreSnapshot(
+      snapshot: CoreSnapshot(
         coreLoaded: true,
-        local: LocalDeviceState(platform: 'windows'),
+        local: LocalDeviceState(
+          platform: 'macos',
+          foregroundShortcuts: supported ? ForegroundShortcuts.defaults : null,
+        ),
         sessions: [peer],
       ),
     );
   }
 
-  FarlinkAppState get current => state;
+  final keys = <(int, bool)>[];
+  final swapRequests = <bool>[];
+
+  @override
+  void sendDesktopKeyEdge(String remoteId, int keyCode, bool isDown) {
+    keys.add((keyCode, isDown));
+  }
+
+  @override
+  void setCtrlCommandSwap(String remoteId, bool enabled) {
+    swapRequests.add(enabled);
+    // Simulate the native preference readback after an accepted write.
+    final snapshot = state.snapshot;
+    state = state.copyWith(snapshot: CoreSnapshot(
+      coreLoaded: snapshot.coreLoaded,
+      local: snapshot.local,
+      sessions: [snapshot.sessions.single.copyWith(ctrlCommandSwap: enabled)],
+    ));
+  }
 }
 
-Finder _row(String label) => find
-    .ancestor(of: find.text(label), matching: find.byType(GestureDetector))
-    .first;
-
-Finder _check(String label) =>
-    find.descendant(of: _row(label), matching: find.byIcon(LucideIcons.check));
+Finder _row(String label) => find.ancestor(of: find.text(label), matching: find.byType(GestureDetector)).first;
+Finder _check(String label) => find.descendant(of: _row(label), matching: find.byIcon(LucideIcons.check));
 
 Future<void> _mount(WidgetTester tester, _Fixture fixture, double width) async {
   tester.view.physicalSize = Size(width, 800);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   final compact = width < 500;
-  var swap = false;
   await tester.pumpWidget(
     ProviderScope(
       overrides: [farlinkControllerProvider.overrideWith((_) => fixture)],
-      // The compact test mounts the actual menu without assuming the desktop
-      // title bar fits below its current minimum layout width.
       child: compact
           ? ShadApp(
               theme: buildFarlinkTheme(Brightness.light),
-              home: StatefulBuilder(
-                builder: (context, setState) => ControlCenterMenu(
-                  anchor: const Rect.fromLTWH(0, 0, 100, 36),
-                  onClose: () {},
-                  onZoom: (_) {},
-                  actualSize: false,
-                  onActualSize: (_) {},
-                  pinnedToolbar: false,
-                  onTogglePinnedToolbar: () {},
-                  fullscreenBallHidden: false,
-                  onToggleFullscreenBall: () {},
-                  swapCtrlCommand: swap,
-                  onToggleCtrlCommand: () => setState(() => swap = !swap),
-                ),
+              home: ControlCenterMenu(
+                anchor: const Rect.fromLTWH(0, 0, 100, 36),
+                onClose: () {},
+                onZoom: (_) {},
+                actualSize: false,
+                onActualSize: (_) {},
+                pinnedToolbar: false,
+                onTogglePinnedToolbar: () {},
+                fullscreenBallHidden: false,
+                onToggleFullscreenBall: () {},
               ),
             )
           : const FarlinkApp(),
@@ -82,45 +95,36 @@ Future<void> _mount(WidgetTester tester, _Fixture fixture, double width) async {
 }
 
 void main() {
-  const fakeRows = [
-    ('发送系统快捷键到被控端', '系统保留的组合键由本机处理，不能在此配置转发。'),
-    ('配置快捷键', '暂不支持自定义会话快捷键。'),
-    ('配置 Windows 按键映射', '暂不支持自定义 Windows 按键映射。'),
-  ];
+  const mac = TargetPlatformVariant({TargetPlatform.macOS});
+  const send = '发送 Alt+Tab 到被控端';
+  const swap = '交换 Ctrl 与 Command';
   for (final width in [1000.0, 480.0]) {
-    testWidgets(
-      'unimplemented keyboard controls stay disabled at width $width',
-      (tester) async {
-        final fixture = _Fixture();
-        await _mount(tester, fixture, width);
-        for (final (title, explanation) in fakeRows) {
-          final row = _row(title);
-          expect(tester.widget<GestureDetector>(row).onTap, isNull);
-          expect(
-            find.descendant(of: row, matching: find.text('未接入')),
-            findsOneWidget,
-          );
-          expect(
-            find.descendant(of: row, matching: find.text(explanation)),
-            findsOneWidget,
-          );
-          expect(_check(title), findsNothing);
-          await tester.ensureVisible(find.text(title));
-          await tester.tap(find.text(title), warnIfMissed: false);
-          await tester.pumpAndSettle();
-        }
-        expect(fixture.current.latestToast, isNull);
-        expect(fixture.current.sessionOverrides, isEmpty);
-        expect(fixture.current.activeSession?.sendSystemShortcuts, isTrue);
-
-        const real = '使用 macOS 快捷键';
-        expect(tester.widget<GestureDetector>(_row(real)).onTap, isNotNull);
-        expect(_check(real), findsNothing);
-        await tester.ensureVisible(find.text(real));
-        await tester.tap(find.text(real));
+    testWidgets('keyboard fallback sends only Alt+Tab and honors watch mode at $width', variant: mac, (tester) async {
+      final fixture = _Fixture(supported: true, watchOnly: width < 500);
+      await _mount(tester, fixture, width);
+      expect(find.textContaining('本机占用时请点此发送'), findsOneWidget);
+      expect(tester.widget<GestureDetector>(_row('系统快捷键')).onTap, isNull);
+      if (width < 500) {
+        expect(tester.widget<GestureDetector>(_row(send)).onTap, isNull);
+        expect(tester.widget<GestureDetector>(_row(swap)).onTap, isNull);
+      } else {
+        await tester.ensureVisible(find.text(send));
+        await tester.tap(find.text(send));
+        expect(fixture.keys, [(0xa4, true), (9, true), (9, false), (0xa4, false)]);
+        expect(_check(swap), findsNothing);
+        await tester.ensureVisible(find.text(swap));
+        await tester.tap(find.text(swap));
         await tester.pumpAndSettle();
-        expect(_check(real), findsOneWidget);
-      },
-    );
+        expect(fixture.swapRequests, [true]);
+        expect(_check(swap), findsOneWidget);
+      }
+    });
   }
+
+  testWidgets('older core does not advertise a writable keyboard preference', variant: mac, (tester) async {
+    await _mount(tester, _Fixture(supported: false), 1000);
+    expect(find.text(swap), findsNothing);
+    expect(tester.widget<GestureDetector>(_row('配置快捷键')).onTap, isNull);
+    expect(find.text('当前桌面核心不支持保存快捷键设置。'), findsOneWidget);
+  });
 }

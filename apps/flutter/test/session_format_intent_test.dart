@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:flutter/widgets.dart';
@@ -10,8 +13,13 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 const _id = 'format-test-peer';
 
 class _FormatController extends FarlinkController {
-  _FormatController({bool trueColor = false, bool previewWasEnabled = false})
-    : super(autoStartCore: false) {
+  _FormatController({SessionMediaState media = const SessionMediaState(binding: 17,
+      hdrUnavailable: 'hdr_output_unavailable', turnUnavailable: 'signaling_unavailable')})
+      : super(autoStartCore: false) {
+    publish(media);
+  }
+
+  void publish(SessionMediaState media) {
     state = FarlinkAppState(
       activeSessionId: _id,
       snapshot: CoreSnapshot(
@@ -22,99 +30,87 @@ class _FormatController extends FarlinkController {
             remoteId: _id,
             displayName: 'Test host',
             status: 'connected',
-            trueColor: trueColor,
-            hdrEnabled: previewWasEnabled,
+            media: media,
           ),
         ],
       ),
     );
   }
 
-  int reply = -2;
-  final requests = <(String, int, int, int, int)>[];
+  final requests = <Map<String, dynamic>>[];
+  final permission = Completer<bool>();
   FarlinkAppState get current => state;
 
   @override
-  int? sendSessionQualityRequest({
-    required String remoteId,
-    required int qualityPreset,
-    required int targetFps,
-    required int bitrateCapBps,
-    required int trueColor,
-  }) {
-    requests.add((
-      remoteId,
-      qualityPreset,
-      targetFps,
-      bitrateCapBps,
-      trueColor,
-    ));
-    return reply;
+  Future<bool> requestSessionMicrophonePermission() => permission.future;
+
+  @override
+  Map<String, dynamic> sendSessionMediaRequest(String id, Map<String, dynamic> request) {
+    requests.add(request);
+    return {'ok': true, 'reconnecting': request['op'] != 'set_microphone', 'remote_id': id};
   }
 }
 
 void main() {
-  test('true-color-only -2 explains that a live change was not saved', () {
-    final ctrl = _FormatController(previewWasEnabled: true);
+  test('grant after window blur cannot start microphone uplink', () async {
+    final ctrl = _FormatController();
     addTearDown(ctrl.dispose);
-
-    ctrl.setSessionQuality(trueColor: true);
-
-    expect(ctrl.requests, [(_id, -1, -1, -1, 1)]);
-    expect(ctrl.current.latestToast?.title, '当前连接不能切换真彩，此次未保存');
-    expect(ctrl.current.latestToast?.isError, isTrue);
-    expect(ctrl.current.activeSession?.trueColor, isFalse);
-    expect(ctrl.current.activeSession?.hdrEnabled, isTrue);
-    expect(ctrl.current.sessionOverrides, isEmpty);
+    final enable = ctrl.toggleSessionMicrophone(_id, 17);
+    ctrl.suspendSessionMicrophone();
+    ctrl.permission.complete(true);
+    await enable;
+    expect(ctrl.requests, isEmpty);
+    expect(ctrl.current.activeSession?.media.microphoneActive, isFalse);
   });
 
-  test('mixed and unrelated native failures retain the general error', () {
-    final ctrl = _FormatController(trueColor: true);
+  test('a newly connected session with the same ID cannot inherit microphone consent', () async {
+    final ctrl = _FormatController();
     addTearDown(ctrl.dispose);
-
-    ctrl.setSessionQuality(trueColor: false, qualityPreset: 3);
-    expect(ctrl.requests.single, (_id, 3, -1, -1, 0));
-    expect(ctrl.current.latestToast?.title, '无法应用画质设置');
-
-    ctrl.setSessionQuality(targetFps: 60);
-    expect(ctrl.current.latestToast?.title, '无法应用画质设置');
-
-    ctrl.reply = -1;
-    ctrl.setSessionQuality(trueColor: false);
-    expect(ctrl.current.latestToast?.title, '无法应用画质设置');
-    expect(ctrl.current.activeSession?.trueColor, isTrue);
-    expect(ctrl.current.sessionOverrides, isEmpty);
+    final enable = ctrl.toggleSessionMicrophone(_id, 17);
+    ctrl.publish(const SessionMediaState(binding: 18));
+    ctrl.permission.complete(true);
+    await enable;
+    expect(ctrl.requests, isEmpty);
+    expect(ctrl.current.activeSession?.media.microphoneRequested, isFalse);
   });
 
-  test(
-    'a successful mixed request preserves quality, FPS and color intent',
-    () {
-      final ctrl = _FormatController(trueColor: true)..reply = 0;
-      addTearDown(ctrl.dispose);
+  test('TURN transport selection and release use the live session binding', () {
+    final ctrl = _FormatController(media: const SessionMediaState(binding: 17, turnTransports: 2));
+    addTearDown(ctrl.dispose);
+    final original = ctrl.current.activeSession!;
+    ctrl.useSessionTurnOnce(original, 'tcp');
+    expect(ctrl.current.activeSession?.media.turnState, isNull);
+    ctrl.publish(const SessionMediaState(binding: 18, turnState: 'relay', turnTransport: 'tcp'));
+    ctrl.useSessionTurnOnce(original, 'default');
+    expect(ctrl.requests, hasLength(1));
+    ctrl.useSessionTurnOnce(ctrl.current.activeSession!, 'default');
+    expect(ctrl.requests, [
+      {'op': 'turn_once', 'transport': 'tcp', 'media_binding': 17},
+      {'op': 'turn_once', 'transport': 'default', 'media_binding': 18},
+    ]);
+  });
 
-      ctrl.setSessionQuality(
-        qualityPreset: 2,
-        targetFps: 120,
-        bitrateCapBps: 14 * 1000000,
-        trueColor: true,
-      );
+  test('a request alone proves neither the relay route nor the output format', () {
+    final media = RemoteSessionState.fromJson({
+      'remote_id': _id, 'status': 'connecting', 'true_color': true,
+      'media': {'true_color_requested': true, 'turn_state': 'connecting', 'turn_transport': 'tcp'},
+    }).media;
+    expect(media.videoFormatLabel, '未确认');
+    expect(media.turnDetail, '正在建立 TURN/TCP');
+    expect(sessionRouteLabel(traversal: 'relay', lan: false, encrypted: false), '中转连接');
+    final output = SessionMediaState.fromCore({
+      'chroma': '444', 'decoded_bits': 10, 'texture': 'bgra8',
+    });
+    expect(output.videoFormatLabel, '真彩 4:4:4 · 解码 10 位 · BGRA 8 位');
+  });
 
-      expect(ctrl.requests.single, (_id, 2, 120, 14000000, 1));
-      expect(ctrl.current.latestToast, isNull);
-      expect(ctrl.current.sessionOverrides[_id]?.qualityPreset, 2);
-      expect(ctrl.current.sessionOverrides[_id]?.targetFps, 120);
-      expect(ctrl.current.sessionOverrides[_id]?.bitrateCapBps, 14000000);
-      expect(ctrl.current.sessionOverrides[_id]?.trueColor, isTrue);
-    },
-  );
-
-  testWidgets('desktop format controls do not operate the HDR preview', (
+  testWidgets('desktop requests true color without enabling unsupported HDR', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final ctrl = _FormatController(previewWasEnabled: true);
+    final ctrl = _FormatController();
     await tester.pumpWidget(
       ProviderScope(
         overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
@@ -130,8 +126,6 @@ void main() {
             onTogglePinnedToolbar: () {},
             fullscreenBallHidden: false,
             onToggleFullscreenBall: () {},
-            swapCtrlCommand: false,
-            onToggleCtrlCommand: () {},
           ),
         ),
       ),
@@ -140,33 +134,22 @@ void main() {
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
     expect(find.text('4:4:4'), findsOneWidget);
-    expect(find.text('勾选状态仅表示连接配置，未验证实际输出。'), findsOneWidget);
-    expect(find.text('未接入'), findsOneWidget);
+    expect(find.text('切换时会重新连接。'), findsOneWidget);
+    expect(find.text('当前渲染路径不支持 HDR 输出。'), findsOneWidget);
 
     await tester.ensureVisible(find.text('HDR'));
     await tester.tap(find.text('HDR'));
     await tester.pumpAndSettle();
     expect(ctrl.requests, isEmpty);
     expect(ctrl.current.latestToast, isNull);
-    expect(ctrl.current.activeSession?.trueColor, isFalse);
+    expect(ctrl.current.activeSession?.media.chroma, 'unknown');
 
     await tester.ensureVisible(find.text('真彩'));
     await tester.tap(find.text('真彩'));
     await tester.pumpAndSettle();
-    expect(ctrl.requests.single, (_id, -1, -1, -1, 1));
-    expect(ctrl.current.latestToast?.title, '当前连接不能切换真彩，此次未保存');
-    expect(ctrl.current.activeSession?.trueColor, isFalse);
-    expect(ctrl.current.activeSession?.hdrEnabled, isTrue);
+    expect(ctrl.requests.single, {'op': 'set_true_color', 'enabled': true, 'media_binding': 17});
+    expect(ctrl.current.activeSession?.media.chroma, 'unknown');
+    expect(ctrl.current.activeSession?.media.trueColorRequested, isFalse);
     expect(ctrl.current.sessionOverrides, isEmpty);
-
-    // Nearby quality and session controls retain their original behavior.
-    expect(find.text('使用安全中转连接'), findsOneWidget);
-    ctrl.reply = 0;
-    await tester.ensureVisible(find.text('自动（高清）'));
-    await tester.tap(find.text('自动（高清）'));
-    await tester.pumpAndSettle();
-    expect(ctrl.requests.last, (_id, 2, -1, 0, -1));
-    expect(ctrl.current.sessionOverrides[_id]?.qualityPreset, 2);
-    expect(ctrl.current.activeSession?.hdrEnabled, isTrue);
   });
 }

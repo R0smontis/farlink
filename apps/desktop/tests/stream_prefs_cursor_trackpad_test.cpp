@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <cursor_image_codec.h>
+#include <nlohmann/json.hpp>
 #include <remote_action.h>
 
 #include "config_center/config_center.h"
@@ -34,13 +35,16 @@ void TestConfigCenterStreamOptionPersistence() {
 
   const std::string dev_a = "peer-device-A";
   const std::string dev_b = "peer-device-B";
+  const nlohmann::json shortcuts = {
+      {"fullscreen", {5, 0x09}}, {"local", {{1, 0x0e}, {2, 0x10}}},
+  };
 
   {
     ConfigCenter cfg(ini_path);
     // Verify clean defaults before any writes.
     assert(!cfg.IsMacPermissionPromptDismissed());
     assert(cfg.SetMacPermissionPromptDismissed(true) == 0);
-    assert(cfg.GetSelectedDisplay(dev_a) == 0);
+    assert(cfg.GetSelectedDisplay(dev_a) == -1);
     assert(cfg.GetDeviceVideoFrameRatePreference(dev_a) ==
            cfg.GetVideoFrameRatePreference());
     assert(!cfg.IsWindowScaleActual(dev_a));
@@ -54,6 +58,11 @@ void TestConfigCenterStreamOptionPersistence() {
     assert(cfg.IsTrackpadPinchZoomEnabled(dev_a));
     assert(cfg.IsFloatingBallDockedRight(dev_a));
     assert(!cfg.GetFloatingBallPosY(dev_a).has_value());
+    assert(!cfg.IsCtrlCommandSwapEnabled(dev_a));
+    assert(cfg.SetCtrlCommandSwapEnabled(dev_a, true) == 0);
+    assert(cfg.SetForegroundShortcuts(shortcuts) == 0);
+    // A conflicting exception must not overwrite the saved profile.
+    assert(cfg.SetForegroundShortcuts({{"local", {{3, 0x18}}}}) == -2);
 
     // Persist all 13 per-device preferences for dev_a.
     assert(cfg.SetSelectedDisplay(dev_a, 2) == 0);
@@ -79,7 +88,7 @@ void TestConfigCenterStreamOptionPersistence() {
     assert(cfg.GetAudioVolumePercent(dev_b) == 0);
 
     // Untouched device dev_b keeps defaults (except clamped volume written above).
-    assert(cfg.GetSelectedDisplay(dev_b) == 0);
+    assert(cfg.GetSelectedDisplay(dev_b) == -1);
     assert(!cfg.IsWindowScaleActual(dev_b));
     assert(!cfg.IsWatchModeEnabled(dev_b));
     assert(!cfg.IsStreamFullscreenEnabled(dev_b));
@@ -111,6 +120,9 @@ void TestConfigCenterStreamOptionPersistence() {
     assert(!reloaded.IsFloatingBallDockedRight(dev_a));
     assert(reloaded.GetFloatingBallPosY(dev_a).has_value());
     assert(*reloaded.GetFloatingBallPosY(dev_a) == 240);
+    assert(reloaded.IsCtrlCommandSwapEnabled(dev_a));
+    assert(!reloaded.IsCtrlCommandSwapEnabled(dev_b));
+    assert(reloaded.GetForegroundShortcuts() == shortcuts);
 
     // Explicitly setting privacy mode false distinguishes "saved off" from unset.
     assert(reloaded.SetDevicePrivacyMode(dev_a, false) == 0);

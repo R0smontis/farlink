@@ -152,20 +152,13 @@ func (h *Hub) OnlineDeviceMeta(deviceID string) (online bool, platform, version 
 }
 
 func (h *Hub) registerClient(c *Client, userID, publicKey string, iceVer, resumeVer int) {
-	var acctUID int64
-	if publicKey != "" {
-		if ad, err := h.store.GetAccountDeviceByPublicKey(publicKey); err == nil {
-			acctUID = ad.UserID
-		}
-	}
-
 	c.mu.Lock()
 	c.authenticated = true
 	c.userID = userID
 	c.publicKey = publicKey
 	c.iceConfigVersion = iceVer
 	c.sessionResumeVersion = resumeVer
-	c.accountUserID = acctUID
+	c.accountUserID = 0
 	c.challenge = nil
 	c.mu.Unlock()
 
@@ -177,6 +170,7 @@ func (h *Hub) registerClient(c *Client, userID, publicKey string, iceVer, resume
 	h.clientsByID[userID] = c
 	if publicKey != "" && isHostIdentity(userID) {
 		h.clientsByPub[publicKey] = c
+		h.refreshAccountBindingLocked(c, publicKey)
 	}
 	h.mu.Unlock()
 
@@ -388,17 +382,35 @@ func (h *Hub) broadcastPresence(deviceID string, online bool, src *Client) {
 	}
 }
 
-// RefreshAccountBinding updates a live client's cached accountUserID after HTTPS login/logout.
-func (h *Hub) RefreshAccountBinding(publicKey string, accountUserID int64) {
-	h.mu.RLock()
-	cl := h.clientsByPub[publicKey]
-	h.mu.RUnlock()
-	if cl == nil {
-		return
+// Read the committed binding while serialized with registration and other updates.
+func (h *Hub) RefreshAccountBinding(publicKey string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c := h.clientsByPub[publicKey]; c != nil {
+		h.refreshAccountBindingLocked(c, publicKey)
 	}
-	cl.mu.Lock()
-	cl.accountUserID = accountUserID
-	cl.mu.Unlock()
+}
+
+func (h *Hub) refreshAccountBindingLocked(c *Client, publicKey string) {
+	var userID int64
+	if device, err := h.store.GetAccountDeviceByPublicKey(publicKey); err == nil {
+		userID = device.UserID
+	}
+	c.mu.Lock()
+	c.accountUserID = userID
+	c.mu.Unlock()
+}
+
+func (h *Hub) NotifyDeviceUnbound(old store.AccountDevice, reason, reboundKey string) {
+	h.RefreshAccountBinding(old.PublicKey)
+	extra := old.PublicKey
+	if extra == reboundKey {
+		extra = ""
+	}
+	h.NotifyAccountEvent(old.UserID, map[string]any{
+		"type": "account_device_revoked", "device_id": old.DeviceID,
+		"public_key": old.PublicKey, "reason": reason,
+	}, extra, reboundKey)
 }
 
 // NotifyAccountEvent broadcasts an account event (joined/updated/revoked) to all
@@ -427,7 +439,10 @@ func (h *Hub) NotifyAccountEvent(userID int64, payload map[string]any, extraPubl
 	h.mu.RUnlock()
 
 	for t := range targets {
-		_ = t.sendRaw(data)
+		if err := t.sendRaw(data); err != nil {
+			// Reconnecting hosts fetch a fresh roster after a lost notification.
+			_ = t.conn.Close()
+		}
 	}
 }
 

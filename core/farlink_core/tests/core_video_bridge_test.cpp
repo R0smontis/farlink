@@ -161,21 +161,33 @@ void TestNativeDeliveryAndSnapshot() {
         "failed CPU readback does not trigger dispatcher retry");
   CheckLatest(test, 50);
 
+#ifdef __APPLE__
+  CVPixelBufferRef buffer = nullptr;
+  Check(CVPixelBufferCreate(nullptr, 4, 4, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            nullptr, &buffer) == kCVReturnSuccess, "create native NV12 input");
   MiniRtcNativeVideoFrame native{};
   native.type = MiniRtcNativeVideoFrameCVPixelBuffer;
   native.width = native.height = 4;
-  native.payload.cv_pixel_buffer = &cpu;
+  native.payload.cv_pixel_buffer = buffer;
   test.callback = [&](void*, const char* id, int32_t w, int32_t h,
                       const uint8_t* pixels, size_t size, void* obj, uint64_t seq) {
     Check(std::string_view(id) == "apple" && w == 4 && h == 4 && !pixels &&
-              size == 0 && obj == &cpu && seq == 2,
+              size == 0 && obj == buffer && seq == 2,
           "Apple passes the original borrowed CVPixelBuffer through ABI 2");
     ++seen;
   };
   Check(test.bridge.SubmitNativeFrame("apple", native, {}) ==
             SubmitResult::submitted && seen == 2, "unchanged Apple native path");
+  Check(std::string_view(test.bridge.MediaOutput().chroma) == "420", "observed native NV12");
+  CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+      kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVAttachmentMode_ShouldPropagate);
+  Check(test.bridge.SubmitNativeFrame("apple", native, {}) == SubmitResult::dropped &&
+            test.bridge.MediaOutput().hdr_input && seen == 2, "HDR cannot reach an SDR texture");
+  CFRelease(buffer);
+#endif
   CheckLatest(test, 50);
   test.bridge.SetSelectedStream("selected");
+  Check(std::string_view(test.bridge.MediaOutput().chroma) == "unknown", "discard retired format");
   Check(!test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
         "previous stream can't become the new stream snapshot");
 }
@@ -217,6 +229,8 @@ void TestConcurrentCallbackLease() {
         "latest snapshot cleared with callback still reading");
   callback_gate.Open();
   worker.join();
+  Check(std::string_view(test.bridge.MediaOutput().chroma) == "unknown",
+        "a late callback must not restore the retired stream's format");
 }
 
 void TestDiscardDuringReadback() {
@@ -239,10 +253,45 @@ void TestDiscardDuringReadback() {
         "native work cannot resurrect a discarded snapshot");
 }
 
+#ifdef __APPLE__
+void TestTrueColorTexture() {
+  Harness test;
+  bool delivered = false;
+  test.callback = [&](void*, const char*, int32_t, int32_t, const uint8_t* pixels,
+                      size_t size, void* image, uint64_t) {
+    Check(!pixels && !size && image && CVPixelBufferGetPixelFormatType(
+        static_cast<CVPixelBufferRef>(image)) == kCVPixelFormatType_32BGRA,
+        "4:4:4 output reaches a Flutter-supported RGB texture");
+    delivered = true;
+  };
+  const bool playback = crossdesk::MacTrueColorTexture::PlaybackAvailable();
+  std::printf("HEVC 4:4:4 hardware encoder=%d, Flutter texture=%d\n",
+              crossdesk::MacTrueColorEncoderAvailable(), playback);
+  if (!playback) return;
+  CVPixelBufferRef input = nullptr;
+  Check(CVPixelBufferCreate(nullptr, 64, 64, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+                            nullptr, &input) == kCVReturnSuccess, "create a real 10-bit 4:4:4 source");
+  MiniRtcNativeVideoFrame frame{};
+  frame.type = MiniRtcNativeVideoFrameCVPixelBuffer;
+  frame.width = frame.height = 64;
+  frame.payload.cv_pixel_buffer = input;
+  Check(test.bridge.SubmitNativeFrame("apple", frame, {}) == SubmitResult::submitted && delivered,
+        "deliver the converted image");
+  CFRelease(input);
+  const auto report = test.bridge.MediaOutput();
+  Check(std::string_view(report.chroma) == "444" && report.decoded_bits == 10 &&
+        std::string_view(report.texture) == "bgra8" && !report.hdr_input,
+        "report decoder precision separately from the SDR output texture");
+}
+#endif
+
 }  // namespace
 
 int main() {
   TestNativeDeliveryAndSnapshot();
+#ifdef __APPLE__
+  TestTrueColorTexture();
+#endif
   TestConcurrentCallbackLease();
   TestDiscardDuringReadback();
   std::puts("core_video_bridge_test passed");

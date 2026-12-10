@@ -62,5 +62,8 @@ function setup_options_and_dependencies(enable_dependencies)
     end
     add_requires("openssl3 3.3.2", {system = false})
     add_requires("cpp-httplib v0.26.0", {configs = {ssl = true}})
+    if not is_plat("macosx") then
+        add_requires("libcurl 8.21.0", {configs = {shared = false, openssl3 = true}})
+    end
     add_requires("tinyfiledialogs 3.15.1")
 end

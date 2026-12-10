@@ -46,14 +46,17 @@ func (s *Server) handleTrustMesh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	selfDev, err := s.store.GetAccountDevice(user.ID, sess.DeviceID)
-	if err != nil {
+	if err != nil || selfDev.PublicKey != sess.PublicKey {
 		writeError(w, http.StatusNotFound, "device_not_bound", "Current device is not bound to this account")
 		return
 	}
-	peers, err := s.store.ListTrustMeshPeers(user.ID, sess.DeviceID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query trust mesh")
-		return
+	peers := []store.AccountDevice{}
+	if selfDev.AutoTrustEnabled {
+		peers, err = s.store.ListTrustMeshPeers(user.ID, sess.DeviceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "db_error", "Failed to query trust mesh")
+			return
+		}
 	}
 	for i := range peers {
 		peers[i].Online = s.hub.IsOnline(peers[i].DeviceID)
@@ -65,7 +68,7 @@ func (s *Server) handleTrustMesh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.requireAuth(w, r)
+	user, session, ok := s.requireAuth(w, r)
 	if !ok {
 		return
 	}
@@ -73,6 +76,10 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	var req updateDeviceRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid request body")
+		return
+	}
+	if req.AutoTrustEnabled != nil && *req.AutoTrustEnabled && deviceID != session.DeviceID {
+		writeError(w, http.StatusForbidden, "local_device_required", "Enable account trust on that device")
 		return
 	}
 	updated, err := s.store.UpdateAccountDevice(user.ID, deviceID, store.AccountDevicePatch{
@@ -119,14 +126,7 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Detach from live account group and push real-time revocation to both peers and revoked device
-	s.hub.RefreshAccountBinding(removed.PublicKey, 0)
-	s.hub.NotifyAccountEvent(user.ID, map[string]any{
-		"type":       "account_device_revoked",
-		"device_id":  removed.DeviceID,
-		"public_key": removed.PublicKey,
-		"reason":     "revoked",
-	}, removed.PublicKey, "")
+	s.hub.NotifyDeviceUnbound(*removed, "revoked", "")
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,

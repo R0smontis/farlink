@@ -39,6 +39,8 @@ public:
 
   void SetEventType(uint32_t event_type);
   uint32_t event_type() const;
+  // Flutter owns the event loop and samples OS changes only during approved sessions.
+  void ArmForSessionSharing() { events_enabled_.store(true, std::memory_order_release); }
 
   void Initialize();
   void Shutdown();
@@ -54,6 +56,8 @@ public:
                    PeerEventHandler* source);
   void ForgetWeb(const std::string& remote_id);
   void SetFileSupport(const std::string& remote_id, PeerEventHandler* source, bool supported);
+  void RevokeHostedFiles();
+  void ResetHostedFileGrant(const std::string& remote_id);
   void ReceiveFiles(const char* data, size_t size, const std::string& remote_id,
                     PeerEventHandler* source);
   // Image clipboard sync (PNG, chunked binary framing on the clipboard
@@ -83,6 +87,8 @@ private:
     std::weak_ptr<PeerEventHandler> events;
     std::weak_ptr<gui_detail::RemoteSession> viewer;
     bool controlling = false;
+    std::mutex assembly_mutex;
+    uint64_t generation = 0;
     clipboard_image::Assembler assembler;
   };
   bool FileSessionActive(const std::string& remote_id, const std::shared_ptr<FileSession>& session);

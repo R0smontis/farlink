@@ -36,6 +36,7 @@ class ScreenCapturerLinux : public ScreenCapturer {
   // A viewer subscription idles X11 readback while the session stays live.
   void SetX11VideoWanted(bool wanted);
   int SwitchTo(int monitor_index) override;
+  int SwitchToKeyed(int monitor_index, const std::string& key) override;
   int ResetToInitialMonitor() override;
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;

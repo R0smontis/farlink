@@ -554,6 +554,8 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"所有接口共用一个端口，包括 VPN。分享时请选择实际 IP；关闭后恢复各 IP 的独立端口。", {"所有接口共用一个端口，包括 VPN。分享时请选择实际 IP；关闭后恢复各 IP 的独立端口。", "Use one port on all interfaces, including VPNs. Select an actual IP to share. Turn off to restore separate ports per IP.", "Один порт для всех интерфейсов, включая VPN. Для подключения выберите реальный IP. Отключение вернёт отдельные порты для каждого IP.", "所有介面共用一個連接埠，包括 VPN。分享時請選擇實際 IP；關閉後恢復各 IP 的獨立連接埠。", "VPN を含む全インターフェースで同じポートを使います。共有には実際の IP を選択してください。オフにすると IP ごとのポートに戻ります。", "VPN을 포함한 모든 인터페이스가 하나의 포트를 사용합니다. 공유할 실제 IP를 선택하세요. 끄면 IP별 포트가 복원됩니다.", "Ein Port für alle Schnittstellen, einschließlich VPN. Zum Teilen eine tatsächliche IP wählen. Ausschalten stellt die Ports pro IP wieder her.", "Un port commun à toutes les interfaces, VPN inclus. Choisissez une IP réelle à partager. Désactivez pour rétablir les ports propres à chaque IP.", "Un puerto para todas las interfaces, incluidas las VPN. Seleccione una IP real para compartir. Desactive para restaurar los puertos de cada IP.", "Uma porta para todas as interfaces, incluindo VPNs. Selecione um IP real para compartilhar. Desative para restaurar as portas de cada IP."}},
   {"可信设备", {"可信设备", "Trusted devices", "Доверенные устройства", "可信裝置", "信頼済みデバイス", "신뢰하는 기기", "Vertrauenswürdige Geräte", "Appareils de confiance", "Dispositivos de confianza", "Dispositivos confiáveis"}},
   {"仅允许可信设备控制", {"仅允许可信设备控制", "Only allow trusted devices", "Разрешать только доверенные устройства", "僅允許可信裝置控制", "信頼済みデバイスのみ許可", "신뢰하는 기기만 제어 허용", "Nur vertrauenswürdige Geräte zulassen", "Autoriser uniquement les appareils de confiance", "Permitir solo dispositivos de confianza", "Permitir apenas dispositivos confiáveis"}},
+  {"允许他人远程协助", {"允许他人远程协助", "Allow incoming remote assistance", "Разрешить входящую удалённую помощь", "允許他人遠端協助", "リモートアシスタンスの受信を許可", "다른 사람의 원격 지원 허용", "Eingehende Fernunterstützung zulassen", "Autoriser l’assistance à distance entrante", "Permitir asistencia remota entrante", "Permitir assistência remota de entrada"}},
+  {"允许同账号控制本设备", {"允许同账号控制本设备", "Allow control by devices on the same account", "Разрешить управление с устройств той же учётной записи", "允許同帳號控制本裝置", "同じアカウントのデバイスによる操作を許可", "같은 계정의 기기에서 제어 허용", "Steuerung durch Geräte desselben Kontos zulassen", "Autoriser le contrôle par les appareils du même compte", "Permitir el control desde dispositivos de la misma cuenta", "Permitir controle por dispositivos da mesma conta"}},
   {"管理可信设备", {"管理可信设备", "Manage trusted devices", "Управление доверенными устройствами", "管理可信裝置", "信頼済みデバイスを管理", "신뢰하는 기기 관리", "Vertrauenswürdige Geräte verwalten", "Gérer les appareils de confiance", "Administrar dispositivos de confianza", "Gerenciar dispositivos confiáveis"}},
   {"可添加的已连接设备", {"可添加的已连接设备", "Connected devices available to trust", "Подключённые устройства для добавления", "可新增的已連線裝置", "追加可能な接続中のデバイス", "추가 가능한 연결된 기기", "Verbundene Geräte zum Hinzufügen", "Appareils connectés à ajouter", "Dispositivos conectados que puedes añadir", "Dispositivos conectados disponíveis"}},
   {"信任此设备", {"信任此设备", "Trust this device", "Доверять устройству", "信任此裝置", "このデバイスを信頼", "이 기기 신뢰", "Diesem Gerät vertrauen", "Faire confiance à cet appareil", "Confiar en este dispositivo", "Confiar neste dispositivo"}},
@@ -724,6 +726,8 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"console_setting_host", "服务器地址"},
   {"console_setting_port", "信令端口"},
   {"console_setting_privacy", "连接时自动开启隐私屏"},
+  {"console_setting_remote_assist", "允许他人远程协助"},
+  {"console_setting_same_account_control", "允许同账号控制本设备"},
   {"console_setting_files", "文件保存目录"},
   {"console_setting_autostart", "登录桌面时自启"},
   {"console_setting_daemon", "守护进程（无头控制台中不生效）"},
@@ -1251,6 +1255,8 @@ inline constexpr const char* kSlintLiterals[] = {
   X(console_setting_host) \
   X(console_setting_port) \
   X(console_setting_privacy) \
+  X(console_setting_remote_assist) \
+  X(console_setting_same_account_control) \
   X(console_setting_files) \
   X(console_setting_autostart) \
   X(console_setting_daemon) \

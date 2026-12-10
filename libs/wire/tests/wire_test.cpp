@@ -55,6 +55,18 @@ int main() {
   ok &= Expect(!parsed_invalid.from_json("{\"type\":-1}"),
                "invalid RemoteAction JSON should be rejected");
 
+  crossdesk::RemoteAction microphone{};
+  microphone.type = crossdesk::ControlType::microphone_request;
+  microphone.microphone = {17, false, crossdesk::MicrophoneReply::off};
+  crossdesk::RemoteAction received_voice{};
+  ok &= Expect(received_voice.from_json(microphone.to_json()) &&
+                   !received_voice.microphone.enable && received_voice.microphone.id == 17,
+               "closing the microphone must retain the request id and release the stream");
+  ok &= Expect(!received_voice.from_json(R"({"type":34,"microphone":{"id":17,"enable":"true"}})") &&
+                   !received_voice.from_json(R"({"type":35,"microphone":{"id":0,"reply":2}})") &&
+                   !received_voice.from_json(R"({"type":35,"microphone":{"id":17,"reply":99}})"),
+               "invalid microphone consent or status must be rejected");
+
   crossdesk::RemoteAction unknown_action{};
   unknown_action.type = static_cast<crossdesk::ControlType>(999);
   ok &= Expect(unknown_action.to_json().empty(),
@@ -281,6 +293,7 @@ int main() {
         "Host", {}, true, "1.5.3-20260928");
     capable.i.supports_relative_mouse = true;
     capable.i.supports_shell_file_drag = true;
+    capable.i.accepts_host_mute_status = true;
     const auto capable_json = capable.to_json();
     crossdesk::RemoteAction parsed_capable{};
     ok &= Expect(parsed_capable.from_json(capable_json) &&
@@ -288,6 +301,8 @@ int main() {
                  "supports_relative_mouse must survive a JSON round trip");
     ok &= Expect(parsed_capable.i.supports_shell_file_drag,
                  "compatible peers must negotiate shell drag independently of the file browser");
+    ok &= Expect(parsed_capable.i.accepts_host_mute_status,
+                 "controller can receive host output reports independently of muting its own output");
     crossdesk::FreeRemoteAction(parsed_capable);
     crossdesk::FreeRemoteAction(capable);
     ok &= Expect(capable_json.find("supports_relative_mouse") != std::string::npos,
@@ -301,7 +316,19 @@ int main() {
                  "host info without the capability must default to unsupported");
     ok &= Expect(!legacy_host.i.supports_shell_file_drag,
                  "legacy peers must not start a native shell drag");
+    ok &= Expect(!legacy_host.i.accepts_host_mute_status, "legacy peer must not receive mute status");
     crossdesk::FreeRemoteAction(legacy_host);
+  }
+
+  for (auto state : {crossdesk::HostMuteState::unknown, crossdesk::HostMuteState::unmuted,
+                     crossdesk::HostMuteState::muted}) {
+    crossdesk::RemoteAction report{}, received{};
+    report.type = crossdesk::ControlType::host_mute_status;
+    report.host_mute_state = state;
+    ok &= Expect(received.from_json(report.to_json()) && received.type == report.type &&
+                     received.host_mute_state == state, "host output report lost its state");
+    ok &= Expect(!received.from_json("{\"type\":38,\"host_mute_status\":3}"),
+                 "an unknown wire value must not be interpreted as a muted output");
   }
 
   const std::string name = "example.txt";
@@ -434,6 +461,41 @@ int main() {
                               R"({"type":21,"display_id":0,"display_key":"screen","request_id":1})",
                               R"({"type":21,"display_id":0,"display_key":"screen","request_id":1,"accepted":1})"})
     ok &= Expect(!parsed_select.from_json(request), "keyed selection degraded to slot-only");
+  crossdesk::RemoteAction dpi{};
+  dpi.type = crossdesk::ControlType::display_scale_status;
+  dpi.resolution_change = {7, "display/7", {1920, 1080}, 18, true, 200};
+  dpi.display_resolutions = {{7, "display/7", {960, 540}, {}, true, true, 200, {100, 200}}};
+  ok &= Expect(parsed_select.from_json(dpi.to_json()) &&
+               parsed_select.resolution_change.scale_percent == 200 &&
+               parsed_select.resolution_change.resolution.width == 1920 &&
+               parsed_select.display_resolutions == dpi.display_resolutions,
+               "scale reply lost the prior mode precondition or resulting density");
+  dpi.resolution_change.scale_percent = 501;
+  ok &= Expect(dpi.to_json().empty(), "unsupported density serialized as a valid change");
+
+  crossdesk::RemoteAction virtual_screen{};
+  virtual_screen.type = crossdesk::ControlType::session_virtual_display;
+  virtual_screen.virtual_display = {4, true, false, {}};
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
+               parsed_select.virtual_display.create && !parsed_select.virtual_display.accepted,
+               "creation command was mistaken for host confirmation");
+  virtual_screen.type = crossdesk::ControlType::session_virtual_display_status;
+  virtual_screen.virtual_display = {4, true, true, "display/7"};
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
+               parsed_select.virtual_display.accepted &&
+               parsed_select.virtual_display.display_key == "display/7",
+               "confirmed create lost the opaque owner key");
+  virtual_screen.virtual_display = {5, false, false, "display/7"};
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
+               !parsed_select.virtual_display.accepted &&
+               parsed_select.virtual_display.display_key == "display/7",
+               "failed native teardown lost its owned display identity");
+  for (const char* bad : {
+      R"({"type":32,"virtual_display":{"request_id":1,"create":false,"display_key":""}})",
+      R"({"type":32,"virtual_display":{"request_id":1,"create":true,"display_key":"unowned"}})",
+      R"({"type":33,"virtual_display":{"request_id":1,"create":true,"display_key":"","accepted":true}})",
+      R"({"type":33,"virtual_display":{"request_id":1,"create":false,"display_key":"a\u0000b","accepted":true}})"})
+    ok &= Expect(!parsed_select.from_json(bad), "unbound or malformed virtual screen receipt accepted");
   ok &= Expect(crossdesk::ResolveDisplayStreamId(nullptr, 1) == "Display1" &&
                    crossdesk::ResolveDisplayStreamId("invalid", 3, 1) ==
                        "Display2",

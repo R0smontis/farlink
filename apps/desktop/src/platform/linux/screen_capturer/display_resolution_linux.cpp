@@ -335,12 +335,23 @@ std::vector<DisplayResolutionInfo> QueryLinuxDisplayResolutions(
     if (!current) continue;
     info.current = ModeSize(*current, state.rotation);
     if (!ValidDisplayResolution(info.current)) continue;
+    info.source_selectable = true;
     for (auto mode : Choices(session, state))
       info.modes.push_back(ModeSize(*session.FindMode(mode), state.rotation));
     result.push_back(std::move(info));
   }
   if (session.trap->SyncAndGetError()) return {};
   return result;
+}
+
+bool WithLinuxDisplayIdentity(const DisplayInfo& display, const std::string& key,
+                              const std::function<bool()>& select) {
+  RandrSession session;
+  ModeState state;
+  std::string actual;
+  return session.Resolve(reinterpret_cast<uintptr_t>(display.handle), display.name,
+                         state, actual) && actual == key &&
+         session.trap->SyncAndGetError() == 0 && select();
 }
 
 bool ApplyLinuxDisplayResolution(const std::vector<DisplayInfo>& displays,

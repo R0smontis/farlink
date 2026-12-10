@@ -371,6 +371,11 @@ void PeerEventHandler::OnReceiveAudioBuffer(
     return;
   }
 
+  if (src_id && std::string_view(src_id, src_id_size) == kMicrophoneStream) {
+    runtime->ReceiveMicrophone(handler->ConnectionKey(user_id, user_id_size),
+                              handler, data, size);
+    return;
+  }
   std::lock_guard delivery_lock(runtime->audio_delivery_mutex_);
   const auto session =
       runtime->FindRemoteSession(handler->ConnectionKey(user_id, user_id_size));

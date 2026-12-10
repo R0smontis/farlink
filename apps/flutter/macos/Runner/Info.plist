@@ -28,5 +28,7 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>When you enable the microphone in a remote session, Farlink sends your voice to the other device’s speakers.</string>
 </dict>
 </plist>

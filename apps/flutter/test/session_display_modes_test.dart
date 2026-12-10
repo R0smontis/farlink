@@ -1,7 +1,7 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_displays.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
-import 'package:farlink_app/ui/dialogs/session_tools_dialog.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +12,17 @@ const _peer = 'display-peer';
 const _large = [3840, 2160];
 const _current = [2560, 1440];
 const _unusual = [1872, 1248];
+const _panel = {
+  'display_id': 0, 'name': 'Panel', 'display_key': 'panel', 'mode_key': 'panel',
+  'is_virtual': false, 'scale_percent': 100,
+};
+const _virtual = {
+  'display_id': 7, 'name': 'Farlink Virtual Display', 'display_key': 'virtual',
+  'mode_key': 'virtual', 'is_virtual': true, 'scale_percent': 150,
+};
+const _target = {
+  'display_binding': 1, 'display_revision': 1, 'display_id': 0, 'display_key': 'panel',
+};
 
 class _Controller extends FarlinkController {
   _Controller() : super(autoStartCore: false) {
@@ -22,7 +33,17 @@ class _Controller extends FarlinkController {
 
   void show({
     String? id = _peer,
-    int selectedDisplay = 0,
+    int binding = 1,
+    int revision = 1,
+    int received = 0,
+    int? pendingDisplay,
+    List<Map<String, Object>> sources = const [_panel, _virtual],
+    bool canCreate = false,
+    String? owned,
+    bool virtualPending = false,
+    String virtualError = '',
+    Map<String, Object?>? followDisplay,
+    bool displayModePending = false,
     bool watchOnly = false,
     bool locked = false,
     bool mobile = false,
@@ -40,8 +61,16 @@ class _Controller extends FarlinkController {
               remoteId: id,
               displayName: 'Test host',
               status: status,
-              selectedDisplay: selectedDisplay,
               displayCount: 2,
+              displays: SessionDisplays.parse({
+                'display_binding': binding, 'display_revision': revision,
+                'display_sources': sources, 'received_display': received,
+                'pending_display': pendingDisplay, 'can_create_virtual_display': canCreate,
+                'owned_virtual_key': owned, 'virtual_display_pending': virtualPending,
+                'virtual_display_error': virtualError,
+                'display_mode_pending': displayModePending,
+                'follow_display': followDisplay,
+              }),
               watchOnly: watchOnly,
               viewOnlyLocked: locked,
             ),
@@ -56,12 +85,33 @@ Map<String, dynamic> _snapshot({
   Object? modes = const [_current, _large, _unusual, _large],
   bool pending = false,
   bool failed = false,
+  bool failedScale = false,
+  int scale = 100,
+  List<Object> scales = const [100, 200],
+  bool? canFollow,
+  bool following = false,
+  Object? followLocalSize,
+  String followError = '',
+  bool? canRestore,
+  bool followingHost = false,
+  bool failedRestore = false,
 }) => {
   'ok': true,
   'current': current,
   'modes': modes,
   'pending': pending,
   'failed': failed,
+  'failed_scale': failedScale,
+  'scale_percent': scale,
+  'scales': scales,
+  if (canFollow != null) 'can_follow': canFollow,
+  if (canFollow != null) 'following': following,
+  if (canFollow != null) 'follow_local_size': followLocalSize ??
+      (following ? const [1280, 720] : null),
+  if (canFollow != null) 'follow_error': followError,
+  if (canRestore != null) 'can_restore': canRestore,
+  if (canRestore != null) 'following_host': followingHost,
+  'failed_restore': failedRestore,
 };
 
 class _DisplayTool {
@@ -73,7 +123,8 @@ class _DisplayTool {
   Map<String, dynamic>? call(String id, Map<String, dynamic> request) {
     calls.add((id, request));
     if (request['op'] == 'display_modes') {
-      return reply;
+      final data = reply;
+      return data?['ok'] == true ? {...request, ...data!} : data;
     }
     if (updateOnWrite && requestReply?['ok'] == true) {
       reply = _snapshot(pending: true);
@@ -111,8 +162,6 @@ Future<void> _mount(
           onTogglePinnedToolbar: () {},
           fullscreenBallHidden: false,
           onToggleFullscreenBall: () {},
-          swapCtrlCommand: false,
-          onToggleCtrlCommand: () {},
         ),
       ),
     ),
@@ -157,9 +206,9 @@ void main() {
     final flow = tool.calls.sublist(tool.calls.length - 3);
     expect(flow.map((call) => call.$1), everyElement(_peer));
     expect(flow.map((call) => call.$2), [
-      {'op': 'display_modes'},
-      {'op': 'set_display_mode', 'width': 3840, 'height': 2160},
-      {'op': 'display_modes'},
+      {'op': 'display_modes', ..._target},
+      {'op': 'set_display_mode', 'width': 3840, 'height': 2160, ..._target},
+      {'op': 'display_modes', ..._target},
     ]);
     expect(tool.writes, hasLength(1));
     expect(find.text('等待被控端确认…'), findsOneWidget);
@@ -245,9 +294,9 @@ void main() {
     },
   );
 
-  for (final switchScreen in [true, false]) {
+  for (final topologyChanged in [true, false]) {
     testWidgets(
-      'stale display menu refuses ${switchScreen ? 'selected screen ABA' : 'same peer reconnect'}',
+      'stale display dialog refuses ${topologyChanged ? 'topology ABA' : 'same peer reconnect'}',
       (tester) async {
         final ctrl = _Controller();
         final tool = _DisplayTool();
@@ -255,11 +304,15 @@ void main() {
         await _open(tester);
 
         // Coalesce the change before paint while the old button still exists.
-        ctrl.show(id: switchScreen ? _peer : null, selectedDisplay: 1);
+        if (topologyChanged) {
+          ctrl.show(revision: 2);
+        } else {
+          ctrl.show(id: null);
+        }
         ctrl.show();
         await tester.tap(_mode('3840 × 2160'));
         await tester.pump();
-        expect(find.text('会话或显示屏已变更，请重新打开分辨率管理'), findsOneWidget);
+        expect(find.text('会话或显示屏已变更，请重新打开显示设置'), findsOneWidget);
         final retiredCalls = tool.calls.length;
         await tester.pump(const Duration(milliseconds: 1400));
         expect(tool.calls, hasLength(retiredCalls));
@@ -267,6 +320,98 @@ void main() {
       },
     );
   }
+
+  testWidgets('each display has independently acknowledged modes and density', (tester) async {
+    final tool = _DisplayTool();
+    await _mount(tester, _Controller(), tool);
+    await _open(tester);
+    await tester.tap(find.byType(ShadSelect<int>));
+    await tester.pumpAndSettle();
+    tool.reply = _snapshot(current: _unusual, scale: 150, scales: const [150, 200]);
+    await tester.tap(find.text('显示屏 8（虚拟） · Farlink Virtual Display'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前分辨率：1872 × 1248'), findsOneWidget);
+    await tester.tap(_mode('3840 × 2160'));
+    expect(tool.writes.single.$2, {
+      ..._target, 'display_id': 7, 'display_key': 'virtual',
+      'op': 'set_display_mode', 'width': 3840, 'height': 2160,
+    });
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    tool.reply = _snapshot(scales: const []);
+    await tester.tap(find.text('主机显示缩放'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前缩放：100%'), findsOneWidget);
+    expect(find.text('该显示屏的缩放不可调整'), findsOneWidget);
+    expect(_mode('200%'), findsNothing);
+    tool.reply = _snapshot();
+    await tester.pump(const Duration(milliseconds: 700));
+    tool.updateOnWrite = true;
+    await tester.tap(_mode('200%'));
+    await tester.pump();
+    expect(tool.writes.last.$2, {'op': 'set_display_scale', 'scale_percent': 200, ..._target});
+    expect(find.text('当前缩放：100%'), findsOneWidget);
+    tool.reply = _snapshot(failed: true, failedScale: true);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.text('被控端未能切换到请求的显示缩放'), findsOneWidget);
+    tool.reply = _snapshot(scale: 200);
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.text('当前缩放：200%'), findsOneWidget);
+  });
+
+  testWidgets('stale mode readback cannot authorize a write', (tester) async {
+    final tool = _DisplayTool();
+    await _mount(tester, _Controller(), tool);
+    await _open(tester);
+    tool.reply = {..._snapshot(), 'display_key': 'replacement'};
+    await tester.tap(_mode('3840 × 2160'));
+    await tester.pump();
+    expect(tool.writes, isEmpty);
+    expect(find.text('会话或显示屏已变更，请重新选择'), findsOneWidget);
+  });
+
+  testWidgets('sparse virtual source and its lifecycle follow host readback', (tester) async {
+    final ctrl = _Controller()..show(sources: const [_panel], canCreate: true);
+    final tool = _DisplayTool();
+    await _mount(tester, ctrl, tool);
+    await tester.tap(find.text('创建虚拟屏幕'));
+    expect(tool.writes.single.$2, {'op': 'create_virtual_display', 'display_binding': 1});
+    expect(find.text('销毁会话虚拟屏幕'), findsNothing);
+    ctrl.show(sources: const [_panel], canCreate: true, virtualPending: true);
+    await tester.pumpAndSettle();
+    expect(find.text('等待确认'), findsOneWidget);
+    await tester.tap(find.text('创建虚拟屏幕'), warnIfMissed: false);
+    expect(tool.writes, hasLength(1));
+
+    ctrl.show(revision: 2, canCreate: true, owned: 'virtual');
+    await tester.pumpAndSettle();
+    expect(find.text('显示屏 2'), findsNothing);
+    await tester.tap(find.text('显示屏 8'));
+    expect(tool.writes.last.$2, {
+      'op': 'select_display_source', 'display_binding': 1, 'display_revision': 2,
+      'display_id': 7, 'display_key': 'virtual',
+    });
+    ctrl.show(revision: 2, canCreate: true, owned: 'virtual', pendingDisplay: 7);
+    await tester.pumpAndSettle();
+    expect(find.text('切换中'), findsOneWidget);
+    expect(find.text('显示屏 8（虚拟）'), findsNothing);
+    ctrl.show(revision: 2, canCreate: true, owned: 'virtual', received: 7);
+    await tester.pumpAndSettle();
+    expect(find.text('显示屏 8（虚拟）'), findsOneWidget);
+    await tester.tap(find.text('销毁会话虚拟屏幕'));
+    expect(tool.writes.last.$2, {
+      'op': 'release_virtual_display', 'display_binding': 1, 'display_key': 'virtual',
+    });
+    ctrl.show(revision: 2, canCreate: true, owned: 'virtual', received: 7, virtualError: 'virtual_unconfirmed');
+    await tester.pumpAndSettle();
+    expect(find.text('被控端未确认虚拟屏幕操作'), findsOneWidget);
+    expect(find.text('销毁会话虚拟屏幕'), findsOneWidget);
+    ctrl.show(revision: 3, sources: const [_panel], canCreate: true);
+    await tester.pumpAndSettle();
+    expect(find.text('显示屏 8'), findsNothing);
+    expect(find.text('创建虚拟屏幕'), findsOneWidget);
+  });
 
   testWidgets('watch-only, locked and mobile sessions cannot open the picker', (
     tester,
@@ -288,5 +433,54 @@ void main() {
       expect(find.text('显示分辨率'), findsNothing);
       expect(tool.calls, isEmpty);
     }
+  });
+
+  testWidgets('follow local display and restore host display mode controls', (
+    tester,
+  ) async {
+    final ctrl = _Controller();
+    final tool = _DisplayTool()
+      ..reply = _snapshot(canFollow: true, canRestore: true);
+    await _mount(tester, ctrl, tool);
+    await _open(tester);
+
+    expect(_mode('跟随当前显示屏'), findsOneWidget);
+    expect(_mode('跟随被控端'), findsOneWidget);
+
+    await tester.tap(_mode('跟随当前显示屏'));
+    await tester.pump();
+    expect(tool.writes.last.$2, {
+      'op': 'follow_display_mode',
+      ..._target,
+      'local_width': 1200,
+      'local_height': 900,
+    });
+
+    tool.reply = _snapshot(
+      canFollow: true,
+      following: true,
+      followLocalSize: const [1200, 900],
+      canRestore: true,
+    );
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(find.text('跟随尺寸：1200 × 900'), findsOneWidget);
+
+    await tester.tap(_mode('跟随当前显示屏'));
+    await tester.pump();
+    expect(tool.writes.last.$2, {'op': 'stop_display_follow', ..._target});
+
+    tool.reply = _snapshot(canFollow: true, canRestore: true);
+    await tester.pump(const Duration(milliseconds: 700));
+    await tester.tap(_mode('跟随被控端'));
+    await tester.pump();
+    expect(tool.writes.last.$2, {'op': 'follow_host_mode', ..._target});
+
+    tool.reply = _snapshot(
+      canFollow: true,
+      canRestore: true,
+      followingHost: true,
+    );
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(tester.widget<ShadButton>(_mode('跟随被控端')).enabled, isFalse);
   });
 }

@@ -87,7 +87,8 @@ fs::path ExistingDirectory(const std::string& path) {
   if (ec || !fs::is_directory(result, ec)) throw std::runtime_error("directory_unavailable");
   return result;
 }
-fs::path Destination(const fs::path& root, const std::string& relative) {
+fs::path Destination(const fs::path& root, const std::string& relative,
+                     const std::function<bool()>& allowed) {
   auto path = PathFromUtf8(relative);
   if (path.is_absolute() || path.has_root_name()) throw std::runtime_error("invalid_path");
   auto result = root;
@@ -97,6 +98,7 @@ fs::path Destination(const fs::path& root, const std::string& relative) {
     std::error_code ec;
     // Do not follow links within a transferred folder hierarchy.
     if (fs::is_symlink(fs::symlink_status(result, ec))) throw std::runtime_error("symbolic_link");
+    if (!allowed()) throw std::runtime_error("disconnected");
     ec.clear();
     fs::create_directory(result, ec);
     if (ec && ec != std::errc::file_exists) throw std::runtime_error("directory_not_writable");
@@ -106,9 +108,10 @@ fs::path Destination(const fs::path& root, const std::string& relative) {
 }
 }
 
-FileBrowser::FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel)
-    : send_(std::move(send)), enqueue_(std::move(enqueue)), reserve_(std::move(reserve)), cancel_(std::move(cancel)),
-      worker_([this] { Run(); }) {}
+FileBrowser::FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel,
+                         Allow allow)
+    : send_(std::move(send)), enqueue_(std::move(enqueue)), reserve_(std::move(reserve)),
+      cancel_(std::move(cancel)), allow_(std::move(allow)), worker_([this] { Run(); }) {}
 FileBrowser::~FileBrowser() { Stop(); }
 void FileBrowser::Stop() {
   { std::lock_guard lock(mutex_); stopping_ = true; jobs_.clear();
@@ -177,6 +180,7 @@ bool FileBrowser::SendMessage(const std::string& peer, Json message) {
 }
 void FileBrowser::Publish(const std::string& peer, uint32_t id, Json result) {
   std::lock_guard lock(mutex_);
+  if (stopping_ || active_peer_ != peer || generations_[peer] != active_generation_) return;
   auto& events = events_[peer];
   if (id) {
     for (auto& event : events) {
@@ -332,6 +336,7 @@ void FileBrowser::CancelTransfer(const std::string& peer, uint32_t id) {
 }
 void FileBrowser::Handle(const std::string& peer, Json message) {
   Post(peer, [this, peer, message = std::move(message)] {
+    if (allow_ && !allow_(peer)) return;
     try {
       if (message.at("version") != 1 || !message.at("id").is_number_unsigned()) return;
       const auto wide_id = message.at("id").get<uint64_t>();
@@ -439,7 +444,9 @@ FileBrowser::Json FileBrowser::DirectoryPage(const std::string& peer, const Json
     return page;
   }
   const auto generation = active_generation_;
-  auto listing = Directory(Text(message, "path"), [this, &peer, generation] { return !Current(peer, generation); });
+  auto listing = Directory(Text(message, "path"), [this, &peer, generation] {
+    return !Current(peer, generation) || (allow_ && !allow_(peer));
+  });
   if (!listing.value("ok", false)) return listing;
   const bool paginated = message.value("pagination", Json{}) == 1;
   const auto token = paginated ? std::to_string(next_snapshot_++) : "";
@@ -467,13 +474,16 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
     else if (op == "prepare") {
       auto root = ExistingDirectory(Text(message, "destination"));
       const auto& items = message.at("items");
+      const auto allowed = [this, &peer] {
+        return Current(peer, active_generation_) && (!allow_ || allow_(peer));
+      };
       if (!items.is_array() || items.empty() || items.size() > 64) throw std::runtime_error("invalid_request");
       for (const auto& item : items) {
-        if (!Current(peer, active_generation_)) return;
+        if (!allowed()) return;
         if (!item.at("file_id").is_number_unsigned()) throw std::runtime_error("invalid_request");
         const auto id = item.at("file_id").get<uint64_t>();
         if (id > UINT32_MAX) throw std::runtime_error("invalid_request");
-        auto dir = Destination(root, Text(item, "directory"));
+        auto dir = Destination(root, Text(item, "directory"), allowed);
         if (id && !reserve_(peer, static_cast<uint32_t>(id), dir)) throw std::runtime_error("directory_not_writable");
       }
       result = {{"ok", true}};
@@ -518,12 +528,13 @@ void FileBrowser::Upload(const std::string& peer, const std::vector<std::string>
     };
     // Validate the entire selection before creating remote folders or sending.
     for (const auto& source : paths) {
+      if (!Current(peer, active_generation_) || (allow_ && !allow_(peer))) return;
       auto path = PathFromUtf8(source);
       if (!path.is_absolute() || path.filename().empty()) throw std::runtime_error("invalid_path");
       add(path, path.filename());
       if (fs::is_directory(fs::symlink_status(path))) {
         for (const auto& entry : fs::recursive_directory_iterator(path)) {
-          { std::lock_guard lock(mutex_); if (stopping_ || generations_[peer] != active_generation_) return; }
+          if (!Current(peer, active_generation_) || (allow_ && !allow_(peer))) return;
           add(entry.path(), entry.path().lexically_relative(path.parent_path()));
         }
       }

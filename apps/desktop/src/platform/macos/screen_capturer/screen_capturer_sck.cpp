@@ -2,6 +2,11 @@
 
 #include <CoreGraphics/CoreGraphics.h>
 
+#include <array>
+#include <algorithm>
+#include <cstdlib>
+#include <string_view>
+#include "screen_lock.h"
 #include <optional>
 
 #include "../virtual_display/mac_virtual_display_policy.h"
@@ -45,6 +50,8 @@ int ScreenCapturerSck::Init(const int fps, cb_desktop_data cb) {
 }
 
 int ScreenCapturerSck::Destroy() {
+  if (session_virtual_display_.active())
+    ReleaseSessionVirtualDisplay(session_virtual_display_.display_id());
   if (screen_capturer_sck_impl_) {
     screen_capturer_sck_impl_->Destroy();
   }
@@ -118,6 +125,58 @@ void ScreenCapturerSck::CleanUp() {}
 
 // ── Virtual display lifecycle ───────────────────────────────────────────
 
+bool ScreenCapturerSck::SessionVirtualSupported() {
+  // The headless option authorizes a different operation. An extra desktop
+  // output requires its own opt-in from the host, never an imported setting.
+  static const bool supported = [] {
+    const char* allow = std::getenv("FARLINK_SESSION_VIRTUAL_DISPLAY");
+    return allow && std::string_view(allow) == "1" &&
+           MacVirtualDisplay::TeardownReliable() && MacVirtualDisplay::IsRuntimeSupported();
+  }();
+  return supported;
+}
+
+uint32_t ScreenCapturerSck::CreateSessionVirtualDisplay() {
+  if (!SessionVirtualSupported() || !screen_capturer_sck_impl_ || virtual_display_.active() ||
+      session_virtual_display_.active() || !CGPreflightScreenCaptureAccess() ||
+      QueryScreenLock() != ScreenLockState::unlocked)
+    return 0;
+  // Never adopt or reconfigure an existing display. In particular, keep a
+  // local headless screen (including one created by another process) alone.
+  std::array<CGDirectDisplayID, 64> online{};
+  uint32_t count = 0;
+  if (CGGetOnlineDisplayList(online.size(), online.data(), &count) != kCGErrorSuccess ||
+      !count || count == online.size()) return 0;
+  for (size_t i = 0; i < count; ++i)
+    if (CGDisplayVendorNumber(online[i]) == mac_virtual_display_policy::kFarlinkVendorID &&
+        CGDisplayModelNumber(online[i]) == mac_virtual_display_policy::kFarlinkProductID) return 0;
+  std::string error;
+  if (!session_virtual_display_.Acquire(MacVirtualDisplaySpec{}, &error)) {
+    LOG_WARN("Session virtual display could not be created: {}", error);
+    return 0;
+  }
+  return session_virtual_display_.display_id();
+}
+
+bool ScreenCapturerSck::BindSessionVirtualDisplay(uint32_t id, std::string& key) {
+  return id && session_virtual_display_.display_id() == id && screen_capturer_sck_impl_ &&
+         screen_capturer_sck_impl_->BindSessionDisplay(id, key);
+}
+
+bool ScreenCapturerSck::ReleaseSessionVirtualDisplay(uint32_t id) {
+  if (!id || session_virtual_display_.display_id() != id) return false;
+  const bool reset = screen_capturer_sck_impl_ && screen_capturer_sck_impl_->UnbindSessionDisplay(id);
+  session_virtual_display_.Release(); // Releases our Objective-C handle, never removes by slot or name.
+  return reset;
+}
+
+bool ScreenCapturerSck::SessionDisplayGone(uint32_t id) {
+  std::array<CGDirectDisplayID, 64> online{};
+  uint32_t count = 0;
+  return CGGetOnlineDisplayList(online.size(), online.data(), &count) == kCGErrorSuccess &&
+         count < online.size() && std::find(online.begin(), online.begin() + count, id) == online.begin() + count;
+}
+
 void ScreenCapturerSck::MaybeProvisionVirtualDisplay() {
   const auto count_active_displays = []() -> std::optional<uint32_t> {
     uint32_t count = 0;
@@ -130,7 +189,7 @@ void ScreenCapturerSck::MaybeProvisionVirtualDisplay() {
     return count;
   };
   if (!mac_virtual_display_policy::ShouldAcquireOnCaptureStart(
-          virtual_display_enabled_, virtual_display_.active(),
+          virtual_display_enabled_, virtual_display_.active() || session_virtual_display_.active(),
           count_active_displays)) {
     return;
   }

@@ -149,14 +149,13 @@ bool GuiRuntime::PairedContactsPeerIdentityVerified(const std::string& id,
   if (controller_side) {
     std::lock_guard lock(paired_contacts_mutex_);
     const auto it = paired_contacts_peers_.find(id);
-    return it != paired_contacts_peers_.end() &&
-           it->second.handshake.peer_verified();
+    return trusted_devices_ && it != paired_contacts_peers_.end() &&
+           it->second.handshake.peer_verified() &&
+           trusted_devices_->Contains(it->second.handshake.verified_peer_key(), false);
   }
+  if (!IsAuthorizedController(id)) return false;
   const auto verified = VerifiedController(id);
-  const bool allow_account =
-      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-  return verified && trusted_devices_ &&
-         trusted_devices_->Contains(verified->public_key, allow_account);
+  return verified && trusted_devices_ && trusted_devices_->Contains(verified->public_key, false);
 }
 
 bool GuiRuntime::HandlePairedContactsChallenge(
@@ -211,13 +210,9 @@ bool GuiRuntime::HandlePairedContactsOptOut(
   const auto verify =
       [this](std::string_view public_key, std::string_view transcript,
              std::string_view signature) {
-        if (!trusted_devices_) return false;
         const std::string key(public_key);
-        const bool allow_account =
-            !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-        if (!trusted_devices_->Contains(key, allow_account)) return false;
-        return TrustedDevices::VerifySignature(
-            key, transcript, std::string(signature));
+        return trusted_devices_->Contains(key, false) &&
+               TrustedDevices::VerifySignature(key, transcript, std::string(signature));
       };
   std::string error;
   const auto opt_out =
@@ -229,11 +224,8 @@ bool GuiRuntime::HandlePairedContactsOptOut(
   std::string expected_key;
   if (!controller_side) {
     const auto verified = VerifiedController(id);
-    const bool allow_account =
-        !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-    if (!verified ||
-        !trusted_devices_->Contains(verified->public_key, allow_account))
-      return true;
+    if (!verified || !IsAuthorizedController(id) ||
+        !trusted_devices_->Contains(verified->public_key, false)) return true;
     expected_key = verified->public_key;
   }
   const auto now = Clock::now();
@@ -310,18 +302,14 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
     if (!props) return true;
   } else {
     verified = VerifiedController(id);
-    if (!verified) return true;
+    if (!verified || !IsAuthorizedController(id)) return true;
   }
   const auto verify =
       [this](std::string_view public_key, std::string_view transcript,
              std::string_view signature) {
-        if (!trusted_devices_) return false;
         const std::string key(public_key);
-        const bool allow_account =
-            !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-        if (!trusted_devices_->Contains(key, allow_account)) return false;
-        return TrustedDevices::VerifySignature(
-            key, transcript, std::string(signature));
+        return trusted_devices_->Contains(key, false) &&
+               TrustedDevices::VerifySignature(key, transcript, std::string(signature));
       };
   std::string error;
   auto bundle = lan::ParseSignedPairedContacts(
@@ -330,10 +318,7 @@ bool GuiRuntime::HandlePairedContactsMessage(const std::string& id,
     LOG_DEBUG("Rejected paired contacts from {}: {}", id, error);
     return true;
   }
-  const bool allow_account =
-      !config_center_ || config_center_->IsAccountAutoTrustEnabled();
-  if (!trusted_devices_->Contains(bundle->sender_public_key, allow_account))
-    return true;
+  if (!trusted_devices_->Contains(bundle->sender_public_key, false)) return true;
   if (!FreshTimestamp(bundle->issued_at, kMaxContactAgeSeconds)) return true;
   // The host uses its persistent LAN ID on the wire. A controller uses a
   // random ID assigned by this host for this connection. Bind its trust proof
@@ -474,7 +459,7 @@ void GuiRuntime::TickPairedContacts() {
   const auto own_public_key = trusted_devices_->PublicKey();
   const std::string own_lan_id = lan_->identity().id();
   for (const auto& item : pending) {
-    if (!trusted_devices_->Contains(item.bundle.sender_public_key)) continue;
+    if (!trusted_devices_->Contains(item.bundle.sender_public_key, false)) continue;
     {
       std::lock_guard lock(paired_contacts_mutex_);
       const auto it = paired_contacts_peers_.find(item.from);
@@ -515,7 +500,12 @@ void GuiRuntime::TickPairedContacts() {
     const auto contacts = paired_contacts_->Contacts();
     std::vector<lan::PairedContact> eligible;
     for (const auto& contact : contacts) {
-      if (!trusted_devices_->Contains(contact.introduced_by)) continue;
+      if (!trusted_devices_->Contains(contact.introduced_by, false)) {
+        if (thumbnail_->DeletePairedContactRecord(contact.public_key) > 0)
+          reload_recent_connections_ = true;
+        paired_contact_materialized_.erase(contact.lan_id);
+        continue;
+      }
       if (manual_lan_ids.count(contact.lan_id)) {
         const auto auto_id = Thumbnail::PairedContactRecordId(contact.public_key);
         if (auto_record_ids.count(auto_id) &&
@@ -626,7 +616,8 @@ void GuiRuntime::TickPairedContactsPeer(const std::string& id,
       }
     }
     const bool identity_verified =
-        controller_side ? peer.handshake.peer_verified() : external_identity;
+        controller_side ? peer.handshake.peer_verified() &&
+            trusted_devices_->Contains(peer.handshake.verified_peer_key(), false) : external_identity;
     if (peer.handshake.ResponseDue(identity_verified, !controller_side) &&
         now >= peer.next_response) {
       response_nonce = peer.handshake.peer_challenge_nonce();
@@ -710,6 +701,7 @@ bool GuiRuntime::SendPairedContactsResponse(const std::string& id,
                                             const std::string& nonce) {
   if (!paired_contacts_ || !trusted_devices_ || !lan_) return false;
   if (!lan::IsLowerHex(nonce, 16)) return false;
+  if (!PairedContactsPeerIdentityVerified(id, FindRemoteSession(id) != nullptr)) return false;
   const auto own_public_key = trusted_devices_->PublicKey();
   const auto own_lan_id = lan_->identity().id();
   if (!lan::IsLowerHex(own_lan_id, 16) ||
@@ -726,7 +718,8 @@ bool GuiRuntime::SendPairedContactsResponse(const std::string& id,
   {
     std::lock_guard lock(paired_contacts_mutex_);
     for (const auto& device : devices) {
-      if (device.public_key == own_public_key) continue;
+      if (device.source != TrustedDevices::Source::Manual || device.public_key == own_public_key)
+        continue;
       const auto it = known_lan_ids_.find(device.public_key);
       const auto& lan_id = it == known_lan_ids_.end() ? device.device_id : it->second;
       if (!lan::IsLowerHex(lan_id, 16) || lan_id == own_lan_id) continue;

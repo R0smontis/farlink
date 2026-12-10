@@ -173,6 +173,20 @@ int Button(Display*, unsigned, Bool down, unsigned long) {
 
 namespace crossdesk {
 bool IsWaylandSession() { return false; }
+// The scripted RandR topology uses fake output IDs. Match the same native
+// identity at the resolver boundary before exercising the live capture slot.
+bool WithLinuxDisplayIdentity(const DisplayInfo& display, const std::string& key,
+                              const std::function<bool()>& select) {
+  bool matches = false;
+  {
+    std::lock_guard lock(mock::mutex);
+    for (const auto& output : mock::outputs) {
+      if (reinterpret_cast<void*>(output.id) == display.handle &&
+          output.name == display.name && output.name == key) matches = true;
+    }
+  }
+  return matches && select();
+}
 bool PlatformMouseController::InitWaylandPortal() { return false; }
 void PlatformMouseController::CleanupWaylandPortal() {}
 int PlatformMouseController::SendWaylandMouseCommand(RemoteAction, int) {
@@ -265,12 +279,15 @@ int main() {
     Set({{1, "DP-1", 0, 0, 400, 600}, {2, "DP-2", 400, 0, 400, 600}});
     ScreenCapturerX11 capturer;
     Start(capturer);
-    Expect(capturer.SwitchTo(1) == 0, "select second stream");
+    Expect(capturer.SwitchToKeyed(1, "DP-1") != 0, "another screen's key cannot authorize switching");
+    Frame(400, 600, "Display1");
+    Expect(capturer.SwitchToKeyed(1, "DP-2") == 0, "select second keyed stream");
     Frame(400, 600, "Display2");
     Set({{1, "DP-1", 0, 0, 400, 600}});
     Wait([&] { return capturer.GetDisplayInfoList()[1].width == 0; },
          "missing second output is unavailable");
     const auto missing = capturer.GetDisplayInfoList();
+    Expect(capturer.SwitchToKeyed(1, "DP-2") != 0, "disconnected slot rejects its old key");
     Expect(missing.size() == 2 && missing[0].width == 400,
            "disconnect preserves the other stream and slot count");
     const int frames_before = frames, warnings_before = warnings;

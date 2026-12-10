@@ -139,11 +139,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	s.limiter.Reset(limitKey)
 
-	autoTrust := true
-	if req.Device.AutoTrustEnabled != nil {
-		autoTrust = *req.Device.AutoTrustEnabled
-	}
-	bound, isNew, err := s.store.UpsertAccountDevice(store.AccountDevice{
+	autoTrust := req.Device.AutoTrustEnabled != nil && *req.Device.AutoTrustEnabled
+	change, err := s.store.UpsertAccountDevice(store.AccountDevice{
 		UserID:           user.ID,
 		DeviceID:         devID,
 		PublicKey:        pubKey,
@@ -153,11 +150,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		AutoTrustEnabled: autoTrust,
 	}, now)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid_device_binding", "Device does not match its signaling identity")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "bind_failed", "Failed to bind device to account")
 		return
 	}
+	bound := change.Device
+	for _, old := range change.Revoked {
+		s.hub.NotifyDeviceUnbound(old, "rebound", bound.PublicKey)
+	}
 	bound.Online = s.hub.IsOnline(bound.DeviceID)
-	s.hub.RefreshAccountBinding(bound.PublicKey, user.ID)
+	s.hub.RefreshAccountBinding(bound.PublicKey)
 
 	accessTok, refreshTok, sess, err := s.store.CreateSession(
 		user.ID, bound.DeviceID, bound.PublicKey,
@@ -173,12 +178,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		meshPeers[i].Online = s.hub.IsOnline(meshPeers[i].DeviceID)
 	}
 
-	// Real-time Auto-Mesh notification to all OTHER online devices on this account when a new device joins
-	if isNew {
+	if change.Joined {
 		s.hub.NotifyAccountEvent(user.ID, map[string]any{
-			"type":      "account_device_joined",
-			"device":    bound,
-			"joined_at": now.Unix(),
+			"type": "account_device_joined", "device": bound, "joined_at": now.Unix(),
+		}, "", bound.PublicKey)
+	} else if !bound.AutoTrustEnabled {
+		s.hub.NotifyAccountEvent(user.ID, map[string]any{
+			"type": "account_device_updated", "device": bound,
 		}, "", bound.PublicKey)
 	}
 
@@ -228,17 +234,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		unbind = *req.UnbindDevice
 	}
 
-	_ = s.store.RevokeSession(sess.ID)
 	if unbind {
-		if removed, err := s.store.DeleteAccountDevice(user.ID, sess.DeviceID); err == nil {
-			s.hub.RefreshAccountBinding(removed.PublicKey, 0)
-			s.hub.NotifyAccountEvent(user.ID, map[string]any{
-				"type":       "account_device_revoked",
-				"device_id":  removed.DeviceID,
-				"public_key": removed.PublicKey,
-				"reason":     "logout",
-			}, removed.PublicKey, "")
+		removed, err := s.store.DeleteAccountDevice(user.ID, sess.DeviceID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "logout_failed", "Failed to remove the device binding")
+			return
 		}
+		if removed != nil {
+			s.hub.NotifyDeviceUnbound(*removed, "logout", "")
+		}
+	} else if err := s.store.RevokeSession(sess.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "logout_failed", "Failed to end the account session")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

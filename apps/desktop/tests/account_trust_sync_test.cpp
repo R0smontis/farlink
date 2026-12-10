@@ -3,6 +3,11 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gui/runtime/account_session_store.h"
 #include "gui/runtime/account_sync_types.h"
@@ -21,8 +26,13 @@ void Expect(bool condition, std::string_view message) {
 }
 
 std::filesystem::path MakeTempDir(std::string_view suffix) {
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = getpid();
+#endif
   const auto base = std::filesystem::temp_directory_path() /
-                    ("farlink_account_test_" + std::string(suffix));
+                    ("farlink_account_test_" + std::to_string(pid) + "_" + std::string(suffix));
   std::error_code ec;
   std::filesystem::remove_all(base, ec);
   std::filesystem::create_directories(base, ec);
@@ -83,12 +93,6 @@ int main() {
     Expect(saw_b_manual, "reconcile must never demote or overwrite manual peer");
     Expect(saw_c_account, "reconcile must persist account peer source");
 
-    // RemoveAccountDevice must never remove Manual peer.
-    Expect(!host.RemoveAccountDevice(peer_b.PublicKey()),
-           "RemoveAccountDevice must ignore manual peers");
-    Expect(host.Contains(peer_b.PublicKey(), false),
-           "manual peer must survive RemoveAccountDevice");
-
     // Reload from disk and verify source field persisted properly.
     TrustedDevices reloaded(dir_a, dir_a / "cache", true);
     Expect(reloaded.Contains(peer_b.PublicKey(), false),
@@ -98,12 +102,86 @@ int main() {
     Expect(!reloaded.Contains(peer_c.PublicKey(), false),
            "reloaded account peer must be rejected with allow_account_trust=false");
 
-    // ClearAccountDevices must remove C while keeping B intact.
-    Expect(host.ClearAccountDevices(), "ClearAccountDevices should remove peer C");
+    Expect(host.ReconcileAccountDevices({}), "sign-out must withdraw account grants");
     Expect(!host.Contains(peer_c.PublicKey(), true),
-           "account peer C must be gone after ClearAccountDevices");
+           "sign-out must remove peer C's account trust");
     Expect(host.Contains(peer_b.PublicKey(), false),
-           "manual peer B must survive ClearAccountDevices");
+           "manual peer B must survive sign-out");
+
+    // Fresh transport proof and local policy are independent requirements.
+    const auto nonce = TrustedDevices::Nonce();
+    auto proof = peer_c.Prove(nonce, "100000002", "Account-C");
+    const auto verified = TrustedDevices::Verify(proof, nonce);
+    Expect(verified.has_value(), "the verified account controller fixture must pass its challenge");
+    const auto account_source = verified ? reloaded.SourceOf(verified->public_key) : std::nullopt;
+    auto bad_proof = proof;
+    bad_proof["public_key"] = peer_b.PublicKey();
+    const auto unverified = TrustedDevices::Verify(bad_proof, nonce);
+    ControllerAdmission rejected;
+    Expect(!rejected.Allows(true, true,
+               unverified ? reloaded.SourceOf(unverified->public_key) : std::nullopt),
+           "display names and unverified claimed keys cannot grant inbound control");
+
+    ControllerAdmission account;
+    Expect(!account.Allows(true, false, account_source) && account.Allows(true, true, account_source),
+           "a proved account key needs a locally enabled account grant");
+    Expect(!account.Allows(false, false, account_source) &&
+               !account.Allows(false, true, host.SourceOf(peer_c.PublicKey())),
+           "closing the account grant or withdrawing its key ends account-dependent admission");
+
+    AccountDeviceFeed feed;
+    feed.SetSubscribed(true);
+    const auto previous_connection = feed.Revision();
+    feed.ReplaceList(previous_connection, true);
+    Expect(account.Allows(true, feed.Verified(), account_source),
+           "authenticated membership on the active feed admits the proved account key");
+    feed.SetSubscribed(false);
+    Expect(!account.Allows(false, feed.Verified(), account_source),
+           "losing revocation updates immediately withdraws account-dependent admission");
+    const auto offline_request = feed.Revision();
+    feed.SetSubscribed(true);
+    feed.ReplaceList(offline_request, true);
+    Expect(!account.Allows(true, feed.Verified(), account_source),
+           "an HTTPS list requested offline cannot authorize after reconnect");
+    const auto before_revoke = feed.Revision();
+    feed.NoteChange();
+    feed.ReplaceList(before_revoke, true);
+    Expect(!account.Allows(true, feed.Verified(), account_source),
+           "a device list started before a revocation cannot restore access");
+    feed.ReplaceList(feed.Revision(), true);
+    Expect(account.Allows(true, feed.Verified(), account_source),
+           "fresh authenticated membership can authorize on the reconnected feed");
+
+    ControllerAdmission independent;
+    Expect(independent.Allows(false, true, account_source) &&
+               independent.Allows(false, false, std::nullopt),
+           "an optional identity proof does not change independent password admission");
+    Expect(account.Allows(true, false, host.SourceOf(peer_b.PublicKey())),
+           "an explicitly pinned proof can independently authorize after account trust is withdrawn");
+
+    const auto legacy = [&](const auto& key) {
+      return nlohmann::json{{"key", key}, {"name", "Mirrored"}, {"device", "100000002"}};
+    };
+    const auto manual_mirror = reloaded.ReadHostTrustEntry(legacy(peer_b.PublicKey()));
+    const auto account_mirror = reloaded.ReadHostTrustEntry(legacy(peer_c.PublicKey()));
+    Expect(manual_mirror && manual_mirror->source == TrustedDevices::Source::Manual &&
+               account_mirror && account_mirror->source == TrustedDevices::Source::Account,
+           "legacy Windows IPC must preserve known provenance instead of promoting account keys");
+    auto unknown = legacy(std::string(64, 'a'));
+    Expect(!reloaded.ReadHostTrustEntry(unknown), "ambiguous legacy rows cannot add manual trust");
+    unknown["source"] = "manual";
+    Expect(reloaded.ReadHostTrustEntry(unknown).has_value(),
+           "verified machine IPC can report an explicit manual pairing added at the host");
+
+    reloaded.Remove(peer_c.PublicKey());
+    TrustedDevices after_removal(dir_a, dir_a / "cache", true);
+    after_removal.ReconcileAccountDevices({acct_b, acct_c});
+    Expect(!after_removal.Contains(peer_c.PublicKey(), true) &&
+               after_removal.Contains(peer_b.PublicKey(), false),
+           "local removal survives a new authenticated account list and preserves manual peers");
+    after_removal.Add({peer_c.PublicKey(), "Approved-C", "100000002"});
+    Expect(after_removal.Contains(peer_c.PublicKey(), false),
+           "explicit manual approval can re-add a locally removed account device");
   }
 
   // 2. Ed25519 bind transcript signing & verification roundtrip.
@@ -166,6 +244,26 @@ int main() {
     Expect(rev.has_value() && rev->kind == AccountServerEvent::Kind::DeviceRevoked &&
                rev->reason == "revoked",
            "account_device_revoked event must parse");
+
+    AccountSession roster;
+    roster.bound_device_id = "200000001";
+    roster.devices.push_back(ev->device);
+    Expect(HasAccountBinding(roster, peer_c.PublicKey()) &&
+               !HasAccountBinding(roster, peer_b.PublicKey()),
+           "a server-reported matching device ID does not bind a different local key");
+    auto changed = *ev;
+    changed.kind = AccountServerEvent::Kind::DeviceUpdated;
+    changed.device.public_key = changed.public_key = peer_b.PublicKey();
+    Expect(WithdrawAccountGrant(roster.devices, changed) &&
+               !HasAccountBinding(roster, peer_c.PublicKey()) &&
+               !HasAccountBinding(roster, peer_b.PublicKey()),
+           "a changed-key push withdraws the old grant and cannot grant the new key");
+    Expect(!WithdrawAccountGrant(roster.devices, *ev),
+           "a server push alone cannot recreate a local account grant");
+    auto without_key = *rev;
+    without_key.public_key.clear();
+    Expect(WithdrawAccountGrant(roster.devices, without_key) && roster.devices.empty(),
+           "revocation by account device ID also invalidates the previously proved key");
   }
 
   // 4. AccountSessionStore persistence roundtrip & clear.
@@ -260,8 +358,8 @@ int main() {
     };
     const auto parsed_dev = AccountDeviceFromJson(null_device);
     Expect(parsed_dev.device_id == "123456789" && parsed_dev.alias.empty() &&
-               parsed_dev.auto_trust_enabled,
-           "AccountDeviceFromJson must tolerate JSON null fields without throwing");
+               !parsed_dev.auto_trust_enabled,
+           "an omitted or null account opt-in cannot grant trust");
   }
 
   std::error_code ec;

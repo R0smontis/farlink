@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'app_access_lock.dart';
+
 final class FarlinkCoreOpaque extends Opaque {}
 
 typedef _AbiVersionNative = Uint32 Function();
@@ -29,6 +31,13 @@ typedef _SnapshotDart = Pointer<Utf8> Function(Pointer<FarlinkCoreOpaque>);
 
 typedef _FreeStrNative = Void Function(Pointer<Utf8>);
 typedef _FreeStrDart = void Function(Pointer<Utf8>);
+
+typedef _AppLockNative = Int32 Function(
+  Pointer<FarlinkCoreOpaque>, Int32, Pointer<Utf8>, Pointer<Utf8>, Int32, Int32,
+);
+typedef _AppLockDart = int Function(
+  Pointer<FarlinkCoreOpaque>, int, Pointer<Utf8>, Pointer<Utf8>, int, int,
+);
 
 typedef _ConnectNative =
     Int32 Function(
@@ -304,6 +313,16 @@ class _FfiFileTransfers implements FarlinkFileTransferClient {
   }
 }
 
+extension FarlinkHostedFileSending on FarlinkFileTransferClient {
+  void confirmHostDrop({required int ticket, required int token, required int id}) {
+    final client = this;
+    if (client is! _FfiFileTransfers) {
+      throw const FarlinkFileTransferException('core_unavailable');
+    }
+    client._command('host_drop_send', {'id': id, 'token': token, 'ticket': ticket});
+  }
+}
+
 /// Direct `dart:ffi` bridge to `libfarlink_core` across macOS, Windows,
 /// Linux, Android, and iOS.
 class FarlinkCoreFfi {
@@ -436,6 +455,47 @@ class FarlinkCoreFfi {
   /// Borrow the controller's running desktop core; never start a second engine.
   static FarlinkCoreFfi? get activeInstance => _activeInstance;
 
+  late final _AppLockDart? _appLock =
+      _lib.providesSymbol('farlink_core_app_lock')
+      ? _lib.lookupFunction<_AppLockNative, _AppLockDart>('farlink_core_app_lock')
+      : null;
+
+  bool get supportsAppLock => _appLock != null;
+
+  AppLockResult appLock(
+    AppLockAction action, {
+    String? currentPassword,
+    String? newPassword,
+    int idleMinutes = 0,
+    bool lockOnStart = false,
+  }) {
+    final handle = _handle;
+    final command = _appLock;
+    if (handle == null || command == null) return AppLockResult.unavailable;
+    // Embedded NUL would let the C ABI authenticate only a password prefix.
+    if (currentPassword?.contains('\u0000') == true) {
+      return AppLockResult.wrongPassword;
+    }
+    if (newPassword?.contains('\u0000') == true) return AppLockResult.invalid;
+    final current = currentPassword?.toNativeUtf8() ?? nullptr;
+    final next = newPassword?.toNativeUtf8() ?? nullptr;
+    try {
+      return AppLockResult.fromCore(command(
+        handle, action.index, current, next, idleMinutes, lockOnStart ? 1 : 0,
+      ));
+    } finally {
+      _freeAppPassword(current);
+      _freeAppPassword(next);
+    }
+  }
+
+  static void _freeAppPassword(Pointer<Utf8> password) {
+    if (password == nullptr) return;
+    final length = password.length;
+    password.cast<Uint8>().asTypedList(length).fillRange(0, length, 0);
+    malloc.free(password);
+  }
+
   late final _FilesCommandDart _filesCommand = _lib
       .lookupFunction<_FilesCommandNative, _FilesCommandDart>(
         'farlink_core_files_command_json',
@@ -546,6 +606,11 @@ class FarlinkCoreFfi {
         >
       >('farlink_core_set_video_callback')
       .address;
+
+  int? get shellDragCommandAddress =>
+      _lib.providesSymbol('farlink_core_shell_drag_view')
+      ? _lib.lookup<Void>('farlink_core_shell_drag_view').address
+      : null;
 
   static DynamicLibrary _openLibrary() {
     final envPath = Platform.environment['FARLINK_CORE_LIB'];

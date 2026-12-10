@@ -46,6 +46,7 @@
 #include "runtime/peer_transport.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/trusted_devices.h"
+#include "runtime/incoming_confirmation.h"
 #include "runtime/account_session_store.h"
 #include "runtime/account_sync_client.h"
 #include "runtime/account_sync_types.h"
@@ -77,19 +78,19 @@ class GuiRuntime : protected gui_detail::GuiState {
   GuiRuntime();
   ~GuiRuntime();
 
-  static void SdlCaptureAudioIn(void* userdata, uint8_t* stream, int len);
-  static void SdlCaptureAudioOut(void* userdata, uint8_t* stream, int len);
-
   void InitializeLan();
   void ApplyLanSettings();
   bool LanAvailable() const;
   void TickLan(bool refresh_presence = false);
   void BeginShutdown();
   bool ShutdownDrained();
-  void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count);
+  void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count,
+                       bool microphone_source = false);
   void ConnectLan(const std::string& address, unsigned port,
                   std::string password, bool remember_password = false,
-                  std::string_view saved_device_id = {});
+                  std::string_view saved_device_id = {},
+                  std::optional<bool> true_color = std::nullopt,
+                  const std::string& expected_certificate = {});
   int WithController(
       const std::string& id,
       const std::function<int(MiniRtcPeerPtr*, const std::string&)>& operation,
@@ -103,7 +104,10 @@ class GuiRuntime : protected gui_detail::GuiState {
                                    size_t size, const char* label);
   std::shared_ptr<PeerEventHandler> ControllerEvents(const std::string& id);
   std::vector<std::string> ConnectedControllers();
-  std::atomic<bool> incoming_assistance_allowed_{true};
+  bool per_session_clipboard_ = false;
+  uint64_t HostClipboardGrant(const std::string& id);
+  bool IncomingAssistanceAllowed() const;
+  void ApplyIncomingAssistancePolicy();
   std::unique_ptr<lan::SessionManager> lan_;
   std::string lan_error_;
   bool lan_password_rejected_ = false;
@@ -126,9 +130,31 @@ class GuiRuntime : protected gui_detail::GuiState {
   int CreateConnectionPeer();
   int ConnectTo(const std::string& remote_id, const char* password,
                 bool remember_password, bool bypass_presence_check = false,
-                bool background = false);
+                bool background = false,
+                const MediaReconnect& media = {});
   void SeedSessionDevicePreferences(RemoteSession& props, bool background);
   void ApplyTrueColorToSession(RemoteSession& props, bool enabled);
+  bool HostTrueColorReady() const;
+  bool LocalTrueColorPlaybackAvailable() const;
+  const char* SetSessionMicrophone(const std::shared_ptr<RemoteSession>& session,
+                                  bool enabled);
+  void StopSessionMicrophone(RemoteSession& session, bool notify_peer,
+                             const char* reason = "");
+  void PollSessionMicrophone();
+  void HandleMicrophoneStatus(RemoteSession& session, MicrophoneMessage message);
+  void HandleMicrophoneRequest(const std::string& id, PeerEventHandler* source,
+                               MicrophoneMessage message);
+  void ReceiveMicrophone(const std::string& id, PeerEventHandler* source,
+                         const char* pcm, size_t size);
+  void NoteMicrophoneRoute(const std::string& id, PeerEventHandler* source, bool secure);
+  void WithdrawMicrophonePlayback(const std::string& id = {}, PeerEventHandler* source = nullptr);
+  void SetMicrophonePlaybackAllowed(bool enabled);
+  bool MicrophonePlaybackSupported() const;
+  bool SuppressSystemAudioForVoice() const;
+  const char* MicrophonePlaybackUnavailable() const;
+  static const char* MicrophoneInputUnavailable(bool may_request = false);
+  int SendMicrophoneControl(RemoteSession& session, uint32_t id, bool enabled);
+  void SendMicrophoneStatus(const std::string& id, uint32_t request, MicrophoneReply status);
   // UI thread: mute this receiver without stopping audio for other controllers.
   void MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
@@ -166,6 +192,9 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool TakeCursorPositionRefresh(const std::string& remote_id);
   void SyncPrivacyScreenSettings();
   bool IsAuthorizedController(const std::string& remote_id);
+  uint64_t HostFileTransferTicket(const std::string& remote);
+  bool HostFileTransferAuthorized(const std::string& remote);
+  int SetHostFileTransferAllowed(bool allowed);
   bool SettingsSyncAvailable() const;
   bool CanRequestSettingsSync(const RemoteSession& session) const;
   bool SendSettingsSyncFrame(RemoteSession& session, const settings_sync::Frame& frame);
@@ -238,12 +267,18 @@ class GuiRuntime : protected gui_detail::GuiState {
   void InitializeTrustedDevices(const std::filesystem::path& directory);
   bool PublishSharedIdentity(bool include_config = false);
   bool PrepareSharedGuiIdentity(bool import_existing);
+  bool CanConfigureSameAccountControl() const;
+  bool AllowAccountTrust() const;
   bool TrustedControllerAllowed(const std::string& remote_id);
-  bool BeginControllerTrust(const std::string& remote_id, PeerEventHandler* events);
+  bool BeginControllerTrust(const std::string& remote_id, PeerEventHandler* events, uint64_t transport);
   void ForgetControllerTrust(const std::string& remote_id, PeerEventHandler* events);
   bool HandleDeviceTrustMessage(const std::string& remote_id, PeerEventHandler* events,
                                const char* data, size_t size);
   void TickControllerTrust();
+  void SetIncomingConfirmationUi(bool enabled);
+  void SyncIncomingAdmissionPolicy();
+  bool DecideIncomingConfirmation(const std::string& remote_id, uint64_t ticket, bool allow);
+  nlohmann::json IncomingConfirmationSnapshot();
   std::optional<TrustedDevices::Device> VerifiedController(const std::string& remote_id);
   bool TrustController(const std::string& remote_id, const std::string& expected_key);
   bool AddTrustedDevice(const TrustedDevices::Device& device);
@@ -329,29 +364,35 @@ class GuiRuntime : protected gui_detail::GuiState {
   void TickPairedContactsPeer(const std::string& id, bool controller_side);
   struct ControllerTrust {
     PeerEventHandler* events = nullptr;
+    uint64_t transport = 0;
     std::string nonce;
     std::optional<TrustedDevices::Device> verified;
     std::string early_host_info;
     const char* failure_reason = nullptr;
     std::chrono::steady_clock::time_point deadline{}, next_challenge{};
     bool pending = false, invalid = false, closing = false, capable = false;
-    bool IsTrusted(const TrustedDevices* devices,
-                   bool allow_account_trust = true) const {
-      return devices && !invalid && !closing && verified &&
-             devices->Contains(verified->public_key, allow_account_trust);
+    ControllerAdmission admission;
+    IncomingConfirmation confirmation;
+    bool identity_privileges = false;
+    bool confirmation_required = false;
+    std::optional<TrustedDevices::Source> VerifiedSource(const TrustedDevices* devices) const {
+      return devices && !invalid && !closing && verified
+          ? devices->SourceOf(verified->public_key) : std::nullopt;
     }
   };
   std::mutex controller_trust_mutex_;
   std::map<std::string, ControllerTrust> controller_trust_;
-  void DisconnectControllerByPublicKey(const std::string& public_key,
-                                       const char* reason);
-  bool RevokeAccountTrustedDevice(const std::string& public_key);
-  bool RevokeAllAccountTrustedDevices();
+  std::atomic<bool> incoming_confirmation_ui_{false};
+  uint64_t next_incoming_confirmation_ticket_ = 0;
+  // The disk cache never grants account trust before verified reconciliation.
+  std::atomic<bool> account_mesh_current_{false};
   // Account Sync & Auto-Mesh runtime (Phase 3).
   void SetServerCapabilities(const ServerCapabilities& caps);
   ServerCapabilities GetServerCapabilities() const;
   void LoadAccountSession();
-  void EnqueueAccountServerEvent(AccountServerEvent event);
+  void ReceiveAccountServerEvent(const AccountServerEvent& event, const PeerEventHandler& source);
+  void ApplyAccountServerEventLocked(const AccountServerEvent& event);
+  void AccountSignalChanged(bool connected, const PeerEventHandler* source);
   bool HandleAccountEvents();
   void StartAccountLogin(const std::string& username, const std::string& password,
                          const std::string& totp_code);
@@ -374,7 +415,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::vector<AccountGroup> AccountSyncedGroups() const;
   std::optional<AccountNotification> ActiveAccountNotification() const;
   AccountEndpoint CurrentAccountEndpoint() const;
+  void AccountEndpointChanged();
+  void ClearAccountSessionLocked();
+  void CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t generation,
+                            AccountSessionResult result);
   void ApplyAccountTrustMeshLocked();
+  void FinishAccountOperation();
+  void QueueAccountLogoutLocked(const AccountEndpoint& endpoint, AccountSession& session);
   void PushAccountTask(std::future<void> task);
   void DrainAccountTasks();
 
@@ -383,9 +430,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::unique_ptr<AccountSessionStore> account_session_store_;
   mutable std::mutex account_state_mutex_;
   std::optional<AccountSession> account_session_;
-  std::deque<AccountServerEvent> pending_account_events_;
   std::optional<AccountNotification> account_notification_;
+  AccountDeviceFeed account_device_feed_;
+  uint64_t account_session_generation_ = 0;
+  bool account_sync_requested_ = false;
   std::atomic<bool> account_busy_{false};
+  bool account_logout_pending_ = false;
+  std::vector<std::pair<AccountEndpoint, AccountSession>> account_logouts_;
   std::atomic<bool> account_ui_dirty_{false};
   std::string account_last_error_;
   bool account_totp_required_ = false;
@@ -403,10 +454,14 @@ class GuiRuntime : protected gui_detail::GuiState {
   // muted. No-op on platforms without a backend.
   void ApplyHostMuteCommand(const std::string& remote_id, bool mute);
   void ReleaseHostMute(const std::string& remote_id);
+  void PollHostMuteStatus();
   std::vector<DisplayResolutionInfo> QueryHostDisplayResolutions();
   void QueueDisplayResolutionChange(const std::string& id,
                                     PeerEventHandler* source,
                                     const DisplayResolutionChange& change);
+  void QueueSessionVirtualDisplay(const std::string& id, PeerEventHandler* source,
+                                  const SessionVirtualDisplayCommand& command);
+  void HandleSessionVirtualDisplay(bool shutdown = false);
   void HandleDisplayResolutionChanges();
   void RestoreHostDisplayResolutions(bool force = false);
   bool ApplyHostDisplayResolution(const DisplayResolutionChange& change);
@@ -419,6 +474,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void CloseAllRemoteSessions();
   void CloseConnectionPeer();
   void CloseServerController(const std::string& remote_id);
+  bool DisconnectIncomingSession(const std::string& id, uint64_t ticket);
   void ResetRemoteSessionResources(std::shared_ptr<RemoteSession> props);
   void HandleSessionCleanup();
   void WaitForSessionCleanup();
@@ -534,6 +590,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex host_mute_mutex_;
   std::unique_ptr<HostAudioMute> host_audio_mute_;
   std::set<std::string> host_mute_requesters_;
+  // Last report delivered on each subscribed connection, under connection_status_mutex_.
+  std::map<std::string, std::optional<HostMuteState>> host_mute_reports_;
+  std::atomic<bool> host_mute_report_due_{false};
+  std::chrono::steady_clock::time_point next_host_mute_poll_{};
   // Set before initializing callbacks; immutable for the process lifetime.
   bool unattended_host_ = false;
   bool managed_host_frontend_ = false;
@@ -552,16 +612,18 @@ class GuiRuntime : protected gui_detail::GuiState {
   shell_drag::DisplayBounds mirrored_drag_bounds_;
   std::atomic<bool> local_gui_ready_{false};
   std::atomic<bool> local_gui_settings_sync_{false};
+  std::atomic<bool> local_gui_file_transfer_{false};
+  std::optional<bool> local_file_transfer_sent_;
   std::mutex local_host_state_mutex_;
   std::map<std::string, nlohmann::json> local_controller_info_;
   std::map<std::string, uint64_t> mirrored_controllers_;
-  uint64_t next_controller_epoch_ = 0;
   uint64_t next_local_host_status_ = 0;
   LocalHostStatus local_host_status_;
   std::atomic<bool> local_host_profile_dirty_{true};
   nlohmann::json pending_local_config_;
   uint64_t next_local_config_request_ = 0;
   bool local_config_sent_ = false;
+  std::atomic<std::optional<bool>> mirrored_assistance_;
   std::optional<bool> local_cursor_hidden_sent_;
   std::optional<bool> local_cursor_request_sent_;
   bool local_cursor_policy_ready_ = false;
@@ -569,6 +631,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::atomic<uint64_t> host_capture_tick_{0};
   bool ForwardUserSessionData(const std::string& id, const std::string& stream,
                               const char* data, size_t size, bool trusted);
+  bool IsUserSessionFileFrame(std::string_view stream, const char* data, size_t size) const;
   void PublishLocalHostStatus();
   bool SendLocalHostCommand(nlohmann::json message);
 #endif
@@ -602,8 +665,32 @@ class GuiRuntime : protected gui_detail::GuiState {
     DisplayResolutionChange change;
     uint64_t epoch;
   };
+  struct PendingSessionVirtualDisplay {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    uint64_t generation;
+    SessionVirtualDisplayCommand command;
+  };
+  bool SessionVirtualControllerActive(const PendingSessionVirtualDisplay& request);
+  void SendSessionVirtualResult(const PendingSessionVirtualDisplay& request,
+                                bool accepted, const std::string& key = {});
   std::mutex display_resolution_commands_mutex_;
   std::deque<PendingDisplayResolution> display_resolution_commands_;
+  std::vector<PendingSessionVirtualDisplay> session_virtual_commands_;
+#ifdef __APPLE__
+  // Application-thread ownership, independent of capture slot reuse.
+  struct SessionVirtualLease {
+    uint32_t native_id;
+    PendingSessionVirtualDisplay owner;
+    std::string key;
+    std::optional<PendingSessionVirtualDisplay> pending;
+    DisplayResolutionState::Clock::time_point deadline;
+    DisplayResolutionState::Clock::time_point next_probe;
+    bool releasing = false;
+  };
+  std::optional<SessionVirtualLease> session_virtual_lease_;
+  std::optional<PendingSessionVirtualDisplay> last_session_virtual_release_;
+#endif
   struct InitialDisplayResolutions {
     std::weak_ptr<PeerEventHandler> source;
     DisplayResolutionStartup state;
@@ -627,6 +714,31 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex host_settings_sync_mutex_;
   std::optional<HostSettingsOffer> host_settings_sync_;
   settings_sync::Clock::time_point next_settings_offer_{};
+  // One input and one output per runtime. Capture can open only after the
+  // authorized peer has reserved a real playback device for the request.
+  std::mutex microphone_mutex_;
+  struct MicrophoneCapture {
+    std::weak_ptr<RemoteSession> session;
+    SDL_AudioStream* stream = nullptr;
+    uint32_t request = 0;
+    uint64_t deadline_ms = 0;
+    bool received_ready = false;
+    bool sent_probe = false;
+    bool receiver_played = false;
+    bool sent_capture = false;
+  } microphone_capture_;
+  uint32_t microphone_next_request_ = 0;
+  struct MicrophonePlayback {
+    std::string id;
+    std::shared_ptr<PeerEventHandler> source;
+    SDL_AudioStream* stream = nullptr;
+    uint32_t request = 0;
+    uint64_t deadline_ms = 0, last_report_ms = 0;
+    int last_queued = 0;
+  } microphone_playback_;
+  std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
+  std::atomic<bool> microphone_playback_allowed_{false};
+  std::atomic<uint64_t> suppress_system_audio_until_ms_{0};
   PortForwardController port_forward_;
   ClipboardController clipboard_;
   SessionDeviceManager devices_;

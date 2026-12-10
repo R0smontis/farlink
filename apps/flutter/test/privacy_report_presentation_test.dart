@@ -148,7 +148,7 @@ void main() {
     () {
       final first = _session(report: _recentOn);
       expect(
-        first.copyWith(autoLockScreen: true).privacyReport,
+        first.copyWith(cursorMode: 2).privacyReport,
         same(first.privacyReport),
       );
       final restarted = first
@@ -184,11 +184,11 @@ void main() {
       ..publish(_sessionJson(report: _recentOn));
     addTearDown(controller.dispose);
 
-    controller.setAutoLockScreen(true);
+    controller.setCursorMode(2);
     final saved = controller.current.sessionOverrides['fixture']!;
     expect(saved.privacyReport, same(SessionPrivacyReport.absent));
     expect(saved.privacyActive, isTrue);
-    expect(saved.autoLockScreen, isTrue);
+    expect(saved.cursorMode, 2);
     expect(
       controller.current.activeSession!.privacyReport?.lastPhase,
       PrivacyReportPhase.on,
@@ -202,7 +202,7 @@ void main() {
     );
     expect(
       controller.current.activeSession!.canRequestPrivacy(coreLoaded: true),
-      isTrue,
+      isFalse,
     );
 
     controller.publish(_sessionJson(status: 'connecting', report: _recentOn));
@@ -228,7 +228,7 @@ void main() {
       controller.current.activeSession!.privacyReport?.lastPhase,
       PrivacyReportPhase.off,
     );
-    expect(controller.current.activeSession!.autoLockScreen, isTrue);
+    expect(controller.current.activeSession!.cursorMode, 2);
 
     // Malformed or missing fields do not poison later polls or the old UI.
     for (final report in [
@@ -293,7 +293,7 @@ void main() {
     expect(find.text('不可用'), findsNothing);
 
     controller.publish(_sessionJson(report: _recentOn));
-    controller.setAutoLockScreen(true);
+    controller.setCursorMode(2);
     await tester.pumpAndSettle();
     expect(find.text('最近一次主机报告：开启'), findsOneWidget);
 

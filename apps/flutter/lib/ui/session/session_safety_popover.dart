@@ -308,28 +308,12 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                             icon: LucideIcons.volumeX,
                             title: '被控静音',
                             subtitle: hasHostMuteChannel
-                                ? (session.hostMute ? '已请求静音，实际状态未确认' : '未请求静音')
+                                ? session.hostMuteStatusLabel
                                 : '当前会话不支持此请求',
                             trailing: ShadSwitch(
                               value: hasHostMuteChannel && session.hostMute,
                               enabled: canHostMute,
                               onChanged: ctrl.setHostMute,
-                            ),
-                          ),
-                          Container(
-                            height: 1,
-                            margin: const EdgeInsets.symmetric(horizontal: 14),
-                            color: tokens.separator,
-                          ),
-                          _SafetyRow(
-                            icon: LucideIcons.lock,
-                            title: '自动锁屏',
-                            subtitle: session.autoLockScreen
-                                ? '远控结束后自动锁屏'
-                                : '未开启',
-                            trailing: ShadSwitch(
-                              value: session.autoLockScreen,
-                              onChanged: ctrl.setAutoLockScreen,
                             ),
                           ),
                         ],

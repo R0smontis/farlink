@@ -27,6 +27,7 @@
 #include "config_center.h"
 #include "path_manager.h"
 #include "runtime/device_presence_cache.h"
+#include "runtime/incoming_sessions.h"
 #include "runtime/preview_subscriptions.h"
 #include "runtime/remote_session.h"
 #include "runtime/session_lifecycle.h"
@@ -75,6 +76,7 @@ struct PeerState {
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
   std::string signal_status_str_;
   std::atomic<bool> signal_connected_{false};
+  MiniRtcProxyMode signal_proxy_mode_ = MiniRtcProxyDirect;
   MiniRtcPeerPtr *peer_ = nullptr;
   MiniRtcPeerPtr *peer_reserved_ = nullptr;
   std::string video_primary_label_ = "primary_display";
@@ -205,15 +207,23 @@ struct ConnectionState {
   std::unordered_map<std::string, std::future<void>> session_cleanup_tasks_;
   std::future<void> connection_peer_cleanup_;
   std::unordered_map<std::string, std::future<void>> controller_cleanup_tasks_;
+  struct MediaReconnect {
+    std::optional<bool> true_color;
+    std::optional<MiniRtcTurnMode> turn_once;
+    bool watch_only = false;
+    bool view_only_locked = false;
+  };
   struct PendingReconnect {
     std::string password;
     bool remember_password = false;
     bool background = false;
     bool bypass_presence_check = false;
+    MediaReconnect media;
   };
   std::unordered_map<std::string, PendingReconnect> pending_reconnects_;
 
   std::shared_mutex connection_status_mutex_;
+  IncomingSessions incoming_sessions_;
   std::unordered_map<std::string, MiniRtcConnectionStatus> connection_status_;
   std::unordered_map<std::string, std::string> connection_host_names_;
   std::unordered_set<std::string> codec_status_controllers_;

@@ -26,13 +26,60 @@ class RemoteAssistPage extends ConsumerStatefulWidget {
   ConsumerState<RemoteAssistPage> createState() => _RemoteAssistPageState();
 }
 
-class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
+class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with WidgetsBindingObserver {
   final _partnerCtrl = TextEditingController();
   final _historyPopoverCtrl = ShadPopoverController();
   bool _showPassword = true;
+  String? _suggestedPartner;
+  bool _mayReadClipboard = false;
+  int _clipboardVisit = 0;
+  static final _sharedId = RegExp(r'^(?:设备\s*ID|Device\s+ID)\s*[:：]\s*([0-9]{3} ?[0-9]{3} ?[0-9]{3})\s*$', caseSensitive: false);
+  static final _plainId = RegExp(r'^[0-9]{3} ?[0-9]{3} ?[0-9]{3}$');
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (mounted) setState(() {});
+  }
+
+  void _updateClipboardVisit(bool visible) {
+    if (visible == _mayReadClipboard) return;
+    _mayReadClipboard = visible;
+    _suggestedPartner = null;
+    final visit = ++_clipboardVisit;
+    if (!visible) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || visit != _clipboardVisit ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          ModalRoute.isCurrentOf(context) != true ||
+          ref.read(farlinkControllerProvider).snapshot.local.preferences.clipboardAssistDetect != true) {
+        return;
+      }
+      String? text;
+      try {
+        text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      } on PlatformException {
+        return;
+      }
+      if (!mounted || visit != _clipboardVisit || text == null || text.length > 4096) return;
+      final newline = text.indexOf('\n');
+      final firstLine = (newline < 0 ? text : text.substring(0, newline)).trim();
+      final candidate = newline < 0 && _plainId.hasMatch(firstLine)
+          ? firstLine : _sharedId.firstMatch(firstLine)?.group(1);
+      final id = candidate?.replaceAll(' ', '');
+      if (id == null || id == ref.read(farlinkControllerProvider).snapshot.local.deviceId) return;
+      setState(() => _suggestedPartner = id);
+    });
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _partnerCtrl.dispose();
     _historyPopoverCtrl.dispose();
     super.dispose();
@@ -51,6 +98,9 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final local = state.snapshot.local;
+    _updateClipboardVisit(state.snapshot.coreLoaded && !state.mobileViewer &&
+        local.preferences.clipboardAssistDetect == true && ModalRoute.isCurrentOf(context) == true &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
     final canConnect = _partnerCtrl.text.replaceAll(' ', '').trim().isNotEmpty;
     final recentIds = state.snapshot.devices
         .where((d) => !d.lan && d.id.isNotEmpty)
@@ -98,8 +148,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
                           ),
                           const SizedBox(width: 10),
                           ShadSwitch(
-                            enabled: state.snapshot.coreLoaded,
-                            value: state.allowRemoteAssist,
+                            enabled: state.configuredRemoteAssist != null,
+                            value: state.configuredRemoteAssist ?? false,
                             onChanged: ctrl.setAllowRemoteAssist,
                           ),
                         ],
@@ -406,6 +456,18 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> {
                         ),
                       ],
                     ),
+                    if (_suggestedPartner case final id?)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          onPressed: () => setState(() {
+                            _partnerCtrl.text = id;
+                            _suggestedPartner = null;
+                          }),
+                          child: Text('使用剪贴板中的设备 ID ${_formatId(id)}'),
+                        ),
+                      ),
                   ],
                 ),
               ),

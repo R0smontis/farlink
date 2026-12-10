@@ -124,7 +124,8 @@ class SessionManager {
   // connecting exactly to the supplied endpoint.
   SessionPtr Connect(const std::string& address, unsigned port,
                      std::string password,
-                     std::string_view saved_device_id = {});
+                     std::string_view saved_device_id = {},
+                     const std::string& expected_certificate = {});
   void Close(const SessionPtr& session, const std::string& error = {});
   void Tick();
   void Stop();

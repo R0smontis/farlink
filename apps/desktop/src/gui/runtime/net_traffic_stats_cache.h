@@ -74,6 +74,9 @@ class NetTrafficStatsCache {
     total_inbound_stats_.Store(stats.total_inbound_stats);
     total_outbound_stats_.Store(stats.total_outbound_stats);
     srtp_active_.store(stats.srtp_active, std::memory_order_relaxed);
+    audio_data_srtp_active_.store(stats.audio_data_srtp_active, std::memory_order_relaxed);
+    turn_transports_.store(stats.turn_transports, std::memory_order_relaxed);
+    selected_forced_turn_.store(stats.selected_forced_turn, std::memory_order_relaxed);
     rtt_ms_.store(stats.rtt_ms, std::memory_order_relaxed);
     connection_latency_.Update(stats.rtt_ms);
     const auto now_ms = ToMilliseconds(now);
@@ -109,11 +112,17 @@ class NetTrafficStatsCache {
     stats.total_inbound_stats = total_inbound_stats_.Load();
     stats.total_outbound_stats = total_outbound_stats_.Load();
     stats.srtp_active = srtp_active_.load(std::memory_order_relaxed);
+    stats.audio_data_srtp_active = AudioDataSrtpActive();
+    stats.turn_transports = TurnTransports();
+    stats.selected_forced_turn = SelectedForcedTurn();
     stats.rtt_ms = rtt_ms_.load(std::memory_order_relaxed);
     return stats;
   }
 
   bool SrtpActive() const { return srtp_active_.load(std::memory_order_relaxed); }
+  bool AudioDataSrtpActive() const { return audio_data_srtp_active_.load(std::memory_order_relaxed); }
+  uint8_t TurnTransports() const { return turn_transports_.load(std::memory_order_relaxed); }
+  uint8_t SelectedForcedTurn() const { return selected_forced_turn_.load(std::memory_order_relaxed); }
 
   int InteractiveVideoLongEdge(int source_edge) const {
     const int level = interactive_video_reduction_.load(std::memory_order_relaxed);
@@ -268,6 +277,8 @@ class NetTrafficStatsCache {
   InboundStats total_inbound_stats_;
   OutboundStats total_outbound_stats_;
   std::atomic<bool> srtp_active_{false};
+  std::atomic<bool> audio_data_srtp_active_{false};
+  std::atomic<uint8_t> turn_transports_{0}, selected_forced_turn_{0};
   std::atomic<double> rtt_ms_{-1};
   std::atomic<int64_t> last_report_ms_{0};
   std::atomic<uint32_t> last_inbound_packets_{0};

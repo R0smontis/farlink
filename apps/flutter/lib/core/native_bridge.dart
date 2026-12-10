@@ -1,9 +1,12 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 
 class FarlinkNativeBridge {
   static const _channel = MethodChannel('cn.farlink.app/native');
+  static int _nextShellToken = 0;
+  static int allocateShellToken() => ++_nextShellToken;
 
   static bool get isMobile => Platform.isAndroid || Platform.isIOS;
 
@@ -69,6 +72,10 @@ class FarlinkNativeBridge {
       }) ==
       true;
 
+  static Future<bool> requestMicrophonePermission() async =>
+      !Platform.isMacOS ||
+      await _channel.invokeMethod<bool>('requestMicrophonePermission') == true;
+
   static Future<int?> registerVideoTexture({
     required String remoteId,
     required int coreHandleAddress,
@@ -87,6 +94,38 @@ class FarlinkNativeBridge {
     await _channel.invokeMethod<void>('unregisterVideoTexture', {
       'remoteId': remoteId,
     });
+  }
+
+  static Future<bool> shellDragView({
+    required int coreHandleAddress,
+    required int commandAddress,
+    required Map<String, Object> request,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('shellDragView', {
+        'coreHandleAddress': coreHandleAddress,
+        'commandAddress': commandAddress,
+        'request': jsonEncode(request),
+      }) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<({int width, int height})?> windowDisplayPixels() async {
+    try {
+      final size = await _channel.invokeMapMethod<String, int>('windowDisplayPixels');
+      final width = size?['width'];
+      final height = size?['height'];
+      if (width == null || height == null || width <= 0 || height <= 0) return null;
+      return (width: width, height: height);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
   }
 
   static Future<double?> trafficLightCenter() async {

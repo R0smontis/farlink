@@ -167,6 +167,35 @@ void main() {
     },
   );
 
+  testWidgets('Drag copies either pane into the opposite current directory', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+
+    Future<void> drag(String name, String target) async {
+      final start = tester.getCenter(find.text(name));
+      final to = tester.getCenter(find.byKey(ValueKey(target)));
+      await tester.dragFrom(start, to - start);
+      await tester.pump();
+    }
+
+    await drag('local.txt', 'file-drop-local');
+    expect(client.copies, isEmpty);
+    await drag('local.txt', 'file-drop-remote');
+    expect(client.copies.single.paths, ['/authorized/local.txt']);
+    expect(client.copies.single.destination, r'C:\Users\Peer');
+    expect(client.copies.single.download, isFalse);
+    client.events.add(const FarlinkFileBrowserEvent(
+      id: 0, result: {'ok': true, 'message': 'queued'},
+    ));
+    await tester.pump(const Duration(milliseconds: 250));
+    await drag('remote.txt', 'file-drop-local');
+    expect(client.copies.last.paths, [r'C:\Users\Peer\remote.txt']);
+    expect(client.copies.last.destination, '/authorized');
+    expect(client.copies.last.download, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'Peer directory denial never falls back to default send destination',
     (tester) async {
@@ -254,6 +283,28 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('Same peer reconnect cannot reuse the open chooser grant', (
+    tester,
+  ) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+    expect(find.text('local.txt'), findsOneWidget);
+    await tester.tap(find.text('刷新').last);
+    await tester.pump();
+    final stale = client.listings.last.id;
+
+    client.generation++;
+    client.directory(stale, '/old', [_file('stale.txt')]);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('stale.txt'), findsNothing);
+    expect(find.text('local.txt'), findsNothing);
+    expect(find.textContaining('授权已失效'), findsOneWidget);
+    expect(tester.widget<ShadButton>(_button('发送所选（0）→')).onPressed, isNull);
+    expect(client.openCalls, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('Delayed replies cannot replace a newly chosen local directory', (
     tester,

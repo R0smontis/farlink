@@ -86,7 +86,8 @@ func TestActiveHostReconnectResumesAndExplicitLeaveCleansUp(t *testing.T) {
 		ticket != ht["token"] || gt["host_id"] != hostID || ht["guest_id"] != guestID {
 		t.Fatal("authorized pair did not receive matching session tickets")
 	}
-	if got := readJSON(t, host); got["type"] != "user_join_transmission" || got["status"] != "success" {
+	join := readJSON(t, host)
+	if join["type"] != "user_join_transmission" || join["status"] != "success" {
 		t.Fatal("host did not receive successful join notice")
 	}
 
@@ -129,6 +130,21 @@ func TestActiveHostReconnectResumesAndExplicitLeaveCleansUp(t *testing.T) {
 	report(guest) // Duplicate peer reports retain one active ticket.
 	assertStats(1, 1, 0)
 
+	// Replace the session on the same live sockets to exercise a delayed UI command.
+	sendJSON(t, guest, map[string]any{"type": "join_transmission", "transmission_id": hostID + "@" + password})
+	newGuest, newHost := readJSON(t, guest), readJSON(t, host)
+	replacement := readJSON(t, host)
+	newTicket, _ := newGuest["token"].(string)
+	if newTicket == "" || newTicket == ticket || newHost["token"] != newTicket ||
+		replacement["route_generation"] == join["route_generation"] {
+		t.Fatal("replacement did not receive a distinct ticket and route generation")
+	}
+	ticket = newTicket
+	sendJSON(t, host, map[string]any{"type": "disconnect_session", "remote_user_id": guestID, "route_generation": join["route_generation"]})
+	report(host)
+	// A valid report on the guest socket also checks that no stale close was delivered.
+	report(guest)
+	assertStats(1, 1, 0)
 	sendJSON(t, host, map[string]any{"type": "disconnect_peer", "remote_user_id": guestID})
 	if got := readJSON(t, guest); got["type"] != "user_leave_transmission" || got["user_id"] != hostID {
 		t.Fatal("explicit disconnect did not notify the controller")
@@ -147,7 +163,8 @@ func TestActiveHostReconnectResumesAndExplicitLeaveCleansUp(t *testing.T) {
 	if got := readJSON(t, host); got["type"] != "session_ticket" || got["guest_id"] != legacyID || got["token"] == ticket {
 		t.Fatal("versioned host did not receive a fresh ticket for the legacy peer")
 	}
-	if got := readJSON(t, host); got["type"] != "user_join_transmission" || got["status"] != "success" {
+	legacyJoin := readJSON(t, host)
+	if legacyJoin["type"] != "user_join_transmission" || legacyJoin["status"] != "success" {
 		t.Fatal("versioned host did not receive the legacy join notice")
 	}
 	sendJSON(t, host, map[string]any{
@@ -156,11 +173,14 @@ func TestActiveHostReconnectResumesAndExplicitLeaveCleansUp(t *testing.T) {
 	if got := readJSON(t, legacy); got["type"] != "offer" || got["remote_user_id"] != hostID {
 		t.Fatal("legacy controller did not receive the offer as its first join frame")
 	}
+	sendJSON(t, host, map[string]any{"type": "disconnect_session", "remote_user_id": legacyID,
+		"route_generation": legacyJoin["route_generation"]})
+	if got := readJSON(t, legacy); got["type"] != "session_disconnected" ||
+		got["route_generation"] != legacyJoin["route_generation"] || got["user_id"] != hostID {
+		t.Fatal("disconnect did not identify the selected session")
+	}
 	if err := legacy.Close(); err != nil {
 		t.Fatalf("close legacy controller: %v", err)
-	}
-	if got := readJSON(t, host); got["type"] != "user_leave_transmission" || got["user_id"] != legacyID {
-		t.Fatal("closing an unconfirmed legacy session did not notify its host")
 	}
 	assertStats(1, 0, 0)
 	if err := host.Close(); err != nil {

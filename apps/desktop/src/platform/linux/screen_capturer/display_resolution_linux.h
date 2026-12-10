@@ -19,6 +19,9 @@ namespace crossdesk {
 // desktop through RandR and must not advertise these modes to controllers.
 std::vector<DisplayResolutionInfo> QueryLinuxDisplayResolutions(
     const std::vector<DisplayInfo>& displays);
+// Execute the capture-slot update while RandR still vouches for its identity.
+bool WithLinuxDisplayIdentity(const DisplayInfo& display, const std::string& key,
+                              const std::function<bool()>& select);
 bool ApplyLinuxDisplayResolution(const std::vector<DisplayInfo>& displays,
                                  const DisplayResolutionChange& change);
 std::function<bool()> CaptureLinuxDisplayResolution(

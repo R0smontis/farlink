@@ -10,12 +10,14 @@
 #endif
 
 namespace crossdesk {
-void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays) {
+void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays,
+                                 bool microphone_source) {
   for (size_t i = 0; i < displays; ++i) {
     const auto id = MakeDisplayStreamId(i);
     MiniRtcAddVideoStream(peer, id.c_str());
   }
   MiniRtcAddAudioStream(peer, audio_label_.c_str());
+  if (microphone_source) MiniRtcAddAudioStream(peer, kMicrophoneStream);
   MiniRtcAddDataStream(peer, data_label_.c_str(), false);
   for (const auto& label :
        {mouse_label_, keyboard_label_, control_data_label_, file_label_,
@@ -44,7 +46,7 @@ void GuiRuntime::InitializeLan() {
         (session->incoming && devices_.EnsureCaptureReady() != 0))
       throw std::runtime_error("Capture initialization failed");
     const size_t displays = lan::VideoStreamCountForSession(
-        session->incoming, devices_.display_info_list().size());
+        session->incoming, devices_.HostVideoStreamCount());
     auto events = std::make_shared<PeerEventHandler>(*this);
     events->BindDirect(session);
     // Direct initialization must not depend on cloud login/configuration having
@@ -52,7 +54,7 @@ void GuiRuntime::InitializeLan() {
     MiniRtcParams params{};
     params.hardware_acceleration = true;
     params.native_video_output = true;
-    const auto codec = config_center_->GetVideoEncodeFormat();
+    auto codec = config_center_->GetVideoEncodeFormat();
     params.enable_srtp = true;
     params.turn_mode = MiniRtcTurnMode::MiniRtcTurnDisabled;
     params.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
@@ -61,10 +63,8 @@ void GuiRuntime::InitializeLan() {
         config_center_->IsReceiverPaddingProbingDisabled();
     params.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
     params.video_content_type = MiniRtcVideoContentType::ScreenContent;
-    const bool true_color = config_center_->IsVideoTrueColor444();
-    // W2C: requires minirtc feat/w2c-truecolor-444
-    params.video_chroma_format = true_color ? MiniRtcVideoChromaFormat::Yuv444
-                                            : MiniRtcVideoChromaFormat::Yuv420;
+    params.video_chroma_format = HostTrueColorReady() ? MiniRtcVideoChromaFormat::Yuv444
+                                                     : MiniRtcVideoChromaFormat::Yuv420;
     params.video_quality = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
     params.video_frame_rate = 60;
     // Same frame-rate-derived degradation decision as the managed bootstrap;
@@ -83,7 +83,10 @@ void GuiRuntime::InitializeLan() {
     if (!session->incoming) {
       auto props = FindRemoteSession(session->key);
       if (!props) throw std::runtime_error("LAN session cancelled");
-      props->true_color_444_ = true_color;
+      params.video_chroma_format = props->true_color_444_ && LocalTrueColorPlaybackAvailable()
+          ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
+      if (params.video_chroma_format == MiniRtcVideoChromaFormat::Yuv444)
+        codec = MiniRtcVideoCodec::H265;
       props->device_preference_key_ =
           nlohmann::json::array({"lan", session->target.device_id}).dump();
       SeedSessionDevicePreferences(*props, props->wall_managed_.load());
@@ -96,7 +99,7 @@ void GuiRuntime::InitializeLan() {
       result.drain_callbacks = [events] { events->Deactivate(); };
       result.peer = MiniRtcCreatePeerWithVideoCodec(&params, log_directory.c_str(), codec);
       events->SetDirectPeer(result.peer);
-      if (result.peer) RegisterStreams(result.peer, displays);
+      if (result.peer) RegisterStreams(result.peer, displays, !session->incoming);
       return result;
     };
   };
@@ -143,7 +146,7 @@ void GuiRuntime::InitializeLan() {
   try {
     lan_ = std::make_unique<lan::SessionManager>(
         path_manager_->GetConfigPath() / "lan", std::move(hooks));
-    lan_->SetIncomingEnabled(incoming_assistance_allowed_.load());
+    lan_->SetIncomingEnabled(IncomingAssistanceAllowed());
     lan_->SetDiscoveryHostname(GetHostName());
     UpdateLanPresenceTargets();
   } catch (const std::exception& error) {
@@ -191,12 +194,15 @@ void GuiRuntime::TickLan(bool refresh_presence) {
 }
 void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
                             std::string password, bool remember_password,
-                            std::string_view saved_device_id) {
+                            std::string_view saved_device_id,
+                            std::optional<bool> true_color,
+                            const std::string& expected_certificate) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
     return;
   try {
     auto props = std::make_shared<RemoteSession>();
     props->remember_password_ = remember_password;
+    props->true_color_444_ = true_color ? *true_color : config_center_->IsVideoTrueColor444();
     if (remember_password && lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());
     // Consume the one-shot view-only launch flag regardless of how this
@@ -211,7 +217,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     }
     lan_view_only_pending_ = false;
     const auto route_hint = config_center_->PreferFastLanRoute() ? saved_device_id : std::string_view{};
-    auto session = lan_->Connect(address, port, std::move(password), route_hint);
+    auto session = lan_->Connect(address, port, std::move(password), route_hint, expected_certificate);
     lan_connecting_ = session;
     props->lan_session_ = session;
     props->remote_id_ = session->key;
@@ -297,21 +303,27 @@ int GuiRuntime::SendControllerDataUnreliable(const std::string& id,
   });
 }
 std::vector<std::string> GuiRuntime::ConnectedControllers() {
-  if (!incoming_assistance_allowed_.load()) return {};
+  if (!IncomingAssistanceAllowed()) return {};
   std::vector<std::string> ids;
-  std::shared_lock lock(connection_status_mutex_);
-  ids.reserve(connection_status_.size());
-  for (const auto& [id, status] : connection_status_)
-    if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) ids.push_back(id);
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    ids.reserve(connection_status_.size());
+    for (const auto& [id, status] : connection_status_)
+      if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) ids.push_back(id);
+  }
+  std::erase_if(ids, [this](const auto& id) { return !TrustedControllerAllowed(id); });
   return ids;
 }
 void GuiRuntime::BeginShutdown() {
   if (stopping_) return;
   stopping_ = true;
+  microphone_playback_allowed_ = false;
+  WithdrawMicrophonePlayback();
   shutdown_report_at_ =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
   if (lan_) lan_->Stop();
   CloseAllRemoteSessions();
+  HandleSessionVirtualDisplay(true);
   // Stop capture devices up front. The capture-needs evaluation that would
   // normally stop them lives in Tick() below the early exit_ return, so it
   // never runs during shutdown — without this the capture recovery loop
@@ -330,7 +342,10 @@ bool GuiRuntime::ShutdownDrained() {
   const bool drained =
       (!lan_ || lan_->Quiescent()) && !connection_peer_cleanup_.valid() &&
       session_cleanup_tasks_.empty() && controller_cleanup_tasks_.empty();
-  if (drained) RestoreHostDisplayResolutions(true);
+  if (drained) {
+    HandleSessionVirtualDisplay(true);
+    RestoreHostDisplayResolutions(true);
+  }
   if (!drained && std::chrono::steady_clock::now() >= shutdown_report_at_) {
     LOG_WARN(
         "Shutdown waiting: LAN [{}], cloud peer={}, viewers={}, controllers={}",

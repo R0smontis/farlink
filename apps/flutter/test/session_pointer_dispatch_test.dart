@@ -2,6 +2,7 @@ import 'dart:collection';
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_device_view.dart';
 import 'package:flutter/foundation.dart';
@@ -59,7 +60,6 @@ class _PointerController extends FarlinkController {
               displayName: '',
               watchOnly: true,
               viewOnlyLocked: true,
-              microphoneEnabled: true,
             ),
     });
     state = state.copyWith(
@@ -126,13 +126,15 @@ void main() {
             status: native.isConnected ? 'connecting' : 'connected',
             watchOnly: !watch,
             viewOnlyLocked: !locked,
-            microphoneEnabled: true,
+            media: const SessionMediaState(binding: 7, microphoneActive: true),
           );
           final noNativeRow = FarlinkAppState(
             activeSessionId: 'screen',
             sessionOverrides: {'screen': fallback},
           );
-          expect(noNativeRow.activeSession, same(fallback));
+          expect(noNativeRow.activeSession?.isConnected, isFalse);
+          expect(noNativeRow.activeKeyboardSession, isNull);
+          expect(noNativeRow.activeSession?.media.microphoneActive, isFalse);
           expect(
             noNativeRow.copyWith(clearActiveSession: true).activeSession,
             isNull,
@@ -154,7 +156,7 @@ void main() {
               native.viewOnlyLocked,
             ),
           );
-          expect(ready.microphoneEnabled, isTrue);
+          expect(ready.media.microphoneActive, isFalse);
         }
       }
     }
@@ -270,7 +272,7 @@ void main() {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
       expect(controller.keys, [(0x41, true), (0x41, false)]);
-      expect(controller.overrides.lookups, controller.mobile ? 2 : 0);
+      expect(controller.overrides.lookups, controller.mobile ? 3 : 0);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyB);
       final beforeUnfocus = controller.releases;
       FocusManager.instance.primaryFocus?.unfocus();

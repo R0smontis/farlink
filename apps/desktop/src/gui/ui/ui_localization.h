@@ -61,6 +61,8 @@ inline int ApplyMainWindowStrings(
   auto& trust = window->global<ui::TrustStrings>();
   trust.set_title(Text(localization::Literal("可信设备", language)));
   trust.set_only(Text(localization::Literal("仅允许可信设备控制", language)));
+  trust.set_assistance(Text(localization::Literal("允许他人远程协助", language)));
+  trust.set_same_account_control(Text(localization::Literal("允许同账号控制本设备", language)));
   trust.set_manage(Text(localization::Literal("管理可信设备", language)));
   trust.set_copy(Text(localization::Literal("复制配对信息", language)));
   trust.set_import_title(Text(localization::Literal("添加可信设备", language)));

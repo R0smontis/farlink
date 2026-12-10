@@ -183,7 +183,17 @@ void ValidateTrustedDevices(const Json& devices) {
                   [](unsigned char c) { return c < 32 || c == 127; }),
               "Invalid shared trusted device label");
     }
+    const auto source = device.value("source", std::string("manual"));
+    Require(source == "manual" || source == "account", "Invalid shared trusted device source");
   }
+}
+
+void DropAccountTrust(Json& devices) {
+  // The machine identity has no authorized interactive account session.
+  auto& rows = devices.at("devices").get_ref<Json::array_t&>();
+  rows.erase(std::remove_if(rows.begin(), rows.end(), [](const Json& device) {
+    return device.value("source", "manual") == "account";
+  }), rows.end());
 }
 const Json& SnapshotCache(const Json& data) {
   return data.at(data.at("version") == 2 ? "cache_v4" : "cache_v3");
@@ -308,7 +318,9 @@ void SharedHostIdentity::Import() {
   // Validate everything before replacing any user identity data. Both stores
   // stay private to this process's user; their DACLs are never relaxed.
   private_file::Write(trusted_ / "identity.json", identity.dump());
-  private_file::Write(trusted_ / "devices.json", data.at("trusted_devices").dump());
+  auto trust = data.at("trusted_devices");
+  DropAccountTrust(trust);
+  private_file::Write(trusted_ / "devices.json", trust.dump());
   private_file::Write(cache_ / credential_cache::kCacheName,
                       std::string(reinterpret_cast<const char*>(&cache), sizeof(cache)));
   host_config_ = data.at("host_config").get<std::string>();
@@ -331,8 +343,9 @@ bool SharedHostIdentity::Publish(const std::string& host_config, std::string& er
             ? trusted_ / "identity.json" : cache_ / "identity.json");
     const auto key = identity.at("trust_private_key").get<std::string>();
     Require(Unhex(key).size() == 32, "Invalid device identity key");
-    const auto devices = PrivateDocument(trusted_ / "devices.json");
+    auto devices = PrivateDocument(trusted_ / "devices.json");
     ValidateTrustedDevices(devices);
+    DropAccountTrust(devices);
     const auto& configuration = host_config.empty() ? host_config_ : host_config;
     Require(!configuration.empty(), "Shared host configuration is missing");
     Json snapshot{{"version", 2}, {"cache_v4", Hex(identity_cache)}, {"trust_private_key", key},

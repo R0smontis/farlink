@@ -40,6 +40,14 @@ public:
     return accepted;
   }
 
+  bool RestoreOne(const std::string& key) {
+    const auto original = originals_.find(key);
+    if (original == originals_.end()) return true;
+    if (!original->second()) return false;
+    originals_.erase(original);
+    return true;
+  }
+
   bool RestoreAll() {
     for (auto it = originals_.begin(); it != originals_.end();) {
       if (it->second())
@@ -51,6 +59,8 @@ public:
   }
 
   bool Empty() const { return originals_.empty(); }
+  // Only after the session-created native output is confirmed gone.
+  void ForgetRemovedDisplay(const std::string& key) { originals_.erase(key); }
 
 private:
   std::map<std::string, Restore> originals_;

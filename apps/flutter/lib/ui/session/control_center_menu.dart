@@ -8,11 +8,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/foreground_shortcuts.dart';
+import '../../core/local_preferences.dart';
+import '../../core/session_displays.dart';
+import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../core/farlink_ffi.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
+import 'keyboard_shortcut_settings.dart';
 
 enum _Group {
   display,
@@ -40,23 +45,6 @@ const _panelPadding = 6.0;
 const _mainWidth = 236.0;
 const _narrowWidth = 276.0;
 
-String? windowedSmallWindowShortcut(TargetPlatform platform, bool fullscreen) {
-  if (fullscreen) return null;
-  return switch (platform) {
-    TargetPlatform.macOS => '⌃⌥U',
-    TargetPlatform.windows => 'Ctrl+Alt+U',
-    _ => null,
-  };
-}
-
-String? fullscreenToolbarShortcut(TargetPlatform platform, bool fullscreen) {
-  if (!fullscreen) return null;
-  return switch (platform) {
-    TargetPlatform.macOS => '⌃\\',
-    TargetPlatform.windows => 'Ctrl+\\',
-    _ => null,
-  };
-}
 
 double _submenuWidth(_Group group) => switch (group) {
   _Group.display => 256,
@@ -273,8 +261,6 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     required this.onTogglePinnedToolbar,
     required this.fullscreenBallHidden,
     required this.onToggleFullscreenBall,
-    required this.swapCtrlCommand,
-    required this.onToggleCtrlCommand,
     this.fromBall = false,
   });
 
@@ -287,8 +273,6 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final VoidCallback onTogglePinnedToolbar;
   final bool fullscreenBallHidden;
   final VoidCallback onToggleFullscreenBall;
-  final bool swapCtrlCommand;
-  final VoidCallback onToggleCtrlCommand;
   final bool fromBall;
 
   @override
@@ -385,7 +369,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final mobile = state.mobileViewer;
-    final isMacHost = defaultTargetPlatform == TargetPlatform.macOS;
+    final platform = defaultTargetPlatform;
+    final savedShortcuts = state.snapshot.local.foregroundShortcuts;
+    final shortcuts = savedShortcuts ?? ForegroundShortcuts.defaults;
+    String? hint(SessionShortcut action) => mobile ? null : shortcuts.hint(action, platform);
     final coreLoaded = state.snapshot.coreLoaded;
     final desktopCoreLoaded = coreLoaded && !mobile;
     final hasPrivacyReport = session.hasPrivacyReport(coreLoaded: coreLoaded);
@@ -399,17 +386,46 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final watch = session.watchOnly;
     final interactive =
         !mobile && session.isConnected && !watch && !session.viewOnlyLocked;
+    final media = session.media;
+    final mediaBound = desktopCoreLoaded && media.hasControls;
+    final colorBlock = mediaBound ? media.colorSwitchUnavailable : 'unsupported';
+    final trueColorBlock = colorBlock ?? media.trueColorUnavailable;
+    final turnBlock = mediaBound ? media.turnUnavailable : 'unsupported';
+    final displays = session.displays;
+    final activeDisplay = displays.active;
+    final canChangeDisplay = interactive && coreLoaded && !displays.busy;
+    final nextDisplay = canChangeDisplay ? displays.next : null;
+    final mobileSwitch = mobile && session.isConnected && !watch &&
+        !session.viewOnlyLocked && session.displayCount > 1;
+    final canManageModes = interactive && coreLoaded &&
+        displays.sources.any((source) => source.modeKey != null);
+    final canManageScale = canManageModes &&
+        displays.sources.any((source) => source.scalePercent != null);
+    final ownsVirtual = displays.ownedVirtualKey != null;
     final fullscreenLabel = state.fullscreen ? '退出全屏幕' : '进入全屏幕';
     final navigatorContext = Navigator.of(context).context;
     final container = ProviderScope.containerOf(context, listen: false);
 
-    void openSessionTool(bool displayModes) {
+    void openShortcutSettings() {
+      // Keep the remote surface blocked while the local dialog is open.
+      showShadDialog<void>(
+        context: navigatorContext,
+        builder: (_) => const ShadDialog(
+          title: Text('配置快捷键'),
+          scrollable: true,
+          child: KeyboardShortcutSettings(),
+        ),
+      );
+    }
+
+    void openSessionTool(bool displayModes, {bool scale = false}) {
       widget.onClose();
       showSessionToolsDialog(
         navigatorContext,
         remoteId: session.remoteId,
         displayModes: displayModes,
-        selectedDisplay: displayModes ? session.selectedDisplay : null,
+        displays: displayModes ? displays : null,
+        scale: scale,
       );
     }
 
@@ -432,13 +448,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ),
       );
       if (confirmed != true || !navigatorContext.mounted) return;
-      if (container.read(farlinkControllerProvider).activeSessionId !=
-          session.remoteId) {
+      final current = container.read(farlinkControllerProvider).activeSession;
+      if (current == null || !current.isConnected || current.watchOnly || current.viewOnlyLocked ||
+          current.remoteId != session.remoteId || current.displays.binding != session.displays.binding) {
         return;
       }
       final result = FarlinkCoreFfi.activeInstance?.sessionTool(
         session.remoteId,
-        {'op': 'lock_windows'},
+        {'op': 'lock_windows_bound', 'display_binding': session.displays.binding},
       );
       ctrl.emitToast(
         result?['ok'] == true ? '已发送锁屏请求' : '无法锁定被控端',
@@ -451,9 +468,13 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       ctrl.setFullscreen(!state.fullscreen);
     }
 
-    void display(int index) {
+    void selectDisplay(SessionDisplaySource source) {
+      ctrl.selectSessionDisplay(session, source, ref.read(sessionDisplayToolProvider));
+    }
+
+    void selectMobileDisplay(int index) {
       widget.onClose();
-      ctrl.selectSessionDisplay(index);
+      ctrl.selectMobileSessionDisplay(index);
     }
 
     void copyStats() {
@@ -462,9 +483,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       ctrl.emitToast('已复制网络信息');
     }
 
+    final screenLabel = mobile ? '显示屏 ${session.selectedDisplay + 1}' : displays.activeLabel;
     final displayLabel = session.width > 0 && session.height > 0
-        ? '显示屏 ${session.selectedDisplay + 1} (${session.width}×${session.height})'
-        : '显示屏 ${session.selectedDisplay + 1}';
+        ? '$screenLabel (${session.width}×${session.height})' : screenLabel;
 
     final groups = <_Group, (String, IconData)>{
       _Group.display: (displayLabel, LucideIcons.monitor),
@@ -641,19 +662,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               '启用自定义码率',
               () {
                 if (session.customBitrateEnabled && session.bitrateCapBps > 0) {
-                  ctrl.setSessionQuality(
-                    qualityPreset: session.qualityPreset,
-                    bitrateCapBps: 0,
-                    customBitrate: false,
-                  );
+                  ctrl.setSessionBitrate(0);
                 } else {
                   final mbps = session.customBitrateMbps > 0
                       ? session.customBitrateMbps
                       : 30;
-                  ctrl.setSessionQuality(
-                    bitrateCapBps: mbps * 1000000,
-                    customBitrate: true,
-                  );
+                  ctrl.setSessionBitrate(mbps, custom: true);
                 }
               },
               checked:
@@ -670,10 +684,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   .toDouble(),
               1,
               500,
-              (v) => ctrl.setSessionQuality(
-                bitrateCapBps: v.round() * 1000000,
-                customBitrate: true,
-              ),
+              (v) => ctrl.setSessionBitrate(v.round(), custom: true),
               ' Mbps',
             ),
           ],
@@ -752,15 +763,31 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
       return switch (group) {
         _Group.display => [
-          if (session.displayCount > 1) ...[
+          if (mobile && session.displayCount > 1) ...[
             section('多显示屏'),
             for (var index = 0; index < session.displayCount; index++)
               row(
                 '显示屏 ${index + 1}',
-                () => display(index),
+                mobileSwitch ? () => selectMobileDisplay(index) : null,
                 checked: session.selectedDisplay == index,
                 onHover: sideBySide ? _dismissSubGroup : null,
               ),
+            divider(),
+          ],
+          if (!mobile && displays.sources.isNotEmpty) ...[
+            section('显示源'),
+            for (final source in displays.sources)
+              row(
+                source.label,
+                canChangeDisplay && source.key != null && source.id != displays.received
+                    ? () => selectDisplay(source) : null,
+                checked: displays.received == source.id,
+                subtitle: source.name.isEmpty ? null : source.name,
+                inlineTag: displays.pending == source.id ? '切换中' :
+                    source.isVirtual == true ? '虚拟' : null,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
+            if (displays.error.isNotEmpty) section(sessionDisplayActionError(displays.error)),
             divider(),
           ],
           section(
@@ -770,46 +797,49 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           row(
             '系统分辨率管理…',
-            interactive && coreLoaded ? () => openSessionTool(true) : null,
-            inlineTag: interactive && coreLoaded ? null : '不可用',
+            canManageModes ? () => openSessionTool(true) : null,
+            inlineTag: canManageModes ? null : '不可用',
             icon: LucideIcons.monitor,
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
-          divider(),
           row(
             '主机显示缩放',
-            null,
-            inlineTag: '未接入',
+            canManageScale ? () => openSessionTool(true, scale: true) : null,
+            inlineTag: switch (activeDisplay?.scalePercent) {
+              final int percent => '$percent%',
+              null => canManageScale ? null : '不可用',
+            },
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
-          divider(),
-          row(
-            '切换使用超级屏',
-            null,
-            icon: LucideIcons.sparkles,
-            inlineTag: '暂不支持',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          row(
-            '创建虚拟屏幕',
-            null,
-            icon: LucideIcons.squarePlus,
-            inlineTag: '暂不支持',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
+          if (!mobile) ...[
+            divider(),
+            row(
+              ownsVirtual ? '销毁会话虚拟屏幕' : '创建虚拟屏幕',
+              canChangeDisplay && (ownsVirtual || displays.canCreateVirtual)
+                  ? () => ctrl.changeSessionVirtualDisplay(session,
+                      ref.read(sessionDisplayToolProvider), create: !ownsVirtual)
+                  : null,
+              icon: ownsVirtual ? LucideIcons.minus : LucideIcons.squarePlus,
+              inlineTag: displays.virtualPending ? '等待确认' :
+                  ownsVirtual || displays.canCreateVirtual ? null : '暂不支持',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+            if (displays.virtualError.isNotEmpty)
+              section(sessionDisplayActionError(displays.virtualError)),
+          ],
         ],
         _Group.quality => [
-          row(
-            '自动（高清）',
-            () => ctrl.setSessionQuality(
-              qualityPreset: 2,
-              bitrateCapBps: 0,
-              customBitrate: false,
+          if (state.snapshot.local.preferences.bitrateTiers == null)
+            row(
+              '自动（高清）',
+              () => ctrl.setSessionQuality(
+                qualityPreset: 2,
+                bitrateCapBps: 0,
+                customBitrate: false,
+              ),
+              checked: session.qualityPreset == 2 && session.bitrateCapBps == 0,
+              onHover: sideBySide ? _dismissSubGroup : null,
             ),
-            checked:
-                !session.customBitrateEnabled && session.bitrateCapBps == 0,
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
           for (final (index, label) in const [
             (0, '原画'),
             (1, '超清'),
@@ -817,29 +847,25 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             (3, '标清'),
             (4, '省流'),
           ])
-            if (!mobile || index >= 2) ...[
+            if (!mobile || index >= 2)
               row(
                 label,
-                () {
-                  final mbps =
-                      state.qualityTierBitratesMbps[index] ??
-                      kDefaultQualityTierBitratesMbps[index]!;
-                  ctrl.setSessionQuality(
-                    qualityPreset: index,
-                    bitrateCapBps: mbps * 1000000,
-                    customBitrate: false,
-                  );
-                },
-                inlineTag:
-                    '${state.qualityTierBitratesMbps[index] ?? kDefaultQualityTierBitratesMbps[index]}M',
-                checked:
-                    !session.customBitrateEnabled &&
-                    session.bitrateCapBps > 0 &&
-                    session.qualityPreset == index,
+                () => ctrl.setSessionQuality(qualityPreset: index),
+                checked: session.qualityPreset == index,
                 onHover: sideBySide ? _dismissSubGroup : null,
               ),
-            ],
           if (!mobile) ...[
+            divider(),
+            section('码率上限'),
+            for (final tier in state.bitrateTiers)
+              row(
+                tier.name,
+                () => ctrl.setSessionBitrate(tier.mbps),
+                inlineTag: tier.mbps > 0 ? '${tier.mbps}M' : null,
+                checked: !session.customBitrateEnabled &&
+                    session.bitrateCapBps == tier.mbps * 1000000,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
             subGroupRow(
               '自定义',
               _SubGroup.customBitrate,
@@ -852,26 +878,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   ? '${(session.bitrateCapBps / 1000000).round()}M'
                   : null,
             ),
-            row(
-              '编辑档位码率',
-              () async {
-                widget.onClose();
-                final updated = await showShadDialog<Map<int, int>>(
-                  context: navigatorContext,
-                  builder: (_) => _QualityTierBitratesDialog(
-                    initial: state.qualityTierBitratesMbps,
-                  ),
-                );
-                if (updated != null &&
-                    navigatorContext.mounted &&
-                    container.read(farlinkControllerProvider).activeSessionId ==
-                        session.remoteId) {
-                  ctrl.setQualityTierBitrates(updated);
-                }
-              },
-              icon: LucideIcons.pencil,
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
+            if (state.snapshot.local.preferences.bitrateTiers != null)
+              row(
+                '编辑档位码率',
+                () async {
+                  widget.onClose();
+                  await showShadDialog<void>(
+                    context: navigatorContext,
+                    builder: (_) => _QualityTierBitratesDialog(
+                      initial: state.bitrateTiers,
+                      onSave: ctrl.setBitrateTiers,
+                    ),
+                  );
+                },
+                icon: LucideIcons.pencil,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
           ],
           divider(),
           for (final fps
@@ -886,33 +908,72 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             divider(),
             row(
               '真彩',
-              () => ctrl.setSessionQuality(trueColor: true),
+              trueColorBlock == null && !media.trueColorRequested
+                  ? () => ctrl.setSessionTrueColor(session, true)
+                  : null,
               inlineTag: '4:4:4',
-              subtitle: '勾选状态仅表示连接配置，未验证实际输出。',
-              checked: session.trueColor,
+              subtitle: switch (media.trueColorResult ?? trueColorBlock) {
+                final String reason => sessionMediaReason(reason),
+                _ when media.trueColorRequested && media.chroma != '444' =>
+                  '已请求 4:4:4，等待画面确认。',
+                _ when !media.trueColorRequested => '切换时会重新连接。',
+                _ => null,
+              },
+              checked: media.chroma == '444',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             row(
               '常规色彩',
-              () => ctrl.setSessionQuality(trueColor: false),
-              checked: !session.trueColor,
+              colorBlock == null && media.trueColorRequested
+                  ? () => ctrl.setSessionTrueColor(session, false)
+                  : null,
+              checked: media.chroma == '420',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             divider(),
             row(
               'HDR',
               null,
-              inlineTag: '未接入',
+              subtitle: media.hdrInput
+                  ? media.videoFormatLabel
+                  : sessionMediaReason(media.hdrUnavailable ?? 'unsupported'),
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             divider(),
-            row(
-              '使用安全中转连接',
-              null,
-              inlineTag: '不可切换',
-              subtitle: '当前会话不能切换中转；实际连接方式见网络状态。',
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
+            if (media.turnState == 'relay' && colorBlock == null)
+              row(
+                '恢复默认连接方式',
+                () => ctrl.useSessionTurnOnce(session, 'default'),
+                subtitle: media.turnDetail,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              )
+            else if (media.turnState == 'failed' || media.turnState == 'connecting')
+              row(
+                '结束本次中转连接',
+                () => ctrl.disconnectActiveSession(),
+                subtitle: media.turnDetail,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              )
+            else if (turnBlock case final reason?)
+              row(
+                '使用安全中转连接',
+                null,
+                subtitle: media.turnDetail ?? sessionMediaReason(reason),
+                onHover: sideBySide ? _dismissSubGroup : null,
+              )
+            else ...[
+              section('使用安全中转连接'),
+              for (final transport in [
+                if ((media.turnTransports & 1) != 0) 'udp',
+                if ((media.turnTransports & 2) != 0) 'tcp',
+              ])
+                row(
+                  'TURN/${transport.toUpperCase()}',
+                  () => ctrl.useSessionTurnOnce(session, transport),
+                  subtitle: '仅本次重连使用。',
+                  onHover: sideBySide ? _dismissSubGroup : null,
+                ),
+            ],
           ],
         ],
         _Group.window => [
@@ -949,10 +1010,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 ctrl.setSmallWindowMode(!state.smallWindowMode);
               },
               icon: LucideIcons.pictureInPicture2,
-              shortcut: windowedSmallWindowShortcut(
-                defaultTargetPlatform,
-                state.fullscreen,
-              ),
+              shortcut: state.fullscreen ? null : hint(SessionShortcut.smallWindow),
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             subGroupRow(
@@ -982,43 +1040,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ],
         _Group.security => [
           row(
-            '自动解锁被控端',
-            () {
-              final next = !session.autoUnlockHost;
-              ctrl.updateSessionUiStub(
-                autoUnlockHost: next,
-                twoFactorUnlock: next ? session.twoFactorUnlock : false,
-              );
-            },
-            checked: session.autoUnlockHost,
-            subtitle: '记住被控 Windows 开机密码，连接后自动登录系统。',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          row(
-            '双重验证',
-            session.autoUnlockHost
-                ? () => ctrl.updateSessionUiStub(
-                    twoFactorUnlock: !session.twoFactorUnlock,
-                  )
-                : null,
-            checked: session.twoFactorUnlock,
-            subtitle: '可通过本机登录密码、触控 ID 或生物识别确认身份，解锁更安全。',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          divider(),
-          row(
-            '远程结束后，被控端自动锁屏',
-            () => ctrl.setAutoLockScreen(!session.autoLockScreen),
-            checked: session.autoLockScreen,
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          row(
             '请求被控端静音',
             canRequestHostMute
                 ? () => ctrl.setHostMute(!session.hostMute)
                 : null,
             checked: hasHostMuteChannel && session.hostMute,
-            subtitle: hasHostMuteChannel ? '实际静音状态未回传。' : '当前会话不支持此请求。',
+            subtitle: hasHostMuteChannel ? session.hostMuteStatusLabel : '当前会话不支持此请求',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           if (hasHostMuteChannel)
@@ -1034,7 +1061,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             _SubGroup.privacyMode,
             icon: LucideIcons.eyeOff,
           ),
-          if (interactive && session.platform == 'windows') ...[
+          if (interactive && session.platform == 'windows' && session.displays.binding != null) ...[
             divider(),
             row(
               '立即锁定被控端',
@@ -1046,35 +1073,37 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ],
         _Group.peripherals => [
           section('键盘'),
-          row(
-            '使用 macOS 快捷键',
-            widget.onToggleCtrlCommand,
-            checked: widget.swapCtrlCommand,
-            subtitle: '使用 Command+C/V/A/F/X/Z 快捷键',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          row(
-            '发送系统快捷键到被控端',
-            null,
-            inlineTag: '未接入',
-            subtitle: '系统保留的组合键由本机处理，不能在此配置转发。',
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          divider(),
+          if (session.ctrlCommandSwap case final swap?)
+            row(
+              '交换 Ctrl 与 Command',
+              interactive ? () => ctrl.setCtrlCommandSwap(session.remoteId, !swap) : null,
+              icon: LucideIcons.arrowLeftRight,
+              checked: swap,
+              subtitle: '按被控设备保存。左右键保持对应。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           row(
             '配置快捷键',
-            null,
+            savedShortcuts != null && desktopShortcutsAvailable(platform)
+                ? openShortcutSettings
+                : null,
             icon: LucideIcons.keyboard,
-            inlineTag: '未接入',
-            subtitle: '暂不支持自定义会话快捷键。',
+            subtitle: savedShortcuts == null ? '当前桌面核心不支持保存快捷键设置。' : null,
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
+          if (session.platform == 'windows')
+            row(
+              '发送 Alt+Tab 到被控端',
+              interactive ? () => ctrl.sendWindowsAppSwitch(session.remoteId) : null,
+              subtitle: platform == TargetPlatform.macOS
+                  ? '远控画面有焦点时，系统交给 Farlink 的 ⌥Tab 会转发；本机占用时请点此发送。'
+                  : '本机占用 Alt+Tab 时，点此切换被控端窗口。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           row(
-            '配置 Windows 按键映射',
+            '系统快捷键',
             null,
-            icon: LucideIcons.arrowLeftRight,
-            inlineTag: '未接入',
-            subtitle: '暂不支持自定义 Windows 按键映射。',
+            subtitle: '只转发本机系统交给远控画面的按键，不拦截系统保留组合键。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           divider(),
@@ -1083,19 +1112,25 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           divider(),
           section('麦克风'),
           row(
-            '开启麦克风',
-            () {
-              final next = !session.microphoneEnabled;
-              ctrl.updateSessionUiStub(microphoneEnabled: next);
-              ctrl.emitToast(next ? '已开启麦克风（UI 预览，后端待接入）' : '已关闭麦克风');
-            },
+            media.microphoneRequested ? '关闭麦克风' : '开启麦克风',
+            mediaBound && media.canToggleMicrophone
+                ? () => ctrl.toggleSessionMicrophone(session.remoteId, media.binding)
+                : null,
             icon: LucideIcons.mic,
-            checked: session.microphoneEnabled,
+            checked: media.microphoneActive,
+            subtitle: media.microphoneDetail ?? '声音将发送到被控端扬声器。',
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
         ],
         _Group.tools => [
           if (interactive) ...[
+            if (session.clipboardRequested case final bool enabled)
+              row(
+                '共享剪贴板',
+                () => ctrl.setSessionClipboard(session.remoteId, !enabled),
+                checked: enabled,
+                icon: LucideIcons.clipboard,
+              ),
             row(
               '文件传输',
               () {
@@ -1123,18 +1158,13 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                     ctrl.setWatchOnly(!watch);
                   },
             checked: watch,
-            shortcut: isMacHost ? '⌥⇧V' : 'Ctrl+Alt+V',
+            shortcut: session.viewOnlyLocked ? null : hint(SessionShortcut.watch),
           ),
           row(
             '显示工具栏',
             state.fullscreen ? widget.onTogglePinnedToolbar : null,
             checked: widget.pinnedToolbar,
-            shortcut: mobile
-                ? null
-                : fullscreenToolbarShortcut(
-                    defaultTargetPlatform,
-                    state.fullscreen,
-                  ),
+            shortcut: state.fullscreen ? hint(SessionShortcut.toolbar) : null,
           ),
         ],
         _Group.more => [
@@ -1145,7 +1175,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           row(
             '常驻显示网络状态',
-            ctrl.togglePersistStatsOverlay,
+            state.snapshot.local.preferences.showNetworkOverlay == null
+                ? null
+                : ctrl.togglePersistStatsOverlay,
             checked: state.persistStatsOverlay,
           ),
           if (!mobile)
@@ -1153,7 +1185,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               '全屏状态隐藏悬浮球',
               widget.onToggleFullscreenBall,
               checked: widget.fullscreenBallHidden,
-              shortcut: isMacHost ? '⌃⌥G' : 'Ctrl+Alt+G',
             ),
           divider(),
           row('复制全部网络信息', copyStats, icon: LucideIcons.copy),
@@ -1307,14 +1338,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                           groupRow(_Group.display),
                           row(
                             '切换下一个屏幕',
-                            session.displayCount > 1
-                                ? () => display(
-                                    (session.selectedDisplay + 1) %
-                                        session.displayCount,
-                                  )
-                                : null,
+                            nextDisplay != null ? () => selectDisplay(nextDisplay) :
+                            mobileSwitch ? () => selectMobileDisplay(
+                                (session.selectedDisplay + 1) % session.displayCount) : null,
                             icon: LucideIcons.repeat,
-                            shortcut: isMacHost ? '⌥⌘N' : 'Ctrl+Alt+N',
+                            shortcut: nextDisplay != null || mobileSwitch
+                                ? hint(SessionShortcut.nextDisplay) : null,
                             onHover: sideBySide ? _dismissGroup : null,
                           ),
                           divider(),
@@ -1328,7 +1357,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                               icon: state.fullscreen
                                   ? LucideIcons.minimize2
                                   : LucideIcons.maximize2,
-                              shortcut: isMacHost ? '⌃⌘F' : 'Ctrl+Alt+Enter',
+                              shortcut: hint(SessionShortcut.fullscreen),
                               onHover: sideBySide ? _dismissGroup : null,
                             ),
                           ],
@@ -1597,58 +1626,68 @@ class _MenuActionRowState extends State<_MenuActionRow> {
 }
 
 class _QualityTierBitratesDialog extends StatefulWidget {
-  const _QualityTierBitratesDialog({required this.initial});
-  final Map<int, int> initial;
+  const _QualityTierBitratesDialog({required this.initial, required this.onSave});
+  final List<BitrateTier> initial;
+  final bool Function(List<BitrateTier>) onSave;
 
   @override
-  State<_QualityTierBitratesDialog> createState() =>
-      _QualityTierBitratesDialogState();
+  State<_QualityTierBitratesDialog> createState() => _QualityTierBitratesDialogState();
 }
 
-class _QualityTierBitratesDialogState
-    extends State<_QualityTierBitratesDialog> {
-  static const _tiers = [
-    (0, '原画'),
-    (1, '超清'),
-    (2, '高清'),
-    (3, '标清'),
-    (4, '省流'),
-  ];
+class _BitrateTierDraft {
+  _BitrateTierDraft(BitrateTier tier)
+      : name = TextEditingController(text: tier.name),
+        mbps = TextEditingController(text: '${tier.mbps}');
 
-  late final Map<int, TextEditingController> _controllers = {
-    for (final (id, _) in _tiers)
-      id: TextEditingController(
-        text: '${widget.initial[id] ?? kDefaultQualityTierBitratesMbps[id]}',
-      ),
-  };
-  bool _invalid = false;
+  final TextEditingController name;
+  final TextEditingController mbps;
+
+  void dispose() {
+    name.dispose();
+    mbps.dispose();
+  }
+}
+
+class _QualityTierBitratesDialogState extends State<_QualityTierBitratesDialog> {
+  late String _autoName = widget.initial.first.name;
+  late final _tiers = widget.initial.skip(1).map(_BitrateTierDraft.new).toList();
+  String? _error;
 
   void _resetDefaults() {
     setState(() {
-      _invalid = false;
-      for (final (id, _) in _tiers) {
-        _controllers[id]!.text = '${kDefaultQualityTierBitratesMbps[id]}';
+      _error = null;
+      _autoName = defaultBitrateTiers.first.name;
+      for (final tier in _tiers) {
+        tier.dispose();
       }
+      _tiers
+        ..clear()
+        ..addAll(defaultBitrateTiers.skip(1).map(_BitrateTierDraft.new));
     });
   }
 
   void _submit() {
-    final result = <int, int>{};
-    for (final (id, _) in _tiers) {
-      final value = int.tryParse(_controllers[id]!.text.trim());
-      if (value == null || value < 1 || value > 500) {
-        setState(() => _invalid = true);
+    final result = [BitrateTier(_autoName, 0)];
+    for (final tier in _tiers) {
+      final name = tier.name.text.trim();
+      final mbps = int.tryParse(tier.mbps.text);
+      if (name.isEmpty || mbps == null || mbps < 1 || mbps > 500) {
+        setState(() => _error = '请填写档位名称与 1–500 Mbps 的整数码率。');
         return;
       }
-      result[id] = value;
+      result.add(BitrateTier(name, mbps));
     }
-    Navigator.of(context).pop(result);
+    if (widget.onSave(result)) {
+      Navigator.of(context).pop();
+    } else {
+      setState(() => _error = '码率档位未保存。');
+    }
   }
 
   @override
   void dispose() {
-    for (final c in _controllers.values) {
-      c.dispose();
+    for (final tier in _tiers) {
+      tier.dispose();
     }
     super.dispose();
   }
@@ -1657,12 +1696,9 @@ class _QualityTierBitratesDialogState
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return ShadDialog(
-      title: const Text('编辑画质档位码率（Mbps）'),
+      title: const Text('编辑档位码率（Mbps）'),
       actions: [
-        ShadButton.ghost(
-          onPressed: _resetDefaults,
-          child: const Text('恢复默认'),
-        ),
+        ShadButton.ghost(onPressed: _resetDefaults, child: const Text('恢复默认')),
         ShadButton.outline(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
@@ -1675,52 +1711,58 @@ class _QualityTierBitratesDialogState
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              '为画质子菜单中的各档位设置参考码率上限（1–500 Mbps）。',
-              style: TextStyle(fontSize: 12, color: tokens.textMuted),
-            ),
+            Text('$_autoName · 无上限', style: TextStyle(color: tokens.textMuted)),
             const SizedBox(height: 12),
-            for (final (id, label) in _tiers)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 64,
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: ShadInput(
-                        controller: _controllers[id],
-                        keyboardType: TextInputType.number,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.digitsOnly,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 300),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final tier in _tiers)
+                    Padding(
+                      key: ObjectKey(tier),
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Row(
+                        children: [
+                          Expanded(child: ShadInput(controller: tier.name)),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            width: 80,
+                            child: ShadInput(
+                              controller: tier.mbps,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                              onSubmitted: (_) => _submit(),
+                            ),
+                          ),
+                          ShadButton.ghost(
+                            size: ShadButtonSize.sm,
+                            onPressed: () => setState(() {
+                              _tiers.remove(tier);
+                              tier.dispose();
+                            }),
+                            child: const Icon(LucideIcons.x, semanticLabel: '删除档位'),
+                          ),
                         ],
-                        onSubmitted: (_) => _submit(),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Mbps',
-                      style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                    ),
-                  ],
-                ),
+                ],
               ),
-            if (_invalid)
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: ShadButton.outline(
+                size: ShadButtonSize.sm,
+                onPressed: _tiers.length >= 11
+                    ? null
+                    : () => setState(() => _tiers.add(_BitrateTierDraft(const BitrateTier('', 30)))),
+                child: const Text('添加档位'),
+              ),
+            ),
+            if (_error case final error?)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '每个档位请输入 1–500 的整数',
-                  style: TextStyle(fontSize: 12, color: tokens.danger),
-                ),
+                child: Text(error, style: TextStyle(fontSize: 12, color: tokens.danger)),
               ),
           ],
         ),

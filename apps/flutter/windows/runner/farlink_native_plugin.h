@@ -17,7 +17,7 @@ class TextureRegistrar;
 
 class FarlinkNativePlugin final {
  public:
-  explicit FarlinkNativePlugin(flutter::FlutterEngine* engine);
+  FarlinkNativePlugin(flutter::FlutterEngine* engine, void* view);
   ~FarlinkNativePlugin();
 
   FarlinkNativePlugin(const FarlinkNativePlugin&) = delete;
@@ -35,6 +35,7 @@ class FarlinkNativePlugin final {
   void UnregisterVideoTexture(const std::string& remote_id, bool detach_core);
 
   flutter::TextureRegistrar* texture_registrar_ = nullptr;
+  void* view_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
 };

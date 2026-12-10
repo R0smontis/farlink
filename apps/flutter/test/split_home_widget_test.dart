@@ -25,6 +25,14 @@ class _TestFarlinkController extends FarlinkController {
 
   ({String address, int port, String savedDeviceId, bool viewOnly})? lanAttempt;
   final mouseFlags = <int>[];
+  final qualityRequests = <({int preset, int fps, int bps})>[];
+
+  @override
+  int sendSessionQualityRequest({required String remoteId, required int qualityPreset,
+      required int targetFps, required int bitrateCapBps}) {
+    qualityRequests.add((preset: qualityPreset, fps: targetFps, bps: bitrateCapBps));
+    return 0;
+  }
 
   @override
   void sendMouse({
@@ -272,7 +280,7 @@ void main() {
       final ctrl = _TestFarlinkController(
         const FarlinkAppState(
           activeSessionId: '518229001',
-          sessionOverrides: {'518229001': session},
+          snapshot: CoreSnapshot(coreLoaded: true, sessions: [session]),
         ),
       );
 
@@ -305,7 +313,7 @@ void main() {
       expect(tester.getRect(find.text('真彩')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
-      expect(ctrl.state.activeSession?.qualityPreset, 2);
+      expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: -1));
 
       // Level 3 custom bitrate flyout: single 1-500 Mbps slider, no chip grid
       await tester.tap(find.text('自定义'));
@@ -315,27 +323,11 @@ void main() {
       expect(find.text('输入码率上限'), findsNothing);
       expect(find.text('200M'), findsNothing);
 
-      // Edit preset quality tier bitrates via Quality submenu dialog
-      await tester.tap(find.text('编辑档位码率'));
+      // A legacy core offers session caps, but cannot persist edited tiers.
+      expect(find.text('编辑档位码率'), findsNothing);
+      await tester.tap(find.text('高'));
       await tester.pumpAndSettle();
-      expect(find.text('编辑画质档位码率（Mbps）'), findsOneWidget);
-      await tester.enterText(find.byType(EditableText).first, '501');
-      await tester.tap(find.text('保存'));
-      await tester.pumpAndSettle();
-      expect(find.text('每个档位请输入 1–500 的整数'), findsOneWidget);
-      await tester.enterText(find.byType(EditableText).first, '45');
-      await tester.tap(find.text('保存'));
-      await tester.pumpAndSettle();
-
-      // Re-open Control Center: verify updated 45M tier + More network HUD items
-      await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('画质'));
-      await tester.pumpAndSettle();
-      expect(find.text('45M'), findsOneWidget);
-      await tester.tap(find.text('原画'));
-      await tester.pumpAndSettle();
-      expect(ctrl.state.activeSession?.bitrateCapBps, 45000000);
+      expect(ctrl.qualityRequests.last, (preset: -1, fps: -1, bps: 30000000));
 
       await tester.tap(find.text('更多'));
       await tester.pumpAndSettle();
@@ -348,7 +340,11 @@ void main() {
       expect(find.text('最高延时'), findsOneWidget);
       expect(find.text('复制全部信息'), findsOneWidget);
 
-      // Control Center stays open; switch directly to Tools
+      // Reopen the flyout after checking the network overlay.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('工具'));
       await tester.pumpAndSettle();
       expect(find.text('游戏排队提醒工具'), findsNothing);
@@ -356,6 +352,18 @@ void main() {
       expect(find.text('端口映射'), findsOneWidget);
       expect(find.text('启用观看模式'), findsOneWidget);
       expect(find.text('显示工具栏'), findsOneWidget);
+
+      await tester.tap(find.text('文件传输'));
+      await tester.pumpAndSettle();
+      expect(find.text('文件传输不可用'), findsOneWidget);
+      expect(find.textContaining('当前核心或移动端未提供该接口'), findsOneWidget);
+      expect(find.text('打开文件传输'), findsNothing);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工具'));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.text('端口映射'));
       await tester.pumpAndSettle();
@@ -366,18 +374,16 @@ void main() {
       await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('显示屏 1 (2560×1440)'));
+      await tester.tap(find.text('显示画面 (2560×1440)'));
       await tester.pumpAndSettle();
-      expect(find.text('切换使用超级屏'), findsOneWidget);
       expect(find.text('创建虚拟屏幕'), findsOneWidget);
-      expect(find.text('暂不支持'), findsNWidgets(2));
+      expect(find.text('暂不支持'), findsOneWidget);
       final beforeVirtualClick = ctrl.state;
-      await tester.tap(find.text('切换使用超级屏'));
       await tester.tap(find.text('创建虚拟屏幕'));
       await tester.pumpAndSettle();
       expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('缩放 100%（推荐）'), findsNothing);
-      expect(find.text('未接入'), findsOneWidget);
+      expect(find.text('不可用'), findsNWidgets(2));
       await tester.tap(find.text('主机显示缩放'));
       await tester.pumpAndSettle();
       expect(ctrl.state, same(beforeVirtualClick));
@@ -392,20 +398,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ControlCenterMenu), findsNothing);
 
-      final unavailable = find.byKey(
-        const ValueKey('virtual-display-unavailable'),
-      );
-      expect(tester.widget<ShadButton>(unavailable).onPressed, isNull);
-      final beforeToolbarClick = ctrl.state;
-      await tester.tap(unavailable, warnIfMissed: false);
-      await tester.pumpAndSettle();
-      expect(ctrl.state, same(beforeToolbarClick));
-
-      // The real existing-display switch remains usable.
-      await tester.tap(find.text('显示屏 1'));
-      await tester.pumpAndSettle();
-      expect(ctrl.state.activeSession?.selectedDisplay, 1);
-      expect(find.text('显示屏 2'), findsOneWidget);
+      // Video dimensions and a legacy count do not identify the displayed screen.
+      expect(find.text('显示画面'), findsOneWidget);
+      expect(find.text('显示屏 1'), findsNothing);
+      expect(find.byIcon(LucideIcons.plus), findsNothing);
 
       // Top bar security shield opens Safety Status popover
       await tester.tap(find.byIcon(LucideIcons.shieldAlert));
@@ -414,7 +410,7 @@ void main() {
       expect(find.text('安全状态'), findsOneWidget);
       expect(find.text('防窥模式'), findsOneWidget);
       expect(find.text('被控静音'), findsOneWidget);
-      expect(find.text('自动锁屏'), findsOneWidget);
+      expect(find.text('自动锁屏'), findsNothing);
     },
   );
 
@@ -550,7 +546,7 @@ void main() {
       const FarlinkAppState(
         activeSessionId: 'test',
         activeTextureId: 9,
-        sessionOverrides: {'test': session},
+        snapshot: CoreSnapshot(coreLoaded: true, sessions: [session]),
       ),
     );
     await tester.pumpWidget(
@@ -590,7 +586,7 @@ void main() {
         const FarlinkAppState(
           activeSessionId: 'test',
           activeTextureId: 9,
-          sessionOverrides: {'test': session},
+          snapshot: CoreSnapshot(coreLoaded: true, sessions: [session]),
         ),
       );
       await tester.pumpWidget(
@@ -645,7 +641,7 @@ void main() {
       final ctrl = _TestFarlinkController(
         const FarlinkAppState(
           activeSessionId: '518229001',
-          sessionOverrides: {'518229001': session},
+          snapshot: CoreSnapshot(coreLoaded: true, sessions: [session]),
         ),
       );
 
@@ -687,7 +683,7 @@ void main() {
       final ctrl2 = _TestFarlinkController(
         const FarlinkAppState(
           activeSessionId: '518229001',
-          sessionOverrides: {'518229001': session},
+          snapshot: CoreSnapshot(coreLoaded: true, sessions: [session]),
         ),
       );
       await tester.pumpWidget(
@@ -715,8 +711,6 @@ void main() {
                     onTogglePinnedToolbar: () {},
                     fullscreenBallHidden: false,
                     onToggleFullscreenBall: () {},
-                    swapCtrlCommand: false,
-                    onToggleCtrlCommand: () {},
                   ),
                 ),
               ],
@@ -730,7 +724,16 @@ void main() {
       await tester.pumpAndSettle();
       final ballQuality = tester.getRect(find.text('画质'));
       final ballQualityChild = tester.getRect(find.text('自动（高清）'));
-      expect((ballQualityChild.top - ballQuality.top).abs(), lessThan(3.0));
+      final qualityPanel = find.ancestor(of: find.text('自动（高清）'), matching: find.byType(SingleChildScrollView)).first;
+      final qualityScroll = tester.state<ScrollableState>(find.descendant(of: qualityPanel, matching: find.byType(Scrollable)).first);
+      final qualityRect = tester.getRect(qualityPanel);
+      final screenHeight = tester.view.physicalSize.height / tester.view.devicePixelRatio;
+      if (qualityRect.bottom < screenHeight - 9 && qualityScroll.position.maxScrollExtent == 0) {
+        expect((ballQualityChild.top - ballQuality.top).abs(), lessThan(3.0));
+      } else {
+        expect(qualityRect.bottom, closeTo(screenHeight - 8, 1));
+        expect(ballQualityChild.top, lessThanOrEqualTo(ballQuality.top + 3));
+      }
       expect(ballQualityChild.left, greaterThan(ballQuality.right));
 
       await tester.tap(find.text('自定义'));
