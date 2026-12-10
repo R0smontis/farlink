@@ -575,16 +575,40 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Cache Linux xmake toolchain
+        uses: actions/cache@v4
+        with:
+          path: /opt/farlink-xmake-3.1.2
+          key: xmake-src-linux-ubuntu2004-${{ env.XMAKE_VERSION }}
+
       - name: Install pinned xmake
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bin"
-          bin="$RUNNER_TEMP/bin/xmake"
-          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
-            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.linux.x86_64
-          echo "ac216aa71f4954cc1129aabf1099571d618211c1ef8db8fba871377ec5fb47cd  $bin" | sha256sum -c -
-          chmod +x "$bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          prefix=/opt/farlink-xmake-3.1.2
+          bin="$prefix/bin/xmake"
+          if [[ ! -x "$bin" ]]; then
+            tarball="$RUNNER_TEMP/xmake-v3.1.2.tar.gz"
+            src_dir="$RUNNER_TEMP/xmake-src"
+            curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+              https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.tar.gz
+            echo "0e068e76c66dddd87573a31b77f37c8c4ebe7d50b0fb48d507dcb902c77e6cc4  $tarball" | sha256sum -c -
+            rm -rf "$src_dir"
+            mkdir -p "$src_dir"
+            tar -xzf "$tarball" -C "$src_dir"
+            cfg=$(find "$src_dir" -maxdepth 2 -name configure -print -quit)
+            if [[ -z "$cfg" ]]; then
+              echo "Missing xmake configure script after extracting $tarball" >&2
+              exit 1
+            fi
+            (
+              cd "$(dirname "$cfg")"
+              CC=gcc-10 CXX=g++-10 ./configure --prefix="$prefix"
+              make -j"$(nproc)"
+              make install "prefix=$prefix"
+            )
+            rm -rf "$tarball" "$src_dir"
+          fi
+          echo "$prefix/bin" >> "$GITHUB_PATH"
           "$bin" --version
 
       - name: Verify Linux build image and desktop headers
@@ -787,7 +811,7 @@ jobs:
           out_apk="$out/farlink-android-arm64-$ASSET_VERSION.apk"
           build_tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
 
-          "$build_tools/zipalign" -P 16 -p -f 4 "$raw_apk" "$aligned"
+          "$build_tools/zipalign" -P 16 -f 4 "$raw_apk" "$aligned"
 
           trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/debug.jks" "$aligned"' EXIT
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && \
@@ -918,16 +942,42 @@ jobs:
           "$GITHUB_WORKSPACE/.toolchain/ios-host/bin/pip" install --upgrade pip setuptools wheel
           echo "MINIRTC_HOST_TOOLS_BIN=$GITHUB_WORKSPACE/.toolchain/ios-host/bin" >> "$GITHUB_ENV"
 
+      - name: Cache macOS xmake toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/xmake
+            ~/.local/share/xmake
+          key: xmake-src-macos-arm64-${{ env.XMAKE_VERSION }}
+
       - name: Install pinned xmake for iOS scripts and Xcode phases
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          bin="$HOME/.local/bin/xmake"
-          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
-            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.macos.arm64
-          echo "e719121c56cd34f5f0c0731954a154c1df1b0915f303e5c82dfb6c6cb9e3ef9e  $bin" | shasum -a 256 -c -
-          chmod +x "$bin"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          prefix="$HOME/.local"
+          bin="$prefix/bin/xmake"
+          if [[ ! -x "$bin" ]]; then
+            tarball="$RUNNER_TEMP/xmake-v3.1.2.tar.gz"
+            src_dir="$RUNNER_TEMP/xmake-src"
+            curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+              https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.tar.gz
+            echo "0e068e76c66dddd87573a31b77f37c8c4ebe7d50b0fb48d507dcb902c77e6cc4  $tarball" | shasum -a 256 -c -
+            rm -rf "$src_dir"
+            mkdir -p "$src_dir"
+            tar -xzf "$tarball" -C "$src_dir"
+            cfg=$(find "$src_dir" -maxdepth 2 -name configure -print -quit)
+            if [[ -z "$cfg" ]]; then
+              echo "Missing xmake configure script after extracting $tarball" >&2
+              exit 1
+            fi
+            (
+              cd "$(dirname "$cfg")"
+              ./configure --prefix="$prefix"
+              make -j"$(sysctl -n hw.ncpu)"
+              make install "prefix=$prefix"
+            )
+            rm -rf "$tarball" "$src_dir"
+          fi
+          echo "$prefix/bin" >> "$GITHUB_PATH"
           echo "XMAKE_BIN=$bin" >> "$GITHUB_ENV"
           "$bin" --version
 

@@ -47,6 +47,16 @@ final sessionToolIntentProvider = StateProvider<SessionToolIntent?>(
   (ref) => null,
 );
 
+bool isValidFarlinkAccessPassword(String value) {
+  if (value.length < 6 || value.length > 64) return false;
+  var hasNonSpace = false;
+  for (final unit in value.codeUnits) {
+    if (unit < 0x20 || unit > 0x7E || unit == 0x40) return false;
+    if (unit != 0x20) hasNonSpace = true;
+  }
+  return hasNonSpace;
+}
+
 class QuickLaunchItem {
   const QuickLaunchItem({
     required this.id,
@@ -553,7 +563,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void _onTick() {
     final ffi = _ffi;
     if (ffi == null) return;
-    ffi.tick(lanVisible: state.section == HomeSection.allDevices);
+    ffi.tick(
+      lanVisible:
+          state.section == HomeSection.allDevices ||
+          state.section == HomeSection.deviceDetail ||
+          state.section == HomeSection.remoteAssist,
+    );
     _pullSnapshot(force: false);
   }
 
@@ -741,6 +756,95 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void setVerifyMode(int idx) {
     state = state.copyWith(verifyModeIndex: idx);
+  }
+
+  @protected
+  Map<String, dynamic>? sendHostPasswordCommand(Map<String, dynamic> request) =>
+      _ffi?.sessionTool('', request);
+
+  String _hostPasswordErrorMessage(Object? code, {bool lan = false}) =>
+      switch (code) {
+        'app_locked' => '客户端已锁定，请先解锁',
+        'signal_disconnected' => '信令服务未连接，无法更新访问密码',
+        'password_pending' => '密码正在更新中，请稍候',
+        'invalid_password' => '密码须为 6–64 位可见 ASCII 字符且不含 @',
+        'six_only' => '当前信令服务器仅允许 6 位访问密码',
+        'lan_unavailable' => '局域网直连未启用',
+        'stage_failed' || 'send_failed' => '发送修改密码请求失败，请检查网络',
+        'unsupported' || null =>
+          lan ? '当前核心不支持修改局域网直连密码' : '当前核心不支持修改访问密码',
+        _ => lan ? '修改局域网直连密码失败' : '修改访问密码失败',
+      };
+
+  bool refreshHostPassword() {
+    if (state.mobileViewer) return false;
+    final result = sendHostPasswordCommand({'op': 'refresh_host_password'});
+    _pullSnapshot(force: true);
+    if (result?['ok'] == true) {
+      emitToast('已发起随机刷新访问密码');
+      return true;
+    }
+    emitToast(_hostPasswordErrorMessage(result?['error']), isError: true);
+    return false;
+  }
+
+  bool setHostPassword(String password) {
+    if (state.mobileViewer) return false;
+    if (!isValidFarlinkAccessPassword(password)) {
+      emitToast(_hostPasswordErrorMessage('invalid_password'), isError: true);
+      return false;
+    }
+    final result = sendHostPasswordCommand({
+      'op': 'set_host_password',
+      'password': password,
+    });
+    _pullSnapshot(force: true);
+    if (result?['ok'] == true) {
+      emitToast('已提交自定义访问密码');
+      return true;
+    }
+    emitToast(_hostPasswordErrorMessage(result?['error']), isError: true);
+    return false;
+  }
+
+  bool refreshLanPassword() {
+    if (state.mobileViewer) return false;
+    final result = sendHostPasswordCommand({'op': 'refresh_lan_password'});
+    _pullSnapshot(force: true);
+    if (result?['ok'] == true) {
+      emitToast('已生成新的局域网直连密码');
+      return true;
+    }
+    emitToast(
+      _hostPasswordErrorMessage(result?['error'], lan: true),
+      isError: true,
+    );
+    return false;
+  }
+
+  bool setLanPassword(String password) {
+    if (state.mobileViewer) return false;
+    if (!isValidFarlinkAccessPassword(password)) {
+      emitToast(
+        _hostPasswordErrorMessage('invalid_password', lan: true),
+        isError: true,
+      );
+      return false;
+    }
+    final result = sendHostPasswordCommand({
+      'op': 'set_lan_password',
+      'password': password,
+    });
+    _pullSnapshot(force: true);
+    if (result?['ok'] == true) {
+      emitToast('已更新局域网直连密码');
+      return true;
+    }
+    emitToast(
+      _hostPasswordErrorMessage(result?['error'], lan: true),
+      isError: true,
+    );
+    return false;
   }
 
   void toggleFavorite(String deviceId) {

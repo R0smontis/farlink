@@ -4,36 +4,45 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 
-/// Remote Assist page faithfully matching `07-remote-assist.png`:
-/// - Upper card `本设备`: toggle + large tabular ID + verify mode dropdown +
-///   large tabular code + eye/gear + `复制并分享` soft button
-/// - Lower card `远控伙伴设备`: subtitle + rounded ID input with history chevron + `连接` button
+/// 改版后的 Remote Assist page:
+/// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
+///   `复制并分享` soft button + live LAN direct host endpoint & password block.
+/// - Lower card `远控伙伴设备`: subtitle + rounded ID input with history chevron +
+///   `连接` + `IP 直连` + recent quick-pick chips.
 class RemoteAssistPage extends ConsumerStatefulWidget {
   const RemoteAssistPage({
     super.key,
     required this.onConnectPartner,
     required this.onOpenSecuritySettings,
     required this.onOpenLanConnect,
+    this.onOpenNetworkSettings,
   });
 
   final void Function(String partnerId) onConnectPartner;
   final VoidCallback onOpenSecuritySettings;
   final VoidCallback onOpenLanConnect;
+  final VoidCallback? onOpenNetworkSettings;
 
   @override
   ConsumerState<RemoteAssistPage> createState() => _RemoteAssistPageState();
 }
 
-class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with WidgetsBindingObserver {
+class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
+    with WidgetsBindingObserver {
   final _partnerCtrl = TextEditingController();
   final _historyPopoverCtrl = ShadPopoverController();
   bool _showPassword = true;
+  bool _showLanPassword = true;
   String? _suggestedPartner;
   bool _mayReadClipboard = false;
   int _clipboardVisit = 0;
-  static final _sharedId = RegExp(r'^(?:设备\s*ID|Device\s+ID)\s*[:：]\s*([0-9]{3} ?[0-9]{3} ?[0-9]{3})\s*$', caseSensitive: false);
+  static final _sharedId = RegExp(
+    r'^(?:设备\s*ID|Device\s+ID)\s*[:：]\s*([0-9]{3} ?[0-9]{3} ?[0-9]{3})\s*$',
+    caseSensitive: false,
+  );
   static final _plainId = RegExp(r'^[0-9]{3} ?[0-9]{3} ?[0-9]{3}$');
 
   @override
@@ -54,10 +63,17 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
     final visit = ++_clipboardVisit;
     if (!visible) return;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted || visit != _clipboardVisit ||
+      if (!mounted ||
+          visit != _clipboardVisit ||
           WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
           ModalRoute.isCurrentOf(context) != true ||
-          ref.read(farlinkControllerProvider).snapshot.local.preferences.clipboardAssistDetect != true) {
+          ref
+                  .read(farlinkControllerProvider)
+                  .snapshot
+                  .local
+                  .preferences
+                  .clipboardAssistDetect !=
+              true) {
         return;
       }
       String? text;
@@ -66,13 +82,23 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
       } on PlatformException {
         return;
       }
-      if (!mounted || visit != _clipboardVisit || text == null || text.length > 4096) return;
+      if (!mounted ||
+          visit != _clipboardVisit ||
+          text == null ||
+          text.length > 4096) {
+        return;
+      }
       final newline = text.indexOf('\n');
-      final firstLine = (newline < 0 ? text : text.substring(0, newline)).trim();
+      final firstLine =
+          (newline < 0 ? text : text.substring(0, newline)).trim();
       final candidate = newline < 0 && _plainId.hasMatch(firstLine)
-          ? firstLine : _sharedId.firstMatch(firstLine)?.group(1);
+          ? firstLine
+          : _sharedId.firstMatch(firstLine)?.group(1);
       final id = candidate?.replaceAll(' ', '');
-      if (id == null || id == ref.read(farlinkControllerProvider).snapshot.local.deviceId) return;
+      if (id == null ||
+          id == ref.read(farlinkControllerProvider).snapshot.local.deviceId) {
+        return;
+      }
       setState(() => _suggestedPartner = id);
     });
   }
@@ -89,7 +115,108 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
     if (id.length == 9) {
       return '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}';
     }
-    return id.isEmpty ? '000 000 000' : id;
+    return id.isEmpty ? '未分配' : id;
+  }
+
+  String _passwordErrorText(String code) => switch (code) {
+    'six_only' => '当前信令服务器仅允许设置 6 位访问密码。',
+    'uncertain' => '密码修改结果尚未确认，正在重新连接服务器核实。',
+    'rejected' => '服务器未接受密码修改，原密码保持不变。',
+    'signal_disconnected' => '信令服务未连接，无法修改远程密码。',
+    _ => '未能更新访问密码。',
+  };
+
+  Future<void> _openEditPasswordDialog({
+    required bool lan,
+    required String current,
+  }) async {
+    final editCtrl = TextEditingController(text: current);
+    String? errorText;
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final saved = await showShadDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => ShadDialog(
+          title: Text(lan ? '修改局域网直连密码' : '修改访问密码'),
+          description: const Text('请输入 6–64 位可见 ASCII 字符（不能包含 @）'),
+          actions: [
+            ShadButton.outline(
+              size: ShadButtonSize.sm,
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            ShadButton(
+              size: ShadButtonSize.sm,
+              onPressed: () {
+                final candidate = editCtrl.text;
+                if (!isValidFarlinkAccessPassword(candidate)) {
+                  setDialogState(() {
+                    errorText = '密码长度须为 6–64 位，且不能包含 @ 或控制字符';
+                  });
+                  return;
+                }
+                Navigator.of(ctx).pop(candidate);
+              },
+              child: const Text('保存'),
+            ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ShadInput(
+                  controller: editCtrl,
+                  autofocus: true,
+                  placeholder: const Text('请输入新连接密码'),
+                  onChanged: (_) {
+                    if (errorText != null) {
+                      setDialogState(() => errorText = null);
+                    }
+                  },
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    errorText!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: FarlinkTokens.of(ctx).danger,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    editCtrl.dispose();
+    if (saved == null || !mounted) return;
+    if (lan) {
+      ctrl.setLanPassword(saved);
+    } else {
+      ctrl.setHostPassword(saved);
+    }
+  }
+
+  void _copyShareCredentials(LocalDeviceState local, FarlinkController ctrl) {
+    if (local.deviceId.isNotEmpty && local.password.isNotEmpty) {
+      final text =
+          '设备 ID: ${_formatId(local.deviceId)}\n访问密码: ${local.password}';
+      Clipboard.setData(ClipboardData(text: text));
+      ctrl.emitToast('已复制设备 ID 与访问密码');
+      return;
+    }
+    if (local.lanAddress.isNotEmpty && local.lanPassword.isNotEmpty) {
+      final text =
+          '局域网直连: ${local.lanAddress}:${local.lanPort}\n直连密码: ${local.lanPassword}';
+      Clipboard.setData(ClipboardData(text: text));
+      ctrl.emitToast('已复制局域网直连地址与密码');
+      return;
+    }
+    ctrl.emitToast('当前暂无可用连接密码，请先连接信令或等待局域网就绪', isError: true);
   }
 
   @override
@@ -98,13 +225,23 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final local = state.snapshot.local;
-    _updateClipboardVisit(state.snapshot.coreLoaded && !state.mobileViewer &&
-        local.preferences.clipboardAssistDetect == true && ModalRoute.isCurrentOf(context) == true &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+    _updateClipboardVisit(
+      state.snapshot.coreLoaded &&
+          !state.mobileViewer &&
+          local.preferences.clipboardAssistDetect == true &&
+          ModalRoute.isCurrentOf(context) == true &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+    );
     final canConnect = _partnerCtrl.text.replaceAll(' ', '').trim().isNotEmpty;
     final recentIds = state.snapshot.devices
         .where((d) => !d.lan && d.id.isNotEmpty)
         .toList();
+    final hasPassword = local.password.isNotEmpty;
+    final showLanBlock =
+        !state.mobileViewer &&
+        (local.lanAvailable ||
+            local.lanPassword.isNotEmpty ||
+            local.lanAddress.isNotEmpty);
 
     return SingleChildScrollView(
       padding: state.mobileViewer
@@ -138,6 +275,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
                               color: tokens.textPrimary,
                             ),
                           ),
+                          const SizedBox(width: 10),
+                          _SignalBadge(local: local, tokens: tokens),
                           const Spacer(),
                           Text(
                             '允许他人远程协助',
@@ -159,104 +298,400 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
                         margin: const EdgeInsets.symmetric(vertical: 16),
                         color: tokens.separator,
                       ),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          // Left: 本设备 ID
-                          Expanded(
-                            flex: 4,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                      LayoutBuilder(
+                        builder: (context, box) {
+                          final narrow = box.maxWidth < 520;
+                          final idColumn = Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '本设备 ID',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      _formatId(local.deviceId),
+                                      style: TextStyle(
+                                        fontSize: local.deviceId.isEmpty
+                                            ? 18
+                                            : 22,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: 0.6,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                        color: local.deviceId.isEmpty
+                                            ? tokens.textMuted
+                                            : tokens.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (local.deviceId.isNotEmpty) ...[
+                                    const SizedBox(width: 4),
+                                    _SubtleIconBtn(
+                                      icon: LucideIcons.copy,
+                                      tooltip: '复制设备 ID',
+                                      onTap: () {
+                                        Clipboard.setData(
+                                          ClipboardData(text: local.deviceId),
+                                        );
+                                        ctrl.emitToast('已复制设备 ID');
+                                      },
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          );
+
+                          final passwordColumn = Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '访问密码',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: hasPassword
+                                        ? Text(
+                                            _showPassword
+                                                ? local.password
+                                                : '••••••••',
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 22,
+                                              fontWeight: FontWeight.w600,
+                                              letterSpacing: 0.8,
+                                              fontFeatures: const [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                              color: tokens.textPrimary,
+                                            ),
+                                          )
+                                        : Wrap(
+                                            spacing: 8,
+                                            crossAxisAlignment:
+                                                WrapCrossAlignment.center,
+                                            children: [
+                                              Text(
+                                                !local.signalConnected
+                                                    ? '未连接信令'
+                                                    : local.passwordChangePending
+                                                    ? '更新中…'
+                                                    : '获取中…',
+                                                style: TextStyle(
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w500,
+                                                  color: tokens.textMuted,
+                                                ),
+                                              ),
+                                              if (!local.signalConnected)
+                                                GestureDetector(
+                                                  onTap:
+                                                      widget
+                                                          .onOpenNetworkSettings ??
+                                                      widget
+                                                          .onOpenSecuritySettings,
+                                                  child: MouseRegion(
+                                                    cursor: SystemMouseCursors
+                                                        .click,
+                                                    child: Container(
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 8,
+                                                            vertical: 3,
+                                                          ),
+                                                      decoration: BoxDecoration(
+                                                        color: tokens.keycapBg,
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              6,
+                                                            ),
+                                                      ),
+                                                      child: Text(
+                                                        '配置服务器',
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight:
+                                                              FontWeight.w500,
+                                                          color:
+                                                              tokens.keycapText,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                  ),
+                                  if (hasPassword) ...[
+                                    _SubtleIconBtn(
+                                      icon: _showPassword
+                                          ? LucideIcons.eye
+                                          : LucideIcons.eyeOff,
+                                      tooltip: _showPassword ? '隐藏密码' : '显示密码',
+                                      onTap: () => setState(
+                                        () => _showPassword = !_showPassword,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                  ],
+                                  _SubtleIconBtn(
+                                    icon: LucideIcons.refreshCw,
+                                    tooltip: '随机刷新访问密码',
+                                    enabled:
+                                        local.signalConnected &&
+                                        !local.passwordChangePending,
+                                    onTap: ctrl.refreshHostPassword,
+                                  ),
+                                  const SizedBox(width: 2),
+                                  _SubtleIconBtn(
+                                    icon: LucideIcons.pencil,
+                                    tooltip: '自定义访问密码',
+                                    enabled:
+                                        local.signalConnected &&
+                                        !local.passwordChangePending,
+                                    onTap: () => _openEditPasswordDialog(
+                                      lan: false,
+                                      current: local.password,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  _SubtleIconBtn(
+                                    icon: LucideIcons.settings,
+                                    tooltip: '安全验证设置',
+                                    onTap: widget.onOpenSecuritySettings,
+                                  ),
+                                  if (!narrow) ...[
+                                    const SizedBox(width: 10),
+                                    _SoftActionButton(
+                                      label: '复制并分享',
+                                      onTap: () =>
+                                          _copyShareCredentials(local, ctrl),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              if (narrow) ...[
+                                const SizedBox(height: 10),
+                                _SoftActionButton(
+                                  label: '复制并分享',
+                                  onTap: () =>
+                                      _copyShareCredentials(local, ctrl),
+                                ),
+                              ],
+                              if (local.passwordChangeError.isNotEmpty) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  _passwordErrorText(
+                                    local.passwordChangeError,
+                                  ),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: tokens.warning,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          );
+
+                          if (narrow) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                idColumn,
+                                const SizedBox(height: 16),
+                                passwordColumn,
+                              ],
+                            );
+                          }
+                          return Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(flex: 4, child: idColumn),
+                              Expanded(flex: 6, child: passwordColumn),
+                            ],
+                          );
+                        },
+                      ),
+                      if (showLanBlock) ...[
+                        Container(
+                          height: 1,
+                          margin: const EdgeInsets.symmetric(vertical: 16),
+                          color: tokens.separator,
+                        ),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.network,
+                                  size: 15,
+                                  color: local.lanListening
+                                      ? tokens.onlineGreen
+                                      : tokens.textMuted,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  '局域网直连',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                    color: tokens.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: tokens.softButtonBg,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    local.lanListening ? '监听中' : '未监听',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: local.lanListening
+                                          ? tokens.onlineGreen
+                                          : tokens.textMuted,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                if (local.lanAddress.isNotEmpty)
+                                  GestureDetector(
+                                    onTap: () {
+                                      final ep =
+                                          '${local.lanAddress}:${local.lanPort}';
+                                      Clipboard.setData(
+                                        ClipboardData(text: ep),
+                                      );
+                                      ctrl.emitToast('已复制局域网直连地址');
+                                    },
+                                    child: MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: Text(
+                                        '${local.lanAddress}:${local.lanPort}',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                          color: tokens.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  Text(
+                                    '端口 ${local.lanPort}',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: tokens.textMuted,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  '本设备 ID',
+                                  '局域网直连密码',
                                   style: TextStyle(
-                                    fontSize: 12.5,
+                                    fontSize: 12,
                                     color: tokens.textSecondary,
                                   ),
                                 ),
-                                const SizedBox(height: 10),
+                                const SizedBox(width: 10),
                                 Text(
-                                  _formatId(local.deviceId),
+                                  local.lanPassword.isEmpty
+                                      ? (local.lanPasswordPending
+                                            ? '生成中…'
+                                            : '未生成')
+                                      : (_showLanPassword
+                                            ? local.lanPassword
+                                            : '••••••••'),
                                   style: TextStyle(
-                                    fontSize: 22,
+                                    fontSize: 15,
                                     fontWeight: FontWeight.w600,
                                     letterSpacing: 0.6,
                                     fontFeatures: const [
                                       FontFeature.tabularFigures(),
                                     ],
-                                    color: tokens.textPrimary,
+                                    color: local.lanPassword.isEmpty
+                                        ? tokens.textMuted
+                                        : tokens.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                if (local.lanPassword.isNotEmpty) ...[
+                                  _SubtleIconBtn(
+                                    icon: _showLanPassword
+                                        ? LucideIcons.eye
+                                        : LucideIcons.eyeOff,
+                                    tooltip: _showLanPassword
+                                        ? '隐藏直连密码'
+                                        : '显示直连密码',
+                                    onTap: () => setState(
+                                      () =>
+                                          _showLanPassword = !_showLanPassword,
+                                    ),
+                                  ),
+                                  _SubtleIconBtn(
+                                    icon: LucideIcons.copy,
+                                    tooltip: '复制局域网直连密码',
+                                    onTap: () {
+                                      Clipboard.setData(
+                                        ClipboardData(text: local.lanPassword),
+                                      );
+                                      ctrl.emitToast('已复制局域网直连密码');
+                                    },
+                                  ),
+                                ],
+                                _SubtleIconBtn(
+                                  icon: LucideIcons.refreshCw,
+                                  tooltip: '刷新局域网直连密码',
+                                  enabled:
+                                      local.lanAvailable &&
+                                      !local.lanPasswordPending,
+                                  onTap: ctrl.refreshLanPassword,
+                                ),
+                                _SubtleIconBtn(
+                                  icon: LucideIcons.pencil,
+                                  tooltip: '自定义局域网直连密码',
+                                  enabled:
+                                      local.lanAvailable &&
+                                      !local.lanPasswordPending,
+                                  onTap: () => _openEditPasswordDialog(
+                                    lan: true,
+                                    current: local.lanPassword,
                                   ),
                                 ),
                               ],
                             ),
-                          ),
-                          // Right: 访问密码 + 眼睛/齿轮 + 复制并分享
-                          Expanded(
-                            flex: 6,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '访问密码',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: tokens.textSecondary,
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        local.password.isEmpty
-                                            ? '••••••••'
-                                            : (_showPassword
-                                                  ? local.password
-                                                  : '••••••••'),
-                                        style: TextStyle(
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w600,
-                                          letterSpacing: 0.8,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                          color: tokens.textPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                    _SubtleIconBtn(
-                                      icon: _showPassword
-                                          ? LucideIcons.eye
-                                          : LucideIcons.eyeOff,
-                                      onTap: () => setState(
-                                        () => _showPassword = !_showPassword,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    _SubtleIconBtn(
-                                      icon: LucideIcons.settings,
-                                      onTap: widget.onOpenSecuritySettings,
-                                    ),
-                                    const SizedBox(width: 10),
-                                    _SoftActionButton(
-                                      label: '复制并分享',
-                                      onTap: () {
-                                        final text =
-                                            '设备 ID: ${_formatId(local.deviceId)}\n访问密码: ${local.password}';
-                                        Clipboard.setData(
-                                          ClipboardData(text: text),
-                                        );
-                                        ctrl.emitToast('已复制设备 ID 与访问密码');
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -424,7 +859,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
                             cursor: canConnect
                                 ? SystemMouseCursors.click
                                 : MouseCursor.defer,
-                            child: Container(
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 140),
                               height: 36,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 26,
@@ -442,7 +878,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
                                   fontSize: 13,
                                   fontWeight: FontWeight.w500,
                                   color: canConnect
-                                      ? const Color(0xFFFFFFFF)
+                                      ? tokens.onBrand
                                       : tokens.textMuted,
                                 ),
                               ),
@@ -468,6 +904,78 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
                           child: Text('使用剪贴板中的设备 ID ${_formatId(id)}'),
                         ),
                       ),
+                    if (recentIds.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      Text(
+                        '最近连接',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: tokens.textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final d in recentIds.take(6))
+                            GestureDetector(
+                              onTap: () => widget.onConnectPartner(d.id),
+                              child: MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: tokens.softButtonBg,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: tokens.border),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: d.online
+                                              ? tokens.onlineGreen
+                                              : tokens.tileGray,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        d.displayName.isNotEmpty
+                                            ? d.displayName
+                                            : _formatId(d.id),
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: tokens.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        _formatId(d.id),
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                          color: tokens.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -479,25 +987,99 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage> with Widget
   }
 }
 
-class _SubtleIconBtn extends StatelessWidget {
-  const _SubtleIconBtn({required this.icon, required this.onTap});
+class _SignalBadge extends StatelessWidget {
+  const _SignalBadge({required this.local, required this.tokens});
+
+  final LocalDeviceState local;
+  final FarlinkTokens tokens;
+
+  @override
+  Widget build(BuildContext context) {
+    final online = local.signalConnected;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: tokens.softButtonBg,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: online ? tokens.onlineGreen : tokens.danger,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            online
+                ? (local.selfHosted ? '信令已连接 (自建)' : '信令已连接')
+                : '信令未连接',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: online ? tokens.textSecondary : tokens.danger,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SubtleIconBtn extends StatefulWidget {
+  const _SubtleIconBtn({
+    required this.icon,
+    required this.onTap,
+    this.tooltip,
+    this.enabled = true,
+  });
 
   final IconData icon;
   final VoidCallback onTap;
+  final String? tooltip;
+  final bool enabled;
+
+  @override
+  State<_SubtleIconBtn> createState() => _SubtleIconBtnState();
+}
+
+class _SubtleIconBtnState extends State<_SubtleIconBtn> {
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    return GestureDetector(
-      onTap: onTap,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: Padding(
+    final child = MouseRegion(
+      cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.enabled ? widget.onTap : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
           padding: const EdgeInsets.all(5),
-          child: Icon(icon, size: 15, color: tokens.textMuted),
+          decoration: BoxDecoration(
+            color: widget.enabled && _hovered
+                ? tokens.softButtonBg
+                : const Color(0x00000000),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Icon(
+            widget.icon,
+            size: 15,
+            color: widget.enabled
+                ? (_hovered ? tokens.textPrimary : tokens.textSecondary)
+                : tokens.textMuted.withValues(alpha: 0.45),
+          ),
         ),
       ),
     );
+    if (widget.tooltip == null) return child;
+    return ShadTooltip(builder: (_) => Text(widget.tooltip!), child: child);
   }
 }
 
@@ -523,7 +1105,8 @@ class _SoftActionButtonState extends State<_SoftActionButton> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: widget.onTap,
-        child: Container(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
           height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           alignment: Alignment.center,

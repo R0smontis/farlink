@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL.h>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,8 @@
 #include <set>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -26,6 +29,7 @@
 #include <nlohmann/json.hpp>
 
 #include "app_access_lock.h"
+#include "common/access_password.h"
 #include "common/filesystem_utf8.h"
 #include "config_center.h"
 #include "core_video_bridge.h"
@@ -110,6 +114,35 @@ const char* TraversalModeName(MiniRtcTraversalMode mode) {
     case MiniRtcTraversalMode::MiniRtcTraversalRelay: return "relay";
     default: return "unknown";
   }
+}
+
+std::optional<std::string> GenerateRandomHostPassword(std::string_view current) {
+  constexpr std::string_view alphabet =
+      "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  constexpr auto unbiased_limit = 256 - 256 % alphabet.size();
+  std::string password;
+  do {
+    password.clear();
+    while (password.size() < access_password::kGeneratedLength) {
+      unsigned char value = 0;
+      if (RAND_bytes(&value, sizeof(value)) != 1) {
+        return std::nullopt;
+      }
+      if (value < unbiased_limit) {
+        password.push_back(alphabet[value % alphabet.size()]);
+      }
+    }
+  } while (password == current ||
+           password.find_first_not_of("0123456789") == std::string::npos);
+  return password;
+}
+
+std::string CreateHostPasswordRequestId(uint64_t sequence) {
+  const auto timestamp =
+      std::chrono::system_clock::now().time_since_epoch().count();
+  std::random_device random;
+  return std::to_string(timestamp) + "-" + std::to_string(random()) + "-" +
+         std::to_string(sequence);
 }
 
 }  // namespace
@@ -222,7 +255,17 @@ class FarlinkCoreEngine : public GuiRuntime {
     TickLan(lan_visible && !app_lock_.locked());
     if (!unattended_host_ && local_preferences_.Tick(*config_center_)) BumpVersion();
     HandleRejectedCredentials();
+    HandlePasswordChangeResult();
+    HandleCredentialRecovery();
     if (HandleAccountEvents()) {
+      BumpVersion();
+    }
+    const std::string host_credentials_digest =
+        settings_.ActiveIdentity() + "|" +
+        (LanAvailable() ? lan_->access_password() : std::string{}) + "|" +
+        (LanAvailable() && lan_->password_pending() ? "1" : "0");
+    if (host_credentials_digest != last_host_credentials_digest_) {
+      last_host_credentials_digest_ = host_credentials_digest;
       BumpVersion();
     }
     TickControllerTrust();
@@ -725,6 +768,37 @@ class FarlinkCoreEngine : public GuiRuntime {
         return reply(false, "session_replaced");
       BumpVersion();
       return reply(true);
+    }
+    if (op == "refresh_host_password") {
+      const std::string identity = settings_.ActiveIdentity();
+      std::string current_pw;
+      if (const auto at = identity.find('@'); at != std::string::npos) {
+        current_pw = identity.substr(at + 1);
+      }
+      const auto generated = GenerateRandomHostPassword(current_pw);
+      if (!generated) return reply(false, "generate_failed");
+      const auto error = RequestHostPasswordChange(*generated);
+      return error.empty() ? reply(true) : reply(false, error);
+    }
+    if (op == "set_host_password") {
+      const auto password = command.find("password");
+      if (password == command.end() || !password->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      const auto error = RequestHostPasswordChange(password->get<std::string>());
+      return error.empty() ? reply(true) : reply(false, error);
+    }
+    if (op == "refresh_lan_password") {
+      const auto error = RefreshLanHostPassword();
+      return error.empty() ? reply(true) : reply(false, error);
+    }
+    if (op == "set_lan_password") {
+      const auto password = command.find("password");
+      if (password == command.end() || !password->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      const auto error = SetLanHostPassword(password->get<std::string>());
+      return error.empty() ? reply(true) : reply(false, error);
     }
     const auto integer = [&](const char* key, int max) {
       const auto value = command.find(key);
@@ -1705,8 +1779,17 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
 
     nlohmann::json local;
+    bool pw_pending = false;
+    std::string pw_error;
+    {
+      std::lock_guard lock(password_change_mutex_);
+      pw_pending = password_change_pending_ || credential_recovery_in_progress_;
+      pw_error = last_password_change_error_;
+    }
     local["device_id"] = active_id;
     local["password"] = active_pw;
+    local["password_change_pending"] = pw_pending;
+    local["password_change_error"] = pw_error;
     local["platform"] = LocalPlatformLabel();
     local["version"] = app_version_;
     if (started_ && !managed_host_frontend_ && !unattended_host_)
@@ -1777,13 +1860,31 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (CanSetLanWakeMacSharing()) {
       local["share_lan_wake_mac"] = config_center_->ShareLanWakeMac();
     }
-    local["lan_available"] = LanAvailable();
-    local["lan_listening"] = LanAvailable() ? lan_->listening() : false;
-    local["lan_address"] =
-        LanAvailable() ? lan_->identity().settings().value("address", "") : "";
-    local["lan_port"] =
-        LanAvailable() ? lan_->identity().settings().value("port", 52888) : 52888;
-    local["lan_password"] = LanAvailable() ? lan_->access_password() : "";
+    const bool lan_available = LanAvailable();
+    std::string lan_address;
+    int lan_port = 52888;
+    if (lan_available) {
+      lan_address = lan_->identity().settings().value("address", "");
+      const auto& available_interfaces = lan_->interfaces();
+      if (lan_address.empty() && !available_interfaces.empty()) {
+        lan_address = available_interfaces.front().address;
+      } else if (!lan_address.empty() && !available_interfaces.empty()) {
+        const bool found = std::any_of(
+            available_interfaces.begin(), available_interfaces.end(),
+            [&](const auto& iface) { return iface.address == lan_address; });
+        if (!found) lan_address = available_interfaces.front().address;
+      }
+      const unsigned resolved_port = lan_->PortFor(lan_address);
+      lan_port = resolved_port > 0
+                     ? static_cast<int>(resolved_port)
+                     : lan_->identity().settings().value("port", 52888);
+    }
+    local["lan_available"] = lan_available;
+    local["lan_listening"] = lan_available ? lan_->listening() : false;
+    local["lan_address"] = lan_address;
+    local["lan_port"] = lan_port;
+    local["lan_password"] = lan_available ? lan_->access_password() : "";
+    local["lan_password_pending"] = lan_available ? lan_->password_pending() : false;
     if (started_ && !managed_host_frontend_ && !unattended_host_) {
       local["capture_sleep_protection"] =
           CaptureSleepProtectionCode(devices_.SystemSleepProtection());
@@ -2273,6 +2374,260 @@ class FarlinkCoreEngine : public GuiRuntime {
     });
   }
 
+  std::string RequestHostPasswordChange(const std::string& password) {
+    if (!started_ || unattended_host_ || managed_host_frontend_) {
+      return "unsupported";
+    }
+    if (!access_password::Valid(password)) {
+      return "invalid_password";
+    }
+    if (!peer_ || !signal_connected_) {
+      return "signal_disconnected";
+    }
+
+    std::string request_id;
+    {
+      std::lock_guard<std::mutex> lock(password_change_mutex_);
+      if (password_change_pending_ || credential_recovery_in_progress_) {
+        return "password_pending";
+      }
+      request_id =
+          CreateHostPasswordRequestId(++next_password_change_request_id_);
+      password_change_pending_ = true;
+      password_change_result_ready_ = false;
+      password_change_succeeded_ = false;
+      password_change_result_uncertain_ = false;
+      password_change_recovery_ = false;
+      password_change_requested_at_ = std::chrono::steady_clock::now();
+      pending_password_change_request_id_ = request_id;
+      password_change_six_only_ = false;
+      last_password_change_error_.clear();
+    }
+
+    const bool self_hosted = config_center_->IsSelfHosted();
+    const std::string server_host = self_hosted
+                                        ? config_center_->GetSignalServerHost()
+                                        : config_center_->GetDefaultServerHost();
+    const int server_port = self_hosted
+                                ? config_center_->GetSignalServerPort()
+                                : config_center_->GetDefaultSignalServerPort();
+    const std::string pending_identity =
+        std::string(client_id_) + "@" + password;
+    if (!settings_.StagePendingPasswordChange(
+            pending_identity, self_hosted, server_host, server_port,
+            request_id)) {
+      {
+        std::lock_guard<std::mutex> lock(password_change_mutex_);
+        password_change_pending_ = false;
+        pending_password_change_request_id_.clear();
+        last_password_change_error_ = "stage_failed";
+      }
+      LOG_ERROR("Could not durably stage password change in farlink_core");
+      BumpVersion();
+      return "stage_failed";
+    }
+
+    const nlohmann::json signal_request = {
+        {"type", "change_password"},
+        {"request_id", request_id},
+        {"new_password", password},
+    };
+    const std::string message = signal_request.dump();
+    if (PeerSendSignalMessage(peer_, message.data(), message.size()) != 0) {
+      {
+        std::lock_guard<std::mutex> lock(password_change_mutex_);
+        password_change_pending_ = false;
+        pending_password_change_request_id_.clear();
+        last_password_change_error_ = "send_failed";
+      }
+      if (!settings_.ClearPendingPasswordChange()) {
+        LOG_WARN("Could not clear unsent pending password change");
+      }
+      BumpVersion();
+      return "send_failed";
+    }
+
+    BumpVersion();
+    return "";
+  }
+
+  void HandlePasswordChangeResult() {
+    if (managed_host_frontend_) return;
+    bool succeeded = false;
+    bool uncertain = false;
+    bool six_only = false;
+
+    {
+      std::lock_guard<std::mutex> lock(password_change_mutex_);
+      if (password_change_pending_ && !password_change_result_ready_ &&
+          std::chrono::steady_clock::now() - password_change_requested_at_ >=
+              std::chrono::seconds(10)) {
+        password_change_result_ready_ = true;
+        password_change_succeeded_ = false;
+        password_change_result_uncertain_ = true;
+      }
+
+      if (!password_change_result_ready_) {
+        return;
+      }
+
+      succeeded = password_change_succeeded_;
+      uncertain = password_change_result_uncertain_;
+      six_only = password_change_six_only_;
+      password_change_pending_ = false;
+      password_change_result_ready_ = false;
+      password_change_succeeded_ = false;
+      password_change_result_uncertain_ = false;
+      password_change_recovery_ = false;
+      pending_password_change_request_id_.clear();
+      password_change_six_only_ = false;
+      if (!succeeded) {
+        last_password_change_error_ =
+            six_only ? "six_only" : (uncertain ? "uncertain" : "rejected");
+      } else {
+        last_password_change_error_.clear();
+      }
+    }
+
+    if (!succeeded) {
+      if (uncertain) {
+        LOG_WARN("Password change outcome is unknown; re-authenticating");
+      } else {
+        LOG_WARN("Password change failed");
+        if (!settings_.ClearPendingPasswordChange()) {
+          LOG_WARN("Could not clear rejected pending password change");
+        }
+      }
+      if (uncertain && peer_) {
+        CloseConnectionPeer();
+        signal_rebuild_pending_ = true;
+      }
+      BumpVersion();
+      return;
+    }
+
+    if (!settings_.PromotePendingPasswordChange()) {
+      LOG_WARN("Password changed on server; pending recovery record retained");
+    }
+    LOG_INFO("Password changed successfully in farlink_core");
+    if (peer_) {
+      CloseConnectionPeer();
+      signal_rebuild_pending_ = true;
+    }
+    BumpVersion();
+  }
+
+  void HandleCredentialRecovery() {
+    if (managed_host_frontend_) return;
+    CredentialRecoveryAction action;
+    {
+      std::lock_guard<std::mutex> lock(password_change_mutex_);
+      action = std::exchange(credential_recovery_action_,
+                             CredentialRecoveryAction::Idle);
+      if (action == CredentialRecoveryAction::RetryActive) {
+        credential_recovery_attempt_pending_ = false;
+      }
+    }
+
+    if (action == CredentialRecoveryAction::ResumePending) {
+      const bool self_hosted = config_center_->IsSelfHosted();
+      std::string request_id;
+      const auto identity = settings_.PendingPasswordChangeIdentity(
+          self_hosted,
+          self_hosted ? config_center_->GetSignalServerHost()
+                      : config_center_->GetDefaultServerHost(),
+          self_hosted ? config_center_->GetSignalServerPort()
+                      : config_center_->GetDefaultSignalServerPort(),
+          &request_id);
+      const auto at = identity.find('@');
+      if (!peer_ || !signal_connected_ || at == std::string::npos ||
+          request_id.empty() || identity.substr(0, at) != client_id_) {
+        return;
+      }
+      const auto password = identity.substr(at + 1);
+      {
+        std::lock_guard<std::mutex> lock(password_change_mutex_);
+        if (password_change_pending_) return;
+        password_change_pending_ = true;
+        password_change_result_ready_ = false;
+        password_change_succeeded_ = false;
+        password_change_result_uncertain_ = false;
+        password_change_recovery_ = true;
+        password_change_requested_at_ = std::chrono::steady_clock::now();
+        pending_password_change_request_id_ = request_id;
+        password_change_six_only_ = false;
+        last_password_change_error_.clear();
+      }
+      const auto message =
+          nlohmann::json{{"type", "change_password"},
+                         {"request_id", request_id},
+                         {"new_password", password}}
+              .dump();
+      if (PeerSendSignalMessage(peer_, message.data(), message.size()) != 0) {
+        std::lock_guard<std::mutex> lock(password_change_mutex_);
+        password_change_result_ready_ = true;
+        password_change_result_uncertain_ = true;
+      }
+      BumpVersion();
+      return;
+    }
+
+    if (action == CredentialRecoveryAction::RetryActive) {
+      LOG_INFO("Pending credential was not accepted; retrying active credential");
+      if (peer_) {
+        CloseConnectionPeer();
+        signal_rebuild_pending_ = true;
+      }
+      BumpVersion();
+      return;
+    }
+
+    if (action == CredentialRecoveryAction::PromotePending) {
+      if (!settings_.PromotePendingPasswordChange()) {
+        LOG_WARN("Recovered credential is active but promotion remains pending");
+      } else {
+        LOG_INFO("Recovered password change with pending credential");
+      }
+    } else if (action == CredentialRecoveryAction::ClearPending) {
+      if (!settings_.ClearPendingPasswordChange()) {
+        LOG_WARN("Active credential recovered but pending record could not be cleared");
+      } else {
+        LOG_INFO("Password change was not committed; retained active credential");
+      }
+    } else {
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(password_change_mutex_);
+      credential_recovery_in_progress_ = false;
+      credential_recovery_attempt_pending_ = false;
+      last_password_change_error_.clear();
+    }
+    BumpVersion();
+  }
+
+  std::string RefreshLanHostPassword() {
+    if (!LanAvailable()) return "lan_unavailable";
+    if (lan_->password_pending()) return "password_pending";
+    lan_->ResetPassword();
+    BumpVersion();
+    return "";
+  }
+
+  std::string SetLanHostPassword(const std::string& password) {
+    if (!LanAvailable()) return "lan_unavailable";
+    if (lan_->password_pending()) return "password_pending";
+    if (!access_password::Valid(password)) return "invalid_password";
+    try {
+      lan_->SetPassword(password);
+    } catch (const std::exception&) {
+      return "invalid_password";
+    }
+    BumpVersion();
+    return "";
+  }
+
   bool CanSetHostFileTransfer() const {
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     return started_ && config_center_ && !managed_host_frontend_ && !unattended_host_;
@@ -2489,6 +2844,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::set<std::string> dismissed_sessions_;
   std::set<std::string> confirming_display_sources_;
   std::string last_incoming_confirmations_json_;
+  std::string last_password_change_error_;
+  std::string last_host_credentials_digest_;
   struct FileTransferGrant {
     std::weak_ptr<RemoteSession> session;
     std::weak_ptr<PeerEventHandler> peer;

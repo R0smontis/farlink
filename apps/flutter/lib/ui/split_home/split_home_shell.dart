@@ -16,6 +16,7 @@ import '../dialogs/permission_guide_bar.dart';
 import 'all_devices_page.dart';
 import 'device_home_page.dart';
 import 'favorites_page.dart';
+import 'mobile_home_shell.dart';
 import 'remote_assist_page.dart';
 import 'settings_page.dart';
 import 'split_home_sidebar.dart';
@@ -33,7 +34,6 @@ class SplitHomeShell extends ConsumerStatefulWidget {
 }
 
 class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
-  bool _mobileDrawerOpen = false;
   ConnectErrorReport? _shownError;
 
   Future<void> _openQuickConnect(
@@ -257,6 +257,24 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
           device.displayName.isNotEmpty ? device.displayName : device.id,
         ),
         actions: [
+          if (!isLocal) ...[
+            ShadButton.outline(
+              size: ShadButtonSize.sm,
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _renameDevice(device);
+              },
+              child: const Text('修改备注'),
+            ),
+            ShadButton.destructive(
+              size: ShadButtonSize.sm,
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _confirmDeleteDevice(device);
+              },
+              child: const Text('删除设备'),
+            ),
+          ],
           ShadButton(
             size: ShadButtonSize.sm,
             onPressed: () => Navigator.of(ctx).pop(),
@@ -362,6 +380,10 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
     ref.read(farlinkControllerProvider.notifier).openSettings(tab: initialTab);
   }
 
+  void _openAboutDialog() {
+    showFarlinkAboutDialog(context, ref);
+  }
+
   void _maybeShowErrorDialog(ConnectErrorReport? error) {
     if (error == null || identical(error, _shownError)) return;
     _shownError = error;
@@ -407,6 +429,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
         return (
           section: value.section,
           settingsTab: value.settingsTab,
+          mobileViewer: value.mobileViewer,
           pendingError: value.pendingError,
           permissions: (
             platform: perms.platform,
@@ -432,6 +455,41 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
           setState(() {});
         }
       });
+    }
+
+    if (state.mobileViewer || compact) {
+      return Column(
+        children: [
+          PermissionGuideBar(
+            permissions: PermissionState(
+              platform: state.permissions.platform,
+              requiresGuide: state.permissions.requiresGuide,
+              screenRecording: state.permissions.screenRecording,
+              accessibility: state.permissions.accessibility,
+            ),
+            onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
+            onOpenAccessibility: () => ctrl.openPermissionSettings(1),
+          ),
+          Expanded(
+            child: MobileHomeShell(
+              onConnectDevice: _connectDevice,
+              onConnectPartner: (id) => _openQuickConnect(id),
+              onOpenLanConnect: _openLanConnect,
+              onOpenAccount: _openAccountDialog,
+              onOpenTrusted: _openTrustedDialog,
+              onFileTransfer: (d) => _connectTool(d, SessionToolIntent.files),
+              onPortForward: (d) => _connectTool(d, SessionToolIntent.ports),
+              onOpenMoreTools: _openMoreTools,
+              onAddQuickLaunch: _openAddQuickLaunch,
+              onShowDeviceInfo: _showDeviceInfoDialog,
+              onRenameDevice: _renameDevice,
+              onDeleteDevice: _confirmDeleteDevice,
+              onAddFavorite: _openAddFavoriteDialog,
+              onOpenAbout: _openAboutDialog,
+            ),
+          ),
+        ],
+      );
     }
 
     final sidebar = SplitHomeSidebar(
@@ -462,6 +520,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
             onConnectPartner: (id) => _openQuickConnect(id),
             onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
             onOpenLanConnect: _openLanConnect,
+            onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
           );
         }
       case HomeSection.allDevices:
@@ -474,6 +533,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
           onConnectPartner: (id) => _openQuickConnect(id),
           onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
           onOpenLanConnect: _openLanConnect,
+          onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
         );
       case HomeSection.favorites:
         body = FavoritesPage(
@@ -497,9 +557,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
               onOpenTrusted: _openTrustedDialog,
               onRenameDevice: _renameDevice,
               onDeleteDevice: _confirmDeleteDevice,
-              onOpenMobileDrawer: compact
-                  ? () => setState(() => _mobileDrawerOpen = !_mobileDrawerOpen)
-                  : null,
+              onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
+              onOpenAbout: _openAboutDialog,
             ),
             PermissionGuideBar(
               permissions: PermissionState(
@@ -511,28 +570,35 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
               onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
               onOpenAccessibility: () => ctrl.openPermissionSettings(1),
             ),
-            Expanded(child: HostFileDropPrompt(child: body)),
+            Expanded(
+              child: HostFileDropPrompt(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 170),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: const Offset(0, 0.015),
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  ),
+                  child: KeyedSubtree(
+                    key: ValueKey((state.section, selectedDevice?.id)),
+                    child: body,
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),
     );
 
-    if (!compact) {
-      return Row(children: [sidebar, workspace]);
-    }
-
-    return Stack(
-      children: [
-        Column(children: [workspace]),
-        if (_mobileDrawerOpen) ...[
-          GestureDetector(
-            onTap: () => setState(() => _mobileDrawerOpen = false),
-            child: const ColoredBox(color: Color(0x66000000)),
-          ),
-          Positioned(left: 0, top: 0, bottom: 0, child: sidebar),
-        ],
-      ],
-    );
+    return Row(children: [sidebar, workspace]);
   }
 }
 

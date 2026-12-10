@@ -25,7 +25,7 @@ Future<void> main() async {
       minimumSize: const Size(780, 560),
       center: true,
       title: 'Farlink',
-      titleBarStyle: Platform.isMacOS
+      titleBarStyle: (Platform.isMacOS || Platform.isWindows)
           ? TitleBarStyle.hidden
           : TitleBarStyle.normal,
     );
@@ -61,7 +61,13 @@ class FarlinkApp extends ConsumerWidget {
       builder: (_, child) => FarlinkThemeScope(
         tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
         accent: accentColor,
-        child: AppLockHost(child: child ?? const SizedBox.shrink()),
+        child: DefaultTextStyle.merge(
+          style: TextStyle(
+            fontFamily: farlinkDefaultFontFamily(),
+            fontFamilyFallback: farlinkFontFamilyFallback(),
+          ),
+          child: AppLockHost(child: child ?? const SizedBox.shrink()),
+        ),
       ),
       home: const _FarlinkRootHost(),
     );
@@ -134,11 +140,11 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     if (Platform.isWindows) {
       ref.listen(
         farlinkControllerProvider.select(
-          (value) => value.activeSessionId != null && !value.smallWindowMode,
+          (value) => value.activeSessionId != null && value.smallWindowMode,
         ),
-        (_, inSession) {
+        (_, useSystemTitleBar) {
           windowManager.setTitleBarStyle(
-            inSession ? TitleBarStyle.hidden : TitleBarStyle.normal,
+            useSystemTitleBar ? TitleBarStyle.normal : TitleBarStyle.hidden,
           );
         },
       );

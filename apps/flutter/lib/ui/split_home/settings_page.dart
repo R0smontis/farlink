@@ -245,12 +245,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                     ),
                   ),
-                switch (tab) {
-                  0 => _buildGeneralTab(tokens, state, ctrl, isDark),
-                  1 => _buildSecurityTab(tokens, state, ctrl, isDark),
-                  2 => const KeyboardShortcutSettings(),
-                  _ => _buildNetworkTab(tokens, state, ctrl, isDark),
-                },
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 150),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  child: KeyedSubtree(
+                    key: ValueKey(tab),
+                    child: switch (tab) {
+                      0 => _buildGeneralTab(tokens, state, ctrl, isDark),
+                      1 => _buildSecurityTab(tokens, state, ctrl, isDark),
+                      2 => const KeyboardShortcutSettings(),
+                      _ => _buildNetworkTab(tokens, state, ctrl, isDark),
+                    },
+                  ),
+                ),
               ],
             ),
           ),

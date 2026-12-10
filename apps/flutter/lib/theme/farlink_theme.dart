@@ -1,5 +1,39 @@
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+
+String? farlinkDefaultFontFamily() {
+  if (Platform.isWindows) return 'Microsoft YaHei UI';
+  if (Platform.isMacOS || Platform.isIOS) return '.AppleSystemUIFont';
+  return null;
+}
+
+List<String> farlinkFontFamilyFallback() {
+  if (Platform.isWindows) {
+    return const [
+      'Segoe UI',
+      'Microsoft YaHei',
+      'Microsoft JhengHei UI',
+      'sans-serif',
+    ];
+  }
+  if (Platform.isMacOS || Platform.isIOS) {
+    return const [
+      'PingFang SC',
+      'Hiragino Sans GB',
+      'Helvetica Neue',
+      'sans-serif',
+    ];
+  }
+  return const [
+    'Noto Sans CJK SC',
+    'MiSans',
+    'HarmonyOS Sans SC',
+    'Roboto',
+    'sans-serif',
+  ];
+}
 
 enum FarlinkAccent {
   signalOrange,
@@ -390,6 +424,6 @@ ShadThemeData buildFarlinkTheme(
     brightness: brightness,
     colorScheme: scheme,
     radius: BorderRadius.circular(8),
-    textTheme: textTheme,
+    textTheme: textTheme ?? ShadTextTheme(family: farlinkDefaultFontFamily()),
   );
 }

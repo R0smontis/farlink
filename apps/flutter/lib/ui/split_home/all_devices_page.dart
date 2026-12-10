@@ -281,10 +281,15 @@ class _CollapsibleGroupHeader extends StatelessWidget {
         cursor: SystemMouseCursors.click,
         child: Row(
           children: [
-            Icon(
-              expanded ? LucideIcons.chevronDown : LucideIcons.chevronRight,
-              size: 15,
-              color: tokens.textPrimary,
+            AnimatedRotation(
+              turns: expanded ? 0.25 : 0.0,
+              duration: const Duration(milliseconds: 150),
+              curve: Curves.easeOutCubic,
+              child: Icon(
+                LucideIcons.chevronRight,
+                size: 15,
+                color: tokens.textPrimary,
+              ),
             ),
             const SizedBox(width: 6),
             Text(

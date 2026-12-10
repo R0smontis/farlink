@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../session/floating_ball.dart';
 import 'home_devices_provider.dart';
 import 'incoming_sessions_button.dart';
 
@@ -106,15 +107,50 @@ class SplitHomeSidebar extends ConsumerWidget {
 
     return Container(
       width: 224,
-      color: tokens.sidebarBg,
+      decoration: BoxDecoration(
+        color: tokens.sidebarBg,
+        border: Border(right: BorderSide(color: tokens.separator)),
+      ),
       child: Column(
         children: [
-          // Top drag region + room for macOS traffic light buttons
+          // Top drag region + room for macOS traffic lights or Windows/Linux brand
           DragToMoveArea(
-            child: SizedBox(
-              height: Platform.isMacOS ? 52 : 16,
-              width: double.infinity,
-            ),
+            child: Platform.isMacOS
+                ? const SizedBox(height: 52, width: double.infinity)
+                : Container(
+                    height: 54,
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    alignment: Alignment.centerLeft,
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 26,
+                          height: 26,
+                          decoration: BoxDecoration(
+                            color: tokens.brandBlue,
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                          child: Center(
+                            child: FarlinkLogoMark(
+                              size: 16,
+                              color: tokens.onBrand,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        Text(
+                          'Farlink',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.2,
+                            color: tokens.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
           ),
           if (!state.mobileViewer) const IncomingSessionsButton(),
           Expanded(
@@ -232,12 +268,15 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
                   ),
                 ),
               ),
-              Icon(
-                widget.expanded
-                    ? LucideIcons.chevronUp
-                    : LucideIcons.chevronDown,
-                size: 13,
-                color: tokens.textMuted,
+              AnimatedRotation(
+                turns: widget.expanded ? 0.5 : 0.0,
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                child: Icon(
+                  LucideIcons.chevronDown,
+                  size: 13,
+                  color: tokens.textMuted,
+                ),
               ),
             ],
           ),
@@ -281,9 +320,9 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 90),
+            duration: const Duration(milliseconds: 120),
             height: 36,
-            padding: const EdgeInsets.only(left: 16, right: 10),
+            padding: const EdgeInsets.only(left: 4, right: 10),
             decoration: BoxDecoration(
               color: widget.selected
                   ? tokens.sidebarSelectedBg
@@ -294,6 +333,19 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
             ),
             child: Row(
               children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  curve: Curves.easeOutCubic,
+                  width: 3,
+                  height: widget.selected ? 16 : 0,
+                  decoration: BoxDecoration(
+                    color: widget.selected
+                        ? tokens.brandBlue
+                        : const Color(0x00000000),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 9),
                 SizedBox(
                   width: 12,
                   child: activeOnline
@@ -372,9 +424,9 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 90),
+            duration: const Duration(milliseconds: 120),
             height: 36,
-            padding: const EdgeInsets.only(left: 32, right: 10),
+            padding: const EdgeInsets.only(left: 4, right: 10),
             decoration: BoxDecoration(
               color: widget.selected
                   ? tokens.sidebarSelectedBg
@@ -385,6 +437,19 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
             ),
             child: Row(
               children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  curve: Curves.easeOutCubic,
+                  width: 3,
+                  height: widget.selected ? 16 : 0,
+                  decoration: BoxDecoration(
+                    color: widget.selected
+                        ? tokens.brandBlue
+                        : const Color(0x00000000),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 25),
                 SizedBox(width: 21, height: 21, child: Center(child: widget.leading)),
                 const SizedBox(width: 9),
                 Expanded(

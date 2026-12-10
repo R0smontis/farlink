@@ -1,11 +1,15 @@
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../core/app_access_lock.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../session/floating_ball.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
 
@@ -24,6 +28,8 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
     required this.onRenameDevice,
     required this.onDeleteDevice,
     this.onOpenMobileDrawer,
+    this.onOpenNetworkSettings,
+    this.onOpenAbout,
   });
 
   final VoidCallback onOpenLanConnect;
@@ -33,6 +39,8 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   final void Function(DeviceEntry device) onRenameDevice;
   final void Function(DeviceEntry device) onDeleteDevice;
   final VoidCallback? onOpenMobileDrawer;
+  final VoidCallback? onOpenNetworkSettings;
+  final VoidCallback? onOpenAbout;
 
   @override
   ConsumerState<WorkspaceHeader> createState() => _WorkspaceHeaderState();
@@ -60,11 +68,15 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           signalConnected: value.snapshot.local.signalConnected,
           requiresGuide: value.snapshot.permissions.requiresGuide,
           accountSignedIn: value.snapshot.account.signedIn,
+          appLockEnabled: value.appLock?.enabled == true,
+          canCheckUpdate: value.snapshot.local.preferences.updateCheckStatus != null,
         ),
       ),
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
+    final isWindowsDesktop = Platform.isWindows;
+    final brightness = ShadTheme.of(context).brightness;
     final device = state.section == HomeSection.deviceDetail
         ? ref.watch(homeSelectedDeviceProvider)
         : null;
@@ -79,7 +91,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     return DragToMoveArea(
       child: Container(
         height: 54,
-        padding: const EdgeInsets.symmetric(horizontal: 28),
+        padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 28),
         decoration: BoxDecoration(
           color: tokens.workspaceBg,
           border: Border(bottom: BorderSide(color: tokens.separator)),
@@ -110,7 +122,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 ctrl,
               ),
             ),
-            // Right capsule toolbar (exact 4-icon white rounded pill from 01-home.png)
+            // Right capsule toolbar (4-icon white rounded pill)
             Container(
               height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -128,6 +140,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                     popover: (_) => StatusDetailPopover(
                       onOpenTrusted: widget.onOpenTrusted,
                       onClose: _statusPopoverCtrl.hide,
+                      onOpenNetworkSettings: widget.onOpenNetworkSettings,
                     ),
                     child: _CapsuleIconButton(
                       icon: LucideIcons.layers,
@@ -150,7 +163,8 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                     controller: _menuPopoverCtrl,
                     anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
                     popover: (_) => _HamburgerMenuPopover(
-                      isDark: ShadTheme.of(context).brightness == Brightness.dark,
+                      isDark: brightness == Brightness.dark,
+                      appLockEnabled: state.appLockEnabled,
                       onOpenSettings: () {
                         _menuPopoverCtrl.hide();
                         widget.onOpenSettings();
@@ -158,6 +172,28 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                       onOpenTrusted: () {
                         _menuPopoverCtrl.hide();
                         widget.onOpenTrusted();
+                      },
+                      onLockNow: state.appLockEnabled
+                          ? () {
+                              _menuPopoverCtrl.hide();
+                              ctrl.changeAppLock(AppLockAction.lock);
+                            }
+                          : null,
+                      onCheckUpdate: () {
+                        _menuPopoverCtrl.hide();
+                        if (state.canCheckUpdate) {
+                          ctrl.checkForUpdate();
+                        } else {
+                          widget.onOpenSettings();
+                        }
+                      },
+                      onOpenAbout: () {
+                        _menuPopoverCtrl.hide();
+                        if (widget.onOpenAbout != null) {
+                          widget.onOpenAbout!();
+                        } else {
+                          showFarlinkAboutDialog(context, ref);
+                        }
                       },
                       onToggleTheme: () {
                         _menuPopoverCtrl.hide();
@@ -172,6 +208,10 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 ],
               ),
             ),
+            if (isWindowsDesktop) ...[
+              const SizedBox(width: 10),
+              _HomeWindowsCaptionControls(brightness: brightness),
+            ],
           ],
         ),
       ),
@@ -392,21 +432,29 @@ class _IconTapTargetState extends State<_IconTapTarget> {
 class _HamburgerMenuPopover extends StatelessWidget {
   const _HamburgerMenuPopover({
     required this.isDark,
+    required this.appLockEnabled,
     required this.onOpenSettings,
     required this.onOpenTrusted,
+    required this.onLockNow,
+    required this.onCheckUpdate,
+    required this.onOpenAbout,
     required this.onToggleTheme,
   });
 
   final bool isDark;
+  final bool appLockEnabled;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenTrusted;
+  final VoidCallback? onLockNow;
+  final VoidCallback onCheckUpdate;
+  final VoidCallback onOpenAbout;
   final VoidCallback onToggleTheme;
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return Container(
-      width: 176,
+      width: 184,
       padding: const EdgeInsets.symmetric(vertical: 6),
       decoration: BoxDecoration(
         color: tokens.workspaceBg,
@@ -433,6 +481,12 @@ class _HamburgerMenuPopover extends StatelessWidget {
             label: '受信任设备',
             onTap: onOpenTrusted,
           ),
+          if (appLockEnabled && onLockNow != null)
+            _PopoverMenuItem(
+              icon: LucideIcons.lock,
+              label: '安全锁定',
+              onTap: onLockNow!,
+            ),
           Container(
             height: 1,
             margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -443,10 +497,173 @@ class _HamburgerMenuPopover extends StatelessWidget {
             label: isDark ? '切换浅色外观' : '切换深色外观',
             onTap: onToggleTheme,
           ),
+          _PopoverMenuItem(
+            icon: LucideIcons.refreshCw,
+            label: '检查更新',
+            onTap: onCheckUpdate,
+          ),
+          _PopoverMenuItem(
+            icon: LucideIcons.info,
+            label: '关于 Farlink',
+            onTap: onOpenAbout,
+          ),
         ],
       ),
     );
   }
+}
+
+void showFarlinkAboutDialog(BuildContext context, WidgetRef ref) {
+  final tokens = FarlinkTokens.of(context);
+  final local = ref.read(farlinkControllerProvider).snapshot.local;
+  showShadDialog<void>(
+    context: context,
+    builder: (ctx) => ShadDialog(
+      title: const Text('关于 Farlink'),
+      actions: [
+        ShadButton(
+          size: ShadButtonSize.sm,
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: tokens.brandBlue,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Center(
+                child: FarlinkLogoMark(size: 28, color: tokens.onBrand),
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Farlink',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: tokens.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '版本 ${local.version} · ${local.platform}',
+                    style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    local.signalConnected
+                        ? (local.selfHosted ? '信令服务：已连接（自建）' : '信令服务：已连接')
+                        : '信令服务：未连接',
+                    style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _HomeWindowsCaptionControls extends StatefulWidget {
+  const _HomeWindowsCaptionControls({required this.brightness});
+
+  final Brightness brightness;
+
+  @override
+  State<_HomeWindowsCaptionControls> createState() =>
+      _HomeWindowsCaptionControlsState();
+}
+
+class _HomeWindowsCaptionControlsState
+    extends State<_HomeWindowsCaptionControls> with WindowListener {
+  bool _maximized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    try {
+      windowManager.addListener(this);
+      windowManager
+          .isMaximized()
+          .then((value) {
+            if (mounted) setState(() => _maximized = value);
+          })
+          .catchError((Object _) {});
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    try {
+      windowManager.removeListener(this);
+    } catch (_) {}
+    super.dispose();
+  }
+
+  @override
+  void onWindowMaximize() {
+    if (mounted) setState(() => _maximized = true);
+  }
+
+  @override
+  void onWindowUnmaximize() {
+    if (mounted) setState(() => _maximized = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Semantics(
+        label: '最小化',
+        child: WindowCaptionButton.minimize(
+          brightness: widget.brightness,
+          onPressed: () {
+            windowManager.minimize().catchError((Object _) {});
+          },
+        ),
+      ),
+      Semantics(
+        label: _maximized ? '还原窗口' : '最大化',
+        child: _maximized
+            ? WindowCaptionButton.unmaximize(
+                brightness: widget.brightness,
+                onPressed: () {
+                  windowManager.unmaximize().catchError((Object _) {});
+                },
+              )
+            : WindowCaptionButton.maximize(
+                brightness: widget.brightness,
+                onPressed: () {
+                  windowManager.maximize().catchError((Object _) {});
+                },
+              ),
+      ),
+      Semantics(
+        label: '关闭窗口',
+        child: WindowCaptionButton.close(
+          brightness: widget.brightness,
+          onPressed: () {
+            windowManager.close().catchError((Object _) {});
+          },
+        ),
+      ),
+    ],
+  );
 }
 
 class _DeviceMorePopover extends StatelessWidget {

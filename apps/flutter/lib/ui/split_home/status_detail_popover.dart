@@ -9,18 +9,36 @@ import '../../theme/farlink_theme.dart';
 /// ⑩ 状态即入口 (Control.StateDetailView in 05-界面结构.md):
 /// Consolidates connection health, LAN listener, permissions, local ID/password,
 /// and trust fingerprint into a single top-level popover.
-class StatusDetailPopover extends ConsumerWidget {
+class StatusDetailPopover extends ConsumerStatefulWidget {
   const StatusDetailPopover({
     super.key,
     required this.onOpenTrusted,
     required this.onClose,
+    this.onOpenNetworkSettings,
   });
 
   final VoidCallback onOpenTrusted;
   final VoidCallback onClose;
+  final VoidCallback? onOpenNetworkSettings;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<StatusDetailPopover> createState() =>
+      _StatusDetailPopoverState();
+}
+
+class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
+  bool _showPassword = false;
+  bool _showLanPassword = false;
+
+  String _formatId(String id) {
+    if (id.length == 9) {
+      return '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}';
+    }
+    return id;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
@@ -29,6 +47,8 @@ class StatusDetailPopover extends ConsumerWidget {
     final lanListening = state.snapshot.coreLoaded && !state.mobileViewer
         ? local.reportedLanListening
         : null;
+    final unconfiguredSignal =
+        !local.signalConnected && local.serverHost.isEmpty && !local.selfHosted;
 
     return Container(
       width: 328,
@@ -63,7 +83,7 @@ class StatusDetailPopover extends ConsumerWidget {
               ShadButton.ghost(
                 size: ShadButtonSize.sm,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
-                onPressed: onClose,
+                onPressed: widget.onClose,
                 child: Icon(LucideIcons.x, size: 14, color: tokens.textMuted),
               ),
             ],
@@ -74,15 +94,26 @@ class StatusDetailPopover extends ConsumerWidget {
             label: '信令服务',
             value: local.signalConnected
                 ? (local.selfHosted ? '已连接 (自建)' : '已连接')
-                : '未连接',
+                : (unconfiguredSignal ? '未配置' : '未连接'),
             valueColor: local.signalConnected ? tokens.onlineGreen : tokens.danger,
             trailing: !local.signalConnected
                 ? ShadButton.outline(
                     size: ShadButtonSize.sm,
                     height: 24,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
-                    onPressed: ctrl.reconnectSignal,
-                    child: const Text('重连', style: TextStyle(fontSize: 11)),
+                    onPressed: unconfiguredSignal &&
+                            widget.onOpenNetworkSettings != null
+                        ? () {
+                            widget.onClose();
+                            widget.onOpenNetworkSettings!();
+                          }
+                        : ctrl.reconnectSignal,
+                    child: Text(
+                      unconfiguredSignal && widget.onOpenNetworkSettings != null
+                          ? '配置'
+                          : '重连',
+                      style: const TextStyle(fontSize: 11),
+                    ),
                   )
                 : null,
           ),
@@ -103,8 +134,9 @@ class StatusDetailPopover extends ConsumerWidget {
               icon: LucideIcons.monitorCheck,
               label: '屏幕录制权限',
               value: perms.screenRecording ? '已授权' : '未授权',
-              valueColor:
-                  perms.screenRecording ? tokens.onlineGreen : tokens.warning,
+              valueColor: perms.screenRecording
+                  ? tokens.onlineGreen
+                  : tokens.warning,
               trailing: !perms.screenRecording
                   ? ShadButton.outline(
                       size: ShadButtonSize.sm,
@@ -119,7 +151,9 @@ class StatusDetailPopover extends ConsumerWidget {
               icon: LucideIcons.mousePointerClick,
               label: '辅助功能权限',
               value: perms.accessibility ? '已授权' : '未授权',
-              valueColor: perms.accessibility ? tokens.onlineGreen : tokens.warning,
+              valueColor: perms.accessibility
+                  ? tokens.onlineGreen
+                  : tokens.warning,
               trailing: !perms.accessibility
                   ? ShadButton.outline(
                       size: ShadButtonSize.sm,
@@ -149,7 +183,13 @@ class StatusDetailPopover extends ConsumerWidget {
           const SizedBox(height: 6),
           _CopyFieldRow(
             label: '访问密码',
-            value: local.password.isEmpty ? '—' : local.password,
+            value: local.password.isEmpty
+                ? '—'
+                : (_showPassword ? local.password : '••••••••'),
+            onToggleVisible: local.password.isEmpty
+                ? null
+                : () => setState(() => _showPassword = !_showPassword),
+            visible: _showPassword,
             onCopy: local.password.isEmpty
                 ? null
                 : () {
@@ -157,6 +197,20 @@ class StatusDetailPopover extends ConsumerWidget {
                     ctrl.emitToast('已复制访问密码');
                   },
           ),
+          if (!state.mobileViewer && local.lanPassword.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            _CopyFieldRow(
+              label: '局域网密码',
+              value: _showLanPassword ? local.lanPassword : '••••••••',
+              onToggleVisible: () =>
+                  setState(() => _showLanPassword = !_showLanPassword),
+              visible: _showLanPassword,
+              onCopy: () {
+                Clipboard.setData(ClipboardData(text: local.lanPassword));
+                ctrl.emitToast('已复制局域网直连密码');
+              },
+            ),
+          ],
           if (local.fingerprint.isNotEmpty) ...[
             const SizedBox(height: 6),
             _CopyFieldRow(
@@ -174,10 +228,14 @@ class StatusDetailPopover extends ConsumerWidget {
           ShadButton.outline(
             size: ShadButtonSize.sm,
             onPressed: () {
-              onClose();
-              onOpenTrusted();
+              widget.onClose();
+              widget.onOpenTrusted();
             },
-            leading: Icon(LucideIcons.shieldCheck, size: 14, color: tokens.brandBlue),
+            leading: Icon(
+              LucideIcons.shieldCheck,
+              size: 14,
+              color: tokens.brandBlue,
+            ),
             child: Text(
               '受信任设备 (${state.snapshot.trustedDevices.length})',
               style: const TextStyle(fontSize: 12),
@@ -186,13 +244,6 @@ class StatusDetailPopover extends ConsumerWidget {
         ],
       ),
     );
-  }
-
-  String _formatId(String id) {
-    if (id.length == 9) {
-      return '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}';
-    }
-    return id;
   }
 }
 
@@ -248,11 +299,15 @@ class _CopyFieldRow extends StatelessWidget {
     required this.label,
     required this.value,
     required this.onCopy,
+    this.onToggleVisible,
+    this.visible = false,
   });
 
   final String label;
   final String value;
   final VoidCallback? onCopy;
+  final VoidCallback? onToggleVisible;
+  final bool visible;
 
   @override
   Widget build(BuildContext context) {
@@ -278,6 +333,18 @@ class _CopyFieldRow extends StatelessWidget {
             ),
           ),
         ),
+        if (onToggleVisible != null)
+          ShadButton.ghost(
+            size: ShadButtonSize.sm,
+            height: 24,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            onPressed: onToggleVisible,
+            child: Icon(
+              visible ? LucideIcons.eye : LucideIcons.eyeOff,
+              size: 13,
+              color: tokens.textMuted,
+            ),
+          ),
         if (onCopy != null)
           ShadButton.ghost(
             size: ShadButtonSize.sm,

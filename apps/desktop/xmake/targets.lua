@@ -1970,6 +1970,9 @@ function setup_targets()
         set_default(false)
         set_languages("c++20")
         add_defines("FARLINK_CORE_EXPORTS=1", "FMT_CONSTEVAL=", "ASIO_STANDALONE")
+        if is_config("CROSSDESK_PORTABLE", true) then
+            add_defines("CROSSDESK_PORTABLE=1")
+        end
         add_packages("libyuv", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
         if not is_os("macosx") then
             add_packages("cpp-httplib")

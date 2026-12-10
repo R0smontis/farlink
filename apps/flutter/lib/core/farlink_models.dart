@@ -25,6 +25,8 @@ class LocalDeviceState {
   const LocalDeviceState({
     this.deviceId = '',
     this.password = '',
+    this.passwordChangePending = false,
+    this.passwordChangeError = '',
     this.platform = 'unknown',
     this.version = '1.8.0-beta.8',
     this.signalConnected = false,
@@ -52,6 +54,7 @@ class LocalDeviceState {
     this.lanAddress = '',
     this.lanPort = 52888,
     this.lanPassword = '',
+    this.lanPasswordPending = false,
     this.shareLanWakeMac,
     this.foregroundShortcuts,
     this.fingerprint = '',
@@ -63,6 +66,8 @@ class LocalDeviceState {
 
   final String deviceId;
   final String password;
+  final bool passwordChangePending;
+  final String passwordChangeError;
   final String platform;
   final String version;
   final bool signalConnected;
@@ -96,6 +101,7 @@ class LocalDeviceState {
   final String lanAddress;
   final int lanPort;
   final String lanPassword;
+  final bool lanPasswordPending;
   // Null is an unsupported or older native core, not a disabled preference.
   final bool? shareLanWakeMac;
   final ForegroundShortcuts? foregroundShortcuts;
@@ -108,6 +114,8 @@ class LocalDeviceState {
     return LocalDeviceState(
       deviceId: j['device_id'] as String? ?? '',
       password: j['password'] as String? ?? '',
+      passwordChangePending: j['password_change_pending'] as bool? ?? false,
+      passwordChangeError: j['password_change_error'] as String? ?? '',
       platform: j['platform'] as String? ?? 'unknown',
       version: j['version'] as String? ?? '1.8.0-beta.8',
       signalConnected: j['signal_connected'] as bool? ?? false,
@@ -159,6 +167,7 @@ class LocalDeviceState {
       lanAddress: j['lan_address'] as String? ?? '',
       lanPort: (j['lan_port'] as num?)?.toInt() ?? 52888,
       lanPassword: j['lan_password'] as String? ?? '',
+      lanPasswordPending: j['lan_password_pending'] as bool? ?? false,
       foregroundShortcuts: ForegroundShortcuts.fromCore(j['foreground_shortcuts']),
       shareLanWakeMac: switch (j['share_lan_wake_mac']) {
         final bool value => value,

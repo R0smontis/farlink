@@ -227,12 +227,17 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             fit: StackFit.expand,
             children: [
               if (hasThumb)
-                Opacity(
-                  opacity: _hovered ? 0.58 : 0.72,
-                  child: Image.file(
-                    thumbFile,
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                AnimatedScale(
+                  scale: _hovered ? 1.015 : 1.0,
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  child: Opacity(
+                    opacity: _hovered ? 0.58 : 0.72,
+                    child: Image.file(
+                      thumbFile,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               // Subtle bottom gradient vignette for crisp white CTA legibility
@@ -297,15 +302,21 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Container(
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        curve: Curves.easeOutCubic,
                         width: 52,
                         height: 52,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           color: _hovered
-                              ? const Color(0x38FFFFFF)
-                              : const Color(0x22FFFFFF),
-                          border: Border.all(color: const Color(0x44FFFFFF)),
+                              ? const Color(0x42FFFFFF)
+                              : const Color(0x28FFFFFF),
+                          border: Border.all(
+                            color: _hovered
+                                ? const Color(0x66FFFFFF)
+                                : const Color(0x44FFFFFF),
+                          ),
                         ),
                         child: const Icon(
                           LucideIcons.power,
@@ -363,7 +374,8 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: widget.enabled ? widget.onTap : null,
-        child: Container(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
           height: double.infinity,
           color: _hovered && widget.enabled
               ? tokens.sidebarHoverBg.withValues(alpha: 0.65)
