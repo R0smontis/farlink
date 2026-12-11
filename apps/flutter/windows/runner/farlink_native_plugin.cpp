@@ -24,6 +24,10 @@
 #include "farlink_native_pixel_frame.h"
 #include "resource.h"
 
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
 namespace {
 constexpr char kNativeChannel[] = "cn.farlink.app/native";
 constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
@@ -288,7 +292,8 @@ void ApplyWindowOpacityAndTopmost(HWND hwnd, bool enabled, double opacity,
     SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
   } else if ((ex_style & WS_EX_LAYERED) != 0) {
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_LAYERED);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                      ex_style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
   }
 
   const HWND z_order = enabled ? HWND_TOPMOST : HWND_NOTOPMOST;
@@ -503,7 +508,7 @@ class FarlinkNativePlugin::SessionWindow final {
       fullscreen_ = true;
       SetWindowLongPtrW(
           hwnd_, GWL_STYLE,
-          pre_fullscreen_style_ & ~(WS_CAPTION | WS_THICKFRAME));
+          pre_fullscreen_style_ & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME));
       SetWindowPos(hwnd_, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                    mi.rcMonitor.right - mi.rcMonitor.left,
                    mi.rcMonitor.bottom - mi.rcMonitor.top,
@@ -896,9 +901,9 @@ void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
 
   if (save_restore_frame && !session_window_ &&
       !saved_pre_session_rect_.has_value()) {
-    RECT cur{};
-    if (GetWindowRect(hwnd, &cur)) {
-      saved_pre_session_rect_ = cur;
+    RECT initial_rect{};
+    if (GetWindowRect(hwnd, &initial_rect)) {
+      saved_pre_session_rect_ = initial_rect;
     }
   }
 

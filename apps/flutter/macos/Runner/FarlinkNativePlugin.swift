@@ -193,10 +193,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     return instance
   }
 
-  static func closeActiveSessionWindowIfNeeded() {
-    sharedForCallback?.closeSessionWindow()
-  }
-
   func attachMainViewController(_ controller: FlutterViewController) {
     mainViewController = controller
     view = controller.view
@@ -209,7 +205,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   func notifyMainWindowFocused() {
-    guard let controller = mainViewController, controller.attached else { return }
+    guard let controller = mainViewController, controller.attached() else { return }
     notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
   }
 
@@ -419,15 +415,24 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func installMainWindowObservers() {
-    guard let win = window else { return }
     let center = NotificationCenter.default
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSApplication.willTerminateNotification,
+        object: NSApplication.shared,
+        queue: .main
+      ) { [weak self] _ in
+        self?.closeSessionWindow()
+      }
+    )
+    guard let win = window else { return }
     mainWindowObservers.append(
       center.addObserver(
         forName: NSWindow.didBecomeKeyNotification,
         object: win,
         queue: .main
       ) { [weak self] _ in
-        guard let self, let controller = self.mainViewController, controller.attached else { return }
+        guard let self, let controller = self.mainViewController, controller.attached() else { return }
         self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
       }
     )
@@ -437,7 +442,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         object: win,
         queue: .main
       ) { [weak self] _ in
-        guard let self, let controller = self.mainViewController, controller.attached else { return }
+        guard let self, let controller = self.mainViewController, controller.attached() else { return }
         self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: false)
       }
     )
@@ -460,7 +465,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       }
       existingWin.makeKeyAndOrderFront(nil)
       NSApp.activate(ignoringOtherApps: true)
-      if existingVc.attached {
+      if existingVc.attached() {
         notifyEngineWindowKey(viewIdentifier: existingVc.viewIdentifier, becameKey: true)
         channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
       }
@@ -475,7 +480,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     // Single-view engines bind the main controller to implicit view 0 and abort
     // inside -[FlutterEngine addViewController:] if a second controller is attached.
     if let mainVc = mainViewController ?? (window?.contentViewController as? FlutterViewController),
-       mainVc.attached, mainVc.viewIdentifier == 0 {
+       mainVc.attached(), mainVc.viewIdentifier == 0 {
       return nil
     }
 
@@ -523,7 +528,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         queue: .main
       ) { [weak self, weak vc] _ in
         guard let self else { return }
-        if let vc, vc.attached {
+        if let vc, vc.attached() {
           self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
         }
         self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
@@ -534,7 +539,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         queue: .main
       ) { [weak self, weak vc] _ in
         guard let self else { return }
-        if let vc, vc.attached {
+        if let vc, vc.attached() {
           self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
         }
         self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": false])
@@ -543,7 +548,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    if vc.attached {
+    if vc.attached() {
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }
     return vc.viewIdentifier
@@ -561,7 +566,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     closingSessionProgrammatically = true
     win.delegate = nil
     win.contentViewController = nil
-    if let vc, vc.attached, let engine = self.engine ?? vc.engine {
+    if let vc, vc.attached() {
+      let engine = self.engine ?? vc.engine
       let removeSel = NSSelectorFromString("removeViewController:")
       if engine.responds(to: removeSel) {
         engine.perform(removeSel, with: vc)
@@ -575,7 +581,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     savedMinSize = nil
     closingSessionProgrammatically = false
     if let mainWin = window, mainWin.isKeyWindow,
-       let controller = mainViewController, controller.attached {
+       let controller = mainViewController, controller.attached() {
       notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
     }
   }
@@ -587,7 +593,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    if let vc = sessionViewController, vc.attached {
+    if let vc = sessionViewController, vc.attached() {
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }
   }
