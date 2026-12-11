@@ -13,15 +13,19 @@ class PermissionGuideBar extends StatelessWidget {
     required this.permissions,
     required this.onOpenScreenRecording,
     required this.onOpenAccessibility,
+    this.onDismiss,
   });
 
   final PermissionState permissions;
   final VoidCallback onOpenScreenRecording;
   final VoidCallback onOpenAccessibility;
+  final VoidCallback? onDismiss;
 
   @override
   Widget build(BuildContext context) {
-    if (!permissions.requiresGuide) return const SizedBox.shrink();
+    if (!permissions.requiresGuide || permissions.allGranted) {
+      return const SizedBox.shrink();
+    }
     final tokens = FarlinkTokens.of(context);
     final compact = MediaQuery.sizeOf(context).width < 720;
 
@@ -75,6 +79,17 @@ class PermissionGuideBar extends StatelessWidget {
                     child: const Text('授予辅助功能', style: TextStyle(fontSize: 11)),
                   ),
                 ),
+              if (onDismiss != null) ...[
+                const SizedBox(width: 4),
+                ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  width: 24,
+                  height: 24,
+                  padding: EdgeInsets.zero,
+                  onPressed: onDismiss,
+                  child: Icon(LucideIcons.x, size: 13.5, color: tokens.textMuted),
+                ),
+              ],
             ],
           ),
         ),

@@ -106,6 +106,30 @@ fs::path Destination(const fs::path& root, const std::string& relative,
   }
   return result;
 }
+Json CreateFolder(const std::string& path, const std::string& name) {
+  if (name.empty() || name == "." || name == ".." || name.size() > 255 ||
+      name.find('/') != std::string::npos ||
+      name.find('\\') != std::string::npos ||
+      name.find('\0') != std::string::npos) {
+    return Failure("invalid_name");
+  }
+  try {
+    const auto root = path.empty() ? Home() : ExistingDirectory(path);
+    const auto target = root / PathFromUtf8(name);
+    std::error_code ec;
+    if (fs::exists(fs::symlink_status(target, ec))) {
+      return Failure("already_exists");
+    }
+    ec.clear();
+    if (!fs::create_directory(target, ec) || ec) {
+      return Failure("directory_not_writable");
+    }
+    return {{"ok", true}, {"op", "mkdir"}, {"path", Utf8(target)},
+            {"parent", Utf8(root)}, {"name", name}};
+  } catch (const std::exception& error) {
+    return Failure(error.what());
+  }
+}
 }
 
 FileBrowser::FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel,
@@ -253,6 +277,22 @@ void FileBrowser::CancelList(const std::string& peer, uint32_t id) {
   }
   if (const auto events = events_.find(peer); events != events_.end())
     std::erase_if(events->second, [id](const auto& event) { return event.id == id; });
+}
+uint32_t FileBrowser::MakeDirectory(const std::string& peer, const std::string& path,
+                                    const std::string& name, bool local) {
+  const auto id = next_id_++;
+  Post(peer, [this, peer, path, name, local, id] {
+    if (local) {
+      Publish(peer, id, CreateFolder(path, name));
+      return;
+    }
+    Request(peer, {{"op", "mkdir"}, {"path", path}, {"name", name}},
+            [this, peer, id](Json result) {
+              if (!result.contains("op")) result["op"] = "mkdir";
+              Publish(peer, id, std::move(result));
+            });
+  });
+  return id;
 }
 void FileBrowser::FinishList(const std::shared_ptr<Listing>& listing, Json result) {
   std::lock_guard lock(mutex_);
@@ -466,6 +506,7 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
   try {
     const auto op = Text(message, "op");
     if (op == "list") result = DirectoryPage(peer, message);
+    else if (op == "mkdir") result = CreateFolder(Text(message, "path"), Text(message, "name"));
     else if (op == "list_cancel") {
       const auto [token, _] = ParseCursor(Text(message, "cursor"));
       directory_snapshots_.erase({peer, token});

@@ -23,10 +23,12 @@ class AllDevicesPage extends ConsumerStatefulWidget {
     super.key,
     required this.onShowDeviceInfo,
     required this.onOpenDevice,
+    this.onEditPreferences,
   });
 
   final void Function(DeviceEntry device, bool isLocal) onShowDeviceInfo;
   final void Function(DeviceEntry device) onOpenDevice;
+  final void Function(DeviceEntry device)? onEditPreferences;
 
   @override
   ConsumerState<AllDevicesPage> createState() => _AllDevicesPageState();
@@ -177,6 +179,9 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
             device: device,
             isLocal: isLocal,
             onInfo: () => widget.onShowDeviceInfo(device, isLocal),
+            onEditPreferences: isLocal || widget.onEditPreferences == null
+                ? null
+                : () => widget.onEditPreferences!(device),
             onOpen: isLocal ? null : () => widget.onOpenDevice(device),
           ),
         );
@@ -319,12 +324,14 @@ class AllDevicesCardRow extends StatefulWidget {
     required this.isLocal,
     required this.onInfo,
     required this.onOpen,
+    this.onEditPreferences,
   });
 
   final DeviceEntry device;
   final bool isLocal;
   final VoidCallback onInfo;
   final VoidCallback? onOpen;
+  final VoidCallback? onEditPreferences;
 
   @override
   State<AllDevicesCardRow> createState() => _AllDevicesCardRowState();
@@ -359,7 +366,10 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
               PlatformRoundedTile(
                 platform: d.platform,
                 size: 36,
-                active: true,
+                active: widget.isLocal ||
+                    d.online ||
+                    d.connected ||
+                    (d.lan && !d.presenceKnown),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -400,6 +410,22 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                   ],
                 ),
               ),
+              if (widget.onEditPreferences != null)
+                GestureDetector(
+                  onTap: widget.onEditPreferences,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: Icon(
+                        LucideIcons.slidersHorizontal,
+                        size: 15.5,
+                        color: tokens.textMuted,
+                        semanticLabel: '偏好设置',
+                      ),
+                    ),
+                  ),
+                ),
               GestureDetector(
                 onTap: widget.onInfo,
                 child: MouseRegion(

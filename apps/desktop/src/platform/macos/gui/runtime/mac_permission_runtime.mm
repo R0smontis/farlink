@@ -70,7 +70,13 @@ bool GuiRuntime::CheckAccessibilityPermission() {
 
 void GuiRuntime::OpenAccessibilityPreferences() {
   if (mac_permission_migration_task_.valid()) return;
+  if (CheckAccessibilityPermission()) {
+    mac_accessibility_permission_granted_ = true;
+    mac_permission_dialog_requested_ = false;
+    return;
+  }
   if (!mac_accessibility_permission_requested_) {
+    mac_accessibility_permission_requested_ = true;
     NSDictionary *options = @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES};
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
   } else {
@@ -80,8 +86,14 @@ void GuiRuntime::OpenAccessibilityPreferences() {
 
 void GuiRuntime::OpenScreenRecordingPreferences() {
   if (mac_permission_migration_task_.valid()) return;
+  if (CheckScreenRecordingPermission()) {
+    mac_screen_recording_permission_granted_ = true;
+    mac_permission_dialog_requested_ = false;
+    return;
+  }
   if (@available(macOS 10.15, *)) {
     if (!mac_screen_recording_permission_requested_) {
+      mac_screen_recording_permission_requested_ = true;
       CGRequestScreenCaptureAccess();
     } else {
       OpenPrivacyPreferences("Privacy_ScreenCapture");

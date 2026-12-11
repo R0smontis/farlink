@@ -201,11 +201,11 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   ) {
     final online = [
       for (final d in devices)
-        if (d.online || d.lan || d.connected) d,
+        if (d.online || d.connected || (d.lan && !d.presenceKnown)) d,
     ];
     final offline = [
       for (final d in devices)
-        if (!(d.online || d.lan || d.connected)) d,
+        if (!(d.online || d.connected || (d.lan && !d.presenceKnown))) d,
     ];
 
     return Column(
@@ -812,7 +812,14 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     size: 13,
                     color: tokens.textSecondary,
                   ),
-                  child: Text('复制本机设备 ID (${_formatId(local.deviceId)})'),
+                  child: Flexible(
+                    child: Text(
+                      '复制本机设备 ID (${_formatId(local.deviceId)})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
                 ),
               ],
             ],
@@ -1203,7 +1210,10 @@ class _MobileDeviceDetailView extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final isOnline = device.online || device.lan || device.connected;
+    final isOnline =
+        device.online ||
+        device.connected ||
+        (device.lan && !device.presenceKnown);
     final thumbFile = device.thumbnailPath.isNotEmpty
         ? File(device.thumbnailPath)
         : null;

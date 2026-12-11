@@ -158,14 +158,17 @@ void main() {
       final menuElement = tester.element(_button(compactMenu));
       expect(_semantic('安全状态').hitTestable(), findsOneWidget);
       await tester.tap(_namedIcon('显示屏 1'));
-      await tester.tap(_namedIcon('网络状态：直连'));
       await tester.tap(_namedIcon('观看模式'));
+      await tester.tap(_namedIcon('网络状态：直连'));
+      await tester.pumpAndSettle();
       expect(session.displayRequests.single, {
         'op': 'select_display_source', 'display_binding': 1, 'display_revision': 1,
         'display_id': 3, 'display_key': 'native-second',
       });
-      expect(session.networkRequests, 1);
       expect(session.watchRequests, [true]);
+      expect(find.text('网络延时'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
       await tester.tap(compactMenu);
       await tester.pumpAndSettle();
       expect(find.text('窗口'), findsOneWidget);

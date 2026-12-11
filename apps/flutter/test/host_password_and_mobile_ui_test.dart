@@ -12,11 +12,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 class _HostPasswordTestController extends FarlinkController {
   _HostPasswordTestController(
     FarlinkAppState initial, {
-    String? mobilePlatformForTesting,
-  }) : super(
-         autoStartCore: false,
-         mobilePlatformForTesting: mobilePlatformForTesting,
-       ) {
+    super.mobilePlatformForTesting,
+  }) : super(autoStartCore: false) {
     state = initial;
   }
 

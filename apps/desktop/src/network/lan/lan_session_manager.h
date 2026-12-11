@@ -29,6 +29,7 @@ struct Session {
   enum Phase {
     Connecting,
     AwaitAuth,
+    AwaitTrustProof,
     Authenticating,
     Preparing,
     AwaitAuthResult,
@@ -52,7 +53,7 @@ struct Session {
   std::chrono::steady_clock::time_point physical_deadline;
   std::string saved_error;
   bool auth_started = false;
-  std::string key, session_id, local_id, remote_id, auth_request;
+  std::string key, session_id, local_id, remote_id, auth_request, trust_nonce;
   std::string password, error;
   bool incoming = false;
   uint64_t epoch = 0, receive_seq = 0, send_seq = 0;
@@ -87,6 +88,9 @@ class SessionManager {
     std::function<std::function<Prepared()>(const SessionPtr&)> prepare;
     std::function<void(const SessionPtr&)> attached, connected, closed;
     std::function<void(const std::string&)> error;
+    std::function<nlohmann::json(const std::string& nonce)> prove_trust;
+    std::function<bool(const nlohmann::json& proof, const std::string& nonce)>
+        verify_trust;
   };
   SessionManager(std::filesystem::path directory, Hooks hooks);
   // Outgoing-only. The caller owns the registered peer and closes it after

@@ -11,31 +11,10 @@ import '../../core/farlink_controller.dart';
 import '../../core/session_media.dart';
 import '../../theme/farlink_theme.dart';
 
-/// 会话内网络状态浮层 (`05-界面结构.md` §13.11 & `02-artifacts/07-netinfo-fields.txt`).
-class SessionNetworkPanel extends ConsumerStatefulWidget {
-  const SessionNetworkPanel({
-    super.key,
-    required this.viewport,
-    required this.visible,
-    this.duration,
-    this.onCopyAll,
-    this.onClose,
-  });
-
-  final Size viewport;
-  final bool visible;
-  final ValueListenable<Duration>? duration;
-  final VoidCallback? onCopyAll;
-  final VoidCallback? onClose;
-
-  @override
-  ConsumerState<SessionNetworkPanel> createState() =>
-      _SessionNetworkPanelState();
-}
-
 typedef _NetworkReadout = ({
   String remoteId,
   String traversal,
+  String connectionMode,
   String lanAddress,
   String platform,
   int width,
@@ -73,6 +52,7 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
   return (
     remoteId: session.remoteId,
     traversal: session.traversal,
+    connectionMode: session.connectionMode,
     lanAddress: session.lanAddress,
     platform: session.platform,
     width: session.width,
@@ -104,24 +84,70 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
   );
 }
 
-enum _NetworkGroup {
-  latency('网络延时（当前 / 平均 / 最高）'),
-  fluency('流畅度（帧率 / 丢包率 / 带宽）'),
-  codec('编解码（画质 / 编码 / 采集）'),
-  connection('连接标识（IP / 系统 / 版本 / 通道）');
+String _formatDuration(Duration? d) {
+  if (d == null) return '—';
+  final s = d.inSeconds;
+  return [
+    s ~/ 3600,
+    s ~/ 60 % 60,
+    s % 60,
+  ].map((n) => n.toString().padLeft(2, '0')).join(':');
+}
 
-  const _NetworkGroup(this.label);
-  final String label;
+String _channelLabel(_NetworkReadout s) => sessionRouteLabel(
+  traversal: s.traversal,
+  lan: s.lanAddress.isNotEmpty,
+  encrypted: s.audioDataEncrypted ?? s.encrypted,
+);
+
+String _qualityLabel(_NetworkReadout s) {
+  if (s.customBitrateEnabled && s.bitrateCapBps > 0) {
+    return '自定义 ${(s.bitrateCapBps / 1000000).round()}M';
+  }
+  return switch (s.qualityPreset) {
+    0 => '原画',
+    1 => '超清',
+    2 => '高清',
+    3 => '标清',
+    4 => '省流',
+    _ => '自动',
+  };
+}
+
+String _formatRtt(double? v) {
+  if (v == null) return '—';
+  return v == v.roundToDouble()
+      ? '${v.toStringAsFixed(0)} ms'
+      : '${v.toStringAsFixed(1)} ms';
+}
+
+/// 顶栏网络图标点击弹出的详细信息菜单，锚定于网络图标正下方。
+class SessionNetworkPanel extends ConsumerStatefulWidget {
+  const SessionNetworkPanel({
+    super.key,
+    required this.viewport,
+    required this.visible,
+    this.anchor,
+    this.duration,
+    this.onCopyAll,
+    this.onClose,
+  });
+
+  final Size viewport;
+  final bool visible;
+  final Rect? anchor;
+  final ValueListenable<Duration>? duration;
+  final VoidCallback? onCopyAll;
+  final VoidCallback? onClose;
+
+  @override
+  ConsumerState<SessionNetworkPanel> createState() =>
+      _SessionNetworkPanelState();
 }
 
 class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
-  final Set<_NetworkGroup> groups = _NetworkGroup.values.toSet();
-  Offset? position;
-  double width = 340;
-  double height = 548;
+  final _focusNode = FocusNode();
   double fontSize = 11.5;
-  bool showLabels = true;
-  bool editing = false;
 
   String? _lastRemoteId;
   double _rttSum = 0;
@@ -136,6 +162,25 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       _lastRemoteId = initial.remoteId;
       _recordRtt(initial.rttMs);
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.visible) _focusNode.requestFocus();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant SessionNetworkPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible && !oldWidget.visible) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusNode.requestFocus();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
   }
 
   void _recordRtt(double? rtt) {
@@ -146,35 +191,6 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
   }
 
   double? get _avgRtt => _rttCount > 0 ? _rttSum / _rttCount : null;
-
-  String _formatDuration(Duration? d) {
-    if (d == null) return '—';
-    final s = d.inSeconds;
-    return [
-      s ~/ 3600,
-      s ~/ 60 % 60,
-      s % 60,
-    ].map((n) => n.toString().padLeft(2, '0')).join(':');
-  }
-
-  String _channelLabel(_NetworkReadout s) => sessionRouteLabel(
-    traversal: s.traversal, lan: s.lanAddress.isNotEmpty,
-    encrypted: s.audioDataEncrypted ?? s.encrypted,
-  );
-
-  String _qualityLabel(_NetworkReadout s) {
-    if (s.customBitrateEnabled && s.bitrateCapBps > 0) {
-      return '自定义 ${(s.bitrateCapBps / 1000000).round()}M';
-    }
-    return switch (s.qualityPreset) {
-      0 => '原画',
-      1 => '超清',
-      2 => '高清',
-      3 => '标清',
-      4 => '省流',
-      _ => '自动',
-    };
-  }
 
   void _copyDefault(_NetworkReadout s) {
     final durText = _formatDuration(widget.duration?.value);
@@ -196,71 +212,6 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       '帧率: ${s.fps > 0 ? '${s.fps} fps' : '未知'} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${s.videoBitrateBps != null ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps' : '未知'}',
     ].join('\n');
     Clipboard.setData(ClipboardData(text: lines));
-  }
-
-  Future<void> _configureFields() async {
-    await showShadDialog<void>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, dialogState) {
-          void change(VoidCallback action) {
-            setState(action);
-            dialogState(() {});
-          }
-
-          return ShadDialog(
-            title: const Text('网络状态显示设置'),
-            actions: [
-              ShadButton.outline(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('完成'),
-              ),
-            ],
-            child: SizedBox(
-              width: 310,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final group in _NetworkGroup.values)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: ShadCheckbox(
-                        value: groups.contains(group),
-                        onChanged: (value) => change(() {
-                          if (value) {
-                            groups.add(group);
-                          } else if (groups.length > 1) {
-                            groups.remove(group);
-                          }
-                        }),
-                        label: Text(group.label),
-                      ),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: ShadCheckbox(
-                      value: showLabels,
-                      onChanged: (value) => change(() => showLabels = value),
-                      label: const Text('显示字段名'),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text('字号 ${fontSize.toStringAsFixed(1)}'),
-                  ShadSlider(
-                    initialValue: fontSize,
-                    min: 10,
-                    max: 16,
-                    divisions: 12,
-                    onChanged: (value) => change(() => fontSize = value),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
   }
 
   @override
@@ -299,15 +250,20 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
 
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final maxW = widget.viewport.width - 16;
-    final maxH = widget.viewport.height - 16;
-    final w = width.clamp(math.min(240.0, maxW), maxW);
-    final h = height.clamp(math.min(160.0, maxH), maxH);
-    final offset = position ?? const Offset(14, 52);
-    final at = Offset(
-      offset.dx.clamp(8.0, math.max(8.0, widget.viewport.width - w - 8)),
-      offset.dy.clamp(8.0, math.max(8.0, widget.viewport.height - h - 8)),
-    );
+    const margin = 8.0;
+    final maxW = math.max(220.0, widget.viewport.width - margin * 2);
+    final maxH = math.max(180.0, widget.viewport.height - margin * 2);
+    final w = 340.0.clamp(math.min(240.0, maxW), maxW).toDouble();
+    final h = 520.0.clamp(math.min(180.0, maxH), maxH).toDouble();
+    final anchor = widget.anchor;
+    final desiredLeft = anchor != null ? anchor.center.dx - w / 2 : 14.0;
+    final desiredTop = anchor != null ? anchor.bottom + 6 : 52.0;
+    final left = desiredLeft
+        .clamp(margin, math.max(margin, widget.viewport.width - w - margin))
+        .toDouble();
+    final top = desiredTop
+        .clamp(margin, math.max(margin, widget.viewport.height - h - margin))
+        .toDouble();
 
     final channelLabel = _channelLabel(s);
     final rtt = s.rttMs;
@@ -320,105 +276,27 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       return tokens.danger;
     }
 
-    String formatRtt(double? v) {
-      if (v == null) return '—';
-      return v == v.roundToDouble()
-          ? '${v.toStringAsFixed(0)} ms'
-          : '${v.toStringAsFixed(1)} ms';
-    }
-
-    final header = Row(
-      children: [
-        Text(
-          '网络状态',
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.w600,
-            color: tokens.textPrimary,
-          ),
-        ),
-        const SizedBox(width: 6),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: tokens.keycapBg,
-            borderRadius: BorderRadius.circular(5),
-          ),
-          child: Text(
-            channelLabel,
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w500,
-              color: tokens.keycapText,
-            ),
-          ),
-        ),
-        const Spacer(),
-        if (editing)
-          ShadButton.ghost(
-            width: 24,
-            height: 24,
-            padding: EdgeInsets.zero,
-            onPressed: _configureFields,
-            child: Semantics(
-              label: '选择字段与字号',
-              child: Icon(
-                LucideIcons.slidersHorizontal,
-                size: 13.5,
-                color: tokens.textSecondary,
-              ),
-            ),
-          ),
-        ShadButton.ghost(
-          width: 24,
-          height: 24,
-          padding: EdgeInsets.zero,
-          onPressed: () => setState(() => editing = !editing),
-          child: Semantics(
-            label: editing ? '锁定位置' : '编辑位置',
-            child: Icon(
-              editing ? LucideIcons.lockOpen : LucideIcons.lock,
-              size: 13.5,
-              color: editing ? tokens.keycapText : tokens.textSecondary,
-            ),
-          ),
-        ),
-        if (widget.onClose != null)
-          ShadButton.ghost(
-            width: 24,
-            height: 24,
-            padding: EdgeInsets.zero,
-            onPressed: widget.onClose,
-            child: Icon(LucideIcons.x, size: 13.5, color: tokens.textSecondary),
-          ),
-      ],
-    );
-
     Widget metricRow(String label, String value, {Color? valueColor}) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(
           children: [
-            if (showLabels)
-              ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 72, maxWidth: 96),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: fontSize,
-                    color: tokens.textMuted,
-                  ),
-                ),
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 72, maxWidth: 96),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: fontSize, color: tokens.textMuted),
               ),
-            if (showLabels) const SizedBox(width: 8),
+            ),
+            const SizedBox(width: 8),
             Expanded(
               child: Text(
                 value,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                textAlign: showLabels ? TextAlign.end : TextAlign.start,
+                textAlign: TextAlign.end,
                 style: TextStyle(
                   fontSize: fontSize,
                   fontWeight: FontWeight.w500,
@@ -456,11 +334,12 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
     final remoteIp =
         s.remoteIp ?? (s.lanAddress.isNotEmpty ? s.lanAddress : '未知');
 
-    return Positioned(
-      left: at.dx,
-      top: at.dy,
-      width: w.toDouble(),
-      height: h.toDouble(),
+    final card = Positioned(
+      key: const ValueKey('session-network-popover-card'),
+      left: left,
+      top: top,
+      width: w,
+      height: h,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
         child: BackdropFilter(
@@ -484,234 +363,682 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                 ),
               ],
             ),
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (editing)
-                          GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onPanUpdate: (event) =>
-                                setState(() => position = at + event.delta),
-                            child: MouseRegion(
-                              cursor: SystemMouseCursors.grab,
-                              child: header,
-                            ),
-                          )
-                        else
-                          header,
-                        const SizedBox(height: 6),
-                        Expanded(
-                          child: SingleChildScrollView(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                if (groups.contains(_NetworkGroup.latency)) ...[
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 8,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? const Color(0x14FFFFFF)
-                                          : const Color(0x99FFFFFF),
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(
-                                        color: isDark
-                                            ? const Color(0x1CFFFFFF)
-                                            : tokens.border,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Text(
-                                              '网络延时',
-                                              style: TextStyle(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w600,
-                                                color: tokens.textSecondary,
-                                              ),
-                                            ),
-                                            const Spacer(),
-                                            Text(
-                                              '帧延时 ${s.frameLatencyMs != null ? '${s.frameLatencyMs!.toStringAsFixed(1)} ms' : '—'}',
-                                              style: TextStyle(
-                                                fontSize: 10.5,
-                                                color: tokens.textMuted,
-                                                fontFeatures: const [
-                                                  FontFeature.tabularFigures(),
-                                                ],
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Row(
-                                          children: [
-                                            Expanded(
-                                              child: _RttStatCell(
-                                                label: '当前',
-                                                value: formatRtt(rtt),
-                                                color: rttColor(rtt),
-                                              ),
-                                            ),
-                                            Expanded(
-                                              child: _RttStatCell(
-                                                label: '平均延时',
-                                                value: formatRtt(avgRtt),
-                                                color: rttColor(avgRtt),
-                                              ),
-                                            ),
-                                            Expanded(
-                                              child: _RttStatCell(
-                                                label: '最高延时',
-                                                value: formatRtt(maxRtt),
-                                                color: rttColor(maxRtt),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                                if (groups.contains(_NetworkGroup.fluency)) ...[
-                                  divider(),
-                                  metricRow(
-                                    '帧率',
-                                    s.fps > 0 ? '${s.fps} fps' : '—',
-                                  ),
-                                  metricRow(
-                                    '丢包率',
-                                    s.videoLoss != null
-                                        ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%'
-                                        : '0.0%',
-                                  ),
-                                  metricRow(
-                                    '带宽占用',
-                                    s.videoBitrateBps != null
-                                        ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
-                                        : '—',
-                                  ),
-                                ],
-                                if (groups.contains(_NetworkGroup.codec)) ...[
-                                  divider(),
-                                  metricRow(
-                                    '画质',
-                                    '$resolutionStr · ${_qualityLabel(s)}',
-                                  ),
-                                  metricRow('输出格式', s.videoFormat),
-                                  metricRow(
-                                    '编解码器',
-                                    '$codecStr ($encKind / $decKind)',
-                                  ),
-                                  metricRow(
-                                    '采集方式',
-                                    s.captureMethod ?? '未知',
-                                  ),
-                                ],
-                                if (groups
-                                    .contains(_NetworkGroup.connection)) ...[
-                                  divider(),
-                                  metricRow(
-                                    '防窥屏',
-                                    !s.privacyAvailable
-                                        ? '—'
-                                        : s.privacyActive
-                                        ? '开启'
-                                        : '关闭',
-                                  ),
-                                  metricRow('实际路由', channelLabel),
-                                  metricRow('传输加密', sessionEncryptionLabel(s.encrypted, s.audioDataEncrypted)),
-                                  if (s.turnDetail case final detail?)
-                                    metricRow('单次中转', detail),
-                                  if (widget.duration != null)
-                                    ValueListenableBuilder<Duration>(
-                                      valueListenable: widget.duration!,
-                                      builder: (_, dur, _) => metricRow(
-                                        '连接时间',
-                                        _formatDuration(dur),
-                                      ),
-                                    )
-                                  else
-                                    metricRow('连接时间', '—'),
-                                  metricRow('控制端 IP', clientIp),
-                                  metricRow('被控端 IP', remoteIp),
-                                  metricRow('控制端系统', s.localPlatform),
-                                  metricRow('客户端系统', s.platform),
-                                  metricRow('控制端版本', s.localVersion),
-                                  metricRow(
-                                    '客户端版本',
-                                    s.remoteVersion ?? '未知',
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '网络状态',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: tokens.textPrimary,
                         ),
-                        const SizedBox(height: 6),
-                        ShadButton.outline(
-                          size: ShadButtonSize.sm,
-                          height: 28,
-                          onPressed: widget.onCopyAll ?? () => _copyDefault(s),
-                          leading: Icon(
-                            LucideIcons.copy,
-                            size: 12.5,
-                            color: tokens.textPrimary,
-                          ),
-                          child: const Text(
-                            '复制全部信息',
-                            style: TextStyle(fontSize: 11.5),
-                          ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (editing)
-                  Positioned(
-                    right: 2,
-                    bottom: 2,
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.resizeDownRight,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onPanUpdate: (event) => setState(() {
-                          width = (w + event.delta.dx).clamp(
-                            math.min(240.0, maxW),
-                            maxW,
-                          );
-                          height = (h + event.delta.dy).clamp(
-                            math.min(160.0, maxH),
-                            maxH,
-                          );
-                        }),
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: Icon(
-                            LucideIcons.grip,
-                            size: 12,
-                            color: tokens.textMuted,
+                        decoration: BoxDecoration(
+                          color: tokens.keycapBg,
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          channelLabel,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w500,
+                            color: tokens.keycapText,
                           ),
                         ),
                       ),
+                      const Spacer(),
+                      if (widget.onClose != null)
+                        ShadButton.ghost(
+                          width: 24,
+                          height: 24,
+                          padding: EdgeInsets.zero,
+                          onPressed: widget.onClose,
+                          child: Icon(
+                            LucideIcons.x,
+                            size: 13.5,
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isDark
+                                  ? const Color(0x14FFFFFF)
+                                  : const Color(0x99FFFFFF),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: isDark
+                                    ? const Color(0x1CFFFFFF)
+                                    : tokens.border,
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      '网络延时',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: tokens.textSecondary,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    Text(
+                                      '帧延时 ${s.frameLatencyMs != null ? '${s.frameLatencyMs!.toStringAsFixed(1)} ms' : '—'}',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        color: tokens.textMuted,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: _RttStatCell(
+                                        label: '当前',
+                                        value: _formatRtt(rtt),
+                                        color: rttColor(rtt),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: _RttStatCell(
+                                        label: '平均延时',
+                                        value: _formatRtt(avgRtt),
+                                        color: rttColor(avgRtt),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: _RttStatCell(
+                                        label: '最高延时',
+                                        value: _formatRtt(maxRtt),
+                                        color: rttColor(maxRtt),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          divider(),
+                          metricRow('帧率', s.fps > 0 ? '${s.fps} fps' : '—'),
+                          metricRow(
+                            '丢包率',
+                            s.videoLoss != null
+                                ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%'
+                                : '0.0%',
+                          ),
+                          metricRow(
+                            '带宽占用',
+                            s.videoBitrateBps != null
+                                ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
+                                : '—',
+                          ),
+                          divider(),
+                          metricRow(
+                            '画质',
+                            '$resolutionStr · ${_qualityLabel(s)}',
+                          ),
+                          metricRow('输出格式', s.videoFormat),
+                          metricRow(
+                            '编解码器',
+                            '$codecStr ($encKind / $decKind)',
+                          ),
+                          metricRow('采集方式', s.captureMethod ?? '未知'),
+                          divider(),
+                          metricRow(
+                            '防窥屏',
+                            !s.privacyAvailable
+                                ? '—'
+                                : s.privacyActive
+                                ? '开启'
+                                : '关闭',
+                          ),
+                          metricRow('实际路由', channelLabel),
+                          metricRow(
+                            '传输加密',
+                            sessionEncryptionLabel(
+                              s.encrypted,
+                              s.audioDataEncrypted,
+                            ),
+                          ),
+                          if (s.turnDetail case final detail?)
+                            metricRow('单次中转', detail),
+                          if (widget.duration != null)
+                            ValueListenableBuilder<Duration>(
+                              valueListenable: widget.duration!,
+                              builder: (_, dur, _) => metricRow(
+                                '连接时间',
+                                _formatDuration(dur),
+                              ),
+                            )
+                          else
+                            metricRow('连接时间', '—'),
+                          metricRow('控制端 IP', clientIp),
+                          metricRow('被控端 IP', remoteIp),
+                          metricRow('控制端系统', s.localPlatform),
+                          metricRow('客户端系统', s.platform),
+                          metricRow('控制端版本', s.localVersion),
+                          metricRow('客户端版本', s.remoteVersion ?? '未知'),
+                        ],
+                      ),
                     ),
                   ),
-              ],
+                  const SizedBox(height: 6),
+                  ShadButton.outline(
+                    size: ShadButtonSize.sm,
+                    height: 28,
+                    onPressed: widget.onCopyAll ?? () => _copyDefault(s),
+                    leading: Icon(
+                      LucideIcons.copy,
+                      size: 12.5,
+                      color: tokens.textPrimary,
+                    ),
+                    child: const Text(
+                      '复制全部信息',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
       ),
+    );
+
+    if (widget.onClose == null) return card;
+    return Focus(
+      focusNode: _focusNode,
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          widget.onClose?.call();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onClose,
+              excludeFromSemantics: true,
+            ),
+          ),
+          card,
+        ],
+      ),
+    );
+  }
+}
+
+enum _HudMetricField {
+  rtt('网络延时'),
+  frameLatency('帧延时'),
+  fps('帧率'),
+  loss('丢包率'),
+  bitrate('带宽占用'),
+  resolution('分辨率'),
+  codec('编解码'),
+  channel('连接通道');
+
+  const _HudMetricField(this.label);
+  final String label;
+}
+
+/// 黑色底可调位置与大小的网络状态悬浮小窗 (`显示网络状态` / `常驻显示网络状态` 控制)。
+class SessionNetworkHudOverlay extends ConsumerStatefulWidget {
+  const SessionNetworkHudOverlay({
+    super.key,
+    required this.viewport,
+    required this.visible,
+    this.onClose,
+  });
+
+  final Size viewport;
+  final bool visible;
+  final VoidCallback? onClose;
+
+  @override
+  ConsumerState<SessionNetworkHudOverlay> createState() =>
+      _SessionNetworkHudOverlayState();
+}
+
+class _SessionNetworkHudOverlayState
+    extends ConsumerState<SessionNetworkHudOverlay> {
+  final Set<_HudMetricField> _fields = {
+    _HudMetricField.rtt,
+    _HudMetricField.fps,
+    _HudMetricField.loss,
+    _HudMetricField.bitrate,
+    _HudMetricField.codec,
+    _HudMetricField.channel,
+  };
+  Offset? _position;
+  double _width = 212;
+  double _height = 172;
+  double _fontSize = 11.0;
+  bool _showLabels = true;
+  bool _locked = false;
+
+  Future<void> _openSettings() async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    await showShadDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final uiState = ref.watch(
+            farlinkControllerProvider.select(
+              (s) => (
+                opacity: s.statsOverlayOpacity,
+                horizontal: s.statsOverlayHorizontal,
+              ),
+            ),
+          );
+          void update(VoidCallback fn) {
+            setState(fn);
+            setDialogState(() {});
+          }
+
+          return ShadDialog(
+            title: const Text('网络悬浮窗设置'),
+            actions: [
+              ShadButton.outline(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('完成'),
+              ),
+            ],
+            child: SizedBox(
+              width: 300,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final f in _HudMetricField.values)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: ShadCheckbox(
+                        value: _fields.contains(f),
+                        onChanged: (v) => update(() {
+                          if (v) {
+                            _fields.add(f);
+                          } else if (_fields.length > 1) {
+                            _fields.remove(f);
+                          }
+                        }),
+                        label: Text(f.label),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: ShadCheckbox(
+                      value: _showLabels,
+                      onChanged: (v) => update(() => _showLabels = v),
+                      label: const Text('显示字段名'),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: ShadCheckbox(
+                      value: uiState.horizontal,
+                      onChanged: (v) {
+                        ctrl.setStatsOverlayHorizontal(v);
+                        update(() {
+                          if (v && _width < 320) {
+                            _width = 400;
+                            _height = 84;
+                          } else if (!v && _height < 140) {
+                            _width = 212;
+                            _height = 172;
+                          }
+                        });
+                      },
+                      label: const Text('横向紧凑排列'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text('字号 ${_fontSize.toStringAsFixed(0)}'),
+                  ShadSlider(
+                    initialValue: _fontSize,
+                    min: 10,
+                    max: 18,
+                    divisions: 8,
+                    onChanged: (v) => update(() => _fontSize = v),
+                  ),
+                  const SizedBox(height: 6),
+                  Text('背景不透明度 ${(uiState.opacity * 100).round()}%'),
+                  ShadSlider(
+                    initialValue: uiState.opacity,
+                    min: 0.4,
+                    max: 1.0,
+                    divisions: 12,
+                    onChanged: (v) {
+                      ctrl.setStatsOverlayOpacity(v);
+                      setDialogState(() {});
+                    },
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.visible ||
+        widget.viewport.width < 120 ||
+        widget.viewport.height < 100) {
+      return const SizedBox.shrink();
+    }
+    final s = ref.watch(farlinkControllerProvider.select(_networkReadout));
+    if (s == null) return const SizedBox.shrink();
+    final uiPrefs = ref.watch(
+      farlinkControllerProvider.select(
+        (v) => (
+          opacity: v.statsOverlayOpacity,
+          horizontal: v.statsOverlayHorizontal,
+        ),
+      ),
+    );
+
+    final maxW = math.max(160.0, widget.viewport.width - 16);
+    final maxH = math.max(76.0, widget.viewport.height - 16);
+    final w = _width.clamp(math.min(156.0, maxW), maxW).toDouble();
+    final h = _height.clamp(math.min(72.0, maxH), maxH).toDouble();
+    final offset = _position ?? const Offset(16, 54);
+    final at = Offset(
+      offset.dx
+          .clamp(8.0, math.max(8.0, widget.viewport.width - w - 8))
+          .toDouble(),
+      offset.dy
+          .clamp(8.0, math.max(8.0, widget.viewport.height - h - 8))
+          .toDouble(),
+    );
+
+    const fg = Color(0xFFF4F4F6);
+    const muted = Color(0xFFA1A7B3);
+    final rttColor = s.rttMs == null
+        ? fg
+        : s.rttMs! <= 40
+        ? const Color(0xFF4ADE80)
+        : s.rttMs! <= 100
+        ? const Color(0xFFFBBF24)
+        : const Color(0xFFF87171);
+
+    final metrics = <(String, String, Color?)>[
+      if (_fields.contains(_HudMetricField.rtt))
+        ('延时', _formatRtt(s.rttMs), rttColor),
+      if (_fields.contains(_HudMetricField.frameLatency))
+        (
+          '帧延时',
+          s.frameLatencyMs != null
+              ? '${s.frameLatencyMs!.toStringAsFixed(1)} ms'
+              : '—',
+          null,
+        ),
+      if (_fields.contains(_HudMetricField.fps))
+        ('帧率', s.fps > 0 ? '${s.fps} fps' : '—', null),
+      if (_fields.contains(_HudMetricField.loss))
+        (
+          '丢包',
+          s.videoLoss != null
+              ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%'
+              : '0.0%',
+          null,
+        ),
+      if (_fields.contains(_HudMetricField.bitrate))
+        (
+          '带宽',
+          s.videoBitrateBps != null
+              ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
+              : '—',
+          null,
+        ),
+      if (_fields.contains(_HudMetricField.resolution))
+        ('分辨率', s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '—', null),
+      if (_fields.contains(_HudMetricField.codec))
+        ('编码', s.codecName ?? '—', null),
+      if (_fields.contains(_HudMetricField.channel))
+        ('通道', _channelLabel(s), null),
+    ];
+
+    final headerControls = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!_locked)
+          GestureDetector(
+            onTap: _openSettings,
+            child: const Padding(
+              padding: EdgeInsets.all(2),
+              child: Icon(
+                LucideIcons.slidersHorizontal,
+                size: 12,
+                color: muted,
+                semanticLabel: '悬浮窗设置',
+              ),
+            ),
+          ),
+        GestureDetector(
+          onTap: () => setState(() => _locked = !_locked),
+          child: Padding(
+            padding: const EdgeInsets.all(2),
+            child: Icon(
+              _locked ? LucideIcons.lock : LucideIcons.lockOpen,
+              size: 12,
+              color: _locked ? fg : muted,
+              semanticLabel: _locked ? '解锁悬浮窗' : '锁定悬浮窗',
+            ),
+          ),
+        ),
+        if (widget.onClose != null && !_locked)
+          GestureDetector(
+            onTap: widget.onClose,
+            child: const Padding(
+              padding: EdgeInsets.all(2),
+              child: Icon(
+                LucideIcons.x,
+                size: 12,
+                color: muted,
+                semanticLabel: '关闭网络悬浮窗',
+              ),
+            ),
+          ),
+      ],
+    );
+
+    Widget buildBody() {
+      if (uiPrefs.horizontal) {
+        return Wrap(
+          spacing: 10,
+          runSpacing: 4,
+          children: [
+            for (final (label, val, color) in metrics)
+              Text.rich(
+                TextSpan(
+                  children: [
+                    if (_showLabels)
+                      TextSpan(
+                        text: '$label ',
+                        style: TextStyle(fontSize: _fontSize, color: muted),
+                      ),
+                    TextSpan(
+                      text: val,
+                      style: TextStyle(
+                        fontSize: _fontSize,
+                        fontWeight: FontWeight.w600,
+                        color: color ?? fg,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final (label, val, color) in metrics)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 1.5),
+              child: Row(
+                children: [
+                  if (_showLabels)
+                    Text(
+                      label,
+                      style: TextStyle(fontSize: _fontSize, color: muted),
+                    ),
+                  if (_showLabels) const Spacer(),
+                  Flexible(
+                    child: Text(
+                      val,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: _fontSize,
+                        fontWeight: FontWeight.w600,
+                        color: color ?? fg,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      );
+    }
+
+    final hudBox = Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A1C20).withValues(alpha: uiPrefs.opacity),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0x33FFFFFF)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x45000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: IgnorePointer(
+              ignoring: _locked,
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onPanUpdate: _locked
+                    ? null
+                    : (d) => setState(() => _position = at + d.delta),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '网络监控',
+                            style: TextStyle(
+                              fontSize: math.max(10.5, _fontSize - 0.5),
+                              fontWeight: FontWeight.w600,
+                              color: fg,
+                            ),
+                          ),
+                          const Spacer(),
+                          const SizedBox(width: 44),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Expanded(
+                        child: SingleChildScrollView(child: buildBody()),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(top: 5, right: 6, child: headerControls),
+          if (!_locked)
+            Positioned(
+              right: 2,
+              bottom: 2,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeDownRight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanUpdate: (d) => setState(() {
+                    _width = (w + d.delta.dx).clamp(
+                      math.min(156.0, maxW),
+                      maxW,
+                    );
+                    _height = (h + d.delta.dy).clamp(
+                      math.min(72.0, maxH),
+                      maxH,
+                    );
+                  }),
+                  child: const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: Icon(
+                      LucideIcons.grip,
+                      size: 11,
+                      color: muted,
+                      semanticLabel: '调整悬浮窗大小',
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    return Positioned(
+      key: const ValueKey('session-network-hud'),
+      left: at.dx,
+      top: at.dy,
+      width: w,
+      height: h,
+      child: hudBox,
     );
   }
 }

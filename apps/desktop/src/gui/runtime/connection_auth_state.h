@@ -23,13 +23,14 @@ class ConnectionAuthState {
     int retry_after = 0;
   };
 
-  bool Begin(std::string_view password, Clock::time_point now = Clock::now()) {
+  bool Begin(std::string_view password, bool allow_empty = false,
+             Clock::time_point now = Clock::now()) {
     std::lock_guard lock(mutex_);
     if (retry_at_ > now) return false;
     state_ = {};
     retry_at_ = {};
-    state_.password_required = password.empty();
-    state_.validating = !password.empty();
+    state_.password_required = !allow_empty && password.empty();
+    state_.validating = allow_empty || !password.empty();
     return state_.validating;
   }
 

@@ -1,0 +1,303 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
+import '../../theme/farlink_theme.dart';
+
+/// 设备偏好设置编辑弹窗（预设连接方式：自动 / 直连 / 打洞 / 中继，及默认画质与帧率）。
+class DevicePreferencesDialog extends ConsumerStatefulWidget {
+  const DevicePreferencesDialog({super.key, required this.device});
+
+  final DeviceEntry device;
+
+  @override
+  ConsumerState<DevicePreferencesDialog> createState() =>
+      _DevicePreferencesDialogState();
+}
+
+class _DevicePreferencesDialogState
+    extends ConsumerState<DevicePreferencesDialog> {
+  late String _connectionMode;
+  late TextEditingController _lanAddrCtrl;
+  late TextEditingController _lanPortCtrl;
+  late int _qualityPreset;
+  late int _targetFps;
+  String? _errorText;
+
+  static const _modes = [
+    ('auto', '自动', '优先尝试直连与 P2P 打洞，失败时自动回退中继'),
+    ('direct', '直连', '直接连接目标局域网 IP 与端口'),
+    ('p2p', '打洞', '仅通过 P2P 打洞建立连接，不使用中继'),
+    ('relay', '中继', '强制通过安全中继服务器转发流量'),
+  ];
+
+  static const _qualities = [
+    (0, '原画'),
+    (1, '超清'),
+    (2, '高清'),
+    (3, '标清'),
+    (4, '省流'),
+  ];
+
+  static const _fpsOptions = [30, 60, 120, 144];
+
+  @override
+  void initState() {
+    super.initState();
+    final d = widget.device;
+    _connectionMode = d.preferredConnectionMode.isNotEmpty
+        ? d.preferredConnectionMode
+        : (d.lan ? 'direct' : 'auto');
+    _lanAddrCtrl = TextEditingController(
+      text: d.preferredLanAddress.isNotEmpty
+          ? d.preferredLanAddress
+          : d.lanAddress,
+    );
+    final initialPort = d.preferredLanAddress.isNotEmpty
+        ? d.preferredLanPort
+        : (d.lanPort > 0 ? d.lanPort : 52888);
+    _lanPortCtrl = TextEditingController(text: '$initialPort');
+    _qualityPreset = d.preferredQualityPreset;
+    _targetFps = _fpsOptions.contains(d.preferredFps) ? d.preferredFps : 60;
+  }
+
+  @override
+  void dispose() {
+    _lanAddrCtrl.dispose();
+    _lanPortCtrl.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final addr = _lanAddrCtrl.text.trim();
+    final portText = _lanPortCtrl.text.trim();
+    final port = int.tryParse(portText) ?? 52888;
+    if (port < 1 || port > 65535) {
+      setState(() => _errorText = '端口请输入 1–65535 之间的数字');
+      return;
+    }
+    if (_connectionMode == 'direct' && addr.isEmpty && !widget.device.lan) {
+      setState(() => _errorText = '直连模式请填写目标局域网地址');
+      return;
+    }
+    final ok = ref
+        .read(farlinkControllerProvider.notifier)
+        .updateDevicePreferences(
+          device: widget.device,
+          connectionMode: _connectionMode,
+          lanAddress: addr,
+          lanPort: port,
+          qualityPreset: _qualityPreset,
+          targetFps: _targetFps,
+        );
+    if (ok && mounted) {
+      Navigator.of(context).pop(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final name = widget.device.displayName.isNotEmpty
+        ? widget.device.displayName
+        : widget.device.id;
+
+    return ShadDialog(
+      title: Text('设备偏好设置 · $name'),
+      description: const Text('配置此设备的默认连接方式及预设画质参数。'),
+      actions: [
+        ShadButton.outline(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        ShadButton(onPressed: _save, child: const Text('保存')),
+      ],
+      child: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '预设连接方式',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: tokens.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final (mode, label, _) in _modes) ...[
+                  Expanded(
+                    child: _ChoiceChip(
+                      label: label,
+                      selected: _connectionMode == mode,
+                      onTap: () => setState(() {
+                        _connectionMode = mode;
+                        _errorText = null;
+                      }),
+                    ),
+                  ),
+                  if (mode != 'relay') const SizedBox(width: 8),
+                ],
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _modes.firstWhere((e) => e.$1 == _connectionMode).$3,
+              style: TextStyle(fontSize: 11.5, color: tokens.textMuted),
+            ),
+            if (_connectionMode == 'direct' || widget.device.lan) ...[
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '直连地址 (IP / 主机名)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ShadInput(
+                          controller: _lanAddrCtrl,
+                          placeholder: const Text('例如 192.168.1.20'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '端口',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ShadInput(
+                          controller: _lanPortCtrl,
+                          placeholder: const Text('52888'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 14),
+            Text(
+              '预设画质档位',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: tokens.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final (preset, label) in _qualities) ...[
+                  Expanded(
+                    child: _ChoiceChip(
+                      label: label,
+                      selected: _qualityPreset == preset,
+                      onTap: () => setState(() => _qualityPreset = preset),
+                    ),
+                  ),
+                  if (preset != 4) const SizedBox(width: 6),
+                ],
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '目标帧率',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: tokens.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final fps in _fpsOptions) ...[
+                  Expanded(
+                    child: _ChoiceChip(
+                      label: '$fps fps',
+                      selected: _targetFps == fps,
+                      onTap: () => setState(() => _targetFps = fps),
+                    ),
+                  ),
+                  if (fps != _fpsOptions.last) const SizedBox(width: 6),
+                ],
+              ],
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: TextStyle(fontSize: 12, color: tokens.danger),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ChoiceChip extends StatelessWidget {
+  const _ChoiceChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return GestureDetector(
+      onTap: onTap,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: Container(
+          height: 32,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? tokens.keycapBg : tokens.cardBg,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: selected ? tokens.brandBlue : tokens.border,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? tokens.keycapText : tokens.textPrimary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

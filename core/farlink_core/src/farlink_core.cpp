@@ -193,6 +193,10 @@ class FarlinkCoreEngine : public GuiRuntime {
       thumbnail_->SetSavePreviews(config_center_->IsSaveRemotePreviews());
     }
     SyncPrivacyScreenSettings();
+#ifdef __APPLE__
+    mac_permission_dialog_dismissed_ =
+        config_center_->IsMacPermissionPromptDismissed();
+#endif
 
     // Audio & events only: Flutter owns windowing/video surfaces.
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
@@ -201,6 +205,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     } else {
       sdl_inited_ = true;
     }
+    clipboard_.Initialize();
 
 #if defined(__APPLE__) || defined(_WIN32)
     clipboard_.ArmForSessionSharing();
@@ -298,6 +303,17 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (CurrentInputTargetReady()) keyboard_.SendHeartbeat(false);
       else RetireInputTarget();
     }
+#ifdef __APPLE__
+    {
+      const bool prev_sr = mac_screen_recording_permission_granted_;
+      const bool prev_ax = mac_accessibility_permission_granted_;
+      RefreshMacPermissionStatus(false);
+      if (mac_screen_recording_permission_granted_ != prev_sr ||
+          mac_accessibility_permission_granted_ != prev_ax) {
+        BumpVersion();
+      }
+    }
+#endif
     HandleSessionCleanup();
     std::erase_if(file_transfer_grants_, [](const auto& entry) {
       const auto session = entry.second.session.lock();
@@ -324,7 +340,13 @@ class FarlinkCoreEngine : public GuiRuntime {
       CreateConnectionPeer();
     }
 #ifdef __APPLE__
+    const bool prev_sr = mac_screen_recording_permission_granted_;
+    const bool prev_ax = mac_accessibility_permission_granted_;
     RefreshMacPermissionStatus(false);
+    if (prev_sr != mac_screen_recording_permission_granted_ ||
+        prev_ax != mac_accessibility_permission_granted_) {
+      BumpVersion();
+    }
 #endif
     if (!app_lock_.locked()) {
       AttachVideoBridgesToSessions();
@@ -404,7 +426,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           });
       if (saved != recent_connections_.end()) credential = saved->second.password.c_str();
     }
-    if (!*credential) return -1;
+    if (!*credential && !trusted_devices_) return -1;
     const int rc = ConnectTo(remote_id, credential, remember_password, true);
     if (rc == 0) cloud_watch_requests_[remote_id] = view_only;
     if (auto session = FindRemoteSession(remote_id)) {
@@ -647,6 +669,12 @@ class FarlinkCoreEngine : public GuiRuntime {
     session->watch_only_.store(watch_only, std::memory_order_relaxed);
     session->enable_mouse_control_ = !watch_only;
     session->control_mouse_ = !watch_only;
+    const bool clip_on =
+        !watch_only && !session->view_only_locked_.load(std::memory_order_relaxed);
+    session->clipboard_requested_.store(clip_on, std::memory_order_relaxed);
+    if (clipboard_available_) {
+      SetClipboardAllowed(*session, clip_on && clipboard_focus_.lock() == session);
+    }
     if (!session->device_preference_key_.empty())
       config_center_->SetWatchModeEnabled(session->device_preference_key_, watch_only);
     BumpVersion();
@@ -901,6 +929,86 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
       return reply(true);
     }
+    if (op == "switch_connection_mode") {
+      if (!session || session->closing_ || !session->connection_established_ ||
+          session->connection_status_ != MiniRtcConnectionConnected) {
+        return reply(false, "session_not_ready");
+      }
+      if (!command.contains("mode") || !command["mode"].is_string()) {
+        return reply(false, "invalid_request");
+      }
+      const auto mode = command["mode"].get<std::string>();
+      if (mode != "auto" && mode != "direct" && mode != "p2p" && mode != "relay") {
+        return reply(false, "invalid_mode");
+      }
+      const bool persist = command.value("persist", false);
+      std::array<char, access_password::kMaxLength + 1> password;
+      std::memcpy(password.data(), session->remote_password_, password.size());
+      const bool remember = session->remember_password_;
+      const bool view_only = session->watch_only_.load();
+      const bool is_lan = session->lan_session_ != nullptr;
+      std::string lan_addr = command.value("lan_address", std::string{});
+      int lan_port = command.value("lan_port", 0);
+      if (lan_addr.empty()) lan_addr = session->lan_endpoint_address_;
+      if (lan_port <= 0 || lan_port > 65535) {
+        lan_port = session->lan_endpoint_port_ > 0
+            ? static_cast<int>(session->lan_endpoint_port_)
+            : (config_center_ ? config_center_->GetDevicePreferredLanPort(session->device_preference_key_) : 52888);
+      }
+      if (lan_addr.empty() && config_center_ && !session->device_preference_key_.empty()) {
+        lan_addr = config_center_->GetDevicePreferredLanAddress(session->device_preference_key_);
+      }
+      const std::string lan_dev_id = session->lan_device_id_;
+      if (persist && config_center_ && !session->device_preference_key_.empty()) {
+        config_center_->SetDeviceConnectionMode(session->device_preference_key_, mode);
+      }
+      if (mode == "direct" && !lan_addr.empty()) {
+        if (controlled_remote_id_ == remote_id) RetireInputTarget();
+        StopSessionMicrophone(*session, true);
+        CloseRemoteSession(session);
+        dismissed_sessions_.insert(remote_id);
+        const std::string new_key = ConnectLanEndpoint(
+            lan_addr, static_cast<unsigned>(lan_port), password.data(), remember,
+            lan_dev_id, view_only);
+        OPENSSL_cleanse(password.data(), password.size());
+        if (new_key.empty()) {
+          return reply(false, lan_error_.empty() ? "lan_connect_failed" : lan_error_);
+        }
+        dismissed_sessions_.erase(new_key);
+        BumpVersion();
+        return Json{{"ok", true}, {"mode", mode}, {"remote_id", new_key}}.dump();
+      }
+      std::string target_id = is_lan ? command.value("signal_device_id", std::string{}) : remote_id;
+      if (target_id.empty()) {
+        OPENSSL_cleanse(password.data(), password.size());
+        return reply(false, "no_signal_id");
+      }
+      if (!signal_connected_.load()) {
+        OPENSSL_cleanse(password.data(), password.size());
+        return reply(false, "signal_disconnected");
+      }
+      pending_connection_mode_overrides_[target_id] = mode;
+      cloud_watch_requests_[target_id] = view_only;
+      if (controlled_remote_id_ == remote_id) RetireInputTarget();
+      StopSessionMicrophone(*session, true);
+      CloseRemoteSession(session);
+      if (is_lan) {
+        dismissed_sessions_.insert(remote_id);
+      }
+      dismissed_sessions_.erase(target_id);
+      const int rc = ConnectTo(target_id, password.data(), remember, true);
+      OPENSSL_cleanse(password.data(), password.size());
+      if (rc != 0) {
+        pending_connection_mode_overrides_.erase(target_id);
+        return reply(false, "connect_failed");
+      }
+      if (auto next = FindRemoteSession(target_id)) {
+        if (!next->closing_) ApplyWatchRequest(*next, view_only);
+        AttachVideoBridge(*next);
+      }
+      BumpVersion();
+      return Json{{"ok", true}, {"mode", mode}, {"remote_id", target_id}}.dump();
+    }
     if (op == "display_sources") {
       if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
         return reply(false, "session_not_connected");
@@ -1146,10 +1254,11 @@ class FarlinkCoreEngine : public GuiRuntime {
     void Clear() {
       CancelExport();
       session.reset();
+      target.reset();
+      view = nullptr;
       if (host) {
         owner->host_file_drop_.Bind(0);
         host = false;
-        target.reset();
         owner->BumpVersion();
       }
     }
@@ -1399,7 +1508,9 @@ class FarlinkCoreEngine : public GuiRuntime {
           case Status::Cancelling: status = "cancelling"; break;
           case Status::Cancelled: status = "cancelled"; break;
         }
+        const auto u8_path = info.file_path.u8string();
         result["tasks"].push_back({{"id", info.file_id}, {"name", info.file_name},
+            {"local_path", std::string(u8_path.begin(), u8_path.end())},
             {"size", info.file_size}, {"transferred", info.sent_bytes},
             {"rate_bps", info.rate_bps}, {"receiving", info.receiving},
             {"status", status}});
@@ -1431,6 +1542,16 @@ class FarlinkCoreEngine : public GuiRuntime {
       const bool local = command["local"].get<bool>();
       if (!local && !transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
       const auto id = transfers_.browser().List(remote_id, command["path"].get<std::string>(), local);
+      return Json{{"ok", true}, {"id", id}}.dump();
+    }
+    if (op == "mkdir") {
+      if (!text("path") || !text("name") || !command.contains("local") ||
+          !command["local"].is_boolean()) return failure("invalid_request");
+      const bool local = command["local"].get<bool>();
+      if (!local && !transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
+      const auto id = transfers_.browser().MakeDirectory(
+          remote_id, command["path"].get<std::string>(),
+          command["name"].get<std::string>(), local);
       return Json{{"ok", true}, {"id", id}}.dump();
     }
     if (op == "cancel_list" || op == "cancel") {
@@ -1511,11 +1632,22 @@ class FarlinkCoreEngine : public GuiRuntime {
   void OpenPermissionSettings(int kind) {
     if (LocalClientLocked()) return;
 #ifdef __APPLE__
+    RefreshMacPermissionStatus(true);
     if (kind == 0) {
+      if (mac_screen_recording_permission_granted_) {
+        BumpVersion();
+        return;
+      }
       OpenScreenRecordingPreferences();
     } else if (kind == 1) {
+      if (mac_accessibility_permission_granted_) {
+        BumpVersion();
+        return;
+      }
       OpenAccessibilityPreferences();
     }
+    RefreshMacPermissionStatus(true);
+    BumpVersion();
 #else
     (void)kind;
 #endif
@@ -1755,6 +1887,48 @@ class FarlinkCoreEngine : public GuiRuntime {
         return -2;
       if (config_center_->SetFileTransferSavePath(value) != 0) return -1;
     }
+    if (const auto refresh = j.find("refresh_permissions");
+        refresh != j.end() && refresh->is_boolean() && refresh->get<bool>()) {
+#ifdef __APPLE__
+      RefreshMacPermissionStatus(true);
+#endif
+    }
+    if (const auto dismiss = j.find("dismiss_permission_guide");
+        dismiss != j.end() && dismiss->is_boolean()) {
+#ifdef __APPLE__
+      mac_permission_dialog_dismissed_ = dismiss->get<bool>();
+      config_center_->SetMacPermissionPromptDismissed(mac_permission_dialog_dismissed_);
+#endif
+    }
+    if (const auto prefs = j.find("device_preferences");
+        prefs != j.end() && prefs->is_object()) {
+      if (!prefs->contains("device_id") || !(*prefs)["device_id"].is_string()) return -2;
+      const auto device_id = (*prefs)["device_id"].get<std::string>();
+      const bool is_lan = prefs->value("lan", false);
+      const auto lan_device_id = prefs->value("lan_device_id", std::string{});
+      const auto key = DevicePreferenceKey(device_id, is_lan, lan_device_id);
+      if (key.empty()) return -2;
+      if (prefs->contains("connection_mode") && (*prefs)["connection_mode"].is_string()) {
+        if (config_center_->SetDeviceConnectionMode(
+                key, (*prefs)["connection_mode"].get<std::string>()) != 0) return -2;
+      }
+      if (prefs->contains("lan_address") && (*prefs)["lan_address"].is_string()) {
+        if (config_center_->SetDevicePreferredLanAddress(
+                key, (*prefs)["lan_address"].get<std::string>()) != 0) return -2;
+      }
+      if (prefs->contains("lan_port") && (*prefs)["lan_port"].is_number_integer()) {
+        if (config_center_->SetDevicePreferredLanPort(
+                key, (*prefs)["lan_port"].get<int>()) != 0) return -2;
+      }
+      if (prefs->contains("quality_preset") && (*prefs)["quality_preset"].is_number_integer()) {
+        if (config_center_->SetVideoQualityPreset(
+                key, (*prefs)["quality_preset"].get<int>()) != 0) return -2;
+      }
+      if (prefs->contains("target_fps") && (*prefs)["target_fps"].is_number_integer()) {
+        if (config_center_->SetDeviceVideoFrameRatePreference(
+                key, (*prefs)["target_fps"].get<int>()) != 0) return -2;
+      }
+    }
     BumpVersion();
     return 0;
   }
@@ -1789,6 +1963,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       pw_error = last_password_change_error_;
     }
     local["device_id"] = active_id;
+    local["host_name"] = GetHostName();
     local["password"] = active_pw;
     local["password_change_pending"] = pw_pending;
     local["password_change_error"] = pw_error;
@@ -1901,8 +2076,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     perms["screen_recording"] = mac_screen_recording_permission_granted_;
     perms["accessibility"] = mac_accessibility_permission_granted_;
     perms["requires_permission_guide"] =
-        !mac_screen_recording_permission_granted_ ||
-        !mac_accessibility_permission_granted_;
+        (!mac_screen_recording_permission_granted_ ||
+         !mac_accessibility_permission_granted_) &&
+        !mac_permission_dialog_dismissed_;
 #else
     perms["screen_recording"] = true;
     perms["accessibility"] = true;
@@ -1918,14 +2094,28 @@ class FarlinkCoreEngine : public GuiRuntime {
     acct["error"] = AccountError();
     acct["totp_required"] = AccountTotpRequired();
     nlohmann::json acct_devices = nlohmann::json::array();
+    const bool signal_up = signal_connected_.load(std::memory_order_relaxed);
     for (const auto& d : AccountSyncedDevices()) {
+      const auto live = device_presence_cache_.GetOnline(d.device_id);
+      const auto pref_key = DevicePreferenceKey(d.device_id, false, "");
       acct_devices.push_back({
           {"device_id", d.device_id},
           {"name", d.DisplayName()},
           {"platform", d.platform},
           {"public_key", d.public_key},
-          {"online", d.online},
+          {"online", live.has_value() ? *live : (signal_up ? d.online : false)},
+          {"presence_known", live.has_value()},
           {"last_seen", d.last_seen},
+          {"preferred_connection_mode",
+           config_center_ ? config_center_->GetDeviceConnectionMode(pref_key) : "auto"},
+          {"preferred_lan_address",
+           config_center_ ? config_center_->GetDevicePreferredLanAddress(pref_key) : ""},
+          {"preferred_lan_port",
+           config_center_ ? config_center_->GetDevicePreferredLanPort(pref_key) : 52888},
+          {"preferred_quality_preset",
+           config_center_ ? config_center_->GetVideoQualityPreset(pref_key) : 0},
+          {"preferred_fps",
+           config_center_ ? config_center_->GetDeviceVideoFrameRatePreference(pref_key) : 60},
       });
     }
     acct["devices"] = std::move(acct_devices);
@@ -1969,7 +2159,13 @@ class FarlinkCoreEngine : public GuiRuntime {
               MiniRtcConnectionStatus::MiniRtcConnectionConnected;
         }
       }
-      const auto presence = device_presence_cache_.GetOnline(rec.remote_id);
+      const auto presence = is_lan
+          ? (LanAvailable()
+                 ? lan_->RecentPresence(rec.remote_id, std::chrono::steady_clock::now())
+                 : std::nullopt)
+          : device_presence_cache_.GetOnline(rec.remote_id);
+      const auto pref_key =
+          DevicePreferenceKey(rec.remote_id, is_lan, rec.lan.device_id);
       devices_arr.push_back({
           {"id", rec.remote_id},
           {"display_name", display_name},
@@ -1988,6 +2184,16 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"has_saved_password", rec.remember_password && !rec.password.empty()},
           {"auto_paired", rec.auto_paired},
           {"thumbnail_path", rec.image_path.string()},
+          {"preferred_connection_mode",
+           config_center_ ? config_center_->GetDeviceConnectionMode(pref_key) : "auto"},
+          {"preferred_lan_address",
+           config_center_ ? config_center_->GetDevicePreferredLanAddress(pref_key) : ""},
+          {"preferred_lan_port",
+           config_center_ ? config_center_->GetDevicePreferredLanPort(pref_key) : 52888},
+          {"preferred_quality_preset",
+           config_center_ ? config_center_->GetVideoQualityPreset(pref_key) : 0},
+          {"preferred_fps",
+           config_center_ ? config_center_->GetDeviceVideoFrameRatePreference(pref_key) : 60},
       });
     }
     root["devices"] = std::move(devices_arr);
@@ -2017,6 +2223,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["lan_error"] = s->lan_session_->error;
         }
         sj["traversal"] = TraversalModeName(s->traversal_mode_.load());
+        sj["connection_mode"] = s->requested_connection_mode_;
         if (s->net_traffic_stats_.HasRecentReport()) {
           const auto stats = s->net_traffic_stats_.Load();
           sj["rtt_ms"] = stats.rtt_ms;
@@ -2176,7 +2383,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   const char* ColorSwitchBlock(const RemoteSession& session) const {
     if (!MediaSessionConnected(session) || !session.connection_established_)
       return "session_not_connected";
-    if (!session.remote_password_[0]) return "credentials_required";
+    if (!session.remote_password_[0] && !trusted_devices_)
+      return "credentials_required";
     if (session.lan_session_) {
       return session.lan_session_->channel->certificate_sha256.empty()
           ? "lan_certificate_unavailable" : nullptr;
@@ -2636,6 +2844,19 @@ class FarlinkCoreEngine : public GuiRuntime {
 #else
     return false;
 #endif
+  }
+
+  std::string DevicePreferenceKey(const std::string& device_id, bool is_lan,
+                                  const std::string& lan_device_id) const {
+    if (is_lan) {
+      const auto id = !lan_device_id.empty() ? lan_device_id : device_id;
+      if (id.empty()) return {};
+      return nlohmann::json::array({"lan", id}).dump();
+    }
+    if (device_id.empty() || !config_center_) return {};
+    return nlohmann::json::array({"signal",
+        config_center_->GetSignalServerHost(),
+        config_center_->GetSignalServerPort(), device_id}).dump();
   }
 
   bool CanSetLanWakeMacSharing() const {

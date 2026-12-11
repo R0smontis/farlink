@@ -404,6 +404,9 @@ void FileTransferManager::UpdateReceiveProgress(
   }
   auto& info = files[found->second];
   info.file_name = progress.name;
+  if (!progress.path.empty()) {
+    info.file_path = PathFromUtf8(progress.path);
+  }
   info.file_size = progress.total;
   info.sent_bytes = progress.received;
   switch (progress.status) {

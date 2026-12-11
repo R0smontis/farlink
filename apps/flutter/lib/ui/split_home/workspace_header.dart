@@ -27,6 +27,7 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
     required this.onOpenTrusted,
     required this.onRenameDevice,
     required this.onDeleteDevice,
+    this.onEditPreferences,
     this.onOpenMobileDrawer,
     this.onOpenNetworkSettings,
     this.onOpenAbout,
@@ -38,6 +39,7 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   final VoidCallback onOpenTrusted;
   final void Function(DeviceEntry device) onRenameDevice;
   final void Function(DeviceEntry device) onDeleteDevice;
+  final void Function(DeviceEntry device)? onEditPreferences;
   final VoidCallback? onOpenMobileDrawer;
   final VoidCallback? onOpenNetworkSettings;
   final VoidCallback? onOpenAbout;
@@ -240,7 +242,10 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     FarlinkController ctrl,
   ) {
     if (section == HomeSection.deviceDetail && device != null) {
-      final isOnline = device.online || device.lan || device.connected;
+      final isOnline =
+          device.online ||
+          device.connected ||
+          (device.lan && !device.presenceKnown);
       return Row(
         children: [
           Container(
@@ -306,6 +311,12 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 _deviceMoreCtrl.hide();
                 widget.onRenameDevice(device);
               },
+              onEditPreferences: widget.onEditPreferences == null
+                  ? null
+                  : () {
+                      _deviceMoreCtrl.hide();
+                      widget.onEditPreferences!(device);
+                    },
               onDelete: () {
                 _deviceMoreCtrl.hide();
                 widget.onDeleteDevice(device);
@@ -687,6 +698,7 @@ class _DeviceMorePopover extends StatelessWidget {
     required this.onToggleFavorite,
     required this.onWake,
     required this.onRename,
+    this.onEditPreferences,
     required this.onDelete,
   });
 
@@ -695,6 +707,7 @@ class _DeviceMorePopover extends StatelessWidget {
   final VoidCallback onToggleFavorite;
   final VoidCallback onWake;
   final VoidCallback onRename;
+  final VoidCallback? onEditPreferences;
   final VoidCallback onDelete;
 
   @override
@@ -735,6 +748,12 @@ class _DeviceMorePopover extends StatelessWidget {
             label: '修改备注',
             onTap: onRename,
           ),
+          if (onEditPreferences != null)
+            _PopoverMenuItem(
+              icon: LucideIcons.slidersHorizontal,
+              label: '设备偏好设置',
+              onTap: onEditPreferences!,
+            ),
           Container(
             height: 1,
             margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),

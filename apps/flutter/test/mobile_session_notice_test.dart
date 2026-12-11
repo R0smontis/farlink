@@ -151,7 +151,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.widget<Texture>(find.byType(Texture)).textureId, 12);
         expect(mobile.current.snapshot, same(localSnapshot));
-        mobile.controller.toggleStatsOverlay();
+        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+        await tester.pump();
         await mobile.notice({'privacyAvailable': true, 'privacyActive': true});
         await mobile.notice({'fps': 60});
         await mobile.notice({

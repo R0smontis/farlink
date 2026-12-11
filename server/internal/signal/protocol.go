@@ -502,9 +502,13 @@ func (h *Hub) handleDeviceKeyLogin(c *Client, rawUserID string, dk map[string]an
 func (h *Hub) handleClientInfo(c *Client, msg map[string]any) {
 	platform := strings.TrimSpace(asString(msg["platform"]))
 	version := strings.TrimSpace(asString(msg["version"]))
+	trustAuthVer := asInt(msg["trust_auth_version"])
 	c.mu.Lock()
 	c.platform = platform
 	c.version = version
+	if trustAuthVer > 0 {
+		c.trustAuthVersion = trustAuthVer
+	}
 	uid := c.userID
 	c.mu.Unlock()
 	if isHostIdentity(uid) {
@@ -628,7 +632,7 @@ func (h *Hub) handlePresenceUnsubscribe(c *Client, msg map[string]any) {
 
 func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	now := time.Now()
-	guestID, _, _, _, _, guestResumeVer, _ := c.identity()
+	guestID, guestPubKey, _, _, _, guestResumeVer, _ := c.identity()
 	rawTarget := asString(msg["transmission_id"])
 	hostID, password, _ := splitIDPassword(rawTarget)
 
@@ -677,11 +681,16 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 		return
 	}
 
+	hostTrustAuthVer := hostClient.trustAuthVer()
+	passwordless := false
 	if password == "" {
-		sendFail("PASSWORD_REQUIRED", "Password required", 0)
-		return
-	}
-	if !auth.VerifyPassword(password, dev.PasswordHash) {
+		if guestPubKey != "" && hostTrustAuthVer >= 1 {
+			passwordless = true
+		} else {
+			sendFail("PASSWORD_REQUIRED", "Password required", 0)
+			return
+		}
+	} else if !auth.VerifyPassword(password, dev.PasswordHash) {
 		retryAfter := h.limiter.RecordFailure(limitKey, now)
 		if retryAfter > 0 {
 			sendFail("AUTHENTICATION_THROTTLED", "Too many authentication attempts", retryAfter)
@@ -731,12 +740,22 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	}
 
 	hostIce, hostLegacyTurn := auth.BuildIceConfig(h.cfg, hostID, now)
+	if passwordless {
+		_ = hostClient.sendJSON(map[string]any{
+			"type":            "trust_auth_required",
+			"transmission_id": hostID,
+			"user_id":         guestID,
+		})
+	}
 	joinNotice := map[string]any{
 		"type":             "user_join_transmission",
 		"status":           "success",
 		"transmission_id":  hostID,
 		"user_id":          guestID,
 		"route_generation": routeGen,
+	}
+	if passwordless {
+		joinNotice["trust_auth_required"] = true
 	}
 	if hostIceVer == 1 {
 		joinNotice["ice"] = hostIce

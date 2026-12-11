@@ -36,6 +36,24 @@ void GuiRuntime::ApplyIncomingAssistancePolicy() {
   TickControllerTrust();
 }
 
+void GuiRuntime::MarkPasswordlessController(const std::string& id) {
+  if (id.empty()) return;
+  std::lock_guard lock(controller_trust_mutex_);
+  passwordless_controllers_.insert(id);
+  if (const auto it = controller_trust_.find(id);
+      it != controller_trust_.end() && !it->second.closing) {
+    if (!it->second.admission.Allows(true, AllowAccountTrust(),
+            it->second.VerifiedSource(trusted_devices_.get()))) {
+      it->second.pending = true;
+    }
+  }
+}
+
+bool GuiRuntime::IsPasswordlessController(const std::string& id) {
+  std::lock_guard lock(controller_trust_mutex_);
+  return passwordless_controllers_.contains(id);
+}
+
 bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
   if (!IncomingAssistanceAllowed()) return false;
 #ifdef _WIN32
@@ -44,8 +62,11 @@ bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
     return mirrored_assistance_.load().value_or(false) && mirrored_controllers_.contains(id);
   }
 #endif
-  const bool required = config_center_ && config_center_->IsTrustedDevicesOnly();
   std::lock_guard lock(controller_trust_mutex_);
+  const bool required =
+      (config_center_ && config_center_->IsTrustedDevicesOnly()) ||
+      passwordless_controllers_.contains(id);
+  if (!required) return true;
   const auto it = controller_trust_.find(id);
   if (it == controller_trust_.end()) return false;
   auto& state = it->second;
@@ -56,8 +77,10 @@ bool GuiRuntime::TrustedControllerAllowed(const std::string& id) {
 bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* events, uint64_t transport) {
   if (managed_host_frontend_ && !events->IsDirect()) return TrustedControllerAllowed(id);
   if (!events->IsDirect() && !transport) return false;
-  const bool required = config_center_->IsTrustedDevicesOnly();
   std::lock_guard lock(controller_trust_mutex_);
+  const bool required =
+      (config_center_ && config_center_->IsTrustedDevicesOnly()) ||
+      passwordless_controllers_.contains(id);
   const bool allowed_by_policy = IncomingAssistanceAllowed();
   const auto previous = controller_trust_.find(id);
   // Non-connected statuses clear this state. Duplicate Connected notifications
@@ -98,6 +121,7 @@ void GuiRuntime::ForgetControllerTrust(const std::string& id, PeerEventHandler* 
   const auto it = controller_trust_.find(id);
   if (it != controller_trust_.end() && it->second.events == events) {
     controller_trust_.erase(it);
+    passwordless_controllers_.erase(id);
   }
 }
 
@@ -121,10 +145,12 @@ bool GuiRuntime::DecideIncomingConfirmation(const std::string& id, uint64_t tick
     const auto it = controller_trust_.find(id);
     if (it == controller_trust_.end()) return false;
     auto& state = it->second;
+    const bool required = config_center_->IsTrustedDevicesOnly() ||
+                          passwordless_controllers_.contains(id);
     if (!state.confirmation_required || !state.pending || state.closing || state.invalid ||
         !incoming_confirmation_ui_.load(std::memory_order_acquire) || !IncomingAssistanceAllowed() ||
         !config_center_->ConfirmIncomingConnections() ||
-        !state.admission.Allows(config_center_->IsTrustedDevicesOnly(), AllowAccountTrust(),
+        !state.admission.Allows(required, AllowAccountTrust(),
                                 state.VerifiedSource(trusted_devices_.get())) ||
         !state.confirmation.Decide(ticket, allow, std::chrono::steady_clock::now())) return false;
   }
@@ -136,10 +162,11 @@ nlohmann::json GuiRuntime::IncomingConfirmationSnapshot() {
   nlohmann::json requests = nlohmann::json::array();
   std::lock_guard lock(controller_trust_mutex_);
   if (!IncomingAssistanceAllowed() || !config_center_->ConfirmIncomingConnections()) return requests;
-  const bool trusted_only = config_center_->IsTrustedDevicesOnly();
+  const bool global_trusted_only = config_center_->IsTrustedDevicesOnly();
   const bool allow_account = AllowAccountTrust();
   const auto now = std::chrono::steady_clock::now();
   for (auto& [id, state] : controller_trust_) {
+    const bool trusted_only = global_trusted_only || passwordless_controllers_.contains(id);
     if (!state.confirmation_required || !state.pending || state.closing || state.invalid ||
         !state.confirmation.Awaiting(now) ||
         !state.admission.Allows(trusted_only, allow_account, state.VerifiedSource(trusted_devices_.get()))) continue;
@@ -229,6 +256,11 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
                                     TrustedDevices::Source::Manual;
         verified_now = true;
       }
+    } else if (type == "device_trust_rejected") {
+      if (const auto props = FindRemoteSession(id);
+          props && props->peer_events_.get() == events) {
+        props->credential_rejected_.store(true, std::memory_order_release);
+      }
     }
   } catch (const std::exception&) {
     // Untrusted protocol input never escapes the transport callback.
@@ -261,7 +293,7 @@ void GuiRuntime::TickControllerTrust() {
   };
   std::vector<Action> actions;
   const auto now = std::chrono::steady_clock::now();
-  const bool required = config_center_->IsTrustedDevicesOnly();
+  const bool global_required = config_center_->IsTrustedDevicesOnly();
   const bool confirm_configured = config_center_->ConfirmIncomingConnections();
   const bool has_confirm_ui = incoming_confirmation_ui_.load(std::memory_order_acquire);
   {
@@ -271,6 +303,8 @@ void GuiRuntime::TickControllerTrust() {
     for (auto& [id, state] : controller_trust_) {
       if (managed_host_frontend_ && state.events == peer_events_.get()) continue;
       if (state.closing) continue;
+      const bool required =
+          global_required || passwordless_controllers_.contains(id);
       const auto source = state.VerifiedSource(trusted_devices_.get());
       const bool allowed = state.admission.Allows(required, allow_account, source);
       if (!assistance_allowed ||
@@ -324,6 +358,18 @@ void GuiRuntime::TickControllerTrust() {
     }
     if (action.kind < 0) {
       LOG_WARN("Reject controller; reason={}", action.rejection_reason);
+      const nlohmann::json reject_msg{
+          {"type", "device_trust_rejected"},
+          {"reason", action.rejection_reason ? action.rejection_reason : "rejected"}};
+      if (transport_peer) {
+        const auto text = reject_msg.dump();
+        std::shared_lock lock(remote_sessions_mutex_);
+        if (peer_ == transport_peer && peer_events_ == events)
+          MiniRtcSendPeerAdmissionData(transport_peer, action.id.c_str(), action.transport,
+              text.data(), text.size(), control_data_label_.c_str(), true);
+      } else {
+        SendTrustMessage(action.id, reject_msg);
+      }
       transfers_.Cancel(events.get(), action.id);
       remote_input_.Disconnect(action.id);
       WithdrawMicrophonePlayback(action.id);

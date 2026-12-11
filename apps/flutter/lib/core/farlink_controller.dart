@@ -98,10 +98,13 @@ class FarlinkAppState {
     this.themeMode = FarlinkThemeMode.light,
     this.accentColor = FarlinkAccent.signalOrange,
     this.activeSessionId,
+    this.sessionViewId,
     this.smallWindowMode = false,
     this.smallWindowOpacity = 0.92,
     this.fullscreen = false,
     this.showStatsOverlay = false,
+    this.statsOverlayOpacity = 0.80,
+    this.statsOverlayHorizontal = false,
     this.activeTextureId,
     this.pendingError,
     this.latestToast,
@@ -144,11 +147,14 @@ class FarlinkAppState {
   final FarlinkAccent accentColor;
   List<BitrateTier> get bitrateTiers => snapshot.local.preferences.bitrateTiers ?? defaultBitrateTiers;
   final String? activeSessionId;
+  final int? sessionViewId;
   final bool smallWindowMode;
   final double smallWindowOpacity;
   final bool fullscreen;
   final bool showStatsOverlay;
   bool get persistStatsOverlay => snapshot.local.preferences.showNetworkOverlay == true;
+  final double statsOverlayOpacity;
+  final bool statsOverlayHorizontal;
   final int? activeTextureId;
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
@@ -244,10 +250,14 @@ class FarlinkAppState {
     FarlinkAccent? accentColor,
     String? activeSessionId,
     bool clearActiveSession = false,
+    int? sessionViewId,
+    bool clearSessionViewId = false,
     bool? smallWindowMode,
     double? smallWindowOpacity,
     bool? fullscreen,
     bool? showStatsOverlay,
+    double? statsOverlayOpacity,
+    bool? statsOverlayHorizontal,
     int? activeTextureId,
     bool clearTextureId = false,
     ConnectErrorReport? pendingError,
@@ -273,10 +283,16 @@ class FarlinkAppState {
       activeSessionId: clearActiveSession
           ? null
           : (activeSessionId ?? this.activeSessionId),
+      sessionViewId: clearSessionViewId
+          ? null
+          : (sessionViewId ?? this.sessionViewId),
       smallWindowMode: smallWindowMode ?? this.smallWindowMode,
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       fullscreen: fullscreen ?? this.fullscreen,
       showStatsOverlay: showStatsOverlay ?? this.showStatsOverlay,
+      statsOverlayOpacity: statsOverlayOpacity ?? this.statsOverlayOpacity,
+      statsOverlayHorizontal:
+          statsOverlayHorizontal ?? this.statsOverlayHorizontal,
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
@@ -307,12 +323,24 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         FarlinkNativeBridge.setMobileEventHandler(_onMobileEvent);
         unawaited(_startMobile());
       } else {
+        if (Platform.isMacOS) {
+          _sessionHandlersRegistered = true;
+          FarlinkNativeBridge.setSessionWindowHandlers(
+            onCloseRequested: () => unawaited(disconnectActiveSession()),
+            onFullscreenChanged: (full) {
+              if (mounted && state.fullscreen != full) {
+                state = state.copyWith(fullscreen: full);
+              }
+            },
+          );
+        }
         _initCore();
       }
     }
   }
 
   FarlinkCoreFfi? _ffi;
+  bool _sessionHandlersRegistered = false;
   Timer? _tickTimer;
   int _lastVersion = -1;
   int _toastSeq = 0;
@@ -363,6 +391,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _pullSnapshot(force: true);
     return result;
   }
+
+  String get localHostName => state.snapshot.local.hostName;
 
   Future<void> _startMobile() async {
     try {
@@ -563,11 +593,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void _onTick() {
     final ffi = _ffi;
     if (ffi == null) return;
+    final homeVisible =
+        state.activeSessionId == null || state.sessionViewId != null;
     ffi.tick(
       lanVisible:
-          state.section == HomeSection.allDevices ||
-          state.section == HomeSection.deviceDetail ||
-          state.section == HomeSection.remoteAssist,
+          homeVisible &&
+          (state.section == HomeSection.allDevices ||
+              state.section == HomeSection.deviceDetail ||
+              state.section == HomeSection.remoteAssist),
     );
     _pullSnapshot(force: false);
   }
@@ -596,7 +629,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         ++_microphoneIntent;
         state = updated.copyWith(
           clearActiveSession: true,
+          clearSessionViewId: true,
           clearTextureId: true,
+          smallWindowMode: false,
+          fullscreen: false,
           sessionOverrides: const {},
         );
         if (before.activeSessionId case final id?) {
@@ -607,7 +643,21 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         if (before.smallWindowMode) {
           unawaited(setSmallWindowMode(false).catchError((Object _) {}));
         }
-        if (before.fullscreen) unawaited(setFullscreen(false));
+        if (before.fullscreen && before.sessionViewId == null) {
+          unawaited(setFullscreen(false));
+        }
+        if (before.sessionViewId != null) {
+          unawaited(
+            Future.any([
+              WidgetsBinding.instance.endOfFrame,
+              Future<void>.delayed(const Duration(milliseconds: 50)),
+            ]).then((_) {
+              return FarlinkNativeBridge.closeSessionWindow().catchError((
+                Object _,
+              ) {});
+            }),
+          );
+        }
       } else {
         state = updated;
       }
@@ -1061,9 +1111,27 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     required String displayName,
     required bool watchOnly,
     bool viewOnlyLocked = false,
+    bool disconnectPrevious = true,
   }) async {
     suspendSessionMicrophone();
     releaseSessionInput();
+    final previousId = state.activeSessionId;
+    if (disconnectPrevious && previousId != null && previousId != sessionId) {
+      _ffi?.disconnect(previousId);
+      await FarlinkNativeBridge.unregisterVideoTexture(previousId);
+      if (!mounted) return;
+    }
+    int? sessionViewId = state.sessionViewId;
+    if (Platform.isMacOS && !state.mobileViewer) {
+      try {
+        sessionViewId = await FarlinkNativeBridge.openSessionWindow(
+          title: displayName,
+        );
+      } catch (_) {
+        sessionViewId = null;
+      }
+      if (!mounted) return;
+    }
     final overrides = Map<String, RemoteSessionState>.from(
       state.sessionOverrides,
     );
@@ -1075,6 +1143,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     state = state.copyWith(
       activeSessionId: sessionId,
+      sessionViewId: sessionViewId,
+      clearSessionViewId: sessionViewId == null,
       clearTextureId: true,
       sessionOverrides: overrides,
       clearError: true,
@@ -1191,10 +1261,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         (attempt != null && _nextAttempt != attempt)) {
       return;
     }
+    final hadSessionWindow = state.sessionViewId != null;
     if (state.smallWindowMode) {
       await setSmallWindowMode(false);
     }
-    if (state.fullscreen) {
+    if (state.fullscreen && !hadSessionWindow) {
       await setFullscreen(false);
     }
     final overrides = Map<String, RemoteSessionState>.from(
@@ -1203,6 +1274,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     state = state.copyWith(
       clearActiveSession: true,
       clearTextureId: true,
+      clearSessionViewId: true,
       sessionOverrides: overrides,
       smallWindowMode: false,
       fullscreen: false,
@@ -1210,6 +1282,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     emitToast('会话已断开');
     _pullSnapshot(force: true);
+    if (hadSessionWindow) {
+      await Future.any([
+        WidgetsBinding.instance.endOfFrame,
+        Future<void>.delayed(const Duration(milliseconds: 50)),
+      ]);
+      await FarlinkNativeBridge.closeSessionWindow();
+    } else if (!state.mobileViewer && attempt == null && _ffi != null) {
+      await FarlinkNativeBridge.restorePreSessionWindowFrame();
+    }
   }
 
   void reconnectSignal() {
@@ -1298,6 +1379,139 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void openPermissionSettings(int kind) {
     _ffi?.openPermissionSettings(kind);
+    _pullSnapshot(force: true);
+  }
+
+  void refreshPermissions() {
+    if (_ffi == null) return;
+    _ffi!.updateSettingsJson('{"refresh_permissions":true}');
+    _pullSnapshot(force: true);
+  }
+
+  void dismissPermissionGuide() {
+    if (_ffi == null) return;
+    _ffi!.updateSettingsJson('{"dismiss_permission_guide":true}');
+    _pullSnapshot(force: true);
+  }
+
+  Future<String?> switchSessionConnectionMode(
+    String remoteId,
+    String mode, {
+    String? lanAddress,
+    int? lanPort,
+    bool persist = false,
+  }) async {
+    final ffi = _ffi;
+    final session = state.activeSession;
+    if (ffi == null || session == null || session.remoteId != remoteId) {
+      return '当前无可用远控会话';
+    }
+    String signalDeviceId = '';
+    if (session.lanAddress.isNotEmpty) {
+      for (final d in state.snapshot.unifiedDevices) {
+        if (!d.lan &&
+            (d.displayName == session.displayName ||
+                (session.lanDeviceId.isNotEmpty &&
+                    d.lanDeviceId == session.lanDeviceId))) {
+          signalDeviceId = d.id;
+          break;
+        }
+      }
+    }
+    String? effectiveLanAddr = lanAddress;
+    int? effectiveLanPort = lanPort;
+    if ((effectiveLanAddr == null || effectiveLanAddr.isEmpty) &&
+        session.lanAddress.isEmpty) {
+      for (final d in state.snapshot.unifiedDevices) {
+        if (d.id == remoteId) {
+          if (d.preferredLanAddress.isNotEmpty) {
+            effectiveLanAddr = d.preferredLanAddress;
+            effectiveLanPort ??= d.preferredLanPort;
+          } else if (d.lanAddress.isNotEmpty) {
+            effectiveLanAddr = d.lanAddress;
+            effectiveLanPort ??= d.lanPort;
+          }
+          break;
+        }
+      }
+    }
+    final cmd = <String, dynamic>{
+      'op': 'switch_connection_mode',
+      'mode': mode,
+      'persist': persist,
+      if (effectiveLanAddr != null && effectiveLanAddr.isNotEmpty)
+        'lan_address': effectiveLanAddr,
+      if (effectiveLanPort != null && effectiveLanPort > 0)
+        'lan_port': effectiveLanPort,
+      if (signalDeviceId.isNotEmpty) 'signal_device_id': signalDeviceId,
+    };
+    final res = ffi.sessionTool(remoteId, cmd);
+    if (res == null || res['ok'] != true) {
+      final err = res?['error'] as String? ?? 'unknown';
+      final msg = switch (err) {
+        'no_signal_id' => '该局域网设备未关联信令 ID，无法切换至打洞或中继',
+        'signal_disconnected' => '信令服务器未连接，无法切换连接方式',
+        'session_not_ready' => '当前会话尚未就绪',
+        _ => '切换连接方式失败 ($err)',
+      };
+      emitToast('切换连接方式失败', detail: msg, isError: true);
+      return msg;
+    }
+    final nextId = (res['remote_id'] as String?) ?? remoteId;
+    if (nextId != remoteId) {
+      await FarlinkNativeBridge.unregisterVideoTexture(remoteId);
+      await _activateSession(
+        ffi,
+        nextId,
+        displayName: session.displayName,
+        watchOnly: session.watchOnly,
+        viewOnlyLocked: session.viewOnlyLocked,
+        disconnectPrevious: false,
+      );
+    }
+    _updateSessionOverride(nextId, (s) => s.copyWith(connectionMode: mode));
+    _pullSnapshot(force: true);
+    final label = switch (mode) {
+      'direct' => '直连',
+      'p2p' => '打洞',
+      'relay' => '中继',
+      _ => '自动',
+    };
+    emitToast('正在通过「$label」模式重新建立连接');
+    return null;
+  }
+
+  bool updateDevicePreferences({
+    required DeviceEntry device,
+    required String connectionMode,
+    String lanAddress = '',
+    int lanPort = 52888,
+    int? qualityPreset,
+    int? targetFps,
+  }) {
+    final ffi = _ffi;
+    if (ffi == null) return false;
+    final rc = ffi.updateSettingsJson(
+      jsonEncode({
+        'device_preferences': {
+          'device_id': device.id,
+          'lan': device.lan,
+          'lan_device_id': device.lanDeviceId,
+          'connection_mode': connectionMode,
+          'lan_address': lanAddress.trim(),
+          'lan_port': lanPort,
+          if (qualityPreset != null) 'quality_preset': qualityPreset,
+          if (targetFps != null) 'target_fps': targetFps,
+        },
+      }),
+    );
+    if (rc == 0) {
+      _pullSnapshot(force: true);
+      emitToast('设备偏好设置已保存');
+      return true;
+    }
+    emitToast('保存设备偏好设置失败', isError: true);
+    return false;
   }
 
   /// First-use only. A guarded native operation rechecks eligibility at the
@@ -1880,7 +2094,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (ffi != null && nextId is String && nextId.isNotEmpty && nextId != remoteId) {
       unawaited(_activateSession(
         ffi, nextId, displayName: expected.displayName, watchOnly: expected.watchOnly,
-        viewOnlyLocked: expected.viewOnlyLocked,
+        viewOnlyLocked: expected.viewOnlyLocked, disconnectPrevious: false,
       ).whenComplete(() => FarlinkNativeBridge.unregisterVideoTexture(remoteId)));
       return;
     }
@@ -1902,9 +2116,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   bool setPersistStatsOverlay(bool enabled) => _savePreference(
       'show_network_overlay', enabled, (p) => p.showNetworkOverlay);
 
+  void setStatsOverlayOpacity(double opacity) {
+    state = state.copyWith(statsOverlayOpacity: opacity.clamp(0.4, 1.0));
+  }
+
+  void setStatsOverlayHorizontal(bool horizontal) {
+    state = state.copyWith(statsOverlayHorizontal: horizontal);
+  }
+
   Future<void> setFullscreen(bool enabled) async {
     state = state.copyWith(fullscreen: enabled);
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+    if (Platform.isMacOS && state.sessionViewId != null) {
+      await FarlinkNativeBridge.setSessionFullscreen(enabled);
+    } else if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
       try {
         await windowManager.setFullScreen(enabled);
       } catch (_) {}
@@ -2161,6 +2385,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void dispose() {
     _tickTimer?.cancel();
     releaseSessionInput();
+    if (_sessionHandlersRegistered) {
+      FarlinkNativeBridge.setSessionWindowHandlers();
+      if (state.sessionViewId != null) {
+        unawaited(FarlinkNativeBridge.closeSessionWindow());
+      }
+    }
     if (_mobilePlatform != null) {
       FarlinkNativeBridge.setMobileEventHandler(null);
       unawaited(FarlinkNativeBridge.stopMobile().catchError((Object _) {}));

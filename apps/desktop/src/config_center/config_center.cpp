@@ -159,6 +159,24 @@ auto PortableDisplayResolutionsJson(
   return result;
 }
 
+std::optional<std::string> ParseConnectionModeValue(const Json& value) {
+  if (!value.is_string()) return std::nullopt;
+  const auto& mode = value.get_ref<const std::string&>();
+  if (mode == "auto" || mode == "direct" || mode == "p2p" || mode == "relay") {
+    return mode;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> ParseLanAddressValue(const Json& value) {
+  if (!value.is_string()) return std::nullopt;
+  const auto& addr = value.get_ref<const std::string&>();
+  if (addr.empty() || addr.size() > 255 || addr.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+  return addr;
+}
+
 std::optional<Json> ParseWindowSize(const Json& size) {
   if (!size.is_array() || size.size() != 2 ||
       !ParseDeviceNumber(640, 32768)(size[0]) || !ParseDeviceNumber(360, 32768)(size[1]))
@@ -745,6 +763,23 @@ int ConfigCenter::Load() {
   device_trackpad_pinch_zoom_ = read_device_numbers("device_trackpad_pinch_zoom", 0, 1);
   device_floating_ball_docked_right_ = read_device_numbers("device_floating_ball_docked_right", 0, 1);
   device_floating_ball_pos_y_ = read_device_numbers("device_floating_ball_pos_y", 12, 4096);
+  device_preferred_lan_port_ = read_device_numbers("device_preferred_lan_port", 1, 65535);
+  {
+    const char* text = ini_->GetValue(section_, "device_connection_mode", nullptr);
+    device_connection_mode_.clear();
+    if (text) {
+      const auto saved = Json::parse(text, nullptr, false);
+      device_connection_mode_ = ReadDeviceMap(saved, ParseConnectionModeValue, false, "device_connection_mode");
+    }
+  }
+  {
+    const char* text = ini_->GetValue(section_, "device_preferred_lan_address", nullptr);
+    device_preferred_lan_address_.clear();
+    if (text) {
+      const auto saved = Json::parse(text, nullptr, false);
+      device_preferred_lan_address_ = ReadDeviceMap(saved, ParseLanAddressValue, false, "device_preferred_lan_address");
+    }
+  }
   bitrate_tiers_.clear();
   const auto saved_tiers = nlohmann::json::parse(
       ini_->GetValue(section_, "video_bitrate_tiers", "[]"), nullptr, false);
@@ -1098,6 +1133,12 @@ int ConfigCenter::Save() {
     }
     ini_->SetValue(section_, "device_port_forward_rules",
                   rule_sets.dump().c_str());
+    ini_->SetValue(section_, "device_connection_mode",
+                  nlohmann::json(device_connection_mode_).dump().c_str());
+    ini_->SetValue(section_, "device_preferred_lan_address",
+                  nlohmann::json(device_preferred_lan_address_).dump().c_str());
+    ini_->SetValue(section_, "device_preferred_lan_port",
+                  nlohmann::json(device_preferred_lan_port_).dump().c_str());
   }
 
   SI_Error rc = CommitIni();
@@ -2582,6 +2623,66 @@ int ConfigCenter::SetMacPermissionPromptDismissed(bool dismissed) {
   if (StoreValues({{"mac_permission_prompt_dismissed", dismissed ? "true" : "false"}}) != 0)
     return -1;
   mac_permission_prompt_dismissed_ = dismissed;
+  return 0;
+}
+
+std::string ConfigCenter::GetDeviceConnectionMode(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  if (device.empty()) return "auto";
+  const auto found = device_connection_mode_.find(DeviceSelector(device));
+  return found == device_connection_mode_.end() ? std::string("auto") : found->second;
+}
+
+int ConfigCenter::SetDeviceConnectionMode(const std::string& device, const std::string& mode) {
+  if (device.empty()) return -1;
+  if (mode != "auto" && mode != "direct" && mode != "p2p" && mode != "relay") return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  if (GetDeviceConnectionMode(selector) == mode) return 0;
+  auto modes = device_connection_mode_;
+  if (mode == "auto") modes.erase(selector);
+  else modes[selector] = mode;
+  if (StoreValues({{"device_connection_mode", nlohmann::json(modes).dump()}}) != 0) return -1;
+  device_connection_mode_ = std::move(modes);
+  return 0;
+}
+
+std::string ConfigCenter::GetDevicePreferredLanAddress(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  if (device.empty()) return "";
+  const auto found = device_preferred_lan_address_.find(DeviceSelector(device));
+  return found == device_preferred_lan_address_.end() ? std::string{} : found->second;
+}
+
+int ConfigCenter::SetDevicePreferredLanAddress(const std::string& device, const std::string& address) {
+  if (device.empty() || address.size() > 255 || address.find('\0') != std::string::npos) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  if (GetDevicePreferredLanAddress(selector) == address) return 0;
+  auto addrs = device_preferred_lan_address_;
+  if (address.empty()) addrs.erase(selector);
+  else addrs[selector] = address;
+  if (StoreValues({{"device_preferred_lan_address", nlohmann::json(addrs).dump()}}) != 0) return -1;
+  device_preferred_lan_address_ = std::move(addrs);
+  return 0;
+}
+
+int ConfigCenter::GetDevicePreferredLanPort(const std::string& device) const {
+  std::lock_guard lock(preferences_mutex_);
+  if (device.empty()) return 52888;
+  const auto found = device_preferred_lan_port_.find(DeviceSelector(device));
+  return found == device_preferred_lan_port_.end() ? 52888 : found->second;
+}
+
+int ConfigCenter::SetDevicePreferredLanPort(const std::string& device, int port) {
+  if (device.empty() || port < 1 || port > 65535) return -1;
+  std::lock_guard lock(preferences_mutex_);
+  const auto selector = DeviceSelector(device);
+  if (GetDevicePreferredLanPort(selector) == port) return 0;
+  auto ports = device_preferred_lan_port_;
+  ports[selector] = port;
+  if (StoreValues({{"device_preferred_lan_port", nlohmann::json(ports).dump()}}) != 0) return -1;
+  device_preferred_lan_port_ = std::move(ports);
   return 0;
 }
 

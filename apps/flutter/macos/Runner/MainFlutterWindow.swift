@@ -15,7 +15,9 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     FarlinkNativePlugin.register(
-      with: flutterViewController.registrar(forPlugin: "FarlinkNativePlugin")
+      with: flutterViewController.registrar(forPlugin: "FarlinkNativePlugin"),
+      mainWindow: self,
+      engine: flutterViewController.engine
     )
 
     super.awakeFromNib()

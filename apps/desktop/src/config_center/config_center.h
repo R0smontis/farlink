@@ -286,6 +286,9 @@ class ConfigCenter {
   // loopback local listen port -> remote loopback destination port.
   int SetPortForwardRules(const std::string& device,
                           const std::map<std::uint16_t, std::uint16_t>& rules);
+  int SetDeviceConnectionMode(const std::string& device, const std::string& mode);
+  int SetDevicePreferredLanAddress(const std::string& device, const std::string& address);
+  int SetDevicePreferredLanPort(const std::string& device, int port);
 
   // read config
 
@@ -408,6 +411,9 @@ class ConfigCenter {
   std::set<std::uint16_t> GetPortForwardAllowlist(const std::string& device) const;
   std::map<std::uint16_t, std::uint16_t> GetPortForwardRules(
       const std::string& device) const;
+  std::string GetDeviceConnectionMode(const std::string& device) const;
+  std::string GetDevicePreferredLanAddress(const std::string& device) const;
+  int GetDevicePreferredLanPort(const std::string& device) const;
 
   int Load();
   int Save();
@@ -546,6 +552,9 @@ class ConfigCenter {
   std::map<std::string, std::set<std::uint16_t>> device_port_forward_allowlist_;
   std::map<std::string, std::map<std::uint16_t, std::uint16_t>>
       device_port_forward_rules_;
+  std::map<std::string, std::string> device_connection_mode_;
+  std::map<std::string, std::string> device_preferred_lan_address_;
+  std::map<std::string, int> device_preferred_lan_port_;
 };
 }  // namespace crossdesk
 #endif

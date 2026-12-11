@@ -38,6 +38,20 @@ void GuiRuntime::InitializeLan() {
   hooks.error = [this](const std::string& error) {
     if (!lan_stopping_ && !stopping_) lan_error_ = error;
   };
+  hooks.prove_trust = [this](const std::string& nonce) -> nlohmann::json {
+    if (!trusted_devices_) throw std::runtime_error("identity_unavailable");
+    const std::string dev_id =
+        client_id_[0] ? ("C-" + std::string(client_id_)) : lan_->identity().id();
+    return trusted_devices_->Prove(nonce, dev_id, GetHostName());
+  };
+  hooks.verify_trust = [this](const nlohmann::json& proof,
+                              const std::string& nonce) -> bool {
+    if (!trusted_devices_ || !IncomingAssistanceAllowed()) return false;
+    TrustedDevices::ProofFailure failure;
+    const auto verified = TrustedDevices::Verify(proof, nonce, &failure);
+    if (!verified) return false;
+    return trusted_devices_->Contains(verified->public_key, AllowAccountTrust());
+  };
   hooks.prepare = [this](const std::shared_ptr<lan::Session>& session) {
     // Only the host side captures. An outgoing controller must negotiate and
     // receive media without local screen-capture permission; requiring
@@ -203,7 +217,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     auto props = std::make_shared<RemoteSession>();
     props->remember_password_ = remember_password;
     props->true_color_444_ = true_color ? *true_color : config_center_->IsVideoTrueColor444();
-    if (remember_password && lan::ValidPassword(password))
+    if (lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());
     // Consume the one-shot view-only launch flag regardless of how this
     // connection was initiated. It applies before any input capture can
@@ -220,6 +234,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     auto session = lan_->Connect(address, port, std::move(password), route_hint, expected_certificate);
     lan_connecting_ = session;
     props->lan_session_ = session;
+    props->requested_connection_mode_ = "direct";
     props->remote_id_ = session->key;
     props->lan_endpoint_address_ = address;
     props->lan_endpoint_port_ = port;

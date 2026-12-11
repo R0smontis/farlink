@@ -46,8 +46,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _surfaceKey = GlobalKey();
   Rect? _menuAnchor;
   Rect? _safetyAnchor;
+  Rect? _networkAnchor;
   bool _menuFromBall = false;
   double _trafficLightCenter = 16;
+  (String, int, int, int)? _lastFittedRemoteKey;
   final _annotations = ViewAnnotations();
   bool _actualSize = false;
   bool _annotating = false;
@@ -70,7 +72,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   bool get _canFocusViewport =>
       _windowFocused && _appActive && !_localDialogOpen &&
-      _menuAnchor == null && _safetyAnchor == null;
+      _menuAnchor == null && _safetyAnchor == null && _networkAnchor == null;
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final key = event.physicalKey;
@@ -81,11 +83,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       if (event is KeyUpEvent) _localKeys.remove(key);
       return result;
     }
-    if (_menuAnchor != null || _safetyAnchor != null) {
+    if (_menuAnchor != null || _safetyAnchor != null || _networkAnchor != null) {
       if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape) {
         _localKeys[key] = KeyEventResult.handled;
         if (_menuAnchor != null) _closeControlCenter();
         if (_safetyAnchor != null) _closeSafetyPopover();
+        if (_networkAnchor != null) _closeNetworkPopover();
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -384,7 +387,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   Future<void> _alignWithTrafficLights() async {
-    final center = await FarlinkNativeBridge.trafficLightCenter();
+    final forSession =
+        ref.read(farlinkControllerProvider).sessionViewId != null;
+    final center = await FarlinkNativeBridge.trafficLightCenter(
+      forSessionWindow: forSession,
+    );
     if (mounted && center != null && center != _trafficLightCenter) {
       setState(() => _trafficLightCenter = center);
     }
@@ -398,6 +405,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _setViewportFocus(null);
     setState(() {
       _safetyAnchor = null;
+      _networkAnchor = null;
       _menuAnchor =
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
       _menuFromBall = fromBall;
@@ -418,6 +426,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _setViewportFocus(null);
     setState(() {
       _menuAnchor = null;
+      _networkAnchor = null;
       _safetyAnchor =
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
     });
@@ -425,6 +434,26 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   void _closeSafetyPopover() {
     setState(() => _safetyAnchor = null);
+    _focusNode.requestFocus();
+    _syncViewportFocus();
+  }
+
+  void _openNetworkPopover(BuildContext anchor) {
+    final surface =
+        _surfaceKey.currentContext!.findRenderObject()! as RenderBox;
+    final button = anchor.findRenderObject()! as RenderBox;
+    _releaseInput();
+    _setViewportFocus(null);
+    setState(() {
+      _menuAnchor = null;
+      _safetyAnchor = null;
+      _networkAnchor =
+          button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
+    });
+  }
+
+  void _closeNetworkPopover() {
+    setState(() => _networkAnchor = null);
     _focusNode.requestFocus();
     _syncViewportFocus();
   }
@@ -545,6 +574,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         final s = value.activeSession;
         return (
           activeSessionId: value.activeSessionId,
+          sessionViewId: value.sessionViewId,
           activeTextureId: value.activeTextureId,
           fullscreen: value.fullscreen,
           mobileViewer: value.mobileViewer,
@@ -663,6 +693,35 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         : windowsTitleBar
         ? kWindowCaptionHeight
         : 38.0;
+    if (defaultTargetPlatform == TargetPlatform.macOS &&
+        ctrl.hasLiveCore &&
+        !state.mobileViewer &&
+        !state.fullscreen &&
+        !state.smallWindowMode &&
+        session.width > 0 &&
+        session.height > 0) {
+      final fitKey = (
+        session.remoteId,
+        session.width,
+        session.height,
+        barHeight.round(),
+      );
+      if (fitKey != _lastFittedRemoteKey) {
+        _lastFittedRemoteKey = fitKey;
+        final saveRestore = state.sessionViewId == null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          unawaited(
+            FarlinkNativeBridge.fitWindowToRemoteAspect(
+              videoWidth: fitKey.$2,
+              videoHeight: fitKey.$3,
+              topChromeHeight: barHeight,
+              saveRestoreFrame: saveRestore,
+            ),
+          );
+        });
+      }
+    }
     // Read outside SafeArea: opposite gutters can move the picture without
     // changing its fitted size or the viewport constraints.
     final mobileInsets = state.mobileViewer
@@ -702,12 +761,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       mobileInsets: mobileInsets,
                       pointerEpoch: pointerEpoch,
                       shellRemote: session.shellFileDrag && !session.viewOnlyLocked &&
-                              _menuAnchor == null && _safetyAnchor == null && !_localDialogOpen
+                              _menuAnchor == null && _safetyAnchor == null &&
+                              _networkAnchor == null && !_localDialogOpen
                           ? session.remoteId
                           : null,
                       shellClipKey: _surfaceKey,
                       shellTopInset: state.fullscreen ? (showTopBar ? barHeight : 12) : barHeight,
                       shellDisplayRevision: session.shellDisplayRevision,
+                      shellForSessionWindow: state.sessionViewId != null,
                       transformController: _transformCtrl,
                       onScaleChanged: _updateZoomScale,
                       onPointerEvent: (flag, nx, ny, wheel, isHover) {
@@ -770,6 +831,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                             title: session.displayName,
                             height: barHeight,
                             leadingInset: macTitleBar ? 84 : 12,
+                            macSessionWindow:
+                                macTitleBar && state.sessionViewId != null,
                             opacity: state.smallWindowOpacity,
                             onOpacityChanged: ctrl.setSmallWindowOpacity,
                             onRestore: () => ctrl.setSmallWindowMode(false),
@@ -779,7 +842,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                             title: session.displayName,
                             status: session.status,
                             traversal: session.traversal,
-                            onOpenNetwork: ctrl.toggleStatsOverlay,
+                            onOpenNetwork: _openNetworkPopover,
                             displayLabel: session.displayLabel,
                             privacyBadge: session.privacyBadge,
                             microphoneActive: session.microphoneActive,
@@ -813,6 +876,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                                   create: !session.ownsVirtual);
                             } : null,
                             windowsTitleBar: windowsTitleBar,
+                            macSessionWindow:
+                                macTitleBar && state.sessionViewId != null,
                             duration: _elapsed,
                             onWindowsClose: ctrl.disconnectActiveSession,
                             watchOnly: session.watchOnly,
@@ -836,25 +901,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   ),
                 ),
 
-                SessionNetworkPanel(
+                SessionNetworkHudOverlay(
                   viewport: constraints.biggest,
                   visible: state.showStatsOverlay && !state.smallWindowMode,
                   onClose: ctrl.toggleStatsOverlay,
-                  onCopyAll: () {
-                    final s = _elapsed.value.inSeconds;
-                    final clock = [
-                      s ~/ 3600,
-                      s ~/ 60 % 60,
-                      s % 60,
-                    ].map((n) => n.toString().padLeft(2, '0')).join(':');
-                    Clipboard.setData(
-                      ClipboardData(
-                        text: ctrl.sessionNetworkSummary(durationText: clock),
-                      ),
-                    );
-                    ctrl.emitToast('已复制全部网络信息');
-                  },
                 ),
+
+                if (_networkAnchor case final anchor?)
+                  Positioned.fill(
+                    child: SessionNetworkPanel(
+                      viewport: constraints.biggest,
+                      visible: true,
+                      anchor: anchor,
+                      duration: _elapsed,
+                      onClose: _closeNetworkPopover,
+                      onCopyAll: () {
+                        final s = _elapsed.value.inSeconds;
+                        final clock = [
+                          s ~/ 3600,
+                          s ~/ 60 % 60,
+                          s % 60,
+                        ].map((n) => n.toString().padLeft(2, '0')).join(':');
+                        Clipboard.setData(
+                          ClipboardData(
+                            text: ctrl.sessionNetworkSummary(
+                              durationText: clock,
+                            ),
+                          ),
+                        );
+                        ctrl.emitToast('已复制全部网络信息');
+                      },
+                    ),
+                  ),
 
                 // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
                 if (session.watchOnly && !state.smallWindowMode)
@@ -974,6 +1052,7 @@ class _VideoViewport extends StatelessWidget {
     required this.shellClipKey,
     required this.shellTopInset,
     required this.shellDisplayRevision,
+    this.shellForSessionWindow = false,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -998,6 +1077,7 @@ class _VideoViewport extends StatelessWidget {
   final GlobalKey shellClipKey;
   final double shellTopInset;
   final (int?, int) shellDisplayRevision;
+  final bool shellForSessionWindow;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
   final _RemotePointerDispatch onPointerEvent;
@@ -1120,6 +1200,7 @@ class _VideoViewport extends StatelessWidget {
                     shellClipKey: shellClipKey,
                     shellTopInset: shellTopInset,
                     shellDisplayRevision: shellDisplayRevision,
+                    shellForSessionWindow: shellForSessionWindow,
                     mobileLayout: insets == null
                         ? null
                         : (
@@ -1184,6 +1265,7 @@ class _RemotePointerSurface extends StatefulWidget {
     required this.shellClipKey,
     required this.shellTopInset,
     required this.shellDisplayRevision,
+    this.shellForSessionWindow = false,
   });
   final int textureId;
   final Size size;
@@ -1193,6 +1275,7 @@ class _RemotePointerSurface extends StatefulWidget {
   final GlobalKey shellClipKey;
   final double shellTopInset;
   final (int?, int) shellDisplayRevision;
+  final bool shellForSessionWindow;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -1220,6 +1303,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       coreHandleAddress: handle.address,
       commandAddress: command,
       request: {'op': op, 'token': _shellToken, ...fields},
+      forSessionWindow: widget.shellForSessionWindow,
     );
   }
 
@@ -1489,6 +1573,7 @@ class _SessionTopBar extends StatelessWidget {
     required this.ownsVirtualDisplay,
     required this.onChangeVirtualDisplay,
     required this.windowsTitleBar,
+    required this.macSessionWindow,
     required this.duration,
     required this.onWindowsClose,
     required this.onSendText,
@@ -1507,7 +1592,7 @@ class _SessionTopBar extends StatelessWidget {
   final double leadingInset;
   final bool mobile;
   final void Function(BuildContext) onOpenMenu;
-  final VoidCallback onOpenNetwork;
+  final void Function(BuildContext) onOpenNetwork;
   final String displayLabel;
   final PrivacyStatusBadge privacyBadge;
   final bool microphoneActive;
@@ -1519,6 +1604,7 @@ class _SessionTopBar extends StatelessWidget {
   final bool ownsVirtualDisplay;
   final VoidCallback? onChangeVirtualDisplay;
   final bool windowsTitleBar;
+  final bool macSessionWindow;
   final ValueListenable<Duration> duration;
   final VoidCallback onWindowsClose;
   final VoidCallback? onSendText;
@@ -1553,18 +1639,19 @@ class _SessionTopBar extends StatelessWidget {
     final watchColor = viewOnlyLocked
         ? tokens.textSecondary
         : tokens.textPrimary;
-    final networkButton = Semantics(
-      label: '网络状态',
-      button: true,
-      child: ShadButton.ghost(
-        key: const ValueKey('session-network-toggle'),
-        size: ShadButtonSize.sm,
-        width: compact ? 28 : null,
-        height: mobile ? 48 : 24,
-        padding: compact
-            ? const EdgeInsets.symmetric(horizontal: 3)
-            : const EdgeInsets.symmetric(horizontal: 6),
-        onPressed: onOpenNetwork,
+    final networkButton = Builder(
+      builder: (btnCtx) => Semantics(
+        label: '网络状态',
+        button: true,
+        child: ShadButton.ghost(
+          key: const ValueKey('session-network-toggle'),
+          size: ShadButtonSize.sm,
+          width: compact ? 28 : null,
+          height: mobile ? 48 : 24,
+          padding: compact
+              ? const EdgeInsets.symmetric(horizontal: 3)
+              : const EdgeInsets.symmetric(horizontal: 6),
+          onPressed: () => onOpenNetwork(btnCtx),
         child: compact
             ? _topBarTooltip(
                 '网络状态：$networkStatus',
@@ -1612,6 +1699,7 @@ class _SessionTopBar extends StatelessWidget {
                   ],
                 ],
               ),
+        ),
       ),
     );
     final watchButton = ShadButton.ghost(
@@ -1653,12 +1741,18 @@ class _SessionTopBar extends StatelessWidget {
                 if (windowsTitleBar)
                   const Positioned.fill(
                     child: DragToMoveArea(child: SizedBox.expand()),
+                  )
+                else if (macSessionWindow)
+                  Positioned.fill(
+                    child: _MacSessionDragArea(child: const SizedBox.expand()),
                   ),
                 Row(
                   children: [
                     Flexible(
                       child: windowsTitleBar
                           ? DragToMoveArea(child: _title(tokens))
+                          : macSessionWindow
+                          ? _MacSessionDragArea(child: _title(tokens))
                           : _title(tokens),
                     ),
                     if (!mobile) ...[
@@ -1999,12 +2093,27 @@ class _ControlCenterGlyph extends CustomPainter {
       oldDelegate.color != color;
 }
 
+class _MacSessionDragArea extends StatelessWidget {
+  const _MacSessionDragArea({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.translucent,
+    onPanStart: (_) => unawaited(FarlinkNativeBridge.startSessionWindowDrag()),
+    onDoubleTap: () => unawaited(FarlinkNativeBridge.zoomSessionWindow()),
+    child: child,
+  );
+}
+
 /// ⑦ 小窗顶部条 (`ControlDeviceSmallWindowTopBar` in 05-界面结构.md).
 class _SmallWindowTopBar extends StatelessWidget {
   const _SmallWindowTopBar({
     required this.title,
     required this.height,
     required this.leadingInset,
+    required this.macSessionWindow,
     required this.opacity,
     required this.onOpacityChanged,
     required this.onRestore,
@@ -2014,6 +2123,7 @@ class _SmallWindowTopBar extends StatelessWidget {
   final String title;
   final double height;
   final double leadingInset;
+  final bool macSessionWindow;
   final double opacity;
   final ValueChanged<double> onOpacityChanged;
   final VoidCallback onRestore;
@@ -2022,6 +2132,15 @@ class _SmallWindowTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final titleText = Text(
+      title,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        color: tokens.textPrimary,
+      ),
+    );
     return Container(
       height: height,
       padding: EdgeInsets.only(left: leadingInset, right: 12),
@@ -2032,15 +2151,9 @@ class _SmallWindowTopBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: Text(
-              title,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: tokens.textPrimary,
-              ),
-            ),
+            child: macSessionWindow
+                ? _MacSessionDragArea(child: titleText)
+                : titleText,
           ),
           SizedBox(
             width: 72,

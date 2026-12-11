@@ -81,11 +81,22 @@ bool _sameRecent(DeviceEntry a, DeviceEntry b) =>
     a.hasSavedPassword == b.hasSavedPassword &&
     a.autoPaired == b.autoPaired &&
     a.thumbnailPath == b.thumbnailPath &&
-    a.fromAccount == b.fromAccount;
+    a.fromAccount == b.fromAccount &&
+    a.preferredConnectionMode == b.preferredConnectionMode &&
+    a.preferredLanAddress == b.preferredLanAddress &&
+    a.preferredLanPort == b.preferredLanPort &&
+    a.preferredQualityPreset == b.preferredQualityPreset &&
+    a.preferredFps == b.preferredFps;
 
 // The merge never uses account last-seen timestamps or public keys.
 bool _sameAccount(AccountDeviceEntry a, AccountDeviceEntry b) =>
     a.deviceId == b.deviceId &&
     a.name == b.name &&
     a.platform == b.platform &&
-    a.online == b.online;
+    a.online == b.online &&
+    a.presenceKnown == b.presenceKnown &&
+    a.preferredConnectionMode == b.preferredConnectionMode &&
+    a.preferredLanAddress == b.preferredLanAddress &&
+    a.preferredLanPort == b.preferredLanPort &&
+    a.preferredQualityPreset == b.preferredQualityPreset &&
+    a.preferredFps == b.preferredFps;

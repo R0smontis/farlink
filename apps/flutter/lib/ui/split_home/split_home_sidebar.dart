@@ -309,7 +309,8 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final d = widget.device;
-    final activeOnline = d.online || d.lan || d.connected;
+    final activeOnline =
+        d.online || d.connected || (d.lan && !d.presenceKnown);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 2),

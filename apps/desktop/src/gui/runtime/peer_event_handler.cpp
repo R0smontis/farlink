@@ -76,7 +76,8 @@ void PeerEventHandler::SendClientInfo(MiniRtcPeerPtr* peer,
 
   const nlohmann::json message = {{"type", "client_info"},
                                   {"version", CROSSDESK_VERSION},
-                                  {"platform", HostPlatformName(kClientPlatform)}};
+                                  {"platform", HostPlatformName(kClientPlatform)},
+                                  {"trust_auth_version", 1}};
   const std::string payload = message.dump();
   if (PeerSendSignalMessage(peer, payload.data(), payload.size()) != 0) {
     LOG_WARN("Failed to report client information");
@@ -131,13 +132,25 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
       (type == "presence" || type == "presence_update"))
     runtime->local_host_->Send({{"op", "signal"}, {"message", s}});
 #endif
-  if (type == "user_join_transmission" && j.contains("status") &&
+  if (type == "trust_auth_required" && j.contains("user_id") &&
+      j["user_id"].is_string()) {
+    bool is_host_peer = false;
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      is_host_peer = runtime->peer_events_.get() == handler;
+    }
+    if (is_host_peer) {
+      runtime->MarkPasswordlessController(j["user_id"].get<std::string>());
+    }
+  } else if (type == "user_join_transmission" && j.contains("status") &&
       j["status"] == "failed" && j.contains("transmission_id") &&
       j["transmission_id"].is_string()) {
     const auto props = runtime->FindRemoteSession(j["transmission_id"].get<std::string>());
     if (props && !props->closing_) {
       props->connection_auth_.Rejected(j);
-      if (props->connection_auth_.Get().incorrect_password)
+      const auto auth = props->connection_auth_.Get();
+      if (auth.incorrect_password ||
+          (auth.password_required && props->remote_password_[0] == '\0'))
         props->credential_rejected_.store(true, std::memory_order_release);
     }
   } else if (type == "presence") {
@@ -548,7 +561,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->preview_accepted_ = false;
         props->audio_allowed_ = false;
         props->clipboard_allowed_ = false;
-        props->clipboard_requested_ = false;
+        props->clipboard_requested_ =
+            !props->watch_only_.load() && !props->view_only_locked_.load();
         ++props->input_generation_;
         runtime->ResetRemoteServiceStatus(*props);
         {

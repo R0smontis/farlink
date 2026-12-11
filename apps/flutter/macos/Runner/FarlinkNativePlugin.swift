@@ -107,34 +107,65 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
 // MARK: - FarlinkNativePlugin
 
-final class FarlinkNativePlugin: NSObject, FlutterPlugin {
+final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
   private weak var view: NSView?
+  private weak var engine: FlutterEngine?
   private let textureRegistry: FlutterTextureRegistry
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
+  private var sessionWindow: NSWindow?
+  private var sessionViewController: FlutterViewController?
+  private var closingSessionProgrammatically = false
   private var savedNormalFrame: NSRect?
   private var savedMinSize: NSSize?
+  private var savedPreSessionFrame: NSRect?
+  private var savedPreSessionMinSize: NSSize?
   private static var sharedForCallback: FarlinkNativePlugin?
 
-  init(channel: FlutterMethodChannel, view: NSView?, registry: FlutterTextureRegistry) {
+  private var activeSessionTargetWindow: NSWindow? {
+    sessionWindow ?? window ?? NSApp.keyWindow
+  }
+
+  init(
+    channel: FlutterMethodChannel,
+    view: NSView?,
+    window: NSWindow?,
+    engine: FlutterEngine?,
+    registry: FlutterTextureRegistry
+  ) {
     self.channel = channel
     self.view = view
-    self.window = view?.window
+    self.window = window ?? view?.window
+    self.engine = engine
     self.textureRegistry = registry
     super.init()
     FarlinkNativePlugin.sharedForCallback = self
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
+    register(
+      with: registrar,
+      mainWindow: registrar.view?.window,
+      engine: (registrar.viewController as? FlutterViewController)?.engine
+    )
+  }
+
+  static func register(
+    with registrar: FlutterPluginRegistrar,
+    mainWindow: NSWindow?,
+    engine: FlutterEngine?
+  ) {
     let channel = FlutterMethodChannel(
       name: "cn.farlink.app/native",
       binaryMessenger: registrar.messenger
     )
     let instance = FarlinkNativePlugin(
       channel: channel,
-      view: registrar.view,
+      view: registrar.view ?? mainWindow?.contentViewController?.view,
+      window: mainWindow ?? registrar.view?.window,
+      engine: engine ?? (registrar.viewController as? FlutterViewController)?.engine,
       registry: registrar.textures
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
@@ -156,7 +187,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
       }
 
     case "shellDragView":
-      guard let view,
+      let forSession = args["forSessionWindow"] as? Bool ?? false
+      let targetView = forSession ? (sessionViewController?.view ?? view) : view
+      guard let targetView,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
             let commandAddr = (args["commandAddress"] as? NSNumber)?.int64Value,
             let request = args["request"] as? String,
@@ -166,7 +199,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
         return
       }
       let invoke = unsafeBitCast(command, to: FarlinkShellDragViewC.self)
-      result(request.withCString { invoke(core, Unmanaged.passUnretained(view).toOpaque(), $0) == 0 })
+      result(request.withCString { invoke(core, Unmanaged.passUnretained(targetView).toOpaque(), $0) == 0 })
 
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
@@ -188,7 +221,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
 
     case "windowDisplayPixels":
       let displayKey = NSDeviceDescriptionKey("NSScreenNumber")
-      guard let screen = window?.screen,
+      guard let screen = activeSessionTargetWindow?.screen ?? window?.screen,
             let id = screen.deviceDescription[displayKey] as? NSNumber,
             let mode = CGDisplayCopyDisplayMode(id.uint32Value) else {
         result(nil)
@@ -197,7 +230,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
       result(["width": mode.pixelWidth, "height": mode.pixelHeight])
 
     case "trafficLightCenter":
-      guard let window = window ?? NSApp.keyWindow,
+      let forSession = args["forSessionWindow"] as? Bool ?? false
+      let targetWin = forSession
+        ? (sessionWindow ?? window ?? NSApp.keyWindow)
+        : (window ?? NSApp.keyWindow)
+      guard let window = targetWin,
             let close = window.standardWindowButton(.closeButton),
             let content = window.contentView else {
         result(nil)
@@ -206,10 +243,57 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
       let center = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: content)
       result(Double(content.isFlipped ? center.y - content.bounds.minY : content.bounds.maxY - center.y))
 
+    case "openSessionWindow":
+      let title = args["title"] as? String ?? "Farlink"
+      let width = (args["width"] as? NSNumber)?.doubleValue ?? 1120.0
+      let height = (args["height"] as? NSNumber)?.doubleValue ?? 700.0
+      let viewId = openSessionWindow(title: title, width: width, height: height)
+      result(viewId.map { NSNumber(value: $0) })
+
+    case "closeSessionWindow":
+      closeSessionWindow()
+      result(nil)
+
+    case "focusSessionWindow":
+      focusSessionWindow()
+      result(nil)
+
+    case "setSessionFullscreen":
+      let enabled = args["enabled"] as? Bool ?? false
+      setSessionFullscreen(enabled: enabled)
+      result(nil)
+
+    case "startSessionWindowDrag":
+      if let win = sessionWindow, let event = NSApp.currentEvent {
+        win.performDrag(with: event)
+      }
+      result(nil)
+
+    case "zoomSessionWindow":
+      sessionWindow?.performZoom(nil)
+      result(nil)
+
     case "setSmallWindowMode":
       let enabled = args["enabled"] as? Bool ?? false
       let opacity = (args["opacity"] as? NSNumber)?.doubleValue ?? 1.0
       applySmallWindowMode(enabled: enabled, opacity: CGFloat(opacity))
+      result(nil)
+
+    case "fitWindowToRemoteAspect":
+      let vw = (args["videoWidth"] as? NSNumber)?.intValue ?? 0
+      let vh = (args["videoHeight"] as? NSNumber)?.intValue ?? 0
+      let chromeH = (args["topChromeHeight"] as? NSNumber)?.doubleValue ?? 0.0
+      let saveRestore = args["saveRestoreFrame"] as? Bool ?? true
+      fitWindowToRemoteAspect(
+        videoWidth: vw,
+        videoHeight: vh,
+        topChromeHeight: CGFloat(chromeH),
+        saveRestoreFrame: saveRestore
+      )
+      result(nil)
+
+    case "restorePreSessionWindowFrame":
+      restorePreSessionWindowFrame()
       result(nil)
 
     default:
@@ -260,8 +344,117 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
     textureRegistry.unregisterTexture(tid)
   }
 
+  private func openSessionWindow(title: String, width: Double, height: Double) -> Int64? {
+    if let existingWin = sessionWindow, let existingVc = sessionViewController {
+      existingWin.title = title
+      if existingWin.isMiniaturized {
+        existingWin.deminiaturize(nil)
+      }
+      existingWin.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+      return existingVc.viewIdentifier
+    }
+
+    guard let engine = self.engine ?? (window?.contentViewController as? FlutterViewController)?.engine else {
+      return nil
+    }
+
+    let vc = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
+    let darkBg = NSColor(srgbRed: 0.039, green: 0.043, blue: 0.055, alpha: 1.0)
+    vc.backgroundColor = darkBg
+
+    let visible = ((window ?? NSApp.keyWindow)?.screen ?? NSScreen.main)?.visibleFrame
+      ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let targetW = max(480, min(CGFloat(width), floor(visible.width * 0.85)))
+    let targetH = max(320, min(CGFloat(height), floor(visible.height * 0.85)))
+    let originX = round(visible.midX - targetW / 2.0)
+    let originY = round(visible.midY - targetH / 2.0)
+    let initialRect = NSRect(x: originX, y: originY, width: targetW, height: targetH)
+
+    let win = NSWindow(
+      contentRect: initialRect,
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    win.isReleasedWhenClosed = false
+    win.title = title
+    win.titlebarAppearsTransparent = true
+    win.titleVisibility = .hidden
+    win.isMovableByWindowBackground = false
+    win.backgroundColor = darkBg
+    win.minSize = NSSize(width: 480, height: 320)
+    win.collectionBehavior.insert(.fullScreenPrimary)
+    win.delegate = self
+    win.contentViewController = vc
+    win.setFrame(initialRect, display: true)
+
+    savedNormalFrame = nil
+    savedMinSize = nil
+    closingSessionProgrammatically = false
+    sessionViewController = vc
+    sessionWindow = win
+
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    return vc.viewIdentifier
+  }
+
+  private func closeSessionWindow() {
+    guard let win = sessionWindow else { return }
+    closingSessionProgrammatically = true
+    win.delegate = nil
+    win.contentViewController = nil
+    win.orderOut(nil)
+    win.close()
+    sessionWindow = nil
+    sessionViewController = nil
+    savedNormalFrame = nil
+    savedMinSize = nil
+    closingSessionProgrammatically = false
+  }
+
+  private func focusSessionWindow() {
+    guard let win = sessionWindow else { return }
+    if win.isMiniaturized {
+      win.deminiaturize(nil)
+    }
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  private func setSessionFullscreen(enabled: Bool) {
+    guard let win = sessionWindow else { return }
+    let isFull = win.styleMask.contains(.fullScreen)
+    if isFull != enabled {
+      win.toggleFullScreen(nil)
+    }
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if sender === sessionWindow && !closingSessionProgrammatically {
+      DispatchQueue.main.async { [weak self] in
+        self?.channel.invokeMethod("onSessionWindowCloseRequested", arguments: nil)
+      }
+      return false
+    }
+    return true
+  }
+
+  func windowDidEnterFullScreen(_ notification: Notification) {
+    if (notification.object as? NSWindow) === sessionWindow {
+      channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": true])
+    }
+  }
+
+  func windowDidExitFullScreen(_ notification: Notification) {
+    if (notification.object as? NSWindow) === sessionWindow {
+      channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": false])
+    }
+  }
+
   private func applySmallWindowMode(enabled: Bool, opacity: CGFloat) {
-    guard let win = window ?? NSApp.keyWindow else { return }
+    guard let win = activeSessionTargetWindow else { return }
     if enabled {
       if savedNormalFrame == nil {
         savedNormalFrame = win.frame
@@ -289,6 +482,83 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin {
         win.setFrame(restore, display: true, animate: true)
         savedNormalFrame = nil
       }
+    }
+  }
+
+  private func fitWindowToRemoteAspect(
+    videoWidth: Int,
+    videoHeight: Int,
+    topChromeHeight: CGFloat,
+    saveRestoreFrame: Bool
+  ) {
+    guard videoWidth > 0, videoHeight > 0, let win = activeSessionTargetWindow else { return }
+    if win.styleMask.contains(.fullScreen) || win.isZoomed || savedNormalFrame != nil {
+      return
+    }
+    if saveRestoreFrame && sessionWindow == nil && savedPreSessionFrame == nil {
+      savedPreSessionFrame = win.frame
+      savedPreSessionMinSize = win.minSize
+    }
+    let visible = (win.screen ?? NSScreen.main)?.visibleFrame
+      ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let chrome = max(0, topChromeHeight)
+    let maxVideoW = max(320, floor(visible.width * 0.90))
+    let maxVideoH = max(240, floor(visible.height * 0.90 - chrome))
+    let aspect = CGFloat(videoWidth) / CGFloat(videoHeight)
+    let backingScale = max(win.backingScaleFactor, 1.0)
+    let naturalW = CGFloat(videoWidth) / backingScale
+
+    var targetVideoW = naturalW
+    if aspect >= 1.0 {
+      targetVideoW = max(targetVideoW, min(780, maxVideoW))
+    }
+    targetVideoW = min(targetVideoW, maxVideoW)
+    var targetVideoH = targetVideoW / aspect
+    if targetVideoH > maxVideoH {
+      targetVideoH = maxVideoH
+      targetVideoW = targetVideoH * aspect
+    }
+
+    let finalW = max(320, round(targetVideoW))
+    let finalH = max(240, round(finalW / aspect + chrome))
+    if win.minSize.width > finalW || win.minSize.height > finalH {
+      win.minSize = NSSize(
+        width: min(win.minSize.width, finalW),
+        height: min(win.minSize.height, finalH)
+      )
+    }
+
+    let current = win.frame
+    var originX = round(current.midX - finalW / 2.0)
+    var originY = round(current.midY - finalH / 2.0)
+    originX = max(visible.minX, min(originX, visible.maxX - finalW))
+    originY = max(visible.minY, min(originY, visible.maxY - finalH))
+    win.setFrame(
+      NSRect(x: originX, y: originY, width: finalW, height: finalH),
+      display: true,
+      animate: true
+    )
+  }
+
+  private func restorePreSessionWindowFrame() {
+    guard savedPreSessionFrame != nil || savedPreSessionMinSize != nil else { return }
+    guard let win = window ?? NSApp.keyWindow else {
+      savedPreSessionFrame = nil
+      savedPreSessionMinSize = nil
+      return
+    }
+    if win.styleMask.contains(.fullScreen) {
+      savedPreSessionFrame = nil
+      savedPreSessionMinSize = nil
+      return
+    }
+    if let minSize = savedPreSessionMinSize {
+      win.minSize = minSize
+      savedPreSessionMinSize = nil
+    }
+    if let restore = savedPreSessionFrame {
+      win.setFrame(restore, display: true, animate: true)
+      savedPreSessionFrame = nil
     }
   }
 }

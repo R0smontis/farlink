@@ -163,7 +163,7 @@ struct RemoteSession {
   gallery::PreviewResolutionDebouncer preview_resolution_;
   std::chrono::steady_clock::time_point preview_request_at_{};
   std::atomic<bool> clipboard_allowed_{false};
-  std::atomic<bool> clipboard_requested_{false};
+  std::atomic<bool> clipboard_requested_{true};
   std::atomic<uint64_t> input_generation_{0};
   std::atomic<bool> audio_allowed_{false};
   std::atomic<int> gallery_preview_width_{0};
@@ -383,6 +383,7 @@ struct RemoteSession {
   // Shared by minirtc callbacks, Slint rendering and SDL audio callbacks.
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
+  std::string requested_connection_mode_ = "auto";
   int fps_ = 0;
   DisplayFpsEstimator display_fps_;
   std::chrono::steady_clock::time_point stats_refresh_time_;

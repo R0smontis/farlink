@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,12 +7,14 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import 'home_devices_provider.dart';
 import 'host_file_drop_prompt.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
+import '../dialogs/device_preferences_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
 import 'all_devices_page.dart';
@@ -33,8 +37,46 @@ class SplitHomeShell extends ConsumerStatefulWidget {
   ConsumerState<SplitHomeShell> createState() => _SplitHomeShellState();
 }
 
-class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
+class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
+    with WidgetsBindingObserver {
   ConnectErrorReport? _shownError;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(farlinkControllerProvider.notifier).refreshPermissions();
+    }
+  }
+
+  bool _isTrustedDevice(CoreSnapshot snapshot, DeviceEntry device) {
+    if (device.fromAccount || device.autoPaired) return true;
+    return snapshot.trustedDevices.any(
+      (t) =>
+          t.deviceId.isNotEmpty &&
+          (t.deviceId == device.id ||
+              (device.lanDeviceId.isNotEmpty &&
+                  t.deviceId == device.lanDeviceId)),
+    );
+  }
+
+  Future<void> _openDevicePreferences(DeviceEntry device) async {
+    await showShadDialog<bool>(
+      context: context,
+      builder: (_) => DevicePreferencesDialog(device: device),
+    );
+  }
 
   Future<void> _openQuickConnect(
     String remoteId, {
@@ -84,16 +126,35 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
     bool viewOnly = false,
   }) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    if (device.hasSavedPassword && !device.lan) {
-      await ctrl.connectById(
-        remoteId: device.id,
-        password: '',
-        rememberPassword: true,
-        viewOnly: viewOnly,
-      );
+    final appState = ref.read(farlinkControllerProvider);
+    if (appState.activeSessionId == device.id &&
+        appState.sessionViewId != null) {
+      unawaited(FarlinkNativeBridge.focusSessionWindow());
       return;
     }
-    if (device.lan && device.lanAddress.isNotEmpty) {
+    final snapshot = appState.snapshot;
+    final trusted = _isTrustedDevice(snapshot, device);
+
+    final preferDirect = device.preferredConnectionMode == 'direct';
+    final lanAddr = device.preferredLanAddress.isNotEmpty
+        ? device.preferredLanAddress
+        : device.lanAddress;
+    final lanPort = device.preferredLanAddress.isNotEmpty
+        ? device.preferredLanPort
+        : device.lanPort;
+
+    if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
+      if (trusted || device.hasSavedPassword) {
+        await ctrl.connectLan(
+          address: lanAddr,
+          port: lanPort,
+          password: '',
+          rememberPassword: device.hasSavedPassword,
+          savedDeviceId: device.lanDeviceId,
+          viewOnly: viewOnly,
+        );
+        return;
+      }
       final res =
           await showShadDialog<
             ({String password, bool remember, bool viewOnly})
@@ -102,18 +163,28 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
             builder: (_) => ConnectPasswordDialog(
               targetLabel: device.displayName.isNotEmpty
                   ? device.displayName
-                  : device.endpoint,
+                  : (device.endpoint.isNotEmpty ? device.endpoint : lanAddr),
               initialViewOnly: viewOnly,
             ),
           );
       if (res == null || !mounted) return;
       await ctrl.connectLan(
-        address: device.lanAddress,
-        port: device.lanPort,
+        address: lanAddr,
+        port: lanPort,
         password: res.password,
         rememberPassword: res.remember,
         savedDeviceId: device.lanDeviceId,
         viewOnly: res.viewOnly,
+      );
+      return;
+    }
+
+    if ((trusted || device.hasSavedPassword) && !device.lan) {
+      await ctrl.connectById(
+        remoteId: device.id,
+        password: '',
+        rememberPassword: device.hasSavedPassword,
+        viewOnly: viewOnly,
       );
       return;
     }
@@ -506,6 +577,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
             ),
             onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
             onOpenAccessibility: () => ctrl.openPermissionSettings(1),
+            onDismiss: ctrl.dismissPermissionGuide,
           ),
           Expanded(
             child: MobileHomeShell(
@@ -563,6 +635,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
       case HomeSection.allDevices:
         body = AllDevicesPage(
           onShowDeviceInfo: _showDeviceInfoDialog,
+          onEditPreferences: _openDevicePreferences,
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
         );
       case HomeSection.remoteAssist:
@@ -576,6 +649,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
         body = FavoritesPage(
           onAddFavorite: _openAddFavoriteDialog,
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
+          onEditPreferences: _openDevicePreferences,
           onShowDeviceInfo: (d) => _showDeviceInfoDialog(d, false),
         );
       case HomeSection.settings:
@@ -593,6 +667,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
               onOpenSettings: () => _openSettingsDialog(),
               onOpenTrusted: _openTrustedDialog,
               onRenameDevice: _renameDevice,
+              onEditPreferences: _openDevicePreferences,
               onDeleteDevice: _confirmDeleteDevice,
               onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
               onOpenAbout: _openAboutDialog,
@@ -606,6 +681,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell> {
               ),
               onOpenScreenRecording: () => ctrl.openPermissionSettings(0),
               onOpenAccessibility: () => ctrl.openPermissionSettings(1),
+              onDismiss: ctrl.dismissPermissionGuide,
             ),
             Expanded(
               child: HostFileDropPrompt(

@@ -3,6 +3,7 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_device_view.dart';
 import 'package:farlink_app/ui/session/session_network_panel.dart';
+import 'package:farlink_app/ui/split_home/mobile_home_shell.dart';
 import 'package:farlink_app/ui/split_home/remote_assist_page.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -53,7 +54,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byType(RemoteAssistPage), findsOneWidget);
+        expect(
+          find.byType(mobile ? MobileHomeShell : RemoteAssistPage),
+          findsOneWidget,
+        );
 
         var rootBuilds = 0;
         var sessionBuilds = 0;
@@ -109,7 +113,14 @@ void main() {
         final hiddenBuilds = (rootBuilds, sessionBuilds, panelBuilds);
         await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
         await tester.pumpAndSettle();
-        expect(find.text('网络状态'), findsOneWidget);
+        expect(find.byType(SessionNetworkPanel), findsOneWidget);
+        final toggleRect = tester.getRect(
+          find.byKey(const ValueKey('session-network-toggle')),
+        );
+        final panelRect = tester.getRect(
+          find.byKey(const ValueKey('session-network-popover-card')),
+        );
+        expect(panelRect.top, greaterThanOrEqualTo(toggleRect.bottom - 2));
         expect(find.text('12.5 ms'), findsWidgets);
         rootBuilds = sessionBuilds = panelBuilds = 0;
         for (var i = 13; i <= 24; i++) {
@@ -136,9 +147,21 @@ void main() {
         controller.cycleThemeMode();
         await tester.pumpAndSettle();
         expect(brightness(), Brightness.dark);
-        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+        await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
-        expect(find.text('网络状态'), findsNothing);
+        expect(find.byType(SessionNetworkPanel), findsNothing);
+
+        // Verify dark floating HUD overlay also isolates rebuilds.
+        controller.toggleStatsOverlay();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
+        rootBuilds = sessionBuilds = 0;
+        for (var i = 25; i <= 28; i++) {
+          controller.sample(session: reading(i).copyWith(traversal: 'relay'));
+          await tester.pump();
+        }
+        expect((rootBuilds, sessionBuilds), (0, 0));
+        expect(find.text('28.5 ms'), findsOneWidget);
 
         controller.sample(session: connected.copyWith(status: 'failed'));
         await tester.pumpAndSettle();
@@ -146,7 +169,10 @@ void main() {
         controller.sample();
         await tester.pumpAndSettle();
         expect(find.byType(ControlDeviceView), findsNothing);
-        expect(find.byType(RemoteAssistPage), findsOneWidget);
+        expect(
+          find.byType(mobile ? MobileHomeShell : RemoteAssistPage),
+          findsOneWidget,
+        );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpAndSettle();
 

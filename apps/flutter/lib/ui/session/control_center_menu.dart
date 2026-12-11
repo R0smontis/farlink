@@ -22,6 +22,7 @@ import 'keyboard_shortcut_settings.dart';
 enum _Group {
   display,
   quality,
+  connection,
   window,
   audio,
   security,
@@ -49,6 +50,7 @@ const _narrowWidth = 276.0;
 double _submenuWidth(_Group group) => switch (group) {
   _Group.display => 256,
   _Group.quality => 248,
+  _Group.connection => 256,
   _Group.window => 210,
   _Group.audio => 224,
   _Group.security => 316,
@@ -490,6 +492,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final groups = <_Group, (String, IconData)>{
       _Group.display: (displayLabel, LucideIcons.monitor),
       _Group.quality: ('画质', LucideIcons.image),
+      if (!mobile) _Group.connection: ('连接方式', LucideIcons.route),
       _Group.window: ('窗口', LucideIcons.appWindow),
       _Group.audio: ('声音', LucideIcons.volume2),
       _Group.security: ('安全', LucideIcons.shield),
@@ -748,6 +751,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         IconData? icon,
         bool? checked,
         String? inlineTag,
+        String? subtitle,
       }) => Builder(
         builder: (rowCtx) => row(
           label,
@@ -755,6 +759,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           icon: icon,
           checked: checked,
           inlineTag: inlineTag,
+          subtitle: subtitle,
           submenu: true,
           selected: _subGroup == target,
           onHover: sideBySide ? () => _openSubGroup(target, rowCtx) : null,
@@ -976,6 +981,33 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ],
           ],
         ],
+        _Group.connection => [
+          section(
+            session.lanAddress.isNotEmpty
+                ? '当前通道：局域网直连（选择后重新连接）'
+                : session.traversal == 'relay'
+                ? '当前通道：中继转发（选择后重新连接）'
+                : session.traversal == 'direct'
+                ? '当前通道：P2P 打洞（选择后重新连接）'
+                : '选择后将重新建立连接',
+          ),
+          for (final (mode, label, desc) in const [
+            ('auto', '自动（推荐）', '优先直连或打洞，不通时自动回退中继'),
+            ('direct', '直连', '使用局域网地址直接建立连接'),
+            ('p2p', '打洞（P2P）', '仅使用 P2P 打洞连接，不走中继服务器'),
+            ('relay', '中继', '强制通过安全中继服务器转发连接'),
+          ])
+            row(
+              label,
+              () {
+                widget.onClose();
+                ctrl.switchSessionConnectionMode(session.remoteId, mode);
+              },
+              checked: session.connectionMode == mode,
+              subtitle: desc,
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+        ],
         _Group.window => [
           row(
             '自适应',
@@ -1124,13 +1156,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ],
         _Group.tools => [
           if (interactive) ...[
-            if (session.clipboardRequested case final bool enabled)
-              row(
-                '共享剪贴板',
-                () => ctrl.setSessionClipboard(session.remoteId, !enabled),
-                checked: enabled,
-                icon: LucideIcons.clipboard,
-              ),
             row(
               '文件传输',
               () {

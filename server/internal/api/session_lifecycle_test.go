@@ -189,3 +189,83 @@ func TestActiveHostReconnectResumesAndExplicitLeaveCleansUp(t *testing.T) {
 	expectPresence(false)
 	assertStats(0, 0, 0)
 }
+
+func TestPasswordlessTrustedJoinGating(t *testing.T) {
+	cfg := config.Default()
+	cfg.DBPath = ":memory:"
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open in-memory store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	hub := signal.NewHub(cfg, st)
+	server := httptest.NewTLSServer(api.NewServer(cfg, st, hub).Handler())
+	t.Cleanup(server.Close)
+	certs := x509.NewCertPool()
+	certs.AddCert(server.Certificate())
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 3 * time.Second,
+		TLSClientConfig:  &tls.Config{RootCAs: certs, MinVersion: tls.VersionTLS12},
+	}
+	dial := func() *websocket.Conn {
+		t.Helper()
+		ws, _, err := dialer.Dial("wss"+strings.TrimPrefix(server.URL, "https")+"/", nil)
+		if err != nil {
+			t.Fatalf("dial trusted loopback WSS: %v", err)
+		}
+		t.Cleanup(func() { _ = ws.Close() })
+		return ws
+	}
+
+	host := dial()
+	hostPub, hostPriv := genEd25519(t)
+	hostID, _, _ := deviceKeyLogin(t, host, "", hostPub, hostPriv)
+
+	keyGuest := dial()
+	guestPub, guestPriv := genEd25519(t)
+	guestID, _, _ := deviceKeyLogin(t, keyGuest, "C-333444555", guestPub, guestPriv)
+
+	// 1. Legacy host (no trust_auth_version) rejects passwordless join.
+	sendJSON(t, keyGuest, map[string]any{"type": "join_transmission", "transmission_id": hostID + "@"})
+	if got := readJSON(t, keyGuest); got["type"] != "user_join_transmission" ||
+		got["status"] != "failed" || got["error_code"] != "PASSWORD_REQUIRED" {
+		t.Fatalf("expected PASSWORD_REQUIRED for legacy host, got %v", got)
+	}
+
+	// 2. Capable host advertises trust_auth_version=1.
+	sendJSON(t, host, map[string]any{
+		"type": "client_info", "platform": "macos", "version": "1.8.0", "trust_auth_version": 1,
+	})
+	// Wait briefly for hub to process client_info by doing a harmless ping/presence.
+	sendJSON(t, keyGuest, map[string]any{"type": "recent_connections_presence", "devices": []string{hostID}})
+	_ = readJSON(t, keyGuest)
+
+	// 3. Unauthenticated legacy controller (no publicKey) still rejected without password.
+	noKeyGuest := dial()
+	sendJSON(t, noKeyGuest, map[string]any{"type": "login", "user_id": "C-444555666"})
+	if got := readJSON(t, noKeyGuest); got["status"] != "success" {
+		t.Fatal("legacy guest login failed")
+	}
+	sendJSON(t, noKeyGuest, map[string]any{"type": "join_transmission", "transmission_id": hostID + "@"})
+	if got := readJSON(t, noKeyGuest); got["type"] != "user_join_transmission" ||
+		got["status"] != "failed" || got["error_code"] != "PASSWORD_REQUIRED" {
+		t.Fatalf("expected PASSWORD_REQUIRED for unauthenticated controller, got %v", got)
+	}
+
+	// 4. Device-key controller + trust-capable host succeeds without password and notifies host.
+	sendJSON(t, keyGuest, map[string]any{"type": "join_transmission", "transmission_id": hostID + "@"})
+	gt := readJSON(t, keyGuest)
+	ht := readJSON(t, host)
+	if gt["type"] != "session_ticket" || ht["type"] != "session_ticket" {
+		t.Fatalf("expected session_ticket frames, got guest=%v host=%v", gt, ht)
+	}
+	trustReq := readJSON(t, host)
+	if trustReq["type"] != "trust_auth_required" || trustReq["user_id"] != guestID {
+		t.Fatalf("expected trust_auth_required for guest=%s, got %v", guestID, trustReq)
+	}
+	joinNotice := readJSON(t, host)
+	if joinNotice["type"] != "user_join_transmission" || joinNotice["status"] != "success" ||
+		joinNotice["trust_auth_required"] != true {
+		t.Fatalf("expected joinNotice with trust_auth_required=true, got %v", joinNotice)
+	}
+}

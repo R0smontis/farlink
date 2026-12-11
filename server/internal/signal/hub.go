@@ -36,6 +36,7 @@ type Client struct {
 	version              string
 	iceConfigVersion     int
 	sessionResumeVersion int
+	trustAuthVersion     int
 	accountUserID        int64 // >0 when this device's public key is bound to an account
 	challenge            *pendingChallenge
 	subscriptions        map[string]struct{}
@@ -61,6 +62,12 @@ func (c *Client) identity() (userID, pubKey, platform, version string, iceVer, r
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.userID, c.publicKey, c.platform, c.version, c.iceConfigVersion, c.sessionResumeVersion, c.accountUserID
+}
+
+func (c *Client) trustAuthVer() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.trustAuthVersion
 }
 
 type activeSession struct {

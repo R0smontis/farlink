@@ -269,6 +269,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool PrepareSharedGuiIdentity(bool import_existing);
   bool CanConfigureSameAccountControl() const;
   bool AllowAccountTrust() const;
+  void MarkPasswordlessController(const std::string& remote_id);
+  bool IsPasswordlessController(const std::string& remote_id);
   bool TrustedControllerAllowed(const std::string& remote_id);
   bool BeginControllerTrust(const std::string& remote_id, PeerEventHandler* events, uint64_t transport);
   void ForgetControllerTrust(const std::string& remote_id, PeerEventHandler* events);
@@ -386,6 +388,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   uint64_t next_incoming_confirmation_ticket_ = 0;
   // The disk cache never grants account trust before verified reconciliation.
   std::atomic<bool> account_mesh_current_{false};
+  std::unordered_set<std::string> passwordless_controllers_;
+  std::unordered_map<std::string, std::string> pending_connection_mode_overrides_;
   // Account Sync & Auto-Mesh runtime (Phase 3).
   void SetServerCapabilities(const ServerCapabilities& caps);
   ServerCapabilities GetServerCapabilities() const;

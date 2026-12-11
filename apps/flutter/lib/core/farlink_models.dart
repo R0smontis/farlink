@@ -24,6 +24,7 @@ enum CaptureSleepProtection {
 class LocalDeviceState {
   const LocalDeviceState({
     this.deviceId = '',
+    this.hostName = '',
     this.password = '',
     this.passwordChangePending = false,
     this.passwordChangeError = '',
@@ -65,6 +66,7 @@ class LocalDeviceState {
        reportedLanListening = lanListening;
 
   final String deviceId;
+  final String hostName;
   final String password;
   final bool passwordChangePending;
   final String passwordChangeError;
@@ -113,6 +115,7 @@ class LocalDeviceState {
     final receivePath = j['file_transfer_save_path'];
     return LocalDeviceState(
       deviceId: j['device_id'] as String? ?? '',
+      hostName: j['host_name'] as String? ?? '',
       password: j['password'] as String? ?? '',
       passwordChangePending: j['password_change_pending'] as bool? ?? false,
       passwordChangeError: j['password_change_error'] as String? ?? '',
@@ -194,13 +197,17 @@ class PermissionState {
   final bool screenRecording;
   final bool accessibility;
   final bool requiresGuide;
+  bool get allGranted => screenRecording && accessibility;
 
   factory PermissionState.fromJson(Map<String, dynamic> j) {
+    final sr = j['screen_recording'] as bool? ?? true;
+    final ax = j['accessibility'] as bool? ?? true;
+    final guide = j['requires_permission_guide'] as bool? ?? false;
     return PermissionState(
       platform: j['platform'] as String? ?? 'unknown',
-      screenRecording: j['screen_recording'] as bool? ?? true,
-      accessibility: j['accessibility'] as bool? ?? true,
-      requiresGuide: j['requires_permission_guide'] as bool? ?? false,
+      screenRecording: sr,
+      accessibility: ax,
+      requiresGuide: guide && !(sr && ax),
     );
   }
 }
@@ -212,7 +219,13 @@ class AccountDeviceEntry {
     required this.platform,
     required this.publicKey,
     required this.online,
+    this.presenceKnown = false,
     required this.lastSeen,
+    this.preferredConnectionMode = 'auto',
+    this.preferredLanAddress = '',
+    this.preferredLanPort = 52888,
+    this.preferredQualityPreset = 0,
+    this.preferredFps = 60,
   });
 
   final String deviceId;
@@ -220,7 +233,13 @@ class AccountDeviceEntry {
   final String platform;
   final String publicKey;
   final bool online;
+  final bool presenceKnown;
   final int lastSeen;
+  final String preferredConnectionMode;
+  final String preferredLanAddress;
+  final int preferredLanPort;
+  final int preferredQualityPreset;
+  final int preferredFps;
 
   factory AccountDeviceEntry.fromJson(Map<String, dynamic> j) {
     return AccountDeviceEntry(
@@ -229,7 +248,15 @@ class AccountDeviceEntry {
       platform: j['platform'] as String? ?? 'unknown',
       publicKey: j['public_key'] as String? ?? '',
       online: j['online'] as bool? ?? false,
+      presenceKnown: j['presence_known'] as bool? ?? false,
       lastSeen: (j['last_seen'] as num?)?.toInt() ?? 0,
+      preferredConnectionMode:
+          j['preferred_connection_mode'] as String? ?? 'auto',
+      preferredLanAddress: j['preferred_lan_address'] as String? ?? '',
+      preferredLanPort: (j['preferred_lan_port'] as num?)?.toInt() ?? 52888,
+      preferredQualityPreset:
+          (j['preferred_quality_preset'] as num?)?.toInt() ?? 0,
+      preferredFps: (j['preferred_fps'] as num?)?.toInt() ?? 60,
     );
   }
 }
@@ -334,6 +361,11 @@ class DeviceEntry {
     this.autoPaired = false,
     this.thumbnailPath = '',
     this.fromAccount = false,
+    this.preferredConnectionMode = 'auto',
+    this.preferredLanAddress = '',
+    this.preferredLanPort = 52888,
+    this.preferredQualityPreset = 0,
+    this.preferredFps = 60,
   });
 
   final String id;
@@ -353,6 +385,11 @@ class DeviceEntry {
   final bool autoPaired;
   final String thumbnailPath;
   final bool fromAccount;
+  final String preferredConnectionMode;
+  final String preferredLanAddress;
+  final int preferredLanPort;
+  final int preferredQualityPreset;
+  final int preferredFps;
 
   factory DeviceEntry.fromJson(Map<String, dynamic> j) {
     return DeviceEntry(
@@ -372,6 +409,13 @@ class DeviceEntry {
       hasSavedPassword: j['has_saved_password'] as bool? ?? false,
       autoPaired: j['auto_paired'] as bool? ?? false,
       thumbnailPath: j['thumbnail_path'] as String? ?? '',
+      preferredConnectionMode:
+          j['preferred_connection_mode'] as String? ?? 'auto',
+      preferredLanAddress: j['preferred_lan_address'] as String? ?? '',
+      preferredLanPort: (j['preferred_lan_port'] as num?)?.toInt() ?? 52888,
+      preferredQualityPreset:
+          (j['preferred_quality_preset'] as num?)?.toInt() ?? 0,
+      preferredFps: (j['preferred_fps'] as num?)?.toInt() ?? 60,
     );
   }
 }
@@ -435,6 +479,7 @@ class RemoteSessionState {
     this.lanDeviceId = '',
     this.status = 'connecting',
     this.traversal = 'unknown',
+    this.connectionMode = 'auto',
     this.width = 0,
     this.height = 0,
     this.fps = 0,
@@ -478,6 +523,7 @@ class RemoteSessionState {
   final String lanDeviceId;
   final String status;
   final String traversal;
+  final String connectionMode;
   final int width;
   final int height;
   final int fps;
@@ -523,6 +569,7 @@ class RemoteSessionState {
     String? displayName,
     String? status,
     String? traversal,
+    String? connectionMode,
     int? width,
     int? height,
     int? fps,
@@ -559,6 +606,7 @@ class RemoteSessionState {
       lanDeviceId: lanDeviceId,
       status: status ?? this.status,
       traversal: traversal ?? this.traversal,
+      connectionMode: connectionMode ?? this.connectionMode,
       width: width ?? this.width,
       height: height ?? this.height,
       fps: fps ?? this.fps,
@@ -615,6 +663,7 @@ class RemoteSessionState {
       lanDeviceId: j['lan_device_id'] as String? ?? '',
       status: j['status'] as String? ?? 'connecting',
       traversal: j['traversal'] as String? ?? 'unknown',
+      connectionMode: j['connection_mode'] as String? ?? 'auto',
       width: (j['width'] as num?)?.toInt() ?? 0,
       height: (j['height'] as num?)?.toInt() ?? 0,
       fps: (j['fps'] as num?)?.toInt() ?? 0,
@@ -779,8 +828,10 @@ class CoreSnapshot {
           lanAddress: existing.lanAddress,
           lanPort: existing.lanPort,
           lanDeviceId: existing.lanDeviceId,
-          online: existing.online || ad.online,
-          presenceKnown: true,
+          online: ad.presenceKnown
+              ? ad.online
+              : (existing.online || ad.online),
+          presenceKnown: existing.presenceKnown || ad.presenceKnown,
           connected: existing.connected,
           platform: existing.platform != 'unknown'
               ? existing.platform
@@ -790,15 +841,29 @@ class CoreSnapshot {
           autoPaired: existing.autoPaired,
           thumbnailPath: existing.thumbnailPath,
           fromAccount: true,
+          preferredConnectionMode: existing.preferredConnectionMode != 'auto'
+              ? existing.preferredConnectionMode
+              : ad.preferredConnectionMode,
+          preferredLanAddress: existing.preferredLanAddress.isNotEmpty
+              ? existing.preferredLanAddress
+              : ad.preferredLanAddress,
+          preferredLanPort: existing.preferredLanPort,
+          preferredQualityPreset: existing.preferredQualityPreset,
+          preferredFps: existing.preferredFps,
         );
       } else {
         byId[ad.deviceId] = DeviceEntry(
           id: ad.deviceId,
           displayName: ad.name.isNotEmpty ? ad.name : ad.deviceId,
           online: ad.online,
-          presenceKnown: true,
+          presenceKnown: ad.presenceKnown,
           platform: ad.platform,
           fromAccount: true,
+          preferredConnectionMode: ad.preferredConnectionMode,
+          preferredLanAddress: ad.preferredLanAddress,
+          preferredLanPort: ad.preferredLanPort,
+          preferredQualityPreset: ad.preferredQualityPreset,
+          preferredFps: ad.preferredFps,
         );
       }
     }

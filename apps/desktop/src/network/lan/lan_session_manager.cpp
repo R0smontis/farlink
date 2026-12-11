@@ -358,7 +358,7 @@ SessionManager::SessionPtr SessionManager::Connect(
     std::string_view saved_device_id, const std::string& expected_certificate) {
   if (stopping_ || sessions_.size() >= 24 || (controller_peer_ && !sessions_.empty()))
     throw std::runtime_error("LAN connection limit reached");
-  if (!ValidPassword(password)) {
+  if (!(password.empty() && hooks_.prove_trust) && !ValidPassword(password)) {
     Wipe(password);
     throw std::runtime_error("InvalidAccessPasswordFormat");
   }
@@ -390,6 +390,15 @@ void SessionManager::BeginAuth(const SessionPtr& s) {
   s->phase = Session::AwaitAuthResult;
   s->deadline = Clock::now() + std::chrono::seconds(10);
   s->auth_request = RandomHex(16);
+  if (s->password.empty() && hooks_.prove_trust) {
+    Json auth = {{"type", "auth"},
+                 {"request_id", s->auth_request},
+                 {"password", ""},
+                 {"auth_mode", "trust"},
+                 {"capabilities", Capabilities()}};
+    Send(s, std::move(auth));
+    return;
+  }
   Json auth = {{"type", "auth"},
                {"request_id", s->auth_request},
                {"password", std::exchange(s->password, {})},
@@ -632,6 +641,22 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     Capable(j, s->channel->remote_address.find(':') != std::string::npos);
     s->auth_request = j.at("request_id");
     auto& submitted = j["password"].get_ref<std::string&>();
+    if (submitted.empty() && j.value("auth_mode", std::string{}) == "trust" &&
+        hooks_.verify_trust) {
+      const auto delay =
+          credential_work_limiter_.Admit(s->channel->remote_address);
+      if (delay > 0) {
+        Fail(s, "AuthenticationRateLimited", delay);
+        return;
+      }
+      s->trust_nonce = RandomHex(32);
+      s->phase = Session::AwaitTrustProof;
+      s->deadline = Clock::now() + std::chrono::seconds(10);
+      Send(s, {{"type", "trust_challenge"},
+               {"request_id", s->auth_request},
+               {"nonce", s->trust_nonce}});
+      return;
+    }
     if (!ValidPassword(submitted)) {
       Wipe(submitted);
       Fail(s, "InvalidCredentials");
@@ -670,7 +695,40 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
                     })});
     return;
   }
+  if (s->phase == Session::AwaitTrustProof) {
+    Check(type == "trust_proof" && !j.contains("session_id") &&
+          !j.contains("seq") && j.at("request_id") == s->auth_request &&
+          j.contains("proof") && j["proof"].is_object());
+    const auto result = auth_limiter_.Verify(
+        s->channel->remote_address, identity_.id(), [&] {
+          return hooks_.verify_trust &&
+                 hooks_.verify_trust(j.at("proof"), s->trust_nonce);
+        });
+    if (result.retry_after > 0) {
+      Fail(s, "AuthenticationRateLimited", result.retry_after);
+      return;
+    }
+    if (!result.authenticated) {
+      Fail(s, "InvalidCredentials");
+      return;
+    }
+    try {
+      Prepare(s);
+    } catch (...) {
+      Fail(s, "PeerPreparationFailed");
+    }
+    return;
+  }
   if (s->phase == Session::AwaitAuthResult) {
+    if (type == "trust_challenge") {
+      Check(j.at("request_id") == s->auth_request && !j.contains("seq") &&
+            j.at("nonce").is_string() && hooks_.prove_trust);
+      auto proof = hooks_.prove_trust(j.at("nonce").get<std::string>());
+      Send(s, {{"type", "trust_proof"},
+               {"request_id", s->auth_request},
+               {"proof", std::move(proof)}});
+      return;
+    }
     Check(type == "auth_result" && j.at("request_id") == s->auth_request &&
           !j.contains("seq"));
     if (!j.value("success", false)) {

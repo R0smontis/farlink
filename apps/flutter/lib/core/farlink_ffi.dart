@@ -183,6 +183,7 @@ class FarlinkFileTransferTask {
   const FarlinkFileTransferTask({
     required this.id,
     required this.name,
+    this.localPath = '',
     required this.size,
     required this.transferred,
     required this.rateBps,
@@ -193,6 +194,7 @@ class FarlinkFileTransferTask {
       FarlinkFileTransferTask(
         id: (json['id'] as num).toInt(),
         name: json['name'] as String,
+        localPath: json['local_path'] as String? ?? '',
         size: (json['size'] as num).toInt(),
         transferred: (json['transferred'] as num).toInt(),
         rateBps: (json['rate_bps'] as num).toInt(),
@@ -201,6 +203,7 @@ class FarlinkFileTransferTask {
       );
   final int id;
   final String name;
+  final String localPath;
   final int size;
   final int transferred;
   final int rateBps;
@@ -262,6 +265,7 @@ abstract interface class FarlinkFileTransferClient {
   FarlinkFileTransferSnapshot poll();
   int list(String path, {required bool local});
   void cancelList(int id);
+  int mkdir(String path, String name, {required bool local});
   void send(String path);
   void copy(List<String> paths, String destination, {required bool download});
   void cancel(int id);
@@ -292,6 +296,12 @@ class _FfiFileTransfers implements FarlinkFileTransferClient {
   void cancelList(int id) {
     _command('cancel_list', {'id': id});
   }
+
+  @override
+  int mkdir(String path, String name, {required bool local}) =>
+      (_command('mkdir', {'path': path, 'name': name, 'local': local})['id']
+              as num)
+          .toInt();
 
   @override
   void send(String path) {

@@ -1,6 +1,7 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/main.dart';
+import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/split_home/all_devices_page.dart';
 import 'package:farlink_app/ui/split_home/device_home_page.dart';
 import 'package:farlink_app/ui/split_home/favorites_page.dart';
@@ -250,6 +251,29 @@ void main() {
       expect(find.text('添加你的其他设备'), findsOneWidget);
 
       tester.view.physicalSize = const Size(390, 780);
+      final narrowController = _DevicesController(4)
+        ..publish()
+        ..selectSection(HomeSection.allDevices);
+      await tester.pumpWidget(
+        ProviderScope(
+          key: const ValueKey('all-devices-narrow'),
+          overrides: [
+            farlinkControllerProvider.overrideWith((_) => narrowController),
+          ],
+          child: ShadApp(
+            theme: buildFarlinkTheme(Brightness.light),
+            builder: (_, inner) => FarlinkThemeScope(
+              tokens: FarlinkTokens.light,
+              accent: FarlinkAccent.signalOrange,
+              child: inner!,
+            ),
+            home: AllDevicesPage(
+              onShowDeviceInfo: (_, _) {},
+              onOpenDevice: (_) {},
+            ),
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(tester.getSize(local).width, 314);
       expect(tester.getTopLeft(local).dx, 38);

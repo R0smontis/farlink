@@ -38,7 +38,10 @@ class DeviceHomePage extends ConsumerWidget {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final isOnline = device.online || device.lan || device.connected;
+    final isOnline =
+        device.online ||
+        device.connected ||
+        (device.lan && !device.presenceKnown);
     final quickItems =
         ref.watch(
           farlinkControllerProvider.select(

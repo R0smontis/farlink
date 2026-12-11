@@ -16,6 +16,7 @@ class _FileClient implements FarlinkFileTransferClient {
   final events = <FarlinkFileBrowserEvent>[];
   final sent = <String>[];
   final copies = <({List<String> paths, String destination, bool download})>[];
+  final mkdirs = <({String path, String name, bool local})>[];
   final cancelled = <int>[];
   final cancelledListings = <int>[];
   List<FarlinkFileTransferTask> tasks = [];
@@ -48,6 +49,13 @@ class _FileClient implements FarlinkFileTransferClient {
   }
 
   @override
+  int mkdir(String path, String name, {required bool local}) {
+    final id = nextId++;
+    mkdirs.add((path: path, name: name, local: local));
+    return id;
+  }
+
+  @override
   void cancelList(int id) => cancelledListings.add(id);
   @override
   void send(String path) => sent.add(path);
@@ -64,7 +72,9 @@ class _FileClient implements FarlinkFileTransferClient {
         result: {
           'ok': true,
           'path': path,
-          'parent': path.startsWith('/') ? '/' : 'C:\\',
+          'parent': path == '@roots'
+              ? ''
+              : (path.startsWith('/') ? '/' : 'C:\\'),
           'entries': entries,
         },
       ),
@@ -90,27 +100,30 @@ Future<void> _pumpDialog(WidgetTester tester, _FileClient client) async {
   await tester.pumpWidget(
     ShadApp(
       theme: buildFarlinkTheme(Brightness.light),
-      home: FileTransferDialog(client: client, peerName: 'Test peer'),
+      home: FileTransferDialog(
+        client: client,
+        peerName: 'Test peer',
+        localName: 'Local Mac',
+      ),
     ),
   );
   await tester.pump();
 }
 
-Finder _button(String label) =>
-    find.ancestor(of: find.text(label), matching: find.byType(ShadButton));
+Finder _button(Finder child) =>
+    find.ancestor(of: child, matching: find.byType(ShadButton));
 
 Future<void> _open(WidgetTester tester, _FileClient client) async {
   await tester.tap(find.text('允许本次连接并打开'));
   await tester.pump();
-  if (client.listings.isNotEmpty) {
-    client.directory(client.listings.first.id, '/authorized', [
-      _file('local.txt'),
-    ]);
-  }
-  if (client.browserSupported && client.listings.length > 1) {
-    client.directory(client.listings[1].id, r'C:\Users\Peer', [
-      _file('remote.txt'),
-    ]);
+  for (final req in client.listings) {
+    if (req.path == '@roots') {
+      client.directory(req.id, '@roots', const []);
+    } else if (req.local) {
+      client.directory(req.id, '/authorized', [_file('local.txt')]);
+    } else if (client.browserSupported) {
+      client.directory(req.id, r'C:\Users\Peer', [_file('remote.txt')]);
+    }
   }
   await tester.pump(const Duration(milliseconds: 250));
 }
@@ -128,6 +141,10 @@ void main() {
     expect(find.textContaining('这不是仅授权所选文件'), findsOneWidget);
     await _open(tester, client);
     expect(client.openCalls, 1);
+    expect(find.text('Local Mac'), findsOneWidget);
+    expect(find.text('Test peer'), findsOneWidget);
+    expect(find.text('本机'), findsOneWidget);
+    expect(find.text('远端'), findsOneWidget);
     expect(find.text('local.txt'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
@@ -140,7 +157,7 @@ void main() {
       await _open(tester, client);
       await tester.tap(find.text('local.txt'));
       await tester.pump();
-      await tester.tap(find.text('发送所选（1）→'));
+      await tester.tap(find.byKey(const ValueKey('ft-send-local')));
       await tester.pump();
       final upload = client.copies.single;
       expect(upload.paths, ['/authorized/local.txt']);
@@ -156,7 +173,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('remote.txt'));
       await tester.pump();
-      await tester.tap(find.text('← 取回所选（1）'));
+      await tester.tap(find.byKey(const ValueKey('ft-send-remote')));
       await tester.pump();
       final download = client.copies.last;
       expect(download.paths, [r'C:\Users\Peer\remote.txt']);
@@ -202,7 +219,7 @@ void main() {
       final client = _FileClient();
       await _pumpDialog(tester, client);
       await _open(tester, client);
-      await tester.tap(find.text('刷新').last);
+      await tester.tap(find.bySemanticsLabel('刷新').last);
       await tester.pump();
       client.events.add(
         FarlinkFileBrowserEvent(
@@ -213,7 +230,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('local.txt'));
       await tester.pump();
-      expect(tester.widget<ShadButton>(_button('发送所选（1）→')).onPressed, isNull);
+      expect(
+        tester
+            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
+            .onPressed,
+        isNull,
+      );
       expect(find.textContaining('对方尚未打开并授权'), findsOneWidget);
       expect(client.sent, isEmpty);
       expect(client.copies, isEmpty);
@@ -228,28 +250,39 @@ void main() {
       await _pumpDialog(tester, client);
       await _open(tester, client);
       expect(find.text('对方仅支持旧版文件协议'), findsOneWidget);
-      expect(tester.widget<ShadButton>(_button('← 取回所选（0）')).onPressed, isNull);
+      expect(
+        tester
+            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-remote')))
+            .onPressed,
+        isNull,
+      );
       await tester.tap(find.text('local.txt'));
       await tester.pump();
-      await tester.tap(find.text('发送所选（1）→'));
+      await tester.tap(find.byKey(const ValueKey('ft-send-local')));
       await tester.pump();
       expect(client.sent, ['/authorized/local.txt']);
       expect(client.copies, isEmpty);
-      await tester.tap(find.text('刷新'));
+      await tester.tap(find.bySemanticsLabel('刷新').first);
       await tester.pump();
       client.directory(client.listings.last.id, '/authorized', [
         _file('folder', directory: true),
       ]);
       await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('folder'));
-      await tester.pump();
-      expect(tester.widget<ShadButton>(_button('发送所选（1）→')).onPressed, isNull);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        tester
+            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
+            .onPressed,
+        isNull,
+      );
       await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 100));
     },
   );
 
   testWidgets(
-    'Real task snapshot drives progress and cancellation, disconnect withdraws actions',
+    'Real task snapshot drives progress, cancellation and clear finished',
     (tester) async {
       final client = _FileClient();
       await _pumpDialog(tester, client);
@@ -263,22 +296,48 @@ void main() {
           rateBps: 800,
           receiving: true,
           status: 'receiving',
+          localPath: '/authorized/incoming.bin',
+        ),
+        const FarlinkFileTransferTask(
+          id: 43,
+          name: 'done.bin',
+          size: 2048,
+          transferred: 2048,
+          rateBps: 0,
+          receiving: false,
+          status: 'completed',
+          localPath: '/authorized/done.bin',
         ),
       ];
       await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('已传输 1 个文件'), findsOneWidget);
       expect(
         tester.widget<ShadProgress>(find.byType(ShadProgress)).value,
         0.25,
       );
-      await tester.tap(find.text('取消传输'));
+      await tester.tap(find.bySemanticsLabel('取消传输'));
       await tester.pump();
       expect(client.cancelled, [42]);
+
+      await tester.tap(find.text('清除完结任务'));
+      await tester.pump();
+      expect(find.text('done.bin'), findsNothing);
+      expect(find.text('incoming.bin'), findsOneWidget);
+
       client.connected = false;
       client.authorized = false;
       client.generation++;
       await tester.pump(const Duration(milliseconds: 250));
-      expect(tester.widget<ShadButton>(_button('取消传输')).onPressed, isNull);
-      expect(tester.widget<ShadButton>(_button('发送所选（0）→')).onPressed, isNull);
+      expect(
+        tester.widget<ShadButton>(_button(find.bySemanticsLabel('取消传输'))).onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
+            .onPressed,
+        isNull,
+      );
       expect(find.textContaining('授权已失效'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
@@ -291,7 +350,7 @@ void main() {
     await _pumpDialog(tester, client);
     await _open(tester, client);
     expect(find.text('local.txt'), findsOneWidget);
-    await tester.tap(find.text('刷新').last);
+    await tester.tap(find.bySemanticsLabel('刷新').last);
     await tester.pump();
     final stale = client.listings.last.id;
 
@@ -301,7 +360,12 @@ void main() {
     expect(find.text('stale.txt'), findsNothing);
     expect(find.text('local.txt'), findsNothing);
     expect(find.textContaining('授权已失效'), findsOneWidget);
-    expect(tester.widget<ShadButton>(_button('发送所选（0）→')).onPressed, isNull);
+    expect(
+      tester
+          .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
+          .onPressed,
+      isNull,
+    );
     expect(client.openCalls, 1);
     await tester.pumpWidget(const SizedBox());
   });
@@ -312,10 +376,12 @@ void main() {
     final client = _FileClient()..browserSupported = false;
     await _pumpDialog(tester, client);
     await _open(tester, client);
-    await tester.tap(find.text('刷新'));
+    await tester.tap(find.bySemanticsLabel('刷新').first);
     await tester.pump();
     final stale = client.listings.last.id;
-    await tester.tap(find.text('主目录'));
+    await tester.tap(find.byIcon(LucideIcons.chevronsUpDown).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('此电脑'));
     await tester.pump();
     final current = client.listings.last.id;
     client.directory(current, '/fresh', [_file('fresh.txt')]);
@@ -324,6 +390,23 @@ void main() {
     expect(find.text('fresh.txt'), findsOneWidget);
     expect(find.text('stale.txt'), findsNothing);
     expect(client.cancelledListings, contains(stale));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('New folder button creates directory via client.mkdir', (
+    tester,
+  ) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+    await tester.tap(find.bySemanticsLabel('新建文件夹').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText).last, 'NewSub');
+    await tester.tap(find.text('创建'));
+    await tester.pump();
+    expect(client.mkdirs.single.path, '/authorized');
+    expect(client.mkdirs.single.name, 'NewSub');
+    expect(client.mkdirs.single.local, isTrue);
     await tester.pumpWidget(const SizedBox());
   });
 }

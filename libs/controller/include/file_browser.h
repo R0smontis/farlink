@@ -39,6 +39,8 @@ class FileBrowser {
   ~FileBrowser();
   uint32_t List(const std::string& peer, const std::string& path, bool local);
   void CancelList(const std::string& peer, uint32_t id);
+  uint32_t MakeDirectory(const std::string& peer, const std::string& path,
+                         const std::string& name, bool local);
   void Copy(const std::string& peer, const std::vector<std::string>& paths,
             const std::string& destination, bool download);
   void CancelTransfer(const std::string& peer, uint32_t id);

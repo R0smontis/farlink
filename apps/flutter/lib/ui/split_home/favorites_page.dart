@@ -17,11 +17,13 @@ class FavoritesPage extends ConsumerWidget {
     required this.onAddFavorite,
     required this.onOpenDevice,
     required this.onShowDeviceInfo,
+    this.onEditPreferences,
   });
 
   final VoidCallback onAddFavorite;
   final void Function(DeviceEntry device) onOpenDevice;
   final void Function(DeviceEntry device) onShowDeviceInfo;
+  final void Function(DeviceEntry device)? onEditPreferences;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -107,6 +109,9 @@ class FavoritesPage extends ConsumerWidget {
                             device: d,
                             isLocal: false,
                             onInfo: () => onShowDeviceInfo(d),
+                            onEditPreferences: onEditPreferences == null
+                                ? null
+                                : () => onEditPreferences!(d),
                             onOpen: () => onOpenDevice(d),
                           ),
                         ),

@@ -298,6 +298,7 @@ void main() {
       await tester.tap(find.text('控制中心'));
       await tester.pumpAndSettle();
       expect(find.text('原画'), findsNothing);
+      expect(find.text('连接方式'), findsOneWidget);
       expect(find.text('退出远控'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       await tester.tap(find.text('画质'));
@@ -306,6 +307,7 @@ void main() {
       expect(find.text('真彩'), findsOneWidget);
       expect(find.text('HDR'), findsOneWidget);
       expect(find.text('使用安全中转连接'), findsOneWidget);
+      expect(find.text('连接方式'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       final main = tester.getRect(find.text('画质'));
       final flyout = tester.getRect(find.text('高清'));
@@ -335,10 +337,24 @@ void main() {
       expect(find.text('常驻显示网络状态'), findsOneWidget);
       await tester.tap(find.text('显示网络状态'));
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
+      expect(find.text('延时'), findsOneWidget);
+
+      // Dismiss Control Center before opening top-bar network popover.
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Top-bar network icon opens the white anchored detailed popover.
+      await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+      await tester.pumpAndSettle();
       expect(find.text('网络延时'), findsOneWidget);
       expect(find.text('平均延时'), findsOneWidget);
       expect(find.text('最高延时'), findsOneWidget);
       expect(find.text('复制全部信息'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
 
       // Reopen the flyout after checking the network overlay.
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);

@@ -672,6 +672,7 @@ void GuiRuntime::CloseConnectionPeer() {
     std::erase_if(controller_trust_, [this](const auto& item) {
       return item.second.events == peer_events_.get();
     });
+    passwordless_controllers_.clear();
   }
   transfers_.Cancel(peer_events_.get());
   std::vector<std::string> controllers;
@@ -974,15 +975,37 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->audio_capture_button_pressed_ = !background;
         SeedSessionDevicePreferences(*props, background);
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
-        props->params_.turn_mode = media.turn_once.value_or(
-            static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode()));
-        props->turn_once_ = media.turn_once.has_value();
-        if (props->turn_once_) props->params_.enable_srtp = true;
+        std::string resolved_mode = config_center_
+            ? config_center_->GetDeviceConnectionMode(props->device_preference_key_)
+            : std::string("auto");
+        if (const auto override_it = pending_connection_mode_overrides_.find(remote_id);
+            override_it != pending_connection_mode_overrides_.end()) {
+          resolved_mode = override_it->second;
+          pending_connection_mode_overrides_.erase(override_it);
+        }
+        if (media.turn_once.has_value()) {
+          props->params_.turn_mode = *media.turn_once;
+          props->turn_once_ = true;
+          props->params_.enable_srtp = true;
+          props->requested_connection_mode_ = "relay";
+        } else {
+          props->turn_once_ = false;
+          props->requested_connection_mode_ = resolved_mode;
+          if (resolved_mode == "p2p" || resolved_mode == "direct") {
+            props->params_.turn_mode = MiniRtcTurnMode::MiniRtcTurnDisabled;
+          } else if (resolved_mode == "relay") {
+            props->params_.turn_mode = MiniRtcTurnMode::MiniRtcTurnForceUdp;
+          } else {
+            props->params_.turn_mode =
+                static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
+          }
+        }
         if (media.watch_only || media.view_only_locked) {
           props->watch_only_ = true;
           props->view_only_locked_ = media.view_only_locked;
           props->control_mouse_ = false;
           props->enable_mouse_control_ = false;
+          props->clipboard_requested_ = false;
         }
         props->params_.desktop_encoding_mode = config_center_->GetDesktopEncodingMode();
         props->params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
@@ -1067,8 +1090,9 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       props->remote_password_[sizeof(props->remote_password_) - 1] = '\0';
     }
 
-    // Ask locally before Join; an empty-password round trip is no longer needed.
-    if (!props->connection_auth_.Begin(props->remote_password_)) {
+    // Ask locally before Join unless a trusted-device identity can perform
+    // passwordless verification with a capable signaling server & host.
+    if (!props->connection_auth_.Begin(props->remote_password_, trusted_devices_ != nullptr)) {
       props->rejoin_ = false;
       return 0;
     }
