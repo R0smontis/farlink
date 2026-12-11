@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -8,6 +9,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/app_access_lock.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../session/floating_ball.dart';
 import 'home_devices_provider.dart';
@@ -165,18 +167,17 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       ),
     ];
 
-    return DragToMoveArea(
-      child: Container(
-        height: 52,
-        padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
-        decoration: BoxDecoration(
-          color: tokens.workspaceBg,
-          border: isWindowsDesktop
-              ? Border(bottom: BorderSide(color: tokens.separator))
-              : null,
-        ),
-        child: Row(
-          children: [
+    final headerSurface = Container(
+      height: 52,
+      padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
+      decoration: BoxDecoration(
+        color: tokens.workspaceBg,
+        border: isWindowsDesktop
+            ? Border(bottom: BorderSide(color: tokens.separator))
+            : null,
+      ),
+      child: Row(
+        children: [
             if (widget.onOpenMobileDrawer != null) ...[
               ShadButton.ghost(
                 size: ShadButtonSize.sm,
@@ -230,8 +231,16 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               ),
           ],
         ),
-      ),
-    );
+      );
+    return Platform.isMacOS
+        ? GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onPanStart: (_) =>
+                unawaited(FarlinkNativeBridge.startMainWindowDrag()),
+            onDoubleTap: () => unawaited(FarlinkNativeBridge.zoomMainWindow()),
+            child: headerSurface,
+          )
+        : DragToMoveArea(child: headerSurface);
   }
 
   Widget _buildLeftContext(

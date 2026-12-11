@@ -10,4 +10,12 @@ class AppDelegate: FlutterAppDelegate {
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }
+
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    let reply = super.applicationShouldTerminate(sender)
+    if reply == .terminateNow {
+      FarlinkNativePlugin.closeActiveSessionWindowIfNeeded()
+    }
+    return reply
+  }
 }

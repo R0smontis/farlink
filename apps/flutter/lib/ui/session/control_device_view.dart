@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show ViewFocusState;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
@@ -63,6 +64,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _windowFocused = true;
   bool _appActive = true;
   bool _localDialogOpen = false;
+  bool _confirmingMobileDisconnect = false;
+  bool _listeningWindowManager = false;
+  bool _listeningNativeSessionFocus = false;
   String? _focusedViewportId;
   bool _smallWindowShortcutPending = false;
   int _pointerEpoch = 0;
@@ -248,6 +252,30 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _syncViewportFocus();
   }
 
+  void _onNativeSessionFocusChanged(bool focused) {
+    if (!mounted) return;
+    if (focused) {
+      onWindowFocus();
+    } else {
+      onWindowBlur();
+    }
+  }
+
+  @override
+  void didChangeViewFocus(ViewFocusEvent event) {
+    if (!mounted) return;
+    final sessionViewId = ref.read(farlinkControllerProvider).sessionViewId;
+    if (sessionViewId != null && event.viewId != sessionViewId) return;
+    if (sessionViewId == null && event.viewId != View.of(context).viewId) {
+      return;
+    }
+    if (event.state == ViewFocusState.focused) {
+      onWindowFocus();
+    } else {
+      onWindowBlur();
+    }
+  }
+
   @override
   void onWindowFocus() {
     _windowFocused = true;
@@ -375,8 +403,19 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     _focusNode.addListener(_onPrimaryFocusChanged);
-    if (desktopShortcutsAvailable(defaultTargetPlatform)) {
+    final popOutWindow =
+        ref.read(farlinkControllerProvider).sessionViewId != null;
+    if (desktopShortcutsAvailable(defaultTargetPlatform) &&
+        defaultTargetPlatform != TargetPlatform.macOS &&
+        !popOutWindow) {
+      _listeningWindowManager = true;
       windowManager.addListener(this);
+    }
+    if (popOutWindow) {
+      _listeningNativeSessionFocus = true;
+      FarlinkNativeBridge.setSessionWindowFocusListener(
+        _onNativeSessionFocusChanged,
+      );
     }
     _setClockRunning(
       ref.read(farlinkControllerProvider).activeSession?.isConnected == true,
@@ -472,9 +511,62 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (text != null && text.isNotEmpty) ctrl.sendText(text);
   }
 
+  Future<void> _handleMobileBack(FarlinkController ctrl) async {
+    if (_menuAnchor != null) {
+      _closeControlCenter();
+      return;
+    }
+    if (_safetyAnchor != null) {
+      _closeSafetyPopover();
+      return;
+    }
+    if (_networkAnchor != null) {
+      _closeNetworkPopover();
+      return;
+    }
+    if (_confirmingMobileDisconnect || _localDialogOpen) return;
+    final current = ref.read(farlinkControllerProvider).activeSession;
+    if (current == null || !current.isConnected) {
+      await ctrl.disconnectActiveSession();
+      return;
+    }
+    _confirmingMobileDisconnect = true;
+    _localDialogOpen = true;
+    try {
+      final confirmed = await showShadDialog<bool>(
+        context: context,
+        builder: (dialog) => ShadDialog.alert(
+          title: const Text('断开远程连接？'),
+          description: const Text('确认退出当前远程控制会话并返回设备列表？'),
+          actions: [
+            ShadButton.outline(
+              onPressed: () => Navigator.of(dialog).pop(false),
+              child: const Text('取消'),
+            ),
+            ShadButton.destructive(
+              onPressed: () => Navigator.of(dialog).pop(true),
+              child: const Text('断开'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true && mounted) {
+        await ctrl.disconnectActiveSession();
+      }
+    } finally {
+      _confirmingMobileDisconnect = false;
+      _localDialogOpen = false;
+    }
+  }
+
   @override
   void dispose() {
-    windowManager.removeListener(this);
+    if (_listeningWindowManager) {
+      windowManager.removeListener(this);
+    }
+    if (_listeningNativeSessionFocus) {
+      FarlinkNativeBridge.setSessionWindowFocusListener(null);
+    }
     WidgetsBinding.instance.removeObserver(this);
     _focusNode.removeListener(_onPrimaryFocusChanged);
     if (_controller.mounted) _controller.suspendSessionMicrophone();
@@ -693,7 +785,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         : windowsTitleBar
         ? kWindowCaptionHeight
         : 38.0;
-    if (defaultTargetPlatform == TargetPlatform.macOS &&
+    if ((defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows) &&
         ctrl.hasLiveCore &&
         !state.mobileViewer &&
         !state.fullscreen &&
@@ -728,7 +821,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ? MediaQuery.paddingOf(context)
         : null;
 
-    return Focus(
+    final focusRoot = Focus(
       focusNode: _focusNode,
       autofocus: true,
       onKeyEvent: _handleKeyEvent,
@@ -831,8 +924,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                             title: session.displayName,
                             height: barHeight,
                             leadingInset: macTitleBar ? 84 : 12,
-                            macSessionWindow:
-                                macTitleBar && state.sessionViewId != null,
+                            popOutSessionWindow: state.sessionViewId != null,
+                            windowsTitleBar: windowsTitleBar,
                             opacity: state.smallWindowOpacity,
                             onOpacityChanged: ctrl.setSmallWindowOpacity,
                             onRestore: () => ctrl.setSmallWindowMode(false),
@@ -878,6 +971,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                             windowsTitleBar: windowsTitleBar,
                             macSessionWindow:
                                 macTitleBar && state.sessionViewId != null,
+                            popOutSessionWindow: state.sessionViewId != null,
                             duration: _elapsed,
                             onWindowsClose: ctrl.disconnectActiveSession,
                             watchOnly: session.watchOnly,
@@ -1021,6 +1115,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           ),
         ),
       ),
+    );
+    if (!state.mobileViewer) {
+      return focusRoot;
+    }
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(_handleMobileBack(ctrl));
+      },
+      child: focusRoot,
     );
   }
 }
@@ -1574,6 +1679,7 @@ class _SessionTopBar extends StatelessWidget {
     required this.onChangeVirtualDisplay,
     required this.windowsTitleBar,
     required this.macSessionWindow,
+    required this.popOutSessionWindow,
     required this.duration,
     required this.onWindowsClose,
     required this.onSendText,
@@ -1605,6 +1711,7 @@ class _SessionTopBar extends StatelessWidget {
   final VoidCallback? onChangeVirtualDisplay;
   final bool windowsTitleBar;
   final bool macSessionWindow;
+  final bool popOutSessionWindow;
   final ValueListenable<Duration> duration;
   final VoidCallback onWindowsClose;
   final VoidCallback? onSendText;
@@ -1738,21 +1845,33 @@ class _SessionTopBar extends StatelessWidget {
             child: Stack(
               alignment: Alignment.centerLeft,
               children: [
-                if (windowsTitleBar)
+                if (windowsTitleBar && !popOutSessionWindow)
                   const Positioned.fill(
                     child: DragToMoveArea(child: SizedBox.expand()),
                   )
+                else if (windowsTitleBar && popOutSessionWindow)
+                  const Positioned.fill(
+                    child: _SessionWindowDragArea(
+                      useWindowsMaximize: true,
+                      child: SizedBox.expand(),
+                    ),
+                  )
                 else if (macSessionWindow)
-                  Positioned.fill(
-                    child: _MacSessionDragArea(child: const SizedBox.expand()),
+                  const Positioned.fill(
+                    child: _SessionWindowDragArea(child: SizedBox.expand()),
                   ),
                 Row(
                   children: [
                     Flexible(
                       child: windowsTitleBar
-                          ? DragToMoveArea(child: _title(tokens))
+                          ? (popOutSessionWindow
+                                ? _SessionWindowDragArea(
+                                    useWindowsMaximize: true,
+                                    child: _title(tokens),
+                                  )
+                                : DragToMoveArea(child: _title(tokens)))
                           : macSessionWindow
-                          ? _MacSessionDragArea(child: _title(tokens))
+                          ? _SessionWindowDragArea(child: _title(tokens))
                           : _title(tokens),
                     ),
                     if (!mobile) ...[
@@ -1913,6 +2032,7 @@ class _SessionTopBar extends StatelessWidget {
           if (windowsTitleBar)
             _WindowsCaptionControls(
               brightness: ShadTheme.of(context).brightness,
+              popOutSessionWindow: popOutSessionWindow,
               onClose: onWindowsClose,
             ),
         ],
@@ -1935,10 +2055,12 @@ class _SessionTopBar extends StatelessWidget {
 class _WindowsCaptionControls extends StatefulWidget {
   const _WindowsCaptionControls({
     required this.brightness,
+    required this.popOutSessionWindow,
     required this.onClose,
   });
 
   final Brightness brightness;
+  final bool popOutSessionWindow;
   final VoidCallback onClose;
 
   @override
@@ -1950,18 +2072,35 @@ class _WindowsCaptionControlsState extends State<_WindowsCaptionControls>
     with WindowListener {
   bool _maximized = false;
 
+  void _onNativeMaximizedChanged(bool value) {
+    if (mounted) setState(() => _maximized = value);
+  }
+
   @override
   void initState() {
     super.initState();
-    windowManager.addListener(this);
-    windowManager.isMaximized().then((value) {
-      if (mounted) setState(() => _maximized = value);
-    });
+    if (widget.popOutSessionWindow) {
+      FarlinkNativeBridge.setSessionWindowMaximizedListener(
+        _onNativeMaximizedChanged,
+      );
+      FarlinkNativeBridge.isSessionWindowMaximized().then((value) {
+        if (mounted) setState(() => _maximized = value);
+      });
+    } else {
+      windowManager.addListener(this);
+      windowManager.isMaximized().then((value) {
+        if (mounted) setState(() => _maximized = value);
+      });
+    }
   }
 
   @override
   void dispose() {
-    windowManager.removeListener(this);
+    if (widget.popOutSessionWindow) {
+      FarlinkNativeBridge.setSessionWindowMaximizedListener(null);
+    } else {
+      windowManager.removeListener(this);
+    }
     super.dispose();
   }
 
@@ -1972,37 +2111,45 @@ class _WindowsCaptionControlsState extends State<_WindowsCaptionControls>
   void onWindowUnmaximize() => setState(() => _maximized = false);
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      Semantics(
-        label: '最小化',
-        child: WindowCaptionButton.minimize(
-          brightness: widget.brightness,
-          onPressed: windowManager.minimize,
+  Widget build(BuildContext context) {
+    final onMinimize = widget.popOutSessionWindow
+        ? () => unawaited(FarlinkNativeBridge.minimizeSessionWindow())
+        : windowManager.minimize;
+    final onToggleMaximize = widget.popOutSessionWindow
+        ? () => unawaited(FarlinkNativeBridge.toggleMaximizeSessionWindow())
+        : (_maximized ? windowManager.unmaximize : windowManager.maximize);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          label: '最小化',
+          child: WindowCaptionButton.minimize(
+            brightness: widget.brightness,
+            onPressed: onMinimize,
+          ),
         ),
-      ),
-      Semantics(
-        label: _maximized ? '还原窗口' : '最大化',
-        child: _maximized
-            ? WindowCaptionButton.unmaximize(
-                brightness: widget.brightness,
-                onPressed: windowManager.unmaximize,
-              )
-            : WindowCaptionButton.maximize(
-                brightness: widget.brightness,
-                onPressed: windowManager.maximize,
-              ),
-      ),
-      Semantics(
-        label: '关闭远控窗口',
-        child: WindowCaptionButton.close(
-          brightness: widget.brightness,
-          onPressed: widget.onClose,
+        Semantics(
+          label: _maximized ? '还原窗口' : '最大化',
+          child: _maximized
+              ? WindowCaptionButton.unmaximize(
+                  brightness: widget.brightness,
+                  onPressed: onToggleMaximize,
+                )
+              : WindowCaptionButton.maximize(
+                  brightness: widget.brightness,
+                  onPressed: onToggleMaximize,
+                ),
         ),
-      ),
-    ],
-  );
+        Semantics(
+          label: '关闭远控窗口',
+          child: WindowCaptionButton.close(
+            brightness: widget.brightness,
+            onPressed: widget.onClose,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 Widget _topBarTooltip(String label, Widget child) =>
@@ -2093,16 +2240,24 @@ class _ControlCenterGlyph extends CustomPainter {
       oldDelegate.color != color;
 }
 
-class _MacSessionDragArea extends StatelessWidget {
-  const _MacSessionDragArea({required this.child});
+class _SessionWindowDragArea extends StatelessWidget {
+  const _SessionWindowDragArea({
+    required this.child,
+    this.useWindowsMaximize = false,
+  });
 
   final Widget child;
+  final bool useWindowsMaximize;
 
   @override
   Widget build(BuildContext context) => GestureDetector(
     behavior: HitTestBehavior.translucent,
     onPanStart: (_) => unawaited(FarlinkNativeBridge.startSessionWindowDrag()),
-    onDoubleTap: () => unawaited(FarlinkNativeBridge.zoomSessionWindow()),
+    onDoubleTap: () => unawaited(
+      useWindowsMaximize
+          ? FarlinkNativeBridge.toggleMaximizeSessionWindow()
+          : FarlinkNativeBridge.zoomSessionWindow(),
+    ),
     child: child,
   );
 }
@@ -2113,7 +2268,8 @@ class _SmallWindowTopBar extends StatelessWidget {
     required this.title,
     required this.height,
     required this.leadingInset,
-    required this.macSessionWindow,
+    required this.popOutSessionWindow,
+    required this.windowsTitleBar,
     required this.opacity,
     required this.onOpacityChanged,
     required this.onRestore,
@@ -2123,7 +2279,8 @@ class _SmallWindowTopBar extends StatelessWidget {
   final String title;
   final double height;
   final double leadingInset;
-  final bool macSessionWindow;
+  final bool popOutSessionWindow;
+  final bool windowsTitleBar;
   final double opacity;
   final ValueChanged<double> onOpacityChanged;
   final VoidCallback onRestore;
@@ -2151,8 +2308,13 @@ class _SmallWindowTopBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: macSessionWindow
-                ? _MacSessionDragArea(child: titleText)
+            child: popOutSessionWindow
+                ? _SessionWindowDragArea(
+                    useWindowsMaximize: windowsTitleBar,
+                    child: titleText,
+                  )
+                : windowsTitleBar
+                ? DragToMoveArea(child: titleText)
                 : titleText,
           ),
           SizedBox(

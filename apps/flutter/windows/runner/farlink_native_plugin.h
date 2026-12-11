@@ -4,10 +4,12 @@
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include <flutter/texture_registrar.h>
+#include <windows.h>
 
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace flutter {
@@ -24,6 +26,7 @@ class FarlinkNativePlugin final {
   FarlinkNativePlugin& operator=(const FarlinkNativePlugin&) = delete;
 
  private:
+  class SessionWindow;
   struct VideoRegistration;
 
   void HandleMethodCall(
@@ -34,10 +37,28 @@ class FarlinkNativePlugin final {
                                int64_t setter_address);
   void UnregisterVideoTexture(const std::string& remote_id, bool detach_core);
 
+  HWND MainRootWindow() const;
+  HWND ActiveTargetWindow() const;
+  std::optional<int64_t> OpenSessionWindow(int64_t engine_id,
+                                           const std::string& title,
+                                           double width,
+                                           double height);
+  void CloseSessionWindow();
+  void FitWindowToRemoteAspect(int video_width,
+                               int video_height,
+                               double top_chrome_height,
+                               bool save_restore_frame);
+  void RestorePreSessionWindowFrame();
+  void ApplySmallWindowMode(bool enabled, double opacity);
+
   flutter::TextureRegistrar* texture_registrar_ = nullptr;
   void* view_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
+  std::unique_ptr<SessionWindow> session_window_;
+  std::optional<RECT> saved_pre_session_rect_;
+  std::optional<RECT> saved_inline_small_rect_;
+  bool inline_small_window_ = false;
 };
 
 #endif  // RUNNER_FARLINK_NATIVE_PLUGIN_H_

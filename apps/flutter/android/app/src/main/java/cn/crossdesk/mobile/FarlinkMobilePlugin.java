@@ -195,7 +195,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (generation != signalGeneration || !started) return;
                 publishSignal("failed", deviceId);
                 if (viewer != null && !viewer.direct && !viewer.ready)
-                    viewer.finish("failed", "signaling_failed", false);
+                    viewer.finish("failed", "signaling_failed", false, reason);
             }
         });
         signaling.start();
@@ -337,7 +337,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             });
         }
         @Override public void ended(String reason) {
-            if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false);
+            if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false, reason);
         }
         @Override public void passwordRejected() {
             if (!current()) return;
@@ -527,6 +527,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             privacyResult = null;
         }
         void finish(String status, String code, boolean rejected) {
+            finish(status, code, rejected, null);
+        }
+
+        void finish(String status, String code, boolean rejected, String reason) {
             if (!current()) return;
             releaseInput();
             if (session != null) session.close();
@@ -539,11 +543,22 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             password = "";
             completeQuality(false);
             completePrivacy(false);
+            String detail = reason == null ? "" : reason.trim();
             if (connectionResult != null) {
-                connectionResult.error(code, rejected ? "The remote access password was rejected" : "The remote connection did not complete", null);
+                connectionResult.error(
+                    code,
+                    !detail.isEmpty()
+                        ? detail
+                        : (rejected ? "The remote access password was rejected" : "The remote connection did not complete"),
+                    null
+                );
                 connectionResult = null;
             }
-            event(Map.of("status", status, "credentialRejected", rejected));
+            java.util.HashMap<String, Object> payload = new java.util.HashMap<>();
+            payload.put("status", status);
+            payload.put("credentialRejected", rejected);
+            if (!detail.isEmpty()) payload.put("error", detail);
+            event(payload);
             viewer = null;
         }
     }

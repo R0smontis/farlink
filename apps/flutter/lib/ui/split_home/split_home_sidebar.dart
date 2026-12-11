@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -7,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../session/floating_ball.dart';
 import 'home_devices_provider.dart';
@@ -114,10 +116,17 @@ class SplitHomeSidebar extends ConsumerWidget {
       child: Column(
         children: [
           // Top drag region + room for macOS traffic lights or Windows/Linux brand
-          DragToMoveArea(
-            child: Platform.isMacOS
-                ? const SizedBox(height: 52, width: double.infinity)
-                : Container(
+          Platform.isMacOS
+              ? GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onPanStart: (_) =>
+                      unawaited(FarlinkNativeBridge.startMainWindowDrag()),
+                  onDoubleTap: () =>
+                      unawaited(FarlinkNativeBridge.zoomMainWindow()),
+                  child: const SizedBox(height: 52, width: double.infinity),
+                )
+              : DragToMoveArea(
+                  child: Container(
                     height: 54,
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -151,7 +160,7 @@ class SplitHomeSidebar extends ConsumerWidget {
                       ],
                     ),
                   ),
-          ),
+                ),
           if (!state.mobileViewer) const IncomingSessionsButton(),
           Expanded(
             child: ListView.builder(

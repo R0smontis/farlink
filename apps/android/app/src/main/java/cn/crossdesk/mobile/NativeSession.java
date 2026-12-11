@@ -1,6 +1,10 @@
 package cn.crossdesk.mobile;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -8,10 +12,14 @@ import android.view.Surface;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.TrustManager;
@@ -97,6 +105,7 @@ final class NativeSession implements AutoCloseable {
                 String certificates = controllerOnly ? "" : exportTrust().getAbsolutePath();
                 File logs = new File(context.getNoBackupFilesDir(), "logs");
                 if (!logs.isDirectory() && !logs.mkdirs()) throw new IllegalStateException("Log directory unavailable");
+                refreshLocalInterfaces();
                 handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
                 if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
                 nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
@@ -178,9 +187,44 @@ final class NativeSession implements AutoCloseable {
             close();
         });
     }
+    private void refreshLocalInterfaces() {
+        try {
+            ConnectivityManager cm =
+                (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            List<String> addresses = new ArrayList<>();
+            for (Network network : cm.getAllNetworks()) {
+                LinkProperties props = cm.getLinkProperties(network);
+                if (props == null) continue;
+                String ifaceName = props.getInterfaceName();
+                for (LinkAddress linkAddr : props.getLinkAddresses()) {
+                    InetAddress addr = linkAddr.getAddress();
+                    if (addr == null || addr.isLoopbackAddress() ||
+                        addr.isAnyLocalAddress() || addr.isMulticastAddress()) {
+                        continue;
+                    }
+                    String hostAddr = addr.getHostAddress();
+                    if (hostAddr == null || hostAddr.isEmpty()) continue;
+                    if (addr instanceof Inet6Address v6) {
+                        int pct = hostAddr.indexOf('%');
+                        if (!v6.isLinkLocalAddress()) {
+                            if (pct >= 0) hostAddr = hostAddr.substring(0, pct);
+                        } else if (pct < 0) {
+                            int scopeId = v6.getScopeId();
+                            if (scopeId > 0) hostAddr = hostAddr + "%" + scopeId;
+                            else if (ifaceName != null && !ifaceName.isEmpty()) hostAddr = hostAddr + "%" + ifaceName;
+                        }
+                    }
+                    addresses.add(hostAddr);
+                }
+            }
+            nSetLocalInterfaces(addresses.toArray(new String[0]));
+        } catch (SecurityException | LinkageError | RuntimeException ignored) { }
+    }
     private void join(String deviceId) {
         if (handle == 0 || joining) return;
         joining = true;
+        refreshLocalInterfaces();
         if (!nConnect(handle, deviceId, remote, password)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
@@ -400,5 +444,6 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nSendFile(long handle,String path,byte[] name);
     private static native boolean nPumpFiles(long handle);
     private static native void nSurface(long handle, Surface surface);
+    private static native void nSetLocalInterfaces(String[] addresses);
     private static native void nDestroy(long handle);
 }

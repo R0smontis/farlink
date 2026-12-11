@@ -27,6 +27,10 @@ private typealias FarlinkShellDragViewC = @convention(c) (
   UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<CChar>?
 ) -> Int32
 
+private typealias FlutterEngineWindowKeyNotifyC = @convention(c) (
+  AnyObject, Selector, Int64
+) -> Void
+
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
   private weak var registry: FlutterTextureRegistry?
@@ -112,6 +116,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private weak var window: NSWindow?
   private weak var view: NSView?
   private weak var engine: FlutterEngine?
+  private weak var mainViewController: FlutterViewController?
   private let textureRegistry: FlutterTextureRegistry
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
@@ -122,6 +127,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var savedMinSize: NSSize?
   private var savedPreSessionFrame: NSRect?
   private var savedPreSessionMinSize: NSSize?
+  private var mainWindowObservers: [NSObjectProtocol] = []
+  private var sessionWindowObservers: [NSObjectProtocol] = []
   private static var sharedForCallback: FarlinkNativePlugin?
 
   private var activeSessionTargetWindow: NSWindow? {
@@ -142,6 +149,19 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     self.textureRegistry = registry
     super.init()
     FarlinkNativePlugin.sharedForCallback = self
+    installMainWindowObservers()
+  }
+
+  deinit {
+    let center = NotificationCenter.default
+    for observer in mainWindowObservers {
+      center.removeObserver(observer)
+    }
+    for observer in sessionWindowObservers {
+      center.removeObserver(observer)
+    }
+    mainWindowObservers.removeAll()
+    sessionWindowObservers.removeAll()
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -152,11 +172,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     )
   }
 
+  @discardableResult
   static func register(
     with registrar: FlutterPluginRegistrar,
     mainWindow: NSWindow?,
     engine: FlutterEngine?
-  ) {
+  ) -> FarlinkNativePlugin {
     let channel = FlutterMethodChannel(
       name: "cn.farlink.app/native",
       binaryMessenger: registrar.messenger
@@ -169,6 +190,27 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       registry: registrar.textures
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
+    return instance
+  }
+
+  static func closeActiveSessionWindowIfNeeded() {
+    sharedForCallback?.closeSessionWindow()
+  }
+
+  func attachMainViewController(_ controller: FlutterViewController) {
+    mainViewController = controller
+    view = controller.view
+    if engine == nil {
+      engine = controller.engine
+    }
+    if window == nil {
+      window = controller.view.window
+    }
+  }
+
+  func notifyMainWindowFocused() {
+    guard let controller = mainViewController, controller.attached else { return }
+    notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -188,7 +230,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
     case "shellDragView":
       let forSession = args["forSessionWindow"] as? Bool ?? false
-      let targetView = forSession ? (sessionViewController?.view ?? view) : view
+      let currentMainView = view ?? mainViewController?.viewIfLoaded ?? window?.contentViewController?.view
+      let targetView = forSession ? (sessionViewController?.view ?? currentMainView) : currentMainView
       guard let targetView,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
             let commandAddr = (args["commandAddress"] as? NSNumber)?.int64Value,
@@ -273,6 +316,26 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       sessionWindow?.performZoom(nil)
       result(nil)
 
+    case "startMainWindowDrag":
+      if let win = window ?? NSApp.keyWindow, let event = NSApp.currentEvent {
+        win.performDrag(with: event)
+      }
+      result(nil)
+
+    case "zoomMainWindow":
+      window?.performZoom(nil)
+      result(nil)
+
+    case "setMainFullscreen":
+      let enabled = args["enabled"] as? Bool ?? false
+      if let win = window {
+        let isFull = win.styleMask.contains(.fullScreen)
+        if isFull != enabled {
+          win.toggleFullScreen(nil)
+        }
+      }
+      result(nil)
+
     case "setSmallWindowMode":
       let enabled = args["enabled"] as? Bool ?? false
       let opacity = (args["opacity"] as? NSNumber)?.doubleValue ?? 1.0
@@ -344,6 +407,51 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     textureRegistry.unregisterTexture(tid)
   }
 
+  private func notifyEngineWindowKey(viewIdentifier: Int64, becameKey: Bool) {
+    guard let engine = self.engine ?? mainViewController?.engine else { return }
+    let selector = NSSelectorFromString(becameKey ? "windowDidBecomeKey:" : "windowDidResignKey:")
+    guard engine.responds(to: selector),
+          let imp = class_getMethodImplementation(type(of: engine), selector) else {
+      return
+    }
+    let fn = unsafeBitCast(imp, to: FlutterEngineWindowKeyNotifyC.self)
+    fn(engine, selector, viewIdentifier)
+  }
+
+  private func installMainWindowObservers() {
+    guard let win = window else { return }
+    let center = NotificationCenter.default
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSWindow.didBecomeKeyNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self, let controller = self.mainViewController, controller.attached else { return }
+        self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
+      }
+    )
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSWindow.didResignKeyNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self, let controller = self.mainViewController, controller.attached else { return }
+        self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: false)
+      }
+    )
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSWindow.willCloseNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        self?.closeSessionWindow()
+      }
+    )
+  }
+
   private func openSessionWindow(title: String, width: Double, height: Double) -> Int64? {
     if let existingWin = sessionWindow, let existingVc = sessionViewController {
       existingWin.title = title
@@ -352,10 +460,22 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       }
       existingWin.makeKeyAndOrderFront(nil)
       NSApp.activate(ignoringOtherApps: true)
+      if existingVc.attached {
+        notifyEngineWindowKey(viewIdentifier: existingVc.viewIdentifier, becameKey: true)
+        channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
+      }
       return existingVc.viewIdentifier
     }
 
-    guard let engine = self.engine ?? (window?.contentViewController as? FlutterViewController)?.engine else {
+    guard let engine = self.engine
+      ?? mainViewController?.engine
+      ?? (window?.contentViewController as? FlutterViewController)?.engine else {
+      return nil
+    }
+    // Single-view engines bind the main controller to implicit view 0 and abort
+    // inside -[FlutterEngine addViewController:] if a second controller is attached.
+    if let mainVc = mainViewController ?? (window?.contentViewController as? FlutterViewController),
+       mainVc.attached, mainVc.viewIdentifier == 0 {
       return nil
     }
 
@@ -395,16 +515,58 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     sessionViewController = vc
     sessionWindow = win
 
+    let center = NotificationCenter.default
+    sessionWindowObservers = [
+      center.addObserver(
+        forName: NSWindow.didBecomeKeyNotification,
+        object: win,
+        queue: .main
+      ) { [weak self, weak vc] _ in
+        guard let self else { return }
+        if let vc, vc.attached {
+          self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+        }
+        self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
+      },
+      center.addObserver(
+        forName: NSWindow.didResignKeyNotification,
+        object: win,
+        queue: .main
+      ) { [weak self, weak vc] _ in
+        guard let self else { return }
+        if let vc, vc.attached {
+          self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
+        }
+        self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": false])
+      },
+    ]
+
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+    if vc.attached {
+      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+    }
     return vc.viewIdentifier
   }
 
   private func closeSessionWindow() {
     guard let win = sessionWindow else { return }
+    let vc = sessionViewController
+    let center = NotificationCenter.default
+    for observer in sessionWindowObservers {
+      center.removeObserver(observer)
+    }
+    sessionWindowObservers.removeAll()
+
     closingSessionProgrammatically = true
     win.delegate = nil
     win.contentViewController = nil
+    if let vc, vc.attached, let engine = self.engine ?? vc.engine {
+      let removeSel = NSSelectorFromString("removeViewController:")
+      if engine.responds(to: removeSel) {
+        engine.perform(removeSel, with: vc)
+      }
+    }
     win.orderOut(nil)
     win.close()
     sessionWindow = nil
@@ -412,6 +574,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     savedNormalFrame = nil
     savedMinSize = nil
     closingSessionProgrammatically = false
+    if let mainWin = window, mainWin.isKeyWindow,
+       let controller = mainViewController, controller.attached {
+      notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
+    }
   }
 
   private func focusSessionWindow() {
@@ -421,6 +587,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+    if let vc = sessionViewController, vc.attached {
+      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+    }
   }
 
   private func setSessionFullscreen(enabled: Bool) {

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -323,7 +324,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         FarlinkNativeBridge.setMobileEventHandler(_onMobileEvent);
         unawaited(_startMobile());
       } else {
-        if (Platform.isMacOS) {
+        if (Platform.isMacOS || Platform.isWindows) {
           _sessionHandlersRegistered = true;
           FarlinkNativeBridge.setSessionWindowHandlers(
             onCloseRequested: () => unawaited(disconnectActiveSession()),
@@ -350,6 +351,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   bool _mobileReady = false;
   int _nextAttempt = 0;
   int? _mobileAttempt;
+  int? _mobileFailureNotifiedAttempt;
   String _mobileHost = '';
   int _mobilePort = 0;
   String _mobileSignal = 'connecting';
@@ -455,11 +457,20 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         args['fps'] == session.fps;
     if (repeatedPrivacy || repeatedFps) return;
     final status = args['status'] as String?;
+    final errorDetail = (args['error'] as String?)?.trim() ?? '';
+    final rejected = args['credentialRejected'] as bool?;
     final name = (args['displayName'] as String?)?.trim() ?? '';
     if (status == 'closed' || status == 'disconnected' || status == 'failed') {
       _pressedKeys.clear();
       _pressedKeyPeer = null;
       _pressedButtons.clear();
+    }
+    if (status == 'failed' &&
+        errorDetail.isNotEmpty &&
+        rejected != true &&
+        _mobileFailureNotifiedAttempt != attempt) {
+      _mobileFailureNotifiedAttempt = attempt;
+      emitToast('连接失败', detail: errorDetail, isError: true);
     }
     _updateSessionOverride(
       session.remoteId,
@@ -527,9 +538,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (mounted && _mobileAttempt == attempt) {
         state = state.copyWith(activeTextureId: texture);
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted && _mobileAttempt == attempt) {
         _updateSessionOverride(id, (s) => s.copyWith(status: 'failed'));
+        if (_mobileFailureNotifiedAttempt != attempt) {
+          _mobileFailureNotifiedAttempt = attempt;
+          if (error is PlatformException) {
+            final msg = error.message?.trim() ?? '';
+            if (msg.isNotEmpty) {
+              emitToast('连接失败', detail: msg, isError: true);
+            }
+          }
+        }
       }
     }
   }
@@ -1122,7 +1142,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (!mounted) return;
     }
     int? sessionViewId = state.sessionViewId;
-    if (Platform.isMacOS && !state.mobileViewer) {
+    if ((Platform.isMacOS || Platform.isWindows) && !state.mobileViewer) {
       try {
         sessionViewId = await FarlinkNativeBridge.openSessionWindow(
           title: displayName,
@@ -2126,9 +2146,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   Future<void> setFullscreen(bool enabled) async {
     state = state.copyWith(fullscreen: enabled);
-    if (Platform.isMacOS && state.sessionViewId != null) {
+    if ((Platform.isMacOS || Platform.isWindows) &&
+        state.sessionViewId != null) {
       await FarlinkNativeBridge.setSessionFullscreen(enabled);
-    } else if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+    } else if (Platform.isMacOS) {
+      await FarlinkNativeBridge.setMainFullscreen(enabled);
+    } else if (Platform.isWindows || Platform.isLinux) {
       try {
         await windowManager.setFullScreen(enabled);
       } catch (_) {}
@@ -2137,7 +2160,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   Future<void> setSmallWindowMode(bool enabled) async {
     state = state.copyWith(smallWindowMode: enabled);
-    if (Platform.isMacOS) {
+    if (Platform.isMacOS ||
+        (Platform.isWindows && state.sessionViewId != null)) {
       await FarlinkNativeBridge.setSmallWindowMode(
         enabled: enabled,
         opacity: enabled ? state.smallWindowOpacity : 1.0,
@@ -2161,7 +2185,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final clamped = opacity.clamp(0.35, 1.0);
     state = state.copyWith(smallWindowOpacity: clamped);
     if (state.smallWindowMode) {
-      if (Platform.isMacOS) {
+      if (Platform.isMacOS ||
+          (Platform.isWindows && state.sessionViewId != null)) {
         await FarlinkNativeBridge.setSmallWindowMode(
           enabled: true,
           opacity: clamped,

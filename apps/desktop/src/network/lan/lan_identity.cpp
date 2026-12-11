@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdio>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 
@@ -29,6 +31,9 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <net/if_dl.h>
 #include <net/if_types.h>
@@ -208,7 +213,53 @@ void CreateCertificate(const std::filesystem::path& key_path,
           "Cannot encode certificate");
   Write(cert_path, BioText(bio.get()));
 }
+std::mutex& AndroidInterfacesMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+std::vector<std::string>& AndroidInterfacesStorage() {
+  static std::vector<std::string> addresses;
+  return addresses;
+}
+#ifndef _WIN32
+bool IsLoopbackSockaddr(const sockaddr* addr) {
+  if (!addr) return true;
+  if (addr->sa_family == AF_INET) {
+    const auto ip =
+        ntohl(reinterpret_cast<const sockaddr_in*>(addr)->sin_addr.s_addr);
+    return (ip >> 24) == 127;
+  }
+  if (addr->sa_family == AF_INET6) {
+    return IN6_IS_ADDR_LOOPBACK(
+               &reinterpret_cast<const sockaddr_in6*>(addr)->sin6_addr) != 0;
+  }
+  return true;
+}
+#endif
 }  // namespace
+#ifndef _WIN32
+bool ShouldIncludePosixInterface(unsigned int flags, bool flags_known,
+                                 bool physical_only, bool is_loopback_addr) {
+  if (is_loopback_addr) return false;
+  if (flags_known) {
+    if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK)) return false;
+    if (physical_only && (flags & IFF_POINTOPOINT)) return false;
+    return true;
+  }
+  return !physical_only;
+}
+#endif
+void SetAndroidLocalInterfaces(std::vector<std::string> addresses) {
+  std::vector<std::string> normalized;
+  normalized.reserve(addresses.size());
+  for (const auto& address : addresses) {
+    if (IsIpAddress(address)) {
+      normalized.push_back(NormalizeAddress(address));
+    }
+  }
+  std::lock_guard lock(AndroidInterfacesMutex());
+  AndroidInterfacesStorage() = std::move(normalized);
+}
 unsigned ParsePort(const std::string& value) {
   unsigned port = 0;
   auto [end, error] =
@@ -323,34 +374,65 @@ std::vector<Interface> LocalIpInterfaces(bool physical_only) {
   }
 #else
   ifaddrs* list = nullptr;
-  if (getifaddrs(&list) != 0) return result;
-  for (auto* a = list; a; a = a->ifa_next) {
-    if (!a->ifa_addr ||
-        (a->ifa_addr->sa_family != AF_INET &&
-         a->ifa_addr->sa_family != AF_INET6) ||
-        !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK) ||
-        (physical_only && (a->ifa_flags & IFF_POINTOPOINT)))
-      continue;
-    bool physical = false;
-#ifdef __APPLE__
-    for (auto* link = list; link; link = link->ifa_next)
-      if (link->ifa_addr && link->ifa_addr->sa_family == AF_LINK &&
-          std::string(link->ifa_name) == a->ifa_name) {
-        const auto* dl = reinterpret_cast<sockaddr_dl*>(link->ifa_addr);
-        physical = dl->sdl_type == IFT_ETHER && dl->sdl_alen == 6 &&
-                   std::string(a->ifa_name).rfind("en", 0) == 0;
-      }
-#else
-    if (physical_only) {
-      std::error_code error;
-      physical = std::filesystem::exists(std::filesystem::path("/sys/class/net") /
-                                         a->ifa_name / "device", error);
-    }
+  if (getifaddrs(&list) == 0 && list != nullptr) {
+#ifdef __ANDROID__
+    const int flag_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 #endif
-    if (physical_only && !physical) continue;
-    append(a->ifa_addr, if_nametoindex(a->ifa_name));
+    for (auto* a = list; a; a = a->ifa_next) {
+      if (!a->ifa_addr ||
+          (a->ifa_addr->sa_family != AF_INET &&
+           a->ifa_addr->sa_family != AF_INET6))
+        continue;
+      unsigned int flags = a->ifa_flags;
+      bool flags_known = flags != 0;
+#ifdef __ANDROID__
+      if (!flags_known && flag_sock >= 0 && a->ifa_name && a->ifa_name[0]) {
+        ifreq ifr{};
+        std::snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", a->ifa_name);
+        if (ioctl(flag_sock, SIOCGIFFLAGS, &ifr) == 0 && ifr.ifr_flags != 0) {
+          flags = static_cast<unsigned int>(ifr.ifr_flags);
+          flags_known = true;
+        }
+      }
+#endif
+      const bool is_loopback = IsLoopbackSockaddr(a->ifa_addr);
+      if (!ShouldIncludePosixInterface(flags, flags_known, physical_only,
+                                       is_loopback))
+        continue;
+      bool physical = false;
+#ifdef __APPLE__
+      for (auto* link = list; link; link = link->ifa_next)
+        if (link->ifa_addr && link->ifa_addr->sa_family == AF_LINK &&
+            std::string(link->ifa_name) == a->ifa_name) {
+          const auto* dl = reinterpret_cast<sockaddr_dl*>(link->ifa_addr);
+          physical = dl->sdl_type == IFT_ETHER && dl->sdl_alen == 6 &&
+                     std::string(a->ifa_name).rfind("en", 0) == 0;
+        }
+#else
+      if (physical_only && a->ifa_name) {
+        std::error_code error;
+        physical = std::filesystem::exists(
+            std::filesystem::path("/sys/class/net") / a->ifa_name / "device",
+            error);
+      }
+#endif
+      if (physical_only && !physical) continue;
+      const unsigned index = a->ifa_name ? if_nametoindex(a->ifa_name) : 0;
+      append(a->ifa_addr, index);
+    }
+#ifdef __ANDROID__
+    if (flag_sock >= 0) close(flag_sock);
+#endif
+    freeifaddrs(list);
   }
-  freeifaddrs(list);
+#ifdef __ANDROID__
+  if (!physical_only) {
+    std::lock_guard lock(AndroidInterfacesMutex());
+    for (const auto& address : AndroidInterfacesStorage()) {
+      if (IsIpAddress(address)) result.push_back({NormalizeAddress(address)});
+    }
+  }
+#endif
 #endif
   std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
     const bool a_v6 = a.address.find(':') != std::string::npos;

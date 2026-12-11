@@ -273,7 +273,10 @@ class FarlinkReleaseTests(unittest.TestCase):
         ver = "1.8.0-beta.8"
         flutter_assets = FR.expected_assets(FR.ALL_PLATFORMS, "flutter", ver)
         self.assertEqual(flutter_assets["macos"], [f"farlink-macos-arm64-{ver}.dmg"])
-        self.assertEqual(flutter_assets["windows"], [f"farlink-windows-x64-{ver}-portable.zip"])
+        self.assertEqual(
+            flutter_assets["windows"],
+            [f"farlink-windows-x64-{ver}-setup.exe", f"farlink-windows-x64-{ver}-portable.zip"],
+        )
         self.assertEqual(
             flutter_assets["linux"],
             [f"farlink-linux-amd64-{ver}.deb", f"farlink-virtual-desktop-xfce-linux-amd64-{ver}.deb"],
@@ -329,10 +332,7 @@ class FarlinkReleaseTests(unittest.TestCase):
                 self.assertIn(f"farlink-macos-arm64-{ver}.dmg", macos_sums)
                 win_sums = (output_dir / "SHA256SUMS.windows.txt").read_text(encoding="utf-8")
                 self.assertIn(f"farlink-windows-x64-{ver}-portable.zip", win_sums)
-                if stack == "legacy":
-                    self.assertIn(f"farlink-windows-x64-{ver}-setup.exe", win_sums)
-                else:
-                    self.assertNotIn("-setup.exe", win_sums)
+                self.assertIn(f"farlink-windows-x64-{ver}-setup.exe", win_sums)
 
                 loaded_manifest = json.loads((output_dir / "release-manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(loaded_manifest, manifest)

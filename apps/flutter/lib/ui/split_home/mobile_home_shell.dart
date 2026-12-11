@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -61,11 +62,16 @@ class MobileHomeShell extends ConsumerStatefulWidget {
 
 class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   int _tabIndex = 0;
-  _MobileSubView? _subView;
+  final List<_MobileSubView> _subViewStack = [];
   int _settingsInitialTab = 0;
   bool _onlineExpanded = true;
   bool _offlineExpanded = true;
+  bool _exitArmed = false;
+  Timer? _exitResetTimer;
   final _partnerCtrl = TextEditingController();
+
+  _MobileSubView? get _subView =>
+      _subViewStack.isEmpty ? null : _subViewStack.last;
 
   Color _canvasBg(bool isDark, FarlinkTokens tokens) =>
       isDark ? tokens.workspaceBg : const Color(0xFFF4F5F7);
@@ -85,14 +91,45 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
 
   @override
   void dispose() {
+    _exitResetTimer?.cancel();
     _partnerCtrl.dispose();
     super.dispose();
   }
 
+  void _disarmExit() {
+    _exitResetTimer?.cancel();
+    _exitResetTimer = null;
+    _exitArmed = false;
+  }
+
+  void _pushSubView(_MobileSubView view, {int? settingsTab, int? tabIndex}) {
+    setState(() {
+      _disarmExit();
+      if (settingsTab != null) {
+        _settingsInitialTab = settingsTab;
+      }
+      if (tabIndex != null) {
+        _tabIndex = tabIndex;
+      }
+      if (_subViewStack.isEmpty || _subViewStack.last != view) {
+        _subViewStack.add(view);
+      }
+    });
+  }
+
+  void _popSubView() {
+    if (_subViewStack.isEmpty) return;
+    setState(() {
+      _disarmExit();
+      _subViewStack.removeLast();
+    });
+  }
+
   void _selectTab(int index) {
     setState(() {
+      _disarmExit();
       _tabIndex = index;
-      _subView = null;
+      _subViewStack.clear();
     });
   }
 
@@ -115,19 +152,19 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
     final Widget content = switch (_subView) {
       _MobileSubView.allDevices => _MobileSubPageScaffold(
         title: '全部设备',
-        onBack: () => setState(() => _subView = null),
+        onBack: _popSubView,
         child: AllDevicesPage(
           onShowDeviceInfo: widget.onShowDeviceInfo,
           onOpenDevice: (d) {
             ctrl.selectDevice(d.id);
-            setState(() => _subView = _MobileSubView.deviceDetail);
+            _pushSubView(_MobileSubView.deviceDetail);
           },
         ),
       ),
       _MobileSubView.deviceDetail when selectedDevice != null =>
         _MobileDeviceDetailView(
           device: selectedDevice,
-          onBack: () => setState(() => _subView = null),
+          onBack: _popSubView,
           onEnterDesktop: () =>
               widget.onConnectDevice(selectedDevice, viewOnly: false),
           onWatchMode: () =>
@@ -144,22 +181,19 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         ),
       _MobileSubView.favorites => _MobileSubPageScaffold(
         title: '收藏设备',
-        onBack: () => setState(() => _subView = null),
+        onBack: _popSubView,
         child: FavoritesPage(
           onAddFavorite: widget.onAddFavorite,
           onOpenDevice: (d) {
             ctrl.selectDevice(d.id);
-            setState(() {
-              _tabIndex = 0;
-              _subView = _MobileSubView.deviceDetail;
-            });
+            _pushSubView(_MobileSubView.deviceDetail);
           },
           onShowDeviceInfo: (d) => widget.onShowDeviceInfo(d, false),
         ),
       ),
       _MobileSubView.settings => _MobileSubPageScaffold(
         title: '设置',
-        onBack: () => setState(() => _subView = null),
+        onBack: _popSubView,
         child: SettingsPage(initialTab: _settingsInitialTab),
       ),
       _ => switch (_tabIndex) {
@@ -169,26 +203,52 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
       },
     };
 
-    return ColoredBox(
-      color: _canvasBg(isDark, tokens),
-      child: Column(
-        children: [
-          Expanded(
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 110),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              child: KeyedSubtree(
-                key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
-                child: content,
+    final canPopRoot = _subViewStack.isEmpty && _tabIndex == 0 && _exitArmed;
+
+    return PopScope(
+      canPop: canPopRoot,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_subViewStack.isNotEmpty) {
+          _popSubView();
+          return;
+        }
+        if (_tabIndex != 0) {
+          _selectTab(0);
+          return;
+        }
+        if (!_exitArmed) {
+          setState(() => _exitArmed = true);
+          _exitResetTimer?.cancel();
+          _exitResetTimer = Timer(const Duration(seconds: 2), () {
+            if (mounted) {
+              setState(() => _exitArmed = false);
+            }
+          });
+          ctrl.emitToast('再按一次返回退出应用');
+        }
+      },
+      child: ColoredBox(
+        color: _canvasBg(isDark, tokens),
+        child: Column(
+          children: [
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 110),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                child: KeyedSubtree(
+                  key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
+                  child: content,
+                ),
               ),
             ),
-          ),
-          _MobileBottomBar(
-            activeIndex: _tabIndex,
-            onSelect: _selectTab,
-          ),
-        ],
+            _MobileBottomBar(
+              activeIndex: _tabIndex,
+              onSelect: _selectTab,
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -238,7 +298,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               ),
               const Spacer(),
               GestureDetector(
-                onTap: () => setState(() => _subView = _MobileSubView.allDevices),
+                onTap: () => _pushSubView(_MobileSubView.allDevices),
                 child: Container(
                   height: 32,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -366,7 +426,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       online: true,
                       onTap: () {
                         ctrl.selectDevice(d.id);
-                        setState(() => _subView = _MobileSubView.deviceDetail);
+                        _pushSubView(_MobileSubView.deviceDetail);
                       },
                     ),
                 ],
@@ -387,9 +447,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                         online: false,
                         onTap: () {
                           ctrl.selectDevice(d.id);
-                          setState(
-                            () => _subView = _MobileSubView.deviceDetail,
-                          );
+                          _pushSubView(_MobileSubView.deviceDetail);
                         },
                       ),
                   ],
@@ -432,17 +490,11 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
             child: RemoteAssistPage(
               onConnectPartner: widget.onConnectPartner,
               onOpenSecuritySettings: () {
-                setState(() {
-                  _settingsInitialTab = 1;
-                  _subView = _MobileSubView.settings;
-                });
+                _pushSubView(_MobileSubView.settings, settingsTab: 1);
               },
               onOpenLanConnect: widget.onOpenLanConnect,
               onOpenNetworkSettings: () {
-                setState(() {
-                  _settingsInitialTab = 3;
-                  _subView = _MobileSubView.settings;
-                });
+                _pushSubView(_MobileSubView.settings, settingsTab: 3);
               },
             ),
           ),
@@ -557,9 +609,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                           _MobileAssistTextLink(
                             label: '收藏设备',
                             color: tokens.brandBlue,
-                            onTap: () => setState(
-                              () => _subView = _MobileSubView.favorites,
-                            ),
+                            onTap: () => _pushSubView(_MobileSubView.favorites),
                           ),
                           Container(
                             width: 1,
@@ -571,10 +621,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                             label: '信令设置',
                             color: tokens.brandBlue,
                             onTap: () {
-                              setState(() {
-                                _settingsInitialTab = 3;
-                                _subView = _MobileSubView.settings;
-                              });
+                              _pushSubView(
+                                _MobileSubView.settings,
+                                settingsTab: 3,
+                              );
                             },
                           ),
                         ],
@@ -740,10 +790,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       icon: LucideIcons.server,
                       label: '信令服务器设置',
                       trailingText: local.selfHosted ? '自建' : '默认',
-                      onTap: () => setState(() {
-                        _settingsInitialTab = 3;
-                        _subView = _MobileSubView.settings;
-                      }),
+                      onTap: () => _pushSubView(
+                        _MobileSubView.settings,
+                        settingsTab: 3,
+                      ),
                     ),
                     _MobileDivider(color: tokens.separator),
                     _MobileMenuRow(
@@ -755,8 +805,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     _MobileMenuRow(
                       icon: LucideIcons.bookmark,
                       label: '收藏设备',
-                      onTap: () =>
-                          setState(() => _subView = _MobileSubView.favorites),
+                      onTap: () => _pushSubView(_MobileSubView.favorites),
                     ),
                     _MobileDivider(color: tokens.separator),
                     _MobileMenuRow(
@@ -784,10 +833,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     _MobileMenuRow(
                       icon: LucideIcons.settings,
                       label: '设置',
-                      onTap: () => setState(() {
-                        _settingsInitialTab = 0;
-                        _subView = _MobileSubView.settings;
-                      }),
+                      onTap: () => _pushSubView(
+                        _MobileSubView.settings,
+                        settingsTab: 0,
+                      ),
                     ),
                     _MobileDivider(color: tokens.separator),
                     _MobileMenuRow(

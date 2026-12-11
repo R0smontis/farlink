@@ -32,6 +32,11 @@ bool IsIpAddress(const std::string& value);
 std::string NormalizeAddress(const std::string& value);
 std::string FormatEndpoint(const std::string& address, unsigned port);
 inline constexpr char kAllInterfaces[] = "::";
+#ifndef _WIN32
+bool ShouldIncludePosixInterface(unsigned int flags, bool flags_known,
+                                 bool physical_only, bool is_loopback_addr);
+#endif
+void SetAndroidLocalInterfaces(std::vector<std::string> addresses);
 // Non-loopback unicast IPv4/IPv6 addresses, optionally restricted to physical
 // NICs.
 std::vector<Interface> LocalIpInterfaces(bool physical_only = false);

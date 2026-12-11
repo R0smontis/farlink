@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 
@@ -14,11 +15,15 @@ class FarlinkNativeBridge {
   _mobileHandler;
   static VoidCallback? _onSessionWindowCloseRequested;
   static ValueChanged<bool>? _onSessionFullscreenChanged;
+  static ValueChanged<bool>? _onSessionMaximizedChanged;
+  static ValueChanged<bool>? _onSessionWindowFocusChanged;
 
   static void _syncMethodCallHandler() {
     if (_mobileHandler == null &&
         _onSessionWindowCloseRequested == null &&
-        _onSessionFullscreenChanged == null) {
+        _onSessionFullscreenChanged == null &&
+        _onSessionMaximizedChanged == null &&
+        _onSessionWindowFocusChanged == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -29,6 +34,14 @@ class FarlinkNativeBridge {
         case 'onSessionFullscreenChanged':
           if (call.arguments case final Map args) {
             _onSessionFullscreenChanged?.call(args['fullscreen'] == true);
+          }
+        case 'onSessionMaximizedChanged':
+          if (call.arguments case final Map args) {
+            _onSessionMaximizedChanged?.call(args['maximized'] == true);
+          }
+        case 'onSessionWindowFocusChanged':
+          if (call.arguments case final Map args) {
+            _onSessionWindowFocusChanged?.call(args['focused'] == true);
           }
         default:
           if (_mobileHandler != null && call.arguments is Map) {
@@ -54,6 +67,16 @@ class FarlinkNativeBridge {
   }) {
     _onSessionWindowCloseRequested = onCloseRequested;
     _onSessionFullscreenChanged = onFullscreenChanged;
+    _syncMethodCallHandler();
+  }
+
+  static void setSessionWindowFocusListener(ValueChanged<bool>? listener) {
+    _onSessionWindowFocusChanged = listener;
+    _syncMethodCallHandler();
+  }
+
+  static void setSessionWindowMaximizedListener(ValueChanged<bool>? listener) {
+    _onSessionMaximizedChanged = listener;
     _syncMethodCallHandler();
   }
 
@@ -181,9 +204,12 @@ class FarlinkNativeBridge {
     double width = 1120,
     double height = 700,
   }) async {
-    if (!Platform.isMacOS) return null;
+    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    final engineId = PlatformDispatcher.instance.engineId;
+    if (Platform.isWindows && engineId == null) return null;
     try {
       return await _channel.invokeMethod<int>('openSessionWindow', {
+        if (engineId != null) 'engineId': engineId,
         'title': title,
         'width': width,
         'height': height,
@@ -194,7 +220,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> closeSessionWindow() async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('closeSessionWindow');
     } on MissingPluginException {
@@ -203,7 +229,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> focusSessionWindow() async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('focusSessionWindow');
     } on MissingPluginException {
@@ -212,7 +238,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> setSessionFullscreen(bool enabled) async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('setSessionFullscreen', {
         'enabled': enabled,
@@ -223,7 +249,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> startSessionWindowDrag() async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('startSessionWindowDrag');
     } on MissingPluginException {
@@ -232,9 +258,66 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> zoomSessionWindow() async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('zoomSessionWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> minimizeSessionWindow() async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('minimizeSessionWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> toggleMaximizeSessionWindow() async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    try {
+      await _channel.invokeMethod<void>('toggleMaximizeSessionWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<bool> isSessionWindowMaximized() async {
+    if (!Platform.isWindows) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isSessionWindowMaximized') ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static Future<void> startMainWindowDrag() async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('startMainWindowDrag');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> zoomMainWindow() async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('zoomMainWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> setMainFullscreen(bool enabled) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('setMainFullscreen', {
+        'enabled': enabled,
+      });
     } on MissingPluginException {
       // Ignore in widget tests / non-host environments.
     }
@@ -243,10 +326,16 @@ class FarlinkNativeBridge {
   static Future<void> setSmallWindowMode({
     required bool enabled,
     required double opacity,
-  }) => _channel.invokeMethod<void>('setSmallWindowMode', {
-    'enabled': enabled,
-    'opacity': opacity.clamp(0.3, 1.0),
-  });
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('setSmallWindowMode', {
+        'enabled': enabled,
+        'opacity': opacity.clamp(0.3, 1.0),
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
 
   static Future<void> fitWindowToRemoteAspect({
     required int videoWidth,
@@ -254,7 +343,7 @@ class FarlinkNativeBridge {
     required double topChromeHeight,
     bool saveRestoreFrame = true,
   }) async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('fitWindowToRemoteAspect', {
         'videoWidth': videoWidth,
@@ -268,7 +357,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> restorePreSessionWindowFrame() async {
-    if (!Platform.isMacOS) return;
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
       await _channel.invokeMethod<void>('restorePreSessionWindowFrame');
     } on MissingPluginException {

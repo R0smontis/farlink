@@ -1130,6 +1130,9 @@ void SessionManager::Tick() {
       if (!s->physical_route.pending() &&
           s->phase != Session::Connecting &&
           !s->channel->local_address.empty() &&
+#ifdef __ANDROID__
+          !local_interfaces.empty() &&
+#endif
           std::none_of(local_interfaces.begin(), local_interfaces.end(),
                        [&address = s->channel->local_address](const auto& i) {
                          return i.address == address;

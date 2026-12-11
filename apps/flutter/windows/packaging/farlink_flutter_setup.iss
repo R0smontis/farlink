@@ -1,0 +1,103 @@
+; Farlink Flutter per-user Windows installer (Inno Setup 7.0.2+).
+;
+; Compile with:
+;   ISCC.exe --define=AppVersion=1.8.0-beta.8 --define=VersionNumeric=1.8.0.8
+;     --define=PayloadDir=C:\path\to\Release --output-dir=C:\out farlink_flutter_setup.iss
+;
+; Deliberately mirrors apps\desktop\scripts\windows\farlink_setup.iss:
+;   * per-user install under %LOCALAPPDATA%\Programs\Farlink (no elevation required);
+;   * shared AppId so upgrades replace legacy or previous Flutter installs cleanly;
+;   * Start Menu always, desktop shortcut optional;
+;   * preserves user data under {app}\data and {app}\logs on uninstall.
+
+#if Ver < EncodeVer(7, 0, 2)
+  #error "Inno Setup 7.0.2 or newer is required (7.1.1 x64 recommended)."
+#endif
+
+#define FarlinkAppName "Farlink"
+#define FarlinkPublisher "Farlink contributors"
+#define FarlinkUrl "https://github.com/R0smontis/farlink"
+#define FarlinkAppId "{{3E6B0F2C-9A47-4D8E-B5C1-6F7A2D9E4B18}"
+
+#ifndef AppVersion
+  #error "AppVersion is required (for example --define=AppVersion=1.8.0-beta.8)."
+#endif
+#ifndef VersionNumeric
+  #error "VersionNumeric is required (for example --define=VersionNumeric=1.8.0.8)."
+#endif
+#ifndef PayloadDir
+  #error "PayloadDir is required (the Flutter Windows Release directory)."
+#endif
+
+#ifndef OutputDir
+  #define OutputDir "..\..\build\windows\dist"
+#endif
+#ifndef OutputBaseFilename
+  #define OutputBaseFilename "farlink-windows-x64-" + AppVersion + "-setup"
+#endif
+
+[Setup]
+AppId={#FarlinkAppId}
+AppName={#FarlinkAppName}
+AppVersion={#AppVersion}
+AppVerName={#FarlinkAppName} {#AppVersion}
+AppPublisher={#FarlinkPublisher}
+AppPublisherURL={#FarlinkUrl}
+AppSupportURL={#FarlinkUrl}
+AppCopyright=Copyright (C) Farlink contributors
+
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+
+DefaultDirName={localappdata}\Programs\{#FarlinkAppName}
+DefaultGroupName={#FarlinkAppName}
+DisableDirPage=auto
+DisableProgramGroupPage=yes
+AllowNoIcons=no
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+UsePreviousLanguage=yes
+UsePreviousSetupType=yes
+UsePreviousPrivileges=no
+
+CloseApplications=no
+RestartApplications=no
+
+Uninstallable=yes
+CreateUninstallRegKey=yes
+UninstallDisplayName={#FarlinkAppName}
+UninstallDisplayIcon={app}\farlink_app.exe
+
+WizardStyle=modern dynamic
+SetupIconFile=..\runner\resources\app_icon.ico
+
+ShowLanguageDialog=auto
+LanguageDetectionMethod=uilanguage
+
+Compression=lzma2/ultra64
+SolidCompression=yes
+OutputDir={#OutputDir}
+OutputBaseFilename={#OutputBaseFilename}
+VersionInfoVersion={#VersionNumeric}
+VersionInfoProductVersion={#VersionNumeric}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoCompany={#FarlinkPublisher}
+VersionInfoDescription=Farlink Setup
+VersionInfoCopyright=Copyright (C) Farlink contributors
+VersionInfoOriginalFileName={#OutputBaseFilename}.exe
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "*.pdb,*.lib,*.exp"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\farlink_app.exe"
+Name: "{autodesktop}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\farlink_app.exe"; Tasks: desktopicon

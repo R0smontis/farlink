@@ -19,14 +19,14 @@ import 'ui/split_home/split_home_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+  if (Platform.isWindows || Platform.isLinux) {
     await windowManager.ensureInitialized();
     final options = WindowOptions(
       size: const Size(920, 680),
       minimumSize: const Size(780, 560),
       center: true,
       title: 'Farlink',
-      titleBarStyle: (Platform.isMacOS || Platform.isWindows)
+      titleBarStyle: Platform.isWindows
           ? TitleBarStyle.hidden
           : TitleBarStyle.normal,
     );
@@ -35,7 +35,7 @@ Future<void> main() async {
       await windowManager.focus();
     });
   }
-  if (Platform.isMacOS) {
+  if (Platform.isMacOS || Platform.isWindows) {
     runWidget(const ProviderScope(child: _FarlinkMultiViewRoot()));
   } else {
     runApp(const ProviderScope(child: FarlinkApp()));
@@ -290,7 +290,10 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     if (Platform.isWindows) {
       ref.listen(
         farlinkControllerProvider.select(
-          (value) => value.activeSessionId != null && value.smallWindowMode,
+          (value) =>
+              value.activeSessionId != null &&
+              value.sessionViewId == null &&
+              value.smallWindowMode,
         ),
         (_, useSystemTitleBar) {
           windowManager.setTitleBarStyle(

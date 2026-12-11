@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <vector>
 #include "controller_protocol.h"
+#include "lan_identity.h"
 #include "mobile_direct_connection.h"
 #include "../../../libs/controller/include/mobile_device_trust.h"
 #include "file_transfer_session.h"
@@ -563,6 +564,27 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSurface)(JNIEnv* env, jclass, jlon
   s->Surface(env, surface);
   if (surface && s->surface_ready && s->controller)
     MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(s->display.load()).c_str());
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSetLocalInterfaces)(
+    JNIEnv* env, jclass, jobjectArray addresses) {
+  std::vector<std::string> list;
+  if (addresses) {
+    const jsize count = env->GetArrayLength(addresses);
+    for (jsize i = 0; i < count; ++i) {
+      auto* element =
+          static_cast<jstring>(env->GetObjectArrayElement(addresses, i));
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        break;
+      }
+      if (element) {
+        auto value = String(env, element);
+        env->DeleteLocalRef(element);
+        if (!value.empty()) list.push_back(std::move(value));
+      }
+    }
+  }
+  crossdesk::lan::SetAndroidLocalInterfaces(std::move(list));
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDestroy)(JNIEnv*, jclass, jlong handle) {
   if (handle) delete From(handle);

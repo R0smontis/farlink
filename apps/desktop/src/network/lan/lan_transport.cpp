@@ -330,11 +330,20 @@ struct Transport::Impl {
       c->local_address = SocketAddress(local.address());
       c->remote_address = SocketAddress(remote.address());
       const auto interfaces = LocalIpInterfaces();
+#ifdef __ANDROID__
+      const bool local_interface_ok =
+          interfaces.empty() ||
+          std::any_of(
+              interfaces.begin(), interfaces.end(),
+              [&](const auto& i) { return i.address == c->local_address; });
+#else
+      const bool local_interface_ok = std::any_of(
+          interfaces.begin(), interfaces.end(),
+          [&](const auto& i) { return i.address == c->local_address; });
+#endif
       if (MiniRtcIsDirectAddressPair(c->local_address.data(), c->local_address.size(),
                                     c->remote_address.data(), c->remote_address.size()) != 1 ||
-          std::none_of(
-              interfaces.begin(), interfaces.end(),
-              [&](const auto& i) { return i.address == c->local_address; })) {
+          !local_interface_ok) {
         c->state->error = "UnsupportedNetworkPath";
         Abort(c);
         return;

@@ -409,7 +409,6 @@ jobs:
           (Join-Path $sdk 'flutter/bin') | Out-File -Append $env:GITHUB_PATH
 
       - name: Install pinned Inno Setup
-        if: needs.prepare.outputs.client_stack == 'legacy'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $inno = Join-Path $env:RUNNER_TEMP 'inno-installer.exe'
@@ -458,7 +457,7 @@ jobs:
             Pop-Location
           }
 
-      - name: Verify and package Windows portable ZIP (Flutter)
+      - name: Verify and package Windows release (Flutter)
         if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -492,18 +491,88 @@ jobs:
                   raise SystemExit(f'{path} has unexpected PE machine 0x{machine:04x}, expected 0x8664')
           '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll"
 
+          $version = $env:ASSET_VERSION
+          $versionMatch = [regex]::Match($version, '^(?<major>[0-9]+)\.(?<minor>[0-9]+)\.(?<patch>[0-9]+)(?:\.(?<build>[0-9]+))?(?:-(?<pre>[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?$')
+          if (-not $versionMatch.Success) {
+            throw "Unexpected Windows version format: $version"
+          }
+          $major = [int]$versionMatch.Groups['major'].Value
+          $minor = [int]$versionMatch.Groups['minor'].Value
+          $patch = [int]$versionMatch.Groups['patch'].Value
+          $build = 0
+          if ($versionMatch.Groups['build'].Success) {
+            $build = [int]$versionMatch.Groups['build'].Value
+          } elseif ($versionMatch.Groups['pre'].Success) {
+            $preMatch = [regex]::Match($versionMatch.Groups['pre'].Value, '(?:^|[.-])([0-9]+)$')
+            if ($preMatch.Success) {
+              $build = [int]$preMatch.Groups[1].Value
+            }
+          }
+          foreach ($part in @($major, $minor, $patch, $build)) {
+            if ($part -lt 0 -or $part -gt 65535) {
+              throw "Version component exceeds 16-bit Windows version field: $version"
+            }
+          }
+          $numericVersion = "$major.$minor.$patch.$build"
+
           $out = Join-Path $env:RUNNER_TEMP 'windows-release'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
-          $zipName = "farlink-windows-x64-$($env:ASSET_VERSION)-portable.zip"
+          $prefix = "farlink-windows-x64-$version"
+          $zipName = "$prefix-portable.zip"
           $zipPath = Join-Path $out $zipName
           Compress-Archive -Path "$app/*" -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.windows.txt'), "$hash  $zipName`n")
+
+          $setupBase = "$prefix-setup"
+          $setupName = "$setupBase.exe"
+          $setupPath = Join-Path $out $setupName
+          $payloadDir = (Resolve-Path -LiteralPath $app).Path
+          $issPath = (Resolve-Path -LiteralPath 'apps/flutter/windows/packaging/farlink_flutter_setup.iss').Path
+          & $env:FARLINK_ISCC `
+            '--quiet-progress' `
+            "--define=AppVersion=$version" `
+            "--define=VersionNumeric=$numericVersion" `
+            "--define=PayloadDir=$payloadDir" `
+            "--define=OutputBaseFilename=$setupBase" `
+            "--output-dir=$out" `
+            $issPath
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setupPath -PathType Leaf)) {
+            throw "ISCC failed to produce Flutter Windows installer: $setupPath"
+          }
+          $setupItem = Get-Item -LiteralPath $setupPath
+          if ($setupItem.Length -le 0) {
+            throw "Empty Flutter Windows installer: $setupPath"
+          }
+          $setupVersion = ([string]$setupItem.VersionInfo.ProductVersion).TrimEnd()
+          if ($setupVersion -cne $version) {
+            throw "Expected setup ProductVersion '$version', found '$setupVersion'"
+          }
+          @'
+          import struct
+          import sys
+
+          path = sys.argv[1]
+          with open(path, 'rb') as stream:
+              data = stream.read(4096)
+          if data[:2] != b'MZ':
+              raise SystemExit(f'{path} is not a valid PE binary')
+          pe_offset = struct.unpack_from('<I', data, 0x3C)[0]
+          if data[pe_offset:pe_offset + 4] != b'PE\x00\x00':
+              raise SystemExit(f'{path} has invalid PE header')
+          machine = struct.unpack_from('<H', data, pe_offset + 4)[0]
+          if machine not in (0x014C, 0x8664):
+              raise SystemExit(f'{path} has unexpected setup PE machine 0x{machine:04x}')
+          '@ | python - $setupPath
+
+          $checksums = foreach ($file in @($zipName, $setupName)) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $out $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.windows.txt'), ($checksums -join "`n") + "`n")
           @(
             'stack=flutter',
-            "version=$($env:ASSET_VERSION)",
-            "farlink_commit=$($env:FARLINK_SOURCE)",
-            "minirtc_commit=$($env:FARLINK_MINIRTC)",
+            "version=$version",
+            "farlink_commit=$env:FARLINK_SOURCE",
+            "minirtc_commit=$env:FARLINK_MINIRTC",
             'runtime_pe_machine=0x8664'
           ) | Set-Content -LiteralPath (Join-Path $out 'windows-verification.txt')
 

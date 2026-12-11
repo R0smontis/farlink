@@ -224,13 +224,10 @@ def expected_assets(platforms: Iterable[str], client_stack: str, asset_version: 
         if platform == "macos":
             result[platform] = [f"farlink-macos-arm64-{asset_version}.dmg"]
         elif platform == "windows":
-            if client_stack == "legacy":
-                result[platform] = [
-                    f"farlink-windows-x64-{asset_version}-setup.exe",
-                    f"farlink-windows-x64-{asset_version}-portable.zip",
-                ]
-            else:
-                result[platform] = [f"farlink-windows-x64-{asset_version}-portable.zip"]
+            result[platform] = [
+                f"farlink-windows-x64-{asset_version}-setup.exe",
+                f"farlink-windows-x64-{asset_version}-portable.zip",
+            ]
         elif platform == "linux":
             result[platform] = [
                 f"farlink-linux-amd64-{asset_version}.deb",

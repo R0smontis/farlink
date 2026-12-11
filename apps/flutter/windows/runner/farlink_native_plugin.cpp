@@ -1,21 +1,28 @@
 #include "farlink_native_plugin.h"
 
+#include <dwmapi.h>
 #include <flutter/flutter_engine.h>
 #include <flutter/plugin_registrar.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
 #include "farlink_core.h"
 #include "farlink_native_pixel_frame.h"
+#include "resource.h"
 
 namespace {
 constexpr char kNativeChannel[] = "cn.farlink.app/native";
@@ -182,7 +189,629 @@ bool ReadInt64(const flutter::EncodableMap& map, const char* key,
   }
   return false;
 }
+
+bool ReadBool(const flutter::EncodableMap& map, const char* key, bool* output) {
+  const auto* value = FindValue(map, key);
+  if (!value) return false;
+  if (const auto* flag = std::get_if<bool>(value)) {
+    *output = *flag;
+    return true;
+  }
+  return false;
+}
+
+bool ReadDouble(const flutter::EncodableMap& map, const char* key,
+                double* output) {
+  const auto* value = FindValue(map, key);
+  if (!value) return false;
+  if (const auto* number = std::get_if<double>(value)) {
+    *output = *number;
+    return true;
+  }
+  if (const auto* number = std::get_if<int64_t>(value)) {
+    *output = static_cast<double>(*number);
+    return true;
+  }
+  if (const auto* number = std::get_if<int32_t>(value)) {
+    *output = static_cast<double>(*number);
+    return true;
+  }
+  return false;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return L"Farlink";
+  const int required = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (required <= 0) return L"Farlink";
+  std::wstring out(static_cast<size_t>(required), L'\0');
+  const int written = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), required);
+  if (written <= 0) return L"Farlink";
+  return out;
+}
+
+template <typename Fn>
+Fn LoadProc(const wchar_t* module_name, const char* proc_name) {
+  const HMODULE mod = GetModuleHandleW(module_name);
+  if (!mod) return nullptr;
+  const FARPROC proc = GetProcAddress(mod, proc_name);
+  if (!proc) return nullptr;
+  Fn fn = nullptr;
+  std::memcpy(&fn, &proc, sizeof(fn));
+  return fn;
+}
+
+struct FlutterDesktopViewControllerPropertiesLocal {
+  int width;
+  int height;
+};
+
+using EngineForIdFn = FlutterDesktopEngineRef (*)(int64_t);
+using CreateViewControllerFn = FlutterDesktopViewControllerRef (*)(
+    FlutterDesktopEngineRef, const FlutterDesktopViewControllerPropertiesLocal*);
+using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+
+int GetSystemMetricsDpi(int index, UINT dpi) {
+  static const auto fn =
+      LoadProc<GetSystemMetricsForDpiFn>(L"user32.dll", "GetSystemMetricsForDpi");
+  if (fn && dpi > 0) {
+    return fn(index, dpi);
+  }
+  return GetSystemMetrics(index);
+}
+
+UINT SafeDpiForWindow(HWND hwnd) {
+  if (!hwnd) return 96;
+  const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+  return dpi > 0 ? dpi : 96;
+}
+
+void ApplyDarkFrameAndExtendTop(HWND hwnd) {
+  if (!hwnd) return;
+  const BOOL dark = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+  const MARGINS margins = {0, 0, 1, 0};
+  DwmExtendFrameIntoClientArea(hwnd, &margins);
+}
+
+void ApplyWindowOpacityAndTopmost(HWND hwnd, bool enabled, double opacity,
+                                  const RECT* target_rect) {
+  if (!hwnd) return;
+  LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  const double clamped = std::clamp(opacity, 0.2, 1.0);
+  if (enabled && clamped < 0.999) {
+    if ((ex_style & WS_EX_LAYERED) == 0) {
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
+    }
+    const BYTE alpha = static_cast<BYTE>(std::clamp(std::lround(clamped * 255.0), 50L, 255L));
+    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+  } else if ((ex_style & WS_EX_LAYERED) != 0) {
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_LAYERED);
+  }
+
+  const HWND z_order = enabled ? HWND_TOPMOST : HWND_NOTOPMOST;
+  if (target_rect) {
+    SetWindowPos(hwnd, z_order, target_rect->left, target_rect->top,
+                 target_rect->right - target_rect->left,
+                 target_rect->bottom - target_rect->top,
+                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  } else {
+    SetWindowPos(hwnd, z_order, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  }
+}
+
+constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
 }  // namespace
+
+class FarlinkNativePlugin::SessionWindow final {
+ public:
+  explicit SessionWindow(
+      flutter::MethodChannel<flutter::EncodableValue>* channel)
+      : channel_(channel) {}
+
+  ~SessionWindow() { Close(); }
+
+  SessionWindow(const SessionWindow&) = delete;
+  SessionWindow& operator=(const SessionWindow&) = delete;
+
+  bool Open(int64_t engine_id, HWND main_hwnd, const std::string& title,
+            double width_dips, double height_dips) {
+    if (hwnd_ && controller_) {
+      UpdateTitle(title);
+      Focus();
+      return true;
+    }
+
+    const auto engine_for_id =
+        LoadProc<EngineForIdFn>(L"flutter_windows.dll", "FlutterDesktopEngineForId");
+    const auto create_vc = LoadProc<CreateViewControllerFn>(
+        L"flutter_windows.dll", "FlutterDesktopEngineCreateViewController");
+    if (!engine_for_id || !create_vc) return false;
+
+    FlutterDesktopEngineRef engine_ref = engine_for_id(engine_id);
+    if (!engine_ref) return false;
+
+    if (!RegisterSessionClass()) return false;
+
+    HMONITOR monitor =
+        main_hwnd ? MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST)
+                  : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{0, 0, 1440, 900};
+    if (monitor && GetMonitorInfoW(monitor, &mi)) {
+      work = mi.rcWork;
+    }
+    const UINT monitor_dpi =
+        monitor ? std::max<UINT>(96, FlutterDesktopGetDpiForMonitor(monitor)) : 96;
+    const double scale = static_cast<double>(monitor_dpi) / 96.0;
+
+    const int work_w = std::max(1, static_cast<int>(work.right - work.left));
+    const int work_h = std::max(1, static_cast<int>(work.bottom - work.top));
+    const int min_w_px = static_cast<int>(std::lround(480.0 * scale));
+    const int min_h_px = static_cast<int>(std::lround(320.0 * scale));
+    const int max_w_px = std::max(min_w_px, static_cast<int>(std::floor(work_w * 0.85)));
+    const int max_h_px = std::max(min_h_px, static_cast<int>(std::floor(work_h * 0.85)));
+    const int desired_w_px =
+        static_cast<int>(std::lround(std::max(480.0, width_dips) * scale));
+    const int desired_h_px =
+        static_cast<int>(std::lround(std::max(320.0, height_dips) * scale));
+    const int target_w = std::clamp(desired_w_px, min_w_px, max_w_px);
+    const int target_h = std::clamp(desired_h_px, min_h_px, max_h_px);
+    const int origin_x = work.left + (work_w - target_w) / 2;
+    const int origin_y = work.top + (work_h - target_h) / 2;
+
+    const std::wstring wide_title = Utf8ToWide(title);
+    programmatic_close_ = false;
+    fullscreen_ = false;
+    small_window_mode_ = false;
+    last_maximized_ = false;
+    min_width_dips_ = 480;
+    min_height_dips_ = 320;
+    saved_small_rect_.reset();
+    pre_fullscreen_rect_.reset();
+
+    HWND created = CreateWindowExW(
+        0, kSessionWindowClassName, wide_title.c_str(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, origin_x, origin_y, target_w,
+        target_h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    if (!created) return false;
+
+    ApplyDarkFrameAndExtendTop(hwnd_);
+
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const int client_w = std::max(1, static_cast<int>(client.right - client.left));
+    const int client_h = std::max(1, static_cast<int>(client.bottom - client.top));
+    const FlutterDesktopViewControllerPropertiesLocal props{client_w, client_h};
+    controller_ = create_vc(engine_ref, &props);
+    if (!controller_) {
+      programmatic_close_ = true;
+      DestroyWindow(hwnd_);
+      hwnd_ = nullptr;
+      return false;
+    }
+
+    view_id_ = static_cast<int64_t>(FlutterDesktopViewControllerGetViewId(controller_));
+    FlutterDesktopViewRef view_ref = FlutterDesktopViewControllerGetView(controller_);
+    child_hwnd_ = view_ref ? FlutterDesktopViewGetHWND(view_ref) : nullptr;
+    if (!child_hwnd_) {
+      Close();
+      return false;
+    }
+
+    SetParent(child_hwnd_, hwnd_);
+    MoveWindow(child_hwnd_, client.left, client.top, client_w, client_h, TRUE);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+    ShowWindow(hwnd_, SW_SHOWNORMAL);
+    UpdateWindow(hwnd_);
+    SetForegroundWindow(hwnd_);
+    SetFocus(child_hwnd_);
+    FlutterDesktopViewControllerForceRedraw(controller_);
+    EmitFocusChanged(true);
+    return true;
+  }
+
+  void Close() {
+    if (!hwnd_ && !controller_) return;
+    programmatic_close_ = true;
+    if (controller_) {
+      auto* controller = controller_;
+      controller_ = nullptr;
+      child_hwnd_ = nullptr;
+      FlutterDesktopViewControllerDestroy(controller);
+    }
+    if (hwnd_) {
+      HWND window = hwnd_;
+      hwnd_ = nullptr;
+      DestroyWindow(window);
+    }
+    view_id_.reset();
+    fullscreen_ = false;
+    small_window_mode_ = false;
+    last_maximized_ = false;
+    saved_small_rect_.reset();
+    pre_fullscreen_rect_.reset();
+    programmatic_close_ = false;
+  }
+
+  void UpdateTitle(const std::string& title) {
+    if (!hwnd_) return;
+    const std::wstring wide_title = Utf8ToWide(title);
+    SetWindowTextW(hwnd_, wide_title.c_str());
+  }
+
+  void Focus() {
+    if (!hwnd_) return;
+    if (IsIconic(hwnd_)) {
+      ShowWindow(hwnd_, SW_RESTORE);
+    } else {
+      ShowWindow(hwnd_, SW_SHOW);
+    }
+    SetForegroundWindow(hwnd_);
+    if (child_hwnd_) {
+      SetFocus(child_hwnd_);
+    }
+    EmitFocusChanged(true);
+  }
+
+  void StartDrag() {
+    if (!hwnd_ || fullscreen_) return;
+    ReleaseCapture();
+    SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+  }
+
+  void Minimize() {
+    if (hwnd_) ShowWindow(hwnd_, SW_MINIMIZE);
+  }
+
+  void ToggleMaximize() {
+    if (!hwnd_ || fullscreen_) return;
+    ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+  }
+
+  bool IsMaximized() const {
+    return hwnd_ != nullptr && !fullscreen_ && IsZoomed(hwnd_) != FALSE;
+  }
+
+  void SetFullscreen(bool enabled) {
+    if (!hwnd_ || fullscreen_ == enabled) return;
+    if (enabled) {
+      if (small_window_mode_) {
+        ApplySmallMode(false, 1.0);
+      }
+      pre_fullscreen_was_zoomed_ = (IsZoomed(hwnd_) != FALSE);
+      if (pre_fullscreen_was_zoomed_) {
+        ShowWindow(hwnd_, SW_RESTORE);
+      }
+      RECT rect{};
+      if (GetWindowRect(hwnd_, &rect)) {
+        pre_fullscreen_rect_ = rect;
+      }
+      pre_fullscreen_style_ = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+
+      HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (!monitor || !GetMonitorInfoW(monitor, &mi)) return;
+
+      fullscreen_ = true;
+      SetWindowLongPtrW(
+          hwnd_, GWL_STYLE,
+          pre_fullscreen_style_ & ~(WS_CAPTION | WS_THICKFRAME));
+      SetWindowPos(hwnd_, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                   mi.rcMonitor.right - mi.rcMonitor.left,
+                   mi.rcMonitor.bottom - mi.rcMonitor.top,
+                   SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+      EmitFullscreenChanged(true);
+    } else {
+      fullscreen_ = false;
+      const LONG_PTR restore_style =
+          pre_fullscreen_style_ != 0
+              ? pre_fullscreen_style_
+              : static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN);
+      SetWindowLongPtrW(hwnd_, GWL_STYLE, restore_style);
+      if (pre_fullscreen_rect_.has_value()) {
+        const RECT& r = *pre_fullscreen_rect_;
+        SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left,
+                     r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+      } else {
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+      }
+      if (pre_fullscreen_was_zoomed_) {
+        ShowWindow(hwnd_, SW_MAXIMIZE);
+      }
+      pre_fullscreen_rect_.reset();
+      pre_fullscreen_was_zoomed_ = false;
+      EmitFullscreenChanged(false);
+    }
+  }
+
+  void ApplySmallMode(bool enabled, double opacity) {
+    if (!hwnd_) return;
+    if (enabled && fullscreen_) {
+      SetFullscreen(false);
+    }
+    small_window_mode_ = enabled;
+    const UINT dpi = SafeDpiForWindow(hwnd_);
+    const double scale = static_cast<double>(dpi) / 96.0;
+
+    if (enabled) {
+      if (IsZoomed(hwnd_)) {
+        ShowWindow(hwnd_, SW_RESTORE);
+      }
+      RECT cur{};
+      if (GetWindowRect(hwnd_, &cur)) {
+        if (!saved_small_rect_.has_value()) {
+          saved_small_rect_ = cur;
+        }
+        const int target_w = static_cast<int>(std::lround(440.0 * scale));
+        const int target_h = static_cast<int>(std::lround(276.0 * scale));
+        const int cur_w = cur.right - cur.left;
+        const int threshold_w = static_cast<int>(std::lround(520.0 * scale));
+        if (cur_w > threshold_w) {
+          const RECT compact{cur.right - target_w, cur.top, cur.right,
+                             cur.top + target_h};
+          ApplyWindowOpacityAndTopmost(hwnd_, true, opacity, &compact);
+          return;
+        }
+      }
+      ApplyWindowOpacityAndTopmost(hwnd_, true, opacity, nullptr);
+    } else {
+      if (saved_small_rect_.has_value()) {
+        const RECT restore = *saved_small_rect_;
+        saved_small_rect_.reset();
+        ApplyWindowOpacityAndTopmost(hwnd_, false, 1.0, &restore);
+      } else {
+        ApplyWindowOpacityAndTopmost(hwnd_, false, 1.0, nullptr);
+      }
+    }
+  }
+
+  void LowerMinSizeDips(int min_w, int min_h) {
+    min_width_dips_ = std::min(min_width_dips_, min_w);
+    min_height_dips_ = std::min(min_height_dips_, min_h);
+  }
+
+  HWND hwnd() const { return hwnd_; }
+  HWND child_hwnd() const { return child_hwnd_; }
+  std::optional<int64_t> view_id() const { return view_id_; }
+  bool fullscreen() const { return fullscreen_; }
+  bool small_window_mode() const { return small_window_mode_; }
+
+ private:
+  static bool RegisterSessionClass() {
+    static bool registered = false;
+    if (registered) return true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = &SessionWindow::WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(10, 11, 14));
+    wc.lpszClassName = kSessionWindowClassName;
+    if (!RegisterClassExW(&wc)) {
+      if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+      }
+    }
+    registered = true;
+    return true;
+  }
+
+  static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam,
+                                  LPARAM lparam) noexcept {
+    if (message == WM_NCCREATE) {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+      auto* self = static_cast<SessionWindow*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      if (self) self->hwnd_ = hwnd;
+      return TRUE;
+    }
+    auto* self = reinterpret_cast<SessionWindow*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self) {
+      return self->MessageHandler(hwnd, message, wparam, lparam);
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
+  LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
+                         LPARAM lparam) noexcept {
+    switch (message) {
+      case WM_NCCALCSIZE: {
+        if (wparam == TRUE) {
+          auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+          if (fullscreen_) {
+            return 0;
+          }
+          if (IsZoomed(hwnd)) {
+            HMONITOR mon =
+                MonitorFromRect(&params->rgrc[0], MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (mon && GetMonitorInfoW(mon, &mi)) {
+              params->rgrc[0] = mi.rcWork;
+            }
+            return 0;
+          }
+          const UINT dpi = SafeDpiForWindow(hwnd);
+          const int padded = GetSystemMetricsDpi(SM_CXPADDEDBORDER, dpi);
+          const int frame_x = GetSystemMetricsDpi(SM_CXSIZEFRAME, dpi) + padded;
+          const int frame_y = GetSystemMetricsDpi(SM_CYSIZEFRAME, dpi) + padded;
+          params->rgrc[0].left += frame_x;
+          params->rgrc[0].right -= frame_x;
+          params->rgrc[0].bottom -= frame_y;
+          return 0;
+        }
+        break;
+      }
+
+      case WM_NCACTIVATE: {
+        if (!IsIconic(hwnd)) {
+          return 1;
+        }
+        break;
+      }
+
+      case WM_NCHITTEST: {
+        const LRESULT def_hit = DefWindowProcW(hwnd, message, wparam, lparam);
+        if (def_hit == HTCLIENT && !fullscreen_ && !IsZoomed(hwnd)) {
+          RECT wr{};
+          if (GetWindowRect(hwnd, &wr)) {
+            const int x = static_cast<int>(static_cast<short>(LOWORD(lparam)));
+            const int y = static_cast<int>(static_cast<short>(HIWORD(lparam)));
+            const UINT dpi = SafeDpiForWindow(hwnd);
+            const int border = std::max(4, GetSystemMetricsDpi(SM_CYFRAME, dpi));
+            const int corner = std::max(8, GetSystemMetricsDpi(SM_CXFRAME, dpi) * 2);
+            if (y >= wr.top && y < wr.top + border) {
+              if (x < wr.left + corner) return HTTOPLEFT;
+              if (x >= wr.right - corner) return HTTOPRIGHT;
+              return HTTOP;
+            }
+          }
+        }
+        return def_hit;
+      }
+
+      case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+        if (mmi) {
+          const UINT dpi = SafeDpiForWindow(hwnd);
+          const double scale = static_cast<double>(dpi) / 96.0;
+          const int min_w = small_window_mode_ ? 440 : min_width_dips_;
+          const int min_h = small_window_mode_ ? 276 : min_height_dips_;
+          mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(min_w * scale));
+          mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(min_h * scale));
+        }
+        return 0;
+      }
+
+      case WM_DPICHANGED: {
+        const auto* rect = reinterpret_cast<const RECT*>(lparam);
+        if (rect) {
+          SetWindowPos(hwnd, nullptr, rect->left, rect->top,
+                       rect->right - rect->left, rect->bottom - rect->top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+      }
+
+      case WM_SIZE: {
+        if (wparam != SIZE_MINIMIZED && child_hwnd_) {
+          RECT client{};
+          GetClientRect(hwnd, &client);
+          MoveWindow(child_hwnd_, client.left, client.top,
+                     client.right - client.left, client.bottom - client.top, TRUE);
+        }
+        if (!fullscreen_ && wparam != SIZE_MINIMIZED) {
+          const bool maximized = (IsZoomed(hwnd) != FALSE);
+          if (maximized != last_maximized_) {
+            last_maximized_ = maximized;
+            EmitMaximizedChanged(maximized);
+          }
+        }
+        return 0;
+      }
+
+      case WM_ACTIVATE: {
+        const bool focused = (LOWORD(wparam) != WA_INACTIVE);
+        if (focused && child_hwnd_) {
+          SetFocus(child_hwnd_);
+        }
+        EmitFocusChanged(focused);
+        return 0;
+      }
+
+      case WM_CLOSE: {
+        if (!programmatic_close_) {
+          EmitCloseRequested();
+          return 0;
+        }
+        break;
+      }
+
+      case WM_DESTROY: {
+        if (controller_) {
+          auto* controller = controller_;
+          controller_ = nullptr;
+          child_hwnd_ = nullptr;
+          FlutterDesktopViewControllerDestroy(controller);
+        }
+        hwnd_ = nullptr;
+        return 0;
+      }
+
+      case WM_NCDESTROY: {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return 0;
+      }
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
+  void EmitCloseRequested() {
+    if (channel_ && !programmatic_close_) {
+      channel_->InvokeMethod("onSessionWindowCloseRequested", nullptr);
+    }
+  }
+
+  void EmitFullscreenChanged(bool enabled) {
+    if (channel_ && !programmatic_close_) {
+      flutter::EncodableMap args;
+      args[flutter::EncodableValue("fullscreen")] = flutter::EncodableValue(enabled);
+      channel_->InvokeMethod(
+          "onSessionFullscreenChanged",
+          std::make_unique<flutter::EncodableValue>(std::move(args)));
+    }
+  }
+
+  void EmitMaximizedChanged(bool maximized) {
+    if (channel_ && !programmatic_close_) {
+      flutter::EncodableMap args;
+      args[flutter::EncodableValue("maximized")] =
+          flutter::EncodableValue(maximized);
+      channel_->InvokeMethod(
+          "onSessionMaximizedChanged",
+          std::make_unique<flutter::EncodableValue>(std::move(args)));
+    }
+  }
+
+  void EmitFocusChanged(bool focused) {
+    if (channel_ && !programmatic_close_) {
+      flutter::EncodableMap args;
+      args[flutter::EncodableValue("focused")] = flutter::EncodableValue(focused);
+      channel_->InvokeMethod(
+          "onSessionWindowFocusChanged",
+          std::make_unique<flutter::EncodableValue>(std::move(args)));
+    }
+  }
+
+  flutter::MethodChannel<flutter::EncodableValue>* channel_ = nullptr;
+  HWND hwnd_ = nullptr;
+  HWND child_hwnd_ = nullptr;
+  FlutterDesktopViewControllerRef controller_ = nullptr;
+  std::optional<int64_t> view_id_;
+  bool programmatic_close_ = false;
+  bool fullscreen_ = false;
+  bool small_window_mode_ = false;
+  bool last_maximized_ = false;
+  bool pre_fullscreen_was_zoomed_ = false;
+  LONG_PTR pre_fullscreen_style_ = 0;
+  int min_width_dips_ = 480;
+  int min_height_dips_ = 320;
+  std::optional<RECT> saved_small_rect_;
+  std::optional<RECT> pre_fullscreen_rect_;
+};
 
 struct FarlinkNativePlugin::VideoRegistration {
   FarlinkCore* core = nullptr;
@@ -210,9 +839,182 @@ FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
 }
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
+  CloseSessionWindow();
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   while (!registrations_.empty()) {
     UnregisterVideoTexture(registrations_.begin()->first, false);
+  }
+}
+
+HWND FarlinkNativePlugin::MainRootWindow() const {
+  HWND view_hwnd = static_cast<HWND>(view_);
+  if (!view_hwnd) return nullptr;
+  HWND root = GetAncestor(view_hwnd, GA_ROOT);
+  return root ? root : view_hwnd;
+}
+
+HWND FarlinkNativePlugin::ActiveTargetWindow() const {
+  if (session_window_ && session_window_->hwnd()) {
+    return session_window_->hwnd();
+  }
+  return MainRootWindow();
+}
+
+std::optional<int64_t> FarlinkNativePlugin::OpenSessionWindow(
+    int64_t engine_id, const std::string& title, double width, double height) {
+  if (!session_window_) {
+    session_window_ = std::make_unique<SessionWindow>(channel_.get());
+  }
+  if (!session_window_->Open(engine_id, MainRootWindow(), title, width, height)) {
+    session_window_.reset();
+    return std::nullopt;
+  }
+  return session_window_->view_id();
+}
+
+void FarlinkNativePlugin::CloseSessionWindow() {
+  if (session_window_) {
+    session_window_->Close();
+    session_window_.reset();
+  }
+}
+
+void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
+                                                  int video_height,
+                                                  double top_chrome_height,
+                                                  bool save_restore_frame) {
+  if (video_width <= 0 || video_height <= 0) return;
+  HWND hwnd = ActiveTargetWindow();
+  if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return;
+  if (session_window_ &&
+      (session_window_->fullscreen() || session_window_->small_window_mode())) {
+    return;
+  }
+  if (!session_window_ && inline_small_window_) {
+    return;
+  }
+
+  if (save_restore_frame && !session_window_ &&
+      !saved_pre_session_rect_.has_value()) {
+    RECT cur{};
+    if (GetWindowRect(hwnd, &cur)) {
+      saved_pre_session_rect_ = cur;
+    }
+  }
+
+  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!monitor || !GetMonitorInfoW(monitor, &mi)) return;
+
+  const UINT dpi = SafeDpiForWindow(hwnd);
+  const double scale = static_cast<double>(dpi) / 96.0;
+  const int padded = GetSystemMetricsDpi(SM_CXPADDEDBORDER, dpi);
+  const int frame_x = session_window_
+                          ? (GetSystemMetricsDpi(SM_CXSIZEFRAME, dpi) + padded)
+                          : 0;
+  const int frame_y = session_window_
+                          ? (GetSystemMetricsDpi(SM_CYSIZEFRAME, dpi) + padded)
+                          : 0;
+
+  const RECT& work = mi.rcWork;
+  const double chrome_px = std::max(0.0, top_chrome_height) * scale;
+  const double min_video_w = 320.0 * scale;
+  const double min_video_h = 240.0 * scale;
+  const double work_w = static_cast<double>(work.right - work.left);
+  const double work_h = static_cast<double>(work.bottom - work.top);
+  const double max_video_w = std::max(min_video_w, std::floor(work_w * 0.90) - frame_x * 2);
+  const double max_video_h =
+      std::max(min_video_h, std::floor(work_h * 0.90) - chrome_px - frame_y);
+  const double aspect =
+      static_cast<double>(video_width) / static_cast<double>(video_height);
+
+  double target_video_w = static_cast<double>(video_width);
+  if (aspect >= 1.0) {
+    target_video_w = std::max(target_video_w, std::min(780.0 * scale, max_video_w));
+  }
+  target_video_w = std::min(target_video_w, max_video_w);
+  double target_video_h = target_video_w / aspect;
+  if (target_video_h > max_video_h) {
+    target_video_h = max_video_h;
+    target_video_w = target_video_h * aspect;
+  }
+
+  const int final_w = std::max(
+      static_cast<int>(std::lround(min_video_w)),
+      static_cast<int>(std::lround(target_video_w)) + frame_x * 2);
+  const int final_h = std::max(
+      static_cast<int>(std::lround(min_video_h)),
+      static_cast<int>(std::lround(target_video_w / aspect + chrome_px)) + frame_y);
+
+  if (session_window_) {
+    const int dip_w = std::max(320, static_cast<int>(std::lround(final_w / scale)));
+    const int dip_h = std::max(240, static_cast<int>(std::lround(final_h / scale)));
+    session_window_->LowerMinSizeDips(dip_w, dip_h);
+  }
+
+  RECT cur{};
+  if (!GetWindowRect(hwnd, &cur)) return;
+  const int mid_x = (cur.left + cur.right) / 2;
+  const int mid_y = (cur.top + cur.bottom) / 2;
+  const int origin_x = std::clamp(mid_x - final_w / 2, static_cast<int>(work.left),
+                                  std::max(static_cast<int>(work.left),
+                                           static_cast<int>(work.right) - final_w));
+  const int origin_y = std::clamp(mid_y - final_h / 2, static_cast<int>(work.top),
+                                  std::max(static_cast<int>(work.top),
+                                           static_cast<int>(work.bottom) - final_h));
+  SetWindowPos(hwnd, nullptr, origin_x, origin_y, final_w, final_h,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void FarlinkNativePlugin::RestorePreSessionWindowFrame() {
+  if (!saved_pre_session_rect_.has_value()) return;
+  HWND hwnd = MainRootWindow();
+  const RECT restore = *saved_pre_session_rect_;
+  saved_pre_session_rect_.reset();
+  if (!hwnd || IsZoomed(hwnd)) return;
+  SetWindowPos(hwnd, nullptr, restore.left, restore.top,
+               restore.right - restore.left, restore.bottom - restore.top,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void FarlinkNativePlugin::ApplySmallWindowMode(bool enabled, double opacity) {
+  if (session_window_) {
+    session_window_->ApplySmallMode(enabled, opacity);
+    return;
+  }
+  HWND hwnd = MainRootWindow();
+  if (!hwnd) return;
+  inline_small_window_ = enabled;
+  const UINT dpi = SafeDpiForWindow(hwnd);
+  const double scale = static_cast<double>(dpi) / 96.0;
+  if (enabled) {
+    if (IsZoomed(hwnd)) {
+      ShowWindow(hwnd, SW_RESTORE);
+    }
+    RECT cur{};
+    if (GetWindowRect(hwnd, &cur)) {
+      if (!saved_inline_small_rect_.has_value()) {
+        saved_inline_small_rect_ = cur;
+      }
+      const int target_w = static_cast<int>(std::lround(440.0 * scale));
+      const int target_h = static_cast<int>(std::lround(276.0 * scale));
+      if (cur.right - cur.left > static_cast<int>(std::lround(520.0 * scale))) {
+        const RECT compact{cur.right - target_w, cur.top, cur.right,
+                           cur.top + target_h};
+        ApplyWindowOpacityAndTopmost(hwnd, true, opacity, &compact);
+        return;
+      }
+    }
+    ApplyWindowOpacityAndTopmost(hwnd, true, opacity, nullptr);
+  } else {
+    if (saved_inline_small_rect_.has_value()) {
+      const RECT restore = *saved_inline_small_rect_;
+      saved_inline_small_rect_.reset();
+      ApplyWindowOpacityAndTopmost(hwnd, false, 1.0, &restore);
+    } else {
+      ApplyWindowOpacityAndTopmost(hwnd, false, 1.0, nullptr);
+    }
   }
 }
 
@@ -222,7 +1024,9 @@ void FarlinkNativePlugin::HandleMethodCall(
   const auto* args = call.arguments();
   const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
   if (call.method_name() == "windowDisplayPixels") {
-    const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(view_), MONITOR_DEFAULTTONULL);
+    HWND target = ActiveTargetWindow();
+    const HMONITOR monitor =
+        MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
     DEVMODEW mode{};
@@ -242,8 +1046,16 @@ void FarlinkNativePlugin::HandleMethodCall(
   if (call.method_name() == "shellDragView") {
     using Command = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
     int64_t core_address = 0, command_address = 0;
+    bool for_session = false;
     std::string request;
-    if (!map || !view_ || !ReadInt64(*map, "coreHandleAddress", &core_address) ||
+    if (map) {
+      ReadBool(*map, "forSessionWindow", &for_session);
+    }
+    void* target_view =
+        (for_session && session_window_ && session_window_->child_hwnd())
+            ? static_cast<void*>(session_window_->child_hwnd())
+            : view_;
+    if (!map || !target_view || !ReadInt64(*map, "coreHandleAddress", &core_address) ||
         !ReadInt64(*map, "commandAddress", &command_address) ||
         !ReadString(*map, "request", &request) || core_address <= 0 || command_address <= 0) {
       result->Success(flutter::EncodableValue(false));
@@ -251,7 +1063,98 @@ void FarlinkNativePlugin::HandleMethodCall(
     }
     auto* core = reinterpret_cast<FarlinkCore*>(static_cast<uintptr_t>(core_address));
     auto command = reinterpret_cast<Command>(static_cast<uintptr_t>(command_address));
-    result->Success(flutter::EncodableValue(command(core, view_, request.c_str()) == 0));
+    result->Success(flutter::EncodableValue(command(core, target_view, request.c_str()) == 0));
+    return;
+  }
+  if (call.method_name() == "openSessionWindow") {
+    int64_t engine_id = 0;
+    std::string title = "Farlink";
+    double width = 1120.0;
+    double height = 700.0;
+    if (!map || !ReadInt64(*map, "engineId", &engine_id)) {
+      result->Success();
+      return;
+    }
+    ReadString(*map, "title", &title);
+    ReadDouble(*map, "width", &width);
+    ReadDouble(*map, "height", &height);
+    const auto view_id = OpenSessionWindow(engine_id, title, width, height);
+    if (view_id.has_value()) {
+      result->Success(flutter::EncodableValue(*view_id));
+    } else {
+      result->Success();
+    }
+    return;
+  }
+  if (call.method_name() == "closeSessionWindow") {
+    CloseSessionWindow();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "focusSessionWindow") {
+    if (session_window_) session_window_->Focus();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "startSessionWindowDrag") {
+    if (session_window_) session_window_->StartDrag();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "minimizeSessionWindow") {
+    if (session_window_) session_window_->Minimize();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "toggleMaximizeSessionWindow" ||
+      call.method_name() == "zoomSessionWindow") {
+    if (session_window_) session_window_->ToggleMaximize();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "isSessionWindowMaximized") {
+    const bool maximized =
+        session_window_ ? session_window_->IsMaximized() : false;
+    result->Success(flutter::EncodableValue(maximized));
+    return;
+  }
+  if (call.method_name() == "setSessionFullscreen") {
+    bool enabled = false;
+    if (map) ReadBool(*map, "enabled", &enabled);
+    if (session_window_) session_window_->SetFullscreen(enabled);
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "setSmallWindowMode") {
+    bool enabled = false;
+    double opacity = 1.0;
+    if (map) {
+      ReadBool(*map, "enabled", &enabled);
+      ReadDouble(*map, "opacity", &opacity);
+    }
+    ApplySmallWindowMode(enabled, opacity);
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "fitWindowToRemoteAspect") {
+    int64_t vw = 0;
+    int64_t vh = 0;
+    double chrome_h = 0.0;
+    bool save_restore = true;
+    if (map) {
+      ReadInt64(*map, "videoWidth", &vw);
+      ReadInt64(*map, "videoHeight", &vh);
+      ReadDouble(*map, "topChromeHeight", &chrome_h);
+      ReadBool(*map, "saveRestoreFrame", &save_restore);
+    }
+    FitWindowToRemoteAspect(static_cast<int>(vw), static_cast<int>(vh),
+                            chrome_h, save_restore);
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "restorePreSessionWindowFrame") {
+    RestorePreSessionWindowFrame();
+    result->Success();
     return;
   }
   if (call.method_name() == "registerVideoTexture") {
