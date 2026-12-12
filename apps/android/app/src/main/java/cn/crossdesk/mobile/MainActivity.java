@@ -197,6 +197,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         signalBadge=text("",12,true);signalBadge.setGravity(Gravity.CENTER);signalBadge.setPadding(dp(11),0,dp(11),0);signalBadge.setSingleLine(true);
         signalBadge.setOnClickListener(v->{
             if(!preferences.getBoolean("networkConsent",false))consent(this::renderSignaling);
+            else if(signalState==6||(!signalError.isEmpty()&&signalError.contains("TLS")))inspectServerCertificate(host,port>0?port:9099);
             else if(signalState==1)toast(L10n.tr("已连接 ")+serverKey());
             else {stopSignaling();ensureSignaling();}
         });renderSignaling();toolbar.addView(signalBadge,ui.size(-2,34));toolbar.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
@@ -537,8 +538,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         LinearLayout server=section(content,"",MobileUi.SETTINGS_CARD_RADIUS);LinearLayout fields=column();fields.setVisibility(View.GONE);boolean custom=!host.isEmpty()||port!=0;
         link(server,L10n.tr("服务器"),custom?L10n.tr("自定义"):L10n.tr("默认"),()->fields.setVisibility(fields.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));server.addView(fields);
         LinearLayout toggleRow=row();toggleRow.setPadding(dp(16),dp(8),dp(16),dp(8));toggleRow.addView(text(L10n.tr("使用自定义服务器"),16,false),new LinearLayout.LayoutParams(0,-2,1));Switch toggle=new Switch(this);toggle.setContentDescription(L10n.tr("使用自定义服务器"));toggle.setChecked(custom);toggleRow.addView(toggle);fields.addView(toggleRow);
-        LinearLayout inputs=column();inputs.setPadding(dp(12),0,dp(12),dp(12));EditText address=field(L10n.tr("服务器地址"),InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI),number=field(L10n.tr("服务器端口"),InputType.TYPE_CLASS_NUMBER);address.setText(custom?host:"");number.setText(custom?String.valueOf(port):"");inputs.addView(address,ui.size(-1,48));ui.gap(inputs,8);inputs.addView(number,ui.size(-1,48));ui.gap(inputs,8);
-        inputs.addView(ui.action(L10n.tr("完成"),BLUE,()->{if(saveServer(address,number)){hideKeyboard();settings();}}));fields.addView(inputs);inputs.setVisibility(custom?View.VISIBLE:View.GONE);
+        LinearLayout inputs=column();inputs.setPadding(dp(12),0,dp(12),dp(12));EditText address=field(L10n.tr("服务器地址"),InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI),number=field(L10n.tr("服务器端口"),InputType.TYPE_CLASS_NUMBER);address.setText(custom?host:"");number.setText(custom?String.valueOf(port):"9099");inputs.addView(address,ui.size(-1,48));ui.gap(inputs,8);inputs.addView(number,ui.size(-1,48));ui.gap(inputs,8);
+        inputs.addView(ui.action(L10n.tr("完成"),BLUE,()->{if(saveServer(address,number)){hideKeyboard();inspectServerCertificate(host,port);}}));ui.gap(inputs,4);
+        inputs.addView(ui.action("查看目标证书",BLUE,()->{if(saveServer(address,number)){hideKeyboard();inspectServerCertificate(host,port);}}));fields.addView(inputs);inputs.setVisibility(custom?View.VISIBLE:View.GONE);
         toggle.setOnCheckedChangeListener((button,checked)->{inputs.setVisibility(checked?View.VISIBLE:View.GONE);if(!checked){host="";port=0;preferences.edit().putString("host",host).putInt("port",port).apply();ensureSignaling();} });
         backAction=()->{if(toggle.isChecked()&&!saveServer(address,number))return;hideKeyboard();home("");};
         identitySummary=text("",12,false);identitySummary.setTextColor(SECONDARY);identitySummary.setGravity(Gravity.CENTER);identitySummary.setPadding(dp(16),dp(12),dp(16),dp(16));identitySummary.setTextIsSelectable(true);content.addView(identitySummary);renderSignaling();
@@ -601,8 +603,80 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         return new SegmentedControl(ui,titles,selected,enabled,changed);
     }
     private boolean saveServer(EditText address,EditText number){
-        String name=address.getText().toString().trim();int value;try{value=Integer.parseInt(number.getText().toString());}catch(NumberFormatException e){number.setError(L10n.tr("请输入 1–65535 范围内的端口"));return false;}
-        if(name.length()>253||!name.matches("[A-Za-z0-9.-]+")||name.startsWith(".")||name.endsWith(".")){address.setError(L10n.tr("填写主机名或 IPv4 地址，不含协议和路径"));return false;}if(value<1||value>65535){number.setError(L10n.tr("端口范围为 1–65535"));return false;}host=name;port=value;preferences.edit().putString("host",host).putInt("port",port).apply();ensureSignaling();return true;
+        String name=address.getText().toString().trim();
+        if(name.startsWith("wss://")||name.startsWith("https://")){
+            try{
+                android.net.Uri uri=android.net.Uri.parse(name);
+                if(uri.getHost()!=null&&!uri.getHost().isEmpty()){
+                    name=uri.getHost();
+                    if(uri.getPort()>0)number.setText(String.valueOf(uri.getPort()));
+                }
+            }catch(Exception ignored){}
+        }
+        int value;try{value=Integer.parseInt(number.getText().toString().trim());}catch(NumberFormatException e){number.setError(L10n.tr("请输入 1–65535 范围内的端口"));return false;}
+        if(name.length()>253||!name.matches("[A-Za-z0-9.:\\[\\]-]+")||name.startsWith(".")||name.endsWith(".")){address.setError(L10n.tr("填写主机名或 IP 地址"));return false;}if(value<1||value>65535){number.setError(L10n.tr("端口范围为 1–65535"));return false;}host=name;port=value;preferences.edit().putString("host",host).putInt("port",port).apply();ensureSignaling();return true;
+    }
+    private void inspectServerCertificate(String targetHost,int targetPort){
+        if(targetHost==null||targetHost.trim().isEmpty()){toast("尚未配置服务器地址");return;}
+        final String cleanHost=targetHost.trim();
+        final int cleanPort=targetPort>0?targetPort:9099;
+        toast("正在获取目标服务器证书…");
+        new Thread(()->{
+            try{
+                File existing=NativeSession.trustedCertFile(this,cleanHost,cleanPort);
+                String caPath=existing.isFile()?existing.getAbsolutePath():"";
+                String raw=NativeSession.inspectServerCertificate(this,cleanHost,cleanPort,caPath);
+                JSONObject info=new JSONObject(raw!=null?raw:"{}");
+                mainHandler.post(()->showServerCertificateDialog(cleanHost,cleanPort,info,existing.isFile()));
+            }catch(Exception error){
+                mainHandler.post(()->toast("无法获取服务器证书："+error.getMessage()));
+            }
+        },"CrossDesk CertInspect").start();
+    }
+    private void showServerCertificateDialog(String targetHost,int targetPort,JSONObject info,boolean hasManagedTrust){
+        if(isFinishing()||isDestroyed())return;
+        boolean ok=info.optBoolean("ok",false);
+        boolean trusted=info.optBoolean("trusted",false);
+        boolean canTrust=info.optBoolean("can_trust",false);
+        String fp=info.optString("sha256_fingerprint","");
+        String pem=info.optString("trust_pem","");
+        StringBuilder body=new StringBuilder();
+        body.append("目标服务器：").append(targetHost).append(":").append(targetPort).append("\n\n");
+        if(!ok){
+            body.append("无法获取证书：").append(info.optString("verify_error_detail",info.optString("verify_error_code","连接失败")));
+        }else{
+            body.append(trusted?"状态：证书受信任\n":canTrust?"状态：自签/私有 CA 证书（尚未信任）\n":"状态：证书校验失败（不建议信任）\n");
+            body.append("颁发给：").append(info.optString("subject_cn",info.optString("subject","—"))).append("\n");
+            body.append("颁发者：").append(info.optString("issuer_cn",info.optString("issuer","—"))).append("\n");
+            body.append("有效期：").append(info.optString("not_before","—")).append(" 至 ").append(info.optString("not_after","—")).append("\n\n");
+            body.append("SHA-256 指纹：\n").append(fp);
+        }
+        AlertDialog.Builder builder=new AlertDialog.Builder(this)
+            .setTitle("服务器 TLS 证书")
+            .setMessage(body.toString())
+            .setNegativeButton(L10n.tr("取消"),null);
+        if(ok&&canTrust&&!fp.isEmpty()&&!pem.isEmpty()){
+            builder.setPositiveButton("信任此证书并连接",(d,w)->{
+                try{
+                    NativeSession.saveTrustedCert(this,targetHost,targetPort,fp,pem);
+                    toast("已信任服务器证书并重新连接");
+                    stopSignaling();ensureSignaling();
+                }catch(Exception error){
+                    toast("保存受信任证书失败："+error.getMessage());
+                }
+            });
+        }else if(hasManagedTrust){
+            builder.setNeutralButton("移除信任",(d,w)->{
+                try{
+                    NativeSession.clearTrustedCert(this,targetHost,targetPort);
+                    toast("已移除证书信任");
+                    stopSignaling();ensureSignaling();
+                }catch(Exception error){
+                    toast("移除信任失败");
+                }
+            });
+        }
+        builder.show();
     }
     private void revokeNetworkConsent(){
         preferences.edit().putBoolean("networkConsent",false).apply();
@@ -757,7 +831,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         boolean connected=consent&&signalError.isEmpty()&&signalState==1;
         String label;int tint,background;
         if(!consent){label=L10n.tr("等待隐私授权");tint=0xFFB76A00;background=0xFFFFEBD2;}
-        else if(!signalError.isEmpty()){label=signalError.contains("TLS")?L10n.tr("证书校验失败 · 点击重试"):L10n.tr("连接失败 · 点击重试");tint=RED;background=0xFFFFE8E6;}
+        else if(!signalError.isEmpty()){label=signalError.contains("TLS")?"证书未受信任 · 点击查看":L10n.tr("连接失败 · 点击重试");tint=RED;background=0xFFFFE8E6;}
         else if(connected){label=L10n.tr("已连接服务器");tint=GREEN;background=0xFFE5F4E8;}
         else{label=signalState==0?L10n.tr("正在连接服务器…"):signalState==4?L10n.tr("正在重连服务器…"):L10n.tr("未连接服务器 · 点击重试");tint=0xFFB76A00;background=0xFFFFEBD2;}
         if(signalBadge!=null){

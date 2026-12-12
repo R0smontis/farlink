@@ -13,7 +13,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -85,6 +87,7 @@ struct RTCState {
   CallbackContext identity_context;
   CallbackContext controller_context;
   std::string signal_host;
+  std::string custom_ca_path;
   int signal_port = 0;
   MiniRtcVideoDegradationPreference video_adaptation_policy =
       MiniRtcVideoDegradationPreference::MaintainResolution;
@@ -504,6 +507,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   CopyCString(params.signal_server_ip, sizeof(params.signal_server_ip),
               state.signal_host);
   params.signal_server_port = state.signal_port;
+  params.signal_server_ca_cert_path = state.custom_ca_path.empty() ? nullptr : state.custom_ca_path.c_str();
   CopyCString(params.log_path, sizeof(params.log_path), state.log_path);
   // iOS H.264 is provided exclusively by VideoToolbox.
   params.hardware_acceleration = true;
@@ -570,6 +574,24 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   } catch (const std::exception&) { return nil; }
 }
 
++ (NSDictionary<NSString *, id> *)signAccountBindForUsername:(NSString *)username
+                                                 deviceID:(NSString *)deviceID
+                                                timestamp:(int64_t)timestamp {
+  try {
+    auto trust = LoadDeviceTrustIdentity();
+    const auto proof = trust->SignAccountBind(
+        std::string_view(username.UTF8String ?: "", [username lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),
+        std::string_view(deviceID.UTF8String ?: "", [deviceID lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),
+        timestamp);
+    NSData *data = [NSData dataWithBytes:proof.data() length:proof.size()];
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  } catch (const std::invalid_argument&) {
+    return @{ @"ok": @NO, @"error": @"invalid_arguments" };
+  } catch (const std::exception&) {
+    return @{ @"ok": @NO, @"error": @"signing_unavailable" };
+  }
+}
+
 - (instancetype)init {
   self = [super init];
   if (self) {
@@ -626,8 +648,24 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   }
 }
 
++ (NSString *)inspectServerCertificateForHost:(NSString *)host
+                                       port:(NSInteger)port
+                               customCAPath:(NSString *)caPath {
+  std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspection(
+      MiniRtcInspectServerCertificate(host.UTF8String, static_cast<int>(port),
+          caPath.length ? caPath.fileSystemRepresentation : nullptr, 10000), MiniRtcFreeString);
+  return inspection ? [NSString stringWithUTF8String:inspection.get()] : @"";
+}
+
 - (void)configureWithSignalHost:(NSString *)host
                      signalPort:(NSInteger)signalPort {
+  [self configureWithSignalHost:host signalPort:signalPort customCAPath:nil];
+}
+
+- (void)configureWithSignalHost:(NSString *)host
+                     signalPort:(NSInteger)signalPort
+                   customCAPath:(NSString *)caPath {
+  const std::string custom_ca_path = caPath.length ? caPath.fileSystemRepresentation : "";
   NSString *trimmed = [host stringByTrimmingCharactersInSet:
                                 NSCharacterSet.whitespaceAndNewlineCharacterSet];
   const char *host_c_string = trimmed.UTF8String;
@@ -652,6 +690,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     if (networking_generation != self->_networkingGeneration.load()) return;
     const bool unchanged = self->_state->signal_host == host_value &&
                            self->_state->signal_port == signalPort &&
+                           self->_state->custom_ca_path == custom_ca_path &&
                            self->_state->identity_peer != nullptr;
     const OSStatus migration_status = MigrateLegacyIdentityCredentials();
     [self reportIdentityStorageStatus:migration_status];
@@ -668,6 +707,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     [self destroyIdentityPeer];
     self->_state->signal_host = host_value;
     self->_state->signal_port = static_cast<int>(signalPort);
+    self->_state->custom_ca_path = custom_ca_path;
     self->_state->log_path = log_path;
     self->_state->identity_ready = false;
     self->_state->identity_recovery_attempted = false;

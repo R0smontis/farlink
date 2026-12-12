@@ -24,11 +24,13 @@ import {
   type Data,
 } from "./common.js";
 
+const caCert = z.string().trim().min(1).max(4096).refine((value) => !value.includes("\0"));
 const deviceSchema = z.strictObject({
   alias,
   device_id: z.string().regex(/^\d{9}$/),
   server: host,
   port: z.int().min(1).max(65535),
+  caCert: caCert.optional(),
   authorization: mode.optional(),
   credential: z.enum(["keyring", "environment"]).optional(),
   environment_variable: z
@@ -45,6 +47,7 @@ const configSchema = z.strictObject({
   video: videoOptions.prefault({}),
   server: host.default(""),
   port: z.int().min(1).max(65535).default(0),
+  caCert: caCert.optional(),
   devices: z.array(deviceSchema).max(256),
 });
 export type Config = z.infer<typeof configSchema>;
@@ -77,6 +80,7 @@ export class DeviceStore {
       device_id: d.device_id,
       server: d.server,
       port: d.port,
+      ...(d.caCert ? { caCert: d.caCert } : {}),
       authorization: d.authorization ?? "none",
       credential_provider: d.credential ?? "none",
       unlock_credential_provider: d.unlock_credential ?? "none",
@@ -144,6 +148,7 @@ export class DeviceStore {
         d.credential = "keyring";
         delete d.environment_variable;
       }
+      if (previous && d.caCert === undefined) d.caCert = previous.caCert;
       // Keep separately configured system credentials when updating connection settings.
       if (previous && !d.unlock_credential) {
         d.unlock_credential = previous.unlock_credential;

@@ -33,9 +33,13 @@ class LocalDeviceState {
     this.signalConnected = false,
     this.signalStatus = 'closed',
     this.signalStatusText = '',
+    this.signalTlsError = false,
     this.selfHosted = false,
     this.serverHost = '',
     this.serverPort = 0,
+    this.serverCaCertPath = '',
+    this.trustedServerCertFingerprint = '',
+    this.trustedServerCertManaged = false,
     this.trustedDevicesOnly = false,
     this.allowSameAccountControl,
     this.sameAccountControlEffective,
@@ -75,9 +79,13 @@ class LocalDeviceState {
   final bool signalConnected;
   final String signalStatus;
   final String signalStatusText;
+  final bool signalTlsError;
   final bool selfHosted;
   final String serverHost;
   final int serverPort;
+  final String serverCaCertPath;
+  final String trustedServerCertFingerprint;
+  final bool trustedServerCertManaged;
   final bool trustedDevicesOnly;
   final bool? allowSameAccountControl;
   final bool? sameAccountControlEffective;
@@ -124,9 +132,16 @@ class LocalDeviceState {
       signalConnected: j['signal_connected'] as bool? ?? false,
       signalStatus: j['signal_status'] as String? ?? 'closed',
       signalStatusText: j['signal_status_text'] as String? ?? '',
+      signalTlsError:
+          j['signal_tls_error'] == true ||
+          j['signal_status'] == 'tls_cert_error',
       selfHosted: j['self_hosted'] as bool? ?? false,
       serverHost: j['server_host'] as String? ?? '',
       serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
+      serverCaCertPath: j['server_ca_cert_path'] as String? ?? '',
+      trustedServerCertFingerprint:
+          j['trusted_server_cert_fingerprint'] as String? ?? '',
+      trustedServerCertManaged: j['trusted_server_cert_managed'] == true,
       trustedDevicesOnly: j['trusted_devices_only'] as bool? ?? false,
       allowSameAccountControl: switch (j['allow_same_account_control']) {
         final bool allowed => allowed,
@@ -281,6 +296,10 @@ class AccountState {
     this.busy = false,
     this.username = '',
     this.error = '',
+    this.errorCode = '',
+    this.tlsError = false,
+    this.serverHost = '',
+    this.serverPort = 0,
     this.totpRequired = false,
     this.devices = const [],
     this.groups = const [],
@@ -290,6 +309,10 @@ class AccountState {
   final bool busy;
   final String username;
   final String error;
+  final String errorCode;
+  final bool tlsError;
+  final String serverHost;
+  final int serverPort;
   final bool totpRequired;
   final List<AccountDeviceEntry> devices;
   final List<AccountGroupEntry> groups;
@@ -303,6 +326,11 @@ class AccountState {
         final String message => message,
         _ => '',
       },
+      errorCode: j['error_code'] as String? ?? '',
+      tlsError:
+          j['tls_error'] == true || j['error_code'] == 'tls_cert_error',
+      serverHost: j['server_host'] as String? ?? '',
+      serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
       totpRequired: j['totp_required'] as bool? ?? false,
       devices: (j['devices'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()

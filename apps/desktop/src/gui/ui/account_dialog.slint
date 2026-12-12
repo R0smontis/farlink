@@ -20,6 +20,8 @@ export component AccountDialog inherits Rectangle {
     in property <bool> busy: false;
     in property <string> username: "";
     in property <string> error: "";
+    in property <bool> tls-error: false;
+    in property <string> server-endpoint: "";
     in property <bool> totp-required: false;
     in property <bool> host-auto-trust: true;
     in property <[AccountDeviceEntry]> devices;
@@ -37,6 +39,8 @@ export component AccountDialog inherits Rectangle {
     callback logout();
     callback revoke-device(string);
     callback toggle-host-auto-trust(bool);
+    callback inspect-server-cert();
+    callback open-server-settings();
 
     background: #15223840;
     TouchArea { clicked => { root.close(); } }
@@ -53,8 +57,8 @@ export component AccountDialog inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: min(440px, parent.width - 32px);
-        height: root.signed-in ? min(440px, parent.height - 32px)
-            : min(root.register-mode || root.totp-required ? 360px : 300px, parent.height - 32px);
+        height: root.signed-in ? min(460px, parent.height - 32px)
+            : min(root.register-mode || root.totp-required || root.tls-error ? 420px : 350px, parent.height - 32px);
         title: root.signed-in ? "账号与设备同步" : (root.register-mode ? "邀请码注册" : "登录账号");
         close-label: "关闭";
         close => { root.close(); }
@@ -65,6 +69,64 @@ export component AccountDialog inherits Rectangle {
             width: parent.width - 48px;
             height: parent.height - 84px;
             spacing: 12px;
+
+            // Active server status & cert inspection shortcut
+            FlatSurface {
+                height: 32px;
+                background: #f8fafc;
+                outline-color: UiSurface.edge;
+                border-radius: UiRadius.control;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.server-endpoint != "" ? ("服务器：" + root.server-endpoint) : "尚未配置服务器";
+                        font-size: 11px;
+                        color: WorkbenchStyle.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.server-endpoint != "": SettingsButton {
+                        width: 58px;
+                        height: 22px;
+                        text: "证书";
+                        clicked => { root.inspect-server-cert(); }
+                    }
+                    SettingsButton {
+                        width: 58px;
+                        height: 22px;
+                        text: "设置";
+                        clicked => { root.open-server-settings(); }
+                    }
+                }
+            }
+
+            if root.tls-error: FlatSurface {
+                background: #fff8eb;
+                outline-color: #e9c98a;
+                border-radius: UiRadius.control;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "服务器 TLS 证书未受信任，请先核对指纹并确认信任。";
+                        font-size: 11px;
+                        color: WorkbenchStyle.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                    SettingsButton {
+                        width: 104px;
+                        height: 26px;
+                        primary: true;
+                        text: "查看并信任证书";
+                        clicked => { root.inspect-server-cert(); }
+                    }
+                }
+            }
 
             // Segmented Login / Invite Register switcher
             FlatSurface {
@@ -140,7 +202,7 @@ export component AccountDialog inherits Rectangle {
                 }
             }
 
-            if root.error != "": Text {
+            if root.error != "" && !root.tls-error: Text {
                 text: root.error;
                 font-size: 11px;
                 color: #b33c39;
@@ -320,7 +382,7 @@ export component AccountDialog inherits Rectangle {
                 }
             }
 
-            if root.error != "": Text {
+            if root.error != "" && !root.tls-error: Text {
                 text: root.error;
                 font-size: 11px;
                 color: #b33c39;

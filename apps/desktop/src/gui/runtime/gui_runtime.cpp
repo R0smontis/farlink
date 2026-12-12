@@ -1,11 +1,16 @@
 #include "runtime/gui_runtime.h"
 
 #include <SDL3/SDL_timer.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +23,7 @@
 #include <web_clipboard_protocol.h>
 #include <video_frame_rate.h>
 #include <input_wire.h>
+#include "common/private_file.h"
 #include "localization.h"
 #include "rd_log.h"
 #include "features/input/input_admission.h"
@@ -36,6 +42,215 @@
 #endif
 
 namespace crossdesk {
+namespace {
+
+std::string ColonHex(const unsigned char* bytes, size_t size) {
+  constexpr char hex[] = "0123456789ABCDEF";
+  std::string text;
+  if (size) text.reserve(size * 3 - 1);
+  for (size_t i = 0; i < size; ++i) {
+    if (i) text.push_back(':');
+    text.push_back(hex[bytes[i] >> 4]);
+    text.push_back(hex[bytes[i] & 15]);
+  }
+  return text;
+}
+
+std::string CertificateFingerprint(X509* certificate) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int size = 0;
+  if (X509_digest(certificate, EVP_sha256(), digest, &size) != 1) return {};
+  return ColonHex(digest, size);
+}
+
+bool ParseTlsEndpoint(const std::string& host, int port,
+                      MiniRtcSignalServerAddress& endpoint) {
+  if (MiniRtcParseSignalServerAddress(host.data(), host.size(), &endpoint) != 0)
+    return false;
+  if (!endpoint.port) endpoint.port = port;
+  return endpoint.port > 0 && endpoint.port <= 65535;
+}
+
+std::string UnbracketHost(const char* value) {
+  std::string host(value);
+  if (!host.empty() && host.front() == '[') host = host.substr(1, host.size() - 2);
+  return host;
+}
+
+}  // namespace
+
+std::string GuiRuntime::InspectServerCertificateJson(const std::string& host, int port) const {
+  // GetActiveSignalEndpoint copies host, port and CA under ConfigCenter's mutex.
+  // No UI/runtime lock is held while DNS, connect and TLS inspection run.
+  const auto active = CurrentAccountEndpoint();
+  const auto& requested_host = host.empty() ? active.host : host;
+  const int requested_port = host.empty() ? active.port : port;
+  MiniRtcSignalServerAddress requested{}, configured{};
+  const bool same_server = ParseTlsEndpoint(requested_host, requested_port, requested) &&
+      ParseTlsEndpoint(active.host, active.port, configured) &&
+      LowerAscii(requested.host) == LowerAscii(configured.host) && requested.port == configured.port;
+  std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspected(
+      MiniRtcInspectServerCertificate(requested_host.c_str(), requested_port,
+          same_server ? active.ca_cert_path.c_str() : "", 10000), MiniRtcFreeString);
+  return inspected ? std::string(inspected.get())
+                   : R"({"ok":false,"verify_error_code":"verify_failed","verify_error_detail":"out_of_memory"})";
+}
+
+GuiRuntime::TrustServerCertResult GuiRuntime::TrustServerCertificate(
+    const std::string& host, int port, const std::string& expected_sha256,
+    const std::string& pem) {
+  TrustServerCertResult result;
+  MiniRtcSignalServerAddress endpoint{};
+  if (!config_center_ || !ParseTlsEndpoint(host, port, endpoint)) {
+    result.error = "invalid_endpoint";
+    return result;
+  }
+  if (pem.empty() || pem.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+    result.error = "invalid_certificate";
+    return result;
+  }
+  std::unique_ptr<BIO, decltype(&BIO_free)> input(
+      BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), BIO_free);
+  std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
+  if (!input || !output) { result.error = "out_of_memory"; return result; }
+  bool has_certificate = false;
+  for (;;) {
+    std::unique_ptr<X509, decltype(&X509_free)> certificate(
+        PEM_read_bio_X509(input.get(), nullptr, nullptr, nullptr), X509_free);
+    if (!certificate) break;
+    if (!has_certificate) {
+      result.fingerprint = CertificateFingerprint(certificate.get());
+      if (result.fingerprint.empty()) { result.error = "invalid_certificate"; return result; }
+      if (LowerAscii(result.fingerprint) != LowerAscii(expected_sha256)) {
+        result.error = "fingerprint_mismatch";
+        return result;
+      }
+      const auto hostname = UnbracketHost(endpoint.host);
+      std::unique_ptr<ASN1_OCTET_STRING, decltype(&ASN1_OCTET_STRING_free)> ip(
+          a2i_IPADDRESS(hostname.c_str()), ASN1_OCTET_STRING_free);
+      const bool matched = ip
+          ? X509_check_ip_asc(certificate.get(), hostname.c_str(), 0) == 1
+          : X509_check_host(certificate.get(), hostname.c_str(), hostname.size(),
+                X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS,
+                nullptr) == 1;
+      if (!matched) { result.error = "hostname_mismatch"; return result; }
+      if (X509_cmp_current_time(X509_get0_notBefore(certificate.get())) >= 0) {
+        result.error = "not_yet_valid";
+        return result;
+      }
+      if (X509_cmp_current_time(X509_get0_notAfter(certificate.get())) <= 0) {
+        result.error = "expired";
+        return result;
+      }
+    }
+    has_certificate = true;
+    if (PEM_write_bio_X509(output.get(), certificate.get()) != 1) {
+      result.error = "invalid_certificate";
+      return result;
+    }
+  }
+  ERR_clear_error();  // PEM's end-of-input is not a TLS verification failure.
+  if (!has_certificate) { result.error = "invalid_certificate"; return result; }
+  char* encoded = nullptr;
+  const auto size = BIO_get_mem_data(output.get(), &encoded);
+  const std::string canonical_pem(encoded, static_cast<size_t>(size));
+  const auto normalized_host = std::string(endpoint.host) + endpoint.target;
+  const std::string authority = std::string(endpoint.host) + ":" + std::to_string(endpoint.port);
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int digest_size = 0;
+  if (EVP_Digest(authority.data(), authority.size(), digest, &digest_size, EVP_sha256(), nullptr) != 1) {
+    result.error = "invalid_endpoint";
+    return result;
+  }
+  // Endpoint and certificate hashes contain no path metacharacters; including
+  // the fingerprint also keeps a replacement separate until its config commits.
+  auto key = ColonHex(digest, digest_size) + "-" + result.fingerprint;
+  key.erase(std::remove(key.begin(), key.end(), ':'), key.end());
+  std::error_code path_error;
+  const auto path = std::filesystem::absolute(config_center_->ManagedTrustedCertsDir(), path_error) /
+                    (key + ".pem");
+  if (path_error) { result.error = "certificate_save_failed"; return result; }
+  try {
+    private_file::EnsureDirectory(path.parent_path());
+    private_file::Write(path, canonical_pem);
+  } catch (const std::exception&) {
+    result.error = "certificate_save_failed";
+    return result;
+  }
+  const auto previous = CurrentAccountEndpoint();
+  const bool was_managed = config_center_->IsManagedSignalServerCaCert();
+  const auto previous_cert = config_center_->GetSignalServerCaCertPath();
+  if (config_center_->SetServerEndpoint(normalized_host, endpoint.port) != 0 ||
+      config_center_->SetSelfHosted(true) != 0 ||
+      config_center_->SetSignalServerCaCertPath(path.string()) != 0) {
+    if (!was_managed || previous_cert != path.string()) {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+    }
+    result.error = "config_save_failed";
+    // A preceding endpoint write may already have succeeded. Never leave an
+    // account session bound to that previous server or a stale signaling peer.
+    AccountEndpointChanged();
+    enable_self_hosted_ = config_center_->IsSelfHosted();
+    CloseConnectionPeer();
+    signal_rebuild_pending_ = true;
+    return result;
+  }
+  const bool service_synced = PublishSharedIdentity(true);
+  // The committed CA may already have replaced a managed file. Keep the local
+  // runtime on that committed config even if shared-host publication fails.
+  enable_self_hosted_ = true;
+  const auto current = CurrentAccountEndpoint();
+  if (previous.host != current.host || previous.port != current.port) AccountEndpointChanged();
+  {
+    std::lock_guard lock(account_state_mutex_);
+    ClearAccountErrorLocked();
+  }
+  account_ui_dirty_.store(true, std::memory_order_release);
+  CloseConnectionPeer();
+  signal_rebuild_pending_ = true;
+  result.ok = service_synced;
+  if (!service_synced) result.error = "service_sync_failed";
+  return result;
+}
+
+int GuiRuntime::ClearTrustedServerCertificate() {
+  if (!config_center_) return -1;
+  // ConfigCenter removes only its old managed file, after committing the clear.
+  if (config_center_->ClearSignalServerCaCertPath() != 0) return -1;
+  const bool service_synced = PublishSharedIdentity(true);
+  {
+    std::lock_guard lock(account_state_mutex_);
+    ClearAccountErrorLocked();
+  }
+  account_ui_dirty_.store(true, std::memory_order_release);
+  CloseConnectionPeer();
+  signal_rebuild_pending_ = true;
+  return service_synced ? 0 : -1;
+}
+
+std::string GuiRuntime::TrustedServerCertFingerprint() const {
+  if (!config_center_) return {};
+  const auto path = config_center_->GetSignalServerCaCertPath();
+  if (path.empty()) return {};
+  std::ifstream file(std::filesystem::path(path), std::ios::binary);
+  if (!file) return {};
+  // Read only enough for the first PEM certificate, not an unbounded CA file.
+  std::array<char, 64 * 1024> bytes;
+  file.read(bytes.data(), bytes.size());
+  const auto size = file.gcount();
+  if (size <= 0) return {};
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+      BIO_new_mem_buf(bytes.data(), static_cast<int>(size)), BIO_free);
+  std::unique_ptr<X509, decltype(&X509_free)> certificate(
+      bio ? PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+  if (!certificate) { ERR_clear_error(); return {}; }
+  return CertificateFingerprint(certificate.get());
+}
+
+bool GuiRuntime::IsTrustedServerCertManaged() const {
+  return config_center_ && config_center_->IsManagedSignalServerCaCert();
+}
 
 GuiRuntime::GuiRuntime()
     : port_forward_(*this), clipboard_(*this), devices_(*this), transfers_(*this), settings_(*this),
@@ -456,6 +671,7 @@ bool GuiRuntime::PublishSharedIdentity(bool include_config) {
 int GuiRuntime::CreateConnectionPeer() {
   // Tick retries after the old peer's leave notification and socket shutdown.
   if (connection_peer_cleanup_.valid()) return 0;
+  signal_rebuild_pending_ = false;
   {
     std::unique_lock lock(remote_sessions_mutex_);
     peer_events_ = std::make_shared<PeerEventHandler>(*this);

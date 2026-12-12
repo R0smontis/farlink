@@ -57,7 +57,7 @@ struct Session {
   MiniRtcPeerPtr* identity = nullptr;
   MiniRtcPeerPtr* controller = nullptr;
   CallbackContext identity_context{this, false}, controller_context{this, true};
-  std::string host, log_path, identity_login, controller_login, remote;
+  std::string host, log_path, custom_ca_path, identity_login, controller_login, remote;
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust;
   int port;
   std::atomic<bool> stopping{false};
@@ -289,6 +289,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   std::snprintf(p.signal_server_ip, sizeof(p.signal_server_ip), "%s", s->host.c_str());
   std::snprintf(p.log_path, sizeof(p.log_path), "%s", s->log_path.c_str());
   p.signal_server_port = s->port;
+  p.signal_server_ca_cert_path = s->custom_ca_path.empty() ? nullptr : s->custom_ca_path.c_str();
   p.hardware_acceleration = true;
   // MediaCodec returns retained Surface buffers; software fallback returns
   // pooled CPU NV12 with the same ownership contract.
@@ -316,6 +317,17 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* java_vm, void*) {
   return JNI_VERSION_1_6;
 }
 #define JNI_METHOD(name) Java_cn_crossdesk_mobile_NativeSession_##name
+extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nInspectServerCertificate)(
+    JNIEnv* env, jclass, jstring host, jint port, jstring custom_ca_path) {
+  try {
+    const auto hostname = String(env, host);
+    const auto ca_path = String(env, custom_ca_path);
+    std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspection(
+        MiniRtcInspectServerCertificate(hostname.c_str(), port,
+            ca_path.empty() ? nullptr : ca_path.c_str(), 10000), MiniRtcFreeString);
+    return inspection ? env->NewStringUTF(inspection.get()) : nullptr;
+  } catch (const std::exception&) { return nullptr; }
+}
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nGenerateTrustKey)(JNIEnv* env, jclass) {
   try {
     auto seed = mobile_controller::DeviceTrustIdentity::GeneratePrivateKey();
@@ -334,6 +346,26 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nTrustInfo)(
     const auto info = json{{"pairing", trust.PairingInfo(String(env, device_id), "CrossDesk Android")},
                            {"fingerprint", trust.Fingerprint()}}.dump();
     return env->NewStringUTF(info.c_str());
+  } catch (const std::exception&) { return nullptr; }
+}
+extern "C" JNIEXPORT jbyteArray JNICALL JNI_METHOD(nSignAccountBind)(
+    JNIEnv* env, jclass, jstring key, jbyteArray username, jbyteArray device_id, jlong timestamp) {
+  try {
+    auto seed = String(env, key);
+    struct Clean { std::string& value; ~Clean() { mobile_controller::DeviceTrustIdentity::ClearSecret(value); } } clean{seed};
+    mobile_controller::DeviceTrustIdentity trust(seed);
+    const auto utf8 = [env](jbyteArray bytes) {
+      const auto size = env->GetArrayLength(bytes);
+      std::string value(size, '\0');
+      env->GetByteArrayRegion(bytes, 0, size, reinterpret_cast<jbyte*>(value.data()));
+      if (env->ExceptionCheck()) throw std::runtime_error("Account binding input unavailable");
+      return value;
+    };
+    const auto proof = trust.SignAccountBind(utf8(username), utf8(device_id), timestamp);
+    auto result = env->NewByteArray(static_cast<jsize>(proof.size()));
+    if (result) env->SetByteArrayRegion(result, 0, static_cast<jsize>(proof.size()),
+                                      reinterpret_cast<const jbyte*>(proof.data()));
+    return result;
   } catch (const std::exception&) { return nullptr; }
 }
 extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
@@ -365,11 +397,15 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
       return 0;
     }
     s->frame_method = env->GetMethodID(cls, "onNativeVideoFrame", "(JDII)V");
+    auto ca_field = env->GetFieldID(cls, "customCaPath", "Ljava/lang/String;");
     env->DeleteLocalRef(cls);
-    if (!s->frame_method || env->ExceptionCheck()) {
+    if (!s->frame_method || !ca_field || env->ExceptionCheck()) {
       if (env->ExceptionCheck()) env->ExceptionClear();
       return 0;
     }
+    auto ca_path = static_cast<jstring>(env->GetObjectField(owner, ca_field));
+    s->custom_ca_path = String(env, ca_path);
+    if (ca_path) env->DeleteLocalRef(ca_path);
     s->host = String(env, host); s->port = port;
     s->identity_login = String(env, identity); s->log_path = String(env, log_path);
     crossdesk::InitLogger(s->log_path);

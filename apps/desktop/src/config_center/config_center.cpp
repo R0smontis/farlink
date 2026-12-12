@@ -56,6 +56,28 @@ using portable_preferences::ValidDeviceSelector;
 using portable_preferences::WritePreferencesAtomically;
 constexpr std::size_t kMaxLegacyPreferencesBytes = 8 * 1024 * 1024;
 
+bool SameSignalAuthority(const std::string& first, int first_port,
+                         const std::string& second, int second_port) {
+  MiniRtcSignalServerAddress a{}, b{};
+  if (MiniRtcParseSignalServerAddress(first.data(), first.size(), &a) != 0 ||
+      MiniRtcParseSignalServerAddress(second.data(), second.size(), &b) != 0)
+    return false;
+  const std::string_view first_host(a.host), second_host(b.host);
+  return first_host.size() == second_host.size() &&
+         std::equal(first_host.begin(), first_host.end(), second_host.begin(),
+             [](unsigned char a, unsigned char b) {
+               if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+               if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+               return a == b;
+             }) && (a.port ? a.port : first_port) == (b.port ? b.port : second_port);
+}
+
+void RemoveUnusedManagedCert(const std::string& path) {
+  std::error_code error;
+  std::filesystem::remove(path, error);
+  if (error) LOG_WARN("Cannot remove unused trusted server certificate: {}", error.message());
+}
+
 Json ReadLegacyObject(const std::filesystem::path& path) {
   std::string contents, error;
   if (!ReadPreferencesFile(path, kMaxLegacyPreferencesBytes, contents, error)) return {};
@@ -1075,6 +1097,8 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "enable_srtp", true);
   ini_->SetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
 
+  ini_->SetValue(section_, "signal_server_ca_cert", signal_server_ca_cert_.c_str());
+
   // only save when self hosted
   if (enable_self_hosted_) {
     ini_->SetValue(section_, "signal_server_host", signal_server_host_.c_str());
@@ -1157,6 +1181,7 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   host.SetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
   host.SetValue(section_, "signal_server_host", signal_server_host_.c_str());
   host.SetLongValue(section_, "signal_server_port", signal_server_port_);
+  host.SetValue(section_, "signal_server_ca_cert", signal_server_ca_cert_.c_str());
   host.SetLongValue(section_, "turn_mode", static_cast<long>(turn_mode_));
   host.SetLongValue(section_, "direct_start_bitrate_bps", direct_start_bitrate_bps_);
   host.SetLongValue(section_, "relay_start_bitrate_bps", relay_start_bitrate_bps_);
@@ -1190,6 +1215,10 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
   const bool self_hosted = host.GetBoolValue(section_, "enable_self_hosted", false);
   const std::string server = host.GetValue(section_, "signal_server_host", "");
   const long port = host.GetLongValue(section_, "signal_server_port", 0);
+  std::filesystem::path ca_path(host.GetValue(section_, "signal_server_ca_cert", ""));
+  if (!ca_path.empty() && ca_path.is_relative())
+    ca_path = std::filesystem::path(config_path_).parent_path() / ca_path;
+  const std::string ca_cert = ca_path.string();
   const long turn = host.GetLongValue(section_, "turn_mode", static_cast<long>(turn_mode_));
   const bool realtime_rc = host.GetBoolValue(section_, "desktop_realtime_rate_control",
       host.GetBoolValue(section_, "nvenc_single_pass", desktop_realtime_rate_control_.load()));
@@ -1216,6 +1245,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
        MiniRtcParseSignalServerAddress(server.data(), server.size(), &address) != 0))) return -1;
   if (StoreValues({{"enable_self_hosted", self_hosted ? "true" : "false"},
                    {"signal_server_host", server}, {"signal_server_port", std::to_string(port)},
+                   {"signal_server_ca_cert", ca_cert},
                    {"turn_mode", std::to_string(turn)}, {"video_encode_format", std::to_string(codec)},
                    {"desktop_realtime_rate_control", realtime_rc ? "true" : "false"},
                    {"direct_start_bitrate_bps", std::to_string(direct_bps)},
@@ -1228,9 +1258,13 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents) {
                    {"allow_same_account_control", allow_account_control ? "true" : "false"},
                    {"account_auto_trust_enabled",
                     account_auto_trust ? "true" : "false"}}) != 0) return -1;
+  const auto old_managed_cert = IsManagedSignalServerCaCert() && signal_server_ca_cert_ != ca_cert
+      ? signal_server_ca_cert_ : std::string{};
   enable_self_hosted_ = self_hosted;
   signal_server_host_ = server;
   signal_server_port_ = static_cast<int>(port);
+  signal_server_ca_cert_ = ca_cert;
+  if (!old_managed_cert.empty()) RemoveUnusedManagedCert(old_managed_cert);
   turn_mode_ = static_cast<TURN_MODE>(turn);
   direct_start_bitrate_bps_ = direct_bps;
   relay_start_bitrate_bps_ = relay_bps;
@@ -1473,6 +1507,7 @@ int ConfigCenter::SetServerHost(const std::string& host) {
   if (address.port) return SetServerEndpoint(host, address.port);
   const auto normalized = std::string(address.host) + address.target;
   std::lock_guard lock(preferences_mutex_);
+  if (signal_server_port_ > 0) return SetServerEndpoint(host, signal_server_port_);
   if (StoreValues({{"signal_server_host", normalized}}) != 0) return -1;
   signal_server_host_ = normalized;
   return 0;
@@ -1501,18 +1536,65 @@ int ConfigCenter::SetServerEndpoint(const std::string& host, int port) {
   if (port < 1 || port > 65535) return -1;
   const auto normalized = std::string(address.host) + address.target;
   std::lock_guard lock(preferences_mutex_);
+  const bool clear_managed = IsManagedSignalServerCaCert() &&
+      !SameSignalAuthority(signal_server_host_, signal_server_port_, normalized, port);
+  const auto cert = clear_managed ? std::string{} : signal_server_ca_cert_;
   if (StoreValues({{"signal_server_host", normalized},
-                   {"signal_server_port", std::to_string(port)}}) != 0) return -1;
+                   {"signal_server_port", std::to_string(port)},
+                   {"signal_server_ca_cert", cert}}) != 0) return -1;
+  const auto old_cert = signal_server_ca_cert_;
   signal_server_host_ = normalized;
   signal_server_port_ = port;
+  signal_server_ca_cert_ = cert;
+  if (clear_managed) RemoveUnusedManagedCert(old_cert);
   return 0;
 }
 
 int ConfigCenter::SetServerPort(int port) {
   std::lock_guard lock(preferences_mutex_);
+  if (!signal_server_host_.empty()) return SetServerEndpoint(signal_server_host_, port);
   if (port < 1 || port > 65535 || StoreValues({{"signal_server_port", std::to_string(port)}}) != 0) return -1;
   signal_server_port_ = port;
   return 0;
+}
+
+int ConfigCenter::SetSignalServerCaCertPath(const std::string& path) {
+  std::lock_guard lock(preferences_mutex_);
+  std::filesystem::path ca_path(path);
+  if (!ca_path.empty()) {
+    if (ca_path.is_relative()) ca_path = std::filesystem::path(config_path_).parent_path() / ca_path;
+    std::error_code error;
+    ca_path = std::filesystem::absolute(ca_path, error).lexically_normal();
+    if (error) return -1;
+  }
+  const auto normalized = ca_path.string();
+  const auto old_managed_cert = IsManagedSignalServerCaCert() && signal_server_ca_cert_ != normalized
+      ? signal_server_ca_cert_ : std::string{};
+  if (StoreValues({{"signal_server_ca_cert", normalized}}) != 0) return -1;
+  signal_server_ca_cert_ = normalized;
+  if (!old_managed_cert.empty()) RemoveUnusedManagedCert(old_managed_cert);
+  return 0;
+}
+
+int ConfigCenter::ClearSignalServerCaCertPath() {
+  return SetSignalServerCaCertPath({});
+}
+
+std::filesystem::path ConfigCenter::ManagedTrustedCertsDir() const {
+  return std::filesystem::path(config_path_).parent_path() / "trusted-server-certs";
+}
+
+bool ConfigCenter::IsManagedSignalServerCaCert() const {
+  std::lock_guard lock(preferences_mutex_);
+  if (signal_server_ca_cert_.empty()) return false;
+  std::error_code error;
+  const auto directory = std::filesystem::weakly_canonical(ManagedTrustedCertsDir(), error);
+  if (error) return false;
+  const auto path = std::filesystem::weakly_canonical(signal_server_ca_cert_, error);
+  if (error) return false;
+  const auto relative = path.lexically_relative(directory);
+  return !relative.empty() && relative != "." && !relative.is_absolute() &&
+         *relative.begin() != "..";
 }
 
 int ConfigCenter::SetSelfHosted(bool enabled) {
@@ -2734,23 +2816,33 @@ ConfigCenter::SignalEndpoint ConfigCenter::GetActiveSignalEndpoint() const {
 }
 
 std::string ConfigCenter::GetSignalServerHost() const {
+  std::lock_guard lock(preferences_mutex_);
   return signal_server_host_;
 }
 
-int ConfigCenter::GetSignalServerPort() const { return signal_server_port_; }
+int ConfigCenter::GetSignalServerPort() const {
+  std::lock_guard lock(preferences_mutex_);
+  return signal_server_port_;
+}
 std::string ConfigCenter::GetSignalServerCaCertPath() const {
+  std::lock_guard lock(preferences_mutex_);
   return signal_server_ca_cert_;
 }
 
 std::string ConfigCenter::GetDefaultServerHost() const {
+  std::lock_guard lock(preferences_mutex_);
   return signal_server_host_default_;
 }
 
 int ConfigCenter::GetDefaultSignalServerPort() const {
+  std::lock_guard lock(preferences_mutex_);
   return server_port_default_;
 }
 
-bool ConfigCenter::IsSelfHosted() const { return enable_self_hosted_; }
+bool ConfigCenter::IsSelfHosted() const {
+  std::lock_guard lock(preferences_mutex_);
+  return enable_self_hosted_;
+}
 
 bool ConfigCenter::IsEnableAutostart() const {
 #ifdef _WIN32

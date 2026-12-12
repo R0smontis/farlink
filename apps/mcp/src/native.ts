@@ -110,7 +110,7 @@ export class NativeClient {
   private exited = false;
   private closing?: Promise<void>;
   constructor(binary: string, server: string, port: number, logs: string,
-    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" }) {
+    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" }, caCert?: string) {
     this.child = spawn(
       binary,
       [
@@ -125,6 +125,7 @@ export class NativeClient {
         String(port),
         "--log-dir",
         logs,
+        ...(caCert ? ["--ca-cert", caCert] : []),
       ],
       {
         stdio: ["pipe", "pipe", "ignore", "pipe"],
@@ -256,9 +257,11 @@ export class NativeClient {
         else
           p.reject(
             new Failure(
-              /^[A-Z_]+$/.test(reply.error?.code)
-                ? reply.error.code
-                : "NATIVE_ERROR",
+              reply.error.code === "tls_certificate_error"
+                ? "TLS_CERTIFICATE_ERROR"
+                : /^[A-Z_]+$/.test(reply.error.code)
+                  ? reply.error.code
+                  : "NATIVE_ERROR",
               !!reply.error?.side_effect_possible,
               !!reply.error?.retryable,
             ),

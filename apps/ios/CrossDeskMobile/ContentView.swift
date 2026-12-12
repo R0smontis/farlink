@@ -67,6 +67,9 @@ struct ContentView: View {
                 .presentationDragIndicator(.hidden)
                 .interactiveDismissDisabled()
         }
+        .sheet(isPresented: $session.serverCertificateSheetPresented) {
+            ServerCertificateSheet(session: session)
+        }
         .alert(NSLocalizedString("连接提示", comment: ""), isPresented: Binding(
             get: { session.connectionFailureMessage != nil },
             set: { if !$0 { session.dismissConnectionFailure() } }
@@ -169,6 +172,80 @@ private struct KeyboardDismissTapView: UIViewRepresentable {
         @objc private func didTapOutsideInput() {
             onDismiss()
             window?.endEditing(true)
+        }
+    }
+}
+
+private struct ServerCertificateSheet: View {
+    @ObservedObject var session: RemoteSessionModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if session.inspectingServerCertificate {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在连接目标服务器获取证书…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let cert = session.inspectedServerCertificate {
+                    Section("校验状态") {
+                        Text("\(cert.host):\(cert.port)")
+                            .font(.subheadline.weight(.semibold))
+                        Text(cert.statusHeadline)
+                            .font(.subheadline)
+                            .foregroundStyle(cert.trusted ? Color.green : (cert.canTrust ? Color.orange : Color.red))
+                        if !cert.ok && !cert.verifyError.isEmpty {
+                            Text(cert.verifyError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    if cert.ok {
+                        Section("证书详情") {
+                            LabeledContent("主题", value: cert.subjectCN.isEmpty ? cert.subject : cert.subjectCN)
+                            LabeledContent("签发者", value: cert.issuerCN.isEmpty ? cert.issuer : cert.issuerCN)
+                            LabeledContent("有效期", value: "\(cert.notBefore) ~ \(cert.notAfter)")
+                            if !cert.sans.isEmpty {
+                                LabeledContent("适用地址", value: cert.sans.joined(separator: ", "))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("SHA-256 指纹")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(cert.sha256Fingerprint)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        Section {
+                            if !cert.trusted && cert.canTrust {
+                                Button("信任此证书并连接") {
+                                    _ = session.trustInspectedServerCertificate()
+                                }
+                            }
+                            if cert.trustedByCustomCA {
+                                Button("撤销对此证书的信任", role: .destructive) {
+                                    session.clearTrustedServerCertificate(host: cert.host, port: cert.port)
+                                }
+                            }
+                        }
+                    }
+                } else if let err = session.inspectedServerCertificateError {
+                    Section("获取失败") {
+                        Text(err).foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("目标服务器证书")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
         }
     }
 }
@@ -364,25 +441,36 @@ private struct ConnectionHomeView: View {
     }
 
     private var signalStatusBadge: some View {
-        HStack(spacing: 6) {
-            if session.hasNetworkConsent {
-                Image(systemName: signalSymbol)
-                    .font(.caption.weight(.bold))
+        Button {
+            if !session.hasNetworkConsent {
+                session.showPrivacyNotice()
+            } else if session.signalTLSError {
+                session.inspectServerCertificate()
+            } else {
+                _ = session.configureBridge()
             }
-            Text(session.signalStatus)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
+        } label: {
+            HStack(spacing: 6) {
+                if session.hasNetworkConsent {
+                    Image(systemName: signalSymbol)
+                        .font(.caption.weight(.bold))
+                }
+                Text(session.signalStatus)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(signalTint)
+            .padding(.horizontal, 11)
+            // Leave room for both toolbar actions even when the status is an error.
+            .frame(maxWidth: 180, minHeight: 34, maxHeight: 34, alignment: .leading)
+            .background(signalTint.opacity(0.11), in: Capsule())
+            .overlay {
+                Capsule()
+                    .stroke(signalTint.opacity(0.22), lineWidth: 1)
+            }
+            .contentShape(Capsule())
         }
-        .foregroundStyle(signalTint)
-        .padding(.horizontal, 11)
-        // Leave room for both toolbar actions even when the status is an error.
-        .frame(maxWidth: 160, minHeight: 34, maxHeight: 34, alignment: .leading)
-        .background(signalTint.opacity(0.11), in: Capsule())
-        .overlay {
-            Capsule()
-                .stroke(signalTint.opacity(0.22), lineWidth: 1)
-        }
-        .contentShape(Capsule())
+        .buttonStyle(.plain)
     }
 
     private var remoteConnectionPanel: some View {
@@ -1042,6 +1130,11 @@ private struct ServerSettingsView: View {
                                 .multilineTextAlignment(.trailing)
                                 .focused($focusedServerField, equals: .port)
                                 .accessibilityLabel(NSLocalizedString("服务器端口", comment: ""))
+                        }
+                        Button("查看目标服务器证书") {
+                            let h = customServerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let p = Int(customServerPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9099
+                            session.inspectServerCertificate(host: h.isEmpty ? nil : h, port: p)
                         }
                     }
                 } label: {

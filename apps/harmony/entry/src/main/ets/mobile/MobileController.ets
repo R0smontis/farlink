@@ -4,6 +4,24 @@ import { RemotePrivacyScreen, PrivacyStatus } from './RemotePrivacyScreen';
 import bridge from 'libcrossdesk.so';
 import { common, bundleManager } from '@kit.AbilityKit';
 import { display, promptAction } from '@kit.ArkUI';
+import { fileIo as fs } from '@kit.CoreFileKit';
+
+export interface ServerCertInfo {
+  ok: boolean;
+  host: string;
+  port: number;
+  trusted: boolean;
+  trustedByCustomCa: boolean;
+  canTrust: boolean;
+  verifyErrorCode: string;
+  verifyError: string;
+  subject: string;
+  issuer: string;
+  sha256Fingerprint: string;
+  validity: string;
+  sans: string;
+  trustPem: string;
+}
 import { util } from '@kit.ArkTS';
 import { pasteboard, systemDateTime } from '@kit.BasicServicesKit';
 import { MobileStore, RecentDevice } from './MobileStore';
@@ -15,7 +33,7 @@ interface Command {
   trustKey?: string;
   displayResolutions?: ResolutionPreference[];
   displayId?: number; displayKey?: string; width?: number; height?: number;
-  op: string; session?: number; connection?: number; server?: string; port?: number; identity?: string;
+  op: string; session?: number; connection?: number; server?: string; port?: number; identity?: string; ca_cert_path?: string;
   logs?: string; certificates?: string; directory?: string; previewDirectory?: string; remote?: string; password?: string; version?: string;
   id?: string; x?: number; y?: number; flag?: number; scroll?: number; code?: number; down?: boolean;
   index?: number; muted?: boolean; visible?: boolean; text?: string; message?: Object; quality?: number; frameRate?: number;
@@ -46,6 +64,10 @@ export class MobileState {
   notice: string = '';
   server: string = '';
   port: string = '9099';
+  signalTlsError: boolean = false;
+  certInspecting: boolean = false;
+  certInfo: ServerCertInfo | null = null;
+  certError: string = '';
   remote: string = '';
   password: string = '';
   remember: boolean = false;
@@ -193,8 +215,9 @@ export class MobileController {
       if (identity && !/^[0-9]{9}@.+$/.test(identity)) { await this.store.removeSecret(`identity:${scope}`); identity = ''; }
       if (session !== this.session || !this.foreground || !this.state.consent) return;
       this.state.signalText = tr("正在连接…"); this.state.signal = 0; this.started = true;
+      const caCertPath = this.existingTrustedCertPath(this.state.server, Number(this.state.port) || 9099);
       this.send({ op: 'start', session: session, server: this.state.server, port: Number(this.state.port), identity: identity,
-        trustKey: trustKey, logs: this.context.cacheDir, certificates: '/etc/security/certificates', directory: this.store.directory,
+        ca_cert_path: caCertPath, trustKey: trustKey, logs: this.context.cacheDir, certificates: '/etc/security/certificates', directory: this.store.directory,
         previewDirectory: this.store.previewDirectory, version: this.state.version });
       this.joinIfReady();
     } catch {
@@ -208,6 +231,95 @@ export class MobileController {
     this.session++; this.starting = this.started = false; this.signalGeneration = -1;
     this.send({ op: 'stop' }); this.state.signal = -1; this.state.identity = ''; this.state.signalText = tr("未连接");
     this.presence.connect(false, this.now());
+  }
+  private trustedCertPath(host: string, port: number): string {
+    const dir = `${this.context.filesDir}/trusted-server-certs`;
+    try { fs.mkdirSync(dir); } catch (_) {}
+    const safeHost = host.replace(/[^A-Za-z0-9.-]/g, '_');
+    return `${dir}/${safeHost}_${port}.pem`;
+  }
+  private existingTrustedCertPath(host: string, port: number): string {
+    const p = this.trustedCertPath(host, port);
+    try { return fs.accessSync(p) ? p : ''; } catch (_) { return ''; }
+  }
+  inspectServerCert(host?: string, portText?: string): void {
+    const targetHost = (host ?? this.state.server).trim();
+    const parsedPort = Number.parseInt((portText ?? this.state.port).trim(), 10);
+    const targetPort = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 9099;
+    if (!targetHost) { this.toast(tr("请输入有效的服务器地址和端口")); return; }
+    this.state.modal = 'serverCert';
+    this.state.certInspecting = true;
+    this.state.certInfo = null;
+    this.state.certError = '';
+    const existingCa = this.existingTrustedCertPath(targetHost, targetPort);
+    bridge.mobileInspectServerCertificate(targetHost, targetPort, existingCa)
+      .then((raw: string) => {
+        const j = JSON.parse(raw) as Record<string, Object>;
+        const sanDns = Array.isArray(j['san_dns']) ? (j['san_dns'] as string[]) : [];
+        const sanIps = Array.isArray(j['san_ips']) ? (j['san_ips'] as string[]) : [];
+        const subjectCn = String(j['subject_cn'] ?? '');
+        const subject = String(j['subject'] ?? '');
+        const issuerCn = String(j['issuer_cn'] ?? '');
+        const issuer = String(j['issuer'] ?? '');
+        const notBefore = String(j['not_before'] ?? '');
+        const notAfter = String(j['not_after'] ?? '');
+        const info: ServerCertInfo = {
+          ok: Boolean(j['ok']),
+          host: String(j['host'] ?? targetHost),
+          port: Number(j['port'] ?? targetPort),
+          trusted: Boolean(j['trusted']),
+          trustedByCustomCa: Boolean(j['trusted_by_custom_ca']),
+          canTrust: Boolean(j['can_trust']),
+          verifyErrorCode: String(j['verify_error_code'] ?? ''),
+          verifyError: String(j['verify_error'] ?? ''),
+          subject: subjectCn || subject,
+          issuer: issuerCn || issuer,
+          sha256Fingerprint: String(j['sha256_fingerprint'] ?? ''),
+          validity: (notBefore || notAfter) ? `${notBefore} ~ ${notAfter}` : '',
+          sans: [...sanDns, ...sanIps].join(', '),
+          trustPem: String(j['trust_pem'] ?? ''),
+        };
+        this.state.certInfo = info;
+        if (!info.ok) { this.state.certError = info.verifyError || '无法获取目标服务器证书'; }
+      })
+      .catch((e: Object) => {
+        this.state.certError = String(e);
+      })
+      .finally(() => {
+        this.state.certInspecting = false;
+      });
+  }
+  trustInspectedCert(): boolean {
+    const info = this.state.certInfo;
+    if (!info || !info.ok || !info.canTrust || !info.trustPem) {
+      this.state.certError = '当前证书不可信任';
+      return false;
+    }
+    try {
+      const p = this.trustedCertPath(info.host, info.port);
+      const file = fs.openSync(p, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+      fs.writeSync(file.fd, info.trustPem);
+      fs.closeSync(file);
+      this.store.put('server', info.host);
+      this.store.put('port', String(info.port));
+      this.state.server = info.host;
+      this.state.port = String(info.port);
+      this.state.signalTlsError = false;
+      this.state.modal = '';
+      this.reconnect();
+      this.toast('已信任证书，正在重新连接服务器');
+      return true;
+    } catch (e) {
+      this.state.certError = String(e);
+      return false;
+    }
+  }
+  clearTrustedCert(): void {
+    const info = this.state.certInfo;
+    if (!info) return;
+    try { fs.unlinkSync(this.trustedCertPath(info.host, info.port)); } catch (_) {}
+    this.reconnect();
+    this.inspectServerCert(info.host, String(info.port));
   }
   reconnect(): void { if (!this.state.consent) { this.state.modal = 'consent'; return; } this.stopSignal(); this.ensureSignal(); }
   saveSettings(server: string, port: string): void {
@@ -486,7 +598,8 @@ export class MobileController {
     } else if (e.type === 'signal' && !e.controller) {
       if (e.generation !== this.signalGeneration) { this.signalGeneration = e.generation ?? -1; this.presence.connect(false, this.now()); }
       this.state.signal = e.status ?? -1; this.state.identity = e.id || this.state.identity;
-      const labels = [tr("正在连接…"), tr("已连接"), tr("连接失败"), tr("服务器已断开"), tr("正在重连…"), tr("服务器已断开"), tr("服务器证书校验失败")];
+      const labels = [tr("正在连接…"), tr("已连接"), tr("连接失败"), tr("服务器已断开"), tr("正在重连…"), tr("服务器已断开"), '证书未受信任 · 点击查看'];
+      this.state.signalTlsError = (this.state.signal === 6);
       this.state.signalText = labels[this.state.signal] ?? tr("未连接"); this.presence.connect(this.state.signal === 1, this.now()); this.joinIfReady();
     } else if (e.type === 'signalMessage' && e.generation === this.signalGeneration && e.message) {
       this.presence.receive(e.message as PresenceMessage, this.now());

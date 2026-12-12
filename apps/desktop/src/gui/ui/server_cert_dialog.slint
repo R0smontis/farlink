@@ -1,0 +1,181 @@
+import { SettingsDialog, SettingsButton } from "settings_controls.slint";
+import { WorkbenchStyle } from "workbench_controls.slint";
+import { FlatSurface, UiSurface } from "ui_surface.slint";
+import { UiRadius } from "ui_radius.slint";
+
+export component ServerCertDialog inherits Rectangle {
+    in property <bool> loading: false;
+    in property <bool> ok: false;
+    in property <bool> trusted: false;
+    in property <bool> trusted-by-system: false;
+    in property <bool> trusted-by-custom-ca: false;
+    in property <bool> can-trust: false;
+    in property <bool> managed-trust: false;
+    in property <string> endpoint: "";
+    in property <string> status-title: "";
+    in property <string> status-detail: "";
+    in property <string> fingerprint: "";
+    in property <string> subject: "";
+    in property <string> issuer: "";
+    in property <string> validity: "";
+    in property <string> san: "";
+    in property <string> error: "";
+
+    callback close();
+    callback reinspect();
+    callback trust();
+    callback clear-trust();
+
+    background: #15223845;
+    TouchArea { clicked => { root.close(); } }
+
+    forward-focus: focus;
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            return reject;
+        }
+    }
+
+    dialog := SettingsDialog {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(500px, parent.width - 32px);
+        height: min(460px, parent.height - 32px);
+        title: "服务器 TLS 证书";
+        close-label: "关闭";
+        close => { root.close(); }
+
+        VerticalLayout {
+            x: 24px;
+            y: 60px;
+            width: parent.width - 48px;
+            height: parent.height - 80px;
+            spacing: 10px;
+
+            if root.endpoint != "": Text {
+                text: "目标服务器：" + root.endpoint;
+                font-size: 12px;
+                color: WorkbenchStyle.muted;
+                overflow: elide;
+            }
+
+            if root.loading: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                Text {
+                    text: "正在获取目标服务器证书…";
+                    font-size: 13px;
+                    color: WorkbenchStyle.muted;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if !root.loading: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                FlatSurface {
+                    background: root.trusted ? #edf8f0 : (root.can-trust ? #fff8eb : #fdf0f0);
+                    outline-color: root.trusted ? #a7dab6 : (root.can-trust ? #e9c98a : #e5a9a9);
+                    border-radius: UiRadius.control;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: root.status-title != "" ? root.status-title : (root.ok ? "服务器证书信息" : "无法获取服务器证书");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.text;
+                            wrap: word-wrap;
+                        }
+                        if root.status-detail != "": Text {
+                            text: root.status-detail;
+                            font-size: 11px;
+                            color: WorkbenchStyle.muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.ok: FlatSurface {
+                    background: #f8fafc;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: "SHA-256 指纹";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.muted;
+                        }
+                        Text {
+                            text: root.fingerprint;
+                            font-size: 11px;
+                            color: WorkbenchStyle.text;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.ok: FlatSurface {
+                    background: #f8fafc;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 5px;
+                        Text { text: "颁发给：" + root.subject; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; }
+                        Text { text: "颁发者：" + root.issuer; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; }
+                        Text { text: "有效期：" + root.validity; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; }
+                        Text { text: "适用地址 (SAN)：" + root.san; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; }
+                    }
+                }
+
+                if root.error != "": Text {
+                    text: root.error;
+                    font-size: 11px;
+                    color: #b33c39;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                if root.trusted-by-custom-ca && root.managed-trust: SettingsButton {
+                    width: 88px;
+                    height: 32px;
+                    text: "移除信任";
+                    enabled: !root.loading;
+                    clicked => { root.clear-trust(); }
+                }
+                SettingsButton {
+                    width: 84px;
+                    height: 32px;
+                    text: "重新检测";
+                    enabled: !root.loading;
+                    clicked => { root.reinspect(); }
+                }
+                SettingsButton {
+                    width: 76px;
+                    height: 32px;
+                    text: root.trusted ? "关闭" : "取消";
+                    clicked => { root.close(); }
+                }
+                if root.can-trust: SettingsButton {
+                    width: 132px;
+                    height: 32px;
+                    primary: true;
+                    enabled: !root.loading;
+                    text: "信任此证书并连接";
+                    clicked => { root.trust(); }
+                }
+            }
+        }
+    }
+}

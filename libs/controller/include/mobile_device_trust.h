@@ -7,6 +7,7 @@
 #ifndef _MOBILE_DEVICE_TRUST_H_
 #define _MOBILE_DEVICE_TRUST_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,7 +25,11 @@ class DeviceTrustIdentity {
   static std::string Advertise(std::string_view host_information);
   static bool IsChallenge(std::string_view data) noexcept;
   std::string PairingInfo(const std::string& device_id, const std::string& name) const;
+  const std::string& PublicKey() const;
   const std::string& Fingerprint() const;
+  // Compact JSON proof using this identity and the canonical account-bind transcript.
+  std::string SignAccountBind(std::string_view username, std::string_view device_id,
+                             int64_t timestamp) const;
   // nullopt: ordinary control message; empty: unsupported/malformed challenge.
   std::optional<std::string> ChallengeResponse(std::string_view data,
       const std::string& device_id, const std::string& name) const noexcept;

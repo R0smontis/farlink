@@ -151,11 +151,20 @@ typedef struct {
 @interface CrossDeskRTCBridge : NSObject
 + (nullable NSString *)directEndpoint:(NSString *)input NS_SWIFT_NAME(directEndpoint(_:));
 + (nullable NSDictionary<NSString *, NSString *> *)deviceTrustInfoForDeviceID:(NSString *)deviceID;
++ (NSDictionary<NSString *, id> *)signAccountBindForUsername:(NSString *)username
+                                                 deviceID:(NSString *)deviceID
+                                                timestamp:(int64_t)timestamp;
 
 @property(nonatomic, weak, nullable) id<CrossDeskRTCBridgeDelegate> delegate;
 
 - (void)configureWithSignalHost:(NSString *)host
                      signalPort:(NSInteger)signalPort;
+- (void)configureWithSignalHost:(NSString *)host
+                     signalPort:(NSInteger)signalPort
+                   customCAPath:(nullable NSString *)caPath;
++ (NSString *)inspectServerCertificateForHost:(NSString *)host
+                                       port:(NSInteger)port
+                               customCAPath:(nullable NSString *)caPath;
 - (void)setVideoAdaptationPolicy:(CrossDeskVideoAdaptationPolicy)policy;
 - (void)sendVideoSettingsWithQuality:(NSInteger)quality
                           frameRate:(NSInteger)frameRate

@@ -103,6 +103,7 @@ const char* SignalStatusName(MiniRtcSignalStatus status) {
     case MiniRtcSignalStatus::MiniRtcSignalConnecting: return "connecting";
     case MiniRtcSignalStatus::MiniRtcSignalReconnecting: return "reconnecting";
     case MiniRtcSignalStatus::MiniRtcSignalFailed: return "failed";
+    case MiniRtcSignalStatus::MiniRtcSignalTlsCertError: return "tls_cert_error";
     case MiniRtcSignalStatus::MiniRtcSignalClosed:
     default: return "closed";
   }
@@ -466,6 +467,37 @@ class FarlinkCoreEngine : public GuiRuntime {
     const int rc = ForceSignalReconnect();
     BumpVersion();
     return rc;
+  }
+
+  std::string TrustServerCertJson(const std::string& request_json) {
+    const auto failure = [](const char* error) {
+      return nlohmann::json{{"ok", false}, {"error", error}, {"fingerprint", ""}}.dump();
+    };
+    if (LocalClientLocked()) return failure("locked");
+    const auto request = nlohmann::json::parse(request_json, nullptr, false);
+    if (!request.is_object() || !request.contains("host") || !request["host"].is_string() ||
+        !request.contains("port") || !request["port"].is_number_integer() ||
+        !request.contains("pem") || !request["pem"].is_string())
+      return failure("invalid_request");
+    const char* fingerprint_key = request.contains("sha256_fingerprint")
+        ? "sha256_fingerprint" : "expected_sha256";
+    if (!request.contains(fingerprint_key) || !request[fingerprint_key].is_string())
+      return failure("invalid_request");
+    const auto port = request["port"].get<int64_t>();
+    if (port < 1 || port > 65535) return failure("invalid_endpoint");
+    const auto result = TrustServerCertificate(request["host"].get<std::string>(),
+        static_cast<int>(port), request[fingerprint_key].get<std::string>(),
+        request["pem"].get<std::string>());
+    BumpVersion();
+    return nlohmann::json{{"ok", result.ok}, {"error", result.error},
+                          {"fingerprint", result.fingerprint}}.dump();
+  }
+
+  int ClearServerCert() {
+    if (LocalClientLocked()) return -3;
+    const int result = ClearTrustedServerCertificate();
+    BumpVersion();
+    return result;
   }
 
   int RenameDevice(const std::string& remote_id, const std::string& alias) {
@@ -1976,7 +2008,12 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["incoming_confirmation_ui"] = incoming_confirmation_ui_.load();
     local["signal_connected"] = signal_connected_.load(std::memory_order_relaxed);
     local["signal_status"] = SignalStatusName(signal_status_);
-    local["signal_status_text"] = signal_status_str_;
+    local["signal_tls_error"] = signal_status_ == MiniRtcSignalStatus::MiniRtcSignalTlsCertError;
+    local["signal_status_text"] = signal_status_ == MiniRtcSignalStatus::MiniRtcSignalTlsCertError
+        ? "tls_cert_error" : signal_status_str_;
+    local["server_ca_cert_path"] = config_center_ ? config_center_->GetSignalServerCaCertPath() : "";
+    local["trusted_server_cert_fingerprint"] = TrustedServerCertFingerprint();
+    local["trusted_server_cert_managed"] = IsTrustedServerCertManaged();
     local["self_hosted"] = enable_self_hosted_;
     local["server_host"] =
         config_center_ ? config_center_->GetSignalServerHost() : "";
@@ -2092,6 +2129,11 @@ class FarlinkCoreEngine : public GuiRuntime {
     acct["busy"] = IsAccountBusy();
     acct["username"] = AccountUsername();
     acct["error"] = AccountError();
+    acct["error_code"] = AccountErrorCode();
+    acct["tls_error"] = AccountTlsError();
+    const auto account_endpoint = CurrentAccountEndpoint();
+    acct["server_host"] = account_endpoint.host;
+    acct["server_port"] = account_endpoint.port;
     acct["totp_required"] = AccountTotpRequired();
     nlohmann::json acct_devices = nlohmann::json::array();
     const bool signal_up = signal_connected_.load(std::memory_order_relaxed);
@@ -3059,7 +3101,6 @@ class FarlinkCoreEngine : public GuiRuntime {
   uint64_t clipboard_baseline_ = 0;
   std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool sdl_inited_ = false;
-  bool signal_rebuild_pending_ = false;
   bool proxy_rebuild_deferred_ = false;
   core_detail::LocalPreferencesRuntime local_preferences_{app_version_};
   std::weak_ptr<RemoteSession> foreground_input_target_;
@@ -3174,6 +3215,20 @@ void farlink_core_cancel_connect(FarlinkCore* core, const char* remote_id) {
 
 int32_t farlink_core_reconnect_signal(FarlinkCore* core) {
   return (core && core->engine) ? core->engine->ReconnectSignal() : -1;
+}
+
+char* farlink_core_inspect_server_cert_json(FarlinkCore* core, const char* host, int32_t port) {
+  if (!core || !core->engine) return nullptr;
+  return crossdesk::DuplicateString(core->engine->InspectServerCertificateJson(host ? host : "", port));
+}
+
+char* farlink_core_trust_server_cert_json(FarlinkCore* core, const char* request_json) {
+  if (!core || !core->engine) return nullptr;
+  return crossdesk::DuplicateString(core->engine->TrustServerCertJson(request_json ? request_json : ""));
+}
+
+int32_t farlink_core_clear_trusted_server_cert(FarlinkCore* core) {
+  return core && core->engine ? core->engine->ClearServerCert() : -1;
 }
 
 int32_t farlink_core_rename_device(FarlinkCore* core, const char* remote_id,

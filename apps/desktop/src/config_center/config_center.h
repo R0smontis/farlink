@@ -203,6 +203,10 @@ class ConfigCenter {
   // Flutter onboarding only; all three settings commit or none do.
   int BindInitialServerEndpoint(const std::string& host, int port);
   int SetServerEndpoint(const std::string& address, int port);
+  int SetSignalServerCaCertPath(const std::string& path);
+  int ClearSignalServerCaCertPath();
+  std::filesystem::path ManagedTrustedCertsDir() const;
+  bool IsManagedSignalServerCaCert() const;
   int SetSelfHosted(bool enable_self_hosted);
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   bool MigrateAutostart();

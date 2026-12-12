@@ -1,6 +1,7 @@
 #import "FarlinkMobilePlugin.h"
 #import "CrossDeskRTCBridge.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #include <cmath>
@@ -73,6 +74,74 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   return [value isKindOfClass:NSString.class] ? value : @"";
 }
 
+static NSString *NormalizedHost(NSString *host) {
+  NSString *value = [host stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+  if ([value hasPrefix:@"["] && [value hasSuffix:@"]"]) value = [value substringWithRange:NSMakeRange(1, value.length - 2)];
+  return value;
+}
+static BOOL ValidCertificateEndpoint(NSString *host, NSInteger port) {
+  return host.length && port >= 1 && port <= 65535 && [host lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 255 &&
+      ![host containsString:@"\0"] && ![host containsString:@"@"] &&
+      [host rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound;
+}
+static NSString *TrustedCertPath(NSString *host, NSInteger port) {
+  NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  NSString *name = [NormalizedHost(host) stringByAddingPercentEncodingWithAllowedCharacters:
+      [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789.-_"]];
+  return [[support stringByAppendingPathComponent:@"Farlink/trusted-server-certs"]
+      stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%ld.pem", name, (long)port]];
+}
+static NSData *CertificateDER(NSString *pem) {
+  NSRange begin = [pem rangeOfString:@"-----BEGIN CERTIFICATE-----"];
+  if (begin.location == NSNotFound) return nil;
+  NSUInteger offset = NSMaxRange(begin);
+  NSRange end = [pem rangeOfString:@"-----END CERTIFICATE-----" options:0 range:NSMakeRange(offset, pem.length - offset)];
+  if (end.location == NSNotFound) return nil;
+  NSData *der = [[NSData alloc] initWithBase64EncodedString:[pem substringWithRange:NSMakeRange(offset, end.location - offset)]
+      options:NSDataBase64DecodingIgnoreUnknownCharacters];
+  if (!der) return nil;
+  SecCertificateRef certificate = SecCertificateCreateWithData(nullptr, (__bridge CFDataRef)der);
+  if (!certificate) return nil;
+  NSData *canonical = CFBridgingRelease(SecCertificateCopyData(certificate));
+  CFRelease(certificate);
+  return canonical;
+}
+static NSString *CertificateFingerprint(NSData *der) {
+  if (!der) return nil;
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(der.bytes, (CC_LONG)der.length, digest);
+  NSMutableString *fingerprint = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 3 - 1];
+  for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i)
+    [fingerprint appendFormat:i ? @":%02X" : @"%02X", digest[i]];
+  return fingerprint;
+}
+static NSString *TrustedFingerprint(NSString *path) {
+  if (!path.length) return @"";
+  NSString *pem = [NSString stringWithContentsOfFile:path encoding:NSASCIIStringEncoding error:nil];
+  return pem ? CertificateFingerprint(CertificateDER(pem)) : nil;
+}
+static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString *expected, NSString *pem, NSError **error) {
+  NSData *der = CertificateDER(pem);
+  NSString *actual = CertificateFingerprint(der);
+  NSString *normalized = [[expected stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+      stringByReplacingOccurrencesOfString:@":" withString:@""].uppercaseString;
+  if (!actual || normalized.length != CC_SHA256_DIGEST_LENGTH * 2 ||
+      ![normalized isEqualToString:[actual stringByReplacingOccurrencesOfString:@":" withString:@""]]) {
+    *error = [NSError errorWithDomain:@"FarlinkCertificate" code:1
+        userInfo:@{NSLocalizedDescriptionKey: @"Certificate fingerprint does not match"}];
+    return nil;
+  }
+  NSString *path = TrustedCertPath(host, port);
+  if (![NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+      withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+  NSString *canonical = [NSString stringWithFormat:@"-----BEGIN CERTIFICATE-----\n%@\n-----END CERTIFICATE-----\n",
+      [der base64EncodedStringWithOptions:0]];
+  if (![[canonical dataUsingEncoding:NSASCIIStringEncoding] writeToFile:path
+      options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication error:error]) return nil;
+  [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+  return actual;
+}
+
 @interface FarlinkMobilePlugin () <CrossDeskRTCBridgeDelegate>
 @end
 @implementation FarlinkMobilePlugin {
@@ -86,6 +155,8 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   NSInteger _signalPort;
   NSString *_deviceID;
   NSString *_signalStatus;
+  NSString *_customCAPath;
+  NSString *_trustedCertFingerprint;
   NSString *_target;
   NSString *_credentialAccount;
   NSString *_pendingPassword;
@@ -125,13 +196,42 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   [NSNotificationCenter.defaultCenter addObserver:plugin selector:@selector(recoverVideo) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 - (void)emitSignal {
-  [_channel invokeMethod:@"mobileSignal" arguments:@{@"status": _signalStatus ?: @"closed", @"deviceId": _deviceID ?: @""}];
+  [_channel invokeMethod:@"mobileSignal" arguments:@{@"status": _signalStatus ?: @"closed", @"deviceId": _deviceID ?: @"",
+      @"trustedCertFingerprint": _trustedCertFingerprint ?: @""}];
 }
 - (void)emitSession:(NSDictionary *)values {
   if (!_attempt) return;
   NSMutableDictionary *event = [values mutableCopy];
   event[@"attempt"] = _attempt;
   [_channel invokeMethod:@"mobileSession" arguments:event];
+}
+- (NSString *)certificatePathForHost:(NSString *)host port:(NSInteger)port {
+  if ([NormalizedHost(host) isEqualToString:NormalizedHost(_signalHost)] && port == _signalPort && _customCAPath.length)
+    return _customCAPath;
+  if (!host.length) return @"";
+  NSString *path = TrustedCertPath(host, port);
+  return [NSFileManager.defaultManager fileExistsAtPath:path] ? path : @"";
+}
+- (BOOL)configureSignalHost:(NSString *)host port:(NSInteger)port caPath:(NSString *)caPath {
+  if ((host.length && !ValidCertificateEndpoint(host, port)) || [caPath containsString:@"\0"]) return NO;
+  NSString *path = caPath.length ? caPath : host.length ? TrustedCertPath(host, port) : @"";
+  if (!caPath.length && ![NSFileManager.defaultManager fileExistsAtPath:path]) path = @"";
+  NSString *fingerprint = TrustedFingerprint(path);
+  if (!fingerprint) return NO;
+  [self endSession:YES];
+  [_bridge stopNetworking];
+  _signalHost = host;
+  _signalPort = host.length ? port : 9092;
+  _customCAPath = caPath;
+  _trustedCertFingerprint = fingerprint;
+  _deviceID = @"";
+  _signalStatus = host.length ? @"connecting" : @"closed";
+  if (host.length) [NSUserDefaults.standardUserDefaults setObject:@{@"host": host, @"port": @(port), @"caCertPath": caPath}
+      forKey:@"crossdesk.mobile.custom-signal-server"];
+  else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"crossdesk.mobile.custom-signal-server"];
+  [_bridge configureWithSignalHost:host signalPort:host.length ? port : 0 customCAPath:path];
+  [self emitSignal];
+  return YES;
 }
 - (void)start {
   if (_bridge) { [self emitSignal]; return; }
@@ -140,11 +240,14 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   NSInteger port = [Number(saved, @"port") integerValue];
   if (!_signalHost.length || port < 1 || port > 65535) { _signalHost = @""; port = 9092; }
   _signalPort = port;
+  _customCAPath = Text(saved, @"caCertPath");
+  NSString *caPath = [self certificatePathForHost:_signalHost port:_signalPort];
+  _trustedCertFingerprint = TrustedFingerprint(caPath) ?: @"";
   _deviceID = @"";
   _signalStatus = _signalHost.length ? @"connecting" : @"closed";
   _bridge = [CrossDeskRTCBridge new];
   _bridge.delegate = self;
-  [_bridge configureWithSignalHost:_signalHost signalPort:_signalHost.length ? _signalPort : 0];
+  [_bridge configureWithSignalHost:_signalHost signalPort:_signalHost.length ? _signalPort : 0 customCAPath:caPath];
   [self emitSignal];
 }
 - (void)releaseInput { [_bridge releaseInput]; }
@@ -197,22 +300,58 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   NSDictionary *args = [call.arguments isKindOfClass:NSDictionary.class] ? call.arguments : @{};
   if ([call.method isEqualToString:@"mobileStart"]) {
     [self start];
-    result(@{@"host": _signalHost, @"port": @(_signalPort)});
+    result(@{@"host": _signalHost, @"port": @(_signalPort), @"trustedCertFingerprint": _trustedCertFingerprint ?: @""});
   } else if ([call.method isEqualToString:@"mobileConfigure"]) {
     [self start];
     NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSInteger port = [Number(args, @"port") integerValue];
-    if (host.length && (port < 1 || port > 65535 || [host lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= 256 || [host containsString:@"\0"])) { result(@NO); return; }
-    [self endSession:YES];
-    _signalHost = host;
-    _signalPort = host.length ? port : 9092;
-    _deviceID = @"";
-    _signalStatus = host.length ? @"connecting" : @"closed";
-    if (host.length) [NSUserDefaults.standardUserDefaults setObject:@{@"host": host, @"port": @(port)} forKey:@"crossdesk.mobile.custom-signal-server"];
-    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"crossdesk.mobile.custom-signal-server"];
-    [_bridge configureWithSignalHost:host signalPort:host.length ? port : 0];
-    [self emitSignal];
-    result(@YES);
+    result(@([self configureSignalHost:host port:port caPath:Text(args, @"caCertPath")]));
+  } else if ([call.method isEqualToString:@"mobileInspectServerCert"]) {
+    [self start];
+    NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger port = [Number(args, @"port") integerValue];
+    if (!ValidCertificateEndpoint(host, port)) { result(Failure(@"arguments", @"Invalid certificate endpoint")); return; }
+    NSString *path = Text(args, @"caCertPath");
+    if (!path.length) path = [self certificatePathForHost:host port:port];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSString *inspection = [CrossDeskRTCBridge inspectServerCertificateForHost:host port:port customCAPath:path];
+      dispatch_async(dispatch_get_main_queue(), ^{ result(inspection); });
+    });
+  } else if ([call.method isEqualToString:@"mobileTrustServerCert"]) {
+    [self start];
+    NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger port = [Number(args, @"port") integerValue];
+    if (!ValidCertificateEndpoint(host, port)) { result(Failure(@"arguments", @"Invalid certificate endpoint")); return; }
+    NSError *error = nil;
+    NSString *fingerprint = SaveTrustedCertificate(host, port, Text(args, @"sha256_fingerprint"), Text(args, @"pem"), &error);
+    if (!fingerprint || ![self configureSignalHost:host port:port caPath:@""]) {
+      result(Failure(@"certificate_trust", error.localizedDescription ?: @"Could not configure trusted certificate")); return;
+    }
+    result(@{@"ok": @YES, @"trustedCertFingerprint": fingerprint});
+  } else if ([call.method isEqualToString:@"mobileClearTrustedServerCert"]) {
+    [self start];
+    if (_signalHost.length) {
+      NSString *path = TrustedCertPath(_signalHost, _signalPort);
+      NSError *error = nil;
+      if ([NSFileManager.defaultManager fileExistsAtPath:path] && ![NSFileManager.defaultManager removeItemAtPath:path error:&error]) {
+        result(Failure(@"certificate_trust", error.localizedDescription)); return;
+      }
+    }
+    result(@([self configureSignalHost:_signalHost port:_signalPort caPath:@""]));
+  } else if ([call.method isEqualToString:@"mobileSignAccountBind"]) {
+    NSNumber *timestamp = Number(args, @"timestamp");
+    if (![args[@"username"] isKindOfClass:NSString.class] || ![args[@"deviceId"] isKindOfClass:NSString.class] ||
+        !timestamp || CFGetTypeID((__bridge CFTypeRef)timestamp) == CFBooleanGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)timestamp)) {
+      result(@{@"ok": @NO, @"error": @"invalid_arguments"}); return;
+    }
+    NSString *username = [Text(args, @"username") copy];
+    NSString *deviceID = [Text(args, @"deviceId") copy];
+    int64_t timestampValue = timestamp.longLongValue;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSDictionary *proof = [CrossDeskRTCBridge signAccountBindForUsername:username deviceID:deviceID timestamp:timestampValue];
+      dispatch_async(dispatch_get_main_queue(), ^{ result(proof); });
+    });
   } else if ([call.method isEqualToString:@"mobileConnect"]) {
     [self start];
     NSNumber *attempt = Number(args, @"attempt");
@@ -352,6 +491,7 @@ static NSString *Text(NSDictionary *args, NSString *key) {
     case CrossDeskSignalStateConnecting: _signalStatus = @"connecting"; break;
     case CrossDeskSignalStateConnected: _signalStatus = @"connected"; break;
     case CrossDeskSignalStateReconnecting: _signalStatus = @"reconnecting"; break;
+    case CrossDeskSignalStateTLSCertificateError: _signalStatus = @"tls_cert_error"; break;
     case CrossDeskSignalStateClosed: case CrossDeskSignalStateServerClosed: _signalStatus = @"closed"; break;
     default: _signalStatus = @"failed"; break;
   }

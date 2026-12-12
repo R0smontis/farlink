@@ -70,6 +70,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         (value) => (
           section: value.section,
           signalConnected: value.snapshot.local.signalConnected,
+          signalTlsError: value.snapshot.local.signalTlsError,
           requiresGuide: value.snapshot.permissions.requiresGuide,
           accountSignedIn: value.snapshot.account.signedIn,
           appLockEnabled: value.appLock?.enabled == true,
@@ -106,7 +107,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           icon: LucideIcons.layers,
           dotColor: state.signalConnected
               ? (state.requiresGuide ? tokens.warning : null)
-              : tokens.danger,
+              : (state.signalTlsError ? tokens.warning : tokens.danger),
           onTap: _statusPopoverCtrl.toggle,
         ),
       ),

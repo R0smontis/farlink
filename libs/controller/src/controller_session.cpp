@@ -90,6 +90,7 @@ MiniRtcParams ControllerSession::Parameters() {
   std::snprintf(p.log_path, sizeof(p.log_path), "%s",
                 options_.log_directory.c_str());
   p.signal_server_port = options_.port;
+  p.signal_server_ca_cert_path = options_.ca_cert_path.empty() ? nullptr : options_.ca_cert_path.c_str();
   p.hardware_acceleration = options_.hardware_acceleration;
   p.native_video_output = true;
   p.av1_encoding = false;

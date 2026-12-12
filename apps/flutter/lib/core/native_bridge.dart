@@ -84,12 +84,87 @@ class FarlinkNativeBridge {
       await _channel.invokeMapMethod<String, dynamic>('mobileStart') ??
       const {};
 
-  static Future<bool> configureMobile(String host, int port) async =>
+  static Future<bool> configureMobile(
+    String host,
+    int port, {
+    String caCertPath = '',
+  }) async =>
       await _channel.invokeMethod<bool>('mobileConfigure', {
         'host': host,
         'port': port,
+        if (caCertPath.isNotEmpty) 'caCertPath': caCertPath,
       }) ==
       true;
+
+  static Future<String?> inspectMobileServerCert(
+    String host,
+    int port,
+  ) async {
+    try {
+      return await _channel.invokeMethod<String>('mobileInspectServerCert', {
+        'host': host,
+        'port': port,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<Map<String, dynamic>?> trustMobileServerCert({
+    required String host,
+    required int port,
+    required String sha256Fingerprint,
+    required String pem,
+  }) async {
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(
+        'mobileTrustServerCert',
+        {
+          'host': host,
+          'port': port,
+          'sha256_fingerprint': sha256Fingerprint,
+          'pem': pem,
+        },
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      return {'ok': false, 'error': e.message ?? e.code};
+    }
+  }
+
+  static Future<bool> clearMobileTrustedServerCert() async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'mobileClearTrustedServerCert',
+          ) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<Map<String, dynamic>?> signMobileAccountBind({
+    required String username,
+    required String deviceId,
+    required int timestamp,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'mobileSignAccountBind',
+        {'username': username, 'deviceId': deviceId, 'timestamp': timestamp},
+      );
+      return raw?.map((k, v) => MapEntry(k.toString(), v));
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      return {'ok': false, 'error': e.message ?? e.code};
+    }
+  }
 
   static Future<int> connectMobile({
     required int attempt,

@@ -12,10 +12,15 @@
 #include <minirtc.h>
 #include <nlohmann/json.hpp>
 
-#ifdef __APPLE__
-#include <curl/curl.h>
-#else
 #include <httplib.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+#if defined(__linux__)
+#include <cerrno>
+#include <csignal>
+#include <pthread.h>
 #endif
 
 namespace crossdesk {
@@ -27,6 +32,7 @@ struct RawHttpResponse {
   int status = 0;
   std::string body;
   std::string transport_error;
+  bool is_tls_error = false;
 };
 
 bool ApiAuthority(const AccountEndpoint& endpoint, MiniRtcSignalServerAddress& address) {
@@ -52,15 +58,43 @@ std::string UrlEncodeSegment(std::string_view seg) {
   return out;
 }
 
-#ifdef __APPLE__
-size_t CurlWriteBody(char* data, size_t size, size_t count, void* ctx) {
-  auto* body = static_cast<std::string*>(ctx);
-  if (size != 0 && count > (kMaxApiResponseBytes - body->size()) / size) {
-    return 0;
+#if defined(__linux__)
+// OpenSSL's socket BIO cannot request MSG_NOSIGNAL. Block SIGPIPE only on this
+// worker thread, consume a newly generated one, then restore the caller's mask.
+class ScopedSigpipeBlock {
+ public:
+  ScopedSigpipeBlock() {
+    sigemptyset(&blocked_);
+    sigaddset(&blocked_, SIGPIPE);
+    active_ = pthread_sigmask(SIG_BLOCK, &blocked_, &previous_) == 0 &&
+              sigismember(&previous_, SIGPIPE) == 0;
+    sigset_t pending;
+    pending_ = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
   }
-  const size_t bytes = size * count;
-  body->append(data, bytes);
-  return bytes;
+  ~ScopedSigpipeBlock() {
+    if (!active_) return;
+    if (!pending_) {
+      const timespec no_wait{};
+      while (sigtimedwait(&blocked_, nullptr, &no_wait) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
+  }
+ private:
+  sigset_t blocked_{};
+  sigset_t previous_{};
+  bool active_ = false;
+  bool pending_ = false;
+};
+#endif
+
+int RecordCertificateVerification(int verified, X509_STORE_CTX* store) {
+  if (!verified) {
+    auto* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(
+        store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+    auto* error = static_cast<long*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+    if (*error == X509_V_OK) *error = X509_STORE_CTX_get_error(store);
+  }
+  return verified;
 }
 
 RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
@@ -74,119 +108,102 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
     resp.transport_error = "invalid_endpoint";
     return resp;
   }
-  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
-                                                           curl_easy_cleanup);
-  if (!curl) {
-    resp.transport_error = "curl_init_failed";
-    return resp;
-  }
-
-  // Account routes use /api/v1 on the configured HTTPS origin. A WebSocket
-  // target must never turn the configured port into part of the request path.
-  const std::string url = std::string("https://") + address.host + ":" + std::to_string(address.port) + path;
-
-  curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Accept: application/json");
-  if (!json_body.empty()) {
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-  }
-  if (!bearer_token.empty()) {
-    const std::string auth = "Authorization: Bearer " + bearer_token;
-    headers = curl_slist_append(headers, auth.c_str());
-  }
-  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers_guard(
-      headers, curl_slist_free_all);
-
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
-  curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, method.c_str());
-  curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT,
-                   static_cast<long>(std::max(1, endpoint.timeout_seconds)));
-  curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT,
-                   static_cast<long>(std::max(1, endpoint.timeout_seconds)));
-  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, CurlWriteBody);
-  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &resp.body);
-  curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
-  if (!endpoint.ca_cert_path.empty()) {
-    curl_easy_setopt(curl.get(), CURLOPT_CAINFO, endpoint.ca_cert_path.c_str());
-  }
-  if (!json_body.empty()) {
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, json_body.data());
-    curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE,
-                     static_cast<long>(json_body.size()));
-  }
-
-  const CURLcode rc = curl_easy_perform(curl.get());
-  if (rc != CURLE_OK) {
-    resp.transport_error = curl_easy_strerror(rc);
-    return resp;
-  }
-  long code = 0;
-  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &code);
-  resp.status = static_cast<int>(code);
-  return resp;
-}
-#else
-RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
-                                   const std::string& method,
-                                   const std::string& path,
-                                   const std::string& bearer_token,
-                                   const std::string& json_body) {
-  RawHttpResponse resp;
-  MiniRtcSignalServerAddress address{};
-  if (!ApiAuthority(endpoint, address)) {
-    resp.transport_error = "invalid_endpoint";
-    return resp;
-  }
-  httplib::Headers headers = {{"Accept", "application/json"}};
-  if (!bearer_token.empty()) {
-    headers.emplace("Authorization", "Bearer " + bearer_token);
-  }
-
-  auto dispatch = [&](auto& client) {
-    const int timeout_s = (std::max)(1, endpoint.timeout_seconds);
-    client.set_connection_timeout(timeout_s, 0);
-    client.set_read_timeout(timeout_s, 0);
-    client.set_write_timeout(timeout_s, 0);
-    httplib::Result r;
-    if (method == "GET") {
-      r = client.Get(path, headers);
-    } else if (method == "POST") {
-      r = client.Post(path, headers, json_body, "application/json");
-    } else if (method == "PUT") {
-      r = client.Put(path, headers, json_body, "application/json");
-    } else if (method == "DELETE") {
-      r = client.Delete(path, headers, json_body, "application/json");
-    } else {
-      resp.transport_error = "unsupported_method";
-      return;
-    }
-    if (!r) {
-      resp.transport_error = httplib::to_string(r.error());
-      return;
-    }
-    resp.status = r->status;
-    resp.body = std::move(r->body);
-  };
-
   std::string host = address.host;
   if (host.front() == '[') host = host.substr(1, host.size() - 2);
+  long verify_error = X509_V_OK;
+#if defined(__linux__)
+  ScopedSigpipeBlock sigpipe_block;
+#endif
   httplib::SSLClient client(host, address.port);
-  client.enable_server_certificate_verification(true);
-  if (!endpoint.ca_cert_path.empty()) client.set_ca_cert_path(endpoint.ca_cert_path);
-  dispatch(client);
+#ifdef SO_NOSIGPIPE
+  client.set_socket_options([](socket_t socket) {
+    const int enabled = 1;
+    setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+  });
+#endif
+  auto* ctx = client.ssl_context();
+  if (!ctx || MiniRtcConfigureTlsContext(ctx, endpoint.ca_cert_path.c_str()) != 0) {
+    resp.is_tls_error = true;
+    const auto error = ERR_get_error();
+    resp.transport_error = error ? ERR_error_string(error, nullptr)
+                                 : "TLS trust store configuration failed";
+    return resp;
+  }
+
+  // httplib 0.26 otherwise replaces SSL_VERIFY_PEER with SSL_VERIFY_NONE and
+  // performs its own post-handshake checks. Keep verification in OpenSSL so
+  // every platform uses exactly MiniRTC's system + custom trust policy.
+  client.enable_server_certificate_verification(false);
+  SSL_CTX_set_app_data(ctx, &verify_error);
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, RecordCertificateVerification);
+  auto* param = SSL_CTX_get0_param(ctx);
+  X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+                                           X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+  unsigned char ip_bytes[16];
+  const bool is_ip = inet_pton(AF_INET, host.c_str(), ip_bytes) == 1 ||
+                     inet_pton(AF_INET6, host.c_str(), ip_bytes) == 1;
+  const bool name_configured = is_ip
+      ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) == 1
+      : X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size()) == 1;
+  if (!name_configured) {
+    resp.transport_error = "invalid_endpoint";
+    return resp;
+  }
+  // SSLClient sets DNS-only SNI before SSL_connect. The context's hostname/IP
+  // verification parameters are inherited by the individual SSL connection.
+  const int timeout = (std::max)(1, endpoint.timeout_seconds);
+  client.set_connection_timeout(timeout);
+  client.set_read_timeout(timeout);
+  client.set_write_timeout(timeout);
+  client.set_max_timeout(std::chrono::seconds(timeout));
+  client.set_follow_location(false);  // Never forward bearer tokens elsewhere.
+  client.set_keep_alive(false);
+
+  httplib::Request request;
+  request.method = method;
+  request.path = path;
+  request.body = json_body;
+  request.set_header("Accept", "application/json");
+  request.set_header("Content-Type", "application/json");
+  if (!bearer_token.empty()) request.set_header("Authorization", "Bearer " + bearer_token);
+  request.start_time_ = std::chrono::steady_clock::now();
+  bool too_large = false;
+  request.response_handler = [&](const httplib::Response& response) {
+    too_large = response.get_header_value_u64("Content-Length") > kMaxApiResponseBytes;
+    return !too_large;
+  };
+  // Stream instead of allowing httplib to buffer an unbounded response. This
+  // applies to both Content-Length and decoded chunked/compressed bodies.
+  request.content_receiver = [&](const char* data, size_t size, size_t, size_t) {
+    if (size > kMaxApiResponseBytes - resp.body.size()) {
+      too_large = true;
+      return false;
+    }
+    resp.body.append(data, size);
+    return true;
+  };
+  httplib::Response response;
+  httplib::Error error = httplib::Error::Success;
+  if (!client.send(request, response, error)) {
+    if (verify_error == X509_V_OK) verify_error = client.get_openssl_verify_result();
+    resp.is_tls_error = verify_error != X509_V_OK;
+    resp.transport_error = resp.is_tls_error
+        ? X509_verify_cert_error_string(verify_error)
+        : too_large ? "response_too_large" : httplib::to_string(error);
+    resp.body.clear();
+    return resp;
+  }
+  resp.status = response.status;
   return resp;
 }
-#endif
 
 AccountApiError ParseApiResponse(const RawHttpResponse& raw,
                                  nlohmann::json* parsed_out) {
   AccountApiError err;
   err.http_status = raw.status;
   if (!raw.transport_error.empty()) {
-    err.code = "network_error";
+    err.code = raw.is_tls_error ? "tls_cert_error" : "network_error";
+    err.is_tls_error = raw.is_tls_error;
     err.message = raw.transport_error;
     return err;
   }

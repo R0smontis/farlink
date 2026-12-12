@@ -264,10 +264,13 @@ struct Mobile {
       Row({ space: 12 }) {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 6 }) {
-            Row() {}.width(6).height(6).borderRadius(3).backgroundColor(this.state.signal === 1 ? MobileTheme.green : MobileTheme.secondary)
-            Text(this.state.signalText).fontSize(12).fontWeight(600).fontColor(this.state.signal === 1 ? MobileTheme.green : MobileTheme.secondary)
+            Row() {}.width(6).height(6).borderRadius(3).backgroundColor(this.state.signal === 1 ? MobileTheme.green : (this.state.signalTlsError ? MobileTheme.red : MobileTheme.secondary))
+            Text(this.state.signalText).fontSize(12).fontWeight(600).fontColor(this.state.signal === 1 ? MobileTheme.green : (this.state.signalTlsError ? MobileTheme.red : MobileTheme.secondary))
           }
-        }.padding({ left: 11, right: 11 }).height(34).backgroundColor(Color.White).borderRadius(17).onClick(() => this.controller?.reconnect())
+        }.padding({ left: 11, right: 11 }).height(34).backgroundColor(Color.White).borderRadius(17).onClick(() => {
+          if (this.state.signalTlsError) this.controller?.inspectServerCert();
+          else this.controller?.reconnect();
+        })
         Blank()
         MobileIconButton({ icon: 'settings', label: tr("设置"), action: () => this.navigate('settings') })
       }.padding({ left: 20, right: 20 }).height(56).width('100%').constraintSize({ maxWidth: 1200 })
@@ -338,6 +341,7 @@ struct Mobile {
                 .backgroundColor(MobileTheme.background).onChange((v: string) => this.editingServer = v)
               TextInput({ text: this.editingPort, placeholder: tr("服务器端口") }).fontSize(17).height(48).borderRadius(12)
                 .backgroundColor(MobileTheme.background).type(InputType.Number).onChange((v: string) => this.editingPort = v)
+              this.Action('查看目标服务器证书', () => { this.controller?.inspectServerCert(this.editingServer, this.editingPort); })
               this.Action(tr("完成"), () => { this.saveServer(); })
             }.padding({ left: 12, right: 12, bottom: 12 }).width('100%')
           }
@@ -608,6 +612,37 @@ struct Mobile {
           }.width('100%').padding(0).backgroundColor(index === this.state.selectedDisplay ? '#EDF4FC' : MobileTheme.background).borderRadius(12)
             .onClick(() => this.controller?.selectDisplay(index))
         })
+      }.padding(20).width('100%')
+    } else if (this.state.modal === 'serverCert') {
+      Column({ space: 10 }) {
+        this.SheetHeader('目标服务器证书', this.state.certInfo ? `${this.state.certInfo.host}:${this.state.certInfo.port}` : '')
+        if (this.state.certInspecting) {
+          Text('正在连接目标服务器获取证书…').fontSize(14).fontColor(MobileTheme.secondary).width('100%')
+        } else if (this.state.certInfo) {
+          Text(this.state.certInfo.trusted
+            ? (this.state.certInfo.trustedByCustomCa ? '已受本机自定义信任' : '已受系统根证书信任')
+            : (this.state.certInfo.canTrust ? '证书未受系统信任，核对指纹后可手动信任' : '证书校验不通过，无法信任'))
+            .fontSize(13).fontColor(this.state.certInfo.trusted ? MobileTheme.green : MobileTheme.red).width('100%')
+          if (this.state.certInfo.ok) {
+            Text(`主题：${this.state.certInfo.subject}`).fontSize(13).fontColor(MobileTheme.ink).width('100%')
+            Text(`签发者：${this.state.certInfo.issuer}`).fontSize(13).fontColor(MobileTheme.ink).width('100%')
+            Text(`有效期：${this.state.certInfo.validity}`).fontSize(13).fontColor(MobileTheme.ink).width('100%')
+            if (this.state.certInfo.sans) {
+              Text(`适用地址：${this.state.certInfo.sans}`).fontSize(13).fontColor(MobileTheme.ink).width('100%')
+            }
+            Text(`SHA-256 指纹：\n${this.state.certInfo.sha256Fingerprint}`)
+              .fontSize(12).fontFamily('monospace').fontColor(MobileTheme.ink).width('100%').copyOption(CopyOptions.LocalDevice)
+          }
+        }
+        if (this.state.certError) {
+          Text(this.state.certError).fontSize(13).fontColor(MobileTheme.red).width('100%')
+        }
+        if (this.state.certInfo && this.state.certInfo.ok && !this.state.certInfo.trusted && this.state.certInfo.canTrust) {
+          MobilePrimaryButton({ label: '信任此证书并连接', action: () => { this.controller?.trustInspectedCert(); } })
+        }
+        if (this.state.certInfo && this.state.certInfo.trustedByCustomCa) {
+          this.Action('撤销对此证书的信任', () => { this.controller?.clearTrustedCert(); }, true)
+        }
       }.padding(20).width('100%')
     } else if (this.state.modal === 'recentActions') {
       Text(this.recentTitle())

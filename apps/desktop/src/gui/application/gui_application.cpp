@@ -1342,6 +1342,19 @@ struct GuiApplication::SlintUi {
       std::make_shared<slint::VectorModel<ui::GalleryNetworkDevice>>();
   gallery::WindowState connection_window, gallery_window;
   gallery::FullscreenTransition gallery_transition;
+  struct ServerCertInspectState {
+    std::mutex mu;
+    bool in_flight = false;
+    bool has_result = false;
+    uint64_t request_id = 0;
+    std::string result_json;
+    std::string host;
+    int port = 9099;
+    std::string sha256;
+    std::string trust_pem;
+  };
+  std::shared_ptr<ServerCertInspectState> server_cert_inspect =
+      std::make_shared<ServerCertInspectState>();
   int restore_ticks[2] = {};
 #if !defined(_WIN32)
   float loaded_window_scale[2] = {};
@@ -3490,6 +3503,7 @@ void GuiApplication::Tick() {
     ApplySettingsFromConfig(false);
   }
   PollDiagnosticExport();
+  PollServerCertInspect();
 #ifdef _WIN32
   TickLocalHost();
 #endif
@@ -6764,6 +6778,204 @@ void GuiApplication::BindAccountCallbacks(bool gallery_window) {
     StartAccountSetHostAutoTrust(enabled);
   });
   main->on_account_dismiss_notice([this] { DismissAccountNotification(); });
+  main->on_inspect_server_cert([this](slint::SharedString host, slint::SharedString port_text) {
+    std::string h(host);
+    int port = 0;
+    try {
+      const std::string p(port_text);
+      if (!p.empty()) port = std::stoi(p);
+    } catch (...) {
+      port = 0;
+    }
+    StartServerCertInspect(h, port);
+  });
+  main->on_trust_server_cert([this] {
+    if (!ui_) return;
+    std::string host, sha256, pem;
+    int port = 0;
+    {
+      std::lock_guard<std::mutex> lock(ui_->server_cert_inspect->mu);
+      host = ui_->server_cert_inspect->host;
+      port = ui_->server_cert_inspect->port;
+      sha256 = ui_->server_cert_inspect->sha256;
+      pem = ui_->server_cert_inspect->trust_pem;
+    }
+    const auto res = TrustServerCertificate(host, port, sha256, pem);
+    for (auto& window : {ui_->main, ui_->wall}) {
+      if (res.ok) {
+        window->set_server_cert_error("");
+        window->set_server_cert_dialog_open(false);
+        window->set_server_host(UiText(host));
+        window->set_server_port(UiText(std::to_string(port)));
+        window->set_self_hosted_enabled(true);
+      } else {
+        window->set_server_cert_error(UiText(res.error.empty() ? "保存受信任证书失败" : res.error));
+      }
+    }
+  });
+  main->on_clear_trusted_server_cert([this] {
+    if (!ui_) return;
+    ClearTrustedServerCertificate();
+    const auto ep = CurrentAccountEndpoint();
+    StartServerCertInspect(ep.host, ep.port);
+  });
+}
+
+void GuiApplication::StartServerCertInspect(const std::string& host, int port) {
+  if (!ui_) return;
+  std::string target_host = host;
+  int target_port = port;
+  if (target_host.empty()) {
+    const auto ep = CurrentAccountEndpoint();
+    target_host = ep.host;
+    if (target_port <= 0) target_port = ep.port;
+  }
+  if (target_port <= 0) target_port = 9099;
+  // Copy active CA path on the UI thread so the worker never touches `this` or `ui_`.
+  std::string active_ca;
+  const auto active_ep = CurrentAccountEndpoint();
+  if (active_ep.host == target_host && active_ep.port == target_port) {
+    active_ca = active_ep.ca_cert_path;
+  }
+  auto inspect_state = ui_->server_cert_inspect;
+  uint64_t req_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(inspect_state->mu);
+    inspect_state->in_flight = true;
+    inspect_state->has_result = false;
+    req_id = ++inspect_state->request_id;
+    inspect_state->host = target_host;
+    inspect_state->port = target_port;
+    inspect_state->sha256.clear();
+    inspect_state->trust_pem.clear();
+  }
+  for (auto& window : {ui_->main, ui_->wall}) {
+    window->set_server_cert_loading(true);
+    window->set_server_cert_ok(false);
+    window->set_server_cert_error("");
+    window->set_server_cert_endpoint(UiText(target_host + ":" + std::to_string(target_port)));
+    window->set_server_cert_status_title("正在连接目标服务器获取证书…");
+    window->set_server_cert_status_detail("");
+    window->set_server_cert_can_trust(false);
+    window->set_server_cert_trusted(false);
+    window->set_server_cert_trusted_by_system(false);
+    window->set_server_cert_trusted_by_custom_ca(false);
+    window->set_server_cert_managed(IsTrustedServerCertManaged());
+    window->set_server_cert_subject("");
+    window->set_server_cert_issuer("");
+    window->set_server_cert_fingerprint("");
+    window->set_server_cert_validity("");
+    window->set_server_cert_san("");
+  }
+  std::thread([inspect_state, req_id, target_host, target_port, active_ca]() {
+    std::string raw;
+    if (char* out = MiniRtcInspectServerCertificate(
+            target_host.c_str(), target_port,
+            active_ca.empty() ? nullptr : active_ca.c_str(), 6000)) {
+      raw = out;
+      MiniRtcFreeString(out);
+    }
+    std::lock_guard<std::mutex> lock(inspect_state->mu);
+    if (inspect_state->request_id != req_id) return;
+    inspect_state->result_json = std::move(raw);
+    inspect_state->has_result = true;
+    inspect_state->in_flight = false;
+  }).detach();
+}
+
+void GuiApplication::PollServerCertInspect() {
+  if (!ui_) return;
+  std::string raw;
+  {
+    std::lock_guard<std::mutex> lock(ui_->server_cert_inspect->mu);
+    if (!ui_->server_cert_inspect->has_result) return;
+    raw = std::move(ui_->server_cert_inspect->result_json);
+    ui_->server_cert_inspect->has_result = false;
+  }
+  ApplyServerCertInspectJson(raw);
+}
+
+void GuiApplication::ApplyServerCertInspectJson(const std::string& raw_json) {
+  if (!ui_) return;
+  try {
+    const auto j = nlohmann::json::parse(raw_json);
+    const bool ok = j.value("ok", false);
+    const std::string host = j.value("host", "");
+    const int port = j.value("port", 9099);
+    const bool trusted = j.value("trusted", false);
+    const bool trusted_by_system = j.value("trusted_by_system", false);
+    const bool trusted_by_custom = j.value("trusted_by_custom_ca", false);
+    const bool can_trust = j.value("can_trust", false);
+    const std::string verify_code = j.value("verify_error_code", "");
+    const std::string verify_err = j.value("verify_error", "");
+    const std::string subject_cn = j.value("subject_cn", "");
+    const std::string subject = j.value("subject", "");
+    const std::string issuer_cn = j.value("issuer_cn", "");
+    const std::string issuer = j.value("issuer", "");
+    const std::string sha256 = j.value("sha256_fingerprint", "");
+    const std::string not_before = j.value("not_before", "");
+    const std::string not_after = j.value("not_after", "");
+    const std::string pem = j.value("trust_pem", "");
+    std::string sans;
+    auto append_san = [&](const char* key) {
+      if (!j.contains(key) || !j[key].is_array()) return;
+      for (const auto& item : j[key]) {
+        if (!item.is_string()) continue;
+        if (!sans.empty()) sans += ", ";
+        sans += item.get<std::string>();
+      }
+    };
+    append_san("san_dns");
+    append_san("san_ips");
+    {
+      std::lock_guard<std::mutex> lock(ui_->server_cert_inspect->mu);
+      if (!host.empty()) ui_->server_cert_inspect->host = host;
+      if (port > 0) ui_->server_cert_inspect->port = port;
+      ui_->server_cert_inspect->sha256 = sha256;
+      ui_->server_cert_inspect->trust_pem = pem;
+    }
+    std::string status = trusted
+        ? (trusted_by_custom ? "已受本机自定义信任" : "已受系统根证书信任")
+        : (verify_code == "self_signed"
+               ? "自签名证书（未受系统信任）"
+               : verify_code == "untrusted_ca"
+                     ? "私有/未知签发机构证书（未受系统信任）"
+                     : verify_code == "hostname_mismatch"
+                           ? "证书地址不匹配，无法信任"
+                           : verify_code == "expired"
+                                 ? "证书已过期"
+                                 : verify_code == "not_yet_valid"
+                                       ? "证书尚未生效"
+                                       : "证书未受信任");
+    const std::string detail = trusted
+        ? (trusted_by_custom ? "本机已保存该目标服务器的受信任证书，信令与账号登录均使用此信任配置。"
+                             : "该证书已由操作系统默认根证书信任。")
+        : (can_trust ? "请与服务器管理员核对下方 SHA-256 指纹，确认无误后再决定是否信任。"
+                     : (verify_err.empty() ? "当前证书存在严重校验问题，无法直接信任。" : verify_err));
+    for (auto& window : {ui_->main, ui_->wall}) {
+      window->set_server_cert_loading(false);
+      window->set_server_cert_ok(ok);
+      window->set_server_cert_endpoint(UiText(host.empty() ? "" : (host + ":" + std::to_string(port))));
+      window->set_server_cert_trusted(trusted);
+      window->set_server_cert_trusted_by_system(trusted_by_system);
+      window->set_server_cert_trusted_by_custom_ca(trusted_by_custom);
+      window->set_server_cert_managed(IsTrustedServerCertManaged());
+      window->set_server_cert_can_trust(can_trust);
+      window->set_server_cert_status_title(UiText(status));
+      window->set_server_cert_status_detail(UiText(detail));
+      window->set_server_cert_subject(UiText(subject_cn.empty() ? subject : (subject_cn + (subject.empty() ? "" : " (" + subject + ")"))));
+      window->set_server_cert_issuer(UiText(issuer_cn.empty() ? issuer : (issuer_cn + (issuer.empty() ? "" : " (" + issuer + ")"))));
+      window->set_server_cert_fingerprint(UiText(sha256));
+      window->set_server_cert_validity(UiText((not_before.empty() && not_after.empty()) ? "" : (not_before + " ~ " + not_after)));
+      window->set_server_cert_san(UiText(sans));
+      window->set_server_cert_error(UiText(ok ? "" : (verify_err.empty() ? "无法获取目标服务器证书" : verify_err)));
+    }
+  } catch (const std::exception& e) {
+    for (auto& window : {ui_->main, ui_->wall}) {
+      window->set_server_cert_loading(false);
+      window->set_server_cert_error(UiText(std::string("解析证书信息失败: ") + e.what()));
+    }
+  }
 }
 
 void GuiApplication::SyncAccountState() {
@@ -6772,6 +6984,11 @@ void GuiApplication::SyncAccountState() {
   const bool busy = IsAccountBusy();
   const std::string username = AccountUsername();
   const std::string error = AccountError();
+  const bool tls_error = AccountTlsError();
+  const auto account_ep = CurrentAccountEndpoint();
+  const std::string endpoint_text = account_ep.host.empty()
+      ? ""
+      : (account_ep.host + ":" + std::to_string(account_ep.port));
   const bool totp_required = AccountTotpRequired();
   const bool auto_trust = CanConfigureSameAccountControl() && config_center_->IsAccountAutoTrustEnabled();
   const auto devices = AccountSyncedDevices();
@@ -6785,7 +7002,8 @@ void GuiApplication::SyncAccountState() {
   rows.reserve(devices.size());
   std::string sig = std::string(signed_in ? "1" : "0") + (busy ? "1" : "0") +
                     (totp_required ? "1" : "0") + (auto_trust ? "1" : "0") +
-                    "|" + username + "|" + error + "|" +
+                    (tls_error ? "1" : "0") + "|" + endpoint_text + "|" +
+                    username + "|" + error + "|" +
                     (notice ? (notice->device_id + ":" + notice->device_name) : "");
   for (const auto& dev : devices) {
     const bool is_local = !local_pub.empty() && dev.public_key == local_pub;
@@ -6817,6 +7035,8 @@ void GuiApplication::SyncAccountState() {
     window->set_account_busy(busy);
     window->set_account_username(UiText(username));
     window->set_account_error(UiText(error));
+    window->set_account_tls_error(tls_error);
+    window->set_account_server_endpoint(UiText(endpoint_text));
     window->set_account_totp_required(totp_required);
     window->set_account_auto_trust_enabled(auto_trust);
     window->set_account_devices(ui_->account_device_model);

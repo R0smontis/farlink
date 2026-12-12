@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/server_certificate_dialog.dart';
 
 /// ⑩ 状态即入口 (Control.StateDetailView in 05-界面结构.md):
 /// Consolidates connection health, LAN listener, permissions, local ID/password,
@@ -95,28 +96,61 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
             label: '信令服务',
             value: local.signalConnected
                 ? (local.selfHosted ? '已连接 (自建)' : '已连接')
+                : local.signalTlsError
+                ? '证书未受信任'
                 : (unconfiguredSignal ? '未配置' : '未连接'),
-            valueColor: local.signalConnected ? tokens.onlineGreen : tokens.danger,
+            valueColor: local.signalConnected
+                ? tokens.onlineGreen
+                : local.signalTlsError
+                ? tokens.warning
+                : tokens.danger,
             trailing: !local.signalConnected
                 ? ShadButton.outline(
                     size: ShadButtonSize.sm,
                     height: 24,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
-                    onPressed: unconfiguredSignal &&
-                            widget.onOpenNetworkSettings != null
+                    onPressed: local.signalTlsError
                         ? () {
+                            final navContext = Navigator.of(
+                              context,
+                              rootNavigator: true,
+                            ).context;
                             widget.onClose();
-                            widget.onOpenNetworkSettings!();
+                            showServerCertificateDialog(navContext);
                           }
-                        : ctrl.reconnectSignal,
+                        : (unconfiguredSignal &&
+                              widget.onOpenNetworkSettings != null
+                          ? () {
+                              widget.onClose();
+                              widget.onOpenNetworkSettings!();
+                            }
+                          : ctrl.reconnectSignal),
                     child: Text(
-                      unconfiguredSignal && widget.onOpenNetworkSettings != null
-                          ? '配置'
-                          : '重连',
+                      local.signalTlsError
+                          ? '查看证书'
+                          : (unconfiguredSignal &&
+                                widget.onOpenNetworkSettings != null
+                            ? '配置'
+                            : '重连'),
                       style: const TextStyle(fontSize: 11),
                     ),
                   )
-                : null,
+                : (local.selfHosted
+                    ? ShadButton.outline(
+                        size: ShadButtonSize.sm,
+                        height: 24,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        onPressed: () {
+                          final navContext = Navigator.of(
+                            context,
+                            rootNavigator: true,
+                          ).context;
+                          widget.onClose();
+                          showServerCertificateDialog(navContext);
+                        },
+                        child: const Text('证书', style: TextStyle(fontSize: 11)),
+                      )
+                    : null),
           ),
           _StatusInfoRow(
             icon: LucideIcons.network,

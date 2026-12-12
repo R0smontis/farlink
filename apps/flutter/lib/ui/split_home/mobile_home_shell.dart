@@ -739,6 +739,8 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                                     shape: BoxShape.circle,
                                     color: local.signalConnected
                                         ? tokens.onlineGreen
+                                        : local.signalTlsError
+                                        ? tokens.warning
                                         : tokens.danger,
                                   ),
                                 ),
@@ -749,7 +751,11 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                                         ? (local.deviceId.isNotEmpty
                                               ? '本机 ID ${_formatId(local.deviceId)}'
                                               : '信令已连接')
-                                        : '信令未连接',
+                                        : local.signalTlsError
+                                        ? '服务器证书未受信任，请在服务器设置中查看'
+                                        : (local.serverHost.isEmpty
+                                              ? '尚未配置信令服务器'
+                                              : '信令未连接'),
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       fontSize: 12,

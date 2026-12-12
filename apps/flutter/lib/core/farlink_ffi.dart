@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
@@ -171,6 +172,24 @@ typedef _FilesCommandDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+
+typedef _InspectServerCertNative =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Int32,
+    );
+typedef _InspectServerCertDart =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      int,
+    );
+
+typedef _JsonStrCommandNative =
+    Pointer<Utf8> Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
+typedef _JsonStrCommandDart =
+    Pointer<Utf8> Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
 
 class FarlinkFileTransferException implements Exception {
   const FarlinkFileTransferException(this.code);
@@ -459,7 +478,8 @@ class FarlinkCoreFfi {
   // ignore: unused_field
   final DynamicLibrary _lib;
   Pointer<FarlinkCoreOpaque>? _handle;
-
+  int _inFlightInspections = 0;
+  bool _disposePending = false;
   static FarlinkCoreFfi? _activeInstance;
 
   /// Borrow the controller's running desktop core; never start a second engine.
@@ -471,6 +491,120 @@ class FarlinkCoreFfi {
       : null;
 
   bool get supportsAppLock => _appLock != null;
+
+  late final int? _inspectServerCertAddr =
+      _lib.providesSymbol('farlink_core_inspect_server_cert_json')
+      ? _lib
+            .lookup<NativeFunction<_InspectServerCertNative>>(
+              'farlink_core_inspect_server_cert_json',
+            )
+            .address
+      : null;
+
+  late final int _freeStringAddr = _lib
+      .lookup<NativeFunction<_FreeStrNative>>('farlink_core_free_string')
+      .address;
+
+  late final _JsonStrCommandDart? _trustServerCert =
+      _lib.providesSymbol('farlink_core_trust_server_cert_json')
+      ? _lib.lookupFunction<_JsonStrCommandNative, _JsonStrCommandDart>(
+          'farlink_core_trust_server_cert_json',
+        )
+      : null;
+
+  late final _StartDart? _clearTrustedServerCert =
+      _lib.providesSymbol('farlink_core_clear_trusted_server_cert')
+      ? _lib.lookupFunction<_StartNative, _StartDart>(
+          'farlink_core_clear_trusted_server_cert',
+        )
+      : null;
+
+  bool get supportsServerCertInspection =>
+      _handle != null && _inspectServerCertAddr != null;
+
+  static String? _inspectServerCertInIsolate(
+    int handleAddr,
+    int inspectAddr,
+    int freeAddr,
+    String host,
+    int port,
+  ) {
+    final inspectFn =
+        Pointer<NativeFunction<_InspectServerCertNative>>.fromAddress(
+          inspectAddr,
+        ).asFunction<_InspectServerCertDart>();
+    final freeFn = Pointer<NativeFunction<_FreeStrNative>>.fromAddress(
+      freeAddr,
+    ).asFunction<_FreeStrDart>();
+    final corePtr = Pointer<FarlinkCoreOpaque>.fromAddress(handleAddr);
+    final hostPtr = host.toNativeUtf8();
+    try {
+      final reply = inspectFn(corePtr, hostPtr, port);
+      if (reply == nullptr) return null;
+      try {
+        return reply.toDartString();
+      } finally {
+        freeFn(reply);
+      }
+    } finally {
+      malloc.free(hostPtr);
+    }
+  }
+
+  Future<String?> inspectServerCertJsonAsync(String host, int port) async {
+    final handle = _handle;
+    final inspectAddr = _inspectServerCertAddr;
+    if (handle == null || inspectAddr == null || _disposePending) return null;
+    final handleAddr = handle.address;
+    final freeAddr = _freeStringAddr;
+    _inFlightInspections++;
+    try {
+      return await Isolate.run(
+        () => _inspectServerCertInIsolate(
+          handleAddr,
+          inspectAddr,
+          freeAddr,
+          host,
+          port,
+        ),
+      );
+    } finally {
+      _inFlightInspections--;
+      if (_disposePending && _inFlightInspections == 0) {
+        final h = _handle;
+        if (h != null) {
+          _handle = null;
+          _destroy(h);
+        }
+      }
+    }
+  }
+
+  Map<String, dynamic>? trustServerCertJson(Map<String, dynamic> request) {
+    final handle = _handle;
+    final fn = _trustServerCert;
+    if (handle == null || fn == null) return null;
+    final payload = jsonEncode(request).toNativeUtf8();
+    try {
+      final reply = fn(handle, payload);
+      if (reply == nullptr) return null;
+      try {
+        final decoded = jsonDecode(reply.toDartString());
+        return decoded is Map<String, dynamic> ? decoded : null;
+      } finally {
+        _freeString(reply);
+      }
+    } finally {
+      malloc.free(payload);
+    }
+  }
+
+  int clearTrustedServerCert() {
+    final handle = _handle;
+    final fn = _clearTrustedServerCert;
+    if (handle == null || fn == null) return -1;
+    return fn(handle);
+  }
 
   AppLockResult appLock(
     AppLockAction action, {
@@ -914,11 +1048,12 @@ class FarlinkCoreFfi {
 
   void dispose() {
     final h = _handle;
-    if (h != null) {
-      _handle = null;
-      if (identical(_activeInstance, this)) _activeInstance = null;
-      _destroy(h);
-    }
+    if (h == null) return;
+    if (identical(_activeInstance, this)) _activeInstance = null;
+    _disposePending = true;
+    if (_inFlightInspections > 0) return;
+    _handle = null;
+    _destroy(h);
   }
 
   void _callVoidStr(_VoidStrDart fn, String s) {

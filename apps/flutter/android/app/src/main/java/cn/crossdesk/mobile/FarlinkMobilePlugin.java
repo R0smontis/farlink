@@ -9,6 +9,7 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.view.TextureRegistry;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Map;
@@ -30,7 +31,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private SecretStore secrets;
     private NativeSession signaling;
     private Viewer viewer;
-    private String host = "", deviceId = "", signalStatus = "closed";
+    private String host = "", deviceId = "", signalStatus = "closed", caCertPath = "", trustedCertFingerprint = "";
     private int port = DEFAULT_SIGNAL_PORT;
     private long signalGeneration, lastAttempt;
     private boolean started, foreground = true, focused;
@@ -63,9 +64,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         host = preferences.getString("host", "");
                         port = host.isEmpty() ? DEFAULT_SIGNAL_PORT : preferences.getInt("port", DEFAULT_SIGNAL_PORT);
                         if (port < 1 || port > 65535) port = DEFAULT_SIGNAL_PORT;
+                        caCertPath = preferences.getString("caCertPath", "");
+                        refreshTrustedFingerprint();
                         started = true;
                     }
-                    result.success(Map.of("host", host, "port", port));
+                    result.success(Map.of("host", host, "port", port, "trustedCertFingerprint", trustedCertFingerprint));
                     ensureSignaling();
                     break;
                 case "mobileConfigure": {
@@ -76,16 +79,84 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     if (nextHost.getBytes(StandardCharsets.UTF_8).length > 255 || nextHost.contains("@") ||
                             nextHost.chars().anyMatch(ch -> ch <= 32 || ch == 127))
                         throw new IllegalArgumentException("Invalid signaling address");
-                    if (!preferences.edit().putString("host", nextHost).putInt("port", nextPort).commit()) {
-                        result.error("settings_store", "Could not save signaling settings", null);
-                        return;
+                    String nextCaPath = args.containsKey("caCertPath") ? string(args, "caCertPath") : "";
+                    configure(nextHost, nextPort, nextCaPath, result);
+                    break;
+                }
+                case "mobileInspectServerCert": {
+                    Map<?, ?> args = arguments(call);
+                    String inspectHost = string(args, "host").trim();
+                    int inspectPort = integer(args, "port", 1, 65535);
+                    String path = args.containsKey("caCertPath") ? string(args, "caCertPath")
+                            : certificatePath(inspectHost, inspectPort);
+                    Context app = context;
+                    credentials.execute(() -> {
+                        try {
+                            String inspection = NativeSession.inspectServerCertificate(app, inspectHost, inspectPort, path);
+                            main.post(() -> result.success(inspection));
+                        } catch (Exception | LinkageError error) {
+                            main.post(() -> result.error("certificate_inspection", "Certificate inspection unavailable", null));
+                        }
+                    });
+                    break;
+                }
+                case "mobileTrustServerCert": {
+                    requireStarted();
+                    Map<?, ?> args = arguments(call);
+                    String trustedHost = string(args, "host").trim();
+                    int trustedPort = integer(args, "port", 1, 65535);
+                    try {
+                        String path = NativeSession.saveTrustedCert(context, trustedHost, trustedPort,
+                                string(args, "sha256_fingerprint"), string(args, "pem"));
+                        String fingerprint = NativeSession.trustedCertFingerprint(path);
+                        configure(trustedHost, trustedPort, "", new MethodChannel.Result() {
+                            @Override public void success(Object ignored) {
+                                result.success(Map.of("ok", true, "trustedCertFingerprint", fingerprint));
+                            }
+                            @Override public void error(String code, String message, Object details) { result.error(code, message, details); }
+                            @Override public void notImplemented() { result.notImplemented(); }
+                        });
+                    } catch (Exception error) {
+                        result.error("certificate_trust", error.getMessage(), null);
                     }
-                    if (viewer != null && !viewer.direct) viewer.finish("disconnected", "configuration_changed", false);
-                    stopSignaling();
-                    host = nextHost;
-                    port = nextPort;
-                    result.success(true);
-                    ensureSignaling();
+                    break;
+                }
+                case "mobileClearTrustedServerCert": {
+                    requireStarted();
+                    try {
+                        if (!host.isEmpty()) NativeSession.clearTrustedCert(context, host, port);
+                        configure(host, port, "", result);
+                    } catch (Exception error) {
+                        result.error("certificate_trust", error.getMessage(), null);
+                    }
+                    break;
+                }
+                case "mobileSignAccountBind": {
+                    try {
+                        Map<?, ?> args = arguments(call);
+                        String username = string(args, "username");
+                        String bindDeviceId = string(args, "deviceId");
+                        Object value = args.get("timestamp");
+                        if (!(value instanceof Integer || value instanceof Long))
+                            throw new IllegalArgumentException("Invalid account binding arguments");
+                        long timestamp = ((Number)value).longValue();
+                        Context app = context;
+                        credentials.execute(() -> {
+                            Map<String, Object> response;
+                            try {
+                                JSONObject proof = NativeSession.signAccountBind(app, username, bindDeviceId, timestamp);
+                                response = Map.of("ok", true, "device_id", proof.getString("device_id"),
+                                        "public_key", proof.getString("public_key"), "timestamp", proof.getLong("timestamp"),
+                                        "signature", proof.getString("signature"));
+                            } catch (Exception | LinkageError error) {
+                                response = Map.of("ok", false, "error", "signing_unavailable");
+                            }
+                            Map<String, Object> completed = response;
+                            main.post(() -> result.success(completed));
+                        });
+                    } catch (IllegalArgumentException error) {
+                        result.success(Map.of("ok", false, "error", "invalid_arguments"));
+                    }
                     break;
                 }
                 case "mobileConnect":
@@ -122,6 +193,40 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
     }
 
+    private String certificatePath(String server, int serverPort) {
+        if (server.equalsIgnoreCase(host) && serverPort == port && !caCertPath.isEmpty()) return caCertPath;
+        if (server.isEmpty()) return "";
+        File trusted = NativeSession.trustedCertFile(context, server, serverPort);
+        return trusted.isFile() ? trusted.getAbsolutePath() : "";
+    }
+
+    private void refreshTrustedFingerprint() {
+        try { trustedCertFingerprint = NativeSession.trustedCertFingerprint(certificatePath(host, port)); }
+        catch (Exception error) { throw new IllegalArgumentException("Could not read trusted server certificate", error); }
+    }
+
+    private void configure(String nextHost, int nextPort, String nextCaPath, MethodChannel.Result result) {
+        if (nextCaPath.indexOf('\0') >= 0) throw new IllegalArgumentException("Invalid CA certificate path");
+        String fingerprint = "";
+        try {
+            File trusted = nextHost.isEmpty() ? null : NativeSession.trustedCertFile(context, nextHost, nextPort);
+            String path = !nextCaPath.isEmpty() ? nextCaPath : trusted != null && trusted.isFile() ? trusted.getAbsolutePath() : "";
+            fingerprint = NativeSession.trustedCertFingerprint(path);
+        } catch (Exception error) { throw new IllegalArgumentException("Could not read trusted server certificate", error); }
+        if (!preferences.edit().putString("host", nextHost).putInt("port", nextPort).putString("caCertPath", nextCaPath).commit()) {
+            result.error("settings_store", "Could not save signaling settings", null);
+            return;
+        }
+        if (viewer != null && !viewer.direct) viewer.finish("disconnected", "configuration_changed", false);
+        stopSignaling();
+        host = nextHost;
+        port = nextPort;
+        caCertPath = nextCaPath;
+        trustedCertFingerprint = fingerprint;
+        result.success(true);
+        ensureSignaling();
+    }
+
     private void requireStarted() {
         if (!started) throw new IllegalStateException("mobileStart is required");
     }
@@ -156,7 +261,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private void publishSignal(String status, String id) {
         signalStatus = status;
         deviceId = id.split("@", 2)[0];
-        emit("mobileSignal", Map.of("status", status, "deviceId", deviceId));
+        emit("mobileSignal", Map.of("status", status, "deviceId", deviceId, "trustedCertFingerprint", trustedCertFingerprint));
     }
 
     private void stopSignaling() {
@@ -177,14 +282,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
         long generation = ++signalGeneration;
         publishSignal("connecting", "");
-        signaling = new NativeSession(context, host, port, "", "", new Listener() {
+        signaling = new NativeSession(context, host, port, "", "", caCertPath, new Listener() {
             @Override public void signaling(int state, String id) {
                 if (generation != signalGeneration || !started) return;
                 String status = switch (state) {
                     case 0 -> "connecting";
                     case 1 -> "connected";
                     case 4 -> "reconnecting";
-                    case 2, 6 -> "failed";
+                    case 6 -> "tls_cert_error";
+                    case 2 -> "failed";
                     default -> "closed";
                 };
                 publishSignal(status, id);
@@ -193,9 +299,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             }
             @Override public void signalingEnded(String reason) {
                 if (generation != signalGeneration || !started) return;
-                publishSignal("failed", deviceId);
+                boolean tlsError = signalStatus.equals("tls_cert_error");
+                publishSignal(tlsError ? "tls_cert_error" : "failed", deviceId);
                 if (viewer != null && !viewer.direct && !viewer.ready)
-                    viewer.finish("failed", "signaling_failed", false, reason);
+                    viewer.finish("failed", tlsError ? "tls_cert_error" : "signaling_failed", false, reason);
             }
         });
         signaling.start();
@@ -288,7 +395,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
                         producer.setSize(1280, 720);
                         producer.setCallback(this);
-                        session = new NativeSession(context, host, port, remote, resolved, this);
+                        session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
                         session.start();
                         attachSurface();
                         if (!direct) {

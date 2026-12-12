@@ -1,9 +1,74 @@
 import AVFoundation
 import CoreImage
 import CoreVideo
+import CryptoKit
 import Foundation
 import Security
 import UIKit
+
+struct ServerCertificateInspection: Equatable {
+    let ok: Bool
+    let host: String
+    let port: Int
+    let trusted: Bool
+    let trustedByCustomCA: Bool
+    let canTrust: Bool
+    let hostnameMatched: Bool
+    let verifyErrorCode: String
+    let verifyError: String
+    let subjectCN: String
+    let subject: String
+    let issuerCN: String
+    let issuer: String
+    let sha256Fingerprint: String
+    let notBefore: String
+    let notAfter: String
+    let sans: [String]
+    let trustPEM: String
+
+    static func parse(json: String) -> ServerCertificateInspection? {
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let sanDNS = obj["san_dns"] as? [String] ?? []
+        let sanIPs = obj["san_ips"] as? [String] ?? []
+        return ServerCertificateInspection(
+            ok: obj["ok"] as? Bool ?? false,
+            host: obj["host"] as? String ?? "",
+            port: (obj["port"] as? NSNumber)?.intValue ?? 9099,
+            trusted: obj["trusted"] as? Bool ?? false,
+            trustedByCustomCA: obj["trusted_by_custom_ca"] as? Bool ?? false,
+            canTrust: obj["can_trust"] as? Bool ?? false,
+            hostnameMatched: obj["hostname_matched"] as? Bool ?? false,
+            verifyErrorCode: obj["verify_error_code"] as? String ?? "",
+            verifyError: obj["verify_error"] as? String ?? "",
+            subjectCN: obj["subject_cn"] as? String ?? "",
+            subject: obj["subject"] as? String ?? "",
+            issuerCN: obj["issuer_cn"] as? String ?? "",
+            issuer: obj["issuer"] as? String ?? "",
+            sha256Fingerprint: obj["sha256_fingerprint"] as? String ?? "",
+            notBefore: obj["not_before"] as? String ?? "",
+            notAfter: obj["not_after"] as? String ?? "",
+            sans: sanDNS + sanIPs,
+            trustPEM: obj["trust_pem"] as? String ?? ""
+        )
+    }
+
+    var statusHeadline: String {
+        if trusted {
+            return trustedByCustomCA ? "已受本机自定义信任" : "已受系统根证书信任"
+        }
+        switch verifyErrorCode {
+        case "self_signed": return "自签名证书（未受系统信任）"
+        case "untrusted_ca": return "私有/未知签发机构证书（未受系统信任）"
+        case "hostname_mismatch": return "证书地址不匹配，无法信任"
+        case "expired": return "证书已过期"
+        case "not_yet_valid": return "证书尚未生效"
+        default: return "证书未受信任"
+        }
+    }
+}
 
 enum MouseControlMode: String, CaseIterable, Identifiable {
     case relative
@@ -354,6 +419,11 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     @Published var remoteID = ""
     @Published var password = ""
     @Published private(set) var signalStatus = NSLocalizedString("等待隐私授权", comment: "")
+    @Published private(set) var signalTLSError = false
+    @Published var serverCertificateSheetPresented = false
+    @Published private(set) var inspectingServerCertificate = false
+    @Published private(set) var inspectedServerCertificate: ServerCertificateInspection?
+    @Published private(set) var inspectedServerCertificateError: String?
     @Published private(set) var connectionStatus = NSLocalizedString("未连接", comment: "")
     @Published private(set) var localIdentity = ""
     @Published private(set) var identityStorageWarning: String?
@@ -571,9 +641,108 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             signalStatus = NSLocalizedString("已连接服务器", comment: ""); signalHasError = false
         }
         bridge.setVideoAdaptationPolicy(videoAdaptationPolicy.bridgeValue)
+        let customCAPath = trustedCertificateFileURL(host: configuration.host,
+                                                     port: configuration.signalPort).path
+        let existingCA = FileManager.default.fileExists(atPath: customCAPath) ? customCAPath : nil
         bridge.configure(withSignalHost: configuration.host,
-                         signalPort: configuration.signalPort)
+                         signalPort: configuration.signalPort,
+                         customCAPath: existingCA)
         return true
+    }
+
+    private func trustedCertificateFileURL(host: String, port: Int) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("Farlink/trusted-server-certs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let safeHost = normalizedHost.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return dir.appendingPathComponent("\(safeHost)_\(port).pem")
+    }
+
+    func inspectServerCertificate(host: String? = nil, port: Int? = nil) {
+        let cfg = customServer ?? .official
+        let targetHost = (host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? host!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : cfg.host
+        let targetPort = (port ?? 0) > 0 ? port! : cfg.signalPort
+        let caURL = trustedCertificateFileURL(host: targetHost, port: targetPort)
+        let existingCA = FileManager.default.fileExists(atPath: caURL.path) ? caURL.path : nil
+        serverCertificateSheetPresented = true
+        inspectingServerCertificate = true
+        inspectedServerCertificate = nil
+        inspectedServerCertificateError = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let json = CrossDeskRTCBridge.inspectServerCertificate(forHost: targetHost,
+                                                                   port: targetPort,
+                                                                   customCAPath: existingCA)
+            let parsed = ServerCertificateInspection.parse(json: json)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.inspectingServerCertificate = false
+                if let parsed {
+                    self.inspectedServerCertificate = parsed
+                    if !parsed.ok {
+                        self.inspectedServerCertificateError = parsed.verifyError.isEmpty ? "无法获取目标服务器证书" : parsed.verifyError
+                    }
+                } else {
+                    self.inspectedServerCertificateError = "无法解析目标服务器证书"
+                }
+            }
+        }
+    }
+
+    func trustInspectedServerCertificate() -> Bool {
+        guard let cert = inspectedServerCertificate,
+              cert.ok, cert.canTrust, !cert.trustPEM.isEmpty else {
+            inspectedServerCertificateError = "当前证书不可信任"
+            return false
+        }
+        guard let der = Self.firstPEMBlockDER(cert.trustPEM) else {
+            inspectedServerCertificateError = "证书 PEM 格式无效"
+            return false
+        }
+        let digest = SHA256.hash(data: der).map { String(format: "%02X", $0) }.joined(separator: ":")
+        if !cert.sha256Fingerprint.isEmpty && digest.uppercased() != cert.sha256Fingerprint.uppercased() {
+            inspectedServerCertificateError = "证书指纹校验不匹配"
+            return false
+        }
+        let url = trustedCertificateFileURL(host: cert.host, port: cert.port)
+        do {
+            try cert.trustPEM.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            inspectedServerCertificateError = error.localizedDescription
+            return false
+        }
+        signalTLSError = false
+        serverCertificateSheetPresented = false
+        let nextServer = SignalServerConfiguration(host: cert.host, signalPort: cert.port)
+        SignalServerConfiguration.saveCustom(nextServer)
+        customServer = nextServer
+        bridgeConfiguration = nil
+        _ = configureBridge()
+        return true
+    }
+
+    func clearTrustedServerCertificate(host: String, port: Int) {
+        let url = trustedCertificateFileURL(host: host, port: port)
+        try? FileManager.default.removeItem(at: url)
+        bridgeConfiguration = nil
+        _ = configureBridge()
+        inspectServerCertificate(host: host, port: port)
+    }
+
+    private static func firstPEMBlockDER(_ pem: String) -> Data? {
+        let begin = "-----BEGIN CERTIFICATE-----"
+        let end = "-----END CERTIFICATE-----"
+        guard let b = pem.range(of: begin), let e = pem.range(of: end, range: b.upperBound..<pem.endIndex) else {
+            return nil
+        }
+        let body = pem[b.upperBound..<e.lowerBound]
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Data(base64Encoded: body)
     }
 
     func connectionTarget(_ input: String) -> String? {
@@ -1270,10 +1439,11 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         case 3: signalStatus = NSLocalizedString("信令连接已关闭", comment: ""); signalHasError = true
         case 4: signalStatus = NSLocalizedString("信令服务重连中", comment: ""); signalHasError = false
         case 5: signalStatus = NSLocalizedString("信令服务器已关闭连接", comment: ""); signalHasError = true
-        case 6: signalStatus = NSLocalizedString("TLS 证书校验失败", comment: ""); signalHasError = true
+        case 6: signalStatus = NSLocalizedString("证书未受信任 · 点击查看", comment: ""); signalHasError = true
         case 7: signalStatus = NSLocalizedString("无法访问本机登录凭据，请解锁后重试", comment: ""); signalHasError = true
         default: signalStatus = NSLocalizedString("未知信令状态", comment: ""); signalHasError = true
         }
+        signalTLSError = (state.rawValue == 6)
         if signalConnected {
             startPresenceMonitoring()
             refreshRecentConnectionPresence()

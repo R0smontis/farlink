@@ -16,6 +16,8 @@ namespace crossdesk::harmony {
 __attribute__((visibility("default"))) void MobileCommand(const std::string& json);
 __attribute__((visibility("default"))) std::string MobilePoll();
 __attribute__((visibility("default"))) std::string MobileDirectEndpoint(const std::string& input);
+__attribute__((visibility("default"))) std::string MobileInspectServerCertificate(
+    const std::string& host, int port, const std::string& ca_cert_path = {});
 __attribute__((visibility("default"))) void MobileShutdown();
 __attribute__((visibility("default"))) std::string MobileGenerateTrustKey();
 __attribute__((visibility("default"))) std::string MobileTrustInfo(const std::string& seed, const std::string& device_id);

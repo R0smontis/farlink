@@ -911,6 +911,22 @@ function setup_targets()
             add_frameworks("Security", "CoreFoundation")
         end
 
+    target("server_tls_trust_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("ASIO_STANDALONE")
+        add_packages("asio", "openssl3", "cpp-httplib", "nlohmann_json")
+        add_deps("config_center", "minirtc")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_files("apps/desktop/tests/server_tls_trust_test.cpp",
+            "apps/desktop/src/gui/runtime/account_sync_client.cpp")
+        if is_os("windows") then
+            add_syslinks("ws2_32", "crypt32")
+        elseif is_os("macosx") then
+            add_frameworks("Security", "CoreFoundation")
+        end
+
     target("config_portable_preferences_test")
         set_kind("binary")
         set_default(false)
@@ -1771,9 +1787,7 @@ function setup_targets()
         add_defines("FMT_CONSTEVAL=")
         add_packages("slint", {public = true})
         add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
-        if not is_os("macosx") then
-            add_packages("cpp-httplib")
-        end
+        add_packages("cpp-httplib")
         add_defines("ASIO_STANDALONE")
         add_files("apps/desktop/src/network/lan/*.cpp")
         if is_config("CROSSDESK_PORTABLE", true) then
@@ -1974,9 +1988,7 @@ function setup_targets()
             add_defines("CROSSDESK_PORTABLE=1")
         end
         add_packages("libyuv", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
-        if not is_os("macosx") then
-            add_packages("cpp-httplib")
-        end
+        add_packages("cpp-httplib")
         add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
             "single_instance", "path_manager", "screen_capturer", "speaker_capturer",
             "device_controller", "thumbnail", "tools",

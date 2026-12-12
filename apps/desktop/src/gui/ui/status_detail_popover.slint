@@ -15,6 +15,7 @@ export component StatusDetailPopover inherits FlatSurface {
     in property <int> controller-count: 0;
 
     callback reconnect-signal();
+    callback inspect-server-cert();
     callback open-trusted-devices();
     callback open-controllers();
     callback close();
@@ -56,7 +57,14 @@ export component StatusDetailPopover inherits FlatSurface {
                     overflow: elide;
                 }
             }
-            if !root.signal-connected: WorkbenchButton {
+            if !root.signal-connected && root.signal-tls-error: WorkbenchButton {
+                width: 72px; height: 26px;
+                text: "查看证书";
+                text-size: 11px;
+                text-color: WorkbenchStyle.accent;
+                clicked => { root.inspect-server-cert(); }
+            }
+            if !root.signal-connected && !root.signal-tls-error: WorkbenchButton {
                 width: 60px; height: 26px;
                 text: "重连";
                 text-size: 11px;

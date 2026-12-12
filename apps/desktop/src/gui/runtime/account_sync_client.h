@@ -28,6 +28,7 @@ struct AccountApiError {
   std::string message;
   int retry_after = 0;
   bool totp_required = false;
+  bool is_tls_error = false;
 
   bool Ok() const { return http_status >= 200 && http_status < 300; }
 };

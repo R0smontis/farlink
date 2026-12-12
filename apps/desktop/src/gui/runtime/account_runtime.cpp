@@ -37,6 +37,11 @@ bool MatchesAccountServer(const AccountSession& session, const AccountEndpoint& 
   return session.server_host == endpoint.host && session.server_port == endpoint.port;
 }
 
+bool SameAccountEndpoint(const AccountEndpoint& first, const AccountEndpoint& second) {
+  return first.host == second.host && first.port == second.port &&
+         first.ca_cert_path == second.ca_cert_path;
+}
+
 }  // namespace
 
 void GuiRuntime::SetServerCapabilities(const ServerCapabilities& caps) {
@@ -48,6 +53,18 @@ void GuiRuntime::SetServerCapabilities(const ServerCapabilities& caps) {
 ServerCapabilities GuiRuntime::GetServerCapabilities() const {
   std::lock_guard lock(server_capabilities_mutex_);
   return server_capabilities_;
+}
+
+void GuiRuntime::ClearAccountErrorLocked() {
+  account_last_error_.clear();
+  account_error_code_.clear();
+  account_tls_error_ = false;
+}
+
+void GuiRuntime::SetAccountErrorLocked(const AccountApiError& error) {
+  account_last_error_ = FormatApiErrorMessage(error);
+  account_error_code_ = error.code;
+  account_tls_error_ = error.is_tls_error;
 }
 
 AccountEndpoint GuiRuntime::CurrentAccountEndpoint() const {
@@ -152,6 +169,7 @@ void GuiRuntime::ApplyAccountServerEventLocked(const AccountServerEvent& event) 
        (!event.device_id.empty() && event.device_id == account_session_->bound_device_id))) {
     ClearAccountSessionLocked();
     account_last_error_ = "device_revoked";
+    account_error_code_ = "device_revoked";
   } else {
     if (WithdrawAccountGrant(account_session_->devices, event)) {
       ApplyAccountTrustMeshLocked();
@@ -204,6 +222,7 @@ void GuiRuntime::ClearAccountSessionLocked() {
   account_session_.reset();
   account_notification_.reset();
   account_totp_required_ = false;
+  ClearAccountErrorLocked();
   ApplyAccountTrustMeshLocked();
   if (account_session_store_ && !account_session_store_->Clear())
     LOG_ERROR("Cannot clear the local account session");
@@ -213,9 +232,9 @@ void GuiRuntime::AccountEndpointChanged() {
   const auto endpoint = CurrentAccountEndpoint();
   {
     std::lock_guard lock(account_state_mutex_);
-    if (!account_session_ || MatchesAccountServer(*account_session_, endpoint)) return;
-    ClearAccountSessionLocked();
-    account_last_error_.clear();
+    if (account_session_ && !MatchesAccountServer(*account_session_, endpoint))
+      ClearAccountSessionLocked();
+    ClearAccountErrorLocked();
   }
   account_ui_dirty_.store(true, std::memory_order_release);
   TickControllerTrust();
@@ -236,7 +255,7 @@ void GuiRuntime::StartAccountLogin(const std::string& username,
     std::lock_guard lock(account_state_mutex_);
     if (account_logout_pending_ || account_busy_.exchange(true, std::memory_order_acq_rel)) return;
     generation = account_session_generation_;
-    account_last_error_.clear();
+    ClearAccountErrorLocked();
     account_totp_required_ = false;
   }
 
@@ -277,7 +296,7 @@ void GuiRuntime::StartAccountRegister(const std::string& invite_code,
     std::lock_guard lock(account_state_mutex_);
     if (account_logout_pending_ || account_busy_.exchange(true, std::memory_order_acq_rel)) return;
     generation = account_session_generation_;
-    account_last_error_.clear();
+    ClearAccountErrorLocked();
     account_totp_required_ = false;
   }
   PushAccountTask(std::async(std::launch::async, [this, ep, invite_code, username,
@@ -286,8 +305,8 @@ void GuiRuntime::StartAccountRegister(const std::string& invite_code,
     if (!err.Ok()) {
       {
         std::lock_guard lock(account_state_mutex_);
-        if (generation == account_session_generation_)
-          account_last_error_ = FormatApiErrorMessage(err);
+        if (generation == account_session_generation_ &&
+            SameAccountEndpoint(ep, CurrentAccountEndpoint())) SetAccountErrorLocked(err);
       }
       FinishAccountOperation();
       return;
@@ -324,15 +343,18 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
     roster_revision = account_device_feed_.Revision();
   }
   bool verified_devices = false;
+  std::optional<AccountApiError> followup_error;
   if (result.error.Ok() && result.session.IsSignedIn()) {
     auto devices = AccountSyncClient::ListDevices(endpoint, result.session.access_token);
     verified_devices = devices.error.Ok();
     if (verified_devices) result.session.devices = std::move(devices.devices);
+    else followup_error = std::move(devices.error);
     auto groups = AccountSyncClient::ListGroups(endpoint, result.session.access_token);
     if (groups.error.Ok()) result.session.groups = std::move(groups.groups);
+    else if (!followup_error) followup_error = std::move(groups.error);
   }
-  const auto current = CurrentAccountEndpoint();
   std::lock_guard lock(account_state_mutex_);
+  const auto current = CurrentAccountEndpoint();
   if (generation != account_session_generation_) {
     if (account_logout_pending_) QueueAccountLogoutLocked(endpoint, result.session);
     return;
@@ -341,7 +363,7 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
       endpoint.port != current.port || endpoint.ca_cert_path != current.ca_cert_path) return;
   if (!result.error.Ok() || !result.session.IsSignedIn()) {
     account_totp_required_ = result.error.totp_required;
-    account_last_error_ = FormatApiErrorMessage(result.error);
+    SetAccountErrorLocked(result.error);
     return;
   }
   account_mesh_current_.store(false);
@@ -349,7 +371,8 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
   account_device_feed_.ReplaceList(roster_revision, verified_devices);
   ++account_session_generation_;
   account_session_ = std::move(result.session);
-  account_last_error_ = verified_devices ? "" : "account_device_list_unverified";
+  if (followup_error) SetAccountErrorLocked(*followup_error);
+  else ClearAccountErrorLocked();
   account_totp_required_ = false;
   ApplyAccountTrustMeshLocked();
   if (account_session_store_) account_session_store_->Save(*account_session_);
@@ -372,6 +395,7 @@ void GuiRuntime::StartAccountSync() {
       return;
     }
     account_sync_requested_ = false;
+    ClearAccountErrorLocked();
     snapshot = *account_session_;
     revision = account_device_feed_.Revision();
     generation = account_session_generation_;
@@ -408,13 +432,15 @@ void GuiRuntime::StartAccountSync() {
       snapshot.devices = std::move(devs.devices);
       auto grps = AccountSyncClient::ListGroups(ep, snapshot.access_token);
       if (grps.error.Ok()) snapshot.groups = std::move(grps.groups);
-      const auto current = CurrentAccountEndpoint();
       std::lock_guard lock(account_state_mutex_);
-      if (revision == account_device_feed_.Revision() && MatchesAccountServer(snapshot, current) &&
+      const auto current = CurrentAccountEndpoint();
+      if (generation == account_session_generation_ &&
+          revision == account_device_feed_.Revision() && MatchesAccountServer(snapshot, current) &&
           ep.ca_cert_path == current.ca_cert_path) {
         account_session_ = std::move(snapshot);
         account_device_feed_.ReplaceList(revision, true);
-        account_last_error_.clear();
+        if (grps.error.Ok()) ClearAccountErrorLocked();
+        else SetAccountErrorLocked(grps.error);
         ApplyAccountTrustMeshLocked();
         if (account_session_store_) account_session_store_->Save(*account_session_);
         need_to_send_recent_connections_.store(true, std::memory_order_release);
@@ -422,17 +448,19 @@ void GuiRuntime::StartAccountSync() {
     } else if (devs.error.http_status == 401) {
       LOG_WARN("Account sync rejected with HTTP 401; session expired");
       std::lock_guard lock(account_state_mutex_);
-      if (generation == account_session_generation_) {
+      if (generation == account_session_generation_ && SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
         ClearAccountSessionLocked();
+        SetAccountErrorLocked(devs.error);
         account_last_error_ = "session_expired";
       }
     } else {
       LOG_WARN("Account sync failed (http={}, code={}): {}",
                devs.error.http_status, devs.error.code, devs.error.message);
       std::lock_guard lock(account_state_mutex_);
-      if (revision == account_device_feed_.Revision()) {
+      if (generation == account_session_generation_ && revision == account_device_feed_.Revision() &&
+          SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
         account_device_feed_.Invalidate();
-        account_last_error_ = FormatApiErrorMessage(devs.error);
+        SetAccountErrorLocked(devs.error);
         ApplyAccountTrustMeshLocked();
       }
     }
@@ -470,7 +498,6 @@ void GuiRuntime::StartAccountLogout() {
     account_logout_pending_ = true;
     if (account_session_) QueueAccountLogoutLocked(endpoint, *account_session_);
     ClearAccountSessionLocked();
-    account_last_error_.clear();
   }
   TickControllerTrust();
   account_ui_dirty_.store(true, std::memory_order_release);
@@ -481,12 +508,14 @@ void GuiRuntime::StartAccountLogout() {
       std::lock_guard lock(account_state_mutex_);
       requests.swap(account_logouts_);
     }
-    bool confirmed = true;
+    std::optional<AccountApiError> failure;
     for (const auto& [origin, credentials] : requests) {
-      if (!AccountSyncClient::Logout(origin, credentials).Ok()) confirmed = false;
+      auto error = AccountSyncClient::Logout(origin, credentials);
+      if (!error.Ok()) failure = std::move(error);
     }
     std::lock_guard lock(account_state_mutex_);
-    if (!confirmed) account_last_error_ = "account_signout_unconfirmed";
+    if (failure) SetAccountErrorLocked(*failure);
+    else ClearAccountErrorLocked();
     account_logout_pending_ = false;
     account_ui_dirty_.store(true, std::memory_order_release);
   }));
@@ -502,6 +531,7 @@ void GuiRuntime::StartAccountRevokeDevice(const std::string& device_id) {
     std::lock_guard lock(account_state_mutex_);
     if (!account_session_ || !account_session_->IsSignedIn() ||
         !MatchesAccountServer(*account_session_, ep)) return;
+    ClearAccountErrorLocked();
     token = account_session_->access_token;
     generation = account_session_generation_;
     for (const auto& d : account_session_->devices) {
@@ -522,11 +552,12 @@ void GuiRuntime::StartAccountRevokeDevice(const std::string& device_id) {
       synthetic.reason = "revoked";
       std::lock_guard lock(account_state_mutex_);
       if (!account_session_ || account_session_generation_ != generation) return;
+      ClearAccountErrorLocked();
       ApplyAccountServerEventLocked(synthetic);
     } else {
       std::lock_guard lock(account_state_mutex_);
-      if (account_session_generation_ != generation) return;
-      account_last_error_ = FormatApiErrorMessage(err);
+      if (account_session_generation_ != generation || !SameAccountEndpoint(ep, CurrentAccountEndpoint())) return;
+      SetAccountErrorLocked(err);
       account_ui_dirty_.store(true, std::memory_order_release);
     }
   }));
@@ -535,7 +566,9 @@ void GuiRuntime::StartAccountRevokeDevice(const std::string& device_id) {
 void GuiRuntime::StartAccountSetHostAutoTrust(bool enabled) {
   if (config_center_->SetAccountAutoTrustEnabled(enabled) != 0) {
     std::lock_guard lock(account_state_mutex_);
+    ClearAccountErrorLocked();
     account_last_error_ = "account_trust_setting_save_failed";
+    account_error_code_ = "account_trust_setting_save_failed";
     account_ui_dirty_.store(true, std::memory_order_release);
     return;
   }
@@ -546,6 +579,7 @@ void GuiRuntime::StartAccountSetHostAutoTrust(bool enabled) {
   {
     std::lock_guard lock(account_state_mutex_);
     generation = account_session_generation_;
+    ClearAccountErrorLocked();
     if (account_session_ && account_session_->IsSignedIn() &&
         MatchesAccountServer(*account_session_, ep)) {
       token = account_session_->access_token;
@@ -564,10 +598,11 @@ void GuiRuntime::StartAccountSetHostAutoTrust(bool enabled) {
       std::lock_guard lock(account_state_mutex_);
       if (!account_session_ || account_session_generation_ != generation) return;
       if (updated.error.Ok()) {
+        ClearAccountErrorLocked();
         account_device_feed_.NoteChange();
         account_sync_requested_ = true;
-      } else {
-        account_last_error_ = FormatApiErrorMessage(updated.error);
+      } else if (SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
+        SetAccountErrorLocked(updated.error);
         account_ui_dirty_.store(true, std::memory_order_release);
       }
     }));
@@ -583,6 +618,7 @@ void GuiRuntime::StartAccountCreateGroup(const std::string& name) {
     std::lock_guard lock(account_state_mutex_);
     if (!account_session_ || !account_session_->IsSignedIn() || !MatchesAccountServer(*account_session_, ep)) return;
     generation = account_session_generation_;
+    ClearAccountErrorLocked();
     token = account_session_->access_token;
   }
   PushAccountTask(std::async(std::launch::async, [this, ep, token, name, generation]() {
@@ -590,12 +626,19 @@ void GuiRuntime::StartAccountCreateGroup(const std::string& name) {
     if (res.error.Ok() && !res.group.id.empty()) {
       std::lock_guard lock(account_state_mutex_);
       if (account_session_ && generation == account_session_generation_) {
+        ClearAccountErrorLocked();
         account_session_->groups.push_back(std::move(res.group));
         if (account_session_store_) {
           account_session_store_->Save(*account_session_);
         }
       }
       account_ui_dirty_.store(true, std::memory_order_release);
+    } else if (!res.error.Ok()) {
+      std::lock_guard lock(account_state_mutex_);
+      if (generation == account_session_generation_ && SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
+        SetAccountErrorLocked(res.error);
+        account_ui_dirty_.store(true, std::memory_order_release);
+      }
     }
   }));
 }
@@ -609,6 +652,7 @@ void GuiRuntime::StartAccountDeleteGroup(const std::string& group_id) {
     std::lock_guard lock(account_state_mutex_);
     if (!account_session_ || !account_session_->IsSignedIn() || !MatchesAccountServer(*account_session_, ep)) return;
     generation = account_session_generation_;
+    ClearAccountErrorLocked();
     token = account_session_->access_token;
   }
   PushAccountTask(std::async(std::launch::async,
@@ -617,6 +661,7 @@ void GuiRuntime::StartAccountDeleteGroup(const std::string& group_id) {
     if (err.Ok()) {
       std::lock_guard lock(account_state_mutex_);
       if (account_session_ && generation == account_session_generation_) {
+        ClearAccountErrorLocked();
         auto& gs = account_session_->groups;
         gs.erase(std::remove_if(gs.begin(), gs.end(),
                                 [&](const AccountGroup& g) { return g.id == group_id; }),
@@ -626,6 +671,12 @@ void GuiRuntime::StartAccountDeleteGroup(const std::string& group_id) {
         }
       }
       account_ui_dirty_.store(true, std::memory_order_release);
+    } else {
+      std::lock_guard lock(account_state_mutex_);
+      if (generation == account_session_generation_ && SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
+        SetAccountErrorLocked(err);
+        account_ui_dirty_.store(true, std::memory_order_release);
+      }
     }
   }));
 }
@@ -654,6 +705,16 @@ std::string GuiRuntime::AccountUsername() const {
 std::string GuiRuntime::AccountError() const {
   std::lock_guard lock(account_state_mutex_);
   return account_last_error_;
+}
+
+std::string GuiRuntime::AccountErrorCode() const {
+  std::lock_guard lock(account_state_mutex_);
+  return account_error_code_;
+}
+
+bool GuiRuntime::AccountTlsError() const {
+  std::lock_guard lock(account_state_mutex_);
+  return account_tls_error_;
 }
 
 bool GuiRuntime::AccountTotpRequired() const {

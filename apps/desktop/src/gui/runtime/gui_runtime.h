@@ -63,6 +63,22 @@ namespace crossdesk {
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
 class GuiRuntime : protected gui_detail::GuiState {
+ public:
+  struct TrustServerCertResult {
+    bool ok = false;
+    std::string error;
+    std::string fingerprint;
+  };
+  // Inspection may run on a worker thread; trust mutations run on the UI thread.
+  std::string InspectServerCertificateJson(const std::string& host, int port) const;
+  TrustServerCertResult TrustServerCertificate(const std::string& host, int port,
+      const std::string& expected_sha256, const std::string& pem);
+  int ClearTrustedServerCertificate();
+  std::string TrustedServerCertFingerprint() const;
+  bool IsTrustedServerCertManaged() const;
+  std::string AccountErrorCode() const;
+  bool AccountTlsError() const;
+
  protected:
   using FileTransferState = gui_detail::FileTransferState;
   using RemoteSession = gui_detail::RemoteSession;
@@ -428,6 +444,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   void QueueAccountLogoutLocked(const AccountEndpoint& endpoint, AccountSession& session);
   void PushAccountTask(std::future<void> task);
   void DrainAccountTasks();
+  void ClearAccountErrorLocked();
+  void SetAccountErrorLocked(const AccountApiError& error);
 
   mutable std::mutex server_capabilities_mutex_;
   ServerCapabilities server_capabilities_;
@@ -443,6 +461,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::vector<std::pair<AccountEndpoint, AccountSession>> account_logouts_;
   std::atomic<bool> account_ui_dirty_{false};
   std::string account_last_error_;
+  std::string account_error_code_;
+  bool account_tls_error_ = false;
   bool account_totp_required_ = false;
   std::mutex account_tasks_mutex_;
   std::vector<std::future<void>> account_tasks_;
@@ -477,6 +497,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void CloseRemoteSession(std::shared_ptr<RemoteSession> props);
   void CloseAllRemoteSessions();
   void CloseConnectionPeer();
+  bool signal_rebuild_pending_ = false;
   void CloseServerController(const std::string& remote_id);
   bool DisconnectIncomingSession(const std::string& id, uint64_t ticket);
   void ResetRemoteSessionResources(std::shared_ptr<RemoteSession> props);

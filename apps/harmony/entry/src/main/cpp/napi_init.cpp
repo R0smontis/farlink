@@ -1,6 +1,9 @@
 #include <napi/native_api.h>
 #include "mobile_session.h"
+#include <exception>
+#include <memory>
 #include <string>
+#include <utility>
 
 namespace {
 napi_value DirectEndpoint(napi_env env, napi_callback_info info) {
@@ -14,6 +17,99 @@ napi_value DirectEndpoint(napi_env env, napi_callback_info info) {
     endpoint = crossdesk::harmony::MobileDirectEndpoint(std::string(input, size));
   napi_create_string_utf8(env, endpoint.data(), endpoint.size(), &result);
   return result;
+}
+struct CertificateInspectionWork {
+  napi_async_work work = nullptr;
+  napi_deferred deferred = nullptr;
+  std::string host, ca_cert_path, inspection;
+  int port = 0;
+  bool failed = false;
+};
+void RejectCertificateInspection(napi_env env, napi_deferred deferred) {
+  napi_value error;
+  bool pending = false;
+  napi_is_exception_pending(env, &pending);
+  if (pending) {
+    if (napi_get_and_clear_last_exception(env, &error) != napi_ok) return;
+  } else {
+    napi_value message;
+    if (napi_create_string_utf8(env, "Certificate inspection unavailable", NAPI_AUTO_LENGTH, &message) != napi_ok ||
+        napi_create_error(env, nullptr, message, &error) != napi_ok) return;
+  }
+  napi_reject_deferred(env, deferred, error);
+}
+void ExecuteCertificateInspection(napi_env, void* data) {
+  auto* work = static_cast<CertificateInspectionWork*>(data);
+  try {
+    work->inspection = crossdesk::harmony::MobileInspectServerCertificate(work->host, work->port, work->ca_cert_path);
+  } catch (const std::exception&) {
+    work->failed = true;
+  }
+}
+void CompleteCertificateInspection(napi_env env, napi_status status, void* data) {
+  std::unique_ptr<CertificateInspectionWork> work(static_cast<CertificateInspectionWork*>(data));
+  napi_value result;
+  if (status == napi_ok && !work->failed &&
+      napi_create_string_utf8(env, work->inspection.data(), work->inspection.size(), &result) == napi_ok)
+    napi_resolve_deferred(env, work->deferred, result);
+  else
+    RejectCertificateInspection(env, work->deferred);
+  napi_delete_async_work(env, work->work);
+}
+napi_value InspectServerCertificate(napi_env env, napi_callback_info info) {
+  try {
+    size_t count = 3;
+    napi_value arguments[3];
+    double port = 0;
+    if (napi_get_cb_info(env, info, &count, arguments, nullptr, nullptr) != napi_ok || count < 2 ||
+        napi_get_value_double(env, arguments[1], &port) != napi_ok ||
+        !(port >= 1 && port <= 65535) || port != static_cast<int>(port)) {
+      napi_throw_type_error(env, nullptr, "Expected server host, port and optional CA certificate path");
+      return nullptr;
+    }
+    std::string values[2];
+    for (size_t i = 0; i < 2; ++i) {
+      if (i == 1) {
+        if (count < 3) break;
+        napi_valuetype type;
+        if (napi_typeof(env, arguments[2], &type) == napi_ok && (type == napi_undefined || type == napi_null)) break;
+      }
+      napi_value argument = arguments[i == 0 ? 0 : 2];
+      size_t size = 0;
+      if (napi_get_value_string_utf8(env, argument, nullptr, 0, &size) != napi_ok || size > 4096) {
+        napi_throw_type_error(env, nullptr, "Invalid server host or CA certificate path"); return nullptr;
+      }
+      values[i].resize(size + 1);
+      if (napi_get_value_string_utf8(env, argument, values[i].data(), values[i].size(), &size) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Invalid server host or CA certificate path"); return nullptr;
+      }
+      values[i].resize(size);
+      if (values[i].find('\0') != std::string::npos) {
+        napi_throw_type_error(env, nullptr, "Invalid server host or CA certificate path"); return nullptr;
+      }
+    }
+    auto work = std::make_unique<CertificateInspectionWork>();
+    work->host = std::move(values[0]);
+    work->ca_cert_path = std::move(values[1]);
+    work->port = static_cast<int>(port);
+    napi_value promise;
+    if (napi_create_promise(env, &work->deferred, &promise) != napi_ok) {
+      napi_throw_error(env, nullptr, "Certificate inspection unavailable"); return nullptr;
+    }
+    napi_value name;
+    if (napi_create_string_utf8(env, "mobileInspectServerCertificate", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+        napi_create_async_work(env, nullptr, name, ExecuteCertificateInspection, CompleteCertificateInspection,
+                               work.get(), &work->work) != napi_ok ||
+        napi_queue_async_work(env, work->work) != napi_ok) {
+      if (work->work) napi_delete_async_work(env, work->work);
+      RejectCertificateInspection(env, work->deferred);
+      return promise;
+    }
+    work.release();  // The completion callback owns both the work handle and data.
+    return promise;
+  } catch (const std::exception&) {
+    napi_throw_error(env, nullptr, "Certificate inspection unavailable"); return nullptr;
+  }
 }
 napi_value TrustKey(napi_env env, napi_callback_info) {
   try {
@@ -71,6 +167,7 @@ napi_value Poll(napi_env env, napi_callback_info) {
 napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor properties[] = {
     {"mobileDirectEndpoint", nullptr, DirectEndpoint, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"mobileInspectServerCertificate", nullptr, InspectServerCertificate, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"mobileGenerateTrustKey", nullptr, TrustKey, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"mobileTrustInfo", nullptr, TrustInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"mobileCommand", nullptr, Command, nullptr, nullptr, nullptr, napi_default, nullptr},

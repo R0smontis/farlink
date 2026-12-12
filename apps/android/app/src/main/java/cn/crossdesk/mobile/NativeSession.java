@@ -8,15 +8,20 @@ import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import android.util.AtomicFile;
 import android.view.Surface;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
+import java.io.ByteArrayInputStream;
+import java.io.FileOutputStream;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +59,7 @@ final class NativeSession implements AutoCloseable {
     private final SecretStore secrets;
     private final RemoteResolutionStore resolutionStore;
     private final String host, scope;
+    private final String customCaPath;
     private final boolean direct;
     private final String remote;
     private String password, identity = "";
@@ -84,8 +90,14 @@ final class NativeSession implements AutoCloseable {
     private final Runnable timeout;
 
     NativeSession(Context context, String host, int port, String remote, String password, Listener listener) {
+        this(context, host, port, remote, password, null, listener);
+    }
+    NativeSession(Context context, String host, int port, String remote, String password, String customCaPath, Listener listener) {
         this.context = context.getApplicationContext(); this.listener = listener;
         this.host = host; this.port = port; this.remote = remote; this.password = password;
+        File trusted = host.isEmpty() ? null : trustedCertFile(this.context, host, port);
+        this.customCaPath = customCaPath != null && !customCaPath.isEmpty() ? customCaPath
+                : trusted != null && trusted.isFile() ? trusted.getAbsolutePath() : "";
         timeout = () -> fail(remote.isEmpty() ? L10n.tr("服务器连接超时，请检查服务器地址和网络")
                 : L10n.tr("连接超时，请检查设备 ID、服务器及远端在线状态"));
         direct = remote.contains(":");
@@ -145,6 +157,15 @@ final class NativeSession implements AutoCloseable {
             new Handler(Looper.getMainLooper()).post(() -> completed.accept(result));
         });
     }
+    static JSONObject signAccountBind(Context context, String username, String deviceId, long timestamp) throws Exception {
+        Context app = context.getApplicationContext();
+        return RTC.submit(() -> {
+            byte[] proof = nSignAccountBind(trustKey(app), username.getBytes(StandardCharsets.UTF_8),
+                    deviceId.getBytes(StandardCharsets.UTF_8), timestamp);
+            if (proof == null) throw new IllegalStateException("Device signing identity unavailable");
+            return new JSONObject(new String(proof, StandardCharsets.UTF_8));
+        }).get();
+    }
     // UI callbacks run on the main thread. A service-owned state can replace
     // the Activity listener without recreating either native peer.
     void setListener(Listener value) { listener = java.util.Objects.requireNonNull(value); }
@@ -155,6 +176,9 @@ final class NativeSession implements AutoCloseable {
         ui(() -> listener.signaling(state, deviceId));
     }
     private File exportTrust() throws Exception {
+        return exportTrust(context);
+    }
+    private static File exportTrust(Context context) throws Exception {
         TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         factory.init((KeyStore) null);
         StringBuilder pem = new StringBuilder();
@@ -171,6 +195,76 @@ final class NativeSession implements AutoCloseable {
         File output = new File(context.getNoBackupFilesDir(), "trusted-roots.pem");
         Files.write(output.toPath(), pem.toString().getBytes(StandardCharsets.US_ASCII));
         return output;
+    }
+    static String inspectServerCertificate(String host, int port, String customCaPath) {
+        return nInspectServerCertificate(host, port, customCaPath);
+    }
+    static String inspectServerCertificate(Context context, String host, int port, String customCaPath) throws Exception {
+        Context app = context.getApplicationContext();
+        return RTC.submit(() -> {
+            File roots = exportTrust(app);
+            android.system.Os.setenv("SSL_CERT_FILE", roots.getAbsolutePath(), true);
+            return inspectServerCertificate(host, port, customCaPath);
+        }).get();
+    }
+    static File trustedCertFile(Context context, String host, int port) {
+        String normalized = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (normalized.startsWith("[") && normalized.endsWith("]"))
+            normalized = normalized.substring(1, normalized.length() - 1);
+        byte[] bytes = normalized.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length == 0 || bytes.length > 255 || normalized.indexOf('\0') >= 0 || port < 1 || port > 65535)
+            throw new IllegalArgumentException("Invalid certificate endpoint");
+        StringBuilder name = new StringBuilder();
+        final char[] hex = "0123456789ABCDEF".toCharArray();
+        for (byte value : bytes) {
+            int ch = value & 255;
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')
+                name.append((char)ch);
+            else name.append('%').append(hex[ch >>> 4]).append(hex[ch & 15]);
+        }
+        return new File(new File(context.getNoBackupFilesDir(), "trusted-server-certs"), name + "_" + port + ".pem");
+    }
+    private static X509Certificate certificate(byte[] pem) throws Exception {
+        return (X509Certificate)CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(pem));
+    }
+    private static String fingerprint(X509Certificate certificate) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
+        StringBuilder value = new StringBuilder(digest.length * 3 - 1);
+        final char[] hex = "0123456789ABCDEF".toCharArray();
+        for (byte b : digest) {
+            if (value.length() != 0) value.append(':');
+            value.append(hex[(b & 255) >>> 4]).append(hex[b & 15]);
+        }
+        return value.toString();
+    }
+    static String trustedCertFingerprint(String path) throws Exception {
+        return path == null || path.isEmpty() ? "" : fingerprint(certificate(Files.readAllBytes(new File(path).toPath())));
+    }
+    static String saveTrustedCert(Context context, String host, int port, String expectedSha256, String pem) throws Exception {
+        X509Certificate leaf = certificate(pem.getBytes(StandardCharsets.US_ASCII));
+        String actual = fingerprint(leaf);
+        String expected = expectedSha256.trim().replace(":", "").toUpperCase(java.util.Locale.ROOT);
+        if (!expected.matches("[0-9A-F]{64}") || !MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.US_ASCII), actual.replace(":", "").getBytes(StandardCharsets.US_ASCII)))
+            throw new IllegalArgumentException("Certificate fingerprint does not match");
+        File file = trustedCertFile(context, host, port);
+        File directory = file.getParentFile();
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new IllegalStateException("Certificate directory unavailable");
+        byte[] canonicalPem = ("-----BEGIN CERTIFICATE-----\n" + Base64.encodeToString(leaf.getEncoded(), Base64.NO_WRAP)
+                + "\n-----END CERTIFICATE-----\n").getBytes(StandardCharsets.US_ASCII);
+        AtomicFile output = new AtomicFile(file);
+        FileOutputStream stream = output.startWrite();
+        try {
+            stream.write(canonicalPem);
+            output.finishWrite(stream);
+        } catch (Exception error) {
+            output.failWrite(stream);
+            throw error;
+        }
+        return file.getAbsolutePath();
+    }
+    static void clearTrustedCert(Context context, String host, int port) throws Exception {
+        Files.deleteIfExists(trustedCertFile(context, host, port).toPath());
     }
     private void execute(Runnable task) {
         RTC.execute(() -> {
@@ -425,8 +519,10 @@ final class NativeSession implements AutoCloseable {
         });
     }
     private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly);
+    private static native String nInspectServerCertificate(String host, int port, String customCaPath);
     private static native String nGenerateTrustKey();
     private static native String nTrustInfo(String seed, String deviceId);
+    private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password);
     private static native void nReady(long handle,byte[] displayResolutions);

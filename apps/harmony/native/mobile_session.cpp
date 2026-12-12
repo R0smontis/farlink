@@ -219,6 +219,7 @@ class MobileSession {
     std::snprintf(p.signal_server_ip,sizeof(p.signal_server_ip),"%s",server_.c_str());
     std::snprintf(p.log_path,sizeof(p.log_path),"%s",logs_.c_str());
     p.signal_server_port = port_; p.enable_srtp = true; p.turn_mode = MiniRtcTurnAutoUdpTcp;
+    p.signal_server_ca_cert_path = ca_cert_path_.empty() ? nullptr : ca_cert_path_.c_str();
     p.video_content_type = MiniRtcVideoContentType::ScreenContent; p.video_quality = MiniRtcVideoQualityMedium; p.video_frame_rate = 30;
     p.video_degradation_preference = MiniRtcVideoDegradationPreference::MaintainResolution;
     p.hardware_acceleration = true;
@@ -270,10 +271,11 @@ class MobileSession {
   }
   void Execute(const json& v) {
     const auto op=v.at("op").get<std::string>();
-    if (op=="start") {
+    if (op=="start" || op=="configure") {
       Stop(); session_=v.at("session").get<uint64_t>();
       trust_=std::make_unique<mobile_controller::DeviceTrustIdentity>(v.at("trustKey").get_ref<const std::string&>());
       server_=v.at("server").get<std::string>(); port_=v.at("port").get<int>();
+      ca_cert_path_=v.value("ca_cert_path", "");
       logs_=v.at("logs").get<std::string>(); login_=v.value("identity",""); version_=v.value("version","0.1.0");
       const auto roots=v.at("certificates").get<std::string>(); directory_=v.at("directory").get<std::string>();
       preview_directory_=v.at("previewDirectory").get<std::string>();
@@ -451,7 +453,7 @@ class MobileSession {
   std::unique_ptr<mobile_controller::FileTransferSession> files_;
   mobile_controller::DirectConnection direct_;
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust_;
-  std::string server_,logs_,login_,controller_login_,remote_,directory_,preview_directory_,preview_path_,version_;
+  std::string server_,logs_,ca_cert_path_,login_,controller_login_,remote_,directory_,preview_directory_,preview_path_,version_;
   std::vector<DisplayResolutionPreference> preferred_display_resolutions_;
   int port_=9099,signal_status_=-1;
   uint64_t signal_generation_=0;
@@ -478,6 +480,14 @@ void MobileShutdown() { std::lock_guard lock(mobile_mutex); mobile.reset(); }
 std::string MobileGenerateTrustKey() { return mobile_controller::DeviceTrustIdentity::GeneratePrivateKey(); }
 std::string MobileDirectEndpoint(const std::string& input) {
   return mobile_controller::DirectConnection::Endpoint(input);
+}
+std::string MobileInspectServerCertificate(const std::string& host, int port,
+                                          const std::string& ca_cert_path) {
+  std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspection(
+      MiniRtcInspectServerCertificate(host.c_str(), port,
+          ca_cert_path.empty() ? nullptr : ca_cert_path.c_str(), 10000), MiniRtcFreeString);
+  if (!inspection) throw std::runtime_error("Certificate inspection unavailable");
+  return inspection.get();
 }
 std::string MobileTrustInfo(const std::string& seed, const std::string& device_id) {
   mobile_controller::DeviceTrustIdentity trust(seed);

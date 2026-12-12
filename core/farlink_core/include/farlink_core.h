@@ -82,6 +82,16 @@ FARLINK_CORE_API void farlink_core_disconnect(FarlinkCore* core,
 FARLINK_CORE_API void farlink_core_cancel_connect(FarlinkCore* core,
                                                   const char* remote_id);
 FARLINK_CORE_API int32_t farlink_core_reconnect_signal(FarlinkCore* core);
+// Inspection may run on a worker thread while tick runs on the UI thread; keep
+// core alive until it returns. Null/empty host inspects the active endpoint.
+// Trust and clear are UI-thread mutations. Trust request: host, port,
+// sha256_fingerprint, pem; response: {ok, error, fingerprint}. Free JSON strings
+// with farlink_core_free_string. Clear returns -3 when the local client is locked.
+FARLINK_CORE_API char* farlink_core_inspect_server_cert_json(
+    FarlinkCore* core, const char* host, int32_t port);
+FARLINK_CORE_API char* farlink_core_trust_server_cert_json(
+    FarlinkCore* core, const char* request_json);
+FARLINK_CORE_API int32_t farlink_core_clear_trusted_server_cert(FarlinkCore* core);
 FARLINK_CORE_API int32_t farlink_core_rename_device(FarlinkCore* core,
                                                     const char* remote_id,
                                                     const char* alias);

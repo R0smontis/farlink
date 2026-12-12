@@ -24,7 +24,7 @@ const connectionErrors = new Map<string, string>([
   ["connection_timeout", "CONNECTION_TIMEOUT"],
   ["signaling_login_failed", "CONNECTION_FAILED"],
   ["signaling_disconnected", "CONNECTION_FAILED"],
-  ["tls_certificate_error", "CONNECTION_FAILED"],
+  ["tls_certificate_error", "TLS_CERTIFICATE_ERROR"],
   ["cli_identity_not_supported", "CONNECTION_FAILED"],
   ["join_request_failed", "CONNECTION_FAILED"],
   ["device_not_found", "CONNECTION_FAILED"],
@@ -539,12 +539,14 @@ export class Sessions {
       const sessionId = token();
       const logs = join(this.store.directory, "logs", sessionId);
       await mkdir(logs, { recursive: true, mode: 0o700 });
+      const config = await this.store.config();
       native = new NativeClient(
         binary,
         d.server,
         d.port,
         logs,
-        this.videoOptions ?? (await this.store.config()).video,
+        this.videoOptions ?? config.video,
+        d.caCert ?? (d.server === config.server && d.port === config.port ? config.caCert : undefined),
       );
       const s: Session = session = {
         id: sessionId,

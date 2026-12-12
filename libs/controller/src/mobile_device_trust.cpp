@@ -51,7 +51,22 @@ class DeviceTrustIdentity::Impl {
         {"public_key", public_key_}, {"device_id", device_id}, {"name", name}}.dump();
   }
 
+  const std::string& PublicKey() const { return public_key_; }
   const std::string& Fingerprint() const { return fingerprint_; }
+
+  std::string SignAccountBind(std::string_view username, std::string_view device_id,
+                             int64_t timestamp) const {
+    auto normalized_username = TrimAscii(username);
+    const auto normalized_device_id = TrimAscii(device_id);
+    std::transform(normalized_username.begin(), normalized_username.end(), normalized_username.begin(),
+        [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c); });
+    if (normalized_username.empty() || normalized_device_id.empty())
+      throw std::invalid_argument("Invalid account binding identity");
+    const auto transcript = nlohmann::json::array({"farlink.account-bind.v1", normalized_username,
+        normalized_device_id, public_key_, std::to_string(timestamp)}).dump();
+    return nlohmann::json{{"ok", true}, {"device_id", normalized_device_id},
+        {"public_key", public_key_}, {"timestamp", timestamp}, {"signature", Sign(transcript)}}.dump();
+  }
 
   // nullopt: ordinary control message; empty: unsupported/malformed challenge.
   // No peer-controlled parse or crypto exception may escape a data callback.
@@ -68,19 +83,28 @@ class DeviceTrustIdentity::Impl {
       if (!IsHex(nonce, 32) || !Label(device_id) || !Label(name)) return std::string{};
       const auto transcript = nlohmann::json::array({"crossdesk.device-trust.v1", nonce,
           public_key_, device_id, name}).dump();
-      std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-      std::array<unsigned char, 64> signature{};
-      size_t size = signature.size();
-      Require(context && EVP_DigestSignInit(context.get(), nullptr, nullptr, nullptr, key_.get()) == 1 &&
-              EVP_DigestSign(context.get(), signature.data(), &size,
-                  reinterpret_cast<const unsigned char*>(transcript.data()), transcript.size()) == 1 && size == 64);
       return nlohmann::json{{"type", "device_trust_proof"}, {"version", 1}, {"nonce", nonce},
           {"public_key", public_key_}, {"device_id", device_id}, {"name", name},
-          {"signature", Hex(signature.data(), signature.size())}}.dump();
+          {"signature", Sign(transcript)}}.dump();
     } catch (const std::exception&) { return std::string{}; }
   }
 
  private:
+  std::string Sign(std::string_view transcript) const {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    std::array<unsigned char, 64> signature{};
+    size_t size = signature.size();
+    Require(context && EVP_DigestSignInit(context.get(), nullptr, nullptr, nullptr, key_.get()) == 1 &&
+            EVP_DigestSign(context.get(), signature.data(), &size,
+                reinterpret_cast<const unsigned char*>(transcript.data()), transcript.size()) == 1 && size == 64);
+    return Hex(signature.data(), signature.size());
+  }
+  static std::string TrimAscii(std::string_view value) {
+    constexpr char whitespace[] = " \t\r\n\f\v";
+    const auto begin = value.find_first_not_of(whitespace);
+    if (begin == std::string_view::npos) return {};
+    return std::string(value.substr(begin, value.find_last_not_of(whitespace) - begin + 1));
+  }
   using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
   struct Secret {
     std::array<unsigned char, 32> value{};
@@ -116,7 +140,12 @@ std::string DeviceTrustIdentity::GeneratePrivateKey() { return Impl::GeneratePri
 std::string DeviceTrustIdentity::PairingInfo(const std::string& id, const std::string& name) const {
   return impl_->PairingInfo(id, name);
 }
+const std::string& DeviceTrustIdentity::PublicKey() const { return impl_->PublicKey(); }
 const std::string& DeviceTrustIdentity::Fingerprint() const { return impl_->Fingerprint(); }
+std::string DeviceTrustIdentity::SignAccountBind(std::string_view username, std::string_view device_id,
+                                               int64_t timestamp) const {
+  return impl_->SignAccountBind(username, device_id, timestamp);
+}
 std::optional<std::string> DeviceTrustIdentity::ChallengeResponse(std::string_view data,
     const std::string& id, const std::string& name) const noexcept {
   return impl_->ChallengeResponse(data, id, name);

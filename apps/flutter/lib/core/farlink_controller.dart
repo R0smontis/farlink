@@ -18,7 +18,9 @@ import 'local_preferences.dart';
 import 'session_displays.dart';
 import 'session_media.dart';
 import 'session_safety_capabilities.dart';
+import 'mobile_account_client.dart';
 import 'native_bridge.dart';
+import 'server_certificate.dart';
 import 'signaling_binding.dart';
 
 typedef SessionDisplayTool = Map<String, dynamic>? Function(
@@ -356,6 +358,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   int _mobilePort = 0;
   String _mobileSignal = 'connecting';
   String _mobileDeviceId = '';
+  String _mobileTrustedCertFingerprint = '';
+  String _mobileTrustedCertPem = '';
+  MobileAccountSession? _mobileAccountSession;
+  AccountState _mobileAccountState = const AccountState();
+  int _mobileAccountGeneration = 0;
   final _pressedKeys = <int>{};
   String? _pressedKeyPeer;
   int _microphoneIntent = 0;
@@ -402,6 +409,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (!mounted) return;
       _mobileHost = settings['host'] as String? ?? '';
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
+      _mobileTrustedCertFingerprint =
+          settings['trustedCertFingerprint'] as String? ?? '';
       _mobileReady = true;
       _publishMobileLocal();
     } catch (_) {
@@ -410,6 +419,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void _publishMobileLocal({String error = ''}) {
+    final account = AccountState(
+      signedIn: _mobileAccountSession != null,
+      busy: _mobileAccountState.busy,
+      username: _mobileAccountSession?.username ?? '',
+      error: _mobileAccountState.error,
+      errorCode: _mobileAccountState.errorCode,
+      tlsError: _mobileAccountState.tlsError,
+      serverHost: _mobileHost,
+      serverPort: _mobilePort,
+      totpRequired: _mobileAccountState.totpRequired,
+      devices: _mobileAccountSession?.devices ?? const [],
+    );
     state = state.copyWith(
       snapshot: CoreSnapshot(
         coreLoaded: _mobileReady,
@@ -418,12 +439,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           platform: _mobilePlatform ?? 'ios',
           deviceId: _mobileDeviceId,
           signalStatus: _mobileSignal,
+          signalTlsError: _mobileSignal == 'tls_cert_error',
           signalConnected: _mobileSignal == 'connected',
           selfHosted: _mobileHost.isNotEmpty,
           serverHost: _mobileHost,
           serverPort: _mobilePort,
+          trustedServerCertFingerprint: _mobileTrustedCertFingerprint,
+          trustedServerCertManaged: _mobileTrustedCertFingerprint.isNotEmpty,
           lanAvailable: _mobileReady,
         ),
+        account: account,
       ),
     );
   }
@@ -433,6 +458,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (method == 'mobileSignal') {
       _mobileSignal = args['status'] as String? ?? 'closed';
       _mobileDeviceId = args['deviceId'] as String? ?? '';
+      if (args['trustedCertFingerprint'] case final String fp) {
+        _mobileTrustedCertFingerprint = fp;
+      }
       _publishMobileLocal();
       return;
     }
@@ -1349,31 +1377,360 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void accountLogin(String username, String password, String totp) {
+    if (state.mobileViewer) {
+      unawaited(_mobileAccountLogin(username, password, totp));
+      return;
+    }
     _ffi?.accountLogin(username.trim(), password, totp.trim());
     _pullSnapshot(force: true);
   }
 
   void accountRegister(String invite, String username, String password) {
+    if (state.mobileViewer) {
+      unawaited(_mobileAccountRegister(invite, username, password));
+      return;
+    }
     _ffi?.accountRegister(invite.trim(), username.trim(), password);
     _pullSnapshot(force: true);
   }
 
   void accountSync() {
+    if (state.mobileViewer) {
+      unawaited(_mobileAccountSync());
+      return;
+    }
     _ffi?.accountSync();
     emitToast('正在同步账号设备');
     _pullSnapshot(force: true);
   }
 
   void accountLogout() {
+    if (state.mobileViewer) {
+      unawaited(_mobileAccountLogout());
+      return;
+    }
     _ffi?.accountLogout();
     emitToast('已退出账号');
     _pullSnapshot(force: true);
   }
 
   void accountRevokeDevice(String deviceId) {
+    if (state.mobileViewer) {
+      unawaited(_mobileAccountRevokeDevice(deviceId));
+      return;
+    }
     _ffi?.accountRevokeDevice(deviceId);
     emitToast('已移除账号设备');
     _pullSnapshot(force: true);
+  }
+
+  Future<void> _mobileAccountLogin(
+    String username,
+    String password,
+    String totp,
+  ) async {
+    final gen = ++_mobileAccountGeneration;
+    final targetHost = _mobileHost;
+    final targetPort = _mobilePort > 0 ? _mobilePort : 9099;
+    _mobileAccountState = const AccountState(busy: true);
+    _publishMobileLocal();
+
+    final timestamp = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final signed = await FarlinkNativeBridge.signMobileAccountBind(
+      username: username.trim(),
+      deviceId: _mobileDeviceId,
+      timestamp: timestamp,
+    );
+    if (!mounted || gen != _mobileAccountGeneration) return;
+    if (signed == null || signed['ok'] != true) {
+      _mobileAccountState = AccountState(
+        error:
+            signed?['error'] as String? ?? '设备身份尚未就绪，请先等待信令连接或重启后再登录',
+        errorCode: 'invalid_device_binding',
+      );
+      _publishMobileLocal();
+      return;
+    }
+    final deviceBinding = <String, dynamic>{
+      'device_id': signed['device_id'] as String? ?? _mobileDeviceId,
+      'public_key': signed['public_key'] as String? ?? '',
+      'timestamp': (signed['timestamp'] as num?)?.toInt() ?? timestamp,
+      'signature': signed['signature'] as String? ?? '',
+      'platform': Platform.isIOS ? 'ios' : 'android',
+      'host_name': Platform.localHostname,
+      'auto_trust_enabled': false,
+    };
+
+    final res = await MobileAccountClient.login(
+      host: targetHost,
+      port: targetPort,
+      username: username,
+      password: password,
+      totpCode: totp,
+      deviceBinding: deviceBinding,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted ||
+        gen != _mobileAccountGeneration ||
+        _mobileHost != targetHost ||
+        (_mobilePort > 0 ? _mobilePort : 9099) != targetPort) {
+      return;
+    }
+    if (res.ok && res.data != null) {
+      _mobileAccountSession = res.data;
+      _mobileAccountState = const AccountState();
+      emitToast('已登录账号 ${res.data!.username}');
+    } else {
+      _mobileAccountState = AccountState(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+        totpRequired: res.totpRequired,
+      );
+    }
+    _publishMobileLocal();
+  }
+
+  Future<void> _mobileAccountRegister(
+    String invite,
+    String username,
+    String password,
+  ) async {
+    final gen = ++_mobileAccountGeneration;
+    final targetHost = _mobileHost;
+    final targetPort = _mobilePort > 0 ? _mobilePort : 9099;
+    _mobileAccountState = const AccountState(busy: true);
+    _publishMobileLocal();
+    final res = await MobileAccountClient.register(
+      host: targetHost,
+      port: targetPort,
+      inviteCode: invite,
+      username: username,
+      password: password,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted ||
+        gen != _mobileAccountGeneration ||
+        _mobileHost != targetHost ||
+        (_mobilePort > 0 ? _mobilePort : 9099) != targetPort) {
+      return;
+    }
+    if (res.ok) {
+      _mobileAccountState = const AccountState();
+      emitToast('账号注册成功，请登录');
+    } else {
+      _mobileAccountState = AccountState(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+      );
+    }
+    _publishMobileLocal();
+  }
+
+  Future<void> _mobileAccountSync() async {
+    final session = _mobileAccountSession;
+    if (session == null) return;
+    final gen = ++_mobileAccountGeneration;
+    _mobileAccountState = const AccountState(busy: true);
+    _publishMobileLocal();
+    emitToast('正在同步账号设备');
+    final res = await MobileAccountClient.listDevices(
+      session: session,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted || gen != _mobileAccountGeneration) return;
+    if (res.ok && res.data != null) {
+      _mobileAccountSession = session.copyWith(devices: res.data);
+      _mobileAccountState = const AccountState();
+    } else {
+      _mobileAccountState = AccountState(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+      );
+    }
+    _publishMobileLocal();
+  }
+
+  Future<void> _mobileAccountLogout() async {
+    _mobileAccountGeneration++;
+    final session = _mobileAccountSession;
+    _mobileAccountSession = null;
+    _mobileAccountState = const AccountState();
+    _publishMobileLocal();
+    emitToast('已退出账号');
+    if (session != null) {
+      await MobileAccountClient.logout(
+        session: session,
+        trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      );
+    }
+  }
+
+  Future<void> _mobileAccountRevokeDevice(String deviceId) async {
+    final session = _mobileAccountSession;
+    if (session == null) return;
+    final gen = ++_mobileAccountGeneration;
+    final res = await MobileAccountClient.revokeDevice(
+      session: session,
+      deviceId: deviceId,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted || gen != _mobileAccountGeneration) return;
+    if (res.ok) {
+      _mobileAccountSession = session.copyWith(
+        devices: session.devices.where((d) => d.deviceId != deviceId).toList(),
+      );
+      emitToast('已移除账号设备');
+    } else {
+      _mobileAccountState = AccountState(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+      );
+    }
+    _publishMobileLocal();
+  }
+
+  Future<ServerCertificateInfo> inspectServerCertificate({
+    String? host,
+    int? port,
+  }) async {
+    final local = state.snapshot.local;
+    final targetHost = (host ?? local.serverHost).trim();
+    final targetPort = (port != null && port > 0)
+        ? port
+        : (local.serverPort > 0 ? local.serverPort : 9099);
+    if (targetHost.isEmpty) {
+      return ServerCertificateInfo.failure(
+        host: '',
+        port: targetPort,
+        code: 'invalid_endpoint',
+        detail: '尚未配置服务器地址',
+      );
+    }
+
+    if (state.mobileViewer) {
+      final raw = await FarlinkNativeBridge.inspectMobileServerCert(
+        targetHost,
+        targetPort,
+      );
+      if (raw != null && raw.trim().isNotEmpty) {
+        return ServerCertificateInfo.fromJsonString(
+          raw,
+          fallbackHost: targetHost,
+          fallbackPort: targetPort,
+        );
+      }
+      return inspectServerCertificateViaDart(
+        targetHost,
+        targetPort,
+        trustedFingerprint:
+            targetHost == _mobileHost && targetPort == _mobilePort
+            ? _mobileTrustedCertFingerprint
+            : '',
+      );
+    }
+
+    final ffi = _ffi;
+    if (ffi != null && ffi.supportsServerCertInspection) {
+      final raw = await ffi.inspectServerCertJsonAsync(targetHost, targetPort);
+      if (raw != null) {
+        return ServerCertificateInfo.fromJsonString(
+          raw,
+          fallbackHost: targetHost,
+          fallbackPort: targetPort,
+        );
+      }
+    }
+
+    return inspectServerCertificateViaDart(
+      targetHost,
+      targetPort,
+      trustedFingerprint: local.trustedServerCertFingerprint,
+    );
+  }
+
+  Future<({bool ok, String error})> trustServerCertificate(
+    ServerCertificateInfo cert,
+  ) async {
+    if (!cert.ok || cert.sha256Fingerprint.isEmpty || cert.trustPem.isEmpty) {
+      return (ok: false, error: '证书信息不完整，无法保存信任。');
+    }
+    if (state.mobileViewer) {
+      final nativeRes = await FarlinkNativeBridge.trustMobileServerCert(
+        host: cert.host,
+        port: cert.port,
+        sha256Fingerprint: cert.sha256Fingerprint,
+        pem: cert.trustPem,
+      );
+      if (nativeRes != null && nativeRes['ok'] != true) {
+        return (
+          ok: false,
+          error: nativeRes['error'] as String? ?? '保存受信任证书失败',
+        );
+      }
+      if (_mobileHost != cert.host || _mobilePort != cert.port) {
+        _mobileAccountGeneration++;
+        _mobileAccountSession = null;
+      }
+      _mobileHost = cert.host;
+      _mobilePort = cert.port;
+      _mobileTrustedCertFingerprint = cert.sha256Fingerprint;
+      _mobileTrustedCertPem = cert.trustPem;
+      _mobileAccountState = const AccountState();
+      _publishMobileLocal();
+      emitToast('已信任服务器证书并重新连接');
+      return (ok: true, error: '');
+    }
+
+    final ffi = _ffi;
+    if (ffi == null) {
+      return (ok: false, error: '核心引擎尚未就绪');
+    }
+    final res = ffi.trustServerCertJson({
+      'host': cert.host,
+      'port': cert.port,
+      'sha256_fingerprint': cert.sha256Fingerprint,
+      'pem': cert.trustPem,
+    });
+    if (res == null || res['ok'] != true) {
+      final err = res?['error'] as String? ?? '保存受信任证书失败';
+      emitToast('无法信任此证书', detail: err, isError: true);
+      return (ok: false, error: err);
+    }
+    _pullSnapshot(force: true);
+    emitToast('已信任服务器证书并重新连接');
+    return (ok: true, error: '');
+  }
+
+  Future<bool> clearTrustedServerCertificate() async {
+    if (state.mobileViewer) {
+      final cleared = await FarlinkNativeBridge.clearMobileTrustedServerCert();
+      if (!cleared) {
+        emitToast('无法移除受信任证书', isError: true);
+        return false;
+      }
+      _mobileTrustedCertFingerprint = '';
+      _mobileTrustedCertPem = '';
+      _publishMobileLocal();
+      emitToast('已移除受信任证书');
+      return true;
+    }
+    final rc = _ffi?.clearTrustedServerCert() ?? -1;
+    _pullSnapshot(force: true);
+    if (rc == 0) {
+      emitToast('已移除受信任证书');
+      return true;
+    }
+    emitToast('无法移除受信任证书', isError: true);
+    return false;
   }
 
   void removeTrustedDevice(String publicKey) {
@@ -1701,6 +2058,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (!ok) {
       emitToast('无法应用信令服务器设置', isError: true);
       return false;
+    }
+    if (host != _mobileHost || port != _mobilePort) {
+      _mobileTrustedCertFingerprint = '';
+      _mobileTrustedCertPem = '';
+      _mobileAccountGeneration++;
+      _mobileAccountSession = null;
+      _mobileAccountState = const AccountState();
     }
     _mobileHost = host;
     _mobilePort = port;

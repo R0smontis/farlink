@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <terminal_renderer.h>
 
@@ -1031,11 +1032,12 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
 const char *help = R"(farlink-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
                [--display 0..63] [--control] [--server host] [--port 9099]
                [--quality low|balanced|high|ultra] [--ansi-detail quadrant|half] [--zoom 1..32|native]
-               [--cell-aspect auto|0.2..2]
+               [--cell-aspect auto|0.2..2] [--ca-cert path]
 farlink-cli view <9-digit-device-id> [options] (compatibility alias)
 farlink-cli doctor [--json]
-farlink-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
-farlink-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099]
+farlink-cli inspect-cert --server host [--port 9099] [--ca-cert path]
+farlink-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099] [--ca-cert path]
+farlink-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099] [--ca-cert path]
 
 Connect by device ID: read-only and silent by default; hidden password prompt on the local terminal.
 Read-only: c enables control; q or Ctrl+C quits; ? shows local commands.
@@ -1102,7 +1104,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     int i = 2;
-    if (command != "view" && command != "bridge" && command != "agent") {
+    if (command != "view" && command != "bridge" && command != "agent" && command != "inspect-cert") {
       if (command.find_first_not_of("0123456789") != std::string::npos)
         throw std::invalid_argument(
             "expected a 9-digit device ID or a command; use --help");
@@ -1110,6 +1112,7 @@ int main(int argc, char **argv) {
       i = 1;
     }
     SessionOptions options;
+    if (command == "inspect-cert") options.port = 9099;
     std::string renderer = "auto", device;
     AnsiDetail detail = AnsiDetail::Quadrant;
     double zoom = 1, cell_aspect = 0;
@@ -1136,7 +1139,7 @@ int main(int argc, char **argv) {
       std::string a = argv[i];
       if (a == "--control" && command == "view")
         control = true;
-      else if (a == "--stdio" && command != "view")
+      else if (a == "--stdio" && (command == "bridge" || command == "agent"))
         stdio = true;
       else if (a == "--video-ws" && command == "agent")
         video_websocket = true;
@@ -1148,6 +1151,8 @@ int main(int argc, char **argv) {
           options.host = value;
         else if (a == "--port")
           options.port = number(value, 1, 65535);
+        else if (a == "--ca-cert")
+          options.ca_cert_path = value;
         else if (a == "--log-dir" && command == "agent")
           options.log_directory = value;
         else if (a == "--fps" && command == "view") {
@@ -1157,7 +1162,7 @@ int main(int argc, char **argv) {
           options.display = number(value, 0, 63);
         else if (a == "--renderer" && command == "view")
           renderer = value;
-        else if (a == "--quality")
+        else if (a == "--quality" && command != "inspect-cert")
           Quality(options, value);
         else if (a == "--ansi-detail" && command == "view")
           detail = Detail(value);
@@ -1174,11 +1179,22 @@ int main(int argc, char **argv) {
         } else if (a == "--zoom" && command == "view") {
           native = value == "native";
           zoom = native ? 1 : number(value, 1, 32);
-        } else if (a == "--password-fd" && command != "view")
+        } else if (a == "--password-fd" && (command == "bridge" || command == "agent"))
           secret_fd = number(value, 3, 1024);
         else
           throw std::invalid_argument("unsupported option");
       }
+    }
+    if (command == "inspect-cert") {
+      if (options.host.empty()) throw std::invalid_argument("inspect-cert requires --server");
+      if (MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr) != 0)
+        throw std::runtime_error("cannot configure certificate inspection logging");
+      std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspection(
+          MiniRtcInspectServerCertificate(options.host.c_str(), options.port,
+              options.ca_cert_path.empty() ? nullptr : options.ca_cert_path.c_str(), 10000), MiniRtcFreeString);
+      if (!inspection) throw std::runtime_error("certificate inspection unavailable");
+      std::cout << inspection.get() << "\n";
+      return 0;
     }
     if (renderer != "auto" && renderer != "ansi" && renderer != "kitty" &&
         renderer != "sixel")

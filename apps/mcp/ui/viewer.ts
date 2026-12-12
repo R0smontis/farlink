@@ -156,6 +156,7 @@ const messages: Record<string, string> = {
   VIDEO_LIMIT: "观看面板数量已达上限，请关闭其他面板。",
   AUTH_FAILED: "访问密码错误，请重新输入。",
   AUTH_REQUIRED: "请输入访问密码，或在本机 setup 中配置凭据。",
+  TLS_CERTIFICATE_ERROR: "目标服务器 TLS 证书未受信任或校验失败，请检查证书指纹并配置受信任证书（--ca-cert）。",
   CONNECTION_FAILED: "连接失败，请检查设备是否在线及服务器设置。",
   CONNECTION_TIMEOUT: "等待远端画面超时，请检查远端状态后重试。",
   CONNECTION_LOST: "远程连接已中断。请检查远端状态并重新连接。",

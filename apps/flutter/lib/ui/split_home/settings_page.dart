@@ -4,11 +4,14 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/app_access_lock.dart';
 import '../../core/farlink_controller.dart';
-import '../../core/farlink_models.dart' show CaptureSleepProtection;
+import '../../core/farlink_models.dart'
+    show CaptureSleepProtection, LocalDeviceState;
 import '../../core/local_preferences.dart';
 import '../../core/session_media.dart';
+import '../../core/server_certificate.dart';
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
 import '../session/keyboard_shortcut_settings.dart';
 import 'receive_directory_setting.dart';
@@ -43,7 +46,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final local = ref.read(farlinkControllerProvider).snapshot.local;
     _loadProxyEndpoint(local.preferences.proxy);
     _hostCtrl = TextEditingController(text: local.serverHost);
-    _portCtrl = TextEditingController(text: '${local.serverPort}');
+    _portCtrl = TextEditingController(
+      text: local.serverPort > 0 ? '${local.serverPort}' : '9099',
+    );
     _selfHosted = local.selfHosted;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted &&
@@ -66,6 +71,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   bool _wakeSharingSaving = false;
+  bool _checkingServerCert = false;
 
   Future<void> _saveWakeSharing(FarlinkController ctrl, bool enabled) async {
     if (_wakeSharingSaving) return;
@@ -77,20 +83,87 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  Future<void> _inspectAndMaybePromptCert(
+    FarlinkController ctrl,
+    String host,
+    int port, {
+    bool openAlways = false,
+  }) async {
+    if (_checkingServerCert || !mounted) return;
+    setState(() => _checkingServerCert = true);
+    final info = await ctrl.inspectServerCertificate(host: host, port: port);
+    if (!mounted) return;
+    setState(() => _checkingServerCert = false);
+    if (openAlways || (info.ok && !info.trusted)) {
+      await showServerCertificateDialog(
+        context,
+        host: info.host.isNotEmpty ? info.host : host,
+        port: info.port > 0 ? info.port : port,
+        initialInfo: info,
+      );
+    } else if (!info.ok) {
+      ctrl.emitToast(
+        '已保存服务器设置，但暂未能验证证书',
+        detail: describeCertificateErrorCode(info.verifyErrorCode),
+        isError: true,
+      );
+    }
+  }
+
   Future<void> _saveSelfHosted(FarlinkController ctrl) async {
-    final host = _hostCtrl.text.trim();
-    final port = int.tryParse(_portCtrl.text.trim());
-    if (_selfHosted &&
-        (host.isEmpty || port == null || port < 1 || port > 65535)) {
-      setState(() => _error = '请填写有效的信令服务器地址与端口（1–65535）');
+    if (!_selfHosted) {
+      setState(() => _error = null);
+      await ctrl.updateSettings({
+        'self_hosted': false,
+        'server_host': '',
+        'server_port': 9099,
+      });
       return;
     }
-    setState(() => _error = null);
-    await ctrl.updateSettings({
-      'self_hosted': _selfHosted,
-      'server_host': host,
-      'server_port': port ?? 9092,
+    final parsed = parseServerEndpointInput(
+      _hostCtrl.text,
+      _portCtrl.text,
+      defaultPort: 9099,
+    );
+    if (parsed == null) {
+      setState(() => _error = '请填写有效的服务器地址与端口（支持 IP、域名或 wss:// 地址）');
+      return;
+    }
+    setState(() {
+      _hostCtrl.text = parsed.host;
+      _portCtrl.text = '${parsed.port}';
+      _error = null;
     });
+    final ok = await ctrl.updateSettings({
+      'self_hosted': true,
+      'server_host': parsed.host,
+      'server_port': parsed.port,
+    });
+    if (!mounted || !ok) return;
+    await _inspectAndMaybePromptCert(ctrl, parsed.host, parsed.port);
+  }
+
+  Future<void> _inspectDraftCert(FarlinkController ctrl) async {
+    final parsed = parseServerEndpointInput(
+      _hostCtrl.text,
+      _portCtrl.text,
+      defaultPort: 9099,
+    );
+    if (parsed == null) {
+      setState(() => _error = '请先填写有效的服务器地址与端口');
+      return;
+    }
+    setState(() {
+      _hostCtrl.text = parsed.host;
+      _portCtrl.text = '${parsed.port}';
+      _error = null;
+    });
+    await _inspectAndMaybePromptCert(
+      ctrl,
+      parsed.host,
+      parsed.port,
+      openAlways: true,
+    );
   }
 
   Future<void> _importBinding(FarlinkController ctrl) async {
@@ -107,6 +180,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _portCtrl.text = '${endpoint.port}';
       _error = null;
     });
+    await _inspectAndMaybePromptCert(ctrl, endpoint.serverHost, endpoint.port);
   }
 
   void _loadProxyEndpoint(NetworkProxy? proxy) {
@@ -912,28 +986,83 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             if (_selfHosted)
               Padding(
                 padding: const EdgeInsets.fromLTRB(48, 12, 16, 14),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      flex: 3,
-                      child: ShadInput(
-                        controller: _hostCtrl,
-                        placeholder: const Text('服务器地址'),
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 3,
+                          child: ShadInput(
+                            controller: _hostCtrl,
+                            placeholder: const Text('服务器地址（IP、域名或 wss://）'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: ShadInput(
+                            controller: _portCtrl,
+                            keyboardType: TextInputType.number,
+                            placeholder: const Text('端口 (9099)'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ShadButton(
+                          size: ShadButtonSize.sm,
+                          onPressed: _checkingServerCert
+                              ? null
+                              : () => _saveSelfHosted(ctrl),
+                          child: Text(
+                            _checkingServerCert ? '正在检测证书…' : '保存并检测证书',
+                          ),
+                        ),
+                        ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          onPressed: _checkingServerCert
+                              ? null
+                              : () => _inspectDraftCert(ctrl),
+                          child: const Text('查看目标证书'),
+                        ),
+                        if (state.snapshot.local.trustedServerCertManaged)
+                          ShadButton.outline(
+                            size: ShadButtonSize.sm,
+                            onPressed: _checkingServerCert
+                                ? null
+                                : () => ctrl.clearTrustedServerCertificate(),
+                            child: const Text('移除证书信任'),
+                          ),
+                      ],
+                    ),
+                    if (_error case final message?) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        message,
+                        style: TextStyle(fontSize: 12, color: tokens.danger),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: ShadInput(
-                        controller: _portCtrl,
-                        placeholder: const Text('端口'),
+                    ],
+                    if (state.snapshot.local.serverHost.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      _ServerTlsStatusCard(
+                        tokens: tokens,
+                        local: state.snapshot.local,
+                        checking: _checkingServerCert,
+                        onInspect: () => _inspectAndMaybePromptCert(
+                          ctrl,
+                          state.snapshot.local.serverHost,
+                          state.snapshot.local.serverPort > 0
+                              ? state.snapshot.local.serverPort
+                              : 9099,
+                          openAlways: true,
+                        ),
+                        onReconnect: ctrl.reconnectSignal,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    ShadButton(
-                      size: ShadButtonSize.sm,
-                      onPressed: () => _saveSelfHosted(ctrl),
-                      child: const Text('保存服务器设置'),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -1542,6 +1671,114 @@ class _AccentSwatchState extends State<_AccentSwatch> {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _ServerTlsStatusCard extends StatelessWidget {
+  const _ServerTlsStatusCard({
+    required this.tokens,
+    required this.local,
+    required this.checking,
+    required this.onInspect,
+    required this.onReconnect,
+  });
+
+  final FarlinkTokens tokens;
+  final LocalDeviceState local;
+  final bool checking;
+  final VoidCallback onInspect;
+  final VoidCallback onReconnect;
+
+  @override
+  Widget build(BuildContext context) {
+    final isTlsError = local.signalTlsError;
+    final connected = local.signalConnected;
+    final statusColor = connected
+        ? tokens.onlineGreen
+        : isTlsError
+        ? tokens.warning
+        : tokens.textMuted;
+    final statusText = connected
+        ? '信令与 TLS 连接正常'
+        : isTlsError
+        ? '目标服务器 TLS 证书尚未受信任'
+        : local.signalStatus == 'connecting' ||
+              local.signalStatus == 'reconnecting'
+        ? '正在连接信令服务器…'
+        : '信令尚未连接';
+    final hasPinnedCert = local.trustedServerCertFingerprint.isNotEmpty;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isTlsError
+            ? tokens.warning.withValues(alpha: 0.08)
+            : tokens.cardBg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isTlsError
+              ? tokens.warning.withValues(alpha: 0.35)
+              : tokens.border,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: statusColor,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '$statusText（${local.serverHost}:${local.serverPort > 0 ? local.serverPort : 9099}）',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ),
+              if (isTlsError)
+                ShadButton(
+                  size: ShadButtonSize.sm,
+                  onPressed: checking ? null : onInspect,
+                  child: const Text('查看并信任证书'),
+                )
+              else if (!connected)
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  onPressed: onReconnect,
+                  child: const Text('重连'),
+                ),
+            ],
+          ),
+          if (hasPinnedCert) ...[
+            const SizedBox(height: 6),
+            Text(
+              '已信任自建证书 · SHA-256: ${shortFingerprint(local.trustedServerCertFingerprint)}',
+              style: TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                color: tokens.textSecondary,
+              ),
+            ),
+          ] else if (isTlsError) ...[
+            const SizedBox(height: 6),
+            Text(
+              '点击「查看并信任证书」核对服务器指纹，确认后信令服务与账号登录将立即生效。',
+              style: TextStyle(fontSize: 11.5, color: tokens.textSecondary),
+            ),
+          ],
+        ],
       ),
     );
   }

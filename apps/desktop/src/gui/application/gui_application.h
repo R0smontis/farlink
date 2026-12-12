@@ -79,6 +79,9 @@ private:
 #endif
   void ExportDiagnosticLogs();
   void PollDiagnosticExport();
+  void StartServerCertInspect(const std::string& host, int port);
+  void PollServerCertInspect();
+  void ApplyServerCertInspectJson(const std::string& raw_json);
   void ShareLocalCursorState();
   bool RequestPasswordChange(const std::string &password);
   void HandlePasswordChangeResult();
