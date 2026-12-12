@@ -507,7 +507,7 @@ class ConfigCenter {
   std::atomic<bool> share_lan_wake_mac_{true};
   std::atomic<bool> headless_virtual_display_{false};
   std::atomic<bool> account_auto_trust_enabled_{true};
-  std::atomic<bool> allow_same_account_control_{false};
+  std::atomic<bool> allow_same_account_control_{true};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};
   std::atomic<int> mouse_sensitivity_percent_{100};

@@ -62,12 +62,34 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
 
   bool _isTrustedDevice(CoreSnapshot snapshot, DeviceEntry device) {
     if (device.fromAccount || device.autoPaired) return true;
+    if (snapshot.account.signedIn &&
+        snapshot.account.devices.any((a) => a.deviceId == device.id)) {
+      return true;
+    }
     return snapshot.trustedDevices.any(
       (t) =>
           t.deviceId.isNotEmpty &&
           (t.deviceId == device.id ||
               (device.lanDeviceId.isNotEmpty &&
                   t.deviceId == device.lanDeviceId)),
+    );
+  }
+
+  bool _canConnectIdPasswordlessly(CoreSnapshot snapshot, String remoteId) {
+    final cleaned = remoteId.replaceAll(' ', '').trim();
+    if (cleaned.isEmpty) return false;
+    if (snapshot.account.signedIn &&
+        snapshot.account.devices.any((a) => a.deviceId == cleaned)) {
+      return true;
+    }
+    if (snapshot.trustedDevices.any((t) => t.deviceId == cleaned)) {
+      return true;
+    }
+    return snapshot.unifiedDevices.any(
+      (d) =>
+          !d.lan &&
+          d.id == cleaned &&
+          (d.fromAccount || d.autoPaired || d.hasSavedPassword),
     );
   }
 
@@ -81,7 +103,21 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   Future<void> _openQuickConnect(
     String remoteId, {
     bool viewOnly = false,
+    bool forcePasswordPrompt = false,
   }) async {
+    final cleaned = remoteId.replaceAll(' ', '').trim();
+    final snapshot = ref.read(farlinkControllerProvider).snapshot;
+    if (!forcePasswordPrompt && _canConnectIdPasswordlessly(snapshot, cleaned)) {
+      await ref
+          .read(farlinkControllerProvider.notifier)
+          .connectById(
+            remoteId: cleaned,
+            password: '',
+            rememberPassword: false,
+            viewOnly: viewOnly,
+          );
+      return;
+    }
     final res =
         await showShadDialog<({String password, bool remember, bool viewOnly})>(
           context: context,
@@ -100,6 +136,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           viewOnly: res.viewOnly,
         );
   }
+
 
   Future<void> _connectTool(DeviceEntry device, SessionToolIntent tool) async {
     final state = ref.read(farlinkControllerProvider);
@@ -511,8 +548,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             if (error.isLan) {
               _openLanConnect();
             } else {
-              _openQuickConnect(error.targetId);
+              _openQuickConnect(error.targetId, forcePasswordPrompt: true);
             }
+
           },
           onRetryDirect: error.isLan
               ? null

@@ -1119,7 +1119,12 @@ void SessionManager::Tick() {
       hooks_.connected(s);
     }
   }
-  if (!stopping_ && now - interface_check_ >= std::chrono::seconds(2)) {
+  if (!stopping_ && now - interface_check_ >= std::chrono::seconds(2)
+#ifdef __ANDROID__
+      // Outgoing-only Android peers trust the connected socket, not an incomplete snapshot.
+      && !controller_peer_
+#endif
+  ) {
     interface_check_ = now;
     const auto local_interfaces = LocalIpInterfaces();
     if (!controller_peer_) {

@@ -329,18 +329,19 @@ struct Transport::Impl {
       }
       c->local_address = SocketAddress(local.address());
       c->remote_address = SocketAddress(remote.address());
-      const auto interfaces = LocalIpInterfaces();
+      const bool local_interface_ok = [&] {
 #ifdef __ANDROID__
-      const bool local_interface_ok =
-          interfaces.empty() ||
-          std::any_of(
-              interfaces.begin(), interfaces.end(),
-              [&](const auto& i) { return i.address == c->local_address; });
-#else
-      const bool local_interface_ok = std::any_of(
-          interfaces.begin(), interfaces.end(),
-          [&](const auto& i) { return i.address == c->local_address; });
+        // Android can omit a live client's kernel-bound interface from its snapshot.
+        // The direct-address-pair check below still constrains both socket endpoints.
+        if (!c->incoming) return true;
 #endif
+        const auto interfaces = LocalIpInterfaces();
+#ifdef __ANDROID__
+        if (interfaces.empty()) return true;
+#endif
+        return std::any_of(interfaces.begin(), interfaces.end(),
+                           [&](const auto& i) { return i.address == c->local_address; });
+      }();
       if (MiniRtcIsDirectAddressPair(c->local_address.data(), c->local_address.size(),
                                     c->remote_address.data(), c->remote_address.size()) != 1 ||
           !local_interface_ok) {

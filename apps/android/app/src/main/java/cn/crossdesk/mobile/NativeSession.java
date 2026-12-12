@@ -62,7 +62,7 @@ final class NativeSession implements AutoCloseable {
     private final String customCaPath;
     private final boolean direct;
     private final String remote;
-    private String password, identity = "";
+    private String password, identity = "", localDeviceId = "";
     private final int port;
     private long handle;
     private volatile long activeHandle;
@@ -129,10 +129,11 @@ final class NativeSession implements AutoCloseable {
                     if (surface != null && surface.isValid()) nSurface(handle, surface);
                 }
                 nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
-                if (direct) join("");
+                if (direct) join(localDeviceId);
             } catch (Exception | LinkageError error) { fail(L10n.tr("安全存储或证书初始化失败，请重试或清除应用数据")); }
         });
     }
+    void setLocalDeviceId(String deviceId) { localDeviceId = deviceId; }
     void connectAs(String deviceId) {
         if (!direct && !remote.isEmpty() && !deviceId.isEmpty()) execute(() -> join(deviceId));
     }
@@ -359,6 +360,7 @@ final class NativeSession implements AutoCloseable {
                     else if (!remote.isEmpty() && (status == 0 || status == 4)) ui(() -> listener.status(L10n.tr("正在连接信令服务器…")));
                 } else if (type == 2) {
                     int status = event.getInt("status");
+                    String reason = event.optString("reason", "");
                     if (status == 1) {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         connected = true; main.removeCallbacks(timeout);
@@ -371,7 +373,10 @@ final class NativeSession implements AutoCloseable {
                     else {
                         String[] reasons = {"", "", "", L10n.tr("连接已断开"), L10n.tr("连接失败"), L10n.tr("远端已关闭连接"),
                                 L10n.tr("远端密码错误"), L10n.tr("找不到该设备 ID"), L10n.tr("远端当前不可用")};
-                        if (direct && status == 4) fail(L10n.tr("IP 直连失败，请检查电脑的直连地址和网络。"));
+                        if (direct && status == 4) {
+                            String diagnostic = L10n.tr("IP 直连失败，请检查电脑是否开启「允许他人远程协助」、直连地址及防火墙");
+                            fail(diagnostic + (reason.isEmpty() ? "。" : "（" + reason + "）。"));
+                        }
                         else fail(status >= 0 && status < reasons.length ? reasons[status] : L10n.tr("连接已结束"));
                     }
                 } else if (type == 4) {

@@ -1,5 +1,7 @@
 #include "mobile_device_trust.h"
 
+#include "minirtc.h"
+
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -7,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -68,6 +71,16 @@ class DeviceTrustIdentity::Impl {
         {"public_key", public_key_}, {"timestamp", timestamp}, {"signature", Sign(transcript)}}.dump();
   }
 
+  std::string ProveTrust(std::string_view nonce, const std::string& device_id,
+                        const std::string& name) const {
+    Require(IsHex(nonce, 32) && Label(device_id) && Label(name));
+    const auto transcript = nlohmann::json::array({"crossdesk.device-trust.v1", nonce,
+        public_key_, device_id, name}).dump();
+    return nlohmann::json{{"type", "device_trust_proof"}, {"version", 1}, {"nonce", nonce},
+        {"public_key", public_key_}, {"device_id", device_id}, {"name", name},
+        {"signature", Sign(transcript)}}.dump();
+  }
+
   // nullopt: ordinary control message; empty: unsupported/malformed challenge.
   // No peer-controlled parse or crypto exception may escape a data callback.
   std::optional<std::string> ChallengeResponse(std::string_view data,
@@ -79,17 +92,10 @@ class DeviceTrustIdentity::Impl {
           message["type"] != "device_trust_challenge") return std::nullopt;
       if (!message.at("version").is_number_integer() || message.at("version") != 1 ||
           !message.at("nonce").is_string()) return std::string{};
-      const auto nonce = message.at("nonce").get<std::string>();
-      if (!IsHex(nonce, 32) || !Label(device_id) || !Label(name)) return std::string{};
-      const auto transcript = nlohmann::json::array({"crossdesk.device-trust.v1", nonce,
-          public_key_, device_id, name}).dump();
-      return nlohmann::json{{"type", "device_trust_proof"}, {"version", 1}, {"nonce", nonce},
-          {"public_key", public_key_}, {"device_id", device_id}, {"name", name},
-          {"signature", Sign(transcript)}}.dump();
+      return ProveTrust(message.at("nonce").get_ref<const std::string&>(), device_id, name);
     } catch (const std::exception&) { return std::string{}; }
   }
 
- private:
   std::string Sign(std::string_view transcript) const {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     std::array<unsigned char, 64> signature{};
@@ -99,6 +105,7 @@ class DeviceTrustIdentity::Impl {
                 reinterpret_cast<const unsigned char*>(transcript.data()), transcript.size()) == 1 && size == 64);
     return Hex(signature.data(), signature.size());
   }
+ private:
   static std::string TrimAscii(std::string_view value) {
     constexpr char whitespace[] = " \t\r\n\f\v";
     const auto begin = value.find_first_not_of(whitespace);
@@ -142,6 +149,13 @@ std::string DeviceTrustIdentity::PairingInfo(const std::string& id, const std::s
 }
 const std::string& DeviceTrustIdentity::PublicKey() const { return impl_->PublicKey(); }
 const std::string& DeviceTrustIdentity::Fingerprint() const { return impl_->Fingerprint(); }
+std::string DeviceTrustIdentity::Sign(std::string_view transcript) const {
+  return impl_->Sign(transcript);
+}
+std::string DeviceTrustIdentity::ProveTrust(std::string_view nonce, const std::string& id,
+                                          const std::string& name) const {
+  return impl_->ProveTrust(nonce, id, name);
+}
 std::string DeviceTrustIdentity::SignAccountBind(std::string_view username, std::string_view device_id,
                                                int64_t timestamp) const {
   return impl_->SignAccountBind(username, device_id, timestamp);
@@ -166,4 +180,117 @@ bool DeviceTrustIdentity::IsChallenge(std::string_view data) noexcept {
     return message.is_object() && message.contains("type") && message["type"] == "device_trust_challenge";
   } catch (const std::exception&) { return false; }
 }
+
+class MobileDeviceLogin::Impl {
+ public:
+  ~Impl() { Finish(); }
+  bool Pending() const { return phase_ != Phase::Idle; }
+
+  int Exchange(MiniRtcSignalExchangeStage stage, std::string_view raw_message,
+               const DeviceTrustIdentity* identity, char* response, size_t capacity) {
+    if (stage == MiniRtcSignalExchangeStage::IncomingMessage && !Pending()) return 0;
+    auto output = [&](const nlohmann::json& reply) {
+      std::string text = reply.dump();
+      int result = -1;
+      if (response && text.size() <= capacity) {
+        std::memcpy(response, text.data(), text.size());
+        result = static_cast<int>(text.size());
+      }
+      DeviceTrustIdentity::ClearSecret(text);
+      return result;
+    };
+    if (stage == MiniRtcSignalExchangeStage::PrepareLogin) Finish();
+    try {
+      auto message = nlohmann::json::parse(raw_message.begin(), raw_message.end());
+      LoginGuard message_guard{message};
+      if (!message.is_object()) return Fail();
+      if (stage == MiniRtcSignalExchangeStage::PrepareLogin) {
+        if (!identity) return Fail();  // Never fall back when secure key storage fails.
+        const auto& login = message.at("user_id").get_ref<const std::string&>();
+        for (auto it = message.begin(); it != message.end(); ++it) {
+          if (it.key() != "user_id" && it.key() != "password" &&
+              it.key() != "reconnect_token" && it.key() != "reconnect_version")
+            request_[it.key()] = it.value();
+        }
+        const auto at = login.find('@');
+        request_["user_id"] = login.substr(0, at);
+        if (at != std::string::npos) password_ = login.substr(at + 1);
+        request_["device_key"] = {{"version", 1}, {"public_key", identity->PublicKey()}};
+        phase_ = Phase::AwaitingChallenge;
+        const int result = output(request_);
+        return result < 0 ? Fail() : result;
+      }
+      const auto type = message.value("type", "");
+      if (type == "login_challenge") {
+        if (!identity || phase_ != Phase::AwaitingChallenge ||
+            message.value("device_key_version", 0) != 1 ||
+            message.value("user_id", "") != request_.value("user_id", "")) return Fail();
+        const auto nonce = message.value("nonce", "");
+        if (nonce.size() != 64 || !std::all_of(nonce.begin(), nonce.end(),
+            [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+          return Fail();
+        const auto id = request_.value("user_id", "");
+        auto reply = request_;
+        LoginGuard reply_guard{reply};
+        if (message.value("password_required", false)) {
+          if (id.empty() || id.rfind("C-", 0) == 0 || password_.empty()) return Fail();
+          reply["user_id"] = id + "@" + password_;
+        }
+        std::string transcript = nlohmann::json::array(
+            {"crossdesk.device-login.v1", id, identity->PublicKey(), nonce}).dump();
+        reply["device_key"]["nonce"] = nonce;
+        reply["device_key"]["signature"] = identity->Sign(transcript);
+        DeviceTrustIdentity::ClearSecret(transcript);
+        DeviceTrustIdentity::ClearSecret(password_);
+        phase_ = Phase::AwaitingResult;
+        const int result = output(reply);
+        return result < 0 ? Fail() : result;
+      }
+      if (type == "login") {
+        if (message.value("status", "") == "success") {
+          if (phase_ != Phase::AwaitingResult || message.value("device_key_version", 0) != 1)
+            return Fail();
+          const auto assigned = message.value("user_id", "");
+          const auto expected = request_.value("user_id", "");
+          if (assigned.empty() || (!expected.empty() && assigned != expected &&
+                                  assigned.rfind(expected + "@", 0) != 0)) return Fail();
+        }
+        Finish();
+      }
+      return 0;
+    } catch (const std::exception&) {
+      return Fail();
+    }
+  }
+
+ private:
+  struct LoginGuard {
+    nlohmann::json& message;
+    ~LoginGuard() {
+      const auto id = message.find("user_id");
+      if (id != message.end() && id->is_string())
+        DeviceTrustIdentity::ClearSecret(id->get_ref<std::string&>());
+    }
+  };
+  enum class Phase { Idle, AwaitingChallenge, AwaitingResult };
+  void Finish() {
+    DeviceTrustIdentity::ClearSecret(password_);
+    request_.clear();
+    phase_ = Phase::Idle;
+  }
+  int Fail() {
+    Finish();
+    return -1;
+  }
+  Phase phase_ = Phase::Idle;
+  nlohmann::json request_ = nlohmann::json::object();
+  std::string password_;
+};
+MobileDeviceLogin::MobileDeviceLogin() : impl_(std::make_unique<Impl>()) {}
+MobileDeviceLogin::~MobileDeviceLogin() = default;
+int MobileDeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, std::string_view message,
+                               const DeviceTrustIdentity* identity, char* response, size_t capacity) {
+  return impl_->Exchange(stage, message, identity, response, capacity);
+}
+bool MobileDeviceLogin::Pending() const { return impl_->Pending(); }
 }  // namespace crossdesk::mobile_controller

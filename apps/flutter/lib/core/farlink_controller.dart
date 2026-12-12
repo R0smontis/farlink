@@ -1458,8 +1458,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       'signature': signed['signature'] as String? ?? '',
       'platform': Platform.isIOS ? 'ios' : 'android',
       'host_name': Platform.localHostname,
-      'auto_trust_enabled': false,
+      'auto_trust_enabled': true,
     };
+
 
     final res = await MobileAccountClient.login(
       host: targetHost,

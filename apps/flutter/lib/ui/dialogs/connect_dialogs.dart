@@ -197,9 +197,10 @@ class _LanConnectDialogState extends State<LanConnectDialog> {
             ShadInput(
               controller: _pwCtrl,
               obscureText: true,
-              placeholder: const Text('访问密码'),
+              placeholder: const Text('访问密码（同账号 / 已信任设备可留空）'),
               onSubmitted: (_) => _submit(),
             ),
+
             const SizedBox(height: 12),
             Row(
               children: [

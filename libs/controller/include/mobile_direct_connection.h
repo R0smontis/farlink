@@ -24,7 +24,8 @@ class DirectConnection {
   static std::string Endpoint(const std::string& input);
   bool Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
              const std::string& password,
-             std::function<void(MiniRtcConnectionStatus)> notify);
+             std::function<void(MiniRtcConnectionStatus, const std::string& reason)> notify,
+             std::function<std::string(const std::string& nonce)> prove_trust = {});
   bool Status(MiniRtcConnectionStatus status);
   std::string RemotePeerId() const;
   void Stop();

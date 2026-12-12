@@ -84,23 +84,35 @@ int main() {
     const auto path = (dir / "inbound-policy.ini").string();
     ConfigCenter local(path);
     ConfigCenter machine((dir / "managed-inbound-policy.ini").string());
-    Expect(!local.IsRemoteAssistAllowed() && !local.AllowSameAccountControl(),
-           "a fresh host needs explicit local consent for incoming assistance and account trust");
-    Expect(local.SetRemoteAssistAllowed(true) == 0 && local.SetAllowSameAccountControl(true) == 0 &&
+    Expect(!local.IsRemoteAssistAllowed() && local.AllowSameAccountControl(),
+           "a fresh host requires assistance consent but allows same-account control by default");
+    Expect(local.SetRemoteAssistAllowed(true) == 0 &&
                machine.ApplySharedHostConfig(local.ExportSharedHostConfig()) == 0 &&
                machine.IsRemoteAssistAllowed() && machine.AllowSameAccountControl(),
            "the machine host receives the local policy through shared host settings");
     Expect(local.SetRemoteAssistAllowed(false) == 0 && local.SetAllowSameAccountControl(false) == 0 &&
+               !local.AllowSameAccountControl() &&
                machine.ApplySharedHostConfig(local.ExportSharedHostConfig()) == 0,
            "a machine host can apply and persist revocation of both policies");
     ConfigCenter reopened((dir / "managed-inbound-policy.ini").string());
     Expect(reopened.ApplySharedHostConfig("[Settings]\nshared_identity_config_version=1\n") == 0 &&
                !reopened.IsRemoteAssistAllowed() && !reopened.AllowSameAccountControl(),
            "a legacy IPC settings snapshot cannot reopen a restricted host");
-    SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=unknown\nallow_same_account_control=yes\n");
-    ConfigCenter malformed(path);
-    Expect(!malformed.IsRemoteAssistAllowed() && !malformed.AllowSameAccountControl(),
-           "malformed local preferences do not opt a host in");
+    SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=true\n");
+    ConfigCenter unconfigured(path);
+    Expect(unconfigured.IsRemoteAssistAllowed() && unconfigured.AllowSameAccountControl(),
+           "a profile without a same-account preference allows same-account control");
+    SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=true\nallow_same_account_control=false\n");
+    ConfigCenter restricted(path);
+    Expect(restricted.IsRemoteAssistAllowed() && !restricted.AllowSameAccountControl(),
+           "explicit false disables same-account control even when assistance is allowed");
+    for (const char* value : {"yes", "unknown"}) {
+      SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=unknown\nallow_same_account_control=" +
+                        std::string(value) + "\n");
+      ConfigCenter malformed(path);
+      Expect(!malformed.IsRemoteAssistAllowed() && !malformed.AllowSameAccountControl(),
+             "malformed local preferences do not opt a host in");
+    }
   }
   {
     const auto path = (dir / "desktop_prefs.ini").string();

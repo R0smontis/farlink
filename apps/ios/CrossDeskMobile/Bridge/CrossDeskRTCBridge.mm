@@ -33,6 +33,7 @@ namespace {
 
 using crossdesk::mobile_controller::DeviceTrustIdentity;
 using crossdesk::mobile_controller::DirectConnection;
+using crossdesk::mobile_controller::MobileDeviceLogin;
 
 using crossdesk::ControlType;
 using crossdesk::FileTransferAck;
@@ -67,10 +68,12 @@ struct OutgoingFile {
 
 enum class PeerRole { Identity, Controller };
 
+struct RTCState;
 struct CallbackContext {
   __weak CrossDeskRTCBridge *owner = nil;
   PeerRole role = PeerRole::Identity;
   DirectConnection *direct = nullptr;
+  RTCState *state = nullptr;
   uint64_t generation = 0;
 };
 
@@ -81,6 +84,7 @@ struct PresenceRequest {
 
 struct RTCState {
   DirectConnection direct;
+  MobileDeviceLogin identity_login_exchange, controller_login_exchange;
   std::unique_ptr<DeviceTrustIdentity> trust;
   MiniRtcPeerPtr *identity_peer = nullptr;
   MiniRtcPeerPtr *controller_peer = nullptr;
@@ -460,6 +464,20 @@ void OnSignalState(MiniRtcSignalStatus status, const char *, size_t, void *user_
   }
 }
 
+int OnSignalExchange(MiniRtcSignalExchangeStage stage, const char *message, size_t size,
+                     char *response, size_t capacity, void *user_data) {
+  auto *context = static_cast<CallbackContext *>(user_data);
+  CrossDeskRTCBridge *owner = context ? context->owner : nil;
+  if (!owner || !context->state || !message ||
+      (context->role == PeerRole::Controller &&
+       ![owner isControllerGenerationActive:context->generation])) return -1;
+  auto *state = context->state;
+  auto &exchange = context->role == PeerRole::Controller
+                       ? state->controller_login_exchange : state->identity_login_exchange;
+  return exchange.Exchange(stage, std::string_view(message, size), state->trust.get(),
+                           response, capacity);
+}
+
 void OnSignalMessage(const char *message, size_t size, void *user_data) {
   auto *context = static_cast<CallbackContext *>(user_data);
   CrossDeskRTCBridge *owner = context ? context->owner : nil;
@@ -525,6 +543,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   params.on_receive_video_frame = OnVideoFrame;
   params.on_signal_status = OnSignalState;
   params.on_signal_message = OnSignalMessage;
+  params.on_signal_exchange = OnSignalExchange;
   params.on_connection_status = OnConnectionState;
   params.on_net_status_report = OnNetworkStats;
   params.user_id = user_id.c_str();
@@ -598,8 +617,10 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     _state = std::make_unique<RTCState>();
     _state->identity_context.owner = self;
     _state->identity_context.role = PeerRole::Identity;
+    _state->identity_context.state = _state.get();
     _state->controller_context.owner = self;
     _state->controller_context.role = PeerRole::Controller;
+    _state->controller_context.state = _state.get();
     _state->controller_context.direct = &_state->direct;
     _rtcQueue = dispatch_queue_create("cn.crossdesk.mobile.minirtc",
                                       DISPATCH_QUEUE_SERIAL);
@@ -1366,18 +1387,28 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     __weak CrossDeskRTCBridge *owner = self;
     const auto endpoint = _state->pending_remote_id;
     dispatch_queue_t queue = _rtcQueue;
-    auto notify = [owner, queue, endpoint, generation](MiniRtcConnectionStatus status) {
+    auto notify = [owner, queue, endpoint, generation](MiniRtcConnectionStatus status,
+                                                     const std::string &reason) {
       const std::string remote = endpoint;
+      const std::string error = reason;
       const uint64_t attempt = generation;
       __weak CrossDeskRTCBridge *bridge = owner;
       dispatch_async(queue, ^{
-        [bridge handleConnectionState:static_cast<CrossDeskConnectionState>(status)
-                            remoteID:remote generation:attempt];
+        CrossDeskRTCBridge *strong_bridge = bridge;
+        if (!strong_bridge || ![strong_bridge isControllerGenerationCurrent:attempt]) return;
+        if (!error.empty()) NSLog(@"CrossDesk LAN connection ended (%s)", error.c_str());
+        [strong_bridge handleConnectionState:static_cast<CrossDeskConnectionState>(status)
+                                   remoteID:remote generation:attempt];
       });
     };
+    auto *state = _state.get();
+    const std::string device_id = state->controller_login.size() > 2 ? state->controller_login : "ios";
+    auto prove_trust = [state, device_id](const std::string &nonce) {
+      return state->trust->ProveTrust(nonce, device_id, "CrossDesk iOS");
+    };
     if (!_state->trust || !_state->direct.Start(_state->controller_peer, endpoint,
-                                                _state->pending_password, notify))
-      notify(MiniRtcConnectionFailed);
+                                                _state->pending_password, notify, prove_trust))
+      notify(MiniRtcConnectionFailed, {});
     _state->pending_password.clear();
     return;
   }
@@ -1926,7 +1957,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         if (![self isControllerGenerationActive:generation] || !self->_state->controller_peer ||
             !self->_state->trust) return;
         auto proof = self->_state->trust->ChallengeResponse(challenge,
-            self->_state->identity_base, "CrossDesk iOS");
+            self->_state->identity_base.empty() ? "ios" : self->_state->identity_base, "CrossDesk iOS");
         if (proof && !proof->empty())
           MiniRtcSendReliableDataFrame(self->_state->controller_peer, proof->data(), proof->size(), kControlStream);
       });

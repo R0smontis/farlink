@@ -3,13 +3,15 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <windows.h>
+#include <shellapi.h>
 
 #include <memory>
 
 #include "farlink_native_plugin.h"
 #include "win32_window.h"
 
-// A window that does nothing but host a Flutter view.
+// The main Flutter window and its background-host system tray lifecycle.
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
@@ -24,6 +26,16 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void AddTrayIcon();
+  void RemoveTrayIcon();
+  void ShowMainWindow();
+  void ShowTrayMenu();
+  void RequestQuit();
+
+  NOTIFYICONDATAW tray_icon_{};
+  bool tray_icon_added_ = false;
+  bool allow_quit_ = false;
+
   // The project to run.
   flutter::DartProject project_;
 

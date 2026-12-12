@@ -54,6 +54,7 @@ struct Session {
   jobject owner = nullptr;
   jmethodID event_method = nullptr, audio_method = nullptr, frame_method = nullptr;
   mobile_controller::DirectConnection direct;
+  mobile_controller::MobileDeviceLogin identity_login_exchange, controller_login_exchange;
   MiniRtcPeerPtr* identity = nullptr;
   MiniRtcPeerPtr* controller = nullptr;
   CallbackContext identity_context{this, false}, controller_context{this, true};
@@ -172,6 +173,15 @@ void Signal(MiniRtcSignalStatus status, const char*, size_t, void* user) {
   const auto generation = ctx->owner->signal_generation.load();
   ctx->owner->Event(1, {{"controller", ctx->controller}, {"status", status}, {"generation", generation}});
 }
+int SignalExchange(MiniRtcSignalExchangeStage stage, const char* data, size_t size,
+                   char* response, size_t capacity, void* user) {
+  auto* ctx = static_cast<CallbackContext*>(user);
+  if (!ctx || !ctx->owner || ctx->owner->stopping || !data) return -1;
+  auto& exchange = ctx->controller ? ctx->owner->controller_login_exchange
+                                   : ctx->owner->identity_login_exchange;
+  return exchange.Exchange(stage, std::string_view(data, size), ctx->owner->trust.get(),
+                           response, capacity);
+}
 void SignalMessage(const char* data, size_t size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
   if (!ctx || !ctx->owner || ctx->owner->stopping || ctx->controller || !data || !size || size > 1024 * 1024) return;
@@ -208,7 +218,8 @@ void Data(const char* data, size_t size, const char*, size_t,
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
   if (name == kControlStream) {
     if (auto proof = ctx->owner->trust->ChallengeResponse(std::string_view(data, size),
-            ctx->owner->controller_login.substr(2), "CrossDesk Android")) {
+            ctx->owner->controller_login.size() > 2
+                ? ctx->owner->controller_login.substr(2) : "android", "CrossDesk Android")) {
       ctx->owner->Send(kControlStream, *proof);
       return;
     }
@@ -302,6 +313,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.video_degradation_preference = MiniRtcVideoDegradationPreference::Balanced;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
+  p.on_signal_exchange = SignalExchange;
   p.on_net_status_report = Network; p.on_receive_data_buffer = Data;
   p.on_receive_video_frame = Video; p.on_receive_audio_buffer = Audio;
   p.user_id = (controller ? s->controller_login : s->identity_login).c_str();
@@ -453,7 +465,15 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
                           kClipboardStream, kFileStream, kFileFeedbackStream}) MiniRtcAddDataStream(s->controller, name, true);
   if (s->remote.find(':') != std::string::npos) {
     return s->direct.Start(s->controller, s->remote, String(env, password),
-        [s](MiniRtcConnectionStatus status) { s->Event(2, {{"status", status}}); });
+        [s](MiniRtcConnectionStatus status, const std::string& reason) {
+          json event = {{"status", status}};
+          if (!reason.empty()) event["reason"] = reason;
+          s->Event(2, event);
+        },
+        [s](const std::string& nonce) {
+          const auto device_id = s->controller_login.size() > 2 ? s->controller_login : "android";
+          return s->trust->ProveTrust(nonce, device_id, "CrossDesk Android");
+        });
   }
   if (MiniRtcInit(s->controller) != 0) return false;
   const auto join = s->remote + "@" + String(env, password);

@@ -719,8 +719,8 @@ int ConfigCenter::Load() {
       ini_->GetValue(section_, "headless_virtual_display", "")) == "true";
   account_auto_trust_enabled_.store(
       ini_->GetBoolValue(section_, "account_auto_trust_enabled", true));
-  allow_same_account_control_.store(std::string_view(
-      ini_->GetValue(section_, "allow_same_account_control", "false")) == "true");
+  const char* allow_same = ini_->GetValue(section_, "allow_same_account_control", nullptr);
+  allow_same_account_control_.store(!allow_same || std::string_view(allow_same) == "true");
   save_remote_previews_.store(
       ini_->GetBoolValue(section_, "save_remote_previews", true));
   pause_video_when_minimized_.store(

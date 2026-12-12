@@ -395,6 +395,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     try {
                         producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
                         session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
+                        if (direct) session.setLocalDeviceId(deviceId);
                         session.detachSurfaceSync();
                         producer.setSize(1280, 720);
                         producer.setCallback(this);

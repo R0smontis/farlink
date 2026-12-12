@@ -61,7 +61,8 @@ UsePreviousLanguage=yes
 UsePreviousSetupType=yes
 UsePreviousPrivileges=no
 
-CloseApplications=no
+CloseApplications=force
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 
 Uninstallable=yes
@@ -93,7 +94,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "*.pdb,*.lib,*.exp"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -101,3 +102,34 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "*.pdb,*.lib,*.exp"; Flag
 [Icons]
 Name: "{group}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\farlink_app.exe"
 Name: "{autodesktop}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\farlink_app.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\farlink_app.exe"; Description: "{cm:LaunchProgram,{#StringChange(FarlinkAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure StopRunningFarlink();
+var
+  QuitMessage: LongInt;
+  ResultCode: Integer;
+begin
+  QuitMessage := RegisterWindowMessage('FarlinkFlutterQuit');
+  if QuitMessage <> 0 then
+    PostBroadcastMessage(QuitMessage, 0, 0);
+  Sleep(600);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM farlink_app.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningFarlink();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningFarlink();
+  Result := True;
+end;

@@ -30,13 +30,20 @@ std::string DirectConnection::Endpoint(const std::string& input) {
 
 bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
                              const std::string& password,
-                             std::function<void(MiniRtcConnectionStatus)> notify) {
-  if (!peer || impl_->worker.joinable() || !lan::ValidPassword(password)) return false;
+                             std::function<void(MiniRtcConnectionStatus, const std::string&)> notify,
+                             std::function<std::string(const std::string&)> prove_trust) {
+  if (!peer || impl_->worker.joinable() ||
+      (!(password.empty() && prove_trust) && !lan::ValidPassword(password))) return false;
   try {
     impl_->stopping = false;
     lan::SessionManager::Hooks hooks;
     hooks.attached = [](const auto&) {};
-    hooks.connected = [notify](const auto&) { notify(MiniRtcConnectionConnected); };
+    hooks.connected = [notify](const auto&) { notify(MiniRtcConnectionConnected, {}); };
+    if (prove_trust) {
+      hooks.prove_trust = [prove_trust = std::move(prove_trust)](const std::string& nonce) {
+        return nlohmann::json::parse(prove_trust(nonce));
+      };
+    }
     hooks.closed = [this, notify](const auto& session) {
       if (impl_->stopping) return;
       const auto& reason = session->error;
@@ -45,7 +52,7 @@ bool DirectConnection::Start(MiniRtcPeerPtr* peer, const std::string& endpoint,
       if (reason == "AuthenticationRateLimited" || reason == "Busy")
         status = MiniRtcConnectionRemoteUnavailable;
       if (reason == "RemoteClosed") status = MiniRtcConnectionClosed;
-      notify(status);
+      notify(status, reason);
     };
     hooks.error = [](const auto&) {};
     auto manager = std::make_unique<lan::SessionManager>(peer, std::move(hooks));

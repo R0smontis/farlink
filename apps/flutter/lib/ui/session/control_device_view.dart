@@ -610,10 +610,62 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     });
   }
 
+  bool _canReconnectPasswordlessly(RemoteSessionState session) {
+    if (session.credentialRejected) return false;
+    final snapshot = ref.read(farlinkControllerProvider).snapshot;
+    if (session.lanAddress.isEmpty) {
+      if (snapshot.account.signedIn &&
+          snapshot.account.devices.any((a) => a.deviceId == session.remoteId)) {
+        return true;
+      }
+      if (snapshot.trustedDevices.any((t) => t.deviceId == session.remoteId)) {
+        return true;
+      }
+      return snapshot.unifiedDevices.any(
+        (d) =>
+            !d.lan &&
+            d.id == session.remoteId &&
+            (d.fromAccount || d.autoPaired || d.hasSavedPassword),
+      );
+    }
+    if (session.lanDeviceId.isNotEmpty &&
+        snapshot.trustedDevices.any((t) => t.deviceId == session.lanDeviceId)) {
+      return true;
+    }
+    return snapshot.unifiedDevices.any(
+      (d) =>
+          (d.lanAddress == session.lanAddress && d.lanPort == session.lanPort ||
+              d.preferredLanAddress == session.lanAddress &&
+                  d.preferredLanPort == session.lanPort) &&
+          (d.fromAccount || d.autoPaired || d.hasSavedPassword),
+    );
+  }
+
   Future<void> _reconnect(
     FarlinkController ctrl,
     RemoteSessionState session,
   ) async {
+    if (_canReconnectPasswordlessly(session)) {
+      await ctrl.disconnectActiveSession();
+      if (session.lanAddress.isEmpty) {
+        await ctrl.connectById(
+          remoteId: session.remoteId,
+          password: '',
+          rememberPassword: false,
+          viewOnly: session.watchOnly,
+        );
+      } else {
+        await ctrl.connectLan(
+          address: session.lanAddress,
+          port: session.lanPort,
+          savedDeviceId: session.lanDeviceId,
+          password: '',
+          rememberPassword: false,
+          viewOnly: session.watchOnly,
+        );
+      }
+      return;
+    }
     if (session.lanAddress.isEmpty) {
       final result =
           await showShadDialog<

@@ -7,11 +7,14 @@
 #ifndef _MOBILE_DEVICE_TRUST_H_
 #define _MOBILE_DEVICE_TRUST_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+
+enum class MiniRtcSignalExchangeStage;
 
 namespace crossdesk::mobile_controller {
 // The platform must durably save the seed in its secure store before using it.
@@ -27,12 +30,29 @@ class DeviceTrustIdentity {
   std::string PairingInfo(const std::string& device_id, const std::string& name) const;
   const std::string& PublicKey() const;
   const std::string& Fingerprint() const;
+  std::string Sign(std::string_view transcript) const;
+  std::string ProveTrust(std::string_view nonce, const std::string& device_id,
+                        const std::string& name) const;
   // Compact JSON proof using this identity and the canonical account-bind transcript.
   std::string SignAccountBind(std::string_view username, std::string_view device_id,
                              int64_t timestamp) const;
   // nullopt: ordinary control message; empty: unsupported/malformed challenge.
   std::optional<std::string> ChallengeResponse(std::string_view data,
       const std::string& device_id, const std::string& name) const noexcept;
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// One exchange per signaling peer; callbacks run on that peer's signaling thread.
+class MobileDeviceLogin {
+ public:
+  MobileDeviceLogin();
+  ~MobileDeviceLogin();
+  int Exchange(MiniRtcSignalExchangeStage stage, std::string_view raw_message,
+               const DeviceTrustIdentity* identity, char* response, size_t capacity);
+  bool Pending() const;
+
  private:
   class Impl;
   std::unique_ptr<Impl> impl_;

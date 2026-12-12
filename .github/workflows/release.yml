@@ -509,14 +509,22 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python build tooling
+        run: python3 -m pip install --upgrade pip setuptools wheel
+
       - name: Install Linux desktop & Flutter GTK dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang cmake ninja-build pkg-config \
+            clang cmake ninja-build pkg-config autoconf automake libtool xutils-dev \
             libgtk-3-dev liblzma-dev libstdc++-12-dev \
-            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libxi-dev libxinerama-dev \
+            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libxi-dev libxinerama-dev libxss-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libspa-0.2-dev \
             libdbus-1-dev libdrm-dev libfuse-dev libfuse3-dev \
             libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev \
