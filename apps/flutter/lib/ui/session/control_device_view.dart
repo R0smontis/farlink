@@ -1392,6 +1392,12 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   bool _useCurrentTouchTransform = false;
   Offset? _lastTouchPoint;
   Size? _lastTouchSize;
+  final Map<int, Offset> _touchPoints = <int, Offset>{};
+  Duration? _firstTouchDownStamp;
+  bool _twoFingerActive = false;
+  bool _twoFingerScrolled = false;
+  Offset? _twoFingerStartMid;
+  Offset? _twoFingerLastMid;
   final int _shellToken = FarlinkNativeBridge.allocateShellToken();
   bool _shellUpdateQueued = false;
   bool _shellBound = false;
@@ -1538,7 +1544,45 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
     _buttons = next;
   }
 
+  Offset _touchMidpoint() {
+    if (_touchPoints.isEmpty) return Offset.zero;
+    double sx = 0;
+    double sy = 0;
+    for (final p in _touchPoints.values) {
+      sx += p.dx;
+      sy += p.dy;
+    }
+    return Offset(sx / _touchPoints.length, sy / _touchPoints.length);
+  }
+
   void _finish(PointerEvent event) {
+    if (event.kind == PointerDeviceKind.touch) {
+      _touchPoints.remove(event.pointer);
+      if (_touchPoints.isEmpty) _firstTouchDownStamp = null;
+      if (_twoFingerActive) {
+        if (event is PointerCancelEvent) _twoFingerScrolled = true;
+        if (_touchPoints.isEmpty) {
+          if (mounted && !_twoFingerScrolled) {
+            final mid = _twoFingerLastMid ?? _twoFingerStartMid;
+            if (mid != null) {
+              _send(0, mid);
+              _send(3, mid);
+              _send(4, mid);
+            }
+          }
+          _twoFingerActive = false;
+          _twoFingerScrolled = false;
+          _twoFingerStartMid = null;
+          _twoFingerLastMid = null;
+          _pointer = null;
+          _buttons = 0;
+          _useCurrentTouchTransform = false;
+          _lastTouchPoint = null;
+          _lastTouchSize = null;
+        }
+        return;
+      }
+    }
     if (_pointer != event.pointer) return;
     if (_shellExportPointer) {
       _shellExportPointer = false;
@@ -1573,9 +1617,40 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       behavior: HitTestBehavior.opaque,
       onPointerHover: (event) => _send(0, event.localPosition),
       onPointerDown: (event) {
-        if (_pointer != null) return;
         final location = _capturedLocation(event);
         if (location == null) return;
+        if (event.kind == PointerDeviceKind.touch) {
+          if (_touchPoints.isEmpty) {
+            _firstTouchDownStamp = event.timeStamp;
+          }
+          final withinTwoFingerWindow =
+              !_useCurrentTouchTransform &&
+              _firstTouchDownStamp != null &&
+              (event.timeStamp - _firstTouchDownStamp!).inMilliseconds <= 250;
+          if (_touchPoints.isNotEmpty &&
+              !_twoFingerActive &&
+              !withinTwoFingerWindow) {
+            // Preserve the captured single-finger contact after layout shifts or long holds.
+            return;
+          }
+          _touchPoints[event.pointer] = location;
+          if (_touchPoints.length >= 2) {
+            if (!_twoFingerActive) {
+              // Cancel any single-finger press before switching to 2-finger gesture.
+              if (_buttons != 0) {
+                _buttonsChanged(0, _lastTouchPoint ?? location, _lastTouchSize);
+              }
+              _pointer = null;
+              _twoFingerActive = true;
+              _twoFingerScrolled = false;
+              final mid = _touchMidpoint();
+              _twoFingerStartMid = mid;
+              _twoFingerLastMid = mid;
+            }
+            return;
+          }
+        }
+        if (_pointer != null) return;
         _pointer = event.pointer;
         if (_shellBound &&
             event.kind == PointerDeviceKind.mouse &&
@@ -1591,13 +1666,43 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           }));
           return;
         }
+        if (event.kind == PointerDeviceKind.touch) {
+          final touchButtons =
+              event.buttons != 0 ? event.buttons : kPrimaryButton;
+          _buttonsChanged(touchButtons, location);
+          return;
+        }
         _buttonsChanged(event.buttons, location);
       },
       onPointerMove: (event) {
-        if (_pointer != event.pointer || _shellExportPointer) return;
         final location = _capturedLocation(event);
         if (location == null) return;
-        _buttonsChanged(event.buttons, location);
+        if (event.kind == PointerDeviceKind.touch) {
+          if (_touchPoints.containsKey(event.pointer)) {
+            _touchPoints[event.pointer] = location;
+          }
+          if (_twoFingerActive) {
+            final mid = _touchMidpoint();
+            final prev = _twoFingerLastMid ?? mid;
+            final delta = mid - prev;
+            _twoFingerLastMid = mid;
+            final start = _twoFingerStartMid ?? mid;
+            if (!_twoFingerScrolled && (mid - start).distance >= 12) {
+              _twoFingerScrolled = true;
+            }
+            if (_twoFingerScrolled) {
+              if (delta.dy != 0) _send(7, mid, delta.dy);
+              if (delta.dx != 0) _send(8, mid, delta.dx);
+            }
+            return;
+          }
+        }
+        if (_pointer != event.pointer || _shellExportPointer) return;
+        final nextButtons =
+            event.kind == PointerDeviceKind.touch && event.buttons == 0
+            ? kPrimaryButton
+            : event.buttons;
+        _buttonsChanged(nextButtons, location);
         _send(0, location);
       },
       onPointerUp: _finish,

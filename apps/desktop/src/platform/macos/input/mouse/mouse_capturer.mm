@@ -18,7 +18,7 @@ namespace crossdesk {
 
 namespace {
 
-int SlintButtonFromCg(CGMouseButton button) {
+int ButtonFromCg(CGMouseButton button) {
   switch (button) {
     case kCGMouseButtonLeft:
       return 1;
@@ -103,12 +103,12 @@ static CGEventRef MouseCaptureCallback(CGEventTapProxy proxy, CGEventType type,
     case kCGEventLeftMouseUp:
     case kCGEventRightMouseUp:
     case kCGEventOtherMouseUp: {
-      const int slint_button = SlintButtonFromCg(static_cast<CGMouseButton>(
+      const int button = ButtonFromCg(static_cast<CGMouseButton>(
           CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber)));
       const bool down = type == kCGEventLeftMouseDown ||
                         type == kCGEventRightMouseDown ||
                         type == kCGEventOtherMouseDown;
-      if (slint_button != 0) capturer->DeliverButton(slint_button, down);
+      if (button != 0) capturer->DeliverButton(button, down);
       return nullptr;
     }
     case kCGEventScrollWheel: {

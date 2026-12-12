@@ -32,9 +32,6 @@
 #include "absolute_mouse_position.h"
 
 #include "web_clipboard_protocol.h"
-#ifdef __OHOS__
-#include "platform/harmony/input/system_shortcuts.h"
-#endif
 
 #if _WIN32
 #include "desktop_transition_policy.h"

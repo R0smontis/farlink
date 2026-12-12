@@ -1598,6 +1598,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _publishMobileLocal();
   }
 
+  bool get supportsAutoServerCertInspect =>
+      (_ffi != null && _ffi!.supportsServerCertInspection) ||
+      state.mobileViewer;
+
   Future<ServerCertificateInfo> inspectServerCertificate({
     String? host,
     int? port,

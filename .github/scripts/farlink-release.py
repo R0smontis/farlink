@@ -18,8 +18,8 @@ from typing import Iterable
 
 
 ALL_PLATFORMS = ("macos", "windows", "linux", "android", "ios")
-CORE_PLATFORMS = ("macos", "windows", "android", "ios")
-STACKS = ("flutter", "legacy")
+CORE_PLATFORMS = ("macos", "windows", "linux", "android", "ios")
+STACKS = ("flutter",)
 CHANNELS = ("prerelease", "stable")
 SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -229,10 +229,7 @@ def expected_assets(platforms: Iterable[str], client_stack: str, asset_version: 
                 f"farlink-windows-x64-{asset_version}-portable.zip",
             ]
         elif platform == "linux":
-            result[platform] = [
-                f"farlink-linux-amd64-{asset_version}.deb",
-                f"farlink-virtual-desktop-xfce-linux-amd64-{asset_version}.deb",
-            ]
+            result[platform] = [f"farlink-linux-amd64-{asset_version}.tar.gz"]
         elif platform == "android":
             result[platform] = [f"farlink-android-arm64-{asset_version}.apk"]
         elif platform == "ios":
@@ -460,10 +457,9 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--channel", default=os.environ.get("RELEASE_CHANNEL", "prerelease"))
     plan.add_argument("--build-only", default=os.environ.get("BUILD_ONLY", "false"))
     for platform in ALL_PLATFORMS:
-        default_val = "false" if platform == "linux" else "true"
         plan.add_argument(
             f"--{platform}",
-            default=os.environ.get(f"BUILD_{platform.upper()}", default_val),
+            default=os.environ.get(f"BUILD_{platform.upper()}", "true"),
         )
     plan.add_argument("--run-number", default=os.environ.get("GITHUB_RUN_NUMBER", "1"))
     plan.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", "1"))

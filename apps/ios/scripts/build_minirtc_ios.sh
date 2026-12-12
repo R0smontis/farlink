@@ -253,7 +253,7 @@ configure_xmake() {
 (
   cd "${WIRE_WORK_DIR}"
   configure_xmake "${WIRE_WORK_DIR}" "${WIRE_BUILD_DIR}" \
-    --CROSSDESK_BUILD_DESKTOP=false --CROSSDESK_BUILD_CLI=false
+    --CROSSDESK_BUILD_DESKTOP=false
 )
 
 # CI can persist the installed packages before compiling either archive.

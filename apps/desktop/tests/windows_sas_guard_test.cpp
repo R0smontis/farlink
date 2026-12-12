@@ -42,15 +42,6 @@ bool ExpectContains(const char *name, const std::string &value,
   return false;
 }
 
-bool ExpectNotContains(const char *name, const std::string &value,
-                       const std::string &unexpected) {
-  if (value.find(unexpected) == std::string::npos) {
-    return true;
-  }
-
-  std::cerr << name << " contains unexpected text: " << unexpected << "\n";
-  return false;
-}
 
 bool ExpectTrue(const char *name, bool value) {
   if (value) {
@@ -70,12 +61,6 @@ int main() {
     return 1;
   }
 
-  const std::string stream_window =
-      ReadFile(repo_root / "apps/desktop/src/gui/ui/stream_window.slint");
-  const std::string gui_application =
-      ReadFile(repo_root / "apps/desktop/src/gui/application/gui_application.cpp");
-  const std::string windows_service_runtime =
-      ReadFile(repo_root / "apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp");
   const std::string runtime_state_h =
       ReadFile(repo_root / "apps/desktop/src/gui/runtime/runtime_state.h");
   const std::string service_host =
@@ -89,31 +74,8 @@ int main() {
   ok &= ExpectTrue(
       "secure desktop input routing",
       crossdesk::IsSecureDesktopInteractionRequired("secure-desktop"));
-  ok &= ExpectContains("stream_window.slint", stream_window,
-                       "for shortcut in [\"Ctrl+Alt+Del\", \"Win+L\"]");
-  ok &= ExpectContains("stream_window.slint", stream_window,
-                       "root.send-shortcut(shortcut)");
-  ok &= ExpectContains("gui_application.cpp", gui_application,
-                       "std::string(shortcut) == \"Ctrl+Alt+Del\"");
-  ok &= ExpectContains("gui_application.cpp", gui_application,
-                       "ServiceCommandFlag::send_sas");
-  ok &= ExpectContains("gui_application.cpp", gui_application,
-                       "ServiceCommandFlag::lock_workstation");
-  ok &= ExpectNotContains("windows_service_runtime.cpp",
-                          windows_service_runtime, "sas_requires_lock_screen");
   ok &= ExpectContains("runtime_state.h", runtime_state_h,
                        "optimistic_windows_secure_desktop_until_tick_");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "kWindowsServiceSasSecureDesktopGraceMs");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "status->sas_secure_desktop_grace_active");
-  ok &=
-      ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                     "json.value(\"sas_secure_desktop_grace_active\", false)");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "status.sas_secure_desktop_grace_active");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "local_interactive_stage_ = \"secure-desktop\"");
   ok &= ExpectContains("service_host.h", service_host_h,
                        "sas_secure_desktop_until_tick_");
   ok &= ExpectContains("service_host.h", service_host_h,

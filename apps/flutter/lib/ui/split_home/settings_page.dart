@@ -90,6 +90,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool openAlways = false,
   }) async {
     if (_checkingServerCert || !mounted) return;
+    if (!openAlways && !ctrl.supportsAutoServerCertInspect) return;
     setState(() => _checkingServerCert = true);
     final info = await ctrl.inspectServerCertificate(host: host, port: port);
     if (!mounted) return;
@@ -112,11 +113,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   Future<void> _saveSelfHosted(FarlinkController ctrl) async {
     if (!_selfHosted) {
+      final local = ref.read(farlinkControllerProvider).snapshot.local;
+      final port =
+          int.tryParse(_portCtrl.text.trim()) ??
+          (local.serverPort > 0 ? local.serverPort : 9099);
       setState(() => _error = null);
       await ctrl.updateSettings({
         'self_hosted': false,
-        'server_host': '',
-        'server_port': 9099,
+        'server_host': _hostCtrl.text.trim(),
+        'server_port': port,
       });
       return;
     }

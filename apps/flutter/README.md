@@ -5,7 +5,7 @@
 需要 Apple Silicon 和 macOS 14 或更新版本。从 `src` 目录运行：
 
 ```sh
-xmake b -P apps/desktop -y farlink_core
+xmake b -y farlink_core
 cd apps/flutter
 flutter build macos --release
 ```

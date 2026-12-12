@@ -601,6 +601,11 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSurface)(JNIEnv* env, jclass, jlon
   if (surface && s->surface_ready && s->controller)
     MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(s->display.load()).c_str());
 }
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDetachSurface)(JNIEnv* env, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return;
+  s->Surface(env, nullptr);
+}
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSetLocalInterfaces)(
     JNIEnv* env, jclass, jobjectArray addresses) {
   std::vector<std::string> list;

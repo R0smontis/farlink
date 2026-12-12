@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart' show SelectableText;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -518,7 +517,7 @@ class _FingerprintCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 4),
-          SelectableText(
+          Text(
             fingerprint.isEmpty ? '—' : fingerprint,
             style: TextStyle(
               fontSize: 11.5,
@@ -568,7 +567,7 @@ class _MetaRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SelectableText(
+                Text(
                   value.isEmpty ? '—' : value,
                   style: TextStyle(
                     fontSize: 12,
@@ -580,7 +579,7 @@ class _MetaRow extends StatelessWidget {
                 if (secondary != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 1),
-                    child: SelectableText(
+                    child: Text(
                       secondary!,
                       style: TextStyle(fontSize: 11, color: tokens.textMuted),
                     ),
@@ -641,7 +640,7 @@ class _ChainEntryTile extends StatelessWidget {
           ),
           if (entry.sha256Fingerprint.isNotEmpty) ...[
             const SizedBox(height: 2),
-            SelectableText(
+            Text(
               'SHA-256: ${entry.sha256Fingerprint}',
               style: TextStyle(
                 fontSize: 10.5,

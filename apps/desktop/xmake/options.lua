@@ -29,7 +29,7 @@ function setup_options_and_dependencies(enable_dependencies)
         set_description("Build CrossDesk as a portable package that stores data beside the executable")
     option_end()
 
-    -- Keep options discoverable when switching back from a CLI-only build.
+    -- Keep options discoverable when only the mobile wire targets are enabled.
     if enable_dependencies == false then
         return
     end
@@ -53,7 +53,6 @@ function setup_options_and_dependencies(enable_dependencies)
     add_requireconfs("**.openssl", "**.openssl3",
         {version = "3.3.2", system = false, override = true})
     add_requires("spdlog 1.14.1", {system = false})
-    add_requires("slint 1.17.1", {configs = {shared = true}})
     if is_plat("linux") then
         add_requires("crossdesk_sdl3 3.2.26", {alias = "libsdl3", system = false,
             configs = {shared = false}})
@@ -65,5 +64,4 @@ function setup_options_and_dependencies(enable_dependencies)
     if not is_plat("macosx") then
         add_requires("libcurl 8.21.0", {configs = {shared = false, openssl3 = true}})
     end
-    add_requires("tinyfiledialogs 3.15.1")
 end

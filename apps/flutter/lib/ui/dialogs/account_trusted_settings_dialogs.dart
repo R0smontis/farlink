@@ -181,7 +181,9 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                         children: [
                           Expanded(
                             child: Text(
-                              friendlyError,
+                              needsCertTrust
+                                  ? friendlyError
+                                  : '账号操作出现过错误，设备列表可能未更新。',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: tokens.textPrimary,
@@ -338,9 +340,10 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                     _openCertDialog(ctrl, activeHost, activePort),
               ),
               const SizedBox(height: 12),
-              if (!serverConfigured) ...[
+              if (!serverConfigured && acct.error.isEmpty) ...[
                 Container(
                   padding: const EdgeInsets.all(12),
+                  margin: const EdgeInsets.only(bottom: 12),
                   decoration: BoxDecoration(
                     color: tokens.cardBg,
                     borderRadius: BorderRadius.circular(10),
@@ -375,7 +378,8 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                     ],
                   ),
                 ),
-              ] else ...[
+              ],
+              if (serverConfigured || acct.error.isNotEmpty) ...[
                 if (needsCertTrust) ...[
                   Container(
                     padding: const EdgeInsets.all(10),

@@ -41,17 +41,10 @@ bool CheckImage(const std::filesystem::path& file, ACTCTX_REQUESTED_RUN_LEVEL ex
 
 int wmain(int, wchar_t** argv) {
   const auto directory = std::filesystem::absolute(argv[0]).parent_path();
-#if CROSSDESK_PORTABLE
-  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_AS_INVOKER, true);
-#elif defined(CROSSDESK_DEBUG)
-  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_AS_INVOKER, false);
-#else
-  const bool app_ok = CheckImage(directory / L"farlink.exe", ACTCTX_RUN_LEVEL_REQUIRE_ADMIN, false);
-#endif
   const bool helper_ok = CheckImage(directory / L"farlink_session_helper.exe",
                                     ACTCTX_RUN_LEVEL_AS_INVOKER, false);
-  if (!app_ok || !helper_ok) {
-    std::cerr << "Windows manifest mismatch: application=" << app_ok << " helper=" << helper_ok << '\n';
+  if (!helper_ok) {
+    std::cerr << "Windows session helper manifest mismatch\n";
     return 1;
   }
   std::cout << "windows_manifest_resource_test: passed\n";

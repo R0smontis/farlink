@@ -21,7 +21,7 @@ val syncViewerJava = tasks.register<Sync>("syncFarlinkViewerJava") {
     into(viewerJava)
 }
 val syncViewerResources = tasks.register<Sync>("syncFarlinkViewerResources") {
-    from(legacyRes) { include("values*/strings.xml") }
+    from(legacyRes) { include("values*/strings.xml", "xml/network_security_config.xml") }
     into(viewerResources)
 }
 val buildViewerNative = tasks.register<Exec>("buildFarlinkViewerNative") {

@@ -77,8 +77,6 @@ int main() {
   const std::string gui_input_sources =
       ReadFile(repo_root / "apps/desktop/src/gui/runtime/peer_data_callbacks.cpp") + "\n" +
       ReadFile(repo_root / "apps/desktop/src/gui/features/input/keyboard_controller.cpp");
-  const std::string windows_service_runtime =
-      ReadFile(repo_root / "apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp");
   const std::string screen_capturer_cpp = ReadFile(
       repo_root / "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp");
 
@@ -88,9 +86,9 @@ int main() {
   ok &= ExpectContains("service_host.cpp", service_host,
                        "BuildSecureInputHelperMouseCommand");
   ok &= ExpectContains("targets.lua", targets,
-                       "target(\"crossdesk_session_helper\")");
+                       "target(\"farlink_session_helper\")");
   ok &= ExpectContains("targets.lua", targets,
-                       "add_files(crossdesk_windows_resource,");
+                       "farlink_session_helper.rc");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "EnablePerMonitorDpiAwareness");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
@@ -151,17 +149,11 @@ int main() {
                        "session_helper_report_interactive_stage_");
   ok &= ExpectContains("service_host.cpp", service_host,
                        "return SendSecureDesktopMouseInput");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "constexpr DWORD kWindowsServiceQueryTimeoutMs = 500");
   ok &=
       ExpectContains("screen_capturer_win.cpp", screen_capturer_cpp,
                      "constexpr DWORD kSecureDesktopStatusPipeTimeoutMs = 500");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "IsTransientWindowsServiceStatusError(status.error)");
   ok &= ExpectContains("screen_capturer_win.cpp", screen_capturer_cpp,
                        "IsTransientWindowsServiceStatusError(status.error)");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "Local Windows service temporarily unavailable");
   ok &= ExpectContains(
       "screen_capturer_win.cpp", screen_capturer_cpp,
       "Windows capturer secure desktop service temporarily \"\n"
@@ -237,8 +229,6 @@ int main() {
                        "interactive_stage == \"lock-screen\"");
   ok &= ExpectContains("gui_input_sources.cpp", gui_input_sources,
                        "RemoteAction remote_action{};");
-  ok &= ExpectContains("windows_service_runtime.cpp", windows_service_runtime,
-                       "previous_secure_desktop_interaction");
   ok &= ExpectNotContains(
       "gui_input_sources.cpp", gui_input_sources,
       "runtime->local_service_available_ &&\n"

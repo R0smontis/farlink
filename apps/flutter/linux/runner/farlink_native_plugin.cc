@@ -1,0 +1,411 @@
+#include "farlink_native_plugin.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "farlink_core.h"
+
+namespace {
+constexpr char kNativeChannel[] = "cn.farlink.app/native";
+constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
+
+using VideoCallbackSetter =
+    void (*)(FarlinkCore*, FarlinkVideoFrameCallback, void*);
+
+struct PixelFrame {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> pixels;
+};
+
+uint8_t ClampByte(int value) {
+  return static_cast<uint8_t>(std::clamp(value, 0, 255));
+}
+
+void ConvertNv12ToRgba(const uint8_t* nv12, size_t width, size_t height,
+                       uint8_t* rgba) {
+  const size_t stride = width * 4;
+  const uint8_t* uv = nv12 + width * height;
+  for (size_t row = 0; row < height; row += 2) {
+    const uint8_t* y0 = nv12 + row * width;
+    const uint8_t* y1 = y0 + width;
+    uint8_t* dst0 = rgba + row * stride;
+    uint8_t* dst1 = dst0 + stride;
+    for (size_t col = 0; col < width; col += 2) {
+      const int u = static_cast<int>(uv[col]) - 128;
+      const int v = static_cast<int>(uv[col + 1]) - 128;
+      const int r = 409 * v;
+      const int g = -100 * u - 208 * v;
+      const int b = 516 * u;
+      for (size_t x = 0; x != 2; ++x) {
+        const size_t offset = (col + x) * 4;
+        auto write = [&](uint8_t y, uint8_t* pixel) {
+          const int y_term = (y < 16 ? 0 : static_cast<int>(y) - 16) * 298 + 128;
+          pixel[0] = ClampByte((y_term + r) >> 8);
+          pixel[1] = ClampByte((y_term + g) >> 8);
+          pixel[2] = ClampByte((y_term + b) >> 8);
+          pixel[3] = 255;
+        };
+        write(y0[col + x], dst0 + offset);
+        write(y1[col + x], dst1 + offset);
+      }
+    }
+    uv += width;
+  }
+}
+
+class VideoTextureState;
+
+class VideoRegistry final {
+ public:
+  static VideoRegistry& Instance() {
+    static VideoRegistry registry;
+    return registry;
+  }
+
+  uintptr_t Insert(const std::shared_ptr<VideoTextureState>& state) {
+    std::lock_guard lock(mutex_);
+    const uintptr_t token = ++last_token_;
+    states_.emplace(token, state);
+    return token;
+  }
+
+  void Remove(uintptr_t token) {
+    std::lock_guard lock(mutex_);
+    states_.erase(token);
+  }
+
+  std::shared_ptr<VideoTextureState> Find(uintptr_t token) {
+    std::lock_guard lock(mutex_);
+    const auto found = states_.find(token);
+    return found == states_.end() ? nullptr : found->second;
+  }
+
+ private:
+  std::mutex mutex_;
+  uintptr_t last_token_ = 0;
+  std::unordered_map<uintptr_t, std::shared_ptr<VideoTextureState>> states_;
+};
+
+class VideoTextureState final {
+ public:
+  VideoTextureState(FlTextureRegistrar* registrar, FlPixelBufferTexture* texture,
+                    std::string remote_id)
+      : registrar_(registrar), texture_(texture), remote_id_(std::move(remote_id)) {}
+
+  void Deactivate() {
+    std::lock_guard lock(mutex_);
+    active_ = false;
+  }
+
+  gboolean CopyPixels(const uint8_t** buffer, uint32_t* width,
+                      uint32_t* height, GError**) {
+    std::lock_guard lock(mutex_);
+    if (!active_ || !latest_frame_) return FALSE;
+    // Keep the published frame alive through Flutter's texture upload. The
+    // callback may publish another frame concurrently, but the old buffer is
+    // retained until the next raster acquisition.
+    raster_frame_ = latest_frame_;
+    *buffer = raster_frame_->pixels.data();
+    *width = raster_frame_->width;
+    *height = raster_frame_->height;
+    return TRUE;
+  }
+
+  void Submit(const char* remote_id, const uint8_t* nv12, size_t nv12_size,
+              int32_t width, int32_t height) {
+    if (!remote_id || remote_id_ != remote_id || !nv12 || width <= 0 ||
+        height <= 0 || (width & 1) || (height & 1) || width > 16384 ||
+        height > 16384) {
+      return;
+    }
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > std::numeric_limits<size_t>::max() / h) return;
+    const size_t pixels = w * h;
+    if (pixels > std::numeric_limits<size_t>::max() / 4 ||
+        pixels > std::numeric_limits<size_t>::max() - pixels / 2) {
+      return;
+    }
+    const size_t required = pixels + pixels / 2;
+    const size_t rgba_size = pixels * 4;
+    if (nv12_size < required || rgba_size > kMaximumTextureBytes) return;
+
+    {
+      std::lock_guard lock(mutex_);
+      if (!active_) return;
+      std::shared_ptr<PixelFrame> writable;
+      for (auto& candidate : frame_pool_) {
+        if (!candidate) {
+          candidate = std::make_shared<PixelFrame>();
+          writable = candidate;
+          break;
+        }
+        if (candidate.use_count() == 1) {
+          writable = candidate;
+          break;
+        }
+      }
+      if (!writable) return;
+      if (writable->pixels.size() < rgba_size) {
+        try {
+          writable->pixels.resize(rgba_size);
+        } catch (...) {
+          return;
+        }
+      }
+      ConvertNv12ToRgba(nv12, w, h, writable->pixels.data());
+      writable->width = static_cast<uint32_t>(w);
+      writable->height = static_cast<uint32_t>(h);
+      latest_frame_ = std::move(writable);
+    }
+
+    // Texture notifications must be delivered on the GLib main context, not
+    // from MiniRTC's decoder thread.
+      auto pending_state = VideoRegistry::Instance().Find(token_);
+    auto* pending = pending_state
+                        ? new (std::nothrow)
+                              std::shared_ptr<VideoTextureState>(
+                                  std::move(pending_state))
+                        : nullptr;
+    if (pending) g_idle_add_full(
+        G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
+          auto state = *static_cast<std::shared_ptr<VideoTextureState>*>(data);
+          if (!state) return G_SOURCE_REMOVE;
+          std::lock_guard lock(state->mutex_);
+          if (state->active_ && state->registrar_ && state->texture_) {
+            fl_texture_registrar_mark_texture_frame_available(
+                state->registrar_, FL_TEXTURE(state->texture_));
+          }
+          return G_SOURCE_REMOVE;
+        }, pending,
+        [](gpointer data) {
+          delete static_cast<std::shared_ptr<VideoTextureState>*>(data);
+        });
+  }
+
+  void SetToken(uintptr_t token) { token_ = token; }
+
+ private:
+  std::mutex mutex_;
+  FlTextureRegistrar* registrar_ = nullptr;
+  FlPixelBufferTexture* texture_ = nullptr;
+  std::string remote_id_;
+  uintptr_t token_ = 0;
+  bool active_ = true;
+  std::array<std::shared_ptr<PixelFrame>, 3> frame_pool_{{
+      std::make_shared<PixelFrame>(), std::make_shared<PixelFrame>(),
+      std::make_shared<PixelFrame>()}};
+  std::shared_ptr<PixelFrame> latest_frame_;
+  std::shared_ptr<PixelFrame> raster_frame_;
+};
+
+typedef struct _FarlinkPixelBufferTexture FarlinkPixelBufferTexture;
+typedef struct _FarlinkPixelBufferTextureClass FarlinkPixelBufferTextureClass;
+struct _FarlinkPixelBufferTexture {
+  FlPixelBufferTexture parent_instance;
+  VideoTextureState* state;
+};
+struct _FarlinkPixelBufferTextureClass {
+  FlPixelBufferTextureClass parent_class;
+};
+G_DEFINE_TYPE(FarlinkPixelBufferTexture, farlink_pixel_buffer_texture,
+              FL_TYPE_PIXEL_BUFFER_TEXTURE)
+
+gboolean CopyPixels(FlPixelBufferTexture* texture, const uint8_t** buffer,
+                    uint32_t* width, uint32_t* height, GError** error) {
+  auto* self = reinterpret_cast<_FarlinkPixelBufferTexture*>(texture);
+  return self->state ? self->state->CopyPixels(buffer, width, height, error)
+                     : FALSE;
+}
+
+void farlink_pixel_buffer_texture_class_init(
+    FarlinkPixelBufferTextureClass* klass) {
+  FL_PIXEL_BUFFER_TEXTURE_CLASS(klass)->copy_pixels = CopyPixels;
+}
+void farlink_pixel_buffer_texture_init(FarlinkPixelBufferTexture*) {}
+
+void OnVideoFrame(void* user_data, const char* remote_id, int32_t width,
+                  int32_t height, const uint8_t* nv12_data, size_t nv12_size,
+                  void*, uint64_t) {
+  auto state = VideoRegistry::Instance().Find(
+      reinterpret_cast<uintptr_t>(user_data));
+  if (state) state->Submit(remote_id, nv12_data, nv12_size, width, height);
+}
+
+FlValue* MapValue(FlValue* args, const char* key) {
+  if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) return nullptr;
+  return fl_value_lookup_string(args, key);
+}
+
+bool ReadString(FlValue* args, const char* key, std::string* output) {
+  FlValue* value = MapValue(args, key);
+  if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_STRING) return false;
+  const char* text = fl_value_get_string(value);
+  if (!text) return false;
+  *output = text;
+  return true;
+}
+
+bool ReadInt64(FlValue* args, const char* key, int64_t* output) {
+  FlValue* value = MapValue(args, key);
+  if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_INT) return false;
+  *output = fl_value_get_int(value);
+  return true;
+}
+
+}  // namespace
+
+struct FarlinkNativePlugin::VideoRegistration {
+  FarlinkCore* core = nullptr;
+  VideoCallbackSetter setter = nullptr;
+  uintptr_t token = 0;
+  FlPixelBufferTexture* texture = nullptr;
+  std::shared_ptr<VideoTextureState> state;
+};
+
+FarlinkNativePlugin::FarlinkNativePlugin(FlPluginRegistrar* registrar)
+    : registrations_(g_hash_table_new_full(
+          g_str_hash, g_str_equal, g_free,
+          [](gpointer value) {
+            auto* registration = static_cast<VideoRegistration*>(value);
+            FlTexture* texture = registration->texture
+                                     ? FL_TEXTURE(registration->texture)
+                                     : nullptr;
+            delete registration;
+            if (texture) g_object_unref(texture);
+          })) {
+  if (!registrar) return;
+  texture_registrar_ = fl_plugin_registrar_get_texture_registrar(registrar);
+  if (texture_registrar_) g_object_ref(texture_registrar_);
+  FlBinaryMessenger* messenger = fl_plugin_registrar_get_messenger(registrar);
+  if (!messenger) return;
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  channel_ = fl_method_channel_new(messenger, kNativeChannel,
+                                   FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      channel_, [](FlMethodChannel*, FlMethodCall* call, gpointer user_data) {
+        static_cast<FarlinkNativePlugin*>(user_data)->HandleMethodCall(nullptr,
+                                                                         call);
+      }, this, nullptr);
+}
+
+FarlinkNativePlugin::~FarlinkNativePlugin() {
+  if (channel_) fl_method_channel_set_method_call_handler(channel_, nullptr,
+                                                            nullptr, nullptr);
+  while (g_hash_table_size(registrations_) != 0) {
+    GHashTableIter iter;
+    gpointer key = nullptr;
+    g_hash_table_iter_init(&iter, registrations_);
+    g_hash_table_iter_next(&iter, &key, nullptr);
+    UnregisterVideoTexture(static_cast<const char*>(key), false);
+  }
+  if (registrations_) g_hash_table_unref(registrations_);
+  if (channel_) g_object_unref(channel_);
+  if (texture_registrar_) g_object_unref(texture_registrar_);
+}
+
+int64_t FarlinkNativePlugin::RegisterVideoTexture(const char* remote_id,
+                                                  int64_t core_address,
+                                                  int64_t setter_address) {
+  if (!texture_registrar_ || !remote_id || !*remote_id || core_address <= 0 ||
+      setter_address <= 0) return -1;
+  auto* core = reinterpret_cast<FarlinkCore*>(
+      static_cast<uintptr_t>(core_address));
+  auto setter = reinterpret_cast<VideoCallbackSetter>(
+      static_cast<uintptr_t>(setter_address));
+  auto* existing = static_cast<VideoRegistration*>(
+      g_hash_table_lookup(registrations_, remote_id));
+  if (existing && existing->core == core && existing->setter == setter) {
+    return fl_texture_get_id(FL_TEXTURE(existing->texture));
+  }
+  if (existing) UnregisterVideoTexture(remote_id, existing->core == core);
+
+  auto* texture = FL_PIXEL_BUFFER_TEXTURE(g_object_new(
+      farlink_pixel_buffer_texture_get_type(), nullptr));
+  if (!texture) return -1;
+  std::shared_ptr<VideoTextureState> state;
+  try {
+    state = std::make_shared<VideoTextureState>(texture_registrar_, texture,
+                                                 remote_id);
+  } catch (const std::bad_alloc&) {
+    g_object_unref(texture);
+    return -1;
+  }
+  reinterpret_cast<_FarlinkPixelBufferTexture*>(texture)->state = state.get();
+  if (!fl_texture_registrar_register_texture(texture_registrar_,
+                                              FL_TEXTURE(texture))) {
+    g_object_unref(texture);
+    return -1;
+  }
+  auto registration = std::make_unique<VideoRegistration>();
+  registration->core = core;
+  registration->setter = setter;
+  registration->texture = texture;
+  registration->state = std::move(state);
+  registration->token = VideoRegistry::Instance().Insert(registration->state);
+  registration->state->SetToken(registration->token);
+  const int64_t texture_id = fl_texture_get_id(FL_TEXTURE(texture));
+  g_hash_table_insert(registrations_, g_strdup(remote_id), registration.release());
+  setter(core, OnVideoFrame, reinterpret_cast<void*>(registration->token));
+  return texture_id;
+}
+
+void FarlinkNativePlugin::UnregisterVideoTexture(const char* remote_id,
+                                                  bool detach_core) {
+  if (!remote_id) return;
+  auto* registration = static_cast<VideoRegistration*>(
+      g_hash_table_lookup(registrations_, remote_id));
+  if (!registration) return;
+  registration->state->Deactivate();
+  if (detach_core && registration->setter)
+    registration->setter(registration->core, nullptr, nullptr);
+  VideoRegistry::Instance().Remove(registration->token);
+  if (texture_registrar_ && registration->texture)
+    fl_texture_registrar_unregister_texture(texture_registrar_,
+                                            FL_TEXTURE(registration->texture));
+  g_hash_table_remove(registrations_, remote_id);
+}
+
+void FarlinkNativePlugin::HandleMethodCall(FlMethodChannel*, FlMethodCall* call) {
+  const char* method = fl_method_call_get_name(call);
+  FlValue* args = fl_method_call_get_args(call);
+  g_autoptr(FlValue) response = nullptr;
+  if (g_strcmp0(method, "registerVideoTexture") == 0) {
+    std::string remote_id;
+    int64_t core_address = 0, setter_address = 0;
+    if (ReadString(args, "remoteId", &remote_id) && remote_id.find('\0') == std::string::npos &&
+        ReadInt64(args, "coreHandleAddress", &core_address) &&
+        ReadInt64(args, "videoCallbackSetterAddress", &setter_address)) {
+      const int64_t texture_id = RegisterVideoTexture(
+          remote_id.c_str(), core_address, setter_address);
+      response = texture_id >= 0 ? fl_value_new_int(texture_id) : fl_value_new_null();
+    } else {
+      response = fl_value_new_null();
+    }
+  } else if (g_strcmp0(method, "unregisterVideoTexture") == 0) {
+    std::string remote_id;
+    if (ReadString(args, "remoteId", &remote_id))
+      UnregisterVideoTexture(remote_id.c_str(), true);
+    response = fl_value_new_null();
+  } else if (g_strcmp0(method, "shellDragView") == 0) {
+    response = fl_value_new_bool(false);
+  } else if (g_strcmp0(method, "windowDisplayPixels") == 0) {
+    response = fl_value_new_null();
+  } else {
+    // Desktop window controls are intentionally no-ops on the GTK runner.
+    response = fl_value_new_null();
+  }
+  g_autoptr(GError) error = nullptr;
+  if (!fl_method_call_respond_success(call, response, &error) && error)
+    g_warning("Failed to respond to %s: %s", method, error->message);
+}

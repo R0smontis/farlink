@@ -36,22 +36,21 @@ function main(plat, portable)
             assert(not define:startswith("CROSSDESK_PORTABLE"), name .. " inherits portable macros")
         end
     end
-    for _, name in ipairs({"gui", "crossdesk", "path_manager"}) do
+    for _, name in ipairs({"farlink_core", "path_manager"}) do
         assert(contains(effective_defines(targets[name]), "CROSSDESK_PORTABLE=1") ==
             (portable == "true"), name .. " has inconsistent portable layout/configuration")
     end
 
-    local gui = targets.gui
+    local core = targets.farlink_core
     local version_files = {
-        ["apps/desktop/src/gui/application/gui_application.cpp"] = true,
         ["apps/desktop/src/gui/runtime/peer_event_handler.cpp"] = true
     }
     local seen = {}
-    for _, file in ipairs(gui:sourcefiles()) do
+    for _, file in ipairs(core:sourcefiles()) do
         local normalized = file:gsub("\\", "/")
-        assert(not seen[normalized], "duplicate GUI source: " .. file)
+        assert(not seen[normalized], "duplicate core source: " .. file)
         seen[normalized] = true
-        local defines = (gui:fileconfig(file) or {}).defines
+        local defines = (core:fileconfig(file) or {}).defines
         assert(contains(defines, 'CROSSDESK_VERSION="v1.5.3-2-20260913"') ==
             (version_files[normalized] == true), "unexpected version scope: " .. file)
     end
@@ -65,10 +64,9 @@ function main(plat, portable)
                 (portable == "true"), name .. " has inconsistent autostart privilege policy")
         end
         local resources = {
-            crossdesk = portable == "true" and "crossdesk_portable" or "crossdesk",
-            crossdesk_service = "crossdesk_service",
-            crossdesk_session_helper = "crossdesk_session_helper",
-            crossdesk_privacy_window = "crossdesk_privacy_window",
+            farlink_service = "farlink_service",
+            farlink_session_helper = "farlink_session_helper",
+            farlink_privacy_window = "farlink_privacy_window",
             wgc_plugin = "wgc_plugin"
         }
         for name, resource in pairs(resources) do

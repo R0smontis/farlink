@@ -12,14 +12,13 @@ set_config("target_minver", "14.0")
 
 local source_dir = os.getenv("CROSSDESK_SOURCE_DIR") or os.scriptdir()
 local desktop_platform = is_plat("windows", "macosx", "linux") or
-    (not is_plat("iphoneos", "android", "harmony") and is_host("windows", "macosx", "linux"))
+    (not is_plat("iphoneos", "android") and is_host("windows", "macosx", "linux"))
 
 add_rules("mode.release", "mode.debug")
 set_languages("c++17")
 set_encodings("utf-8")
 if is_plat("windows") then
-    -- Shared wire targets and third-party packages must use the same CRT as
-    -- the native applications; a setting inside apps/cli does not reach them.
+    -- Shared targets and third-party packages use the native runtime's CRT.
     set_runtimes("MT")
 end
 add_requires("nlohmann_json 3.11.3")
@@ -27,20 +26,10 @@ add_requires("nlohmann_json 3.11.3")
 option("CROSSDESK_BUILD_DESKTOP")
     set_default(desktop_platform)
     set_showmenu(true)
-    set_description("Build the desktop client")
-option_end()
-
-option("CROSSDESK_BUILD_CLI")
-    set_default(false)
-    set_showmenu(true)
-    set_description("Build the terminal controller")
+    set_description("Build the native desktop runtime for Flutter")
 option_end()
 
 local build_desktop = desktop_platform and not is_config("CROSSDESK_BUILD_DESKTOP", false)
-local build_cli = has_config("CROSSDESK_BUILD_CLI")
-if build_cli and not desktop_platform then
-    raise("CrossDesk CLI supports Windows, macOS and Linux")
-end
 
 if desktop_platform then
     includes(path.join(source_dir, "apps/desktop/xmake/options.lua"))
@@ -49,8 +38,6 @@ end
 
 if build_desktop then
     includes(path.join(source_dir, "apps/desktop/xmake/platform.lua"))
-    includes(path.join(source_dir, "apps/desktop/xmake/rules/slint.lua"))
-    includes(path.join(source_dir, "apps/desktop/xmake/rules/about_resources.lua"))
     includes(path.join(source_dir, "apps/desktop/xmake/rules/build_identity.lua"))
     includes(path.join(source_dir, "apps/desktop/xmake/targets.lua"))
 
@@ -96,7 +83,7 @@ target("crossdesk_file_browser")
     add_files(path.join(source_dir, "libs/controller/src/file_browser.cpp"))
 target_end()
 
--- CLI source packages omit tests; full checkouts retain these existing targets.
+-- Native source packages may omit the wire test sources.
 if os.isdir(path.join(wire_dir, "tests")) then
     target("crossdesk_wire_test")
         set_kind("binary")
@@ -167,13 +154,3 @@ if build_desktop then
     setup_targets()
 end
 
-if build_cli then
-    -- Desktop setup already includes MiniRTC and the shared OpenSSL recipe.
-    if not build_desktop then
-        add_requireconfs("**.openssl", "**.openssl3",
-            {version = "3.3.2", system = false, override = true})
-        includes(path.join(source_dir, "deps/thirdparty/openssl"))
-        includes(path.join(source_dir, "deps/submodules/minirtc"))
-    end
-    includes(path.join(source_dir, "apps/cli/xmake.lua"))
-end

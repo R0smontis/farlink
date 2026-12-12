@@ -212,7 +212,9 @@ class FarlinkNativeBridge {
     required int coreHandleAddress,
     required int videoCallbackSetterAddress,
   }) async {
-    if (!Platform.isMacOS && !Platform.isWindows) return null;
+    if (!Platform.isMacOS && !Platform.isWindows && !Platform.isLinux) {
+      return null;
+    }
     return _channel.invokeMethod<int>('registerVideoTexture', {
       'remoteId': remoteId,
       'coreHandleAddress': coreHandleAddress,
@@ -221,7 +223,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> unregisterVideoTexture(String remoteId) async {
-    if (!Platform.isMacOS && !Platform.isWindows) return;
+    if (!Platform.isMacOS && !Platform.isWindows && !Platform.isLinux) return;
     await _channel.invokeMethod<void>('unregisterVideoTexture', {
       'remoteId': remoteId,
     });

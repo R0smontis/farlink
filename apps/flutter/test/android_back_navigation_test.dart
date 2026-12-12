@@ -5,7 +5,7 @@ import 'package:farlink_app/ui/session/control_device_view.dart';
 import 'package:farlink_app/ui/split_home/all_devices_page.dart';
 import 'package:farlink_app/ui/split_home/mobile_home_shell.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
+import 'package:flutter/widgets.dart' show UniqueKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -50,7 +50,6 @@ void main() {
 
       final ctrl = _BackTestController(
         const FarlinkAppState(
-          mobileViewer: true,
           snapshot: CoreSnapshot(
             coreLoaded: true,
             local: LocalDeviceState(deviceId: 'self-mobile', platform: 'android'),
@@ -112,7 +111,7 @@ void main() {
       // Root first back arms exit and shows confirmation toast.
       expect(await tester.binding.handlePopRoute(), isTrue);
       await tester.pump();
-      expect(ctrl.latestToast?.title, '再按一次返回退出应用');
+      expect(ctrl.state.latestToast?.title, '再按一次返回退出应用');
       expect(exitCalls, 0);
 
       // Waiting past timeout disarms exit so back arms again instead of exiting.
@@ -157,7 +156,10 @@ void main() {
 
       final connectingCtrl = _BackTestController(
         const FarlinkAppState(
-          mobileViewer: true,
+          snapshot: CoreSnapshot(
+            coreLoaded: true,
+            local: LocalDeviceState(deviceId: 'self-mobile', platform: 'android'),
+          ),
           activeSessionId: 'peer-1',
           sessionOverrides: {
             'peer-1': RemoteSessionState(
@@ -171,6 +173,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
+          key: UniqueKey(),
           overrides: [farlinkControllerProvider.overrideWith((_) => connectingCtrl)],
           child: const FarlinkApp(),
         ),
@@ -186,7 +189,10 @@ void main() {
 
       final connectedCtrl = _BackTestController(
         const FarlinkAppState(
-          mobileViewer: true,
+          snapshot: CoreSnapshot(
+            coreLoaded: true,
+            local: LocalDeviceState(deviceId: 'self-mobile', platform: 'android'),
+          ),
           activeSessionId: 'peer-2',
           sessionOverrides: {
             'peer-2': RemoteSessionState(
@@ -200,6 +206,7 @@ void main() {
 
       await tester.pumpWidget(
         ProviderScope(
+          key: UniqueKey(),
           overrides: [farlinkControllerProvider.overrideWith((_) => connectedCtrl)],
           child: const FarlinkApp(),
         ),

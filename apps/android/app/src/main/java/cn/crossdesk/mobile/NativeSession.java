@@ -65,6 +65,9 @@ final class NativeSession implements AutoCloseable {
     private String password, identity = "";
     private final int port;
     private long handle;
+    private volatile long activeHandle;
+    private final Object surfaceLock = new Object();
+    private long surfaceGeneration;
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput;
     final RemotePrivacyScreen privacyScreen = new RemotePrivacyScreen();
@@ -120,9 +123,13 @@ final class NativeSession implements AutoCloseable {
                 refreshLocalInterfaces();
                 handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
                 if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
+                synchronized (surfaceLock) {
+                    if (closed) { nDestroy(handle); handle = 0; return; }
+                    activeHandle = handle;
+                    if (surface != null && surface.isValid()) nSurface(handle, surface);
+                }
                 nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
                 if (direct) join("");
-                if (surface != null && surface.isValid()) nSurface(handle, surface);
             } catch (Exception | LinkageError error) { fail(L10n.tr("安全存储或证书初始化失败，请重试或清除应用数据")); }
         });
     }
@@ -433,7 +440,28 @@ final class NativeSession implements AutoCloseable {
             }catch(org.json.JSONException ignored){ }
         });
     }
-    void surface(Surface value) { execute(() -> { surface = value; if (handle != 0) nSurface(handle, value); }); }
+    void surface(Surface value) {
+        if (value == null) { detachSurfaceSync(); return; }
+        final long generation;
+        synchronized (surfaceLock) {
+            if (closed) return;
+            surface = value;
+            generation = ++surfaceGeneration;
+        }
+        execute(() -> {
+            synchronized (surfaceLock) {
+                if (generation == surfaceGeneration && !closed && activeHandle != 0)
+                    nSurface(activeHandle, value);
+            }
+        });
+    }
+    void detachSurfaceSync() {
+        synchronized (surfaceLock) {
+            surface = null;
+            ++surfaceGeneration;
+            if (activeHandle != 0) nDetachSurface(activeHandle);
+        }
+    }
     void pointer(float x, float y, int flag, int wheel) { execute(() -> { if (connected) nPointer(handle, x, y, flag, wheel); }); }
     void key(int code, boolean down) { execute(() -> { if (connected) nKey(handle, code, down); }); }
     void chord(int code,int[] modifiers) {
@@ -509,13 +537,17 @@ final class NativeSession implements AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true; main.removeCallbacks(timeout);main.removeCallbacks(statisticsTick);main.removeCallbacks(fileTick);
+        detachSurfaceSync();
         RTC.execute(() -> {
             main.removeCallbacks(timeout);
             if (audio != null) { audio.close(); audio = null; }
             password = "";
-            if (handle != 0) { nDestroy(handle); handle = 0; }
+            synchronized (surfaceLock) {
+                if (activeHandle != 0) { nDestroy(activeHandle); activeHandle = 0; }
+                handle = 0;
+                surface = null;
+            }
             documents.close();
-            surface = null;
         });
     }
     private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly);
@@ -540,6 +572,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nSendFile(long handle,String path,byte[] name);
     private static native boolean nPumpFiles(long handle);
     private static native void nSurface(long handle, Surface surface);
+    private static native void nDetachSurface(long handle);
     private static native void nSetLocalInterfaces(String[] addresses);
     private static native void nDestroy(long handle);
 }

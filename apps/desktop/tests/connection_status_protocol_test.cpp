@@ -63,10 +63,6 @@ int main() {
       ReadFile(repo_root / "deps/submodules/minirtc/src/api/minirtc.h");
   const std::string peer_connection =
       ReadFile(repo_root / "deps/submodules/minirtc/src/pc/peer_connection.cpp");
-  const std::string main_window =
-      ReadFile(repo_root / "apps/desktop/src/gui/ui/main_window.slint");
-  const std::string gui_application =
-      ReadFile(repo_root / "apps/desktop/src/gui/application/gui_application.cpp");
   const std::string runtime_state_h =
       ReadFile(repo_root / "apps/desktop/src/gui/runtime/runtime_state.h");
   const std::string remote_session_h =
@@ -92,14 +88,6 @@ int main() {
                           "\"Device offline\"");
   ok &= ExpectNotContains("peer_connection.cpp", peer_connection,
                           "MiniRtcConnectionStatus::MiniRtcConnectionDeviceOffline");
-  ok &= ExpectContains("main_window.slint", main_window,
-                       "in property <bool> connection-dialog-open: false;");
-  ok &= ExpectContains("main_window.slint", main_window,
-                       "text: root.prompt-status-text;");
-  ok &= ExpectContains("gui_application.cpp", gui_application,
-                       "case MiniRtcConnectionStatus::MiniRtcConnectionRemoteUnavailable:");
-  ok &= ExpectContains("gui_application.cpp", gui_application,
-                       "return localization::device_offline[language];");
   ok &= ExpectContains("runtime_state.h", runtime_state_h,
                        "pending_presence_probe_started_at_");
   ok &= ExpectContains("connection_runtime.cpp", connection_runtime_cpp,

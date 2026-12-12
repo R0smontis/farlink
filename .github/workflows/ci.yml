@@ -1,0 +1,507 @@
+name: Farlink CI
+
+on:
+  push:
+    branches:
+      - '**'
+    tags-ignore:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: farlink-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XMAKE_VERSION: '3.1.2'
+  FLUTTER_VERSION: '3.50.1'
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  ANDROID_API_LEVEL: '36'
+  ANDROID_BUILD_TOOLS: '36.0.0'
+
+jobs:
+  flutter-and-meta:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: false
+
+      - name: Verify synchronized versions and release script tests
+        run: |
+          set -euo pipefail
+          python3 scripts/version.py check client
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-linux.tar.xz"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $archive" | sha256sum -c -
+          mkdir -p "$sdk_root"
+          tar -xf "$archive" -C "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+          "$sdk_root/flutter/bin/flutter" --version
+
+      - name: Run Flutter pub get, analyze, and unit/widget tests
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+  server-tests:
+    name: Server Go Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Run server tests
+        working-directory: server
+        run: |
+          set -euo pipefail
+          go test -race ./...
+
+  build-macos:
+    name: CI macOS (Flutter + Core)
+    runs-on: macos-26
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+
+      - name: Select Xcode toolchain
+        run: |
+          set -euo pipefail
+          if [[ -d '/Applications/Xcode_26.6.app/Contents/Developer' ]]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+
+      - name: Cache desktop xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-macos-arm64-${{ env.XMAKE_VERSION }}-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            xmake-macos-arm64-${{ env.XMAKE_VERSION }}-
+
+      - name: Install pinned xmake
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          bin="$RUNNER_TEMP/bin/xmake"
+          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
+            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.macos.arm64
+          echo "e719121c56cd34f5f0c0731954a154c1df1b0915f303e5c82dfb6c6cb9e3ef9e  $bin" | shasum -a 256 -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-macos.zip"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.1-stable.zip
+          echo "872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715  $archive" | shasum -a 256 -c -
+          mkdir -p "$sdk_root"
+          ditto -x -k "$archive" "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Build farlink_core and run core tests
+        run: |
+          set -euo pipefail
+          xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
+          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test
+          xmake r server_tls_trust_test
+          xmake r settings_cache_transaction_test
+          xmake r incoming_sessions_test
+          xmake r signaling_binding_test
+          xmake r config_portable_preferences_test
+          xmake r account_trust_sync_test
+
+      - name: Build Flutter macOS
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build macos --release --no-pub
+
+  build-windows:
+    name: CI Windows (Flutter + Core)
+    runs-on: windows-2022
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Use LF checkouts
+        run: git config --global core.autocrlf false
+
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+
+      - name: Cache desktop xmake packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.xmake/packages
+            ~/AppData/Local/.xmake/packages
+          key: xmake-windows-x64-${{ env.XMAKE_VERSION }}-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            xmake-windows-x64-${{ env.XMAKE_VERSION }}-
+
+      - name: Install pinned xmake and LLVM toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $xmake = Join-Path $env:RUNNER_TEMP 'xmake-installer.exe'
+          $bin = Join-Path $env:RUNNER_TEMP 'xmake'
+          curl.exe --fail --silent --show-error --location --retry 3 --output $xmake `
+            'https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.win64.exe'
+          if ((Get-FileHash -LiteralPath $xmake -Algorithm SHA256).Hash -ne 'bebd20ec16de08bac2e2d8e851a061c7b72a4bbaace59306c1b2522fa837a639') {
+            throw "Unverified xmake installer: $xmake"
+          }
+          $install = Start-Process $xmake -ArgumentList '/NOADMIN', '/S', "/D=$bin" -Wait -PassThru
+          if ($install.ExitCode -ne 0 -or !(Test-Path "$bin/xmake.exe")) {
+            throw 'xmake installation failed'
+          }
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path "$llvm/clang-cl.exe")) {
+            throw 'The runner is missing clang-cl.exe'
+          }
+          @($bin, $llvm) | Out-File -Append $env:GITHUB_PATH
+
+      - name: Install pinned Flutter SDK
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP 'flutter-win64.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'flutter-sdk'
+          curl.exe --fail --silent --show-error --location --retry 3 --output $archive `
+            'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '33c1e3d4dd08f1136ddb9c7976cfd2b0ab20296f1565b78ba176a4cbb4e140eb') {
+            throw "Unverified Flutter archive: $archive"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $sdk
+          Remove-Item -Force $archive
+          (Join-Path $sdk 'flutter/bin') | Out-File -Append $env:GITHUB_PATH
+
+      - name: Build farlink_core and run core tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test
+          xmake r server_tls_trust_test
+          xmake r settings_cache_transaction_test
+          xmake r incoming_sessions_test
+          xmake r signaling_binding_test
+          xmake r config_portable_preferences_test
+          xmake r account_trust_sync_test
+
+      - name: Build Flutter Windows
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location apps/flutter
+          try {
+            flutter pub get --enforce-lockfile
+            flutter build windows --release --no-pub
+          } finally {
+            Pop-Location
+          }
+
+  build-linux:
+    name: CI Linux (Flutter + Core)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+
+      - name: Install Linux desktop & Flutter GTK dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev \
+            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libxi-dev libxinerama-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libdbus-1-dev libdrm-dev libfuse-dev libfuse3-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev \
+            libsecret-1-dev
+
+      - name: Cache Linux xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-linux-x64-${{ env.XMAKE_VERSION }}-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            xmake-linux-x64-${{ env.XMAKE_VERSION }}-
+
+      - name: Install pinned xmake
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          bin="$RUNNER_TEMP/bin/xmake"
+          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
+            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.linux.x86_64
+          echo "ac216aa71f4954cc1129aabf1099571d618211c1ef8db8fba871377ec5fb47cd  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-linux.tar.xz"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $archive" | sha256sum -c -
+          mkdir -p "$sdk_root"
+          tar -xf "$archive" -C "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Build farlink_core and run core tests
+        run: |
+          set -euo pipefail
+          xmake f -y -p linux -a x86_64 -m release --USE_CUDA=n --USE_WAYLAND=y
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test
+          xmake r server_tls_trust_test
+          xmake r settings_cache_transaction_test
+          xmake r incoming_sessions_test
+          xmake r signaling_binding_test
+          xmake r config_portable_preferences_test
+          xmake r account_trust_sync_test
+
+      - name: Build Flutter Linux
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build linux --release --no-pub
+
+  build-android:
+    name: CI Android (Flutter + JNI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python build tooling
+        run: python3 -m pip install --upgrade pip setuptools wheel
+
+      - name: Install pinned xmake
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          bin="$RUNNER_TEMP/bin/xmake"
+          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
+            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.linux.x86_64
+          echo "ac216aa71f4954cc1129aabf1099571d618211c1ef8db8fba871377ec5fb47cd  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure Android SDK and NDK packages
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+          } >> "$GITHUB_ENV"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$sdk/cmdline-tools" -type f -name sdkmanager -print -quit)
+          fi
+          (yes || true) | "$sdkmanager" --licenses >/dev/null
+          "$sdkmanager" \
+            "platforms;android-${ANDROID_API_LEVEL}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Cache Android native packages and Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/android/.native/packages
+            ~/.gradle/caches
+          key: android-native-v1-${{ hashFiles('xmake.lua', 'apps/android/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            android-native-v1-
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-linux.tar.xz"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $archive" | sha256sum -c -
+          mkdir -p "$sdk_root"
+          tar -xf "$archive" -C "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Build Android native MiniRTC libraries
+        run: |
+          set -euo pipefail
+          python3 apps/android/scripts/build_native.py --configure-only
+          python3 apps/android/scripts/build_native.py
+
+      - name: Build Flutter Android APK
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --no-pub --target-platform android-arm64
+
+  build-ios:
+    name: CI iOS (Flutter + MiniRTC)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+
+      - name: Select Xcode toolchain
+        run: |
+          set -euo pipefail
+          if [[ -d '/Applications/Xcode_26.6.app/Contents/Developer' ]]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Homebrew and Python iOS host environment
+        run: |
+          set -euo pipefail
+          brew list pkgconf >/dev/null 2>&1 || brew install pkgconf
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          python3 -m venv "$GITHUB_WORKSPACE/.toolchain/ios-host"
+          "$GITHUB_WORKSPACE/.toolchain/ios-host/bin/pip" install --upgrade pip setuptools wheel
+          echo "MINIRTC_HOST_TOOLS_BIN=$GITHUB_WORKSPACE/.toolchain/ios-host/bin" >> "$GITHUB_ENV"
+
+      - name: Cache macOS xmake toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/xmake
+            ~/.local/share/xmake
+          key: xmake-src-macos-arm64-${{ env.XMAKE_VERSION }}
+
+      - name: Install pinned xmake for iOS scripts
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.local"
+          bin="$prefix/bin/xmake"
+          if [[ ! -x "$bin" ]]; then
+            tarball="$RUNNER_TEMP/xmake-v3.1.2.tar.gz"
+            src_dir="$RUNNER_TEMP/xmake-src"
+            curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+              https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.tar.gz
+            echo "0e068e76c66dddd87573a31b77f37c8c4ebe7d50b0fb48d507dcb902c77e6cc4  $tarball" | shasum -a 256 -c -
+            rm -rf "$src_dir"
+            mkdir -p "$src_dir"
+            tar -xzf "$tarball" -C "$src_dir"
+            cfg=$(find "$src_dir" -maxdepth 2 -name configure -print -quit)
+            (
+              cd "$(dirname "$cfg")"
+              ./configure --prefix="$prefix"
+              make -j"$(sysctl -n hw.ncpu)"
+              make install "prefix=$prefix"
+            )
+            rm -rf "$tarball" "$src_dir"
+          fi
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "XMAKE_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Cache iOS xmake packages
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/.xmake/packages
+          key: xmake-ios-arm64-${{ env.XMAKE_VERSION }}-${{ hashFiles('xmake.lua', 'apps/ios/scripts/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            xmake-ios-arm64-${{ env.XMAKE_VERSION }}-
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-macos.zip"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.1-stable.zip
+          echo "872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715  $archive" | shasum -a 256 -c -
+          mkdir -p "$sdk_root"
+          ditto -x -k "$archive" "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Pre-build iOS native MiniRTC archives
+        env:
+          CONFIGURATION: Release
+          PLATFORM_NAME: iphoneos
+          CURRENT_ARCH: arm64
+          CROSSDESK_NATIVE_VERBOSE: '1'
+        run: |
+          set -euo pipefail
+          apps/ios/scripts/build_minirtc_ios.sh --configure-only
+          apps/ios/scripts/build_minirtc_ios.sh
+
+      - name: Build Flutter iOS (unsigned)
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub

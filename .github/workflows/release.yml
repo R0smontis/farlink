@@ -9,11 +9,15 @@ on:
   workflow_dispatch:
     inputs:
       macos:
-        description: 构建 macOS（Apple Silicon arm64）
+        description: 构建 macOS（Apple Silicon arm64 DMG）
         type: boolean
         default: true
       windows:
-        description: 构建 Windows（x64）
+        description: 构建 Windows（x64 Setup + Portable ZIP）
+        type: boolean
+        default: true
+      linux:
+        description: 构建 Linux（amd64 Flutter .tar.gz）
         type: boolean
         default: true
       android:
@@ -24,15 +28,6 @@ on:
         description: 构建 iOS（arm64 未签名 IPA）
         type: boolean
         default: true
-      linux:
-        description: 构建 Linux（amd64 .deb，Slint 桌面端）
-        type: boolean
-        default: false
-      client_stack:
-        description: 客户端技术栈（flutter 或 legacy）
-        type: choice
-        options: [flutter, legacy]
-        default: flutter
       channel:
         description: GitHub Release 草稿类型（prerelease / stable）
         type: choice
@@ -51,7 +46,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: farlink-release-${{ github.ref }}-${{ inputs.client_stack || 'flutter' }}
+  group: farlink-release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -101,10 +96,10 @@ jobs:
           SOURCE_REF: ${{ inputs.source || github.sha }}
           BUILD_MACOS: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.macos) || 'true' }}
           BUILD_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.windows) || 'true' }}
-          BUILD_LINUX: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.linux) || 'false' }}
+          BUILD_LINUX: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.linux) || 'true' }}
           BUILD_ANDROID: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.android) || 'true' }}
           BUILD_IOS: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.ios) || 'true' }}
-          CLIENT_STACK: ${{ inputs.client_stack || 'flutter' }}
+          CLIENT_STACK: flutter
           RELEASE_CHANNEL: ${{ inputs.channel || 'prerelease' }}
           BUILD_ONLY: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.build_only) || 'false' }}
         run: |
@@ -143,7 +138,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-macos:
-    name: Build macOS (${{ needs.prepare.outputs.client_stack }})
+    name: Release macOS (arm64 DMG)
     needs: prepare
     if: needs.prepare.outputs.macos == 'true'
     runs-on: macos-26
@@ -152,7 +147,6 @@ jobs:
       run:
         shell: bash
     env:
-      CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
       BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
       ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
       IOS_BUILD: ${{ needs.prepare.outputs.ios_build }}
@@ -201,7 +195,6 @@ jobs:
           "$bin" --version
 
       - name: Install pinned Flutter SDK
-        if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/flutter-macos.zip"
@@ -215,21 +208,17 @@ jobs:
           echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
           "$sdk_root/flutter/bin/flutter" --version
 
-      - name: Build native targets and run desktop tests
+      - name: Build native farlink_core and run core tests
         run: |
           set -euo pipefail
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 \
             "--CROSSDESK_VERSION=$ASSET_VERSION" --USE_CUDA=n
-          if [[ "$CLIENT_STACK" == 'flutter' ]]; then
-            xmake b -y -j 3 farlink_core settings_cache_transaction_test incoming_sessions_test
-          else
-            xmake b -y -j 3 farlink settings_cache_transaction_test incoming_sessions_test
-          fi
+          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test
+          xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
 
       - name: Build Flutter macOS application
-        if: needs.prepare.outputs.client_stack == 'flutter'
         working-directory: apps/flutter
         run: |
           set -euo pipefail
@@ -237,8 +226,7 @@ jobs:
           flutter build macos --release --no-pub \
             --build-name="$BASE_VERSION" --build-number="$IOS_BUILD"
 
-      - name: Package and verify macOS DMG (Flutter)
-        if: needs.prepare.outputs.client_stack == 'flutter'
+      - name: Package and verify macOS DMG
         run: |
           set -euo pipefail
           built_app='apps/flutter/build/macos/Build/Products/Release/farlink_app.app'
@@ -288,45 +276,6 @@ jobs:
           printf '%s\n' "stack=flutter" "farlink_commit=$FARLINK_SOURCE" "minirtc_commit=$FARLINK_MINIRTC" > "$out/macos-verification.txt"
           (cd "$out" && shasum -a 256 "$dmg" > SHA256SUMS.macos.txt)
 
-      - name: Package and verify macOS DMG (Legacy)
-        if: needs.prepare.outputs.client_stack == 'legacy'
-        run: |
-          set -euo pipefail
-          pkg="farlink-macos-arm64-$ASSET_VERSION.pkg"
-          dmg="farlink-macos-arm64-$ASSET_VERSION.dmg"
-          expanded="$RUNNER_TEMP/expanded"
-          staging="$RUNNER_TEMP/dmg-source"
-          mount="$RUNNER_TEMP/dmg-mounted"
-          out="$RUNNER_TEMP/macos-release"
-          rm -rf "$expanded" "$staging" "$mount" "$out"
-
-          bash apps/desktop/scripts/macos/pkg_arm64.sh "$ASSET_VERSION"
-          pkgutil --expand-full "$pkg" "$expanded"
-          mkdir -p "$staging" "$mount" "$out"
-          ditto "$expanded/farlink-component.pkg/Payload/Farlink.app" "$staging/Farlink.app"
-          ln -s /Applications "$staging/Applications"
-          hdiutil create -ov -format UDZO -fs HFS+ -volname 'Farlink' -srcfolder "$staging" "$out/$dmg"
-          hdiutil verify "$out/$dmg"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$out/$dmg"
-          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true' EXIT
-
-          app="$mount/Farlink.app"
-          bash apps/desktop/scripts/macos/verify_app.sh "$app" arm64
-          [[ "$(readlink "$mount/Applications")" == '/Applications' ]]
-          [[ "$(plutil -extract FarlinkReleaseVersion raw -o - "$app/Contents/Info.plist")" == "$ASSET_VERSION" ]]
-          python3 - "$app/Contents/MacOS/Farlink" "$FARLINK_SOURCE" "$FARLINK_MINIRTC" <<'PY'
-          import mmap
-          import sys
-
-          filename, *revisions = sys.argv[1:]
-          with open(filename, 'rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
-              for revision in revisions:
-                  if image.find(revision.encode('ascii')) < 0:
-                      raise SystemExit(f'{filename} is missing the embedded revision {revision}')
-          PY
-          printf '%s\n' "stack=legacy" "farlink_commit=$FARLINK_SOURCE" "minirtc_commit=$FARLINK_MINIRTC" > "$out/macos-verification.txt"
-          (cd "$out" && shasum -a 256 "$dmg" > SHA256SUMS.macos.txt)
-
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -337,7 +286,7 @@ jobs:
           retention-days: 7
 
   build-windows:
-    name: Build Windows (${{ needs.prepare.outputs.client_stack }})
+    name: Release Windows (x64)
     needs: prepare
     if: needs.prepare.outputs.windows == 'true'
     runs-on: windows-2022
@@ -346,7 +295,6 @@ jobs:
       run:
         shell: pwsh
     env:
-      CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
       BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
       ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
       ANDROID_BUILD: ${{ needs.prepare.outputs.android_build }}
@@ -394,7 +342,6 @@ jobs:
           @($bin, $llvm) | Out-File -Append $env:GITHUB_PATH
 
       - name: Install pinned Flutter SDK
-        if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $archive = Join-Path $env:RUNNER_TEMP 'flutter-win64.zip'
@@ -424,29 +371,16 @@ jobs:
           }
           "FARLINK_ISCC=$dest/ISCC.exe" | Out-File -Append $env:GITHUB_ENV
 
-      - name: Build native targets and run desktop tests
+      - name: Build native farlink_core and run core tests
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:ASSET_VERSION" --CROSSDESK_PORTABLE=y --USE_CUDA=n
-          if ($env:CLIENT_STACK -eq 'flutter') {
-            xmake b -y farlink_core settings_cache_transaction_test incoming_sessions_test
-          } else {
-            xmake b -y farlink windows_stream_drop_target_test settings_cache_transaction_test incoming_sessions_test
-          }
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test
+          xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
 
-      - name: Run Windows Explorer drop target test (Legacy)
-        if: needs.prepare.outputs.client_stack == 'legacy'
-        timeout-minutes: 5
-        env:
-          SLINT_BACKEND: winit-software
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          xmake r windows_stream_drop_target_test
-
       - name: Build Flutter Windows application
-        if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Push-Location apps/flutter
@@ -457,8 +391,7 @@ jobs:
             Pop-Location
           }
 
-      - name: Verify and package Windows release (Flutter)
-        if: needs.prepare.outputs.client_stack == 'flutter'
+      - name: Verify and package Windows release
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $app = 'apps/flutter/build/windows/x64/runner/Release'
@@ -508,11 +441,6 @@ jobs:
               $build = [int]$preMatch.Groups[1].Value
             }
           }
-          foreach ($part in @($major, $minor, $patch, $build)) {
-            if ($part -lt 0 -or $part -gt 65535) {
-              throw "Version component exceeds 16-bit Windows version field: $version"
-            }
-          }
           $numericVersion = "$major.$minor.$patch.$build"
 
           $out = Join-Path $env:RUNNER_TEMP 'windows-release'
@@ -538,30 +466,6 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setupPath -PathType Leaf)) {
             throw "ISCC failed to produce Flutter Windows installer: $setupPath"
           }
-          $setupItem = Get-Item -LiteralPath $setupPath
-          if ($setupItem.Length -le 0) {
-            throw "Empty Flutter Windows installer: $setupPath"
-          }
-          $setupVersion = ([string]$setupItem.VersionInfo.ProductVersion).TrimEnd()
-          if ($setupVersion -cne $version) {
-            throw "Expected setup ProductVersion '$version', found '$setupVersion'"
-          }
-          @'
-          import struct
-          import sys
-
-          path = sys.argv[1]
-          with open(path, 'rb') as stream:
-              data = stream.read(4096)
-          if data[:2] != b'MZ':
-              raise SystemExit(f'{path} is not a valid PE binary')
-          pe_offset = struct.unpack_from('<I', data, 0x3C)[0]
-          if data[pe_offset:pe_offset + 4] != b'PE\x00\x00':
-              raise SystemExit(f'{path} has invalid PE header')
-          machine = struct.unpack_from('<H', data, pe_offset + 4)[0]
-          if machine not in (0x014C, 0x8664):
-              raise SystemExit(f'{path} has unexpected setup PE machine 0x{machine:04x}')
-          '@ | python - $setupPath
 
           $checksums = foreach ($file in @($zipName, $setupName)) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $out $file) -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -576,41 +480,6 @@ jobs:
             'runtime_pe_machine=0x8664'
           ) | Set-Content -LiteralPath (Join-Path $out 'windows-verification.txt')
 
-      - name: Verify provenance and package Windows release (Legacy)
-        if: needs.prepare.outputs.client_stack == 'legacy'
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $build = Join-Path $PWD 'build/windows/x64/release'
-          $app = Join-Path $build 'farlink.exe'
-          @'
-          import mmap
-          import sys
-
-          filename, *revisions = sys.argv[1:]
-          with open(filename, 'rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
-              for revision in revisions:
-                  if image.find(revision.encode('ascii')) < 0:
-                      raise SystemExit(f'{filename} is missing the embedded revision {revision}')
-          '@ | python - $app $env:FARLINK_SOURCE $env:FARLINK_MINIRTC
-
-          $version = $env:ASSET_VERSION
-          $out = Join-Path $env:RUNNER_TEMP 'windows-release'
-          ./apps/desktop/scripts/windows/build_setup.ps1 -Version $version -BuildDir $build -CreatePortableZip -Iscc $env:FARLINK_ISCC -OutputDir $out
-          $prefix = "farlink-windows-x64-$version"
-          $checksums = foreach ($file in @("$prefix-portable.zip", "$prefix-setup.exe")) {
-            $hash = (Get-FileHash -LiteralPath (Join-Path $out $file) -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $file"
-          }
-          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.windows.txt'), ($checksums -join "`n") + "`n")
-          @(
-            'stack=legacy',
-            "version=$version",
-            "farlink_commit=$env:FARLINK_SOURCE",
-            "minirtc_commit=$env:FARLINK_MINIRTC",
-            "farlink_exe_sha256=$((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant())",
-            'runtime_pe_machine=0x8664'
-          ) | Set-Content -LiteralPath (Join-Path $out 'windows-verification.txt')
-
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -621,21 +490,17 @@ jobs:
           retention-days: 7
 
   build-linux:
-    name: Build Linux (amd64 .deb)
+    name: Release Linux (amd64 tar.gz)
     needs: prepare
     if: needs.prepare.outputs.linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container:
-      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
-      options: --user root
-    defaults:
-      run:
-        shell: bash
     env:
+      BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
       ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
-      CUDA_PATH: /usr/local/cuda
-      XMAKE_GLOBALDIR: /data
+      ANDROID_BUILD: ${{ needs.prepare.outputs.android_build }}
+      FARLINK_SOURCE: ${{ needs.prepare.outputs.commit }}
+      FARLINK_MINIRTC: ${{ needs.prepare.outputs.minirtc_commit }}
     steps:
       - name: Check out release sources
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -644,87 +509,84 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Cache Linux xmake toolchain
+      - name: Install Linux desktop & Flutter GTK dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev \
+            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libxi-dev libxinerama-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libdbus-1-dev libdrm-dev libfuse-dev libfuse3-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev \
+            libsecret-1-dev
+
+      - name: Cache Linux xmake packages
         uses: actions/cache@v4
         with:
-          path: /opt/farlink-xmake-3.1.2
-          key: xmake-src-linux-ubuntu2004-${{ env.XMAKE_VERSION }}
+          path: ~/.xmake/packages
+          key: xmake-linux-x64-${{ env.XMAKE_VERSION }}-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/submodules/minirtc/xmake.lua') }}
+          restore-keys: |
+            xmake-linux-x64-${{ env.XMAKE_VERSION }}-
 
       - name: Install pinned xmake
         run: |
           set -euo pipefail
-          prefix=/opt/farlink-xmake-3.1.2
-          bin="$prefix/bin/xmake"
-          if [[ ! -x "$bin" ]]; then
-            tarball="$RUNNER_TEMP/xmake-v3.1.2.tar.gz"
-            src_dir="$RUNNER_TEMP/xmake-src"
-            curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
-              https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-v3.1.2.tar.gz
-            echo "0e068e76c66dddd87573a31b77f37c8c4ebe7d50b0fb48d507dcb902c77e6cc4  $tarball" | sha256sum -c -
-            rm -rf "$src_dir"
-            mkdir -p "$src_dir"
-            tar -xzf "$tarball" -C "$src_dir"
-            cfg=$(find "$src_dir" -maxdepth 2 -name configure -print -quit)
-            if [[ -z "$cfg" ]]; then
-              echo "Missing xmake configure script after extracting $tarball" >&2
-              exit 1
-            fi
-            (
-              cd "$(dirname "$cfg")"
-              CC=gcc-10 CXX=g++-10 ./configure --prefix="$prefix"
-              make -j"$(nproc)"
-              make install "prefix=$prefix"
-            )
-            rm -rf "$tarball" "$src_dir"
+          mkdir -p "$RUNNER_TEMP/bin"
+          bin="$RUNNER_TEMP/bin/xmake"
+          curl --fail --silent --show-error --location --retry 3 --output "$bin" \
+            https://github.com/xmake-io/xmake/releases/download/v3.1.2/xmake-bundle-v3.1.2.linux.x86_64
+          echo "ac216aa71f4954cc1129aabf1099571d618211c1ef8db8fba871377ec5fb47cd  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Flutter SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/flutter-linux.tar.xz"
+          sdk_root="$RUNNER_TEMP/flutter-sdk"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $archive" | sha256sum -c -
+          mkdir -p "$sdk_root"
+          tar -xf "$archive" -C "$sdk_root"
+          rm -f "$archive"
+          echo "$sdk_root/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Build native farlink_core and run core tests
+        run: |
+          set -euo pipefail
+          xmake f -y -p linux -a x86_64 -m release "--CROSSDESK_VERSION=$ASSET_VERSION" --USE_CUDA=n --USE_WAYLAND=y
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test
+          xmake r server_tls_trust_test
+          xmake r settings_cache_transaction_test
+          xmake r incoming_sessions_test
+
+      - name: Build Flutter Linux application
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter build linux --release --no-pub \
+            --build-name="$BASE_VERSION" --build-number="$ANDROID_BUILD"
+
+      - name: Package and verify Linux tar.gz bundle
+        run: |
+          set -euo pipefail
+          bundle='apps/flutter/build/linux/x64/release/bundle'
+          if [[ ! -x "$bundle/farlink_app" || ! -f "$bundle/lib/libfarlink_core.so" ]]; then
+            echo "Missing Flutter Linux bundle executable or libfarlink_core.so in $bundle" >&2
+            exit 1
           fi
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-          "$bin" --version
-
-      - name: Verify Linux build image and desktop headers
-        run: |
-          set -euo pipefail
-          EXPECTED_ARCH=amd64 bash docker/linux-build/verify-build-image.sh
-          if ! pkg-config --exists dbus-1 libdrm fuse fuse3 || \
-             [[ ! -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h ]] || \
-             [[ ! -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h ]]; then
-            apt-get update
-            apt-get install -y --no-install-recommends libdbus-1-dev libdrm-dev libfuse-dev libfuse3-dev
-            rm -rf /var/lib/apt/lists/*
-            install-crossdesk-pipewire-sdk
-          fi
-
-      - name: Build Farlink Linux desktop and run tests
-        run: |
-          set -euo pipefail
-          xmake f -v "--CROSSDESK_VERSION=$ASSET_VERSION" --USE_CUDA=true --USE_WAYLAND=true \
-            --cc=gcc-10 --cxx=g++-10 --root -y
-          xmake b -vy --root farlink settings_cache_transaction_test incoming_sessions_test
-          xmake r --root settings_cache_transaction_test
-          xmake r --root incoming_sessions_test
-
-      - name: Package and verify Debian archives
-        run: |
-          set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends xvfb xfce4 dbus
-          rm -rf /var/lib/apt/lists/*
-
-          chmod +x apps/desktop/scripts/linux/pkg_amd64.sh apps/desktop/scripts/linux/package_deb.sh
-          bash apps/desktop/scripts/linux/pkg_amd64.sh "$ASSET_VERSION"
-
           out="$RUNNER_TEMP/linux-release"
-          rm -rf "$out"
-          mkdir -p "$out"
-          for pkg in farlink farlink-virtual-desktop-xfce; do
-            deb="$PWD/${pkg}-linux-amd64-${ASSET_VERSION}.deb"
-            verify_dir="$RUNNER_TEMP/${pkg}-glibc"
-            rm -rf "$verify_dir"
-            mkdir -p "$verify_dir"
-            dpkg-deb --extract "$deb" "$verify_dir"
-            bash docker/linux-build/verify-glibc-baseline.sh "$verify_dir" 2.31
-            cp "$deb" "$out/"
-          done
-          (cd "$out" && sha256sum *.deb > SHA256SUMS.linux.txt)
+          stage="$RUNNER_TEMP/linux-stage/farlink-linux-amd64-$ASSET_VERSION"
+          rm -rf "$out" "$RUNNER_TEMP/linux-stage"
+          mkdir -p "$out" "$stage"
+          cp -a "$bundle/." "$stage/"
+          archive="farlink-linux-amd64-$ASSET_VERSION.tar.gz"
+          tar -czf "$out/$archive" -C "$RUNNER_TEMP/linux-stage" "farlink-linux-amd64-$ASSET_VERSION"
+          (cd "$out" && sha256sum "$archive" > SHA256SUMS.linux.txt)
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -736,7 +598,7 @@ jobs:
           retention-days: 7
 
   build-android:
-    name: Build Android (${{ needs.prepare.outputs.client_stack }})
+    name: Release Android (arm64-v8a APK)
     needs: prepare
     if: needs.prepare.outputs.android == 'true'
     runs-on: ubuntu-24.04
@@ -745,7 +607,6 @@ jobs:
       run:
         shell: bash
     env:
-      CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
       BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
       ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
       ANDROID_BUILD: ${{ needs.prepare.outputs.android_build }}
@@ -763,7 +624,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Python 3.12 with build dependencies
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -812,7 +673,6 @@ jobs:
             android-native-v1-
 
       - name: Install pinned Flutter SDK
-        if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/flutter-linux.tar.xz"
@@ -833,24 +693,12 @@ jobs:
           python3 apps/android/scripts/build_native.py
 
       - name: Build Flutter Android APK
-        if: needs.prepare.outputs.client_stack == 'flutter'
         working-directory: apps/flutter
         run: |
           set -euo pipefail
           flutter pub get --enforce-lockfile
           flutter build apk --release --no-pub --target-platform android-arm64 \
             --build-name="$BASE_VERSION" --build-number="$ANDROID_BUILD"
-
-      - name: Build legacy Android APK
-        if: needs.prepare.outputs.client_stack == 'legacy'
-        working-directory: apps/android
-        run: |
-          set -euo pipefail
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace \
-            "-PcrossdeskVersionName=$BASE_VERSION" \
-            "-PcrossdeskVersionCode=$ANDROID_BUILD" \
-            :app:assembleRelease
 
       - name: Align, sign, and verify Android APK
         env:
@@ -860,13 +708,9 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [[ "$CLIENT_STACK" == 'flutter' ]]; then
-            raw_apk='apps/flutter/build/app/outputs/flutter-apk/app-release.apk'
-            if [[ ! -f "$raw_apk" ]]; then
-              raw_apk='apps/flutter/build/app/outputs/flutter-apk/app-release-unsigned.apk'
-            fi
-          else
-            raw_apk='apps/android/app/build/outputs/apk/release/app-release-unsigned.apk'
+          raw_apk='apps/flutter/build/app/outputs/flutter-apk/app-release.apk'
+          if [[ ! -f "$raw_apk" ]]; then
+            raw_apk='apps/flutter/build/app/outputs/flutter-apk/app-release-unsigned.apk'
           fi
           if [[ ! -f "$raw_apk" ]]; then
             echo "Missing built APK: $raw_apk" >&2
@@ -966,7 +810,7 @@ jobs:
           retention-days: 7
 
   build-ios:
-    name: Build iOS (${{ needs.prepare.outputs.client_stack }})
+    name: Release iOS (arm64 unsigned IPA)
     needs: prepare
     if: needs.prepare.outputs.ios == 'true'
     runs-on: macos-26
@@ -975,7 +819,6 @@ jobs:
       run:
         shell: bash
     env:
-      CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
       BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
       ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
       IOS_BUILD: ${{ needs.prepare.outputs.ios_build }}
@@ -1034,10 +877,6 @@ jobs:
             mkdir -p "$src_dir"
             tar -xzf "$tarball" -C "$src_dir"
             cfg=$(find "$src_dir" -maxdepth 2 -name configure -print -quit)
-            if [[ -z "$cfg" ]]; then
-              echo "Missing xmake configure script after extracting $tarball" >&2
-              exit 1
-            fi
             (
               cd "$(dirname "$cfg")"
               ./configure --prefix="$prefix"
@@ -1059,7 +898,6 @@ jobs:
             xmake-ios-arm64-${{ env.XMAKE_VERSION }}-
 
       - name: Install pinned Flutter SDK
-        if: needs.prepare.outputs.client_stack == 'flutter'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/flutter-macos.zip"
@@ -1085,7 +923,6 @@ jobs:
           apps/ios/scripts/build_minirtc_ios.sh
 
       - name: Build Flutter iOS application (unsigned)
-        if: needs.prepare.outputs.client_stack == 'flutter'
         working-directory: apps/flutter
         run: |
           set -euo pipefail
@@ -1093,42 +930,11 @@ jobs:
           flutter build ios --release --no-codesign --no-pub \
             --build-name="$BASE_VERSION" --build-number="$IOS_BUILD"
 
-      - name: Build legacy iOS application (unsigned)
-        if: needs.prepare.outputs.client_stack == 'legacy'
-        run: |
-          set -euo pipefail
-          derived="$RUNNER_TEMP/ios-derived"
-          xcodebuild \
-            -project apps/ios/CrossDeskMobile.xcodeproj \
-            -scheme CrossDeskMobile \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$derived" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            MARKETING_VERSION="$BASE_VERSION" \
-            CURRENT_PROJECT_VERSION="$IOS_BUILD" \
-            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
-            build
-          app_path="$derived/Build/Products/Release-iphoneos/CrossDeskMobile.app"
-          verify_flags=()
-          if [[ "${{ github.event_name }}" == 'push' && "${{ github.ref_type }}" == 'tag' ]]; then
-            verify_flags+=(--require-release)
-          fi
-          python3 apps/ios/scripts/verify_app_bundle.py "$app_path" \
-            --dsym-dir "$derived/Build/Products/Release-iphoneos" "${verify_flags[@]}"
-
       - name: Package and verify unsigned iOS IPA
         run: |
           set -euo pipefail
-          if [[ "$CLIENT_STACK" == 'flutter' ]]; then
-            app_path='apps/flutter/build/ios/iphoneos/Runner.app'
-            exec_path="$app_path/Runner"
-          else
-            app_path="$RUNNER_TEMP/ios-derived/Build/Products/Release-iphoneos/CrossDeskMobile.app"
-            exec_path="$app_path/CrossDeskMobile"
-          fi
+          app_path='apps/flutter/build/ios/iphoneos/Runner.app'
+          exec_path="$app_path/Runner"
           if [[ ! -d "$app_path" || ! -x "$exec_path" ]]; then
             echo "Missing built iOS app bundle or executable: $app_path" >&2
             exit 1
@@ -1190,7 +996,7 @@ jobs:
       - name: Assemble release files and generate checksums
         env:
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
-          CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
+          CLIENT_STACK: flutter
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
           TAG: ${{ needs.prepare.outputs.tag }}

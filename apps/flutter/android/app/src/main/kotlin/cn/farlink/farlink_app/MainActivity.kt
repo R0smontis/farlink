@@ -29,6 +29,11 @@ class MainActivity : FlutterActivity() {
         super.onStart()
         viewer?.setForeground(true)
     }
+    override fun onResume() {
+        super.onResume()
+        viewer?.setForeground(true)
+        viewer?.setWindowFocused(true)
+    }
 
     override fun onStop() {
         viewer?.setForeground(false)

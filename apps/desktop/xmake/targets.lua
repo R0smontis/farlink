@@ -19,45 +19,6 @@ function setup_targets()
     table.insert(windows_resource_defines,
         "CROSSDESK_VERSION_NUMERIC=" .. table.concat(version_parts, ","))
 
-    local function copy_slint_runtime(target)
-        if not target:is_plat("windows", "linux") and
-            not (target:is_plat("macosx") and target:name() == "farlink") then
-            return
-        end
-
-        local slint = target:pkg("slint")
-        if not slint and target:dep("gui") then
-            slint = target:dep("gui"):pkg("slint")
-        end
-        assert(slint, "the Slint package is required to copy its runtime")
-        local runtime_dir = path.join(slint:installdir(), "lib")
-        if target:is_plat("linux", "macosx") then
-            -- Same-version Slint builds can contain different platform fixes.
-            local library = target:is_plat("macosx") and "libslint_cpp.dylib" or "libslint_cpp.so"
-            local runtime = path.join(runtime_dir, library)
-            assert(os.isfile(runtime), "Slint runtime not found: " .. runtime)
-            os.cp(runtime, target:targetdir())
-            return
-        end
-        local runtime_dll = path.join(runtime_dir, "slint_cpp.dll")
-        assert(os.isfile(runtime_dll), "Slint runtime not found: " .. runtime_dll)
-        import("utils.binary.deplibs")
-        local dependencies = deplibs(runtime_dll, {plat = "windows", arch = target:arch()})
-        assert(dependencies and #dependencies > 0, "Cannot inspect Slint runtime dependencies: " .. runtime_dll)
-        for _, dependency in ipairs(dependencies) do
-            local name = path.filename(dependency):lower()
-            assert(not (name:match("^vcruntime%d.*%.dll$") or name:match("^msvcp%d.*%.dll$") or
-                name:match("^msvcr%d.*%.dll$") or name:match("^concrt%d.*%.dll$")),
-                "Slint runtime depends on " .. dependency .. "; rebuild the Slint package with static CRT")
-        end
-        os.cp(runtime_dll, target:targetdir())
-    end
-
-    -- Keep runtime deployment independent of each target's after_build callback.
-    rule("crossdesk.slint_runtime")
-        after_build(copy_slint_runtime)
-    rule_end()
-
     -- Amyuni usbmmidd_v2 virtual display driver for headless Windows hosts.
     -- The installer and the portable archive pick it up from the target
     -- directory; the runtime looks for it next to the executables.
@@ -71,11 +32,6 @@ function setup_targets()
         local destination = path.join(target:targetdir(), "usbmmidd_v2")
         os.tryrm(destination)
         os.cp(source, destination)
-    end
-
-    local farlink_windows_resource = "apps/desktop/resources/windows/farlink.rc"
-    if is_config("CROSSDESK_PORTABLE", true) then
-        farlink_windows_resource = "apps/desktop/resources/windows/farlink_portable.rc"
     end
 
     target("rd_log")
@@ -569,7 +525,6 @@ function setup_targets()
                 "apps/desktop/src/tools",
                 "apps/desktop/src/platform/common/input",
                 "apps/desktop/src/platform/macos/gui",
-                "apps/desktop/src/platform/macos/gui/tray",
                 "apps/desktop/src/platform/macos/input",
                 "libs/wire/include",
                 "libs/controller/include",
@@ -1211,10 +1166,7 @@ function setup_targets()
         target("windows_manifest_resource_test")
             set_kind("binary")
             set_default(false)
-            add_deps("farlink", {inherit = false})
-            if is_config("CROSSDESK_PORTABLE", true) then
-                add_defines("CROSSDESK_PORTABLE=1")
-            end
+            add_deps("farlink_session_helper", {inherit = false})
             add_files("apps/desktop/tests/windows_manifest_resource_test.cpp")
     end
 
@@ -1291,54 +1243,6 @@ function setup_targets()
             "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp")
         if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid") end
 
-    if is_os("windows") then
-        target("windows_stream_drop_target_test")
-            set_kind("binary")
-            set_languages("c++20")
-            set_default(false)
-            add_cxxflags("/bigobj")
-            add_packages("slint")
-            add_deps("crossdesk_ui", "rd_log")
-            add_includedirs("apps/desktop/src")
-            add_files("apps/desktop/tests/windows_stream_drop_target_test.cpp",
-                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp")
-            add_syslinks("Ole32", "OleAut32", "Shell32", "Shlwapi", "Uuid", "UIAutomationCore")
-            add_rules("crossdesk.slint_runtime")
-    end
-
-    target("crossdesk_ui")
-        set_kind("static")
-        set_languages("c++20")
-        -- Generated bindings are not the video/rendering hot path. Optimizing
-        -- them for size avoids expensive inlining of the large UI object tree.
-        if is_mode("release") then
-            set_optimize("smallest")
-        end
-        add_packages("slint", {public = true})
-        add_rules("slint")
-        add_files("apps/desktop/src/gui/ui/crossdesk_ui.slint")
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-        end
-
-    target("slint_ui_smoke_test")
-        set_kind("binary")
-        set_languages("c++20")
-        set_default(false)
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-        end
-        add_packages("slint")
-        add_deps("crossdesk_ui")
-        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/localization")
-        add_files("apps/desktop/tests/slint_ui_smoke_test.cpp")
-        -- The Slint runtime is copied next to the binary and referenced via
-        -- @rpath; without an rpath entry dyld cannot resolve it at launch.
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
-
     if is_os("linux") then
         target("linux_x11_capture_recovery_test")
             set_kind("binary")
@@ -1362,74 +1266,6 @@ function setup_targets()
             add_files("apps/desktop/tests/linux_cuda_graphics_test.cpp",
                 "apps/desktop/src/platform/linux/gui/cuda_graphics.cpp")
     end
-
-    target("slint_stream_render_test")
-        set_kind("binary")
-        set_languages("c++20")
-        set_default(false)
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-        end
-        add_packages("slint")
-        add_deps("crossdesk_ui")
-        add_includedirs("apps/desktop/src/gui")
-        add_files("apps/desktop/tests/slint_stream_render_test.cpp")
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
-
-    target("network_overlay_persistence_test")
-        set_kind("binary")
-        set_languages("c++20")
-        set_default(false)
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-        end
-        add_packages("slint")
-        add_deps("crossdesk_ui", "config_center")
-        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/localization")
-        add_files("apps/desktop/tests/network_overlay_persistence_test.cpp",
-            "apps/desktop/src/gui/features/settings/network_overlay.cpp",
-            "apps/desktop/src/gui/features/settings/network_overlay_presets.cpp")
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
-
-    target("bitrate_tier_drag_test")
-        set_kind("binary")
-        set_languages("c++20")
-        set_default(false)
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-        end
-        add_packages("slint", "nlohmann_json")
-        add_deps("crossdesk_ui", "config_center")
-        add_includedirs("apps/desktop/src/gui")
-        add_files("apps/desktop/tests/bitrate_tier_drag_test.cpp",
-            "apps/desktop/src/gui/features/settings/bitrate_tiers.cpp")
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
-
-    target("slint_popup_render_test")
-        set_kind("binary")
-        set_languages("c++20")
-        set_default(false)
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-            add_defines("NOMINMAX")
-        end
-        add_packages("slint")
-        add_deps("crossdesk_ui")
-        add_includedirs("apps/desktop/src/gui", "apps/desktop/src/gui/assets/localization")
-        add_files("apps/desktop/tests/slint_popup_render_test.cpp")
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
 
     target("privacy")
         set_kind("object")
@@ -1777,110 +1613,6 @@ function setup_targets()
         add_files("apps/desktop/tests/farlink_update_check_test.cpp")
     target_end()
 
-    target("gui")
-        set_kind("object")
-        add_rules("crossdesk.about_resources")
-        set_languages("c++20")
-        -- spdlog 1.14 bundles fmt 10, whose consteval parser is rejected by
-        -- current Apple Clang in C++20 mode. Keep the established dependency
-        -- version and use fmt's supported runtime-parser fallback here.
-        add_defines("FMT_CONSTEVAL=")
-        add_packages("slint", {public = true})
-        add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
-        add_packages("cpp-httplib")
-        add_defines("ASIO_STANDALONE")
-        add_files("apps/desktop/src/network/lan/*.cpp")
-        if is_config("CROSSDESK_PORTABLE", true) then
-            -- RuntimeState changes layout in portable builds. Consumers of GUI
-            -- headers must see the same definition, without affecting its deps.
-            add_defines("CROSSDESK_PORTABLE=1", {public = true})
-        end
-        add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
-            "single_instance",
-            "path_manager", "screen_capturer", "speaker_capturer",
-            "device_controller", "thumbnail", "tools",
-            "crossdesk_wire", "crossdesk_file_browser", "privacy", "crossdesk_ui")
-        add_deps("farlink_update_check")
-        add_files("apps/desktop/src/gui/render.cpp", "apps/desktop/src/gui/application/gui_application.cpp",
-            "apps/desktop/src/gui/rendering/*.cpp",
-            "apps/desktop/src/gui/runtime/*.cpp",
-            "apps/desktop/src/gui/features/about/*.cpp",
-            "apps/desktop/src/gui/features/update/update_check_ui.cpp",
-            "apps/desktop/src/gui/features/feedback/*.cpp",
-            "apps/desktop/src/platform/common/gui/service_status_runtime.cpp",
-            "apps/desktop/src/gui/features/devices/*.cpp", "apps/desktop/src/gui/features/input/*.cpp",
-            "apps/desktop/src/gui/features/clipboard/*.cpp", "apps/desktop/src/gui/features/file_transfer/*.cpp",
-            "apps/desktop/src/gui/features/settings/*.cpp",
-            "apps/desktop/src/gui/features/port_forward/*.cpp")
-        -- Only these translation units consume the application version. Keep
-        -- version changes out of the flags for media and the rest of the GUI.
-        add_files("apps/desktop/src/gui/application/gui_application.cpp",
-            "apps/desktop/src/gui/runtime/peer_event_handler.cpp",
-            {defines = version_define})
-        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", {public = true})
-        add_includedirs("apps/desktop/src/platform/common/input")
-        if is_os("windows") then
-            add_cxxflags("/bigobj")
-            add_deps("windows_unattended_config")
-            add_files("apps/desktop/src/platform/windows/gui/application/unattended_application.cpp")
-            add_files("apps/desktop/src/platform/windows/gui/application/local_host_application.cpp",
-                "apps/desktop/src/platform/windows/service/local_host_channel.cpp")
-            add_syslinks("Wtsapi32")
-            add_links("opengl32")
-            add_syslinks("Comctl32", "Dwmapi", "Iphlpapi", "Ws2_32", "Advapi32",
-                "dcomp", "d3dcompiler", "winmm", {public = true})
-            add_syslinks("UIAutomationCore", "OleAut32", "Shell32", {public = true})
-            add_files("apps/desktop/src/platform/windows/gui/tray/win_tray.cpp",
-                "apps/desktop/src/platform/windows/gui/slint_backend.cpp",
-                "apps/desktop/src/platform/windows/gui/window_chrome.cpp",
-                "apps/desktop/src/platform/windows/gui/window_icons.cpp",
-                "apps/desktop/src/platform/windows/gui/window_taskbar.cpp",
-                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp",
-                "apps/desktop/src/platform/windows/gui/session_end_observer.cpp",
-                "apps/desktop/src/platform/windows/gui/slint_renderer_probe.cpp",
-                "apps/desktop/src/platform/windows/gui/d3d11_video_renderer.cpp",
-                "apps/desktop/src/platform/common/gui/opengl_video_renderer.cpp",
-                "apps/desktop/src/platform/common/gui/cuda_driver.cpp",
-                "apps/desktop/src/platform/common/gui/cuda_opengl_interop.cpp",
-                "apps/desktop/src/platform/common/gui/video_renderer_factory_opengl.cpp",
-                "apps/desktop/src/platform/windows/gui/runtime/local_host_runtime.cpp",
-                "apps/desktop/src/platform/windows/gui/runtime/windows_service_runtime.cpp",
-                "apps/desktop/src/platform/windows/gui/application/portable_service_integration.cpp")
-            add_includedirs("apps/desktop/src/platform/common/gui",
-                "apps/desktop/src/platform/windows/gui/tray")
-            add_includedirs("apps/desktop/src/platform/windows/service")
-        elseif is_os("macosx") then
-            add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm",
-                "apps/desktop/src/platform/macos/gui/tray/*.mm",
-                "apps/desktop/src/platform/macos/gui/window_drag_mac.mm",
-                "apps/desktop/src/platform/macos/gui/macos_cursor_sync.mm",
-                "apps/desktop/src/platform/macos/gui/macos_trackpad_bridge.mm",
-                "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm",
-                "apps/desktop/src/platform/macos/gui/video_frame_scheduler.mm",
-                "apps/desktop/src/platform/macos/gui/video_renderer_factory_metal.mm")
-            add_files("apps/desktop/src/platform/macos/gui/shell_file_drag.mm", {mxxflags = "-fobjc-arc"})
-            add_frameworks("Security", "UniformTypeIdentifiers", {public = true})
-            add_includedirs("apps/desktop/src/platform/macos/gui",
-                "apps/desktop/src/platform/macos/gui/tray")
-            -- session_device_manager.cpp reaches the macOS keyboard capturer
-            -- header, which includes the side-aware modifier tracker headers
-            -- by bare name from the input directory.
-            add_includedirs("apps/desktop/src/platform/macos/input")
-        elseif is_os("linux") then
-            add_links("GL")
-            add_deps("headless_console")
-            add_files("apps/desktop/src/platform/linux/gui/tray/linux_tray.cpp",
-                "apps/desktop/src/platform/linux/gui/wayland_activation.cpp",
-                "apps/desktop/src/platform/linux/gui/cuda_graphics.cpp",
-                "apps/desktop/src/platform/common/gui/opengl_video_renderer.cpp",
-                "apps/desktop/src/platform/common/gui/cuda_driver.cpp",
-                "apps/desktop/src/platform/common/gui/cuda_opengl_interop.cpp",
-                "apps/desktop/src/platform/common/gui/video_renderer_factory_opengl.cpp")
-            add_includedirs("apps/desktop/src/platform/common/gui",
-                "apps/desktop/src/platform/linux/gui/tray",
-                "apps/desktop/src/platform/linux/common")
-        end
-
     if is_os("windows") then
         target("wgc_plugin")
             set_kind("shared")
@@ -1933,32 +1665,6 @@ function setup_targets()
             add_includedirs("libs/wire/include")
     end
 
-    target("farlink")
-        set_kind("binary")
-        add_deps("rd_log", "desktop_common", "gui", "single_instance")
-        add_files("apps/desktop/src/app/*.cpp")
-        add_includedirs("apps/desktop/src", "apps/desktop/src/app", {public = true})
-        if is_os("windows") then
-            add_includedirs("apps/desktop/src/platform/windows/service",
-                "apps/desktop/src/platform/windows/screen_capturer")
-            add_links("Advapi32", "Wtsapi32", "Ole32", "Userenv")
-            add_deps("wgc_plugin", "farlink_service", "farlink_session_helper")
-            add_files(farlink_windows_resource, {defines = windows_resource_defines})
-        elseif is_os("linux") then
-            add_files("apps/desktop/src/platform/linux/headless/headless_session.cpp")
-        end
-        -- The Slint runtime is copied next to the binary by the
-        -- crossdesk.slint_runtime rule and referenced through @rpath. macOS
-        -- strips DYLD_* variables whenever any system-signed interpreter
-        -- (python3, sh) sits anywhere in the launch chain — exactly what the
-        -- e2e harness does — so the binary must carry its own rpath entry
-        -- instead of relying on the environment.
-        if is_os("macosx") then
-            add_rpathdirs("@executable_path")
-        end
-        add_rules("crossdesk.slint_runtime")
-        after_build(copy_usbmmidd_package)
-
     -- Host speaker mute: cross-platform unit test for the mute/restore
     -- state machine (mock backend, zero side effects) plus a strictly
     -- read-only hardware probe of the real platform backend linkage
@@ -1978,10 +1684,9 @@ function setup_targets()
             add_frameworks("CoreAudio", "Foundation")
         end
 
-    -- Slint-free shared C ABI library for the Flutter multi-platform UI.
+    -- Shared C ABI library for the Flutter multi-platform UI.
     target("farlink_core")
         set_kind("shared")
-        set_default(false)
         set_languages("c++20")
         add_defines("FARLINK_CORE_EXPORTS=1", "FMT_CONSTEVAL=", "ASIO_STANDALONE")
         if is_config("CROSSDESK_PORTABLE", true) then
@@ -2035,6 +1740,7 @@ function setup_targets()
         elseif is_os("linux") then
             add_syslinks("resolv")
         end
+        after_build(copy_usbmmidd_package)
     target_end()
 
 end
