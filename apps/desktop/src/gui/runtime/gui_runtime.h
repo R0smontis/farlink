@@ -456,6 +456,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   AccountDeviceFeed account_device_feed_;
   uint64_t account_session_generation_ = 0;
   bool account_sync_requested_ = false;
+  std::optional<std::chrono::steady_clock::time_point> account_sync_retry_at_;
   std::atomic<bool> account_busy_{false};
   bool account_logout_pending_ = false;
   std::vector<std::pair<AccountEndpoint, AccountSession>> account_logouts_;

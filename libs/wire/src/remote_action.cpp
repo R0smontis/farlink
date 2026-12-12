@@ -124,6 +124,7 @@ void ResetHostInfo(HostInfo& info) {
   info.host_name[0] = '\0';
   info.host_name_size = 0;
   info.app_version[0] = '\0';
+  info.capture_method[0] = '\0';
   info.platform = HostPlatform::Unknown;
   info.display_list = nullptr;
   info.display_num = 0;
@@ -488,6 +489,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       object["host_info"] = {
           {"host_name", action.i.host_name},
           {"app_version", action.i.app_version},
+          {"capture_method", action.i.capture_method},
           {"platform", HostPlatformName(action.i.platform)},
           {"display_num", action.i.display_num},
           {"displays", displays},
@@ -903,6 +905,14 @@ bool RemoteAction::FromJson(const std::string& json_string,
           if (version.size() < sizeof(output.i.app_version) &&
               version.find('\0') == std::string::npos) {
             std::memcpy(output.i.app_version, version.c_str(), version.size() + 1);
+          }
+        }
+        const auto capture_method = host_info_object.find("capture_method");
+        if (capture_method != host_info_object.end() && capture_method->is_string()) {
+          const auto& method = capture_method->get_ref<const std::string&>();
+          if (method.size() < sizeof(output.i.capture_method) &&
+              method.find('\0') == std::string::npos) {
+            std::memcpy(output.i.capture_method, method.c_str(), method.size() + 1);
           }
         }
         const auto privacy_support =

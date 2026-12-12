@@ -49,7 +49,7 @@ final class NativeSession implements AutoCloseable {
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
         default void presence(JSONObject message) { }
-        default void passwordRejected() { ended(L10n.tr("远端密码错误")); }
+        default void passwordRejected(String reason) { ended(reason); }
     }
     // Serializes all peer creation/API calls/destruction, including across activities.
     private static final ExecutorService RTC = Executors.newSingleThreadExecutor(r -> new Thread(r, "CrossDesk RTC"));
@@ -62,7 +62,7 @@ final class NativeSession implements AutoCloseable {
     private final String customCaPath;
     private final boolean direct;
     private final String remote;
-    private String password, identity = "", localDeviceId = "";
+    private String password, identity = "", localDeviceId = "", appVersion = "";
     private final int port;
     private long handle;
     private volatile long activeHandle;
@@ -116,6 +116,7 @@ final class NativeSession implements AutoCloseable {
         execute(() -> {
             try {
                 boolean controllerOnly = !remote.isEmpty();
+                appVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
                 identity = controllerOnly ? "" : secrets.get(scope);
                 String certificates = controllerOnly ? "" : exportTrust().getAbsolutePath();
                 File logs = new File(context.getNoBackupFilesDir(), "logs");
@@ -361,15 +362,31 @@ final class NativeSession implements AutoCloseable {
                 } else if (type == 2) {
                     int status = event.getInt("status");
                     String reason = event.optString("reason", "");
+                    if (event.has("trust_reason")) {
+                        String trustReason = event.optString("trust_reason", "rejected");
+                        if (trustReason.equals("remote_assistance_disabled"))
+                            fail(L10n.tr("对方未开启「允许他人远程协助」"));
+                        else if (trustReason.equals("confirmation_denied"))
+                            fail(L10n.tr("对方拒绝了远程连接请求"));
+                        else if (trustReason.equals("confirmation_timeout"))
+                            fail(L10n.tr("等待对方确认连接超时"));
+                        else {
+                            String detail = trustReason.equals("public_key_not_trusted")
+                                    ? L10n.tr("对方未开启同账号免密或当前设备未受信任，请输入访问密码")
+                                    : L10n.tr("设备信任验证失败，请输入访问密码");
+                            ui(() -> { listener.passwordRejected(detail); close(); });
+                        }
+                        return;
+                    }
                     if (status == 1) {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         connected = true; main.removeCallbacks(timeout);
-                        nReady(handle,resolutionStore.load(host,port,remote).toString().getBytes(StandardCharsets.UTF_8));
+                        nReady(handle,appVersion,resolutionStore.load(host,port,remote).toString().getBytes(StandardCharsets.UTF_8));
                         audio = new AudioPlayer();
                         nControl(handle, 2, 1);
                         ui(() -> { listener.connected(); if(!closed){statisticsTick.run();fileTick.run();} });
                     } else if (status == 0 || status == 2) ui(() -> listener.status(L10n.tr("正在建立安全连接…")));
-                    else if (status == 6) ui(() -> { listener.passwordRejected(); close(); });
+                    else if (status == 6) ui(() -> { listener.passwordRejected(L10n.tr("远端密码错误")); close(); });
                     else {
                         String[] reasons = {"", "", "", L10n.tr("连接已断开"), L10n.tr("连接失败"), L10n.tr("远端已关闭连接"),
                                 L10n.tr("远端密码错误"), L10n.tr("找不到该设备 ID"), L10n.tr("远端当前不可用")};
@@ -562,7 +579,7 @@ final class NativeSession implements AutoCloseable {
     private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password);
-    private static native void nReady(long handle,byte[] displayResolutions);
+    private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel);
     private static native void nKey(long handle, int code, boolean down);
     private static native void nText(long handle,byte[] text);

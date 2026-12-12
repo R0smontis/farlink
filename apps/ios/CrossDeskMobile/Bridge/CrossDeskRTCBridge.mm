@@ -1697,8 +1697,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     NSString *identifier = [NSString stringWithUTF8String:remote_copy.c_str()];
     id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
     if ([delegate respondsToSelector:
-            @selector(rtcBridge:didChangeConnectionState:remoteID:)]) {
-      [delegate rtcBridge:self didChangeConnectionState:state remoteID:identifier];
+            @selector(rtcBridge:didChangeConnectionState:remoteID:trustReason:)]) {
+      [delegate rtcBridge:self didChangeConnectionState:state remoteID:identifier trustReason:@""];
     }
   });
 }
@@ -1951,6 +1951,24 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   if (!data || size == 0 || !sourceID) return;
   const std::string source(sourceID, sourceIDSize);
   if (source == kControlStream) {
+    NSData *payload = [NSData dataWithBytesNoCopy:const_cast<char *>(data) length:size freeWhenDone:NO];
+    id message = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+    if ([message isKindOfClass:NSDictionary.class] &&
+        [message[@"type"] isEqual:@"device_trust_rejected"]) {
+      NSString *reason = [message[@"reason"] isKindOfClass:NSString.class] ? message[@"reason"] : @"rejected";
+      const bool policy_failure = [reason isEqualToString:@"remote_assistance_disabled"] ||
+          [reason isEqualToString:@"confirmation_denied"] || [reason isEqualToString:@"confirmation_timeout"];
+      const auto state = policy_failure ? CrossDeskConnectionStateFailed
+                                       : CrossDeskConnectionStateIncorrectPassword;
+      NSString *trust_reason = reason.length ? reason : @"rejected";
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didChangeConnectionState:remoteID:trustReason:)])
+          [delegate rtcBridge:self didChangeConnectionState:state remoteID:@"" trustReason:trust_reason];
+      });
+      return;
+    }
     if (DeviceTrustIdentity::IsChallenge(std::string_view(data, size))) {
       const std::string challenge(data, size);
       dispatch_async(_rtcQueue, ^{
@@ -2025,6 +2043,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
              encoding:NSUTF8StringEncoding];
     NSString *app_version = crossdesk::IsValidAppVersion(action.i.app_version)
         ? [NSString stringWithUTF8String:action.i.app_version] : nil;
+    NSString *capture_method = [NSString stringWithUTF8String:action.i.capture_method];
     NSMutableArray<NSString *> *display_names =
         [NSMutableArray arrayWithCapacity:action.i.display_num];
     NSMutableArray<NSValue *> *display_sizes =
@@ -2048,11 +2067,12 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       if (![self isControllerGenerationActive:generation]) return;
       id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
       if ([delegate respondsToSelector:
-              @selector(rtcBridge:didReceiveHostName:appVersion:platform:displayNames:
+              @selector(rtcBridge:didReceiveHostName:appVersion:captureMethod:platform:displayNames:
                                   displaySizes:supportsVideoSettings:supportsTextInput:)]) {
         [delegate rtcBridge:self
             didReceiveHostName:host_name ?: @""
                     appVersion:app_version ?: @""
+                 captureMethod:capture_method ?: @""
                       platform:platform
                   displayNames:display_names
                   displaySizes:display_sizes
@@ -2301,7 +2321,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       stats->rtt_ms, static_cast<BOOL>(stats->srtp_active),
       mode == MiniRtcTraversalMode::MiniRtcTraversalP2P ? CrossDeskTraversalModeDirect
       : mode == MiniRtcTraversalMode::MiniRtcTraversalRelay ? CrossDeskTraversalModeRelay
-                                    : CrossDeskTraversalModeUnknown};
+                                    : CrossDeskTraversalModeUnknown,
+      static_cast<BOOL>(stats->audio_data_srtp_active)};
   NSString *decoder = [[NSString alloc]
       initWithBytes:stats->video_decoder
              length:strnlen(stats->video_decoder, sizeof(stats->video_decoder))

@@ -74,6 +74,38 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   return [value isKindOfClass:NSString.class] ? value : @"";
 }
 
+static NSString *CodecLabel(NSString *name) {
+  NSString *value = name.lowercaseString;
+  if ([value containsString:@"h.265"] || [value containsString:@"h265"] || [value containsString:@"hevc"]) return @"H.265";
+  if ([value containsString:@"h.264"] || [value containsString:@"h264"] || [value containsString:@"avc"]) return @"H.264";
+  if ([value containsString:@"av1"]) return @"AV1";
+  if ([value containsString:@"vp9"]) return @"VP9";
+  if ([value containsString:@"vp8"]) return @"VP8";
+  return @"";
+}
+static BOOL HardwareCodec(NSString *name) {
+  NSString *value = name.lowercaseString;
+  if ([value containsString:@"software"] || [value containsString:@", sw"]) return NO;
+  return [value containsString:@"videotoolbox"] || [value containsString:@"nvenc"] ||
+      [value containsString:@"nvdec"] || [value containsString:@"mediacodec"] ||
+      [value containsString:@"d3d11va"] || [value containsString:@"vaapi"] ||
+      [value containsString:@"va-api"] || [value containsString:@"qsv"] ||
+      [value containsString:@"amf"] || [value containsString:@"ohcodec"] ||
+      ([value containsString:@"media foundation"] && [value containsString:@", hw"]);
+}
+static NSString *EndpointIp(NSString *endpoint) {
+  if ([endpoint hasPrefix:@"["]) {
+    NSRange end = [endpoint rangeOfString:@"]"];
+    if (end.location != NSNotFound) return [endpoint substringWithRange:NSMakeRange(1, end.location - 1)];
+  }
+  NSRange colon = [endpoint rangeOfString:@":"];
+  if (colon.location != NSNotFound &&
+      [endpoint rangeOfString:@":" options:0 range:NSMakeRange(colon.location + 1, endpoint.length - colon.location - 1)].location == NSNotFound &&
+      [[endpoint substringToIndex:colon.location] containsString:@"."])
+    return [endpoint substringToIndex:colon.location];
+  return endpoint;
+}
+
 static NSString *NormalizedHost(NSString *host) {
   NSString *value = [host stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
   if ([value hasPrefix:@"["] && [value hasSuffix:@"]"]) value = [value substringWithRange:NSMakeRange(1, value.length - 2)];
@@ -178,6 +210,10 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSInteger _height;
   NSUInteger _frames;
   NSTimeInterval _frameStart;
+  double _frameLatencyTotal;
+  NSUInteger _frameLatencySamples;
+  NSString *_localDecoder;
+  NSString *_remoteEncoder;
   AVAudioEngine *_audioEngine;
   AVAudioPlayerNode *_audioPlayer;
   AVAudioFormat *_audioFormat;
@@ -389,6 +425,10 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     _selectedDisplay = 0;
     _width = _height = 0;
     _frames = 0;
+    _frameLatencyTotal = 0;
+    _frameLatencySamples = 0;
+    _localDecoder = @"";
+    _remoteEncoder = @"";
     _frameStart = NSProcessInfo.processInfo.systemUptime;
     _privacyTime = 0;
     _privacyActive = NO;
@@ -508,7 +548,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [self emitSignal];
   if (_attempt) { [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; }
 }
-- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeConnectionState:(CrossDeskConnectionState)state remoteID:(NSString *)remoteID {
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeConnectionState:(CrossDeskConnectionState)state remoteID:(NSString *)remoteID trustReason:(NSString *)trustReason {
   if (bridge != _bridge || !_attempt || (remoteID.length && ![remoteID isEqualToString:_target])) return;
   if (state == CrossDeskConnectionStateConnected) {
     _connected = YES;
@@ -530,8 +570,25 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   } else {
     BOOL rejected = state == CrossDeskConnectionStateIncorrectPassword;
     if (rejected && _credentialAccount) SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
-    NSString *status = state == CrossDeskConnectionStateClosed ? @"closed" : state == CrossDeskConnectionStateDisconnected ? @"disconnected" : @"failed";
-    [self emitSession:@{@"status": status, @"credentialRejected": @(rejected)}];
+    NSString *status = rejected ? @"failed" : state == CrossDeskConnectionStateClosed ? @"closed" : state == CrossDeskConnectionStateDisconnected ? @"disconnected" : @"failed";
+    NSMutableDictionary *values = [@{@"status": status, @"credentialRejected": @(rejected)} mutableCopy];
+    if (trustReason.length) {
+      values[@"trust_reject_reason"] = trustReason;
+      if ([trustReason isEqualToString:@"remote_assistance_disabled"])
+        values[@"error"] = @"对方未开启「允许他人远程协助」";
+      else if ([trustReason isEqualToString:@"confirmation_denied"])
+        values[@"error"] = @"对方拒绝了远程连接请求";
+      else if ([trustReason isEqualToString:@"confirmation_timeout"])
+        values[@"error"] = @"等待对方确认连接超时";
+      else if ([trustReason isEqualToString:@"public_key_not_trusted"])
+        values[@"error"] = @"对方未开启同账号免密或当前设备未受信任，请输入访问密码";
+      else
+        values[@"error"] = @"设备信任验证失败，请输入访问密码";
+      values[@"status"] = rejected || !_connected ? @"failed" : @"disconnected";
+    } else if (rejected) {
+      values[@"error"] = @"远端密码错误";
+    }
+    [self emitSession:values];
     [self endSession:NO];
   }
 }
@@ -545,18 +602,26 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   }
   _frames++;
   NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  if (std::isfinite(captureUptime) && captureUptime > 0 && now >= captureUptime) {
+    _frameLatencyTotal += (now - captureUptime) * 1000;
+    _frameLatencySamples++;
+  }
   if (now - _frameStart >= 1) {
-    [self emitSession:@{@"fps": @((NSInteger)llround(_frames / (now - _frameStart)))}];
+    NSMutableDictionary *values = [@{@"fps": @((NSInteger)llround(_frames / (now - _frameStart)))} mutableCopy];
+    if (_frameLatencySamples) values[@"frame_latency_ms"] = @(_frameLatencyTotal / _frameLatencySamples);
+    [self emitSession:values];
+    _frameLatencyTotal = 0; _frameLatencySamples = 0;
     _frames = 0; _frameStart = now;
     if (_privacyAvailable && now - _privacyTime > 5) { _privacyAvailable = NO; [self emitSession:@{@"privacyAvailable": @NO}]; }
   }
 }
-- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion captureMethod:(NSString *)captureMethod platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
   if (bridge != _bridge || !_attempt) return;
   _displayNames = displayNames;
   _supportsQuality = supportsVideoSettings;
   _supportsText = supportsTextInput;
-  NSMutableDictionary *values = [@{@"platform": platform, @"displayCount": @(displayNames.count)} mutableCopy];
+  NSMutableDictionary *values = [@{@"platform": platform, @"displayCount": @(displayNames.count),
+      @"remote_version": appVersion, @"capture_method": captureMethod} mutableCopy];
   if (_selectedDisplay < displayNames.count) values[@"displayName"] = displayNames[_selectedDisplay];
   [self emitSession:values];
 }
@@ -594,12 +659,35 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   _privacyActive = [Number(status, @"overlay_active") boolValue] || [Number(status, @"remote_paused") boolValue] || state == 2 || state == 3 || state == 4;
   [self emitSession:@{@"privacyAvailable": @(_privacyAvailable), @"privacyActive": @(_privacyActive)}];
 }
+- (void)emitCodecStats {
+  NSMutableDictionary *values = [NSMutableDictionary dictionary];
+  NSString *codec = CodecLabel(_localDecoder);
+  if (!codec.length) codec = CodecLabel(_remoteEncoder);
+  if (codec.length) values[@"codec"] = codec;
+  if (_localDecoder.length) {
+    values[@"video_decoder"] = _localDecoder;
+    values[@"hardware_decoder"] = @(HardwareCodec(_localDecoder));
+  }
+  if (_remoteEncoder.length) {
+    values[@"video_encoder"] = _remoteEncoder;
+    values[@"hardware_encoder"] = @(HardwareCodec(_remoteEncoder));
+  }
+  if (values.count) [self emitSession:values];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didUpdateRemoteVideoEncoder:(NSString *)encoder {
+  if (bridge != _bridge || !_attempt) return;
+  _remoteEncoder = encoder;
+  [self emitCodecStats];
+}
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didUpdateNetworkStats:(CrossDeskNetworkStats)stats localDecoder:(NSString *)decoder localEndpoint:(NSString *)localEndpoint remoteEndpoint:(NSString *)remoteEndpoint {
   if (bridge != _bridge || !_attempt) return;
+  _localDecoder = decoder;
+  [self emitCodecStats];
   NSString *traversal = stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
   [self emitSession:@{@"traversal": traversal, @"rtt_ms": @(stats.rttMilliseconds),
       @"video_bitrate_bps": @(stats.video.inboundBitrate), @"video_loss": @(stats.video.lossRate),
-      @"encrypted": @(stats.srtpActive)}];
+      @"encrypted": @(stats.srtpActive), @"audio_data_encrypted": @(stats.audioDataSrtpActive),
+      @"client_ip": EndpointIp(localEndpoint), @"remote_ip": EndpointIp(remoteEndpoint)}];
 }
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
   [NSNotificationCenter.defaultCenter removeObserver:self];

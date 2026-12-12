@@ -10,10 +10,11 @@
 #define MINIRTC_BUILD_STATE "unknown"
 #endif
 
+#include <exception>
 #include <filesystem>
 #include <mutex>
-#include <vector>
 
+#include "spdlog/sinks/dist_sink.h"
 #include "spdlog/sinks/rotating_file_sink.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
 #if defined(__OHOS__)
@@ -43,7 +44,24 @@ std::string g_log_dir = "logs";
 std::string g_logger_name = LOGGER_NAME;
 std::once_flag g_logger_once_flag;
 std::mutex g_logger_mutex;
+std::shared_ptr<spdlog::sinks::dist_sink_mt> g_output;
+bool g_file_output = false;
 std::shared_ptr<spdlog::logger> g_logger;
+
+std::shared_ptr<spdlog::sinks::rotating_file_sink_mt> OpenLogFile(
+    const std::string& directory, const std::string& logger_name) {
+  try {
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) return {};
+    // Reuse the same rotation set across restarts rather than accumulating
+    // a separate timestamped set for every launch.
+    return std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+        directory + "/" + logger_name + ".log", 5 * 1024 * 1024, 3);
+  } catch (const std::exception&) {
+    return {};
+  }
+}
 
 std::string NormalizeLogDirectory(const std::string& log_dir) {
   const std::filesystem::path path = log_dir.empty() ? "logs" : log_dir;
@@ -66,6 +84,14 @@ void InitLogger(const std::string& log_dir, const std::string& logger_name) {
   const auto directory = NormalizeLogDirectory(log_dir);
   std::lock_guard<std::mutex> lock(g_logger_mutex);
   if (g_logger) {
+    if (!g_file_output) {
+      if (auto file_sink = OpenLogFile(directory, g_logger_name)) {
+        g_output->add_sink(file_sink);
+        g_log_dir = directory;
+        g_file_output = true;
+        SPDLOG_LOGGER_DEBUG(g_logger, "Log file: {}", file_sink->filename());
+      }
+    }
     if (directory != g_log_dir || logger_name != g_logger_name) {
       g_logger->warn(
           "InitLogger called after logger initialized. Keeping existing "
@@ -85,24 +111,16 @@ std::shared_ptr<spdlog::logger> get_logger() {
     std::lock_guard<std::mutex> lock(g_logger_mutex);
     g_log_dir = NormalizeLogDirectory(g_log_dir);
 
-    std::error_code ec;
-    std::filesystem::create_directories(g_log_dir, ec);
-
-    // Reuse the same rotation set across restarts. Timestamped base names
-    // give each launch its own backups and let the directory grow forever.
-    auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-        g_log_dir + "/" + g_logger_name + ".log", 5 * 1024 * 1024, 3);
-
-    std::vector<spdlog::sink_ptr> sinks;
+    auto output = std::make_shared<spdlog::sinks::dist_sink_mt>();
 #if defined(__OHOS__)
-    sinks.push_back(std::make_shared<HarmonyLogSink>());
+    output->add_sink(std::make_shared<HarmonyLogSink>());
 #else
-    sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+    output->add_sink(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
 #endif
-    sinks.push_back(file_sink);
+    auto file_sink = OpenLogFile(g_log_dir, g_logger_name);
+    if (file_sink) output->add_sink(file_sink);
 
-    auto logger = std::make_shared<spdlog::logger>(g_logger_name, sinks.begin(),
-                                                   sinks.end());
+    auto logger = std::make_shared<spdlog::logger>(g_logger_name, output);
     logger->set_level(SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
                           ? spdlog::level::debug
                           : spdlog::level::info);
@@ -113,7 +131,11 @@ std::shared_ptr<spdlog::logger> get_logger() {
     logger->info("Build identity: CrossDesk={} ({}) MiniRTC={} ({})",
                  identity.crossdesk_revision, identity.crossdesk_state,
                  identity.minirtc_revision, identity.minirtc_state);
-    SPDLOG_LOGGER_DEBUG(logger, "Log file: {}", file_sink->filename());
+    if (file_sink) {
+      SPDLOG_LOGGER_DEBUG(logger, "Log file: {}", file_sink->filename());
+    }
+    g_file_output = static_cast<bool>(file_sink);
+    g_output = std::move(output);
     g_logger = std::move(logger);
   });
 

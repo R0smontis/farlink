@@ -744,6 +744,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (is_client_mode) {
       if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->remote_version_mutex_);
+        props->remote_version_ = remote_action.i.app_version;
+        props->remote_capture_method_ = remote_action.i.capture_method;
         props->remote_platform_ = remote_action.i.platform;
         props->remote_platform_atomic_.store(remote_action.i.platform,
                                              std::memory_order_relaxed);

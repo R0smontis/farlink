@@ -62,6 +62,45 @@ char* DuplicateString(const std::string& s) {
   return out;
 }
 
+bool ContainsCodecName(std::string_view name, std::string_view token) {
+  const auto lower = [](unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+  };
+  return std::search(name.begin(), name.end(), token.begin(), token.end(),
+      [&](unsigned char a, unsigned char b) { return lower(a) == lower(b); }) != name.end();
+}
+
+const char* CodecLabel(std::string_view name) {
+  if (ContainsCodecName(name, "H.265") || ContainsCodecName(name, "H265") ||
+      ContainsCodecName(name, "HEVC")) return "H.265";
+  if (ContainsCodecName(name, "H.264") || ContainsCodecName(name, "H264") ||
+      ContainsCodecName(name, "AVC")) return "H.264";
+  if (ContainsCodecName(name, "AV1")) return "AV1";
+  if (ContainsCodecName(name, "VP9")) return "VP9";
+  if (ContainsCodecName(name, "VP8")) return "VP8";
+  return "";
+}
+
+bool HardwareCodec(std::string_view name) {
+  if (ContainsCodecName(name, "software") || ContainsCodecName(name, ", SW")) return false;
+  for (const auto token : {"VideoToolbox", "NVENC", "NVDEC", "MediaCodec", "D3D11VA",
+                           "VAAPI", "VA-API", "QSV", "AMF", "OHCodec"})
+    if (ContainsCodecName(name, token)) return true;
+  return ContainsCodecName(name, "Media Foundation") && ContainsCodecName(name, ", HW");
+}
+
+std::string_view EndpointIp(std::string_view endpoint) {
+  if (!endpoint.empty() && endpoint.front() == '[') {
+    const auto end = endpoint.find(']');
+    if (end != std::string_view::npos) return endpoint.substr(1, end - 1);
+  }
+  const auto colon = endpoint.find(':');
+  if (colon != std::string_view::npos && endpoint.find(':', colon + 1) == std::string_view::npos &&
+      endpoint.substr(0, colon).find('.') != std::string_view::npos)
+    return endpoint.substr(0, colon);
+  return endpoint;
+}
+
 const char* PlatformName(HostPlatform p) {
   switch (p) {
     case HostPlatform::Windows: return "windows";
@@ -176,7 +215,6 @@ class FarlinkCoreEngine : public GuiRuntime {
       app_lock_.Load(path_manager_->GetConfigPath(), AppLock::Clock::now());
     InitializeTrustedDevices(path_manager_->GetConfigPath() / "trusted-devices");
     InitializePairedContacts(path_manager_->GetConfigPath() / "paired-contacts");
-    LoadAccountSession();
 
     std::strncpy(signal_server_ip_self_,
                  config_center_->GetSignalServerHost().c_str(),
@@ -214,6 +252,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
     devices_.Initialize();
     CreateConnectionPeer();
+    LoadAccountSession();
     modules_inited_ = true;
     InitializeLan();
 #ifdef __APPLE__
@@ -2272,6 +2311,40 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["video_bitrate_bps"] = stats.video_inbound_stats.bitrate;
           sj["video_loss"] = stats.video_inbound_stats.loss_rate;
           sj["encrypted"] = stats.srtp_active;
+          sj["client_ip"] = EndpointIp(stats.local_endpoint);
+          sj["remote_ip"] = EndpointIp(stats.remote_endpoint);
+        }
+        const auto codecs = s->net_traffic_stats_.LoadVideoCodecs();
+        const char* codec = CodecLabel(codecs.local_decoder);
+        if (!*codec) codec = CodecLabel(codecs.remote_encoder);
+        if (*codec) sj["codec"] = codec;
+        if (!codecs.remote_encoder.empty()) {
+          sj["video_encoder"] = codecs.remote_encoder;
+          sj["hardware_encoder"] = HardwareCodec(codecs.remote_encoder);
+        }
+        if (!codecs.local_decoder.empty()) {
+          sj["video_decoder"] = codecs.local_decoder;
+          sj["hardware_decoder"] = HardwareCodec(codecs.local_decoder);
+        }
+        // Get() only prunes expired samples; it does not consume the rolling window.
+        const auto latency = s->video_latency_->Get();
+        if (latency && latency->samples > 0 && std::isfinite(latency->average_ms) &&
+            latency->average_ms >= 0) {
+          sj["frame_latency_ms"] = latency->average_ms;
+        } else {
+          const auto stage_snapshot = s->video_latency_->TakeStageSnapshot();
+          if (stage_snapshot.decode.samples > 0 &&
+              std::isfinite(stage_snapshot.decode.mean_ms) && stage_snapshot.decode.mean_ms >= 0 &&
+              std::isfinite(stage_snapshot.playout_wait.mean_ms)) {
+            sj["frame_latency_ms"] = stage_snapshot.decode.mean_ms +
+                std::max(0.0, stage_snapshot.playout_wait.mean_ms);
+          }
+        }
+        {
+          std::lock_guard metadata_lock(s->remote_version_mutex_);
+          sj["capture_method"] = s->remote_capture_method_;
+          sj["remote_version"] = s->remote_version_;
+          sj["trust_reject_reason"] = s->trust_reject_reason_;
         }
         sj["watch_only"] = s->watch_only_.load();
         sj["view_only_locked"] = s->view_only_locked_.load();

@@ -78,6 +78,7 @@ public:
   // embeds the cursor. Asynchronous backends (ScreenCaptureKit) report the
   // last completed configuration, never the requested one.
   bool CaptureCursorEmbedded();
+  const char* CaptureBackendLabel() const;
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
                                  unsigned mask = 7);

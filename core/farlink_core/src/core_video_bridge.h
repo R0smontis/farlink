@@ -80,7 +80,7 @@ class CoreVideoBridge final : public VideoRenderer {
 
   SubmitResult SubmitNativeFrame(std::string_view remote_id,
                                  const MiniRtcNativeVideoFrame& frame,
-                                 VideoLatencyFrame) override {
+                                 VideoLatencyFrame timing) override {
     if (frame.width == 0 || frame.height == 0 || frame.width > 16384 ||
         frame.height > 16384 || (frame.width & 1) || (frame.height & 1)) {
       return SubmitResult::failed;
@@ -105,11 +105,13 @@ class CoreVideoBridge final : public VideoRenderer {
         if (!output) return SubmitResult::dropped;
         const auto format = bit_depth == 10 ? Format::true_color_10 : Format::true_color_8;
         const bool submitted = Dispatch(remote_id, width, height, nullptr, 0, output, format, generation);
+        if (submitted) timing.MarkSubmitted();
         CFRelease(output);
         return submitted ? SubmitResult::submitted : SubmitResult::dropped;
       }
       if (!IsMacNv12(format)) return SubmitResult::dropped;
       if (Dispatch(remote_id, width, height, nullptr, 0, buffer, Format::apple_nv12, generation)) {
+        timing.MarkSubmitted();
         return SubmitResult::submitted;
       }
 #endif
@@ -157,12 +159,13 @@ class CoreVideoBridge final : public VideoRenderer {
     if (!Dispatch(remote_id, width, height, published->pixels.data(), size, nullptr,
                   Format::cpu_nv12, generation))
       return SubmitResult::dropped;
+    timing.MarkSubmitted();
     return SubmitResult::submitted;
   }
 
   SubmitResult SubmitNv12(std::string_view remote_id, const uint8_t* data,
                           size_t size, int width, int height,
-                          VideoLatencyFrame) override {
+                          VideoLatencyFrame timing) override {
     if (!data || width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
         (width & 1) || (height & 1) || size < static_cast<size_t>(width) * height * 3 / 2)
       return SubmitResult::failed;
@@ -180,6 +183,7 @@ class CoreVideoBridge final : public VideoRenderer {
     }
     if (!Dispatch(remote_id, width, height, data, size, nullptr, Format::cpu_nv12, generation))
       return SubmitResult::dropped;
+    timing.MarkSubmitted();
     return SubmitResult::submitted;
   }
 

@@ -430,6 +430,10 @@ bool SessionDeviceManager::CaptureCursorEmbedded() {
          screen_capturer_->CaptureCursorEmbedded();
 }
 
+const char* SessionDeviceManager::CaptureBackendLabel() const {
+  return screen_capturer_ ? screen_capturer_->CaptureBackendLabel() : "";
+}
+
 void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
   if (screen_capturer_) screen_capturer_->SetTrueColorEnabled(enabled);
 }

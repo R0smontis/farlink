@@ -449,10 +449,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         @Override public void ended(String reason) {
             if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false, reason);
         }
-        @Override public void passwordRejected() {
+        @Override public void passwordRejected(String reason) {
             if (!current()) return;
             credentials.execute(() -> secrets.remove(credentialScope));
-            finish("failed", "credential_rejected", true);
+            finish("failed", "credential_rejected", true, reason);
         }
         @Override public void videoSize(int width, int height) {
             if (!current() || producer == null || width <= 0 || height <= 0) return;
@@ -468,7 +468,28 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             Map<String, Object> stats = new java.util.HashMap<>();
             stats.put("fps", value.fps);
             stats.put("rtt_ms", Double.isFinite(value.rtt) ? value.rtt : null);
+            if (Double.isFinite(value.latency) && value.latency >= 0)
+                stats.put("frame_latency_ms", value.latency);
+            String codec = codecLabel(value.localDecoder);
+            if (codec.isEmpty()) codec = codecLabel(value.remoteEncoder);
+            if (!codec.isEmpty()) stats.put("codec", codec);
+            if (!value.remoteEncoder.isEmpty()) {
+                stats.put("video_encoder", value.remoteEncoder);
+                stats.put("hardware_encoder", hardwareCodec(value.remoteEncoder));
+            }
+            if (!value.localDecoder.isEmpty()) {
+                stats.put("video_decoder", value.localDecoder);
+                stats.put("hardware_decoder", hardwareCodec(value.localDecoder));
+            }
+            if (value.width > 0 && value.height > 0) {
+                stats.put("video_chroma", "420");
+                stats.put("video_decoded_bits", 8);
+                stats.put("video_texture", "nv12");
+            }
             if (value.report != null) {
+                stats.put("client_ip", endpointIp(value.report.localEndpoint));
+                stats.put("remote_ip", endpointIp(value.report.remoteEndpoint));
+                stats.put("audio_data_encrypted", value.report.audioDataSrtp);
                 stats.put("traversal", value.report.mode == 0 ? "direct" : value.report.mode == 1 ? "relay" : "unknown");
                 stats.put("encrypted", value.report.srtp);
                 RemoteNetworkStatistics.Traffic video = value.report.traffic[0];
@@ -487,7 +508,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (list != null) displays = list;
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false));
                 event(mapOf("displayName", info.optString("host_name", ""),
-                        "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length())));
+                        "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length()),
+                        "remote_version", info.optString("app_version", ""),
+                        "capture_method", info.optString("capture_method", "")));
             }
             if (message.optInt("type", -1) == 12) {
                 JSONObject settings = message.optJSONObject("video_settings");
@@ -685,6 +708,36 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         @Override public void videoSize(int width, int height) { }
         @Override public void clipboard(String text) { }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) { }
+    }
+
+    private static String codecLabel(String name) {
+        String value = name.toLowerCase(java.util.Locale.ROOT);
+        if (value.contains("h.265") || value.contains("h265") || value.contains("hevc")) return "H.265";
+        if (value.contains("h.264") || value.contains("h264") || value.contains("avc")) return "H.264";
+        if (value.contains("av1")) return "AV1";
+        if (value.contains("vp9")) return "VP9";
+        if (value.contains("vp8")) return "VP8";
+        return "";
+    }
+
+    private static boolean hardwareCodec(String name) {
+        String value = name.toLowerCase(java.util.Locale.ROOT);
+        if (value.contains("software") || value.contains(", sw")) return false;
+        return value.contains("videotoolbox") || value.contains("nvenc") || value.contains("nvdec") ||
+                value.contains("mediacodec") || value.contains("d3d11va") || value.contains("vaapi") ||
+                value.contains("va-api") || value.contains("qsv") || value.contains("amf") ||
+                value.contains("ohcodec") || (value.contains("media foundation") && value.contains(", hw"));
+    }
+
+    private static String endpointIp(String endpoint) {
+        if (endpoint.startsWith("[")) {
+            int end = endpoint.indexOf(']');
+            if (end >= 0) return endpoint.substring(1, end);
+        }
+        int colon = endpoint.indexOf(':');
+        if (colon >= 0 && endpoint.indexOf(':', colon + 1) < 0 && endpoint.substring(0, colon).contains("."))
+            return endpoint.substring(0, colon);
+        return endpoint;
     }
 
     private static HashMap<String, Object> mapOf(Object... kv) {

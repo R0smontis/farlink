@@ -405,7 +405,7 @@ int ScreenCapturerLinux::InitWayland() {
 int ScreenCapturerLinux::RefreshCurrentBackend() {
   std::unique_ptr<ScreenCapturer> backend;
   const char* backend_name = "unknown";
-  switch (backend_) {
+  switch (backend_.load(std::memory_order_relaxed)) {
     case BackendType::kX11:
       backend = std::make_unique<ScreenCapturerX11>();
       backend_name = "X11";

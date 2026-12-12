@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
 import '../../core/session_media.dart';
 import '../../theme/farlink_theme.dart';
 
@@ -209,7 +210,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       if (s.turnDetail case final turn?) '单次中转: $turn',
       '输出格式: ${s.videoFormat}',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax',
-      '帧率: ${s.fps > 0 ? '${s.fps} fps' : '未知'} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${s.videoBitrateBps != null ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps' : '未知'}',
+      '帧率: ${s.fps > 0 ? '${s.fps} fps' : '未知'} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${formatBitrateBps(s.videoBitrateBps, empty: '未知')}',
     ].join('\n');
     Clipboard.setData(ClipboardData(text: lines));
   }
@@ -499,9 +500,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                           ),
                           metricRow(
                             '带宽占用',
-                            s.videoBitrateBps != null
-                                ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
-                                : '—',
+                            formatBitrateBps(s.videoBitrateBps),
                           ),
                           divider(),
                           metricRow(
@@ -821,13 +820,7 @@ class _SessionNetworkHudOverlayState
           null,
         ),
       if (_fields.contains(_HudMetricField.bitrate))
-        (
-          '带宽',
-          s.videoBitrateBps != null
-              ? '${(s.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
-              : '—',
-          null,
-        ),
+        ('带宽', formatBitrateBps(s.videoBitrateBps), null),
       if (_fields.contains(_HudMetricField.resolution))
         ('分辨率', s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '—', null),
       if (_fields.contains(_HudMetricField.codec))

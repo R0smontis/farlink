@@ -493,13 +493,30 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _pressedKeyPeer = null;
       _pressedButtons.clear();
     }
-    if (status == 'failed' &&
+    final trustReason =
+        ((args['trust_reject_reason'] as String?) ??
+                (args['trustRejectReason'] as String?) ??
+                ((status == 'failed' || status == 'disconnected') &&
+                        errorDetail.isNotEmpty
+                    ? errorDetail
+                    : null))
+            ?.trim();
+    if ((status == 'failed' || status == 'disconnected') &&
         errorDetail.isNotEmpty &&
-        rejected != true &&
         _mobileFailureNotifiedAttempt != attempt) {
       _mobileFailureNotifiedAttempt = attempt;
-      emitToast('连接失败', detail: errorDetail, isError: true);
+      emitToast(
+        rejected == true ? '身份验证失败' : '连接失败',
+        detail: errorDetail,
+        isError: true,
+      );
     }
+    final hasNetworkUpdate = SessionNetworkStats.hasAnyKey(args);
+    final hasMediaUpdate =
+        args.containsKey('audio_data_encrypted') ||
+        args.containsKey('video_chroma') ||
+        args.containsKey('video_decoded_bits') ||
+        args.containsKey('video_texture');
     _updateSessionOverride(
       session.remoteId,
       (s) => s.copyWith(
@@ -511,11 +528,20 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         displayCount: (args['displayCount'] as num?)?.toInt(),
         platform: args['platform'] as String?,
         credentialRejected: args['credentialRejected'] as bool?,
+        trustRejectReason: (trustReason != null && trustReason.isNotEmpty)
+            ? trustReason
+            : null,
         privacyAvailable: args['privacyAvailable'] as bool?,
         privacyActive: args['privacyActive'] as bool?,
         fps: (args['fps'] as num?)?.toInt(),
-        network: args.containsKey('rtt_ms')
-            ? SessionNetworkStats.fromJson(args)
+        network: hasNetworkUpdate ? s.network.mergeFromJson(args) : null,
+        media: hasMediaUpdate
+            ? s.media.copyWith(
+                chroma: args['video_chroma'] as String?,
+                decodedBits: (args['video_decoded_bits'] as num?)?.toInt(),
+                texture: args['video_texture'] as String?,
+                audioDataEncrypted: args['audio_data_encrypted'] as bool?,
+              )
             : null,
       ),
     );
@@ -2719,9 +2745,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final loss = s.network.videoLoss != null
         ? '${(s.network.videoLoss! * 100).toStringAsFixed(1)}%'
         : '0.0%';
-    final bw = s.network.videoBitrateBps != null
-        ? '${(s.network.videoBitrateBps! / 1000000).toStringAsFixed(1)} Mbps'
-        : '未知';
+    final bw = formatBitrateBps(s.network.videoBitrateBps, empty: '未知');
     final qualityLabel = s.customBitrateEnabled
         ? '自定义 (${(s.bitrateCapBps / 1000000).round()} Mbps)'
         : switch (s.qualityPreset) {

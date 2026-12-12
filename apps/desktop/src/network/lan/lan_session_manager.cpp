@@ -768,8 +768,12 @@ void SessionManager::Message(const SessionPtr& s, const std::string& text) {
     Check(type == "candidate" &&
           (s->phase == Session::AwaitAnswer ||
            s->phase == Session::Negotiating || s->phase == Session::Connected));
-  if (MiniRtcReceiveDirectSignal(s->peer, text.data(), text.size()) != 0)
-    Fail(s, "InvalidSignal");
+  if (MiniRtcReceiveDirectSignal(s->peer, text.data(), text.size()) != 0) {
+    const char* reason = FailureReason(*s, "InvalidSignal");
+    LOG_WARN("LAN direct signal rejected (incoming={}, phase={}, type={}, reason={})",
+             s->incoming, static_cast<int>(s->phase), type, reason);
+    Fail(s, reason);
+  }
 }
 void SessionManager::Dispose(const SessionPtr& s) {
   if (!s->peer) return;
@@ -989,12 +993,20 @@ void SessionManager::Tick() {
       s->phase = Session::AwaitAnswer;
       s->deadline = Clock::now() + std::chrono::seconds(15);
       while (!s->pending_receive.empty() && !s->closing) {
+        if (s->failed) {
+          Fail(s, FailureReason(*s, "SecureTransportFailed"));
+          break;
+        }
         auto text = std::move(s->pending_receive.front());
         s->pending_receive.pop_front();
         try {
           Message(s, text);
+        } catch (const std::exception& e) {
+          LOG_WARN("LAN pending message rejected (incoming={}, phase={}): {}",
+                   s->incoming, static_cast<int>(s->phase), e.what());
+          Fail(s, FailureReason(*s, "InvalidSignal"));
         } catch (...) {
-          Fail(s, "InvalidSignal");
+          Fail(s, FailureReason(*s, "InvalidSignal"));
         }
       }
     }
@@ -1056,12 +1068,19 @@ void SessionManager::Tick() {
         s->physical_route.SavedClosed();
       } else
         Close(s, event.payload.empty() ? "ConnectionClosed" : event.payload);
-    } else
+    } else if (s->failed) {
+      Fail(s, FailureReason(*s, "SecureTransportFailed"));
+    } else {
       try {
         Message(s, event.payload);
+      } catch (const std::exception& e) {
+        LOG_WARN("LAN message rejected (incoming={}, phase={}): {}",
+                 s->incoming, static_cast<int>(s->phase), e.what());
+        Fail(s, FailureReason(*s, "InvalidSignal"));
       } catch (...) {
-        Fail(s, "InvalidSignal");
+        Fail(s, FailureReason(*s, "InvalidSignal"));
       }
+    }
     Wipe(event.payload);
   }
   const auto now = Clock::now();
@@ -1081,6 +1100,7 @@ void SessionManager::Tick() {
                                                : "Timeout");
       continue;
     }
+    if (s->phase == Session::Preparing || !s->peer) continue;
     std::deque<std::string> signals;
     {
       std::lock_guard lock(s->signal_mutex);

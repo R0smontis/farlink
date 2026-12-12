@@ -382,7 +382,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _connectedClock.stop();
     _connectedClock.reset();
     _elapsed.value = Duration.zero;
-    if (connected && !ref.read(farlinkControllerProvider).mobileViewer) {
+    if (connected) {
       _connectedClock.start();
       _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
         _elapsed.value = _connectedClock.elapsed;
@@ -736,6 +736,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   width: s.width,
                   height: s.height,
                   credentialRejected: s.credentialRejected,
+                  trustRejectMessage: s.trustRejectMessage,
                   displayLabel: s.displays.activeLabel,
                   displayBinding: s.displays.binding,
                   displayRevision: s.displays.revision,
@@ -897,6 +898,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       sourceWidth: session.width,
                       sourceHeight: session.height,
                       credentialRejected: session.credentialRejected,
+                      trustRejectMessage: session.trustRejectMessage,
                       displayName: session.displayName,
                       watchOnly: session.watchOnly,
                       actualSize: _actualSize,
@@ -1197,6 +1199,7 @@ class _VideoViewport extends StatelessWidget {
     required this.sourceWidth,
     required this.sourceHeight,
     required this.credentialRejected,
+    this.trustRejectMessage,
     required this.displayName,
     required this.watchOnly,
     required this.actualSize,
@@ -1222,6 +1225,7 @@ class _VideoViewport extends StatelessWidget {
   final int sourceWidth;
   final int sourceHeight;
   final bool credentialRejected;
+  final String? trustRejectMessage;
   final String displayName;
   final bool watchOnly;
   final bool actualSize;
@@ -1272,6 +1276,17 @@ class _VideoViewport extends StatelessWidget {
                   color: Color(0xFFF3F4F6),
                 ),
               ),
+              if (trustRejectMessage case final reason?) ...[
+                const SizedBox(height: 6),
+                Text(
+                  reason,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: Color(0xFFD1D5DB),
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               Row(
                 mainAxisSize: MainAxisSize.min,

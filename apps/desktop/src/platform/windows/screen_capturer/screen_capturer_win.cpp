@@ -379,6 +379,11 @@ bool QuerySecureDesktopHelperFrame(
 ScreenCapturerWin::ScreenCapturerWin() {}
 ScreenCapturerWin::~ScreenCapturerWin() { Destroy(); }
 
+const char* ScreenCapturerWin::CaptureBackendLabel() const {
+  std::lock_guard lock(impl_mutex_);
+  return impl_ ? CaptureBackendName(impl_.get()) : "";
+}
+
 void ScreenCapturerWin::ReleaseNativeCursor() {
   if (!native_cursor_guard_) return;
   native_cursor_transition_.store(true, std::memory_order_release);

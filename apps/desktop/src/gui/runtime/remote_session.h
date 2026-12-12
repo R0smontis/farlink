@@ -292,6 +292,9 @@ struct RemoteSession {
   // Host metadata belongs to this connection and is protected by
   // remote_version_mutex_.
   std::mutex remote_version_mutex_;
+  std::string remote_version_;
+  std::string remote_capture_method_;
+  std::string trust_reject_reason_;
   bool remote_host_info_received_ = false;
   HostPlatform remote_platform_ = HostPlatform::Unknown;
   std::atomic<HostPlatform> remote_platform_atomic_{HostPlatform::Unknown};

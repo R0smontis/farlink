@@ -65,6 +65,7 @@ typedef struct {
   double rttMilliseconds;
   BOOL srtpActive;
   CrossDeskTraversalMode traversalMode;
+  BOOL audioDataSrtpActive;
 } CrossDeskNetworkStats;
 
 @protocol CrossDeskRTCBridgeDelegate <NSObject>
@@ -75,7 +76,8 @@ typedef struct {
     didChangeIdentityStorageError:(BOOL)hasError;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didChangeConnectionState:(CrossDeskConnectionState)state
-                    remoteID:(NSString *)remoteID;
+                    remoteID:(NSString *)remoteID
+                 trustReason:(NSString *)trustReason;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didProvisionIdentity:(NSString *)identity;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
@@ -86,6 +88,7 @@ typedef struct {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveHostName:(NSString *)hostName
             appVersion:(NSString *)appVersion
+         captureMethod:(NSString *)captureMethod
               platform:(NSString *)platform
           displayNames:(NSArray<NSString *> *)displayNames
           displaySizes:(NSArray<NSValue *> *)displaySizes

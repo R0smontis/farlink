@@ -817,6 +817,12 @@ void GuiRuntime::ResetRemoteSessionResources(
     LogVideoSessionSummary(*props->video_latency_,
                            VideoLatencyFrame::Clock::now(), codec, fps_tier);
   }
+  {
+    std::lock_guard lock(props->remote_version_mutex_);
+    props->remote_version_.clear();
+    props->remote_capture_method_.clear();
+    props->trust_reject_reason_.clear();
+  }
   props->net_traffic_stats_.Reset();
   props->received_video_stats_.Reset();
   {

@@ -259,6 +259,8 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
     } else if (type == "device_trust_rejected") {
       if (const auto props = FindRemoteSession(id);
           props && props->peer_events_.get() == events) {
+        std::lock_guard lock(props->remote_version_mutex_);
+        props->trust_reject_reason_ = message.value("reason", "");
         props->credential_rejected_.store(true, std::memory_order_release);
       }
     }

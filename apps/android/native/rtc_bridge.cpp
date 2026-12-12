@@ -217,6 +217,18 @@ void Data(const char* data, size_t size, const char*, size_t,
   if (name == kFileStream) { ctx->owner->files.Receive(data, size); return; }
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
   if (name == kControlStream) {
+    const auto message = json::parse(data, data + size, nullptr, false);
+    if (message.is_object() && message.value("type", json{}) == "device_trust_rejected") {
+      const auto value = message.find("reason");
+      const std::string reason = value != message.end() && value->is_string()
+          ? value->get<std::string>() : "rejected";
+      const bool policy_failure = reason == "remote_assistance_disabled" ||
+          reason == "confirmation_denied" || reason == "confirmation_timeout";
+      ctx->owner->Event(2, {{"status", policy_failure ? MiniRtcConnectionFailed
+                                                   : MiniRtcConnectionIncorrectPassword},
+                             {"trust_reason", reason}});
+      return;
+    }
     if (auto proof = ctx->owner->trust->ChallengeResponse(std::string_view(data, size),
             ctx->owner->controller_login.size() > 2
                 ? ctx->owner->controller_login.substr(2) : "android", "CrossDesk Android")) {
@@ -479,9 +491,9 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   const auto join = s->remote + "@" + String(env, password);
   return MiniRtcJoinConnection(s->controller, join.c_str()) == 0;
 }
-extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jbyteArray preferences) {
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jstring app_version, jbyteArray preferences) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
-  auto action = MakeHostInformation("CrossDesk Android", {}, true, "1.6.0", HostPlatform::Android);
+  auto action = MakeHostInformation("CrossDesk Android", {}, true, String(env, app_version), HostPlatform::Android);
   action.i.supports_video_codec_status = true;
   if (preferences && env->GetArrayLength(preferences) <= 65536) {
     std::string bytes(env->GetArrayLength(preferences), '\0');

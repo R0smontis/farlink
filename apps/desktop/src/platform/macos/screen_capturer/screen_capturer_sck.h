@@ -58,6 +58,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   int ResetToInitialMonitor() override;
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;
+  const char* CaptureBackendLabel() const override { return "ScreenCaptureKit"; }
   static bool SessionVirtualSupported();
   uint32_t CreateSessionVirtualDisplay();
   bool BindSessionVirtualDisplay(uint32_t id, std::string& key);

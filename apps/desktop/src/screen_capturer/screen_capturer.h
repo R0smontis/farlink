@@ -70,6 +70,7 @@ class ScreenCapturer {
   virtual bool CaptureCursorEmbedded() { return false; }
   // Unsupported backends must never fall back to an unchecked slot switch.
   virtual int SwitchToKeyed(int, const std::string&) { return -1; }
+  virtual const char* CaptureBackendLabel() const { return ""; }
 };
 }  // namespace crossdesk
 #endif

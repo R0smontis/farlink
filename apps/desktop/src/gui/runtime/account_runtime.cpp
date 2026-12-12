@@ -42,6 +42,19 @@ bool SameAccountEndpoint(const AccountEndpoint& first, const AccountEndpoint& se
          first.ca_cert_path == second.ca_cert_path;
 }
 
+std::optional<std::chrono::steady_clock::time_point> AccountSyncRetryAt(
+    const AccountApiError& error) {
+  const bool transport_failure = error.http_status == 0 &&
+      error.code == "network_error" && error.message != "invalid_endpoint" &&
+      error.message != "response_too_large";
+  if (!transport_failure && (error.http_status < 500 || error.http_status >= 600))
+    return std::nullopt;
+  // Keep a live revocation feed from getting stuck after a transient HTTPS
+  // failure, without turning the UI tick into a request loop.
+  return std::chrono::steady_clock::now() +
+      std::chrono::seconds(std::clamp(error.retry_after, 5, 60));
+}
+
 }  // namespace
 
 void GuiRuntime::SetServerCapabilities(const ServerCapabilities& caps) {
@@ -148,6 +161,7 @@ void GuiRuntime::AccountSignalChanged(bool connected, const PeerEventHandler* so
   if (!CanConfigureSameAccountControl()) return;
   std::lock_guard lock(account_state_mutex_);
   if ((source && !source->IsActive()) || !account_device_feed_.SetSubscribed(connected)) return;
+  account_sync_retry_at_.reset();
   account_mesh_current_.store(false);
   if (account_session_ && account_session_->IsSignedIn()) {
     if (connected) account_sync_requested_ = true;
@@ -207,6 +221,10 @@ bool GuiRuntime::HandleAccountEvents() {
   bool sync = false;
   {
     std::lock_guard lock(account_state_mutex_);
+    if (account_sync_retry_at_ && account_device_feed_.Subscribed() &&
+        *account_sync_retry_at_ <= std::chrono::steady_clock::now()) {
+      account_sync_requested_ = true;
+    }
     sync = account_sync_requested_ && !account_busy_.load(std::memory_order_acquire);
   }
   if (sync) StartAccountSync();
@@ -219,6 +237,7 @@ void GuiRuntime::ClearAccountSessionLocked() {
   account_device_feed_.Invalidate();
   ++account_session_generation_;
   account_sync_requested_ = false;
+  account_sync_retry_at_.reset();
   account_session_.reset();
   account_notification_.reset();
   account_totp_required_ = false;
@@ -368,6 +387,11 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
   }
   account_mesh_current_.store(false);
   account_sync_requested_ = roster_revision != account_device_feed_.Revision() && account_device_feed_.Subscribed();
+  account_sync_retry_at_.reset();
+  if (!verified_devices && followup_error && !account_sync_requested_ &&
+      account_device_feed_.Subscribed()) {
+    account_sync_retry_at_ = AccountSyncRetryAt(*followup_error);
+  }
   account_device_feed_.ReplaceList(roster_revision, verified_devices);
   ++account_session_generation_;
   account_session_ = std::move(result.session);
@@ -388,6 +412,7 @@ void GuiRuntime::StartAccountSync() {
     if (!account_session_ || !account_session_->IsSignedIn() ||
         !MatchesAccountServer(*account_session_, ep)) {
       account_sync_requested_ = false;
+      account_sync_retry_at_.reset();
       return;
     }
     if (account_busy_.exchange(true, std::memory_order_acq_rel)) {
@@ -395,6 +420,7 @@ void GuiRuntime::StartAccountSync() {
       return;
     }
     account_sync_requested_ = false;
+    account_sync_retry_at_.reset();
     ClearAccountErrorLocked();
     snapshot = *account_session_;
     revision = account_device_feed_.Revision();
@@ -438,6 +464,7 @@ void GuiRuntime::StartAccountSync() {
           revision == account_device_feed_.Revision() && MatchesAccountServer(snapshot, current) &&
           ep.ca_cert_path == current.ca_cert_path) {
         account_session_ = std::move(snapshot);
+        account_sync_retry_at_.reset();
         account_device_feed_.ReplaceList(revision, true);
         if (grps.error.Ok()) ClearAccountErrorLocked();
         else SetAccountErrorLocked(grps.error);
@@ -460,6 +487,9 @@ void GuiRuntime::StartAccountSync() {
       if (generation == account_session_generation_ && revision == account_device_feed_.Revision() &&
           SameAccountEndpoint(ep, CurrentAccountEndpoint())) {
         account_device_feed_.Invalidate();
+        if (!account_sync_requested_ && account_device_feed_.Subscribed()) {
+          account_sync_retry_at_ = AccountSyncRetryAt(devs.error);
+        }
         SetAccountErrorLocked(devs.error);
         ApplyAccountTrustMeshLocked();
       }

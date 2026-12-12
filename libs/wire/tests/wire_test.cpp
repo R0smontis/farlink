@@ -147,6 +147,7 @@ int main() {
   host.type = crossdesk::ControlType::host_infomation;
   std::strcpy(host.i.host_name, "Test Mac");
   std::strcpy(host.i.app_version, "1.5.3-2-20260928");
+  std::strcpy(host.i.capture_method, "ScreenCaptureKit");
   host.i.platform = crossdesk::HostPlatform::MacOS;
   host.i.host_name_size = std::strlen(host.i.host_name);
   host.i.display_list = display_names;
@@ -160,6 +161,7 @@ int main() {
                    parsed_host.i.display_num == 1 &&
                    std::string(parsed_host.i.host_name) == "Test Mac" &&
                    std::string(parsed_host.i.app_version) == "1.5.3-2-20260928" &&
+                   std::string(parsed_host.i.capture_method) == "ScreenCaptureKit" &&
                    parsed_host.i.platform == crossdesk::HostPlatform::MacOS &&
                    std::string(parsed_host.i.display_list[0]) ==
                        "Built-in Display" &&
@@ -236,6 +238,35 @@ int main() {
                                               std::string(64, '1'));
   ok &= Expect(advertised.i.app_version[0] == '\0',
                "oversized app version must not be truncated");
+  crossdesk::FreeRemoteAction(advertised);
+
+  // Optional capture metadata must not make legacy or malformed peers unusable.
+  for (const auto& capture_field : std::vector<std::string>{
+           "", ",\"capture_method\":null", ",\"capture_method\":123",
+           ",\"capture_method\":true", ",\"capture_method\":[]",
+           ",\"capture_method\":{}", ",\"capture_method\":\"\"",
+           ",\"capture_method\":\"DXGI\\u0000unexpected\"",
+           ",\"capture_method\":\"" + std::string(32, 'x') + "\""}) {
+    const auto message =
+        "{\"type\":3,\"host_info\":{\"host_name\":\"Legacy\","
+        "\"display_num\":0,\"displays\":[]" + capture_field + "}}";
+    std::strcpy(parsed_host.i.capture_method, "stale");
+    ok &= Expect(parsed_host.from_json(message) &&
+                     parsed_host.i.capture_method[0] == '\0' &&
+                     std::string(parsed_host.i.host_name) == "Legacy",
+                 "missing or malformed capture metadata must clear without losing host info");
+    crossdesk::FreeRemoteAction(parsed_host);
+  }
+  advertised = crossdesk::MakeHostInformation("Host", {}, false);
+  ok &= Expect(advertised.i.capture_method[0] == '\0',
+               "host factory must initialize unknown capture metadata");
+  const std::string longest_capture_method(31, 'x');
+  std::memcpy(advertised.i.capture_method, longest_capture_method.c_str(),
+              longest_capture_method.size() + 1);
+  ok &= Expect(parsed_host.from_json(advertised.to_json()) &&
+                   parsed_host.i.capture_method == longest_capture_method,
+               "capture metadata must preserve the full bounded field");
+  crossdesk::FreeRemoteAction(parsed_host);
   crossdesk::FreeRemoteAction(advertised);
 
   // --- Relative mouse (game mode) wire contract ---

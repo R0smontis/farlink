@@ -1,0 +1,157 @@
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/session_media.dart';
+import 'package:farlink_app/theme/farlink_theme.dart';
+import 'package:farlink_app/ui/session/session_network_panel.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+void main() {
+  test('formatBitrateBps formats low and high bitrates without fake 0.0 Mbps', () {
+    expect(formatBitrateBps(null), '—');
+    expect(formatBitrateBps(null, empty: '未知'), '未知');
+    expect(formatBitrateBps(0), '0 bps');
+    expect(formatBitrateBps(9286), '9 Kbps');
+    expect(formatBitrateBps(491330), '491 Kbps');
+    expect(formatBitrateBps(1600000), '1.6 Mbps');
+  });
+
+  test('SessionNetworkStats.mergeFromJson preserves metadata across split mobile events', () {
+    final afterHostInfo = const SessionNetworkStats().mergeFromJson({
+      'remote_version': '1.8.0-beta.8',
+      'capture_method': 'ScreenCaptureKit',
+    });
+    expect(afterHostInfo.remoteVersion, '1.8.0-beta.8');
+    expect(afterHostInfo.captureMethod, 'ScreenCaptureKit');
+
+    final afterStats = afterHostInfo.mergeFromJson({
+      'rtt_ms': 9.4,
+      'frame_latency_ms': 18.2,
+      'video_bitrate_bps': 420000,
+      'video_loss': 0.0,
+      'encrypted': true,
+      'codec': 'H.265',
+      'hardware_encoder': true,
+      'hardware_decoder': true,
+      'client_ip': '192.168.1.5',
+      'remote_ip': '192.168.1.18',
+    });
+    expect(afterStats.remoteVersion, '1.8.0-beta.8');
+    expect(afterStats.captureMethod, 'ScreenCaptureKit');
+    expect(afterStats.frameLatencyMs, 18.2);
+    expect(afterStats.videoBitrateBps, 420000);
+    expect(afterStats.codecName, 'H.265');
+    expect(afterStats.hardwareEncoder, isTrue);
+    expect(afterStats.hardwareDecoder, isTrue);
+    expect(afterStats.clientIp, '192.168.1.5');
+    expect(afterStats.remoteIp, '192.168.1.18');
+  });
+
+  test('RemoteSessionState.trustRejectMessage translates host rejection reasons', () {
+    expect(
+      const RemoteSessionState(
+        remoteId: '587438370',
+        displayName: 'Win',
+        trustRejectReason: 'remote_assistance_disabled',
+      ).trustRejectMessage,
+      '对方未开启「允许他人远程协助」',
+    );
+    expect(
+      const RemoteSessionState(
+        remoteId: '587438370',
+        displayName: 'Win',
+        trustRejectReason: 'public_key_not_trusted',
+      ).trustRejectMessage,
+      '对方未开启「允许同账号控制本设备」或当前设备未受信任',
+    );
+    expect(
+      const RemoteSessionState(
+        remoteId: '587438370',
+        displayName: 'Win',
+        trustRejectReason: 'confirmation_denied',
+      ).trustRejectMessage,
+      '对方拒绝了远程连接请求',
+    );
+  });
+
+  testWidgets('SessionNetworkPanel renders full diagnostics including Kbps, codec, capture, IPs and version', (tester) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(farlinkControllerProvider.notifier);
+    ctrl.state = FarlinkAppState(
+      snapshot: const CoreSnapshot(
+        coreLoaded: true,
+        local: LocalDeviceState(
+          platform: 'windows',
+          version: '1.8.0-beta.8',
+          lanAddress: '192.168.1.64',
+        ),
+        sessions: [
+          RemoteSessionState(
+            remoteId: '394300542',
+            displayName: 'MacBook',
+            status: 'connected',
+            traversal: 'direct',
+            platform: 'macos',
+            width: 3024,
+            height: 1964,
+            fps: 60,
+            media: SessionMediaState(
+              chroma: '420',
+              decodedBits: 8,
+              texture: 'nv12',
+              audioDataEncrypted: true,
+            ),
+            network: SessionNetworkStats(
+              rttMs: 8.5,
+              frameLatencyMs: 14.3,
+              videoBitrateBps: 450000,
+              videoLoss: 0.0,
+              encrypted: true,
+              codecName: 'H.265',
+              hardwareEncoder: true,
+              hardwareDecoder: true,
+              captureMethod: 'ScreenCaptureKit',
+              clientIp: '120.245.28.232',
+              remoteIp: '221.221.237.141',
+              remoteVersion: '1.8.0-beta.8',
+            ),
+          ),
+        ],
+      ),
+      activeSessionId: '394300542',
+    );
+    final duration = ValueNotifier(const Duration(seconds: 46));
+    addTearDown(duration.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: ShadApp(
+          theme: buildFarlinkTheme(Brightness.light),
+          home: Stack(
+            children: [
+              SessionNetworkPanel(
+                viewport: const Size(1200, 800),
+                visible: true,
+                duration: duration,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('帧延时 14.3 ms'), findsOneWidget);
+    expect(find.text('450 Kbps'), findsOneWidget);
+    expect(find.text('H.265 (硬编 / 硬解)'), findsOneWidget);
+    expect(find.text('ScreenCaptureKit'), findsOneWidget);
+    expect(find.text('120.245.28.232'), findsOneWidget);
+    expect(find.text('221.221.237.141'), findsOneWidget);
+    expect(find.text('00:00:46'), findsOneWidget);
+    expect(find.text('1.8.0-beta.8'), findsNWidgets(2));
+  });
+}

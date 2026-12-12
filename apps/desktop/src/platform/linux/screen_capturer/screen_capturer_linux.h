@@ -40,6 +40,14 @@ class ScreenCapturerLinux : public ScreenCapturer {
   int ResetToInitialMonitor() override;
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;
+  const char* CaptureBackendLabel() const override {
+    switch (backend_.load(std::memory_order_relaxed)) {
+      case BackendType::kX11: return "X11";
+      case BackendType::kDrm: return "DRM";
+      case BackendType::kWayland: return "PipeWire";
+      default: return "";
+    }
+  }
 
  private:
   enum class BackendType { kNone, kX11, kDrm, kWayland };
@@ -61,7 +69,7 @@ class ScreenCapturerLinux : public ScreenCapturer {
   std::mutex privacy_mutex_;
   bool capture_announced_ = false;
   bool capture_paused_ = false;
-  BackendType backend_ = BackendType::kNone;
+  std::atomic<BackendType> backend_{BackendType::kNone};
   int fps_ = 60;
   cb_desktop_data callback_;
   cb_desktop_data callback_orig_;

@@ -73,6 +73,35 @@ class SessionMediaState {
   final String? microphoneUnavailable;
   final String? microphoneError;
 
+  SessionMediaState copyWith({
+    String? chroma,
+    int? decodedBits,
+    String? texture,
+    bool? hdrInput,
+    bool? audioDataEncrypted,
+  }) => SessionMediaState(
+    binding: binding,
+    trueColorRequested: trueColorRequested,
+    chroma: chroma ?? this.chroma,
+    decodedBits: decodedBits ?? this.decodedBits,
+    texture: texture ?? this.texture,
+    hdrInput: hdrInput ?? this.hdrInput,
+    hdrUnavailable: hdrUnavailable,
+    trueColorUnavailable: trueColorUnavailable,
+    colorSwitchUnavailable: colorSwitchUnavailable,
+    trueColorResult: trueColorResult,
+    turnTransport: turnTransport,
+    turnState: turnState,
+    turnError: turnError,
+    turnUnavailable: turnUnavailable,
+    turnTransports: turnTransports,
+    audioDataEncrypted: audioDataEncrypted ?? this.audioDataEncrypted,
+    microphonePending: microphonePending,
+    microphoneActive: microphoneActive,
+    microphoneUnavailable: microphoneUnavailable,
+    microphoneError: microphoneError,
+  );
+
   bool get hasControls => binding != null;
   bool get microphoneRequested => microphoneActive || microphonePending;
   bool get canToggleMicrophone => hasControls &&

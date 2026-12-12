@@ -524,6 +524,13 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           std::lock_guard lock(props->remote_version_mutex_);
           props->remote_host_info_received_ = false;
           props->remote_platform_ = HostPlatform::Unknown;
+          props->remote_version_.clear();
+          props->remote_capture_method_.clear();
+          // Admission rejection is followed immediately by transport teardown.
+          // Keep its diagnosis until the UI consumes/retries this failed attempt.
+          if (!props->credential_rejected_.load(std::memory_order_acquire) &&
+              !props->password_prompt_reset_pending_.load(std::memory_order_acquire))
+            props->trust_reject_reason_.clear();
         }
         props->net_traffic_stats_.Reset();
         props->received_video_stats_.Reset();
@@ -818,6 +825,8 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     bool direct_controller) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
+  std::snprintf(action.i.capture_method, sizeof(action.i.capture_method), "%s",
+                devices_.CaptureBackendLabel());
   // Both initial and refreshed host info go through this gate. This does not
   // change power or network settings, nor retract addresses already shared.
   if (direct_controller && config_center_ && config_center_->ShareLanWakeMac()) {

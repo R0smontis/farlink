@@ -536,6 +536,7 @@ class RemoteSessionState {
     this.privacyAvailable = false,
     this.privacyReport,
     this.credentialRejected = false,
+    this.trustRejectReason,
     this.platform = 'unknown',
     this.cursorMode = 0,
     this.volumePercent = 100,
@@ -580,7 +581,18 @@ class RemoteSessionState {
   final bool privacyAvailable;
   final SessionPrivacyReport? privacyReport;
   final bool credentialRejected;
+  final String? trustRejectReason;
   final String platform;
+
+  String? get trustRejectMessage => switch (trustRejectReason) {
+    'remote_assistance_disabled' => '对方未开启「允许他人远程协助」',
+    'public_key_not_trusted' => '对方未开启「允许同账号控制本设备」或当前设备未受信任',
+    'confirmation_denied' => '对方拒绝了远程连接请求',
+    'confirmation_timeout' => '等待对方确认连接超时',
+    'invalid_proof' || 'proof_timeout' => '设备信任验证失败',
+    final String other when other.isNotEmpty => other,
+    _ => null,
+  };
   final int cursorMode;
   final int volumePercent;
   final double smallWindowOpacity;
@@ -605,7 +617,9 @@ class RemoteSessionState {
     int? displayCount,
     bool? privacyAvailable,
     bool? credentialRejected,
+    String? trustRejectReason,
     String? platform,
+    SessionMediaState? media,
     bool? watchOnly,
     bool? audioMuted,
     bool? hostMute,
@@ -671,14 +685,16 @@ class RemoteSessionState {
           ? SessionPrivacyReport.absent
           : privacyReport,
       credentialRejected: credentialRejected ?? this.credentialRejected,
+      trustRejectReason: trustRejectReason ?? this.trustRejectReason,
       platform: platform ?? this.platform,
       cursorMode: cursorMode ?? this.cursorMode,
       volumePercent: volumePercent ?? this.volumePercent,
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       ctrlCommandSwap: ctrlCommandSwap ?? this.ctrlCommandSwap,
-      media: retireMedia || (status != null && status != this.status)
-          ? const SessionMediaState()
-          : media,
+      media: media ??
+          (retireMedia || (status != null && status != this.status)
+              ? const SessionMediaState()
+              : this.media),
     );
   }
 
@@ -722,6 +738,10 @@ class RemoteSessionState {
       privacyAvailable: j['privacy_available'] as bool? ?? false,
       privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),
       credentialRejected: j['credential_rejected'] as bool? ?? false,
+      trustRejectReason: switch (j['trust_reject_reason']) {
+        final String s when s.trim().isNotEmpty => s.trim(),
+        _ => null,
+      },
       platform: j['platform'] as String? ?? 'unknown',
       ctrlCommandSwap: switch (j['ctrl_command_swap']) {
         final bool value => value,
@@ -775,6 +795,46 @@ class SessionNetworkStats {
     );
   }
 
+  SessionNetworkStats mergeFromJson(Map<String, dynamic> json) {
+    final parsed = SessionNetworkStats.fromJson(json);
+    return SessionNetworkStats(
+      rttMs: json.containsKey('rtt_ms') ? parsed.rttMs : rttMs,
+      videoBitrateBps: json.containsKey('video_bitrate_bps')
+          ? parsed.videoBitrateBps
+          : videoBitrateBps,
+      videoLoss: json.containsKey('video_loss') ? parsed.videoLoss : videoLoss,
+      encrypted: json.containsKey('encrypted') ? parsed.encrypted : encrypted,
+      frameLatencyMs: json.containsKey('frame_latency_ms')
+          ? parsed.frameLatencyMs
+          : frameLatencyMs,
+      codecName: parsed.codecName ?? codecName,
+      hardwareEncoder: json.containsKey('hardware_encoder')
+          ? parsed.hardwareEncoder
+          : hardwareEncoder,
+      hardwareDecoder: json.containsKey('hardware_decoder')
+          ? parsed.hardwareDecoder
+          : hardwareDecoder,
+      captureMethod: parsed.captureMethod ?? captureMethod,
+      clientIp: parsed.clientIp ?? clientIp,
+      remoteIp: parsed.remoteIp ?? remoteIp,
+      remoteVersion: parsed.remoteVersion ?? remoteVersion,
+    );
+  }
+
+  static bool hasAnyKey(Map<String, dynamic> json) =>
+      json.containsKey('rtt_ms') ||
+      json.containsKey('video_bitrate_bps') ||
+      json.containsKey('video_loss') ||
+      json.containsKey('encrypted') ||
+      json.containsKey('frame_latency_ms') ||
+      json.containsKey('codec') ||
+      json.containsKey('hardware_encoder') ||
+      json.containsKey('hardware_decoder') ||
+      json.containsKey('capture_method') ||
+      json.containsKey('client_ip') ||
+      json.containsKey('remote_ip') ||
+      json.containsKey('remote_version');
+
   final double? rttMs;
   final int? videoBitrateBps;
   final double? videoLoss;
@@ -787,6 +847,13 @@ class SessionNetworkStats {
   final String? clientIp;
   final String? remoteIp;
   final String? remoteVersion;
+}
+
+String formatBitrateBps(int? bps, {String empty = '—'}) {
+  if (bps == null || bps < 0) return empty;
+  if (bps >= 1000000) return '${(bps / 1000000).toStringAsFixed(1)} Mbps';
+  if (bps >= 1000) return '${(bps / 1000).round()} Kbps';
+  return '$bps bps';
 }
 
 class CoreSnapshot {
