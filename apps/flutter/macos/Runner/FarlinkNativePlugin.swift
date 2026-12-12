@@ -564,15 +564,20 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     sessionWindowObservers.removeAll()
 
     closingSessionProgrammatically = true
-    win.delegate = nil
-    win.contentViewController = nil
-    if let vc, vc.attached() {
-      let engine = self.engine ?? vc.engine
-      let removeSel = NSSelectorFromString("removeViewController:")
-      if engine.responds(to: removeSel) {
-        engine.perform(removeSel, with: vc)
+    if let vc {
+      let disposeSel = NSSelectorFromString("dispose")
+      if vc.responds(to: disposeSel) {
+        vc.perform(disposeSel)
+      } else if vc.attached() {
+        let engine = self.engine ?? vc.engine
+        let removeSel = NSSelectorFromString("removeViewController:")
+        if engine.responds(to: removeSel) {
+          engine.perform(removeSel, with: vc)
+        }
       }
     }
+    win.delegate = nil
+    win.contentViewController = nil
     win.orderOut(nil)
     win.close()
     sessionWindow = nil

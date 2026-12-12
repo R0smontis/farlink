@@ -142,6 +142,56 @@ void _scheduleToastDisplay(BuildContext context, ToastMessage toast) {
   });
 }
 
+@visibleForTesting
+int? resolveMainViewId({
+  required Iterable<({int viewId, bool hasSize})> views,
+  required int? implicitViewId,
+  required int? sessionViewId,
+  required bool preferExplicitView,
+  int? stickyMainViewId,
+}) {
+  if (stickyMainViewId != null && stickyMainViewId != sessionViewId) {
+    for (final v in views) {
+      if (v.viewId == stickyMainViewId) return v.viewId;
+    }
+  }
+  if (preferExplicitView) {
+    // On macOS with FlutterEngine.enableMultiView, Shell::Setup still creates a
+    // headless 0x0 implicit view (viewId == 0) with no NSWindow or compositor,
+    // while MainFlutterWindow attaches the real main FlutterViewController at
+    // viewId >= 1. Prefer the lowest non-implicit, non-session view; only fall
+    // back to the implicit view if it has real metrics (single-view fallback).
+    int? explicitId;
+    bool implicitHasSize = false;
+    for (final v in views) {
+      if (v.viewId == sessionViewId) continue;
+      if (v.viewId == implicitViewId) {
+        implicitHasSize = v.hasSize;
+        continue;
+      }
+      if (explicitId == null || v.viewId < explicitId) {
+        explicitId = v.viewId;
+      }
+    }
+    if (explicitId != null) return explicitId;
+    if (implicitViewId != null &&
+        implicitViewId != sessionViewId &&
+        implicitHasSize) {
+      return implicitViewId;
+    }
+    return null;
+  }
+  if (implicitViewId != null && implicitViewId != sessionViewId) {
+    for (final v in views) {
+      if (v.viewId == implicitViewId) return v.viewId;
+    }
+  }
+  for (final v in views) {
+    if (v.viewId != sessionViewId) return v.viewId;
+  }
+  return null;
+}
+
 class _FarlinkMultiViewRoot extends ConsumerStatefulWidget {
   const _FarlinkMultiViewRoot();
 
@@ -152,6 +202,8 @@ class _FarlinkMultiViewRoot extends ConsumerStatefulWidget {
 
 class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
     with WidgetsBindingObserver {
+  int? _mainViewId;
+
   @override
   void initState() {
     super.initState();
@@ -176,24 +228,25 @@ class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
     );
     final dispatcher = WidgetsBinding.instance.platformDispatcher;
     final views = dispatcher.views;
-    FlutterView? mainView = dispatcher.implicitView;
-    if (mainView == null) {
-      for (final v in views) {
-        if (v.viewId != sessionViewId) {
-          mainView = v;
-          break;
-        }
+    final mainViewId = resolveMainViewId(
+      views: views.map(
+        (v) => (viewId: v.viewId, hasSize: v.physicalSize != Size.zero),
+      ),
+      implicitViewId: dispatcher.implicitView?.viewId,
+      sessionViewId: sessionViewId,
+      preferExplicitView: Platform.isMacOS,
+      stickyMainViewId: _mainViewId,
+    );
+    FlutterView? mainView;
+    if (mainViewId != null) {
+      mainView = dispatcher.view(id: mainViewId);
+      if (mainView != null) {
+        _mainViewId = mainView.viewId;
       }
     }
-    FlutterView? sessionView;
-    if (sessionViewId != null) {
-      for (final v in views) {
-        if (v.viewId == sessionViewId) {
-          sessionView = v;
-          break;
-        }
-      }
-    }
+    final FlutterView? sessionView = sessionViewId != null
+        ? dispatcher.view(id: sessionViewId)
+        : null;
 
     return ViewCollection(
       views: [

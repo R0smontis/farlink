@@ -219,7 +219,7 @@ final class NativeSession implements AutoCloseable {
                 }
             }
             nSetLocalInterfaces(addresses.toArray(new String[0]));
-        } catch (SecurityException | LinkageError | RuntimeException ignored) { }
+        } catch (LinkageError | RuntimeException ignored) { }
     }
     private void join(String deviceId) {
         if (handle == 0 || joining) return;

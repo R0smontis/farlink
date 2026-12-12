@@ -421,4 +421,91 @@ void main() {
       expect(find.text('Remote Studio'), findsOneWidget);
     },
   );
+
+  test(
+    'resolveMainViewId skips phantom macOS implicit view and keeps sticky main view',
+    () {
+      // macOS startup before MainFlutterWindow attaches viewId 1: skip 0x0 implicit view.
+      expect(
+        resolveMainViewId(
+          views: const [(viewId: 0, hasSize: false)],
+          implicitViewId: 0,
+          sessionViewId: null,
+          preferExplicitView: true,
+        ),
+        isNull,
+      );
+
+      // macOS once MainFlutterWindow attaches viewId 1 (even before metrics arrive).
+      expect(
+        resolveMainViewId(
+          views: const [
+            (viewId: 0, hasSize: false),
+            (viewId: 1, hasSize: false),
+          ],
+          implicitViewId: 0,
+          sessionViewId: null,
+          preferExplicitView: true,
+        ),
+        1,
+      );
+
+      // macOS session window race before sessionViewId updates stays on sticky viewId 1.
+      expect(
+        resolveMainViewId(
+          views: const [
+            (viewId: 0, hasSize: false),
+            (viewId: 1, hasSize: true),
+            (viewId: 2, hasSize: true),
+          ],
+          implicitViewId: 0,
+          sessionViewId: null,
+          preferExplicitView: true,
+          stickyMainViewId: 1,
+        ),
+        1,
+      );
+
+      // macOS with active sessionViewId 2 keeps viewId 1 as main window.
+      expect(
+        resolveMainViewId(
+          views: const [
+            (viewId: 0, hasSize: false),
+            (viewId: 1, hasSize: true),
+            (viewId: 2, hasSize: true),
+          ],
+          implicitViewId: 0,
+          sessionViewId: 2,
+          preferExplicitView: true,
+          stickyMainViewId: 1,
+        ),
+        1,
+      );
+
+      // macOS single-view fallback when implicit view has real metrics.
+      expect(
+        resolveMainViewId(
+          views: const [(viewId: 0, hasSize: true)],
+          implicitViewId: 0,
+          sessionViewId: null,
+          preferExplicitView: true,
+        ),
+        0,
+      );
+
+      // Windows binds main window to implicit view 0 even when session view 1 exists.
+      expect(
+        resolveMainViewId(
+          views: const [
+            (viewId: 0, hasSize: true),
+            (viewId: 1, hasSize: true),
+          ],
+          implicitViewId: 0,
+          sessionViewId: null,
+          preferExplicitView: false,
+        ),
+        0,
+      );
+    },
+  );
 }

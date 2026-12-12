@@ -28,7 +28,6 @@ class MainFlutterWindow: NSWindow {
       nibName: nil,
       bundle: nil
     )
-    plugin.attachMainViewController(flutterViewController)
 
     let visible = (self.screen ?? NSScreen.main)?.visibleFrame
       ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -40,13 +39,13 @@ class MainFlutterWindow: NSWindow {
 
     self.title = "Farlink"
     self.minSize = NSSize(width: 780, height: 560)
-    self.contentViewController = flutterViewController
-    self.setFrame(initialRect, display: true)
-
     self.styleMask.insert(.fullSizeContentView)
     self.titlebarAppearsTransparent = true
     self.titleVisibility = .hidden
     self.isMovableByWindowBackground = false
+    self.contentViewController = flutterViewController
+    self.setFrame(initialRect, display: true)
+    plugin.attachMainViewController(flutterViewController)
 
     super.awakeFromNib()
     self.makeKeyAndOrderFront(nil)
