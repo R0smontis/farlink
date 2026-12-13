@@ -170,7 +170,7 @@ bool ClipboardHasImageMime() {
 }  // namespace
 
 bool Clipboard::SetPrivateText(const char* text, void*) {
-  static const char* const types[] = {
+  const char* types[] = {
       "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", kPrivateTextMime};
   auto* value = SDL_strdup(text);
   if (!value) return false;
