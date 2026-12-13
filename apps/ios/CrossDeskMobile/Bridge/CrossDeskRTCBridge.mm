@@ -292,7 +292,7 @@ std::string MouseJSON(float x, float y, int wheel, int flag) {
               wheel, static_cast<MouseFlag>(flag)};
   if (flag == static_cast<int>(MouseFlag::wheel_vertical) ||
       flag == static_cast<int>(MouseFlag::wheel_horizontal)) {
-    action.m.position = MousePosition::current;
+    action.m.position = crossdesk::MousePosition::current;
   }
   return action.to_json();
 }
