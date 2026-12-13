@@ -191,6 +191,37 @@ class FarlinkNativeBridge {
 
   static Future<void> stopMobile() => _channel.invokeMethod<void>('mobileStop');
 
+  static Future<String?> loadMobileAccountSession() async {
+    if (!isMobile) return null;
+    try {
+      return await _channel.invokeMethod<String>('mobileLoadAccountSession');
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<bool> saveMobileAccountSession(String json) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileSaveAccountSession', {
+            'json': json,
+          }) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static Future<bool> clearMobileAccountSession() async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileClearAccountSession') ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   static Future<bool> mobileCommand(
     int attempt,
     String action, [

@@ -7,6 +7,8 @@
 #ifndef _MOUSE_CONTROLLER_H_
 #define _MOUSE_CONTROLLER_H_
 
+#include <ApplicationServices/ApplicationServices.h>
+
 #include <chrono>
 #include <vector>
 
@@ -43,7 +45,10 @@ class PlatformMouseController final : public MouseController {
 
   int BeginClick(ClickTracker& tracker, int x, int y);
   int EndClick(ClickTracker& tracker, int x, int y);
+  CGEventSourceRef EnsureEventSource();
+  void ReleaseEventSource();
 
+  CGEventSourceRef event_source_ = nullptr;
   std::vector<DisplayInfo> display_info_list_;
   bool left_dragging_ = false;
   bool right_dragging_ = false;
@@ -67,6 +72,10 @@ class PlatformMouseController final : public MouseController {
   double relative_anchor_x_ = 0;
   double relative_anchor_y_ = 0;
   std::chrono::steady_clock::time_point relative_anchor_time_{};
+  bool last_abs_valid_ = false;
+  double last_abs_x_ = 0;
+  double last_abs_y_ = 0;
+  std::chrono::steady_clock::time_point last_abs_time_{};
 };
 }  // namespace crossdesk
 #endif

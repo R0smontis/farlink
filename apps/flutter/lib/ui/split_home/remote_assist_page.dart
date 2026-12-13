@@ -1001,7 +1001,9 @@ class _HistoryDeviceOptionRowState extends State<_HistoryDeviceOptionRow> {
           margin: const EdgeInsets.symmetric(horizontal: 5),
           padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(6),
           ),
           alignment: Alignment.centerLeft,
@@ -1108,7 +1110,7 @@ class _SubtleIconBtnState extends State<_SubtleIconBtn> {
           decoration: BoxDecoration(
             color: widget.enabled && _hovered
                 ? tokens.softButtonBg
-                : const Color(0x00000000),
+                : tokens.softButtonBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(6),
           ),
           child: Icon(

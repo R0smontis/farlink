@@ -23,6 +23,7 @@ import org.json.JSONObject;
 /** Flutter presentation over the production Android outgoing-session implementation. */
 public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
     private static final int DEFAULT_SIGNAL_PORT = 9092;
+    private static final String ACCOUNT_SESSION_KEY = "mobile_account_session";
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService credentials = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink credentials"));
     private Context context;
@@ -158,6 +159,59 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     } catch (IllegalArgumentException error) {
                         result.success(mapOf("ok", false, "error", "invalid_arguments"));
                     }
+                    break;
+                }
+                case "mobileLoadAccountSession": {
+                    SecretStore store = secrets;
+                    if (store == null) {
+                        result.success(null);
+                        break;
+                    }
+                    credentials.execute(() -> {
+                        String raw = null;
+                        try {
+                            String stored = store.get(ACCOUNT_SESSION_KEY);
+                            if (stored != null && !stored.isEmpty()) raw = stored;
+                        } catch (Exception ignored) {
+                            raw = null;
+                        }
+                        String completed = raw;
+                        main.post(() -> result.success(completed));
+                    });
+                    break;
+                }
+                case "mobileSaveAccountSession": {
+                    Map<?, ?> args = arguments(call);
+                    String json = string(args, "json");
+                    SecretStore store = secrets;
+                    if (store == null) {
+                        result.success(false);
+                        break;
+                    }
+                    credentials.execute(() -> {
+                        boolean saved;
+                        try {
+                            if (json.isEmpty()) store.remove(ACCOUNT_SESSION_KEY);
+                            else store.put(ACCOUNT_SESSION_KEY, json);
+                            saved = true;
+                        } catch (Exception ignored) {
+                            saved = false;
+                        }
+                        boolean completed = saved;
+                        main.post(() -> result.success(completed));
+                    });
+                    break;
+                }
+                case "mobileClearAccountSession": {
+                    SecretStore store = secrets;
+                    if (store == null) {
+                        result.success(false);
+                        break;
+                    }
+                    credentials.execute(() -> {
+                        store.remove(ACCOUNT_SESSION_KEY);
+                        main.post(() -> result.success(true));
+                    });
                     break;
                 }
                 case "mobileConnect":
@@ -490,7 +544,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 stats.put("client_ip", endpointIp(value.report.localEndpoint));
                 stats.put("remote_ip", endpointIp(value.report.remoteEndpoint));
                 stats.put("audio_data_encrypted", value.report.audioDataSrtp);
-                stats.put("traversal", value.report.mode == 0 ? "direct" : value.report.mode == 1 ? "relay" : "unknown");
+                stats.put("traversal", value.report.mode == 3 ? "lan" : value.report.mode == 0 ? "direct" : value.report.mode == 1 ? "relay" : "unknown");
                 stats.put("encrypted", value.report.srtp);
                 RemoteNetworkStatistics.Traffic video = value.report.traffic[0];
                 if (video != null) {

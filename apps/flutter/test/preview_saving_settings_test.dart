@@ -147,8 +147,13 @@ void main() {
     ]) {
       core.publish(setting, platform: platform, live: live);
       await tester.pumpAndSettle();
-      expect(find.text(_unavailable), findsOneWidget);
-      expect(_switch, findsNothing);
+      final isMobile = platform == 'android' || platform == 'ios';
+      if (isMobile) {
+        expect(find.text('保存远端桌面预览图'), findsNothing);
+      } else {
+        expect(find.text(_unavailable), findsOneWidget);
+        expect(_switch, findsNothing);
+      }
       expect(core.setSaveRemotePreviews(false), isFalse);
       expect(core.writes, isEmpty);
       expect(core.toast, isNull);

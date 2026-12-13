@@ -49,18 +49,41 @@ unsigned PlatformMouseController::ReleasePressedButtons(unsigned mask) {
   mask &= 7;
   const unsigned pressed = pressed_buttons_.load() & mask;
   if (!pressed) return mask;
-  INPUT input{};
-  input.type = INPUT_MOUSE;
-  input.mi.dwExtraInfo = kInjectedMouseInputMarker;
-  if (pressed & 1) input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
-  if (pressed & 2) input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-  if (pressed & 4) input.mi.dwFlags |= MOUSEEVENTF_MIDDLEUP;
-  if (SendInputOnUserDesktop(input) != 1) {
-    LOG_WARN("Release remote mouse buttons failed, error={}", GetLastError());
-    return mask & ~pressed;
+  struct ButtonSpec {
+    unsigned bit;
+    DWORD up_flag;
+    int vk;
+  };
+  constexpr ButtonSpec kButtons[] = {
+      {1u, MOUSEEVENTF_LEFTUP, VK_LBUTTON},
+      {2u, MOUSEEVENTF_RIGHTUP, VK_RBUTTON},
+      {4u, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON},
+  };
+  unsigned cleared = 0;
+  for (const auto& button : kButtons) {
+    if (!(pressed & button.bit)) continue;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwExtraInfo = kInjectedMouseInputMarker;
+    input.mi.dwFlags = button.up_flag;
+    if (SendInputOnUserDesktop(input) == 1) {
+      cleared |= button.bit;
+    } else {
+      const DWORD error = GetLastError();
+      // If UIPI blocked the synthetic UP (e.g. elevated WeGame/game window)
+      // while the OS reports the button is no longer held down, clear our
+      // local tracking bit so RemoteMouseButtons cannot stay permanently
+      // wedged after focus returns to normal windows.
+      if ((GetAsyncKeyState(button.vk) & 0x8000) == 0) {
+        cleared |= button.bit;
+      } else {
+        LOG_WARN("Release remote mouse buttons failed, button={}, error={}",
+                 button.bit, error);
+      }
+    }
   }
-  pressed_buttons_.fetch_and(~pressed);
-  return mask;
+  if (cleared) pressed_buttons_.fetch_and(~cleared);
+  return (mask & ~pressed) | cleared;
 }
 
 int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
@@ -153,6 +176,9 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     const UINT rel_sent = SendInputOnUserDesktop(ip);
     if (rel_sent != 1) {
       const DWORD error = GetLastError();
+      relative_anchor_valid_ = false;
+      relative_carry_x_ = 0;
+      relative_carry_y_ = 0;
       LOG_WARN("SendInput failed for relative mouse dx={}, dy={}, err={}",
                move_x, move_y, error);
       SetLastError(error);

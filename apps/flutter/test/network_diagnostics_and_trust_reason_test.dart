@@ -154,4 +154,23 @@ void main() {
     expect(find.text('00:00:46'), findsOneWidget);
     expect(find.text('1.8.0-beta.8'), findsNWidgets(2));
   });
+
+  test('sessionRouteLabel distinguishes LAN direct from NAT-punched P2P and relay', () {
+    expect(
+      sessionRouteLabel(traversal: 'lan', lan: false, encrypted: true),
+      '局域网直连',
+    );
+    expect(
+      sessionRouteLabel(traversal: 'direct', lan: false, encrypted: true),
+      'P2P 打洞',
+    );
+    expect(
+      sessionRouteLabel(traversal: 'direct', lan: true, encrypted: true),
+      '局域网直连',
+    );
+    expect(
+      sessionRouteLabel(traversal: 'relay', lan: false, encrypted: true),
+      '安全中转连接',
+    );
+  });
 }

@@ -8,8 +8,9 @@
 #ifndef _LAUNCH_OPTIONS_H_
 #define _LAUNCH_OPTIONS_H_
 
-#include <string>
+#include <cstdint>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace crossdesk {

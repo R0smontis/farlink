@@ -99,7 +99,7 @@ class FarlinkAppState {
     this.favoriteDeviceIds = const {},
     this.quickLaunchByDevice = const {},
     this.themeMode = FarlinkThemeMode.light,
-    this.accentColor = FarlinkAccent.signalOrange,
+    this.accentColor = FarlinkAccent.glacierBlue,
     this.activeSessionId,
     this.sessionViewId,
     this.smallWindowMode = false,
@@ -411,8 +411,20 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
       _mobileTrustedCertFingerprint =
           settings['trustedCertFingerprint'] as String? ?? '';
+      final savedRaw = await FarlinkNativeBridge.loadMobileAccountSession();
+      if (!mounted) return;
+      final restored = MobileAccountSession.tryFromJsonString(savedRaw);
+      final expectedPort = _mobilePort > 0 ? _mobilePort : 9099;
+      if (restored != null &&
+          (_mobileHost.isEmpty ||
+              (restored.host == _mobileHost && restored.port == expectedPort))) {
+        _mobileAccountSession = restored;
+      }
       _mobileReady = true;
       _publishMobileLocal();
+      if (_mobileAccountSession != null) {
+        unawaited(_mobileAccountSync(silent: true));
+      }
     } catch (_) {
       if (mounted) _publishMobileLocal(error: '无法初始化远控核心');
     }
@@ -1507,6 +1519,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (res.ok && res.data != null) {
       _mobileAccountSession = res.data;
       _mobileAccountState = const AccountState();
+      unawaited(
+        FarlinkNativeBridge.saveMobileAccountSession(res.data!.toJsonString()),
+      );
       emitToast('已登录账号 ${res.data!.username}');
     } else {
       _mobileAccountState = AccountState(
@@ -1557,23 +1572,64 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _publishMobileLocal();
   }
 
-  Future<void> _mobileAccountSync() async {
-    final session = _mobileAccountSession;
+  Future<void> _mobileAccountSync({bool silent = false}) async {
+    var session = _mobileAccountSession;
     if (session == null) return;
     final gen = ++_mobileAccountGeneration;
-    _mobileAccountState = const AccountState(busy: true);
-    _publishMobileLocal();
-    emitToast('正在同步账号设备');
-    final res = await MobileAccountClient.listDevices(
+    if (!silent) {
+      _mobileAccountState = const AccountState(busy: true);
+      _publishMobileLocal();
+      emitToast('正在同步账号设备');
+    }
+    var res = await MobileAccountClient.listDevices(
       session: session,
       trustedPem: _mobileTrustedCertPem,
       trustedFingerprint: _mobileTrustedCertFingerprint,
     );
     if (!mounted || gen != _mobileAccountGeneration) return;
+    if (!res.ok &&
+        (res.errorCode == 'http_401' ||
+            res.errorCode == 'unauthorized' ||
+            res.errorCode == 'invalid_token') &&
+        session.refreshToken.isNotEmpty) {
+      final refreshed = await MobileAccountClient.refreshSession(
+        session: session,
+        trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      );
+      if (!mounted || gen != _mobileAccountGeneration) return;
+      if (refreshed.ok && refreshed.data != null) {
+        session = refreshed.data!;
+        _mobileAccountSession = session;
+        unawaited(
+          FarlinkNativeBridge.saveMobileAccountSession(session.toJsonString()),
+        );
+        res = await MobileAccountClient.listDevices(
+          session: session,
+          trustedPem: _mobileTrustedCertPem,
+          trustedFingerprint: _mobileTrustedCertFingerprint,
+        );
+        if (!mounted || gen != _mobileAccountGeneration) return;
+      } else if (refreshed.errorCode == 'invalid_refresh_token' ||
+          refreshed.errorCode == 'http_401') {
+        _mobileAccountSession = null;
+        _mobileAccountState = AccountState(
+          error: '登录已过期，请重新登录',
+          errorCode: refreshed.errorCode,
+        );
+        unawaited(FarlinkNativeBridge.clearMobileAccountSession());
+        _publishMobileLocal();
+        return;
+      }
+    }
     if (res.ok && res.data != null) {
-      _mobileAccountSession = session.copyWith(devices: res.data);
+      final updated = session.copyWith(devices: res.data);
+      _mobileAccountSession = updated;
       _mobileAccountState = const AccountState();
-    } else {
+      unawaited(
+        FarlinkNativeBridge.saveMobileAccountSession(updated.toJsonString()),
+      );
+    } else if (!silent || res.tlsError) {
       _mobileAccountState = AccountState(
         error: res.error,
         errorCode: res.errorCode,
@@ -1588,6 +1644,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final session = _mobileAccountSession;
     _mobileAccountSession = null;
     _mobileAccountState = const AccountState();
+    unawaited(FarlinkNativeBridge.clearMobileAccountSession());
     _publishMobileLocal();
     emitToast('已退出账号');
     if (session != null) {
@@ -1611,8 +1668,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     if (!mounted || gen != _mobileAccountGeneration) return;
     if (res.ok) {
-      _mobileAccountSession = session.copyWith(
+      final updated = session.copyWith(
         devices: session.devices.where((d) => d.deviceId != deviceId).toList(),
+      );
+      _mobileAccountSession = updated;
+      unawaited(
+        FarlinkNativeBridge.saveMobileAccountSession(updated.toJsonString()),
       );
       emitToast('已移除账号设备');
     } else {

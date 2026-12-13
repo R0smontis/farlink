@@ -127,12 +127,12 @@ void main() {
     tester,
   ) async {
     await _mount(tester, reportedLocal: 'android');
+    expect(find.text('键盘'), findsNothing);
     expect(find.text('切换全屏显示'), findsNothing);
     expect(find.text('切换下一个屏幕'), findsNothing);
     expect(find.text('切换观看 / 操作模式'), findsNothing);
     expect(find.text('进入或退出小窗模式'), findsNothing);
     expect(find.text('固定或取消固定全屏工具栏'), findsNothing);
-    expect(find.text('当前平台未提供这些桌面会话快捷键。'), findsOneWidget);
     _noFakes(desktop: false);
   }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
 

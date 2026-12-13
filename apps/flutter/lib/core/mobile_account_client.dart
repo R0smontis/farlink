@@ -52,6 +52,71 @@ class MobileAccountSession {
     refreshToken: refreshToken ?? this.refreshToken,
     devices: devices ?? this.devices,
   );
+
+  String toJsonString() => jsonEncode({
+    'version': 1,
+    'host': host,
+    'port': port,
+    'username': username,
+    'access_token': accessToken,
+    'refresh_token': refreshToken,
+    'devices': [
+      for (final d in devices)
+        {
+          'device_id': d.deviceId,
+          'name': d.name,
+          'platform': d.platform,
+          'public_key': d.publicKey,
+          'online': d.online,
+          'presence_known': d.presenceKnown,
+          'last_seen': d.lastSeen,
+          'preferred_connection_mode': d.preferredConnectionMode,
+          'preferred_lan_address': d.preferredLanAddress,
+          'preferred_lan_port': d.preferredLanPort,
+          'preferred_quality_preset': d.preferredQualityPreset,
+          'preferred_fps': d.preferredFps,
+        },
+    ],
+  });
+
+  static MobileAccountSession? tryFromJsonString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final map = jsonDecode(raw);
+      if (map is! Map<String, dynamic>) return null;
+      final host = (map['host'] as String? ?? '').trim();
+      final port = (map['port'] as num?)?.toInt() ?? 0;
+      final username = (map['username'] as String? ?? '').trim();
+      final accessToken = map['access_token'] as String? ?? '';
+      final refreshToken = map['refresh_token'] as String? ?? '';
+      if (host.isEmpty ||
+          port <= 0 ||
+          username.isEmpty ||
+          (accessToken.isEmpty && refreshToken.isEmpty)) {
+        return null;
+      }
+      final rawDevices = map['devices'];
+      final devices = <AccountDeviceEntry>[];
+      if (rawDevices is List) {
+        for (final item in rawDevices) {
+          if (item is Map<String, dynamic>) {
+            final entry = AccountDeviceEntry.fromJson(item);
+            if (entry.deviceId.isNotEmpty) devices.add(entry);
+          }
+        }
+      }
+      return MobileAccountSession(
+        host: host,
+        port: port,
+        username: username,
+        accessToken: accessToken,
+        refreshToken: refreshToken,
+        devices: devices,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// HTTPS account client for Flutter Mobile (Android/iOS) so Account Login,
@@ -246,6 +311,49 @@ class MobileAccountClient {
     );
     return MobileAccountResult(
       data: session.copyWith(devices: devicesRes.data ?? const []),
+    );
+  }
+
+  static Future<MobileAccountResult<MobileAccountSession>> refreshSession({
+    required MobileAccountSession session,
+    String trustedPem = '',
+    String trustedFingerprint = '',
+  }) async {
+    if (session.refreshToken.isEmpty) {
+      return const MobileAccountResult(
+        error: 'missing_refresh_token',
+        errorCode: 'invalid_refresh_token',
+      );
+    }
+    final res = await _request(
+      host: session.host,
+      port: session.port,
+      method: 'POST',
+      path: '/api/v1/auth/refresh',
+      body: {'refresh_token': session.refreshToken},
+      trustedPem: trustedPem,
+      trustedFingerprint: trustedFingerprint,
+    );
+    if (!res.ok || res.data == null) {
+      return MobileAccountResult(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+      );
+    }
+    final access = res.data!['access_token'] as String? ?? '';
+    final refresh = res.data!['refresh_token'] as String? ?? '';
+    if (access.isEmpty) {
+      return const MobileAccountResult(
+        error: 'invalid_refresh_response',
+        errorCode: 'invalid_refresh_token',
+      );
+    }
+    return MobileAccountResult(
+      data: session.copyWith(
+        accessToken: access,
+        refreshToken: refresh.isNotEmpty ? refresh : session.refreshToken,
+      ),
     );
   }
 

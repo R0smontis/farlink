@@ -1909,6 +1909,7 @@ class _SessionTopBar extends StatelessWidget {
             scaledText > 15);
     final watchLabel = watchOnly ? '返回控制' : '观看模式';
     final networkStatus = switch (status) {
+      'connected' when traversal == 'lan' => '局域网',
       'connected' when traversal == 'direct' => '直连',
       'connected' when traversal == 'relay' => '中转',
       'connected' => '已连接',

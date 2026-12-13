@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <dlfcn.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,12 +188,7 @@ std::vector<KnownCursor> BuildKnownCursors() {
   return cursors;
 }
 
-RemoteCursorShape ShapeFromMacCursor(NSCursor* cursor) {
-  CursorFingerprint fingerprint;
-  if (!FingerprintCursor(cursor, &fingerprint)) {
-    return RemoteCursorShape::default_cursor;
-  }
-
+RemoteCursorShape ShapeFromFingerprint(const CursorFingerprint& fingerprint) {
   // Sampling begins from the UI tick, after AppKit has initialized its cursor
   // catalog. Cache those fingerprints because only the current cursor needs
   // to be decoded on subsequent frames.
@@ -201,6 +197,16 @@ RemoteCursorShape ShapeFromMacCursor(NSCursor* cursor) {
     if (SameCursor(fingerprint, known.fingerprint)) return known.shape;
   }
   return RemoteCursorShape::default_cursor;
+}
+
+bool TryGetMacCursorSeed(int* seed_out) {
+  if (!seed_out) return false;
+  using GetCursorSeedFn = int (*)();
+  static const GetCursorSeedFn get_seed =
+      reinterpret_cast<GetCursorSeedFn>(dlsym(RTLD_DEFAULT, "CGSGetCurrentCursorSeed"));
+  if (!get_seed) return false;
+  *seed_out = get_seed();
+  return true;
 }
 
 
@@ -295,6 +301,13 @@ struct CursorStateProvider::Impl {
   static constexpr size_t kMaxCacheEntries = 64;
   std::unordered_map<uint64_t, CachedEncodedCursor> encoded_cache;
   std::deque<uint64_t> cache_order;
+  bool has_last_seed = false;
+  int last_seed = 0;
+  bool last_privacy_hidden = false;
+  bool last_visible = false;
+  RemoteCursorShape last_shape = RemoteCursorShape::default_cursor;
+  bool last_has_encoded = false;
+  uint64_t last_fp_key = 0;
 };
 
 CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
@@ -306,72 +319,115 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   if (!state) return false;
   if (encoded_image_b64) encoded_image_b64->clear();
 
+  @autoreleasepool {
+    const bool privacy_hidden = IsMacPrivacyCursorHidden();
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  NSCursor* cursor = NSCursor.currentSystemCursor;
-  const bool privacy_hidden = IsMacPrivacyCursorHidden();
-  const bool visible = CGCursorIsVisible() || privacy_hidden;
-  if (!cursor && privacy_hidden) cursor = NSCursor.arrowCursor;
+    const bool cg_visible = CGCursorIsVisible() || privacy_hidden;
 #pragma clang diagnostic pop
 
-  state->seq = 0;
-  state->visible = visible && cursor != nil;
-  state->shape = state->visible ? ShapeFromMacCursor(cursor)
-                                : RemoteCursorShape::none;
-  state->image_hash = 0;
-  state->image_width = 0;
-  state->image_height = 0;
-  state->hotspot_x = 0;
-  state->hotspot_y = 0;
-  state->image_scale = 1.0f;
-  if (state->visible && cursor != nil) {
-    CursorFingerprint fp{};
-    if (FingerprintCursor(cursor, &fp)) {
-      const uint64_t fp_key = fp.pixel_hash ^
-          (static_cast<uint64_t>(std::lround(fp.hot_spot.x * 16.0)) << 16) ^
-          (static_cast<uint64_t>(std::lround(fp.hot_spot.y * 16.0)) << 32);
-      auto it = impl_->encoded_cache.find(fp_key);
-      if (it == impl_->encoded_cache.end()) {
-        CachedEncodedCursor entry{};
-        if (ExtractMacCursorImage(cursor, &entry)) {
-          while (impl_->cache_order.size() >= Impl::kMaxCacheEntries) {
-            const uint64_t oldest = impl_->cache_order.front();
-            impl_->cache_order.pop_front();
-            impl_->encoded_cache.erase(oldest);
-          }
-          impl_->cache_order.push_back(fp_key);
-          it = impl_->encoded_cache.emplace(fp_key, std::move(entry)).first;
+    state->seq = 0;
+    state->image_hash = 0;
+    state->image_width = 0;
+    state->image_height = 0;
+    state->hotspot_x = 0;
+    state->hotspot_y = 0;
+    state->image_scale = 1.0f;
+
+    int seed = 0;
+    const bool have_seed = TryGetMacCursorSeed(&seed);
+    if (have_seed && impl_->has_last_seed && seed == impl_->last_seed &&
+        privacy_hidden == impl_->last_privacy_hidden &&
+        cg_visible == impl_->last_visible) {
+      state->visible = impl_->last_visible;
+      state->shape = impl_->last_shape;
+      if (state->visible && impl_->last_has_encoded) {
+        auto it = impl_->encoded_cache.find(impl_->last_fp_key);
+        if (it != impl_->encoded_cache.end()) {
+          state->image_hash = it->second.hash;
+          state->image_width = it->second.width;
+          state->image_height = it->second.height;
+          state->hotspot_x = it->second.hotspot_x;
+          state->hotspot_y = it->second.hotspot_y;
+          state->image_scale = it->second.scale;
+          if (encoded_image_b64) *encoded_image_b64 = it->second.encoded_b64;
         }
       }
-      if (it != impl_->encoded_cache.end()) {
-        state->image_hash = it->second.hash;
-        state->image_width = it->second.width;
-        state->image_height = it->second.height;
-        state->hotspot_x = it->second.hotspot_x;
-        state->hotspot_y = it->second.hotspot_y;
-        state->image_scale = it->second.scale;
-        if (encoded_image_b64) *encoded_image_b64 = it->second.encoded_b64;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      NSCursor* cursor = cg_visible ? NSCursor.currentSystemCursor : nil;
+      if (!cursor && privacy_hidden) cursor = NSCursor.arrowCursor;
+#pragma clang diagnostic pop
+
+      state->visible = cg_visible && cursor != nil;
+      state->shape = RemoteCursorShape::none;
+      bool has_encoded = false;
+      uint64_t fp_key = 0;
+      if (state->visible && cursor != nil) {
+        CursorFingerprint fp{};
+        if (FingerprintCursor(cursor, &fp)) {
+          state->shape = ShapeFromFingerprint(fp);
+          fp_key = fp.pixel_hash ^
+              (static_cast<uint64_t>(std::lround(fp.hot_spot.x * 16.0)) << 16) ^
+              (static_cast<uint64_t>(std::lround(fp.hot_spot.y * 16.0)) << 32);
+          auto it = impl_->encoded_cache.find(fp_key);
+          if (it == impl_->encoded_cache.end()) {
+            CachedEncodedCursor entry{};
+            if (ExtractMacCursorImage(cursor, &entry)) {
+              while (impl_->cache_order.size() >= Impl::kMaxCacheEntries) {
+                const uint64_t oldest = impl_->cache_order.front();
+                impl_->cache_order.pop_front();
+                impl_->encoded_cache.erase(oldest);
+              }
+              impl_->cache_order.push_back(fp_key);
+              it = impl_->encoded_cache.emplace(fp_key, std::move(entry)).first;
+            }
+          }
+          if (it != impl_->encoded_cache.end()) {
+            has_encoded = true;
+            state->image_hash = it->second.hash;
+            state->image_width = it->second.width;
+            state->image_height = it->second.height;
+            state->hotspot_x = it->second.hotspot_x;
+            state->hotspot_y = it->second.hotspot_y;
+            state->image_scale = it->second.scale;
+            if (encoded_image_b64) *encoded_image_b64 = it->second.encoded_b64;
+          }
+        } else {
+          state->shape = RemoteCursorShape::default_cursor;
+        }
+      }
+      if (have_seed) {
+        impl_->has_last_seed = true;
+        impl_->last_seed = seed;
+        impl_->last_privacy_hidden = privacy_hidden;
+        impl_->last_visible = state->visible;
+        impl_->last_shape = state->shape;
+        impl_->last_has_encoded = has_encoded;
+        impl_->last_fp_key = fp_key;
       }
     }
-  }
-  ResetCursorPosition(state);
-  CGEventRef event = CGEventCreate(nullptr);
-  if (event) {
-    const CGPoint location = CGEventGetLocation(event);
-    NormalizeCursorPosition(location.x, location.y, displays,
-                            preferred_display, state);
-    if (state->position_valid && state->visible &&
-        state->shape == RemoteCursorShape::default_cursor &&
-        state->display_id >= 0 &&
-        state->display_id < static_cast<int>(displays.size())) {
-      const double display_height =
-          std::max(displays[state->display_id].height, 1);
-      state->visual_offset_y = static_cast<float>(
-          kDefaultArrowVisualTipYOffset / display_height);
+
+    ResetCursorPosition(state);
+    CGEventRef event = CGEventCreate(nullptr);
+    if (event) {
+      const CGPoint location = CGEventGetLocation(event);
+      NormalizeCursorPosition(location.x, location.y, displays,
+                              preferred_display, state);
+      if (state->position_valid && state->visible &&
+          state->shape == RemoteCursorShape::default_cursor &&
+          state->display_id >= 0 &&
+          state->display_id < static_cast<int>(displays.size())) {
+        const double display_height =
+            std::max(displays[state->display_id].height, 1);
+        state->visual_offset_y = static_cast<float>(
+            kDefaultArrowVisualTipYOffset / display_height);
+      }
+      CFRelease(event);
     }
-    CFRelease(event);
+    return true;
   }
-  return true;
 }
 
 }  // namespace crossdesk

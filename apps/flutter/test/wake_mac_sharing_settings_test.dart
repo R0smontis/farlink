@@ -128,12 +128,17 @@ void main() {
         platform: platform,
       );
       await openSettings(tester, ctrl);
-      final sw = wakeSwitch();
-      expect(tester.widget<ShadSwitch>(sw).enabled, isFalse);
-      expect(find.text(unsupported), findsOneWidget);
-      expect(find.text(reset), findsNothing);
-      await tester.tap(sw, warnIfMissed: false);
-      await tester.pumpAndSettle();
+      if (platform == 'android') {
+        expect(find.text('向直连设备提供本机唤醒地址'), findsNothing);
+        expect(find.text(reset), findsNothing);
+      } else {
+        final sw = wakeSwitch();
+        expect(tester.widget<ShadSwitch>(sw).enabled, isFalse);
+        expect(find.text(unsupported), findsOneWidget);
+        expect(find.text(reset), findsNothing);
+        await tester.tap(sw, warnIfMissed: false);
+        await tester.pumpAndSettle();
+      }
       expect(await ctrl.setShareLanWakeMac(true), isFalse);
       expect(ctrl.calls, isEmpty);
     });

@@ -377,8 +377,11 @@ SpeakerCapturerMacosx::~SpeakerCapturerMacosx() {
 
 int SpeakerCapturerMacosx::Init(speaker_data_cb cb) {
   impl_->callback = std::move(cb);
-  if (!impl_->queue)
-    impl_->queue = dispatch_queue_create("SpeakerAudio.Queue", DISPATCH_QUEUE_SERIAL);
+  if (!impl_->queue) {
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    impl_->queue = dispatch_queue_create("SpeakerAudio.Queue", attr);
+  }
   return 0;
 }
 
@@ -425,6 +428,18 @@ int SpeakerCapturerMacosx::Start() {
              display.displayID, enumeration_ms);
 
     SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+    // Minimize the video side of this audio-only SCStream. ScreenCaptureKit
+    // defaults width/height to the display's full Retina resolution,
+    // minimumFrameInterval to uncapped native refresh (120Hz ProMotion),
+    // queueDepth to 8, and showsCursor to YES — causing WindowServer/replayd
+    // to composite and discard a second full-resolution 120Hz desktop stream
+    // alongside ScreenCapturerSckImpl and visibly stutter the host cursor.
+    config.width = 2;
+    config.height = 2;
+    config.minimumFrameInterval = CMTimeMake(1, 1);
+    config.queueDepth = 1;
+    config.showsCursor = NO;
+    config.scalesToFit = NO;
     config.capturesAudio = YES;
     config.sampleRate = 48000;
     // Stereo capture: desktop audio is overwhelmingly stereo content, and
@@ -448,6 +463,14 @@ int SpeakerCapturerMacosx::Start() {
       Stop();
       return -1;
     }
+    // Register a no-op screen output so replayd does not emit repeated
+    // "stream output NOT found. Dropping frame" errors for the 1Hz 2x2 dummy
+    // video surface; SpeakerCaptureDelegate immediately ignores non-audio
+    // sample buffers.
+    [impl_->stream addStreamOutput:impl_->delegate
+                              type:SCStreamOutputTypeScreen
+                sampleHandlerQueue:impl_->queue
+                             error:nil];
 
     auto start_reply = std::make_shared<CaptureReply<StreamReply>>();
     SCStream* stream = impl_->stream;

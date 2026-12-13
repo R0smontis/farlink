@@ -928,7 +928,7 @@ class _MobileBottomBar extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: activeIndex == i
                             ? tokens.keycapBg
-                            : const Color(0x00000000),
+                            : tokens.keycapBg.withValues(alpha: 0),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Icon(

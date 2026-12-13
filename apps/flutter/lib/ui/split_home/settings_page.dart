@@ -228,8 +228,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final tab = state.settingsTab.clamp(0, 3);
-    const tabs = ['常规', '安全', '键盘', '网络'];
+    final isMobile = state.mobileViewer;
+    final visibleTabs = isMobile
+        ? const [(0, '常规'), (3, '网络')]
+        : const [(0, '常规'), (1, '安全'), (2, '键盘'), (3, '网络')];
+    final rawTab = state.settingsTab.clamp(0, 3);
+    final tab = visibleTabs.any((t) => t.$1 == rawTab)
+        ? rawTab
+        : visibleTabs.first.$1;
 
     return ColoredBox(
       color: isDark ? tokens.workspaceBg : const Color(0xFFF5F6F8),
@@ -237,24 +243,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         alignment: Alignment.topCenter,
         child: SingleChildScrollView(
           controller: _scrollCtrl,
-          padding: const EdgeInsets.fromLTRB(32, 22, 32, 32),
+          padding: isMobile
+              ? const EdgeInsets.fromLTRB(16, 12, 16, 28)
+              : const EdgeInsets.fromLTRB(32, 22, 32, 32),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 780),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  '设置',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: tokens.textPrimary,
+                if (!isMobile) ...[
+                  Text(
+                    '设置',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      color: tokens.textPrimary,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 16),
+                  const SizedBox(height: 16),
+                ],
                 Row(
                   children: [
-                    for (var i = 0; i < tabs.length; i++)
+                    for (final (tabIndex, label) in visibleTabs)
                       Padding(
                         padding: const EdgeInsets.only(right: 26),
                         child: MouseRegion(
@@ -263,7 +273,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             behavior: HitTestBehavior.opaque,
                             onTap: () {
                               setState(() => _error = null);
-                              ctrl.setSettingsTab(i);
+                              ctrl.setSettingsTab(tabIndex);
                               if (_scrollCtrl.hasClients) {
                                 _scrollCtrl.jumpTo(0);
                               }
@@ -272,13 +282,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  tabs[i],
+                                  label,
                                   style: TextStyle(
                                     fontSize: 13.5,
-                                    fontWeight: tab == i
+                                    fontWeight: tab == tabIndex
                                         ? FontWeight.w600
                                         : FontWeight.w400,
-                                    color: tab == i
+                                    color: tab == tabIndex
                                         ? tokens.textPrimary
                                         : tokens.textSecondary,
                                   ),
@@ -289,9 +299,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   width: 20,
                                   height: 2.5,
                                   decoration: BoxDecoration(
-                                    color: tab == i
+                                    color: tab == tabIndex
                                         ? tokens.brandBlue
-                                        : const Color(0x00000000),
+                                        : tokens.brandBlue.withValues(alpha: 0),
                                     borderRadius: BorderRadius.circular(2),
                                   ),
                                 ),
@@ -325,7 +335,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ),
                   ),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 150),
+                  duration: const Duration(milliseconds: 120),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
                   child: KeyedSubtree(
@@ -376,96 +386,171 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final wakeSharingSupported =
         state.snapshot.coreLoaded && !state.mobileViewer && wakeSharing != null;
     final activeSpec = specForAccent(state.accentColor);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    final isMobile = state.mobileViewer;
+    final appearanceCard = _WinCard(
+      isDark: isDark,
       children: [
-        _WinCard(
-          isDark: isDark,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-              child: Row(
-                children: [
-                  Icon(
-                    LucideIcons.palette,
-                    size: 18,
-                    color: tokens.textPrimary,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Text(
-                      '外观模式',
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                  ),
-                  _AppearanceModeSwitch(
-                    mode: state.themeMode,
-                    isDark: isDark,
-                    onChanged: ctrl.setThemeMode,
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(48, 13, 16, 13),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          child: isMobile
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
+                        Icon(
+                          LucideIcons.palette,
+                          size: 18,
+                          color: tokens.textPrimary,
+                        ),
+                        const SizedBox(width: 10),
                         Text(
-                          '主题色',
+                          '外观模式',
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w500,
                             color: tokens.textPrimary,
                           ),
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '当前：${activeSpec.label} · ${activeSpec.hex}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: tokens.textMuted,
-                          ),
-                        ),
                       ],
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < kFarlinkAccents.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 8),
-                        _AccentSwatch(
-                          spec: kFarlinkAccents[i],
-                          selected:
-                              state.accentColor == kFarlinkAccents[i].accent,
-                          isDark: isDark,
-                          onTap: () =>
-                              ctrl.setAccentColor(kFarlinkAccents[i].accent),
+                    const SizedBox(height: 10),
+                    _AppearanceModeSwitch(
+                      mode: state.themeMode,
+                      isDark: isDark,
+                      onChanged: ctrl.setThemeMode,
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Icon(
+                      LucideIcons.palette,
+                      size: 18,
+                      color: tokens.textPrimary,
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Text(
+                        '外观模式',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: tokens.textPrimary,
                         ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            if (preferences.themeMode == null || preferences.accentColor == null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
-                child: Text('当前客户端的外观更改仅本次有效。',
-                    style: TextStyle(fontSize: 12, color: tokens.textMuted)),
-              ),
-          ],
+                      ),
+                    ),
+                    _AppearanceModeSwitch(
+                      mode: state.themeMode,
+                      isDark: isDark,
+                      onChanged: ctrl.setThemeMode,
+                    ),
+                  ],
+                ),
         ),
+        Padding(
+          padding: isMobile
+              ? const EdgeInsets.fromLTRB(16, 12, 16, 14)
+              : const EdgeInsets.fromLTRB(48, 13, 16, 13),
+          child: isMobile
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '主题色',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '当前：${activeSpec.label} · ${activeSpec.hex}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: tokens.textMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        for (final spec in kFarlinkAccents)
+                          _AccentSwatch(
+                            spec: spec,
+                            selected: state.accentColor == spec.accent,
+                            isDark: isDark,
+                            onTap: () => ctrl.setAccentColor(spec.accent),
+                          ),
+                      ],
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '主题色',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w500,
+                              color: tokens.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '当前：${activeSpec.label} · ${activeSpec.hex}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: tokens.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final spec in kFarlinkAccents)
+                          _AccentSwatch(
+                            spec: spec,
+                            selected: state.accentColor == spec.accent,
+                            isDark: isDark,
+                            onTap: () => ctrl.setAccentColor(spec.accent),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+        ),
+        if (!isMobile &&
+            (preferences.themeMode == null || preferences.accentColor == null))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+            child: Text('当前客户端的外观更改仅本次有效。',
+                style: TextStyle(fontSize: 12, color: tokens.textMuted)),
+          ),
+      ],
+    );
+
+    if (isMobile) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [appearanceCard],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        appearanceCard,
         const SizedBox(height: 10),
         _WinCard(
           isDark: isDark,
@@ -857,9 +942,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       'failed' => '信令连接失败，请检查代理与服务器。',
       _ => '适用于信令连接和更新检查。',
     };
+    final isMobile = state.mobileViewer;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (!isMobile) ...[
         _WinCard(
           isDark: isDark,
           children: [
@@ -954,6 +1041,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ],
         ),
         const SizedBox(height: 10),
+        ],
         _WinCard(
           isDark: isDark,
           children: [
@@ -990,29 +1078,43 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             if (_selfHosted)
               Padding(
-                padding: const EdgeInsets.fromLTRB(48, 12, 16, 14),
+                padding: isMobile
+                    ? const EdgeInsets.fromLTRB(16, 10, 16, 14)
+                    : const EdgeInsets.fromLTRB(48, 12, 16, 14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 3,
-                          child: ShadInput(
-                            controller: _hostCtrl,
-                            placeholder: const Text('服务器地址（IP、域名或 wss://）'),
+                    if (isMobile) ...[
+                      ShadInput(
+                        controller: _hostCtrl,
+                        placeholder: const Text('服务器地址（IP、域名或 wss://）'),
+                      ),
+                      const SizedBox(height: 8),
+                      ShadInput(
+                        controller: _portCtrl,
+                        keyboardType: TextInputType.number,
+                        placeholder: const Text('端口 (9099)'),
+                      ),
+                    ] else
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: ShadInput(
+                              controller: _hostCtrl,
+                              placeholder: const Text('服务器地址（IP、域名或 wss://）'),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: ShadInput(
-                            controller: _portCtrl,
-                            keyboardType: TextInputType.number,
-                            placeholder: const Text('端口 (9099)'),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: ShadInput(
+                              controller: _portCtrl,
+                              keyboardType: TextInputType.number,
+                              placeholder: const Text('端口 (9099)'),
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
+                        ],
+                      ),
                     const SizedBox(height: 10),
                     Wrap(
                       spacing: 8,
@@ -1480,7 +1582,9 @@ class _WinDropdownOptionState extends State<_WinDropdownOption> {
           margin: const EdgeInsets.symmetric(horizontal: 5),
           padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(6),
           ),
           alignment: Alignment.centerLeft,
@@ -1565,7 +1669,10 @@ class _AppearanceModeSwitch extends StatelessWidget {
                         ? (isDark
                               ? tokens.cardHoverBg
                               : const Color(0xFFFFFFFF))
-                        : const Color(0x00000000),
+                        : (isDark
+                              ? tokens.cardHoverBg
+                              : const Color(0xFFFFFFFF))
+                            .withValues(alpha: 0),
                     borderRadius: BorderRadius.circular(6),
                     boxShadow: mode == value && !isDark
                         ? const [
@@ -1649,7 +1756,9 @@ class _AccentSwatchState extends State<_AccentSwatch> {
                 border: Border.all(
                   color: widget.selected
                       ? fill
-                      : (_hovered ? tokens.border : const Color(0x00000000)),
+                      : (_hovered
+                            ? tokens.border
+                            : tokens.border.withValues(alpha: 0)),
                   width: 2,
                 ),
               ),

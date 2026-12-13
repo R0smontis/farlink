@@ -165,7 +165,7 @@ class ConfigCenter {
   int SetShowNetworkOverlay(bool visible);
   struct FrontendPreferences {
     std::string theme_mode = "light";
-    std::string accent_color = "signalOrange";
+    std::string accent_color = "glacierBlue";
     bool open_at_login = false;
     bool capture_prevent_sleep = true;
     bool drag_drop_prompt = true;

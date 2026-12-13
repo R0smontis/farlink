@@ -65,9 +65,13 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   void ReenableTap();
 
  private:
+  CGEventSourceRef EnsureInjectEventSource();
+  void ReleaseInjectEventSource();
+
   CFMachPortRef event_tap_ = nullptr;
   CFRunLoopSourceRef run_loop_source_ = nullptr;
   CFRunLoopRef hooked_run_loop_ = nullptr;
+  CGEventSourceRef inject_event_source_ = nullptr;
   ShortcutMode shortcut_mode_ = ShortcutMode::kSendToRemote;
  public:
   // Written only on the tap thread and at hook/unhook time; the tracker is

@@ -451,11 +451,11 @@ void main() {
       expect(find.byType(SettingsPage), findsOneWidget);
       expect(find.text('外观模式'), findsOneWidget);
       expect(find.text('主题色'), findsOneWidget);
-      expect(find.text('当前：信号橙 · #E66424'), findsOneWidget);
-      expect(ctrl.state.accentColor, FarlinkAccent.signalOrange);
+      expect(find.text('当前：冰川蓝 · #2563EB'), findsOneWidget);
+      expect(ctrl.state.accentColor, FarlinkAccent.glacierBlue);
       expect(
         FarlinkTokens.of(tester.element(find.byType(SettingsPage))).brandBlue,
-        const Color(0xFFE66424),
+        const Color(0xFF2563EB),
       );
 
       // Switch accent to 苍青 (#39C5BB) and appearance to 深色

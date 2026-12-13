@@ -34,10 +34,12 @@
 #include "web_clipboard_protocol.h"
 
 #if _WIN32
+#include <cmath>
 #include "desktop_transition_policy.h"
 #include "interactive_desktop.h"
 #include "service_host.h"
 #include "platform/windows/screen_capturer/secure_desktop_cursor_state.h"
+#include "platform/windows/windows_thread_dpi.h"
 #include "unattended_config.h"
 #endif
 
@@ -1050,21 +1052,49 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
               sent, IsDesktopTransitionInputError(error) || blocked, blocked};
         },
         [&]() -> DesktopInputResult {
-          // The service accepts physical points. An anchored button or wheel
-          // must use a fresh sample from the same desktop as the helper.
+          // The service accepts physical points (or physical pixel deltas for
+          // move_relative). An anchored button or wheel uses the secure-desktop
+          // cursor sample when active, falling back to physical GetCursorPos on
+          // the ordinary Default desktop (e.g. elevated WeGame/game windows).
+          int service_x = 0;
+          int service_y = 0;
           if (remote_action.m.flag == MouseFlag::move_relative) {
-            return {true, false, false};
-          }
-          int absolute_x = 0;
-          int absolute_y = 0;
-          if (remote_action.m.position == MousePosition::current) {
+            if (!std::isfinite(remote_action.m.dx) ||
+                !std::isfinite(remote_action.m.dy)) {
+              return {};
+            }
+            const auto displays = devices_.display_info_list();
+            if (display < 0 ||
+                display >= static_cast<int>(displays.size()) ||
+                displays[display].width <= 0 ||
+                displays[display].height <= 0) {
+              return {};
+            }
+            constexpr double kMaxDeltaPerEvent = 32767.0;
+            service_x = static_cast<int>(std::lround(std::clamp(
+                static_cast<double>(remote_action.m.dx) * displays[display].width,
+                -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
+            service_y = static_cast<int>(std::lround(std::clamp(
+                static_cast<double>(remote_action.m.dy) * displays[display].height,
+                -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
+            if (service_x == 0 && service_y == 0) return {true, false, false};
+          } else if (remote_action.m.position == MousePosition::current) {
             SecureDesktopCursorSnapshot cursor{};
-            if (!SharedSecureDesktopCursorState().Get(&cursor) || !cursor.valid) return {};
-            absolute_x = cursor.x;
-            absolute_y = cursor.y;
+            if (SharedSecureDesktopCursorState().Get(&cursor) && cursor.valid) {
+              service_x = cursor.x;
+              service_y = cursor.y;
+            } else if (IsCurrentSessionUserDesktopActive()) {
+              ScopedWindowsPhysicalCoordinates physical_coordinates;
+              POINT pt{};
+              if (!GetCursorPos(&pt)) return {};
+              service_x = pt.x;
+              service_y = pt.y;
+            } else {
+              return {};
+            }
           } else if (!BuildAbsoluteMousePosition(devices_.display_info_list(), display,
                                                  remote_action.m.x, remote_action.m.y,
-                                                 &absolute_x, &absolute_y)) {
+                                                 &service_x, &service_y)) {
             LOG_WARN(
                 "Secure desktop mouse injection skipped, invalid display "
                 "mapping: display_index={}, x={}, y={}",
@@ -1073,7 +1103,7 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
           }
 
           response = devices_.SendServiceMouseCommand(
-              absolute_x, absolute_y, remote_action.m.s,
+              service_x, service_y, remote_action.m.s,
               static_cast<int>(remote_action.m.flag));
           auto json = nlohmann::json::parse(response, nullptr, false);
           const bool sent = json.is_object() && json.value("ok", false);
@@ -1088,13 +1118,16 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
           return {sent, IsDesktopInputSetupPending(error)};
         });
     if (!delivered && !response.empty()) {
+      const uint32_t prev_tick = last_local_secure_input_block_log_tick_;
       LogSecureDesktopInputBlocked(&last_local_secure_input_block_log_tick_,
                                    "local", WindowsInputStage().c_str());
-      LOG_WARN(
-          "Secure desktop mouse injection failed, x={}, y={}, wheel={}, "
-          "flag={}, response={}",
-          remote_action.m.x, remote_action.m.y, remote_action.m.s,
-          static_cast<int>(remote_action.m.flag), response);
+      if (last_local_secure_input_block_log_tick_ != prev_tick) {
+        LOG_WARN(
+            "Secure desktop mouse injection failed, x={}, y={}, wheel={}, "
+            "flag={}, response={}",
+            remote_action.m.x, remote_action.m.y, remote_action.m.s,
+            static_cast<int>(remote_action.m.flag), response);
+      }
     }
     return delivered ? InputOutcome::applied : InputOutcome::failed;
   }

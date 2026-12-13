@@ -48,6 +48,7 @@ typedef NS_ENUM(NSInteger, CrossDeskTraversalMode) {
   CrossDeskTraversalModeUnknown = 0,
   CrossDeskTraversalModeDirect,
   CrossDeskTraversalModeRelay,
+  CrossDeskTraversalModeLan,
 };
 
 typedef struct {

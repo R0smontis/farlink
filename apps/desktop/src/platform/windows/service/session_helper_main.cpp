@@ -61,6 +61,9 @@ constexpr DWORD kSessionHelperStatePollMs = 1000;
 constexpr ULONGLONG kCaptureOwnerLeaseMs = 4000;
 
 std::atomic<HANDLE> g_session_helper_desktop_switch_event{nullptr};
+// Serialize SendInput calls across detached secure-input pipe handlers so
+// rapid mouse/key edges cannot overtake each other (e.g. up before down).
+std::mutex g_secure_input_injection_mutex;
 
 struct InputDesktopInfo {
   bool available = false;
@@ -710,8 +713,10 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
         HANDLE wait_handles[] = {stop_event, overlapped.hEvent};
         DWORD wait_result =
             WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-        if (wait_result == WAIT_OBJECT_0) {
+        if (wait_result != WAIT_OBJECT_0 + 1) {
           CancelIoEx(pipe, &overlapped);
+          DWORD ignored = 0;
+          GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
           CloseHandle(overlapped.hEvent);
           CloseHandle(pipe);
           break;
@@ -723,7 +728,10 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
 
     char buffer[1024] = {0};
     DWORD bytes_read = 0;
-    if (ReadFile(pipe, buffer, sizeof(buffer) - 1, &bytes_read, nullptr) &&
+    DWORD transfer_error = ERROR_SUCCESS;
+    if (crossdesk::pipe_deadline_detail::Transfer(
+            pipe, overlapped.hEvent, false, buffer, sizeof(buffer) - 1,
+            GetTickCount64() + 1000, &bytes_read, &transfer_error) &&
         bytes_read > 0) {
       std::string command(buffer, buffer + bytes_read);
       std::string response;
@@ -739,9 +747,12 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
       }
 
       DWORD bytes_written = 0;
-      WriteFile(pipe, response.data(), static_cast<DWORD>(response.size()),
-                &bytes_written, nullptr);
-      FlushFileBuffers(pipe);
+      if (crossdesk::pipe_deadline_detail::Transfer(
+              pipe, overlapped.hEvent, true, const_cast<char*>(response.data()),
+              static_cast<DWORD>(response.size()), GetTickCount64() + 1000,
+              &bytes_written, &transfer_error)) {
+        FlushFileBuffers(pipe);
+      }
     }
 
     DisconnectNamedPipe(pipe);
@@ -893,6 +904,7 @@ InputInjectionResult InjectKeyboardInput(
     int key_code, bool is_down, uint32_t scan_code, bool extended,
     const std::string& interactive_stage,
     const std::string& interactive_desktop) {
+  std::lock_guard<std::mutex> injection_lock(g_secure_input_injection_mutex);
   ScopedInteractiveDesktop desktop;
   DesktopSwitchDetails desktop_switch;
   if (!EnsureThreadInteractiveDesktopForStage(interactive_stage,
@@ -948,6 +960,7 @@ InputInjectionResult InjectKeyboardInput(
     input.ki.dwFlags |= KEYEVENTF_KEYUP;
   }
 
+  SetLastError(ERROR_SUCCESS);
   UINT sent = SendInput(1, &input, sizeof(INPUT));
   if (sent != 1) {
     const DWORD error = GetLastError();
@@ -967,6 +980,7 @@ InputInjectionResult InjectTextInput(
                             BuildDesktopSwitchDetails(request.stage,
                                                        request.desktop));
   }
+  std::lock_guard<std::mutex> injection_lock(g_secure_input_injection_mutex);
   ScopedInteractiveDesktop desktop;
   DesktopSwitchDetails desktop_switch;
   if (!EnsureThreadInteractiveDesktopForStage(request.stage, request.desktop,
@@ -1299,6 +1313,7 @@ INPUT BuildAbsoluteMouseMoveInput(int x, int y) {
 }
 
 InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
+  std::lock_guard<std::mutex> injection_lock(g_secure_input_injection_mutex);
   ScopedInteractiveDesktop desktop;
   DesktopSwitchDetails desktop_switch;
   if (!EnsureThreadInteractiveDesktopForStage(request.interactive_stage,
@@ -1312,49 +1327,60 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
   }
 
   std::vector<INPUT> inputs;
-  inputs.push_back(BuildAbsoluteMouseMoveInput(request.x, request.y));
+  if (request.flag == 9) {
+    INPUT rel_input = {0};
+    rel_input.type = INPUT_MOUSE;
+    rel_input.mi.dx = static_cast<LONG>(request.x);
+    rel_input.mi.dy = static_cast<LONG>(request.y);
+    rel_input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    rel_input.mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
+    inputs.push_back(rel_input);
+  } else {
+    inputs.push_back(BuildAbsoluteMouseMoveInput(request.x, request.y));
 
-  INPUT action_input = {0};
-  action_input.type = INPUT_MOUSE;
-  action_input.mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
-  switch (request.flag) {
-    case 0:
-      break;
-    case 1:
-      action_input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-      break;
-    case 2:
-      action_input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-      break;
-    case 3:
-      action_input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-      break;
-    case 4:
-      action_input.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-      break;
-    case 5:
-      action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
-      break;
-    case 6:
-      action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
-      break;
-    case 7:
-      action_input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-      action_input.mi.mouseData = request.wheel * 120;
-      break;
-    case 8:
-      action_input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-      action_input.mi.mouseData = request.wheel * 120;
-      break;
-    default:
-      action_input.mi.dwFlags = 0;
-      break;
+    INPUT action_input = {0};
+    action_input.type = INPUT_MOUSE;
+    action_input.mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
+    switch (request.flag) {
+      case 0:
+        break;
+      case 1:
+        action_input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        break;
+      case 2:
+        action_input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        break;
+      case 3:
+        action_input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        break;
+      case 4:
+        action_input.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+        break;
+      case 5:
+        action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+        break;
+      case 6:
+        action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+        break;
+      case 7:
+        action_input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        action_input.mi.mouseData = request.wheel * 120;
+        break;
+      case 8:
+        action_input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        action_input.mi.mouseData = request.wheel * 120;
+        break;
+      default:
+        action_input.mi.dwFlags = 0;
+        break;
+    }
+
+    if (action_input.mi.dwFlags != 0) {
+      inputs.push_back(action_input);
+    }
   }
 
-  if (action_input.mi.dwFlags != 0) {
-    inputs.push_back(action_input);
-  }
-
+  SetLastError(ERROR_SUCCESS);
   UINT sent =
       SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
   if (sent != inputs.size()) {

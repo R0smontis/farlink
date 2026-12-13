@@ -154,7 +154,8 @@ String sessionRouteLabel({
   required bool? encrypted,
 }) => switch (traversal) {
   'relay' => encrypted == true ? '安全中转连接' : '中转连接',
-  'direct' => lan ? '局域网直连' : 'P2P 直连',
+  'lan' => '局域网直连',
+  'direct' => lan ? '局域网直连' : 'P2P 打洞',
   _ => '未知',
 };
 

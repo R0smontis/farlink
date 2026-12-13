@@ -80,6 +80,8 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
   error->clear();
   *error_code = ERROR_SUCCESS;
   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  constexpr int kMaxMissingPipeRetries = 3;
+  int missing_pipe_retries = 0;
   Handle pipe;
   while (true) {
     const DWORD remaining = Remaining(deadline);
@@ -91,9 +93,16 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
       if (pipe.value != INVALID_HANDLE_VALUE) break;
     }
     *error_code = GetLastError();
-    if (*error_code != ERROR_FILE_NOT_FOUND && *error_code != ERROR_PIPE_BUSY &&
-        *error_code != ERROR_SEM_TIMEOUT)
+    if (*error_code == ERROR_FILE_NOT_FOUND) {
+      // Allow a brief window for a transient pipe recreation, but never burn
+      // the full 1000ms input deadline spinning when no service pipe exists.
+      if (++missing_pipe_retries >= kMaxMissingPipeRetries) break;
+    } else if (*error_code != ERROR_PIPE_BUSY &&
+               *error_code != ERROR_SEM_TIMEOUT) {
       break;
+    } else {
+      missing_pipe_retries = 0;
+    }
     Sleep((std::min)(DWORD{10}, Remaining(deadline)));
   }
   if (pipe.value == INVALID_HANDLE_VALUE) {

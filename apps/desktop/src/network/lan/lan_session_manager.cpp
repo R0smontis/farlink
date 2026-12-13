@@ -576,6 +576,9 @@ void SessionManager::Prepare(const SessionPtr& s) {
          options.send_signal = Session::SendSignal;
          options.on_error = Session::Error;
          options.context = s.get();
+         LOG_INFO("LAN direct peer init: incoming={} local={} remote={}",
+                  s->incoming, s->channel->local_address,
+                  s->channel->remote_address);
          if (MiniRtcInitDirectPeer(prepared.peer, &options) != 0 ||
              (!s->closing &&
               MiniRtcStartDirectSession(prepared.peer, !s->incoming) != 0))

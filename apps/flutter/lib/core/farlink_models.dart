@@ -892,17 +892,156 @@ class CoreSnapshot {
   bool _includesAccountDevice(AccountDeviceEntry entry) =>
       entry.deviceId.isNotEmpty && entry.deviceId != local.deviceId;
 
-  /// First unified device ID in display order, without materializing device
-  /// details. Later collisions in [unifiedDevices] update values, not order.
-  String? get firstUnifiedDeviceId {
-    if (devices.isNotEmpty) return devices.first.id;
-    for (final entry in account.devices) {
-      if (_includesAccountDevice(entry)) return entry.deviceId;
+  static String _normHostKey(String host) {
+    final h = host.trim().toLowerCase();
+    if (h.isEmpty || h == 'localhost' || h == 'unknown') return '';
+    return h;
+  }
+
+  static String _normMac(String mac) => mac.trim().toUpperCase();
+
+  static String _normLanEndpoint(String address, int port) {
+    final a = address.trim().toLowerCase();
+    if (a.isEmpty) return '';
+    return '$a:${port > 0 ? port : 52888}';
+  }
+
+  static bool _samePhysicalDevice(DeviceEntry a, DeviceEntry b) {
+    if (a.id == b.id) return true;
+    final macA = _normMac(a.wakeMac);
+    final macB = _normMac(b.wakeMac);
+    if (macA.isNotEmpty && macA == macB) return true;
+
+    final lanIdA = a.lanDeviceId.trim();
+    final lanIdB = b.lanDeviceId.trim();
+    if (lanIdA.isNotEmpty && lanIdA == lanIdB) return true;
+
+    final compatiblePlatform =
+        a.platform == 'unknown' ||
+        b.platform == 'unknown' ||
+        a.platform == b.platform;
+    if (!compatiblePlatform) return false;
+
+    final hostA = _normHostKey(a.hostName.isNotEmpty ? a.hostName : a.displayName);
+    final hostB = _normHostKey(b.hostName.isNotEmpty ? b.hostName : b.displayName);
+
+    final epA = _normLanEndpoint(
+      a.lanAddress.isNotEmpty ? a.lanAddress : a.preferredLanAddress,
+      a.lanAddress.isNotEmpty ? a.lanPort : a.preferredLanPort,
+    );
+    final epB = _normLanEndpoint(
+      b.lanAddress.isNotEmpty ? b.lanAddress : b.preferredLanAddress,
+      b.lanAddress.isNotEmpty ? b.lanPort : b.preferredLanPort,
+    );
+    if (epA.isNotEmpty && epA == epB) {
+      if (hostA.isEmpty || hostB.isEmpty || hostA == hostB) return true;
     }
-    return null;
+
+    // Collapse a LAN-direct-only record with its matching cloud/account record
+    // when they share the exact same hostName and platform (e.g. DESKTOP-RC43HCL).
+    if (a.lan != b.lan && hostA.isNotEmpty && hostA == hostB) {
+      if (a.platform != 'unknown' && a.platform == b.platform) return true;
+    }
+    return false;
+  }
+
+  static DeviceEntry _mergeDeviceEntries(DeviceEntry a, DeviceEntry b) {
+    // Prefer cloud/account device as canonical primary (so id is the signaling
+    // deviceId rather than an ephemeral lan-... hash); among two LAN entries,
+    // prefer connected > online > has thumbnail > has saved password.
+    int rank(DeviceEntry d) {
+      var score = 0;
+      if (!d.lan) score += 100;
+      if (d.fromAccount) score += 50;
+      if (d.connected) score += 20;
+      if (d.online) score += 10;
+      if (d.thumbnailPath.isNotEmpty) score += 4;
+      if (d.hasSavedPassword) score += 2;
+      return score;
+    }
+
+    final primary = rank(b) > rank(a) ? b : a;
+    final secondary = identical(primary, a) ? b : a;
+    final lanAddr = primary.lanAddress.isNotEmpty
+        ? primary.lanAddress
+        : secondary.lanAddress;
+    final lanPort = primary.lanAddress.isNotEmpty
+        ? primary.lanPort
+        : (secondary.lanAddress.isNotEmpty ? secondary.lanPort : primary.lanPort);
+    final prefLanAddr = primary.preferredLanAddress.isNotEmpty
+        ? primary.preferredLanAddress
+        : (secondary.preferredLanAddress.isNotEmpty
+              ? secondary.preferredLanAddress
+              : lanAddr);
+    final prefLanPort = primary.preferredLanAddress.isNotEmpty
+        ? primary.preferredLanPort
+        : (secondary.preferredLanAddress.isNotEmpty
+              ? secondary.preferredLanPort
+              : lanPort);
+    final displayName =
+        (primary.displayName.isNotEmpty && primary.displayName != primary.id)
+        ? primary.displayName
+        : (secondary.displayName.isNotEmpty
+              ? secondary.displayName
+              : primary.displayName);
+    return DeviceEntry(
+      id: primary.id,
+      displayName: displayName,
+      hostName: primary.hostName.isNotEmpty
+          ? primary.hostName
+          : secondary.hostName,
+      lan: primary.lan && secondary.lan,
+      endpoint: primary.endpoint.isNotEmpty
+          ? primary.endpoint
+          : secondary.endpoint,
+      lanAddress: lanAddr,
+      lanPort: lanPort,
+      lanDeviceId: primary.lanDeviceId.isNotEmpty
+          ? primary.lanDeviceId
+          : secondary.lanDeviceId,
+      online: primary.online || secondary.online,
+      presenceKnown: primary.presenceKnown || secondary.presenceKnown,
+      connected: primary.connected || secondary.connected,
+      platform: primary.platform != 'unknown'
+          ? primary.platform
+          : secondary.platform,
+      wakeMac: primary.wakeMac.isNotEmpty ? primary.wakeMac : secondary.wakeMac,
+      hasSavedPassword:
+          primary.hasSavedPassword || secondary.hasSavedPassword,
+      autoPaired: primary.autoPaired || secondary.autoPaired,
+      thumbnailPath: primary.thumbnailPath.isNotEmpty
+          ? primary.thumbnailPath
+          : secondary.thumbnailPath,
+      fromAccount: primary.fromAccount || secondary.fromAccount,
+      preferredConnectionMode: primary.preferredConnectionMode != 'auto'
+          ? primary.preferredConnectionMode
+          : secondary.preferredConnectionMode,
+      preferredLanAddress: prefLanAddr,
+      preferredLanPort: prefLanPort,
+      preferredQualityPreset: primary.preferredQualityPreset != 0
+          ? primary.preferredQualityPreset
+          : secondary.preferredQualityPreset,
+      preferredFps: primary.preferredFps != 0
+          ? primary.preferredFps
+          : secondary.preferredFps,
+    );
+  }
+
+  /// First unified device ID in display order.
+  String? get firstUnifiedDeviceId {
+    if (devices.isNotEmpty && !devices.first.lan) return devices.first.id;
+    final unified = unifiedDevices;
+    return unified.isEmpty ? null : unified.first.id;
   }
 
   /// Merged unified list combining recent/LAN records and signed-in account devices.
+  ///
+  /// Phase 1 preserves exact same-ID merge semantics (later local entries update
+  /// earlier ones in place; account entries enrich matching local IDs without
+  /// overwriting user/local display aliases).
+  /// Phase 2 collapses distinct records referring to the same physical host
+  /// (e.g. a cloud/account ID plus one or more LAN-direct records sharing the
+  /// same wake MAC, LAN device ID, LAN endpoint, or hostName + platform).
   List<DeviceEntry> get unifiedDevices {
     final byId = <String, DeviceEntry>{};
     for (final d in devices) {
@@ -917,7 +1056,7 @@ class CoreSnapshot {
           displayName: existing.displayName.isNotEmpty
               ? existing.displayName
               : ad.name,
-          hostName: existing.hostName,
+          hostName: existing.hostName.isNotEmpty ? existing.hostName : ad.name,
           lan: existing.lan,
           endpoint: existing.endpoint,
           lanAddress: existing.lanAddress,
@@ -950,6 +1089,7 @@ class CoreSnapshot {
         byId[ad.deviceId] = DeviceEntry(
           id: ad.deviceId,
           displayName: ad.name.isNotEmpty ? ad.name : ad.deviceId,
+          hostName: ad.name,
           online: ad.online,
           presenceKnown: ad.presenceKnown,
           platform: ad.platform,
@@ -962,7 +1102,29 @@ class CoreSnapshot {
         );
       }
     }
-    return byId.values.toList();
+
+    final merged = <DeviceEntry>[];
+    for (final entry in byId.values) {
+      final matches = <int>[];
+      for (var i = 0; i < merged.length; i++) {
+        if (_samePhysicalDevice(merged[i], entry)) {
+          matches.add(i);
+        }
+      }
+      if (matches.isEmpty) {
+        merged.add(entry);
+        continue;
+      }
+      var combined = entry;
+      for (final idx in matches) {
+        combined = _mergeDeviceEntries(merged[idx], combined);
+      }
+      merged[matches.first] = combined;
+      for (var i = matches.length - 1; i >= 1; i--) {
+        merged.removeAt(matches[i]);
+      }
+    }
+    return merged;
   }
 
   factory CoreSnapshot.fromJsonString(String raw) {

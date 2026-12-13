@@ -260,7 +260,9 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
           height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(7),
           ),
           child: Row(
@@ -341,7 +343,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                   ? tokens.sidebarSelectedBg
                   : _hovered
                       ? tokens.sidebarHoverBg
-                      : const Color(0x00000000),
+                      : tokens.sidebarHoverBg.withValues(alpha: 0),
               borderRadius: BorderRadius.circular(7),
             ),
             child: Row(
@@ -353,7 +355,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                     decoration: BoxDecoration(
                       color: widget.selected
                           ? tokens.brandBlue
-                          : const Color(0x00000000),
+                          : tokens.brandBlue.withValues(alpha: 0),
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
@@ -448,7 +450,7 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                   ? tokens.sidebarSelectedBg
                   : _hovered
                       ? tokens.sidebarHoverBg
-                      : const Color(0x00000000),
+                      : tokens.sidebarHoverBg.withValues(alpha: 0),
               borderRadius: BorderRadius.circular(7),
             ),
             child: Row(
@@ -460,7 +462,7 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                     decoration: BoxDecoration(
                       color: widget.selected
                           ? tokens.brandBlue
-                          : const Color(0x00000000),
+                          : tokens.brandBlue.withValues(alpha: 0),
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
@@ -527,7 +529,7 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                 ? tokens.sidebarSelectedBg
                 : _hovered
                 ? tokens.sidebarHoverBg
-                : const Color(0x00000000),
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(7),
           ),
           child: Row(
@@ -539,7 +541,7 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                   decoration: BoxDecoration(
                     color: widget.selected
                         ? tokens.brandBlue
-                        : const Color(0x00000000),
+                        : tokens.brandBlue.withValues(alpha: 0),
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),

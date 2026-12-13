@@ -8,6 +8,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <filesystem>
 #include <iostream>
@@ -2567,6 +2568,10 @@ std::string CrossDeskServiceHost::SendSecureAttentionSequence(
 
 std::string CrossDeskServiceHost::ResolveSecureInputTarget(
     DWORD client_session_id, SecureInputTarget& target) {
+  // Reap a crashed or terminated helper immediately so callers get a fast
+  // retry signal and SessionStateLoop respawns it instead of stalling on a
+  // dead pipe for 1000ms.
+  ReapSecureInputHelper();
   bool helper_running = false;
   bool can_inject = false;
   {
@@ -2613,12 +2618,18 @@ std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
-  return QueryNamedPipeMessage(
+  std::string response = QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
       BuildSecureInputHelperKeyboardCommand(key_code, is_down, scan_code,
                                             extended, target.stage,
                                             target.desktop),
       1000);
+  const auto json = Json::parse(response, nullptr, false);
+  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
+    ReapSecureInputHelper();
+    WakeSessionState();
+  }
+  return response;
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
@@ -2627,11 +2638,17 @@ std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
-  return QueryNamedPipeMessage(
+  std::string response = QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
       BuildSecureInputHelperMouseCommand(x, y, wheel, flag, target.stage,
                                          target.desktop),
       1000);
+  const auto json = Json::parse(response, nullptr, false);
+  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
+    ReapSecureInputHelper();
+    WakeSessionState();
+  }
+  return response;
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
@@ -2639,9 +2656,15 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
   SecureInputTarget target;
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
-  return QueryNamedPipeMessage(
+  std::string response = QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
       BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
+  const auto json = Json::parse(response, nullptr, false);
+  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
+    ReapSecureInputHelper();
+    WakeSessionState();
+  }
+  return response;
 }
 
 ServiceRegistrationState QueryCrossDeskServiceRegistration(
@@ -2995,7 +3018,21 @@ std::string QueryCrossDeskService(const std::string& command,
 }
 
 namespace {
+constexpr ULONGLONG kMissingServicePipeCooldownMs = 2000;
+std::atomic<ULONGLONG> g_service_pipe_missing_until_tick{0};
+
 std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms) {
+  const bool user_desktop = IsCurrentSessionUserDesktopActive();
+  if (user_desktop) {
+    const ULONGLONG cooldown_until =
+        g_service_pipe_missing_until_tick.load(std::memory_order_relaxed);
+    if (cooldown_until != 0 && GetTickCount64() < cooldown_until) {
+      // Avoid stalling the remote input worker on every UIPI-rejected event
+      // when the Windows service is not installed or running. Re-probe after
+      // the cooldown so starting the service recovers automatically.
+      return BuildErrorJson("pipe_unavailable", ERROR_FILE_NOT_FOUND);
+    }
+  }
   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
   for (;;) {
     const auto now = GetTickCount64();
@@ -3003,8 +3040,21 @@ std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms) {
     const std::string response = QueryCrossDeskService(
         command, static_cast<DWORD>(deadline - now));
     const auto json = Json::parse(response, nullptr, false);
-    if (!json.is_object() || json.value("ok", false)) return response;
+    if (!json.is_object() || json.value("ok", false)) {
+      if (json.is_object() && json.value("ok", false)) {
+        g_service_pipe_missing_until_tick.store(0, std::memory_order_relaxed);
+      }
+      return response;
+    }
     const std::string error = json.value("error", "");
+    if (error == "pipe_unavailable" &&
+        json.value("code", DWORD{0}) == ERROR_FILE_NOT_FOUND) {
+      g_service_pipe_missing_until_tick.store(
+          GetTickCount64() + kMissingServicePipeCooldownMs,
+          std::memory_order_relaxed);
+      return response;
+    }
+    g_service_pipe_missing_until_tick.store(0, std::memory_order_relaxed);
     // Retry only explicit pre-injection rejections during helper startup.
     // Never replay an uncertain timeout or a partially injected mouse action.
     // The SYSTEM helper may now be starting for an elevated application on

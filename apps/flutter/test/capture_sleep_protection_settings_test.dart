@@ -130,7 +130,8 @@ void main() {
         clearCapturePreference: true,
       );
       await tester.pumpAndSettle();
-      expect(find.text('当前客户端无法报告休眠保护请求状态。'), findsOneWidget);
+      // Mobile settings hide desktop-host-only capture sleep protection entirely.
+      expect(find.text('桌面采集的休眠保护'), findsNothing);
     },
   );
 }

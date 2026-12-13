@@ -19,6 +19,7 @@
 #include <IOSurface/IOSurface.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -79,21 +80,18 @@ static void LogMacCaptureStartup(
 // that queue and every subsequent delivery carries up to 8 frames (~130 ms at
 // 60 fps) of hidden capture lag.
 //
-// The pool-retention invariant sets the safe minimum. The capture pipeline
-// retains each delivered CVPixelBuffer downstream: the transport admits at
-// most kMaxEncodeFramesInFlight = 2 frames into VideoToolbox, and
-// VTCompressionSession retains each source pixel buffer until its output
-// callback runs. Because SCStream serves sample buffers from a backing pool
-// sized by queueDepth, queueDepth = 1 or 2 can starve the stream outright —
-// every pool buffer is still retained by in-flight encode work when the next
-// display interval arrives, so SCStream stalls instead of capturing. A depth
-// of 3 covers both encode-retained buffers plus one buffer the capture
-// callback itself is still dispatching, while capping worst-case capture
-// queue latency at 3 frames instead of 8. FARLINK_SCK_QUEUE_DEPTH overrides
-// the depth for A/B measurement; values below 3 risk the pool starvation
-// described above.
+// The pool-retention invariant sets the safe minimum. Downstream can retain up
+// to 2 frames inside VideoToolbox (kMaxEncodeFramesInFlight = 2), 1 frame on
+// the encode task queue / RawFrame wrapper before VT submission, and 1 frame
+// currently being inspected in didOutputSampleBuffer, while WindowServer needs
+// at least 1 free IOSurface to composite the next display refresh without
+// stalling. Depth 3 was observed in live MacBook Retina logs to starve SCStream
+// down to ~27 fps whenever VideoToolbox briefly held 2-3 frames, causing
+// WindowServer compositing hiccups and visible local cursor stutter. Depth 5
+// prevents pool starvation while MiniRTC's encode-queue + kMaxEncodeFramesInFlight
+// admission gate still bounds downstream encode latency to latest-frame-wins.
 static NSInteger ResolveSckQueueDepth() {
-  constexpr NSInteger kDefaultQueueDepth = 3;
+  constexpr NSInteger kDefaultQueueDepth = 5;
   const char* env = std::getenv("FARLINK_SCK_QUEUE_DEPTH");
   if (!env || env[0] == '\0') return kDefaultQueueDepth;
   char* end = nullptr;
@@ -1026,8 +1024,12 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   config.colorMatrix = ResolveSckColorMatrix();
   config.colorSpaceName = kCGColorSpaceSRGB;
   config.showsCursor = show_cursor;
-  config.width = filter.contentRect.size.width * filter.pointPixelScale;
-  config.height = filter.contentRect.size.height * filter.pointPixelScale;
+  const size_t raw_width = static_cast<size_t>(
+      std::llround(filter.contentRect.size.width * filter.pointPixelScale));
+  const size_t raw_height = static_cast<size_t>(
+      std::llround(filter.contentRect.size.height * filter.pointPixelScale));
+  config.width = std::max<size_t>(2, raw_width & ~size_t(1));
+  config.height = std::max<size_t>(2, raw_height & ~size_t(1));
   config.captureResolution = SCCaptureResolutionAutomatic;
   config.minimumFrameInterval = CMTimeMake(1, fps_);
   // Bound capture-side queueing. macOS defaults to a queueDepth of 8, which
@@ -1089,10 +1091,12 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   } else {
     stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];
 
-    // TODO: crbug.com/327458809 - Choose an appropriate sampleHandlerQueue for
-    // best performance.
+    // Use USER_INTERACTIVE QoS so backgrounded host capture is never demoted
+    // onto Efficiency cores or App Nap throttled while delivering video frames.
     NSError *add_stream_output_error = nil;
-    dispatch_queue_t queue = dispatch_queue_create("ScreenCaptureKit.Queue", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t queue_attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_queue_t queue = dispatch_queue_create("ScreenCaptureKit.Queue", queue_attr);
     bool add_stream_output_result = [stream_ addStreamOutput:helper_
                                                         type:SCStreamOutputTypeScreen
                                           sampleHandlerQueue:queue
@@ -1466,8 +1470,10 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   self = [super init];
   if (self) {
     _capturer = capturer;
+    dispatch_queue_attr_t completion_attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     _completion_queue = dispatch_queue_create("Farlink.ScreenCaptureKit.Completions",
-                                              DISPATCH_QUEUE_SERIAL);
+                                              completion_attr);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(privacyCoversChanged:)
         name:@"CrossDeskPrivacyCoversChanged" object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenParametersChanged:)
@@ -1529,36 +1535,38 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
-  if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) return;
-  CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-  if (!attachmentsArray || CFArrayGetCount(attachmentsArray) == 0) {
-    return;
+  @autoreleasepool {
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) return;
+    CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!attachmentsArray || CFArrayGetCount(attachmentsArray) == 0) {
+      return;
+    }
+
+    CFDictionaryRef attachment =
+        static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachmentsArray, 0));
+    NSNumber* status = (__bridge NSNumber*)CFDictionaryGetValue(
+        attachment, (__bridge CFStringRef)SCStreamFrameInfoStatus);
+    if (!status) return;
+
+    const NSInteger frame_status = status.integerValue;
+    const bool suspended = frame_status == SCFrameStatusBlank ||
+                           frame_status == SCFrameStatusSuspended ||
+                           frame_status == SCFrameStatusStopped;
+    // Idle/started/unknown status has no work. Do not contend with capture
+    // configuration, teardown or a previous callback for the lifetime lock.
+    if (!suspended && frame_status != SCFrameStatusComplete) return;
+
+    std::lock_guard<std::mutex> lock(_capturer_lock);
+    if (!_capturer) return;
+    // Suspension status-only buffers may have no image. Report them before
+    // asking for a pixel buffer, as before.
+    if (suspended) {
+      _capturer->CaptureSuspended(stream);
+      return;
+    }
+    // The sample buffer owns its image for the duration of this callback.
+    _capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer));
   }
-
-  CFDictionaryRef attachment =
-      static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachmentsArray, 0));
-  NSNumber* status = (__bridge NSNumber*)CFDictionaryGetValue(
-      attachment, (__bridge CFStringRef)SCStreamFrameInfoStatus);
-  if (!status) return;
-
-  const NSInteger frame_status = status.integerValue;
-  const bool suspended = frame_status == SCFrameStatusBlank ||
-                         frame_status == SCFrameStatusSuspended ||
-                         frame_status == SCFrameStatusStopped;
-  // Idle/started/unknown status has no work. Do not contend with capture
-  // configuration, teardown or a previous callback for the lifetime lock.
-  if (!suspended && frame_status != SCFrameStatusComplete) return;
-
-  std::lock_guard<std::mutex> lock(_capturer_lock);
-  if (!_capturer) return;
-  // Suspension status-only buffers may have no image. Report them before
-  // asking for a pixel buffer, as before.
-  if (suspended) {
-    _capturer->CaptureSuspended(stream);
-    return;
-  }
-  // The sample buffer owns its image for the duration of this callback.
-  _capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer));
 }
 
 - (void)releaseCapturer {

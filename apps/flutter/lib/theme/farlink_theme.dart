@@ -4,7 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 String? farlinkDefaultFontFamily() {
-  if (Platform.isWindows) return 'Microsoft YaHei UI';
+  if (Platform.isWindows) return 'Microsoft YaHei';
   if (Platform.isMacOS || Platform.isIOS) return '.AppleSystemUIFont';
   return null;
 }
@@ -12,8 +12,9 @@ String? farlinkDefaultFontFamily() {
 List<String> farlinkFontFamilyFallback() {
   if (Platform.isWindows) {
     return const [
-      'Segoe UI',
       'Microsoft YaHei',
+      'Microsoft YaHei UI',
+      'Segoe UI',
       'Microsoft JhengHei UI',
       'sans-serif',
     ];
@@ -259,11 +260,11 @@ class FarlinkTokens {
     textPrimary: Color(0xFF171717),
     textSecondary: Color(0xFF5B5B5B),
     textMuted: Color(0xFF8A8A8E),
-    brandBlue: Color(0xFFE66424),
-    tileBlue: Color(0xFFEF7235),
+    brandBlue: Color(0xFF2563EB),
+    tileBlue: Color(0xFF2F74F5),
     tileGray: Color(0xFFAEAEAE),
-    keycapBg: Color(0xFFFFF4ED),
-    keycapText: Color(0xFFC2410C),
+    keycapBg: Color(0xFFEFF6FF),
+    keycapText: Color(0xFF1D4ED8),
     onlineGreen: Color(0xFF22C55E),
     warning: Color(0xFFD97706),
     danger: Color(0xFFDC2626),
@@ -289,15 +290,15 @@ class FarlinkTokens {
     textPrimary: Color(0xFFF3F4F6),
     textSecondary: Color(0xFFB4B8C2),
     textMuted: Color(0xFF818794),
-    brandBlue: Color(0xFFFB923C),
-    tileBlue: Color(0xFFF97316),
+    brandBlue: Color(0xFF3B82F6),
+    tileBlue: Color(0xFF3B82F6),
     tileGray: Color(0xFF5E636E),
-    keycapBg: Color(0xFF3D1F0D),
-    keycapText: Color(0xFFFDBA74),
+    keycapBg: Color(0xFF172A4D),
+    keycapText: Color(0xFF93C5FD),
     onlineGreen: Color(0xFF22C55E),
     warning: Color(0xFFF59E0B),
     danger: Color(0xFFEF4444),
-    onBrand: Color(0xFF291306),
+    onBrand: Color(0xFFFFFFFF),
   );
 
   FarlinkTokens withAccent(Brightness brightness, FarlinkAccent accent) {
@@ -344,7 +345,7 @@ class FarlinkTokens {
         .dependOnInheritedWidgetOfExactType<FarlinkThemeScope>();
     if (scope != null) return scope.tokens;
     final brightness = ShadTheme.of(context).brightness;
-    return forPalette(brightness, FarlinkAccent.signalOrange);
+    return forPalette(brightness, FarlinkAccent.glacierBlue);
   }
 }
 
@@ -368,7 +369,7 @@ class FarlinkThemeScope extends InheritedWidget {
 
 ShadThemeData buildFarlinkTheme(
   Brightness brightness, {
-  FarlinkAccent accent = FarlinkAccent.signalOrange,
+  FarlinkAccent accent = FarlinkAccent.glacierBlue,
   ShadTextTheme? textTheme,
 }) {
   final isDark = brightness == Brightness.dark;
@@ -427,13 +428,13 @@ ShadThemeData buildFarlinkTheme(
       FadeEffect(
         begin: 0.0,
         end: 1.0,
-        duration: Duration(milliseconds: 110),
+        duration: Duration(milliseconds: 80),
         curve: Curves.easeOutCubic,
       ),
       ScaleEffect(
-        begin: Offset(0.96, 0.96),
+        begin: Offset(0.97, 0.97),
         end: Offset(1.0, 1.0),
-        duration: Duration(milliseconds: 110),
+        duration: Duration(milliseconds: 80),
         curve: Curves.easeOutCubic,
       ),
     ],
@@ -441,13 +442,145 @@ ShadThemeData buildFarlinkTheme(
       FadeEffect(
         begin: 1.0,
         end: 0.0,
-        duration: Duration(milliseconds: 80),
+        duration: Duration(milliseconds: 55),
         curve: Curves.easeInCubic,
       ),
       ScaleEffect(
         begin: Offset(1.0, 1.0),
-        end: Offset(0.97, 0.97),
-        duration: Duration(milliseconds: 80),
+        end: Offset(0.98, 0.98),
+        duration: Duration(milliseconds: 55),
+        curve: Curves.easeInCubic,
+      ),
+    ],
+  );
+
+  final isMobile = Platform.isAndroid || Platform.isIOS;
+  final toastOffset = isMobile ? const Offset(0, 12) : const Offset(0, 18);
+  final toastConstraints = BoxConstraints(
+    maxWidth: isMobile ? 356 : 420,
+    minWidth: isMobile ? 220 : 260,
+  );
+  final primaryToastTheme = ShadToastTheme(
+    alignment: Alignment.topCenter,
+    offset: toastOffset,
+    duration: const Duration(seconds: 3),
+    constraints: toastConstraints,
+    padding: const EdgeInsets.fromLTRB(14, 10, 34, 10),
+    radius: BorderRadius.circular(12),
+    backgroundColor: isDark ? const Color(0xFF1F222A) : const Color(0xFFFFFFFF),
+    border: ShadBorder.all(
+      color: isDark ? const Color(0xFF333845) : const Color(0xFFE2E6EE),
+      width: 1,
+    ),
+    shadows: [
+      BoxShadow(
+        color: Color(isDark ? 0x4D000000 : 0x1F000000),
+        blurRadius: 18,
+        offset: const Offset(0, 8),
+      ),
+    ],
+    titleStyle: TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: scheme.foreground,
+      fontFamily: farlinkDefaultFontFamily(),
+      fontFamilyFallback: farlinkFontFamilyFallback(),
+    ),
+    descriptionStyle: TextStyle(
+      fontSize: 12,
+      color: scheme.mutedForeground,
+      fontFamily: farlinkDefaultFontFamily(),
+      fontFamilyFallback: farlinkFontFamilyFallback(),
+    ),
+    showCloseIconOnlyWhenHovered: false,
+    animateIn: const [
+      FadeEffect(
+        begin: 0.0,
+        end: 1.0,
+        duration: Duration(milliseconds: 120),
+        curve: Curves.easeOutCubic,
+      ),
+      SlideEffect(
+        begin: Offset(0, -0.35),
+        end: Offset.zero,
+        duration: Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+      ),
+    ],
+    animateOut: const [
+      FadeEffect(
+        begin: 1.0,
+        end: 0.0,
+        duration: Duration(milliseconds: 95),
+        curve: Curves.easeInCubic,
+      ),
+      SlideEffect(
+        begin: Offset.zero,
+        end: Offset(0, -0.25),
+        duration: Duration(milliseconds: 95),
+        curve: Curves.easeInCubic,
+      ),
+    ],
+  );
+
+  final destructiveToastTheme = ShadToastTheme(
+    alignment: Alignment.topCenter,
+    offset: toastOffset,
+    duration: const Duration(seconds: 4),
+    constraints: toastConstraints,
+    padding: const EdgeInsets.fromLTRB(14, 10, 34, 10),
+    radius: BorderRadius.circular(12),
+    backgroundColor: isDark ? const Color(0xFF35191C) : const Color(0xFFFEF2F2),
+    border: ShadBorder.all(
+      color: isDark ? const Color(0xFF7F1D1D) : const Color(0xFFFECACA),
+      width: 1,
+    ),
+    shadows: [
+      BoxShadow(
+        color: Color(isDark ? 0x55000000 : 0x22991B1B),
+        blurRadius: 18,
+        offset: const Offset(0, 8),
+      ),
+    ],
+    titleStyle: TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFF991B1B),
+      fontFamily: farlinkDefaultFontFamily(),
+      fontFamilyFallback: farlinkFontFamilyFallback(),
+    ),
+    descriptionStyle: TextStyle(
+      fontSize: 12,
+      color: isDark ? const Color(0xFFFECACA) : const Color(0xFFB91C1C),
+      fontFamily: farlinkDefaultFontFamily(),
+      fontFamilyFallback: farlinkFontFamilyFallback(),
+    ),
+    showCloseIconOnlyWhenHovered: false,
+    animateIn: const [
+      FadeEffect(
+        begin: 0.0,
+        end: 1.0,
+        duration: Duration(milliseconds: 120),
+        curve: Curves.easeOutCubic,
+      ),
+      SlideEffect(
+        begin: Offset(0, -0.35),
+        end: Offset.zero,
+        duration: Duration(milliseconds: 140),
+        curve: Curves.easeOutCubic,
+      ),
+    ],
+    animateOut: const [
+      FadeEffect(
+        begin: 1.0,
+        end: 0.0,
+        duration: Duration(milliseconds: 95),
+        curve: Curves.easeInCubic,
+      ),
+      SlideEffect(
+        begin: Offset.zero,
+        end: Offset(0, -0.25),
+        duration: Duration(milliseconds: 95),
         curve: Curves.easeInCubic,
       ),
     ],
@@ -457,26 +590,63 @@ ShadThemeData buildFarlinkTheme(
     brightness: brightness,
     colorScheme: scheme,
     radius: BorderRadius.circular(8),
-    textTheme: textTheme ?? ShadTextTheme(family: farlinkDefaultFontFamily()),
+    textTheme: textTheme ?? _buildFarlinkTextTheme(),
+    ghostButtonTheme: ShadButtonTheme(
+      backgroundColor: scheme.accent.withValues(alpha: 0),
+      hoverBackgroundColor: scheme.accent,
+    ),
+    outlineButtonTheme: ShadButtonTheme(
+      backgroundColor: scheme.accent.withValues(alpha: 0),
+      hoverBackgroundColor: scheme.accent,
+    ),
     popoverTheme: ShadPopoverTheme(
       padding: EdgeInsets.zero,
       decoration: ShadDecoration.none,
+      reverseDuration: const Duration(milliseconds: 55),
       effects: const [
         FadeEffect(
           begin: 0.0,
           end: 1.0,
-          duration: Duration(milliseconds: 85),
+          duration: Duration(milliseconds: 70),
           curve: Curves.easeOutCubic,
         ),
         ScaleEffect(
-          begin: Offset(0.97, 0.97),
+          begin: Offset(0.98, 0.98),
           end: Offset(1.0, 1.0),
-          duration: Duration(milliseconds: 85),
+          duration: Duration(milliseconds: 70),
           curve: Curves.easeOutCubic,
         ),
       ],
     ),
     primaryDialogTheme: dialogTheme,
     alertDialogTheme: dialogTheme,
+    primaryToastTheme: primaryToastTheme,
+    destructiveToastTheme: destructiveToastTheme,
+  );
+}
+
+ShadTextTheme _buildFarlinkTextTheme() {
+  final family = farlinkDefaultFontFamily();
+  final fallback = farlinkFontFamilyFallback();
+  final base = ShadTextTheme(family: family);
+  TextStyle withFallback(TextStyle style) => style.copyWith(
+    fontFamily: family,
+    fontFamilyFallback: fallback,
+  );
+  return ShadTextTheme.custom(
+    h1Large: withFallback(base.h1Large),
+    h1: withFallback(base.h1),
+    h2: withFallback(base.h2),
+    h3: withFallback(base.h3),
+    h4: withFallback(base.h4),
+    p: withFallback(base.p),
+    blockquote: withFallback(base.blockquote),
+    table: withFallback(base.table),
+    list: withFallback(base.list),
+    lead: withFallback(base.lead),
+    large: withFallback(base.large),
+    small: withFallback(base.small),
+    muted: withFallback(base.muted),
+    family: base.family,
   );
 }

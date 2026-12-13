@@ -150,6 +150,7 @@ const char* SignalStatusName(MiniRtcSignalStatus status) {
 
 const char* TraversalModeName(MiniRtcTraversalMode mode) {
   switch (mode) {
+    case MiniRtcTraversalMode::MiniRtcTraversalLan: return "lan";
     case MiniRtcTraversalMode::MiniRtcTraversalP2P: return "direct";
     case MiniRtcTraversalMode::MiniRtcTraversalRelay: return "relay";
     default: return "unknown";
@@ -2631,7 +2632,8 @@ class FarlinkCoreEngine : public GuiRuntime {
           status == MiniRtcConnectionDisconnected || status == MiniRtcConnectionClosed ||
           status == MiniRtcConnectionIncorrectPassword || status == MiniRtcConnectionNoSuchTransmissionId ||
           status == MiniRtcConnectionRemoteUnavailable || (connected && stats.HasRecentReport() &&
-            (traversal == MiniRtcTraversalP2P || (stats.SrtpActive() && !stats.AudioDataSrtpActive())))) {
+            (traversal == MiniRtcTraversalP2P || traversal == MiniRtcTraversalLan ||
+             (stats.SrtpActive() && !stats.AudioDataSrtpActive())))) {
         media["turn_state"] = "failed";
         media["turn_error"] = connected ? "secure_relay_not_negotiated" : "turn_connection_failed";
       } else {

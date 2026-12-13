@@ -136,7 +136,8 @@ void main() {
 
     fixture.publishHostFileTransfer(true, platform: 'android');
     await tester.pumpAndSettle();
-    expect(switchState().enabled, isFalse);
+    expect(find.text('被远程协助时允许文件互传'), findsNothing);
+    expect(fixture.setHostFileTransferAllowed(true), isFalse);
     fixture.publishHostFileTransfer(false);
     await tester.pumpAndSettle();
     expect(switchState().enabled, isTrue);
@@ -297,7 +298,7 @@ void main() {
   testWidgets('mobile and legacy fallbacks cannot send or open a directory', (
     tester,
   ) async {
-    final fixture = _CoreFixture()..publish(_old, platform: 'android');
+    final fixture = _CoreFixture()..publish(null, platform: 'windows');
     await _mount(tester, fixture);
     for (final (platform, path) in [
       ('android', _old),
@@ -306,15 +307,19 @@ void main() {
     ]) {
       fixture.publish(path, platform: platform);
       await tester.pumpAndSettle();
-      expect(find.text(_unknown), findsOneWidget);
-      expect(
-        tester.widget<ShadButton>(_button(LucideIcons.pencil)).onPressed,
-        isNull,
-      );
-      expect(
-        tester.widget<ShadButton>(_button(LucideIcons.folder)).onPressed,
-        isNull,
-      );
+      if (platform == 'android') {
+        expect(find.text(_unknown), findsNothing);
+      } else {
+        expect(find.text(_unknown), findsOneWidget);
+        expect(
+          tester.widget<ShadButton>(_button(LucideIcons.pencil)).onPressed,
+          isNull,
+        );
+        expect(
+          tester.widget<ShadButton>(_button(LucideIcons.folder)).onPressed,
+          isNull,
+        );
+      }
       expect(
         fixture.saveReceiveDirectory(_draft, expected: _old),
         ReceiveDirectoryResult.unavailable,

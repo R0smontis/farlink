@@ -183,7 +183,36 @@ CGEventRef eventCallback(CGEventTapProxy proxy, CGEventType type,
 PlatformKeyboardCapturer::PlatformKeyboardCapturer()
     : event_tap_(nullptr), run_loop_source_(nullptr), hooked_run_loop_(nullptr) {}
 
-PlatformKeyboardCapturer::~PlatformKeyboardCapturer() { Unhook(); }
+PlatformKeyboardCapturer::~PlatformKeyboardCapturer() {
+  Unhook();
+  ReleaseInjectEventSource();
+}
+
+CGEventSourceRef PlatformKeyboardCapturer::EnsureInjectEventSource() {
+  if (inject_event_source_) return inject_event_source_;
+  inject_event_source_ = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  if (inject_event_source_) {
+    CGEventSourceSetLocalEventsSuppressionInterval(inject_event_source_, 0.0);
+    const CGEventFilterMask permit_all =
+        kCGEventFilterMaskPermitLocalMouseEvents |
+        kCGEventFilterMaskPermitLocalKeyboardEvents |
+        kCGEventFilterMaskPermitSystemDefinedEvents;
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        inject_event_source_, permit_all,
+        kCGEventSuppressionStateSuppressionInterval);
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        inject_event_source_, permit_all,
+        kCGEventSuppressionStateRemoteMouseDrag);
+  }
+  return inject_event_source_;
+}
+
+void PlatformKeyboardCapturer::ReleaseInjectEventSource() {
+  if (inject_event_source_) {
+    CFRelease(inject_event_source_);
+    inject_event_source_ = nullptr;
+  }
+}
 
 bool PlatformKeyboardCapturer::IsHookActive() const {
   return event_tap_ != nullptr && CFMachPortIsValid(event_tap_) &&
@@ -353,7 +382,8 @@ int PlatformKeyboardCapturer::SendKeyboardCommand(int key_code, bool is_down,
 
   if (vkCodeToCGKeyCode.find(key_code) != vkCodeToCGKeyCode.end()) {
     CGKeyCode cg_key_code = vkCodeToCGKeyCode[key_code];
-    CGEventRef event = CGEventCreateKeyboardEvent(NULL, cg_key_code, is_down);
+    CGEventSourceRef source = EnsureInjectEventSource();
+    CGEventRef event = CGEventCreateKeyboardEvent(source, cg_key_code, is_down);
     if (!event) {
       LOG_ERROR("CGEventCreateKeyboardEvent failed");
       return -1;
@@ -374,7 +404,7 @@ int PlatformKeyboardCapturer::SendKeyboardCommand(int key_code, bool is_down,
     // we simulate the FN key release when an F1-F12 key is released.
     if (IsFunctionKey(cg_key_code) && !is_down) {
       CGEventRef fn_release_event =
-          CGEventCreateKeyboardEvent(NULL, fn_key_code_, false);
+          CGEventCreateKeyboardEvent(source, fn_key_code_, false);
       if (!fn_release_event) {
         LOG_ERROR("CGEventCreateKeyboardEvent failed for fn release");
         return -1;
@@ -412,8 +442,9 @@ int PlatformKeyboardCapturer::SendTextCommand(const std::string& text) {
     // dictation results without CGEvent's small inline Unicode buffer limit.
     const CFIndex count = CFStringIsSurrogateHighCharacter(character) &&
                                   index + 1 < length ? 2 : 1;
-    CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
+    CGEventSourceRef source = EnsureInjectEventSource();
+    CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
     if (!down || !up) {
       if (down) CFRelease(down);
       if (up) CFRelease(up);

@@ -423,7 +423,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
           height: double.infinity,
           color: _hovered && widget.enabled
               ? tokens.sidebarHoverBg.withValues(alpha: 0.65)
-              : const Color(0x00000000),
+              : tokens.sidebarHoverBg.withValues(alpha: 0),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [

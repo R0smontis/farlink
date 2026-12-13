@@ -424,7 +424,9 @@ class _DropdownItemState extends State<_DropdownItem> {
           margin: const EdgeInsets.symmetric(horizontal: 4),
           padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(5),
           ),
           child: Row(

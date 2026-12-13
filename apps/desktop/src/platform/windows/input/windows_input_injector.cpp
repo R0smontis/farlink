@@ -19,24 +19,43 @@ struct InputResult {
   bool requires_worker = false;
 };
 
+// Check whether the current thread is already attached to the active Default
+// input desktop. Avoiding SetThreadDesktop on the common path prevents
+// injected overlays/hooks or restricted DESKTOP_JOURNALPLAYBACK ACLs from
+// permanently breaking SendInput with ERROR_BUSY / ERROR_ACCESS_DENIED.
+bool IsCurrentThreadOnActiveDefaultDesktop() {
+  HDESK current = GetThreadDesktop(GetCurrentThreadId());
+  if (!IsDesktopReceivingInput(current)) return false;
+  if (_wcsicmp(GetDesktopNameW(current).c_str(), L"Default") != 0) return false;
+  HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (input == nullptr) return false;
+  const bool active_default =
+      IsDesktopReceivingInput(input) &&
+      _wcsicmp(GetDesktopNameW(input).c_str(), L"Default") == 0;
+  CloseDesktop(input);
+  return active_default;
+}
+
 InputResult InjectOnUserDesktop(INPUT* inputs, UINT count) {
   if (!IsCurrentSessionUnlocked()) {
     return {0, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION};
   }
   ScopedInteractiveDesktop desktop;
-  if (!desktop.Bind(L"")) {
-    const DWORD error = GetLastError();
-    // A library may have created a window/hook on an opted-in thread. This
-    // failure occurs before SendInput, so retrying on the worker is safe.
-    return {0, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE,
-            error == ERROR_BUSY};
-  }
-  if (!desktop.IsReceivingInput()) {
-    return {0, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION};
-  }
-  // Lock screens and UAC still require the session-checked service path.
-  if (_wcsicmp(desktop.name().c_str(), L"Default") != 0) {
-    return {0, ERROR_ACCESS_DENIED};
+  if (!IsCurrentThreadOnActiveDefaultDesktop()) {
+    if (!desktop.Bind(L"")) {
+      const DWORD error = GetLastError();
+      // A library may have created a window/hook on an opted-in thread. This
+      // failure occurs before SendInput, so retrying on the worker is safe.
+      return {0, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE,
+              error == ERROR_BUSY};
+    }
+    if (!desktop.IsReceivingInput()) {
+      return {0, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION};
+    }
+    // Lock screens and UAC still require the session-checked service path.
+    if (_wcsicmp(desktop.name().c_str(), L"Default") != 0) {
+      return {0, ERROR_ACCESS_DENIED};
+    }
   }
   SetLastError(ERROR_SUCCESS);
   const UINT sent = SendInput(count, inputs, sizeof(INPUT));
@@ -50,15 +69,24 @@ class UserDesktopInputWorker {
   UserDesktopInputWorker() : thread_([this] { Run(); }) {}
 
   ~UserDesktopInputWorker() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stopping_ = true;
-    }
-    wake_.notify_one();
-    thread_.join();
+    StopWorker();
   }
 
   InputResult Send(INPUT* inputs, UINT count) {
+    std::lock_guard<std::mutex> call_lock(call_mutex_);
+    InputResult res = DispatchLocked(inputs, count);
+    if (res.requires_worker && res.error == ERROR_BUSY) {
+      // An injected hook or window poisoned this worker thread's desktop
+      // binding. Respawn a clean thread once so input cannot stay permanently
+      // stuck on ERROR_BUSY until process restart.
+      RespawnWorkerLocked();
+      res = DispatchLocked(inputs, count);
+    }
+    return res;
+  }
+
+ private:
+  InputResult DispatchLocked(INPUT* inputs, UINT count) {
     std::packaged_task<InputResult()> task(
         [inputs, count] { return InjectOnUserDesktop(inputs, count); });
     auto result = task.get_future();
@@ -70,7 +98,24 @@ class UserDesktopInputWorker {
     return result.get();
   }
 
- private:
+  void StopWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void RespawnWorkerLocked() {
+    StopWorker();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = false;
+    }
+    thread_ = std::thread([this] { Run(); });
+  }
+
   void Run() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
@@ -84,6 +129,7 @@ class UserDesktopInputWorker {
     }
   }
 
+  std::mutex call_mutex_;
   std::mutex mutex_;
   std::condition_variable wake_;
   std::queue<std::packaged_task<InputResult()>> pending_;

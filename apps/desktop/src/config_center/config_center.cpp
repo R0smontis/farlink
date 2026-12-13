@@ -485,10 +485,10 @@ int ConfigCenter::Load() {
   silent_autostart_ = ini_->GetBoolValue(section_, "silent_autostart", true);
   automatic_update_checks_ = ini_->GetBoolValue(section_, "automatic_update_checks", true);
   const auto* theme = ini_->GetValue(section_, "flutter_theme_mode", "light");
-  const auto* accent = ini_->GetValue(section_, "flutter_accent_color", "signalOrange");
+  const auto* accent = ini_->GetValue(section_, "flutter_accent_color", "glacierBlue");
   frontend_preferences_ = {
       ValidThemeMode(theme) ? theme : "light",
-      ValidAccentColor(accent) ? accent : "signalOrange",
+      ValidAccentColor(accent) ? accent : "glacierBlue",
       ini_->GetBoolValue(section_, "flutter_open_at_login", false),
       ini_->GetBoolValue(section_, "capture_prevent_sleep", true),
       ini_->GetBoolValue(section_, "flutter_drag_drop_prompt", true),

@@ -983,7 +983,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ],
         _Group.connection => [
           section(
-            session.lanAddress.isNotEmpty
+            session.lanAddress.isNotEmpty || session.traversal == 'lan'
                 ? '当前通道：局域网直连（选择后重新连接）'
                 : session.traversal == 'relay'
                 ? '当前通道：中继转发（选择后重新连接）'
@@ -1475,13 +1475,14 @@ class _MenuActionRowState extends State<_MenuActionRow> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final enabled = widget.action != null;
 
+    final hoverBase = isDark ? const Color(0x18FFFFFF) : const Color(0x12000000);
     final Color bgColor;
     if (widget.selected) {
       bgColor = tokens.brandBlue;
     } else if (_hovered && enabled) {
-      bgColor = isDark ? const Color(0x18FFFFFF) : const Color(0x12000000);
+      bgColor = hoverBase;
     } else {
-      bgColor = const Color(0x00000000);
+      bgColor = hoverBase.withValues(alpha: 0);
     }
 
     final Color fgColor;

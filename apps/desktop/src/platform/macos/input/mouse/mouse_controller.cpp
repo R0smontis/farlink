@@ -39,16 +39,49 @@ void SetClickState(CGEventRef event, int click_state) {
 
 PlatformMouseController::PlatformMouseController() {}
 
-PlatformMouseController::~PlatformMouseController() {}
+PlatformMouseController::~PlatformMouseController() {
+  ReleaseEventSource();
+}
+
+CGEventSourceRef PlatformMouseController::EnsureEventSource() {
+  if (event_source_) return event_source_;
+  // A NULL CGEventSourceRef inherits Quartz's default 0.25s local event
+  // suppression interval, which stalls local macOS cursor/HID updates for
+  // 250 ms after every injected mouse event. Configure a dedicated HID event
+  // source with zero suppression interval and permit local events during
+  // suppression/drag states so the host cursor stays smooth.
+  event_source_ = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  if (event_source_) {
+    CGEventSourceSetLocalEventsSuppressionInterval(event_source_, 0.0);
+    const CGEventFilterMask permit_all =
+        kCGEventFilterMaskPermitLocalMouseEvents |
+        kCGEventFilterMaskPermitLocalKeyboardEvents |
+        kCGEventFilterMaskPermitSystemDefinedEvents;
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        event_source_, permit_all, kCGEventSuppressionStateSuppressionInterval);
+    CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        event_source_, permit_all, kCGEventSuppressionStateRemoteMouseDrag);
+  }
+  return event_source_;
+}
+
+void PlatformMouseController::ReleaseEventSource() {
+  if (event_source_) {
+    CFRelease(event_source_);
+    event_source_ = nullptr;
+  }
+}
 
 int PlatformMouseController::Init(std::vector<DisplayInfo> display_info_list) {
   display_info_list_ = display_info_list;
-
+  EnsureEventSource();
   return 0;
 }
 
 int PlatformMouseController::Destroy() {
-  return ReleasePressedButtons() == 7 ? 0 : -1;
+  const int result = ReleasePressedButtons() == 7 ? 0 : -1;
+  ReleaseEventSource();
+  return result;
 }
 
 unsigned PlatformMouseController::ReleasePressedButtons(unsigned mask) {
@@ -63,10 +96,11 @@ unsigned PlatformMouseController::ReleasePressedButtons(unsigned mask) {
                                kCGEventOtherMouseUp};
   const CGMouseButton buttons[] = {kCGMouseButtonLeft, kCGMouseButtonRight,
                                    kCGMouseButtonCenter};
+  CGEventSourceRef source = EnsureEventSource();
   for (unsigned i = 0; i < 3; ++i) {
     const unsigned bit = 1u << i;
     if (!(pressed & bit)) continue;
-    const auto event = CGEventCreateMouseEvent(nullptr, types[i], point, buttons[i]);
+    const auto event = CGEventCreateMouseEvent(source, types[i], point, buttons[i]);
     if (!event) continue;
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, kCrossDeskInjectedEvent);
     CGEventPost(kCGHIDEventTap, event);
@@ -192,7 +226,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         : other_dragging ? RelativeDragState::other
                          : RelativeDragState::none);
     CGEventRef move_event = CGEventCreateMouseEvent(
-        NULL, static_cast<CGEventType>(drag.event_type),
+        EnsureEventSource(), static_cast<CGEventType>(drag.event_type),
         CGPointMake(motion.point_x, motion.point_y),
         static_cast<CGMouseButton>(drag.mouse_button));
     if (!move_event) return -1;
@@ -273,6 +307,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   const int tracked_mouse_pos_x = static_cast<int>(std::lround(effective_pos_x));
   const int tracked_mouse_pos_y = static_cast<int>(std::lround(effective_pos_y));
 
+  CGEventSourceRef source = EnsureEventSource();
   CGEventRef mouse_event = nullptr;
   CGEventType mouse_type;
   CGMouseButton mouse_button;
@@ -283,7 +318,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventLeftMouseDown;
       click_state = BeginClick(left_click_tracker_, tracked_mouse_pos_x,
                                tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonLeft);
       SetClickState(mouse_event, click_state);
       break;
@@ -291,7 +326,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventLeftMouseUp;
       click_state = EndClick(left_click_tracker_, tracked_mouse_pos_x,
                              tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonLeft);
       SetClickState(mouse_event, click_state);
       break;
@@ -299,7 +334,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventRightMouseDown;
       click_state = BeginClick(right_click_tracker_, tracked_mouse_pos_x,
                                tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonRight);
       SetClickState(mouse_event, click_state);
       break;
@@ -307,7 +342,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventRightMouseUp;
       click_state = EndClick(right_click_tracker_, tracked_mouse_pos_x,
                              tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonRight);
       SetClickState(mouse_event, click_state);
       break;
@@ -315,7 +350,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventOtherMouseDown;
       click_state = BeginClick(middle_click_tracker_, tracked_mouse_pos_x,
                                tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonCenter);
       SetClickState(mouse_event, click_state);
       break;
@@ -323,7 +358,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       mouse_type = kCGEventOtherMouseUp;
       click_state = EndClick(middle_click_tracker_, tracked_mouse_pos_x,
                              tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(NULL, mouse_type, mouse_point,
+      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
                                             kCGMouseButtonCenter);
       SetClickState(mouse_event, click_state);
       break;
@@ -345,7 +380,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         // pixels for the coarse consumers, fixed-point and point deltas
         // carrying the fractional fidelity continuous scrolling needs.
         mouse_event = CGEventCreateScrollWheelEvent2(
-            NULL, kCGScrollEventUnitPixel, 2, 0, 0, 0);
+            source, kCGScrollEventUnitPixel, 2, 0, 0, 0);
         if (mouse_event) {
           CGEventSetIntegerValueField(mouse_event,
                                       kCGScrollWheelEventIsContinuous, 1);
@@ -370,17 +405,17 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         }
       } else if (remote_action.m.flag == MouseFlag::wheel_vertical) {
         mouse_event = CGEventCreateScrollWheelEvent(
-            NULL, kCGScrollEventUnitLine, 2, remote_action.m.s, 0);
+            source, kCGScrollEventUnitLine, 2, remote_action.m.s, 0);
       } else {
         mouse_event = CGEventCreateScrollWheelEvent(
-            NULL, kCGScrollEventUnitLine, 2, 0, remote_action.m.s);
+            source, kCGScrollEventUnitLine, 2, 0, remote_action.m.s);
       }
       if (mouse_event && remote_action.m.position != MousePosition::current) {
         CGEventSetLocation(mouse_event, mouse_point);
       }
       break;
     }
-    default:
+    default: {
       if (left_dragging_) {
         mouse_type = kCGEventLeftMouseDragged;
         mouse_button = kCGMouseButtonLeft;
@@ -393,8 +428,23 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       }
 
       mouse_event =
-          CGEventCreateMouseEvent(NULL, mouse_type, mouse_point, mouse_button);
+          CGEventCreateMouseEvent(source, mouse_type, mouse_point, mouse_button);
+      const auto now = std::chrono::steady_clock::now();
+      if (mouse_event && last_abs_valid_ &&
+          now - last_abs_time_ < kRelativeAnchorMaxAge) {
+        CGEventSetIntegerValueField(
+            mouse_event, kCGMouseEventDeltaX,
+            static_cast<int64_t>(std::llround(mouse_pos_x - last_abs_x_)));
+        CGEventSetIntegerValueField(
+            mouse_event, kCGMouseEventDeltaY,
+            static_cast<int64_t>(std::llround(mouse_pos_y - last_abs_y_)));
+      }
+      last_abs_x_ = mouse_pos_x;
+      last_abs_y_ = mouse_pos_y;
+      last_abs_time_ = now;
+      last_abs_valid_ = true;
       break;
+    }
   }
 
   if (mouse_event) {

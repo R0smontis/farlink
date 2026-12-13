@@ -233,15 +233,27 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           ],
         ),
       );
-    return Platform.isMacOS
+    // Keep window drag/double-tap as a background sibling behind interactive
+    // controls so child buttons never wait for kDoubleTapTimeout (300ms) in
+    // Flutter's gesture arena before opening popovers or dialogs.
+    final dragBackdrop = Platform.isMacOS
         ? GestureDetector(
-            behavior: HitTestBehavior.translucent,
+            behavior: HitTestBehavior.opaque,
             onPanStart: (_) =>
                 unawaited(FarlinkNativeBridge.startMainWindowDrag()),
             onDoubleTap: () => unawaited(FarlinkNativeBridge.zoomMainWindow()),
-            child: headerSurface,
           )
-        : DragToMoveArea(child: headerSurface);
+        : const DragToMoveArea(child: SizedBox.expand());
+    return SizedBox(
+      height: 54,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          dragBackdrop,
+          headerSurface,
+        ],
+      ),
+    );
   }
 
   Widget _buildLeftContext(
@@ -395,7 +407,9 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
           width: 36,
           height: 28,
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(14),
           ),
           child: Stack(
@@ -454,7 +468,9 @@ class _IconTapTargetState extends State<_IconTapTarget> {
           width: 26,
           height: 26,
           decoration: BoxDecoration(
-            color: _hovered ? tokens.sidebarHoverBg : const Color(0x00000000),
+            color: _hovered
+                ? tokens.sidebarHoverBg
+                : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(6),
           ),
           child: Icon(widget.icon, size: 15, color: widget.color),
@@ -807,7 +823,9 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
     final accentHover = Platform.isMacOS && _hovered;
     final hoverBg = accentHover
         ? (widget.destructive ? tokens.danger : tokens.brandBlue)
-        : (_hovered ? tokens.sidebarHoverBg : const Color(0x00000000));
+        : (_hovered
+              ? tokens.sidebarHoverBg
+              : tokens.sidebarHoverBg.withValues(alpha: 0));
     final fg = accentHover
         ? (widget.destructive ? const Color(0xFFFFFFFF) : tokens.onBrand)
         : (widget.destructive ? tokens.danger : tokens.textPrimary);

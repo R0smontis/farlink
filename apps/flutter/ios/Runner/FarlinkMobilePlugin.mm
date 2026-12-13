@@ -62,6 +62,44 @@ static OSStatus StorePassword(NSString *account, NSString *password) {
   }
   return status;
 }
+static NSMutableDictionary *AccountSessionQuery(void) {
+  return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"cn.farlink.app.account",
+            (__bridge id)kSecAttrAccount: @"mobile_account_session",
+            (__bridge id)kSecAttrSynchronizable: @NO} mutableCopy];
+}
+static NSString *ReadAccountSession(void) {
+  NSMutableDictionary *query = AccountSessionQuery();
+  query[(__bridge id)kSecReturnData] = @YES;
+  query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+  CFTypeRef result = nullptr;
+  OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+  id value = CFBridgingRelease(result);
+  if (status != errSecSuccess || ![value isKindOfClass:NSData.class]) return nil;
+  NSString *json = [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding];
+  return json.length ? json : nil;
+}
+static BOOL SaveAccountSession(NSString *json) {
+  NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+  if (!data) return NO;
+  NSMutableDictionary *query = AccountSessionQuery();
+  if (!json.length) {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+    return status == errSecSuccess || status == errSecItemNotFound;
+  }
+  NSDictionary *values = @{(__bridge id)kSecValueData: data,
+      (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
+  OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
+  if (status == errSecItemNotFound) {
+    [query addEntriesFromDictionary:values];
+    status = SecItemAdd((__bridge CFDictionaryRef)query, nullptr);
+  }
+  return status == errSecSuccess;
+}
+static BOOL ClearAccountSession(void) {
+  OSStatus status = SecItemDelete((__bridge CFDictionaryRef)AccountSessionQuery());
+  return status == errSecSuccess || status == errSecItemNotFound;
+}
 static FlutterError *Failure(NSString *code, NSString *message) {
   return [FlutterError errorWithCode:code message:message details:nil];
 }
@@ -388,6 +426,15 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
       NSDictionary *proof = [CrossDeskRTCBridge signAccountBindForUsername:username deviceID:deviceID timestamp:timestampValue];
       dispatch_async(dispatch_get_main_queue(), ^{ result(proof); });
     });
+  } else if ([call.method isEqualToString:@"mobileLoadAccountSession"]) {
+    result(ReadAccountSession());
+  } else if ([call.method isEqualToString:@"mobileSaveAccountSession"]) {
+    if (![args[@"json"] isKindOfClass:NSString.class]) {
+      result(Failure(@"invalid_arguments", @"Expected json string")); return;
+    }
+    result(@(SaveAccountSession(args[@"json"])));
+  } else if ([call.method isEqualToString:@"mobileClearAccountSession"]) {
+    result(@(ClearAccountSession()));
   } else if ([call.method isEqualToString:@"mobileConnect"]) {
     [self start];
     NSNumber *attempt = Number(args, @"attempt");
@@ -683,7 +730,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (bridge != _bridge || !_attempt) return;
   _localDecoder = decoder;
   [self emitCodecStats];
-  NSString *traversal = stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
+  NSString *traversal = stats.traversalMode == CrossDeskTraversalModeLan ? @"lan" : stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
   [self emitSession:@{@"traversal": traversal, @"rtt_ms": @(stats.rttMilliseconds),
       @"video_bitrate_bps": @(stats.video.inboundBitrate), @"video_loss": @(stats.video.lossRate),
       @"encrypted": @(stats.srtpActive), @"audio_data_encrypted": @(stats.audioDataSrtpActive),
