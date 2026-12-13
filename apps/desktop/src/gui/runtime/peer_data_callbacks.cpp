@@ -103,7 +103,9 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   if (!session->incoming && size > 8192 && size <= kMaxClipboardBytes &&
       std::string_view(data, size).find(wallpaper_preview::kType) != std::string_view::npos) {
     const auto envelope = nlohmann::json::parse(data, data + size, nullptr, false);
-    if (envelope.is_object() && envelope.contains("type") && envelope["type"] == wallpaper_preview::kType) {
+    const auto type_it = envelope.is_object() ? envelope.find("type") : envelope.end();
+    if (type_it != envelope.end() && type_it->is_string() &&
+        type_it->get_ref<const std::string&>() == wallpaper_preview::kType) {
       if (early_data_.size() < 16 &&
           std::none_of(early_data_.begin(), early_data_.end(), [](const auto& entry) {
             return entry.size() > 8192;

@@ -55,7 +55,7 @@ std::filesystem::path WallpaperPath() {
 std::filesystem::path LocalPicture(std::string value) {
   if (value.size() >= 2 && (value.front() == '\'' || value.front() == '"') &&
       value.front() == value.back()) value = value.substr(1, value.size() - 2);
-  if (value.starts_with("file://")) {
+  if (value.rfind("file://", 0) == 0) {
     value.erase(0, 7);
     std::size_t out = 0;
     for (size_t i = 0; i < value.size(); ++i) {
@@ -101,15 +101,17 @@ std::filesystem::path WallpaperPath() {
       constexpr std::string_view section = "[Containments][";
       bool primary = true, wallpaper = false;
       for (std::string line; std::getline(settings, line);) {
-        if (line.starts_with('[')) {
-          if (line.starts_with(section) && line.find("][", section.size()) == std::string::npos)
+        if (!line.empty() && line.front() == '[') {
+          const bool is_section =
+              line.size() >= section.size() && line.compare(0, section.size(), section.data(), section.size()) == 0;
+          if (is_section && line.find("][", section.size()) == std::string::npos)
             primary = true;
-          wallpaper = line.starts_with(section) &&
+          wallpaper = is_section &&
                       line.find("][Wallpaper][") != std::string::npos &&
                       line.find("][Applets][") == std::string::npos;
-        } else if (line.starts_with("lastScreen=")) {
+        } else if (line.rfind("lastScreen=", 0) == 0) {
           primary = line == "lastScreen=0";
-        } else if (primary && wallpaper && line.starts_with("Image=")) {
+        } else if (primary && wallpaper && line.rfind("Image=", 0) == 0) {
           if (auto path = LocalPicture(line.substr(6)); !path.empty()) return path;
         }
       }

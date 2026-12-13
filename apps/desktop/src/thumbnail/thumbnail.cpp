@@ -205,23 +205,32 @@ std::shared_ptr<const std::string> Parse(std::string_view message, bool* matched
   if (matched) *matched = false;
   if (message.size() > kMaxClipboardBytes || message.find(kType) == std::string_view::npos) return {};
   const auto object = nlohmann::json::parse(message, nullptr, false);
-  if (!object.is_object() || !object.contains("type") || object["type"] != kType) return {};
+  const auto type_it = object.is_object() ? object.find("type") : object.end();
+  if (type_it == object.end() || !type_it->is_string() ||
+      type_it->get_ref<const std::string&>() != kType) return {};
   if (matched) *matched = true;
-  if (!object.contains("mime") || object["mime"] != "image/jpeg" ||
+  const auto mime_it = object.find("mime");
+  if (mime_it == object.end() || !mime_it->is_string() ||
+      mime_it->get_ref<const std::string&>() != "image/jpeg" ||
       !object.contains("width") || !object["width"].is_number_integer() ||
       !object.contains("height") || !object["height"].is_number_integer()) return {};
   const auto data = object.find("data_b64");
   if (data == object.end() || !data->is_string()) return {};
   const auto& encoded = data->get_ref<const std::string&>();
   if (encoded.empty() || encoded.size() > kMaxBase64 || encoded.size() % 4) return {};
-  const size_t padding = encoded.ends_with("==") ? 2 : encoded.ends_with('=') ? 1 : 0;
+  const size_t padding =
+      (encoded.size() >= 2 && encoded[encoded.size() - 2] == '=' && encoded.back() == '=')
+          ? 2
+          : (!encoded.empty() && encoded.back() == '=' ? 1 : 0);
   if (encoded.find('=') < encoded.size() - padding) return {};
   auto jpeg = std::make_shared<std::string>(encoded.size() / 4 * 3, '\0');
   const int count = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(jpeg->data()),
       reinterpret_cast<const unsigned char*>(encoded.data()), static_cast<int>(encoded.size()));
   if (count != static_cast<int>(jpeg->size())) return {};
   jpeg->resize(jpeg->size() - padding);
-  if (jpeg->size() > kMaxBytes || !jpeg->starts_with("\xff\xd8") || !jpeg->ends_with("\xff\xd9"))
+  if (jpeg->size() < 4 || jpeg->size() > kMaxBytes ||
+      jpeg->compare(0, 2, "\xff\xd8", 2) != 0 ||
+      jpeg->compare(jpeg->size() - 2, 2, "\xff\xd9", 2) != 0)
     return {};
   const auto* bytes = reinterpret_cast<const unsigned char*>(jpeg->data());
   int width = 0, height = 0, channels = 0;
