@@ -219,7 +219,7 @@ struct _FarlinkPixelBufferTextureClass {
   FlPixelBufferTextureClass parent_class;
 };
 G_DEFINE_TYPE(FarlinkPixelBufferTexture, farlink_pixel_buffer_texture,
-              FL_TYPE_PIXEL_BUFFER_TEXTURE)
+              fl_pixel_buffer_texture_get_type())
 
 gboolean CopyPixels(FlPixelBufferTexture* texture, const uint8_t** buffer,
                     uint32_t* width, uint32_t* height, GError** error) {

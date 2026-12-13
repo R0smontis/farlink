@@ -22,6 +22,7 @@ void PrintUsage() {
       << "  --service    Run under the Windows Service Control Manager\n"
       << "  --console    Run the service loop in console mode\n"
       << "  --install    Install the service for the current executable\n"
+      << "  --install-autostart Install and configure automatic startup\n"
       << "  --uninstall  Remove the installed service\n"
       << "  --start      Start the installed service\n"
       << "  --stop       Stop the installed service\n"
@@ -47,10 +48,13 @@ int main(int argc, char* argv[]) {
   if (command == "--console") {
     return host.RunInConsole();
   }
-  if (command == "--install") {
+  if (command == "--install" || command == "--install-autostart") {
     std::wstring executable_path = GetExecutablePath();
     bool success = !executable_path.empty() &&
                    crossdesk::InstallCrossDeskService(executable_path);
+    if (success && command == "--install-autostart") {
+      success = crossdesk::SetCrossDeskServiceAutoStart(true);
+    }
     std::cout << (success ? "install ok" : "install failed") << std::endl;
     return success ? 0 : 1;
   }

@@ -121,6 +121,7 @@ void main() {
         final newTouch = TestPointer(42, PointerDeviceKind.touch);
         final mouse = TestPointer(43, PointerDeviceKind.mouse);
         await mobile.send(oldTouch.down(center));
+        await tester.pump(const Duration(milliseconds: 60));
         await mobile.send(oldTouch.move(center + const Offset(3, 0)));
 
         // Complete both controller transitions without drawing an intermediate
@@ -177,6 +178,7 @@ void main() {
     final oldTouch = TestPointer(51, PointerDeviceKind.touch);
     final fresh = TestPointer(52, PointerDeviceKind.touch);
     await mobile.send(oldTouch.down(mobile.center));
+    await tester.pump(const Duration(milliseconds: 60));
 
     await mobile.watchOnly(true);
     await mobile.send(oldTouch.move(mobile.center + const Offset(3, 0)));

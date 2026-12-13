@@ -1587,11 +1587,20 @@ class _MobileZoomPointerViewport extends StatefulWidget {
 
 class _MobileZoomPointerViewportState
     extends State<_MobileZoomPointerViewport> {
+  static const Duration _kTwoFingerGrace = Duration(milliseconds: 50);
+
   int? _primaryPointer;
   int _buttons = 0;
   bool _primaryIsTouch = true;
   bool _useCurrentTransform = false;
   bool _trackpadMoved = false;
+  bool _singleFingerPanning = false;
+  Offset? _singleFingerPanStartPos;
+  Offset _singleFingerPanStartOffset = Offset.zero;
+  Timer? _pendingTouchDownTimer;
+  Offset? _pendingTouchDownNorm;
+  int _pendingTouchDownButtons = 0;
+  bool _hasPendingTouchDown = false;
   Offset? _lastPrimaryPos;
   Offset? _lastValidNorm;
   Duration? _firstTouchDownStamp;
@@ -1607,13 +1616,57 @@ class _MobileZoomPointerViewportState
   Offset _pinchStartPan = Offset.zero;
 
   @override
+  void dispose() {
+    _pendingTouchDownTimer?.cancel();
+    _pendingTouchDownTimer = null;
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant _MobileZoomPointerViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_primaryPointer != null &&
         (widget.viewportSize != oldWidget.viewportSize ||
             widget.fittedSize != oldWidget.fittedSize ||
             widget.insets != oldWidget.insets)) {
+      _flushPendingTouchDown();
       _useCurrentTransform = true;
+    }
+  }
+
+  void _cancelPendingTouchDown() {
+    _pendingTouchDownTimer?.cancel();
+    _pendingTouchDownTimer = null;
+    _hasPendingTouchDown = false;
+    _pendingTouchDownNorm = null;
+    _pendingTouchDownButtons = 0;
+  }
+
+  void _flushPendingTouchDown() {
+    _pendingTouchDownTimer?.cancel();
+    _pendingTouchDownTimer = null;
+    if (!_hasPendingTouchDown) return;
+    final norm = _pendingTouchDownNorm;
+    final buttons = _pendingTouchDownButtons;
+    _hasPendingTouchDown = false;
+    _pendingTouchDownNorm = null;
+    _pendingTouchDownButtons = 0;
+    if (mounted && norm != null && buttons != 0) {
+      _buttonsChanged(buttons, norm);
+    }
+  }
+
+  void _emitTwoFingerScroll(Offset step) {
+    final norm = _lastValidNorm ?? widget.virtualCursorNorm;
+    final ax = step.dx.abs();
+    final ay = step.dy.abs();
+    if (ay >= ax * 1.5) {
+      if (step.dy != 0) _sendNorm(7, norm, step.dy);
+    } else if (ax >= ay * 1.5) {
+      if (step.dx != 0) _sendNorm(8, norm, step.dx);
+    } else {
+      if (step.dy != 0) _sendNorm(7, norm, step.dy);
+      if (step.dx != 0) _sendNorm(8, norm, step.dx);
     }
   }
 
@@ -1731,7 +1784,7 @@ class _MobileZoomPointerViewportState
       final withinTwoFingerWindow =
           !_useCurrentTransform &&
           _firstTouchDownStamp != null &&
-          (event.timeStamp - _firstTouchDownStamp!).inMilliseconds <= 350;
+          (event.timeStamp - _firstTouchDownStamp!).inMilliseconds <= 450;
       if (_touchPoints.isNotEmpty &&
           !_twoFingerActive &&
           !withinTwoFingerWindow) {
@@ -1742,10 +1795,13 @@ class _MobileZoomPointerViewportState
 
       if (_touchPoints.length >= 2) {
         if (!_twoFingerActive) {
+          _cancelPendingTouchDown();
           if (_buttons != 0) {
             _buttonsChanged(0, _lastValidNorm ?? _viewportToNorm(pos));
           }
           _primaryPointer = null;
+          _singleFingerPanning = false;
+          _singleFingerPanStartPos = null;
           _twoFingerActive = true;
           _twoFingerGesture = _MobileTwoFingerGesture.undecided;
           final mid = _midpoint();
@@ -1766,14 +1822,33 @@ class _MobileZoomPointerViewportState
     _primaryIsTouch = event.kind == PointerDeviceKind.touch;
     _lastPrimaryPos = pos;
     _trackpadMoved = false;
+    _singleFingerPanning = false;
+    _singleFingerPanStartPos = pos;
+    _singleFingerPanStartOffset = widget.panOffset;
 
     if (_primaryIsTouch && widget.trackpadMode) {
       return;
     }
+    // When zoomed in (>1x), single-finger drag pans the viewport; a short tap
+    // still sends a remote click on PointerUp without dragging the remote mouse.
+    if (_primaryIsTouch && widget.zoomScale > 1.01) {
+      return;
+    }
+
     final norm = _viewportToNorm(pos);
     final nextButtons = _primaryIsTouch
         ? (event.buttons != 0 ? event.buttons : kPrimaryButton)
         : event.buttons;
+    if (_primaryIsTouch) {
+      // Brief grace window so two-finger scroll/pinch landing skew (~10-45ms)
+      // never jumps the remote cursor or triggers a stray click before finger 2 lands.
+      _cancelPendingTouchDown();
+      _hasPendingTouchDown = true;
+      _pendingTouchDownNorm = norm;
+      _pendingTouchDownButtons = nextButtons;
+      _pendingTouchDownTimer = Timer(_kTwoFingerGrace, _flushPendingTouchDown);
+      return;
+    }
     _buttonsChanged(nextButtons, norm);
   }
 
@@ -1791,23 +1866,23 @@ class _MobileZoomPointerViewportState
         final midStep = mid - prevMid;
         _twoFingerLastMid = mid;
         final curDist = math.max(1.0, _pairDistance());
+        var justLockedScroll = false;
+        final totalMidVec = mid - (_twoFingerStartMid ?? mid);
 
         if (_twoFingerGesture == _MobileTwoFingerGesture.undecided) {
-          final keys = _touchPoints.keys.take(2).toList(growable: false);
-          final v1 = _touchPoints[keys[0]]! - _touchStartPoints[keys[0]]!;
-          final v2 = _touchPoints[keys[1]]! - _touchStartPoints[keys[1]]!;
-          final dot = v1.dx * v2.dx + v1.dy * v2.dy;
           final distDelta = (curDist - _twoFingerStartDist).abs();
           final scaleRatio = curDist / _twoFingerStartDist;
-          final totalMidMove = (mid - (_twoFingerStartMid ?? mid)).distance;
+          final totalMidMove = totalMidVec.distance;
 
-          if ((distDelta >= 16 &&
+          if ((distDelta >= 14 &&
                   (scaleRatio >= 1.10 || scaleRatio <= 0.91) &&
-                  dot <= 25) ||
-              distDelta >= 28) {
+                  distDelta > totalMidMove * 0.85) ||
+              distDelta >= 26) {
             _twoFingerGesture = _MobileTwoFingerGesture.pinchZoom;
-          } else if (totalMidMove >= 10 && dot > 0) {
+          } else if (totalMidMove >= 4.5 &&
+              distDelta < math.max(14.0, totalMidMove * 0.75)) {
             _twoFingerGesture = _MobileTwoFingerGesture.scrollWheel;
+            justLockedScroll = true;
           }
         }
 
@@ -1825,9 +1900,7 @@ class _MobileZoomPointerViewportState
             nextScale <= 1.01 ? Offset.zero : clampedPan,
           );
         } else if (_twoFingerGesture == _MobileTwoFingerGesture.scrollWheel) {
-          final norm = _viewportToNorm(mid);
-          if (midStep.dy != 0) _sendNorm(7, norm, midStep.dy);
-          if (midStep.dx != 0) _sendNorm(8, norm, midStep.dx);
+          _emitTwoFingerScroll(justLockedScroll ? totalMidVec : midStep);
         }
         return;
       }
@@ -1856,6 +1929,31 @@ class _MobileZoomPointerViewportState
         _sendNorm(0, nextCursor);
       }
       return;
+    }
+
+    // Zoomed-in single-finger drag pans the viewport instead of moving remote mouse.
+    if (_primaryIsTouch && widget.zoomScale > 1.01) {
+      final start = _singleFingerPanStartPos ?? pos;
+      final totalDrag = pos - start;
+      if (!_singleFingerPanning && totalDrag.distance >= 6) {
+        _singleFingerPanning = true;
+      }
+      if (_singleFingerPanning) {
+        final clamped = _clampPan(
+          _singleFingerPanStartOffset + totalDrag,
+          widget.zoomScale,
+        );
+        widget.onTransformChanged(widget.zoomScale, clamped);
+      }
+      return;
+    }
+
+    if (_hasPendingTouchDown) {
+      final start = _touchStartPoints[event.pointer] ?? pos;
+      if ((pos - start).distance < 6) {
+        return;
+      }
+      _flushPendingTouchDown();
     }
 
     final norm = _viewportToNorm(pos);
@@ -1897,6 +1995,8 @@ class _MobileZoomPointerViewportState
           _primaryPointer = null;
           _buttons = 0;
           _useCurrentTransform = false;
+          _singleFingerPanning = false;
+          _singleFingerPanStartPos = null;
           _lastPrimaryPos = null;
           _lastValidNorm = null;
         }
@@ -1912,6 +2012,26 @@ class _MobileZoomPointerViewportState
           _sendNorm(1, widget.virtualCursorNorm);
           _sendNorm(2, widget.virtualCursorNorm);
         }
+      } else if (_primaryIsTouch && widget.zoomScale > 1.01) {
+        if (!_singleFingerPanning && event is PointerUpEvent) {
+          final pos = _resolveLocalPosition(event) ?? _singleFingerPanStartPos;
+          if (pos != null) {
+            final norm = _viewportToNorm(pos);
+            _sendNorm(1, norm);
+            _sendNorm(2, norm);
+          }
+        }
+      } else if (_hasPendingTouchDown) {
+        if (event is PointerUpEvent) {
+          final pos = _resolveLocalPosition(event);
+          final norm = pos != null ? _viewportToNorm(pos) : _pendingTouchDownNorm;
+          _flushPendingTouchDown();
+          if (norm != null && _buttons != 0) {
+            _buttonsChanged(0, norm);
+          }
+        } else {
+          _cancelPendingTouchDown();
+        }
       } else if (_buttons != 0) {
         final pos = _resolveLocalPosition(event);
         final norm = pos != null ? _viewportToNorm(pos) : _lastValidNorm;
@@ -1921,11 +2041,15 @@ class _MobileZoomPointerViewportState
           _buttons = 0;
         }
       }
+    } else {
+      _cancelPendingTouchDown();
     }
     _primaryPointer = null;
     _buttons = 0;
     _useCurrentTransform = false;
     _trackpadMoved = false;
+    _singleFingerPanning = false;
+    _singleFingerPanStartPos = null;
     _lastPrimaryPos = null;
     _lastValidNorm = null;
   }
@@ -1962,6 +2086,17 @@ class _MobileZoomPointerViewportState
           if (event.scrollDelta.dx != 0) {
             _sendNorm(8, norm, -event.scrollDelta.dx);
           }
+        }
+      },
+      onPointerPanZoomUpdate: (event) {
+        if (!_pictureRect.contains(event.localPosition)) return;
+        if ((event.scale - 1.0).abs() >= 0.01) return;
+        final norm = _viewportToNorm(event.localPosition);
+        if (event.localPanDelta.dy != 0) {
+          _sendNorm(7, norm, event.localPanDelta.dy);
+        }
+        if (event.localPanDelta.dx != 0) {
+          _sendNorm(8, norm, event.localPanDelta.dx);
         }
       },
       child: Stack(
@@ -2379,6 +2514,18 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           if (event.scrollDelta.dx != 0) {
             _send(8, event.localPosition, -event.scrollDelta.dx);
           }
+        }
+      },
+      onPointerPanZoomUpdate: (event) {
+        // macOS trackpad two-finger scroll arrives as PointerPanZoomUpdateEvent
+        // rather than PointerScrollEvent. localPanDelta matches touch-drag sign
+        // (swiping fingers up = negative dy = scroll content down = negative wheelY).
+        if ((event.scale - 1.0).abs() >= 0.01) return;
+        if (event.localPanDelta.dy != 0) {
+          _send(7, event.localPosition, event.localPanDelta.dy);
+        }
+        if (event.localPanDelta.dx != 0) {
+          _send(8, event.localPosition, event.localPanDelta.dx);
         }
       },
       child: Texture(

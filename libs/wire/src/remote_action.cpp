@@ -287,6 +287,9 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["mouse"]["dx"] = action.m.dx;
         object["mouse"]["dy"] = action.m.dy;
       }
+      if (action.m.position == MousePosition::current) {
+        object["mouse"]["position"] = "current";
+      }
       break;
     case ControlType::text_input:
       if (action.text.empty() || action.text.size() > kMaxTextInputBytes ||
@@ -614,19 +617,26 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         break;
       }
-      case ControlType::mouse:
+      case ControlType::mouse: {
+        const auto& mouse_object = object.at("mouse");
         output.m.position = MousePosition::legacy;
-        output.m.x = object.at("mouse").at("x").get<float>();
-        output.m.y = object.at("mouse").at("y").get<float>();
-        output.m.s = object.at("mouse").at("s").get<int>();
+        const auto pos_it = mouse_object.find("position");
+        if (pos_it != mouse_object.end() && pos_it->is_string() &&
+            pos_it->get_ref<const std::string&>() == "current") {
+          output.m.position = MousePosition::current;
+        }
+        output.m.x = mouse_object.at("x").get<float>();
+        output.m.y = mouse_object.at("y").get<float>();
+        output.m.s = mouse_object.at("s").get<int>();
         output.m.flag = static_cast<MouseFlag>(
-            object.at("mouse").at("flag").get<int>());
-        output.m.dx = object.at("mouse").value("dx", 0.0f);
-        output.m.dy = object.at("mouse").value("dy", 0.0f);
+            mouse_object.at("flag").get<int>());
+        output.m.dx = mouse_object.value("dx", 0.0f);
+        output.m.dy = mouse_object.value("dy", 0.0f);
         if (!std::isfinite(output.m.dx) || !std::isfinite(output.m.dy) ||
             !std::isfinite(output.m.x) || !std::isfinite(output.m.y))
           return false;
         break;
+      }
       case ControlType::text_input:
         output.text = object.at("text").get<std::string>();
         if (output.text.empty() || output.text.size() > kMaxTextInputBytes ||

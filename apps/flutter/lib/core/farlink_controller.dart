@@ -585,6 +585,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         privacyAvailable: args['privacyAvailable'] as bool?,
         privacyActive: args['privacyActive'] as bool?,
         fps: (args['fps'] as num?)?.toInt(),
+        targetFps: (args['targetFps'] as num?)?.toInt(),
+        qualityPreset: (args['qualityPreset'] as num?)?.toInt(),
+        supportsHighFps: args['supportsHighFps'] as bool?,
+        maxFps: (args['maxFps'] as num?)?.toInt(),
+        supportsVideoSettings: args['supportsVideoSettings'] as bool?,
         network: hasNetworkUpdate ? s.network.mergeFromJson(args) : null,
         media: hasMediaUpdate
             ? s.media.copyWith(
@@ -1448,11 +1453,49 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void wakeDevice(String wakeMac) {
-    final rc = _ffi?.wakeDevice(wakeMac) ?? -1;
+    final mac = wakeMac.trim();
+    if (mac.isEmpty) {
+      emitToast('未记录该设备 MAC 地址，无法远程开机', isError: true);
+      return;
+    }
+    if (state.mobileViewer) {
+      unawaited(_mobileWakeDeviceViaRouter(mac));
+      return;
+    }
+    final rc = _ffi?.wakeDevice(mac) ?? -1;
     if (rc == 0) {
-      emitToast('已发送远程开机包', detail: wakeMac);
+      emitToast('已发送远程开机包', detail: mac);
     } else {
       emitToast('远程开机发送失败', isError: true);
+    }
+  }
+
+  Future<void> _mobileWakeDeviceViaRouter(String mac) async {
+    final session = _mobileAccountSession;
+    if (session == null || session.accessToken.isEmpty) {
+      emitToast('请先登录账号并绑定 OpenWrt 路由端后再远程开机', isError: true);
+      return;
+    }
+    final res = await MobileAccountClient.wakeViaRouter(
+      session: session,
+      mac: mac,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted) return;
+    if (res.ok) {
+      final routerId = (res.data?['router_id'] as String? ?? '').trim();
+      emitToast(
+        '已通过路由端发送远程开机包',
+        detail: routerId.isNotEmpty ? '$mac ($routerId)' : mac,
+      );
+    } else {
+      final detail = res.error.isNotEmpty ? res.error : res.errorCode;
+      emitToast(
+        '远程开机发送失败',
+        detail: detail.isNotEmpty ? detail : '未找到在线路由端',
+        isError: true,
+      );
     }
   }
 

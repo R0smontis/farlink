@@ -523,10 +523,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         final String remote, credentialScope;
         final Set<Integer> keys = new HashSet<>();
         final RemoteVideoSettings videoSettings = new RemoteVideoSettings(1);
+        final RemoteVideoSettings.Values initialVideoSettings = videoSettings.selection;
         NativeSession session;
         TextureRegistry.SurfaceProducer producer;
         MethodChannel.Result connectionResult, qualityResult, privacyResult;
-        Runnable qualityTimeout, privacyTimeout;
+        Runnable qualityTimeout, privacyTimeout, initialSettingsTimeout;
+        boolean initialSettingsPending, initialSettingsResolved;
+        int initialSettingsRetries;
         String password;
         JSONArray displays = new JSONArray();
         int selectedDisplay, buttons;
@@ -568,6 +571,82 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         boolean current() { return viewer == this; }
+
+        Map<String, Object> videoSettingsState() {
+            RemoteVideoSettings.Values applied = videoSettings.applied;
+            return mapOf("targetFps", applied.frameRate,
+                    "qualityPreset", RemoteVideoSettings.presetForWireQuality(applied.quality),
+                    "supportsHighFps", videoSettings.supportsHighFps,
+                    "maxFps", videoSettings.maxFps(),
+                    "supportsVideoSettings", videoSettings.supported,
+                    "videoSettingsPending", videoSettings.pending,
+                    "videoSettingsFailed", videoSettings.failed);
+        }
+
+        void publishVideoSettingsState() { event(videoSettingsState()); }
+
+        void cancelInitialSettingsTimeout() {
+            if (initialSettingsTimeout != null) main.removeCallbacks(initialSettingsTimeout);
+            initialSettingsTimeout = null;
+        }
+
+        RemoteVideoSettings.Values initialSettingsTarget() {
+            int fps = initialVideoSettings.frameRate;
+            if (fps > videoSettings.maxFps()) fps = videoSettings.maxFps();
+            return new RemoteVideoSettings.Values(initialVideoSettings.quality, fps,
+                    initialVideoSettings.preference);
+        }
+
+        void sendInitialVideoSettings(RemoteVideoSettings.Values target) {
+            if (!current() || session == null || !videoSettings.supported) {
+                initialSettingsPending = false;
+                initialSettingsResolved = true;
+                return;
+            }
+            long request = videoSettings.begin(target);
+            if (request < 0) {
+                initialSettingsPending = false;
+                initialSettingsResolved = true;
+                return;
+            }
+            initialSettingsPending = true;
+            cancelInitialSettingsTimeout();
+            session.videoSettings(target, request);
+            publishVideoSettingsState();
+            initialSettingsTimeout = () -> {
+                videoSettings.expire(request);
+                if (videoSettings.requestId == request) {
+                    initialSettingsPending = false;
+                    initialSettingsResolved = true;
+                    publishVideoSettingsState();
+                }
+            };
+            main.postDelayed(initialSettingsTimeout, 5000);
+        }
+
+        void reconcileInitialVideoSettings() {
+            if (!videoSettings.supported || initialSettingsResolved || initialSettingsPending) return;
+            RemoteVideoSettings.Values target = initialSettingsTarget();
+            if (videoSettings.applied.frameRate == target.frameRate &&
+                    videoSettings.applied.quality == target.quality &&
+                    videoSettings.applied.preference == target.preference) {
+                initialSettingsResolved = true;
+                return;
+            }
+            initialSettingsRetries = 0;
+            sendInitialVideoSettings(target);
+        }
+
+        void observeHostVideoSettings(JSONObject info) {
+            JSONObject settings = info.optJSONObject("video_settings");
+            int quality = settings == null ? info.optInt("quality", -1) : settings.optInt("quality", -1);
+            int fps = settings == null ? info.optInt("frame_rate", info.optInt("fps", -1))
+                    : settings.optInt("frame_rate", settings.optInt("fps", -1));
+            int preference = settings == null ? info.optInt("preference", videoSettings.applied.preference)
+                    : settings.optInt("preference", videoSettings.applied.preference);
+            if (quality >= 0 && fps > 0)
+                videoSettings.observe(new RemoteVideoSettings.Values(quality, fps, preference));
+        }
 
         void rememberDevice() {
             for (int i = 0; i < recentDevices.size(); ++i) {
@@ -742,7 +821,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     if (!current()) return;
                     ready = true;
                     rememberDevice();
-                    event(mapOf("status", "connected"));
+                    Map<String, Object> connectedEvent = mapOf("status", "connected");
+                    connectedEvent.putAll(videoSettingsState());
+                    event(connectedEvent);
                     if (connectionResult != null) {
                         connectionResult.success(producer.id());
                         connectionResult = null;
@@ -822,17 +903,38 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (ready) { persistDevices(); publishPreviews(); }
                 JSONArray list = info.optJSONArray("displays");
                 if (list != null) displays = list;
-                videoSettings.setSupported(info.optBoolean("supports_video_settings", false));
-                event(mapOf("displayName", info.optString("host_name", ""),
+                videoSettings.setSupported(info.optBoolean("supports_video_settings", false),
+                        info.optBoolean("supports_high_fps", false));
+                observeHostVideoSettings(info);
+                Map<String, Object> hostEvent = mapOf("displayName", info.optString("host_name", ""),
                         "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length()),
                         "remote_version", info.optString("app_version", ""),
-                        "capture_method", info.optString("capture_method", "")));
+                        "capture_method", info.optString("capture_method", ""));
+                hostEvent.putAll(videoSettingsState());
+                event(hostEvent);
+                reconcileInitialVideoSettings();
             }
             if (message.optInt("type", -1) == 12) {
                 JSONObject settings = message.optJSONObject("video_settings");
                 if (settings == null) return;
+                long responseId = settings.optLong("request_id", -1);
+                boolean initialResponse = initialSettingsPending && responseId == videoSettings.requestId;
                 videoSettings.receive(message);
-                if (qualityResult != null && !videoSettings.pending && settings.optLong("request_id", -1) == videoSettings.requestId)
+                if (initialResponse && !videoSettings.pending) {
+                    cancelInitialSettingsTimeout();
+                    initialSettingsPending = false;
+                    RemoteVideoSettings.Values target = initialSettingsTarget();
+                    if (!videoSettings.failed && initialSettingsRetries == 0 &&
+                            videoSettings.applied.frameRate != target.frameRate &&
+                            videoSettings.supportsFrameRate(target.frameRate)) {
+                        initialSettingsRetries++;
+                        sendInitialVideoSettings(target);
+                    } else {
+                        initialSettingsResolved = true;
+                    }
+                }
+                publishVideoSettingsState();
+                if (qualityResult != null && !videoSettings.pending && responseId == videoSettings.requestId)
                     completeQuality(!videoSettings.failed);
             }
         }
@@ -876,17 +978,22 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     double x = decimal(args, "x"), y = decimal(args, "y"), wheel = decimal(args, "wheel");
                     if (x < 0 || x > 1 || y < 0 || y > 1 || Math.abs(wheel) > Integer.MAX_VALUE)
                         throw new IllegalArgumentException("Invalid pointer coordinates");
-                    pointerX = (float)x;
-                    pointerY = (float)y;
                     int amount = 0;
                     if (flag == 7 || flag == 8) {
-                        double scaled = wheel / 40.0;
-                        double total = (flag == 7 ? wheelRemainderY : wheelRemainderX) + scaled;
+                        double scaled = wheel / 14.0;
+                        double prev = flag == 7 ? wheelRemainderY : wheelRemainderX;
+                        if (prev * scaled < 0.0) prev = 0.0;
+                        double total = prev + scaled;
                         amount = (int)total;
                         if (flag == 7) wheelRemainderY = total - amount;
                         else wheelRemainderX = total - amount;
                         if (amount == 0) { result.success(true); return; }
+                        session.pointer(pointerX, pointerY, flag, amount);
+                        result.success(true);
+                        return;
                     }
+                    pointerX = (float)x;
+                    pointerY = (float)y;
                     if (flag >= 1 && flag <= 6) {
                         int bit = 1 << ((flag - 1) / 2);
                         if ((flag & 1) != 0) buttons |= bit;
@@ -920,21 +1027,28 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     return;
                 }
                 case "quality": {
-                    if (args.get("bitrate") != null || args.get("trueColor") != null || qualityResult != null) {
+                    if (args.get("bitrate") != null || args.get("trueColor") != null) {
                         result.success(false);
                         return;
                     }
                     int quality = videoSettings.selection.quality, fps = videoSettings.selection.frameRate;
                     if (args.get("preset") != null) {
                         int preset = integer(args, "preset", 0, 4);
-                        quality = preset <= 2 ? 2 : preset == 3 ? 1 : 0;
+                        quality = RemoteVideoSettings.wireQualityForPreset(preset);
                     }
                     if (args.get("fps") != null) fps = integer(args, "fps", 1, 240);
-                    if ((fps != 30 && fps != 60) || args.get("preset") == null && args.get("fps") == null) {
+                    if (!RemoteVideoSettings.validFrameRate(fps) ||
+                            args.get("preset") == null && args.get("fps") == null ||
+                            !videoSettings.supportsFrameRate(fps)) {
                         result.success(false);
                         return;
                     }
-                    RemoteVideoSettings.Values value = new RemoteVideoSettings.Values(quality, fps, videoSettings.selection.preference);
+                    RemoteVideoSettings.Values value = new RemoteVideoSettings.Values(
+                            quality, fps, videoSettings.selection.preference);
+                    if (qualityResult != null) completeQuality(false);
+                    cancelInitialSettingsTimeout();
+                    initialSettingsPending = false;
+                    initialSettingsResolved = true;
                     long request = videoSettings.begin(value);
                     if (request < 0) { result.success(false); return; }
                     qualityResult = result;
@@ -985,6 +1099,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         void finish(String status, String code, boolean rejected, String reason) {
             if (!current()) return;
             main.removeCallbacks(previewTick);
+            cancelInitialSettingsTimeout();
             finishing = true;
             capturePreview();
             releaseInput();

@@ -325,7 +325,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.enable_srtp = true;
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
   p.video_quality = MiniRtcVideoQualityMedium;
-  p.video_frame_rate = 30;
+  p.video_frame_rate = 60;
   p.video_degradation_preference = MiniRtcVideoDegradationPreference::Balanced;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
@@ -499,6 +499,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong 
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   auto action = MakeHostInformation("CrossDesk Android", {}, true, String(env, app_version), HostPlatform::Android);
   action.i.supports_video_codec_status = true;
+  action.i.supports_high_fps = true;
   if (preferences && env->GetArrayLength(preferences) <= 65536) {
     std::string bytes(env->GetArrayLength(preferences), '\0');
     env->GetByteArrayRegion(preferences, 0, bytes.size(), reinterpret_cast<jbyte*>(bytes.data()));
@@ -512,8 +513,14 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
     JNIEnv*, jclass, jlong handle, jfloat x, jfloat y, jint flag, jint wheel) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller || flag < 0 || flag > 8) return;
   RemoteAction action{}; action.type = mouse;
+  const bool is_wheel = flag == wheel_vertical || flag == wheel_horizontal;
   action.m = {std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f), wheel, static_cast<MouseFlag>(flag)};
-  s->pointer_x = action.m.x; s->pointer_y = action.m.y;
+  if (is_wheel) {
+    // Keep the remote host cursor stationary during two-finger scroll wheel.
+    action.m.position = MousePosition::current;
+  } else {
+    s->pointer_x = action.m.x; s->pointer_y = action.m.y;
+  }
   if (flag >= 1 && flag <= 6) {
     const unsigned bit = 1u << ((flag - 1) / 2);
     if (flag & 1) s->pressed_buttons |= bit; else s->pressed_buttons &= ~bit;

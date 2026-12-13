@@ -19,4 +19,33 @@ public class VideoSettingsTest {
         id=state.begin(second);state.setSupported(false);state.receive(second,id,true);state.expire(id);same(first,state.selection);assertFalse(state.failed);assertFalse(state.pending);
     }
 
+    @Test public void defaultDesiredFpsDiffersFromAppliedAndCanBeRequested(){
+        RemoteVideoSettings state=new RemoteVideoSettings(1);
+        assertEquals(30,state.applied.frameRate);
+        assertEquals(60,state.selection.frameRate);
+        state.setSupported(true,false);
+        long id=state.begin(state.selection);
+        assertTrue(id>=0);
+        assertTrue(state.pending);
+        assertEquals(30,state.applied.frameRate);
+    }
+
+    @Test public void highFrameRateTiersRequirePeerCapability(){
+        RemoteVideoSettings state=new RemoteVideoSettings(1);
+        state.setSupported(true,false);
+        assertTrue(new RemoteVideoSettings.Values(1,90,1).valid());
+        assertFalse(state.supportsFrameRate(90));
+        state.setSupported(true,true);
+        for(int fps:new int[]{30,60,90,120,144}){
+            RemoteVideoSettings.Values value=new RemoteVideoSettings.Values(1,fps,1);
+            assertTrue(value.valid());
+            assertTrue(state.supportsFrameRate(fps));
+            long id=state.begin(value);
+            assertTrue(id>=0);
+            state.receive(value,id,true);
+            assertEquals(fps,state.applied.frameRate);
+        }
+        assertEquals(144,state.maxFps());
+    }
+
 }

@@ -740,12 +740,25 @@ class _MobileRemoteControlOverlayState
                     color: _cardBg,
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Row(
+                  child: Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
                     children: [
-                      for (final fps in const [30, 60])
-                        Expanded(
+                      for (final fps in (session.supportsHighFps ||
+                              session.maxFps > 60
+                          ? const [30, 60, 90, 120, 144]
+                          : const [30, 60])
+                          .where((tier) =>
+                              tier <= 60 || tier <= session.maxFps))
+                        SizedBox(
+                          width: (session.supportsHighFps || session.maxFps > 60)
+                              ? 52
+                              : 108,
                           child: _SegmentPill(
-                            label: '$fps FPS',
+                            label: (session.supportsHighFps ||
+                                    session.maxFps > 60)
+                                ? '$fps'
+                                : '$fps FPS',
                             selected: session.targetFps == fps,
                             accent: accent,
                             onTap: () => ctrl.setSessionQuality(targetFps: fps),

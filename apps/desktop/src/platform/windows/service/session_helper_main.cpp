@@ -99,6 +99,8 @@ struct SecureMouseRequest {
   int y = 0;
   int wheel = 0;
   int flag = 0;
+  int wheel_units = 0;
+  bool has_wheel_units = false;
   std::string interactive_stage;
   std::string interactive_desktop;
 };
@@ -1165,15 +1167,32 @@ bool ParseSecureInputMouseCommand(const std::string& command,
     request_out->wheel =
         std::stoi(command.substr(wheel_begin, separator - wheel_begin));
     const size_t flag_begin = separator + 1;
-    const size_t stage_separator = command.find(':', flag_begin);
+    const size_t tail_separator = command.find(':', flag_begin);
     request_out->flag = std::stoi(
-        stage_separator == std::string::npos
+        tail_separator == std::string::npos
             ? command.substr(flag_begin)
-            : command.substr(flag_begin, stage_separator - flag_begin));
-    if (stage_separator != std::string::npos) {
-      ParseInteractionTail(command.substr(stage_separator + 1),
-                           &request_out->interactive_stage,
-                           &request_out->interactive_desktop);
+            : command.substr(flag_begin, tail_separator - flag_begin));
+    request_out->has_wheel_units = false;
+    if (tail_separator != std::string::npos) {
+      constexpr char kWheelUnitsPrefix[] = "wheel_units=";
+      const std::string tail = command.substr(tail_separator + 1);
+      if (tail.rfind(kWheelUnitsPrefix, 0) == 0) {
+        const size_t stage_separator = tail.find(':');
+        request_out->wheel_units = std::stoi(
+            stage_separator == std::string::npos
+                ? tail.substr(sizeof(kWheelUnitsPrefix) - 1)
+                : tail.substr(sizeof(kWheelUnitsPrefix) - 1,
+                              stage_separator - sizeof(kWheelUnitsPrefix) + 1));
+        request_out->has_wheel_units = true;
+        if (stage_separator != std::string::npos) {
+          ParseInteractionTail(tail.substr(stage_separator + 1),
+                               &request_out->interactive_stage,
+                               &request_out->interactive_desktop);
+        }
+      } else {
+        ParseInteractionTail(tail, &request_out->interactive_stage,
+                             &request_out->interactive_desktop);
+      }
     }
   } catch (...) {
     return false;
@@ -1364,11 +1383,15 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
         break;
       case 7:
         action_input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        action_input.mi.mouseData = request.wheel * 120;
+        action_input.mi.mouseData = static_cast<DWORD>(
+            request.has_wheel_units ? request.wheel_units
+                                    : request.wheel * WHEEL_DELTA);
         break;
       case 8:
         action_input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        action_input.mi.mouseData = request.wheel * 120;
+        action_input.mi.mouseData = static_cast<DWORD>(
+            request.has_wheel_units ? request.wheel_units
+                                    : request.wheel * WHEEL_DELTA);
         break;
       default:
         action_input.mi.dwFlags = 0;

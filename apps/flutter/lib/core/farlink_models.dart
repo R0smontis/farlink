@@ -543,6 +543,9 @@ class RemoteSessionState {
     this.displayCount = 1,
     this.displays = SessionDisplays.unavailable,
     this.targetFps = 60,
+    this.supportsHighFps = false,
+    this.maxFps = 60,
+    this.supportsVideoSettings = true,
     this.privacyActive = false,
     this.privacyAvailable = false,
     this.privacyReport,
@@ -588,6 +591,9 @@ class RemoteSessionState {
   final int displayCount;
   final SessionDisplays displays;
   final int targetFps;
+  final bool supportsHighFps;
+  final int maxFps;
+  final bool supportsVideoSettings;
   final bool privacyActive;
   final bool privacyAvailable;
   final SessionPrivacyReport? privacyReport;
@@ -641,6 +647,9 @@ class RemoteSessionState {
     int? customBitrateMbps,
     int? selectedDisplay,
     int? targetFps,
+    bool? supportsHighFps,
+    int? maxFps,
+    bool? supportsVideoSettings,
     bool? privacyActive,
     bool retirePrivacyReport = false,
     bool retireDisplays = false,
@@ -686,6 +695,9 @@ class RemoteSessionState {
           ? SessionDisplays.unavailable
           : displays,
       targetFps: targetFps ?? this.targetFps,
+      supportsHighFps: supportsHighFps ?? this.supportsHighFps,
+      maxFps: maxFps ?? this.maxFps,
+      supportsVideoSettings: supportsVideoSettings ?? this.supportsVideoSettings,
       privacyActive: privacyActive ?? this.privacyActive,
       privacyAvailable: privacyAvailable ?? this.privacyAvailable,
       // Keep the typed marker, but never reuse its phase after a lifecycle
@@ -745,6 +757,10 @@ class RemoteSessionState {
       displayCount: (j['display_count'] as num?)?.toInt() ?? 1,
       displays: SessionDisplays.parse(j),
       targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
+      supportsHighFps: j['supports_high_fps'] as bool? ?? false,
+      maxFps: (j['max_fps'] as num?)?.toInt() ??
+          ((j['supports_high_fps'] as bool? ?? false) ? 144 : 60),
+      supportsVideoSettings: j['supports_video_settings'] as bool? ?? true,
       privacyActive: j['privacy_active'] as bool? ?? false,
       privacyAvailable: j['privacy_available'] as bool? ?? false,
       privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),

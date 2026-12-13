@@ -146,6 +146,34 @@ CREATE TABLE IF NOT EXISTS account_groups (
 	updated_at INTEGER NOT NULL,
 	UNIQUE (user_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS router_bind_codes (
+	user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	code_hash TEXT NOT NULL UNIQUE,
+	expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS routers (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	identity TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL DEFAULT '',
+	lan_mac TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	last_seen INTEGER NOT NULL,
+	UNIQUE (user_id, identity)
+);
+
+CREATE TABLE IF NOT EXISTS router_lan_hosts (
+	router_id TEXT NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
+	mac TEXT NOT NULL,
+	ip TEXT NOT NULL DEFAULT '',
+	hostname TEXT NOT NULL DEFAULT '',
+	last_seen INTEGER NOT NULL,
+	PRIMARY KEY (router_id, mac)
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)

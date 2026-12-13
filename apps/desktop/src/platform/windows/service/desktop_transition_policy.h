@@ -7,8 +7,16 @@
 #ifndef _DESKTOP_TRANSITION_POLICY_H_
 #define _DESKTOP_TRANSITION_POLICY_H_
 
+#include <Windows.h>
+
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
+
+#include "rd_log.h"
 
 namespace crossdesk {
 
@@ -19,16 +27,96 @@ inline bool PreferUserDesktopInput(bool user_desktop_active,
   return user_desktop_active && !consent_ui_visible;
 }
 
+inline std::optional<DWORD> ProcessIntegrityLevel(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return std::nullopt;
+  DWORD size = 0;
+  GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+  if (size == 0) {
+    CloseHandle(token);
+    return std::nullopt;
+  }
+  std::vector<uint8_t> buffer(size);
+  const bool queried = GetTokenInformation(
+      token, TokenIntegrityLevel, buffer.data(), size, &size) != FALSE;
+  CloseHandle(token);
+  if (!queried) return std::nullopt;
+  const auto* label =
+      reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
+  if (!IsValidSid(label->Label.Sid)) return std::nullopt;
+  const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+  if (count == 0) return std::nullopt;
+  return *GetSidSubAuthority(label->Label.Sid, count - 1);
+}
+
+inline bool ForegroundWindowNeedsElevatedInput() {
+  struct Cache {
+    std::mutex mutex;
+    HWND window = nullptr;
+    bool needs_elevated_input = false;
+  };
+  static Cache cache;
+  const HWND foreground = GetForegroundWindow();
+  if (!foreground) return false;
+  std::lock_guard lock(cache.mutex);
+  if (cache.window == foreground) return cache.needs_elevated_input;
+
+  cache.window = foreground;
+  cache.needs_elevated_input = false;
+  DWORD foreground_pid = 0;
+  GetWindowThreadProcessId(foreground, &foreground_pid);
+  if (foreground_pid == 0 || foreground_pid == GetCurrentProcessId())
+    return false;
+
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               foreground_pid);
+  if (!process) {
+    cache.needs_elevated_input = GetLastError() == ERROR_ACCESS_DENIED;
+    return cache.needs_elevated_input;
+  }
+  const auto foreground_integrity = ProcessIntegrityLevel(process);
+  CloseHandle(process);
+  static const auto host_integrity = ProcessIntegrityLevel(GetCurrentProcess());
+  cache.needs_elevated_input =
+      foreground_integrity && host_integrity &&
+      *foreground_integrity > *host_integrity;
+  return cache.needs_elevated_input;
+}
+
+inline void WarnUipiServiceUnavailable() {
+  static std::atomic<ULONGLONG> last_warning_tick{0};
+  const ULONGLONG now = GetTickCount64();
+  ULONGLONG previous = last_warning_tick.load(std::memory_order_relaxed);
+  if (previous != 0 && now - previous < 2000) return;
+  if (!last_warning_tick.compare_exchange_strong(
+          previous, now, std::memory_order_relaxed))
+    return;
+  LOG_WARN("UIPI blocked: foreground window is elevated and Farlink service "
+           "is unavailable");
+}
+
+inline bool PreferUserDesktopInput(bool user_desktop_active,
+                                   bool consent_ui_visible,
+                                   bool service_available,
+                                   bool process_elevated,
+                                   bool foreground_elevated) {
+  if (!PreferUserDesktopInput(user_desktop_active, consent_ui_visible))
+    return false;
+  if (foreground_elevated && service_available) return false;
+  return process_elevated || !service_available;
+}
+
 inline bool PreferUserDesktopInput(bool user_desktop_active,
                                    bool consent_ui_visible,
                                    bool service_available,
                                    bool process_elevated) {
-  // An elevated application still lives on Default. SendInput only reports
-  // insertion into the input stream, not delivery to that application's UI.
-  // Use the authorized service proactively for an unelevated host, including
-  // clicks on an elevated window that has not become the foreground window.
-  return PreferUserDesktopInput(user_desktop_active, consent_ui_visible) &&
-         (process_elevated || !service_available);
+  const bool foreground_elevated =
+      user_desktop_active && !consent_ui_visible &&
+      ForegroundWindowNeedsElevatedInput();
+  if (foreground_elevated && !service_available) WarnUipiServiceUnavailable();
+  return PreferUserDesktopInput(user_desktop_active, consent_ui_visible,
+                                service_available, process_elevated,
+                                foreground_elevated);
 }
 
 inline bool IsDesktopInputSetupPending(const std::string& error) {

@@ -137,6 +137,7 @@ void main() {
         final start = mobile.picture();
         final touch = TestPointer(40, PointerDeviceKind.touch);
         await mobile.send(touch.down(_point(start, .25, .4)));
+        await tester.pump(const Duration(milliseconds: 60));
         mobile.expectInput(0, 1, .25, .4);
 
         // Hold through a valid metrics/layout change. Flutter still routes this
@@ -190,6 +191,7 @@ void main() {
         final beforeShift = mobile.picture();
         final captured = TestPointer(42, PointerDeviceKind.touch);
         await mobile.send(captured.down(_point(beforeShift, .45, .4)));
+        await tester.pump(const Duration(milliseconds: 60));
         mobile.expectInput(6, 1, .45, .4);
         await mobile.resize(
           const Size(820, 480),

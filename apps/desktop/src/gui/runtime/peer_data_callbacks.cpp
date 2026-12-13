@@ -1134,7 +1134,8 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
 
           response = devices_.SendServiceMouseCommand(
               service_x, service_y, remote_action.m.s,
-              static_cast<int>(remote_action.m.flag));
+              static_cast<int>(remote_action.m.flag), remote_action.m.dx,
+              remote_action.m.dy);
           auto json = nlohmann::json::parse(response, nullptr, false);
           const bool sent = json.is_object() && json.value("ok", false);
           static thread_local bool logged_service_input = false;

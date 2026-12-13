@@ -89,7 +89,9 @@ class CrossDeskServiceHost {
                                              uint32_t scan_code = 0,
                                              bool extended = false);
   std::string SendSecureDesktopMouseInput(DWORD client_session_id,
-                                          int x, int y, int wheel, int flag);
+                                          int x, int y, int wheel, int flag,
+                                          int wheel_units,
+                                          bool has_wheel_units);
   std::string SendSecureDesktopTextInput(DWORD client_session_id,
                                          const std::string& text);
 
@@ -214,6 +216,9 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
 std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
                                                  int flag,
                                                  DWORD timeout_ms = 1000);
+std::string SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
+    int x, int y, int wheel, int flag, int wheel_units,
+    DWORD timeout_ms = 1000);
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
                                                 DWORD timeout_ms = 1000);
 

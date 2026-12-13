@@ -65,6 +65,8 @@ struct SecureDesktopMouseRequest {
   int y = 0;
   int wheel = 0;
   int flag = 0;
+  int wheel_units = 0;
+  bool has_wheel_units = false;
 };
 
 struct ScopedEnvironmentBlock {
@@ -304,6 +306,13 @@ std::string BuildSecureDesktopMouseIpcCommand(int x, int y, int wheel,
          << ":" << flag;
   return stream.str();
 }
+std::string BuildSecureDesktopMouseIpcCommandWithWheelUnits(int x, int y,
+                                                             int wheel,
+                                                             int flag,
+                                                             int wheel_units) {
+  return BuildSecureDesktopMouseIpcCommand(x, y, wheel, flag) +
+         ":wheel_units=" + std::to_string(wheel_units);
+}
 
 std::string BuildSecureInputHelperKeyboardCommand(
     int key_code, bool is_down, uint32_t scan_code, bool extended,
@@ -322,12 +331,13 @@ std::string BuildSecureInputHelperKeyboardCommand(
 }
 
 std::string BuildSecureInputHelperMouseCommand(
-    int x, int y, int wheel, int flag,
-    const std::string& interactive_stage,
+    int x, int y, int wheel, int flag, int wheel_units,
+    bool has_wheel_units, const std::string& interactive_stage,
     const std::string& interactive_desktop) {
   std::ostringstream stream;
   stream << kCrossDeskSecureInputMouseCommandPrefix << x << ":" << y << ":"
          << wheel << ":" << flag;
+  if (has_wheel_units) stream << ":wheel_units=" << wheel_units;
   if (!interactive_stage.empty()) {
     stream << ":" << interactive_stage;
     if (!interactive_desktop.empty()) {
@@ -453,7 +463,21 @@ bool ParseSecureDesktopMouseIpcCommand(const std::string& command,
   try {
     request_out->wheel =
         std::stoi(command.substr(wheel_begin, separator - wheel_begin));
-    request_out->flag = std::stoi(command.substr(separator + 1));
+    const size_t flag_begin = separator + 1;
+    const size_t extension_separator = command.find(':', flag_begin);
+    request_out->flag = std::stoi(
+        extension_separator == std::string::npos
+            ? command.substr(flag_begin)
+            : command.substr(flag_begin, extension_separator - flag_begin));
+    request_out->has_wheel_units = false;
+    if (extension_separator != std::string::npos) {
+      constexpr char kWheelUnitsPrefix[] = "wheel_units=";
+      const std::string extension = command.substr(extension_separator + 1);
+      if (extension.rfind(kWheelUnitsPrefix, 0) != 0) return false;
+      request_out->wheel_units =
+          std::stoi(extension.substr(sizeof(kWheelUnitsPrefix) - 1));
+      request_out->has_wheel_units = true;
+    }
   } catch (...) {
     return false;
   }
@@ -2292,9 +2316,10 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
   }
   SecureDesktopMouseRequest mouse_request;
   if (ParseSecureDesktopMouseIpcCommand(normalized, &mouse_request)) {
-    return SendSecureDesktopMouseInput(client_session_id, mouse_request.x,
-                                        mouse_request.y, mouse_request.wheel,
-                                        mouse_request.flag);
+    return SendSecureDesktopMouseInput(
+        client_session_id, mouse_request.x, mouse_request.y,
+        mouse_request.wheel, mouse_request.flag, mouse_request.wheel_units,
+        mouse_request.has_wheel_units);
   }
   return BuildErrorJson("unknown_command");
 }
@@ -2633,15 +2658,17 @@ std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
-    DWORD client_session_id, int x, int y, int wheel, int flag) {
+    DWORD client_session_id, int x, int y, int wheel, int flag,
+    int wheel_units, bool has_wheel_units) {
   SecureInputTarget target;
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
   std::string response = QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
-      BuildSecureInputHelperMouseCommand(x, y, wheel, flag, target.stage,
-                                         target.desktop),
+      BuildSecureInputHelperMouseCommand(
+          x, y, wheel, flag, wheel_units, has_wheel_units, target.stage,
+          target.desktop),
       1000);
   const auto json = Json::parse(response, nullptr, false);
   if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
@@ -3085,6 +3112,13 @@ std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
                                                  int flag, DWORD timeout_ms) {
   return QueryDesktopInput(
       BuildSecureDesktopMouseIpcCommand(x, y, wheel, flag), timeout_ms);
+}
+
+std::string SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
+    int x, int y, int wheel, int flag, int wheel_units, DWORD timeout_ms) {
+  return QueryDesktopInput(BuildSecureDesktopMouseIpcCommandWithWheelUnits(
+                               x, y, wheel, flag, wheel_units),
+                           timeout_ms);
 }
 
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,

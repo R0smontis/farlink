@@ -36,6 +36,10 @@ func NewServer(cfg config.Config, st *store.Store, hub *signal.Hub) *Server {
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/router/ws" {
+			s.hub.ServeRouterWS(w, r)
+			return
+		}
 		if isWebSocketUpgrade(r) {
 			s.hub.ServeWS(w, r)
 			return
@@ -71,6 +75,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/totp/confirm", s.handleTOTPConfirm)
 	s.mux.HandleFunc("POST /api/v1/auth/totp/disable", s.handleTOTPDisable)
 
+	// OpenWrt router bindings and remote Wake-on-LAN
+	s.mux.HandleFunc("GET /api/v1/routers", s.handleListRouters)
+	s.mux.HandleFunc("POST /api/v1/routers", s.handleRegisterRouter)
+	s.mux.HandleFunc("POST /api/v1/routers/bind-code", s.handleRouterBindCode)
+	s.mux.HandleFunc("POST /api/v1/routers/bind", s.handleRedeemRouterCode)
+	s.mux.HandleFunc("POST /api/v1/routers/wake", s.handleWakeRouter)
+	s.mux.HandleFunc("POST /api/v1/routers/{router_id}/wake", s.handleWakeRouter)
+	s.mux.HandleFunc("DELETE /api/v1/routers/{router_id}", s.handleDeleteRouter)
+
 	// Cloud device sync & Auto-Mesh trust
 	s.mux.HandleFunc("GET /api/v1/devices", s.handleListDevices)
 	s.mux.HandleFunc("GET /api/v1/devices/trust-mesh", s.handleTrustMesh)
@@ -91,7 +104,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_version":    config.ServerVersion,
-		"capabilities":      []string{"presence_v2", "account_sync_v1", "auto_mesh_v1"},
+		"capabilities":      []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1"},
 		"presence_version":  2,
 		"account_api":       true,
 		"registration_mode": s.cfg.RegistrationMode,

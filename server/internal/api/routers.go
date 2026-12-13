@@ -1,0 +1,154 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/R0smontis/farlink/server/internal/signal"
+	"github.com/R0smontis/farlink/server/internal/store"
+)
+
+func (s *Server) handleRouterBindCode(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	code, expires, err := s.store.CreateRouterBindCode(user.ID, time.Now())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to issue pairing code")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"code": code, "expires_at": expires})
+}
+
+func (s *Server) handleRedeemRouterCode(w http.ResponseWriter, r *http.Request) {
+	if allowed, _ := s.limiter.Check("router|"+clientIP(r), time.Now()); !allowed {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many pairing attempts")
+		return
+	}
+	s.registerRouter(w, r, 0)
+}
+
+func (s *Server) handleRegisterRouter(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	s.registerRouter(w, r, user.ID)
+}
+
+func (s *Server) registerRouter(w http.ResponseWriter, r *http.Request, userID int64) {
+	var req struct {
+		Code     string `json:"code"`
+		Identity string `json:"identity"`
+		Name     string `json:"name"`
+		LANMAC   string `json:"lan_mac"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid request body")
+		return
+	}
+	id, token, err := s.store.RegisterRouter(userID, req.Code, req.Identity, req.Name, req.LANMAC, time.Now())
+	if errors.Is(err, store.ErrNotFound) {
+		s.limiter.RecordFailure("router|"+clientIP(r), time.Now())
+		writeError(w, http.StatusUnauthorized, "invalid_code", "Invalid or expired pairing code")
+		return
+	}
+	if errors.Is(err, store.ErrInvalidRouter) {
+		writeError(w, http.StatusBadRequest, "invalid_router", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to register router")
+		return
+	}
+	s.hub.DisconnectRevokedRouter(id)
+	scheme := "ws"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "wss"
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"router_id": id,
+		"token":     token,
+		"ws_url":    scheme + "://" + r.Host + "/router/ws",
+	})
+}
+
+func (s *Server) handleListRouters(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	routers, err := s.store.ListRouters(user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to list routers")
+		return
+	}
+	for i := range routers {
+		routers[i].Online = s.hub.IsRouterOnline(routers[i].ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routers": routers})
+}
+
+func (s *Server) handleDeleteRouter(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	routerID := r.PathValue("router_id")
+	if err := s.store.DeleteRouter(user.ID, routerID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "Router not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to unbind router")
+		return
+	}
+	s.hub.DisconnectRevokedRouter(routerID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "router_id": routerID})
+}
+
+func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		MAC string `json:"mac"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid request body")
+		return
+	}
+	mac := store.RouterMAC(req.MAC)
+	if mac == "" {
+		writeError(w, http.StatusBadRequest, "invalid_mac", "An individual Ethernet MAC address is required")
+		return
+	}
+	id := r.PathValue("router_id")
+	candidates, err := s.store.WakeCandidates(user.ID, id, mac)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query routers")
+		return
+	}
+	if id != "" && len(candidates) == 0 {
+		writeError(w, http.StatusNotFound, "not_found", "Router not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	result, err := s.hub.WakeRouters(ctx, candidates, mac)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, result)
+	case errors.Is(err, signal.ErrRouterOffline):
+		writeError(w, http.StatusServiceUnavailable, "router_offline", "No bound router is online")
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "wake_timeout", "Router did not acknowledge the wake request")
+	default:
+		writeError(w, http.StatusBadGateway, "wake_failed", "Router failed to send the Wake-on-LAN packet")
+	}
+}

@@ -3,9 +3,11 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "interactive_desktop.h"
 #include "rd_log.h"
@@ -17,7 +19,48 @@ struct InputResult {
   UINT sent;
   DWORD error;
   bool requires_worker = false;
+  UINT requested = 0;
+  bool send_input_attempted = false;
 };
+
+std::optional<DWORD> ProcessIntegrityLevel(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return std::nullopt;
+
+  DWORD size = 0;
+  GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+  if (size == 0) {
+    CloseHandle(token);
+    return std::nullopt;
+  }
+  std::vector<unsigned char> buffer(size);
+  const bool queried = GetTokenInformation(
+      token, TokenIntegrityLevel, buffer.data(), size, &size) != FALSE;
+  CloseHandle(token);
+  if (!queried) return std::nullopt;
+
+  const auto* label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(
+      buffer.data());
+  if (!IsValidSid(label->Label.Sid)) return std::nullopt;
+  const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+  if (count == 0) return std::nullopt;
+  return *GetSidSubAuthority(label->Label.Sid, count - 1);
+}
+
+std::optional<DWORD> ForegroundProcessIntegrity(DWORD* process_id) {
+  *process_id = 0;
+  const HWND foreground = GetForegroundWindow();
+  if (!foreground) return std::nullopt;
+  GetWindowThreadProcessId(foreground, process_id);
+  if (*process_id == 0) return std::nullopt;
+
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               *process_id);
+  if (!process) return std::nullopt;
+  const auto integrity = ProcessIntegrityLevel(process);
+  CloseHandle(process);
+  return integrity;
+}
 
 // Check whether the current thread is already attached to the active Default
 // input desktop. Avoiding SetThreadDesktop on the common path prevents
@@ -59,9 +102,10 @@ InputResult InjectOnUserDesktop(INPUT* inputs, UINT count) {
   }
   SetLastError(ERROR_SUCCESS);
   const UINT sent = SendInput(count, inputs, sizeof(INPUT));
-  if (sent == count) return {sent, ERROR_SUCCESS};
+  if (sent == count) return {sent, ERROR_SUCCESS, false, count, true};
   const DWORD error = GetLastError();
-  return {sent, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE};
+  return {sent, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE, false,
+          count, true};
 }
 
 class UserDesktopInputWorker {
@@ -167,8 +211,27 @@ UINT SendInputOnUserDesktop(INPUT* inputs, UINT count) {
     if (last_log_tick == 0 || now - last_log_tick >= 2000) {
       DWORD session_id = 0xFFFFFFFF;
       ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
-      LOG_WARN("User desktop input unavailable: session_id={}, error={}",
-               session_id, error);
+      if (result.send_input_attempted) {
+        DWORD foreground_pid = 0;
+        const auto host_integrity = ProcessIntegrityLevel(GetCurrentProcess());
+        const auto foreground_integrity =
+            ForegroundProcessIntegrity(&foreground_pid);
+        const bool higher_integrity_target =
+            host_integrity && foreground_integrity &&
+            *foreground_integrity > *host_integrity;
+        LOG_WARN(
+            "SendInput insertion incomplete: sent={}, requested={}, "
+            "error={}, session_id={}, foreground_pid={}, host_integrity={}, "
+            "foreground_integrity={}, higher_integrity_target={}, "
+            "uipi_likely={}",
+            result.sent, result.requested, error, session_id, foreground_pid,
+            host_integrity.value_or(0xFFFFFFFF),
+            foreground_integrity.value_or(0xFFFFFFFF), higher_integrity_target,
+            higher_integrity_target && result.sent == 0);
+      } else {
+        LOG_WARN("User desktop input unavailable before SendInput: "
+                 "session_id={}, error={}", session_id, error);
+      }
       last_log_tick = now;
     }
   }

@@ -27,6 +27,7 @@
 #include "features/input/captured_keyboard_queue.h"
 #include "features/input/captured_mouse_queue.h"
 #include "features/input/remote_mouse_buttons.h"
+#include "features/input/trackpad_scroll_policy.h"
 #include "screen_sharing_power.h"
 #include "speaker_capture_controller.h"
 
@@ -90,7 +91,8 @@ public:
 #ifdef _WIN32
   bool OwnsNativeCursor() const;
   void SetNativeCursorPolicy(bool default_enabled, bool current_enabled);
-  std::string SendServiceMouseCommand(int x, int y, int wheel, int flag);
+  std::string SendServiceMouseCommand(int x, int y, int wheel, int flag,
+                                      float dx = 0.0f, float dy = 0.0f);
 #endif
   // Requests are asynchronous; Stop drains/revokes audio delivery before
   // returning so the connection peer can be destroyed safely.
@@ -228,6 +230,7 @@ private:
 #endif
 #ifdef _WIN32
   std::mutex service_mouse_mutex_;
+  WindowsPixelWheelAccumulator service_wheel_accumulator_;
   unsigned service_mouse_buttons_ = 0;
   int service_mouse_x_ = 0, service_mouse_y_ = 0;
 #endif

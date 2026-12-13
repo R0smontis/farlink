@@ -553,10 +553,20 @@ unsigned SessionDeviceManager::ReleaseMouseButtonMask(unsigned mask) {
 
 #ifdef _WIN32
 std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
-                                                         int wheel, int flag) {
+                                                         int wheel, int flag,
+                                                         float dx, float dy) {
   std::lock_guard lock(service_mouse_mutex_);
   service_mouse_x_ = x;
   service_mouse_y_ = y;
+  if ((flag == 7 || flag == 8) && (dx != 0.0f || dy != 0.0f)) {
+    const bool vertical = flag == 7;
+    const int wheel_units = service_wheel_accumulator_.Accumulate(
+        vertical, vertical ? dy : dx);
+    if (wheel_units == 0)
+      return R"({"ok":true,"injected":"wheel_accumulated"})";
+    return SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
+        x, y, wheel, flag, wheel_units, 1000);
+  }
   const unsigned bit = flag >= 1 && flag <= 6 ? 1u << ((flag - 1) / 2) : 0;
   const unsigned previous_buttons = service_mouse_buttons_;
   // A timeout can follow successful injection. Keep downs for disconnect

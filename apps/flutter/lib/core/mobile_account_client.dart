@@ -435,4 +435,29 @@ class MobileAccountClient {
       tlsError: res.tlsError,
     );
   }
+
+  static Future<MobileAccountResult<Map<String, dynamic>>> wakeViaRouter({
+    required MobileAccountSession session,
+    required String mac,
+    String trustedPem = '',
+    String trustedFingerprint = '',
+  }) async {
+    final res = await _request(
+      host: session.host,
+      port: session.port,
+      method: 'POST',
+      path: '/api/v1/routers/wake',
+      bearerToken: session.accessToken,
+      body: {'mac': mac.trim()},
+      trustedPem: trustedPem,
+      trustedFingerprint: trustedFingerprint,
+      timeout: const Duration(seconds: 12),
+    );
+    return MobileAccountResult(
+      data: res.data,
+      error: res.error,
+      errorCode: res.errorCode,
+      tlsError: res.tlsError,
+    );
+  }
 }

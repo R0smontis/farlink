@@ -114,6 +114,9 @@ type Hub struct {
 	sessions map[string]*activeSession
 	// routeGenerations keyed by hostID + "|" + guestID
 	routeGen map[string]string
+
+	routerMu sync.RWMutex
+	routers  map[string]*routerClient
 }
 
 func NewHub(cfg config.Config, st *store.Store) *Hub {
@@ -133,6 +136,7 @@ func NewHub(cfg config.Config, st *store.Store) *Hub {
 		subscribers:  make(map[string]map[*Client]struct{}),
 		sessions:     make(map[string]*activeSession),
 		routeGen:     make(map[string]string),
+		routers:      make(map[string]*routerClient),
 	}
 }
 

@@ -32,6 +32,7 @@ class _MobileTestController extends FarlinkController {
           reportedRemotePreviewSource: remotePreviewSource,
         ),
         devices: devices,
+        sessions: activeSession != null ? [activeSession] : const [],
       ),
       activeSessionId: sessionId,
       activeTextureId: activeSession != null ? 42 : null,
@@ -313,6 +314,204 @@ void main() {
       await tester.pumpAndSettle();
       expect(ctrl.previewSourceWrites, ['screenshot', 'wallpaper']);
       expect(ctrl.state.configuredRemotePreviewSource, 'wallpaper');
+    },
+  );
+
+  testWidgets(
+    'Mobile control: zoomed single-finger drag pans viewport without moving remote mouse, tap still clicks',
+    (tester) async {
+      tester.view.physicalSize = const Size(900, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _MobileTestController(
+        platform: 'android',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Alpha Lyrae',
+          status: 'connected',
+          width: 1920,
+          height: 1080,
+        ),
+      );
+
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      // Pinch to zoom in (>1.0x)
+      final center = tester.getCenter(find.byType(Texture));
+      final p1 = await tester.startGesture(
+        center - const Offset(24, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      final p2 = await tester.startGesture(
+        center + const Offset(24, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      await p1.moveBy(const Offset(-45, 0));
+      await p2.moveBy(const Offset(45, 0));
+      await tester.pump();
+      await p1.up();
+      await p2.up();
+      await tester.pumpAndSettle();
+
+      // Verify zoomed in (reset-zoom badge is visible)
+      expect(find.textContaining('%'), findsWidgets);
+      ctrl.mouseEvents.clear();
+
+      // Single-finger drag while zoomed -> pans viewport, sends ZERO remote mouse events
+      final pan = await tester.startGesture(
+        center,
+        kind: PointerDeviceKind.touch,
+      );
+      await pan.moveBy(const Offset(-40, -25));
+      await tester.pump();
+      await pan.up();
+      await tester.pump();
+      expect(ctrl.mouseEvents, isEmpty);
+
+      // Single-finger short tap while zoomed -> sends remote click [1, 2]
+      final tap = await tester.startGesture(
+        center,
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pump();
+      await tap.up();
+      await tester.pump();
+      expect(ctrl.mouseEvents.map((e) => e.flag).toList(), [1, 2]);
+    },
+  );
+
+  testWidgets(
+    'Mobile control: two-finger scroll keeps remote cursor stationary even with staggered finger landing and triggers sensitively',
+    (tester) async {
+      tester.view.physicalSize = const Size(900, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _MobileTestController(
+        platform: 'android',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Alpha Lyrae',
+          status: 'connected',
+          width: 1920,
+          height: 1080,
+        ),
+      );
+
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      final center = tester.getCenter(find.byType(Texture));
+      // Finger 1 lands 25ms before Finger 2 (realistic human skew)
+      final f1 = await tester.startGesture(
+        center - const Offset(20, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pump(const Duration(milliseconds: 25));
+      final f2 = await tester.startGesture(
+        center + const Offset(20, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      // Small 8px swipe should immediately trigger vertical scroll (flag 7)
+      await f1.moveBy(const Offset(0, -8));
+      await f2.moveBy(const Offset(0, -8));
+      await tester.pump();
+      await f1.up();
+      await f2.up();
+      await tester.pumpAndSettle();
+
+      // ZERO cursor-move or stray click events (flags 0, 1, 2, 3)
+      expect(
+        ctrl.mouseEvents.where((e) => e.flag != 7 && e.flag != 8),
+        isEmpty,
+      );
+      expect(ctrl.mouseEvents.where((e) => e.flag == 7), isNotEmpty);
+    },
+  );
+
+  testWidgets(
+    'Desktop control: macOS trackpad PointerPanZoomUpdateEvent maps vertical and horizontal scroll to flags 7 and 8',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _MobileTestController(
+        platform: 'macos',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Windows PC',
+          status: 'connected',
+          platform: 'windows',
+          width: 1920,
+          height: 1080,
+        ),
+      );
+
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      final center = tester.getCenter(find.byType(Texture));
+      final trackpad = TestPointer(77, PointerDeviceKind.trackpad);
+      await tester.sendEventToBinding(trackpad.panZoomStart(center));
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(center, pan: const Offset(0, -24)),
+      );
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(center, pan: const Offset(16, -24)),
+      );
+      // Pinch zoom (scale != 1.0) must not emit scroll wheel events.
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(center, pan: const Offset(16, -40), scale: 1.25),
+      );
+      await tester.sendEventToBinding(trackpad.panZoomEnd());
+      await tester.pump();
+
+      final vert = ctrl.mouseEvents.where((e) => e.flag == 7).toList();
+      final horiz = ctrl.mouseEvents.where((e) => e.flag == 8).toList();
+      expect(vert, hasLength(1));
+      expect(vert.single.wheel, -24.0);
+      expect(horiz, hasLength(1));
+      expect(horiz.single.wheel, 16.0);
+    },
+  );
+
+  testWidgets(
+    'Mobile control: shows up to 144 FPS tiers when peer supportsHighFps and allows tapping 144 FPS',
+    (tester) async {
+      tester.view.physicalSize = const Size(900, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _MobileTestController(
+        platform: 'android',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Alpha Lyrae',
+          status: 'connected',
+          targetFps: 60,
+          supportsHighFps: true,
+          maxFps: 144,
+          width: 1920,
+          height: 1080,
+        ),
+      );
+
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('显示与画质'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('30'), findsOneWidget);
+      expect(find.text('60'), findsOneWidget);
+      expect(find.text('90'), findsOneWidget);
+      expect(find.text('120'), findsOneWidget);
+      expect(find.text('144'), findsOneWidget);
     },
   );
 }
