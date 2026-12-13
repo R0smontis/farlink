@@ -103,7 +103,8 @@ function setup_platform_settings()
             add_defines("CROSSDESK_HAS_WAYLAND_CAPTURER=0")
         end
 
-        add_cxflags("-Wno-unused-variable")
+        -- The object and static targets linked into libfarlink_core.so need PIC too.
+        add_cxflags("-fPIC", "-Wno-unused-variable")
     elseif is_os("macosx") then
         add_cxflags("-Wno-unused-variable")
         add_frameworks("Cocoa", "CoreGraphics", "ColorSync", "Metal", "QuartzCore", "IOKit",

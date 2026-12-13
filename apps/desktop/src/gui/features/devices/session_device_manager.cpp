@@ -92,19 +92,29 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
             return std::unique_ptr<SpeakerCapturer>(
                 SpeakerCapturerFactory().Create());
           },
-          [this](unsigned char *data, size_t size, const char *) {
+          [this, send_failed = false](unsigned char *data, size_t size,
+                                      const char *) mutable {
             if (owner_.SuppressSystemAudioForVoice()) return;
             MiniRtcAudioFrame frame{};
             frame.data = reinterpret_cast<const char *>(data);
             frame.size = size;
-            for (const auto& id : owner_.ConnectedControllers())
-              owner_.WithController(
+            bool failed = false;
+            for (const auto& id : owner_.ConnectedControllers()) {
+              const int result = owner_.WithController(
                   id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
                     frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
                     return PeerSendAudioFrameToPeer(peer, &frame,
-                                                owner_.audio_label_.c_str(),
-                                                wire.data(), wire.size());
+                                                    owner_.audio_label_.c_str(),
+                                                    wire.data(), wire.size());
                   });
+              if (result < 0) {
+                if (!send_failed && !failed)
+                  LOG_WARN("System audio send rejected: stream={}, bytes={}, result={}",
+                           owner_.audio_label_, size, result);
+                failed = true;
+              }
+            }
+            send_failed = failed;
           }) {}
 
 SessionDeviceManager::~SessionDeviceManager() {

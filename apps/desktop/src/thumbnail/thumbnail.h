@@ -65,7 +65,8 @@ class Thumbnail {
                       const std::string& host_name, const std::string& password,
                       HostPlatform platform = HostPlatform::Unknown,
                       const LanTarget* lan = nullptr,
-                      std::string_view wake_mac_address = {});
+                      std::string_view wake_mac_address = {},
+                      const std::string* wallpaper_jpeg = nullptr);
   // Forget only the saved credential while preserving device metadata and recency.
   int ForgetPassword(const std::string& remote_id);
 
@@ -114,6 +115,8 @@ class Thumbnail {
   int LoadThumbnailLocked(
       std::vector<std::pair<std::string, RecentConnection>>& connections);
   bool WriteRecord(const RecentConnection& connection);
+  int SaveEncodedPreview(const std::string& remote_id, const std::string& bytes,
+                         bool jpeg);
   bool ReadRecord(const std::filesystem::path& path,
                   RecentConnection* connection) const;
 

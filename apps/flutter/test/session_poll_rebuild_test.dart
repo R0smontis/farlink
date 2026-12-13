@@ -86,7 +86,11 @@ void main() {
         );
         controller.sample(session: session);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('session-network-toggle')), findsOneWidget);
+        if (!mobile) {
+          expect(find.byKey(const ValueKey('session-network-toggle')), findsOneWidget);
+        } else {
+          expect(find.text('操作'), findsOneWidget);
+        }
         final connected = session.copyWith(
           status: 'connected',
           traversal: 'direct',
@@ -111,45 +115,69 @@ void main() {
           await tester.pump();
         }
         final hiddenBuilds = (rootBuilds, sessionBuilds, panelBuilds);
-        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
-        await tester.pumpAndSettle();
-        expect(find.byType(SessionNetworkPanel), findsOneWidget);
-        final toggleRect = tester.getRect(
-          find.byKey(const ValueKey('session-network-toggle')),
-        );
-        final panelRect = tester.getRect(
-          find.byKey(const ValueKey('session-network-popover-card')),
-        );
-        expect(panelRect.top, greaterThanOrEqualTo(toggleRect.bottom - 2));
-        expect(find.text('12.5 ms'), findsWidgets);
-        rootBuilds = sessionBuilds = panelBuilds = 0;
-        for (var i = 13; i <= 24; i++) {
-          controller.sample(session: reading(i));
-          await tester.pump();
-        }
-        expect(find.text('24.5 ms'), findsWidgets);
-        final visibleBuilds = (rootBuilds, sessionBuilds, panelBuilds);
-        for (var i = 0; i < 12; i++) {
-          controller.sample(
-            session: reading(24),
-          ); // Identical values in new objects.
-          await tester.pump();
-        }
-        final duplicatePanelBuilds = panelBuilds - visibleBuilds.$3;
+        if (mobile) {
+          await tester.tap(find.text('操作'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('网络状态'));
+          await tester.pumpAndSettle();
+          expect(find.text('12.5 ms'), findsWidgets);
+          rootBuilds = sessionBuilds = panelBuilds = 0;
+          for (var i = 13; i <= 24; i++) {
+            controller.sample(session: reading(i));
+            await tester.pump();
+          }
+          expect(find.text('24.5 ms'), findsWidgets);
+          expect((rootBuilds, sessionBuilds), (0, 0));
+          controller.sample(session: reading(24).copyWith(traversal: 'relay'));
+          await tester.pumpAndSettle();
+          expect(find.text('安全中转连接'), findsWidgets);
+          await tester.tapAt(const Offset(10, 10));
+          await tester.pumpAndSettle();
+        } else {
+          await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+          await tester.pumpAndSettle();
+          expect(find.byType(SessionNetworkPanel), findsOneWidget);
+          final toggleRect = tester.getRect(
+            find.byKey(const ValueKey('session-network-toggle')),
+          );
+          final panelRect = tester.getRect(
+            find.byKey(const ValueKey('session-network-popover-card')),
+          );
+          expect(panelRect.top, greaterThanOrEqualTo(toggleRect.bottom - 2));
+          expect(find.text('12.5 ms'), findsWidgets);
+          rootBuilds = sessionBuilds = panelBuilds = 0;
+          for (var i = 13; i <= 24; i++) {
+            controller.sample(session: reading(i));
+            await tester.pump();
+          }
+          expect(find.text('24.5 ms'), findsWidgets);
+          final visibleBuilds = (rootBuilds, sessionBuilds, panelBuilds);
+          for (var i = 0; i < 12; i++) {
+            controller.sample(
+              session: reading(24),
+            ); // Identical values in new objects.
+            await tester.pump();
+          }
+          final duplicatePanelBuilds = panelBuilds - visibleBuilds.$3;
 
-        controller.sample(session: reading(24).copyWith(traversal: 'relay'));
-        await tester.pumpAndSettle();
-        expect(find.text('安全中转连接'), findsWidgets);
-        Brightness brightness() => ShadTheme.of(
-          tester.element(find.byType(SessionNetworkPanel)),
-        ).brightness;
-        expect(brightness(), Brightness.light);
-        controller.cycleThemeMode();
-        await tester.pumpAndSettle();
-        expect(brightness(), Brightness.dark);
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pumpAndSettle();
-        expect(find.byType(SessionNetworkPanel), findsNothing);
+          controller.sample(session: reading(24).copyWith(traversal: 'relay'));
+          await tester.pumpAndSettle();
+          expect(find.text('安全中转连接'), findsWidgets);
+          Brightness brightness() => ShadTheme.of(
+            tester.element(find.byType(SessionNetworkPanel)),
+          ).brightness;
+          expect(brightness(), Brightness.light);
+          controller.cycleThemeMode();
+          await tester.pumpAndSettle();
+          expect(brightness(), Brightness.dark);
+          await tester.tapAt(const Offset(10, 10));
+          await tester.pumpAndSettle();
+          expect(find.byType(SessionNetworkPanel), findsNothing);
+          expect(
+            (visibleBuilds, duplicatePanelBuilds),
+            ((0, 0, 12), 0),
+          );
+        }
 
         // Verify dark floating HUD overlay also isolates rebuilds.
         controller.toggleStatsOverlay();
@@ -176,10 +204,7 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpAndSettle();
 
-        expect(
-          (idleRootBuilds, hiddenBuilds, visibleBuilds, duplicatePanelBuilds),
-          (0, (0, 0, 0), (0, 0, 12), 0),
-        );
+        expect((idleRootBuilds, hiddenBuilds), (0, (0, 0, 0)));
       },
     );
   }

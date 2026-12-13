@@ -1,0 +1,1388 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
+
+import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
+import '../../core/session_media.dart';
+import '../../core/session_safety_capabilities.dart';
+import '../../theme/farlink_theme.dart';
+
+enum _MobilePanelPage { root, display, network, more }
+
+/// Mobile (Android/iOS) landscape remote control overlay modeled after UU Remote:
+/// - Compact vertical translucent dark toolbar docked to the right edge
+/// - Slide-over dark translucent control drawer beside the toolbar
+/// - Optional bottom quick-key / modifier strip for keyboard input
+/// - Compact left-side live network HUD when enabled
+class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
+  const MobileRemoteControlOverlay({
+    super.key,
+    required this.duration,
+    required this.zoomScale,
+    required this.touchTrackpadMode,
+    required this.onToggleTouchTrackpadMode,
+    required this.onResetZoom,
+    required this.onOpenTextInput,
+    required this.onDisconnect,
+  });
+
+  final ValueListenable<Duration> duration;
+  final double zoomScale;
+  final bool touchTrackpadMode;
+  final ValueChanged<bool> onToggleTouchTrackpadMode;
+  final VoidCallback onResetZoom;
+  final VoidCallback onOpenTextInput;
+  final VoidCallback onDisconnect;
+
+  @override
+  ConsumerState<MobileRemoteControlOverlay> createState() =>
+      _MobileRemoteControlOverlayState();
+}
+
+class _MobileRemoteControlOverlayState
+    extends ConsumerState<MobileRemoteControlOverlay> {
+  bool _toolbarCollapsed = false;
+  bool _drawerOpen = false;
+  bool _keyboardBarOpen = false;
+  _MobilePanelPage _page = _MobilePanelPage.root;
+  final Set<int> _stickyModifiers = <int>{};
+
+  static const _barBg = Color(0xCC12151C);
+  static const _drawerBg = Color(0xE6181C24);
+  static const _cardBg = Color(0xFF252A35);
+  static const _dividerColor = Color(0x26FFFFFF);
+  static const _textPrimary = Color(0xFFF3F4F6);
+  static const _textSecondary = Color(0xFFB4BAC6);
+
+  @override
+  void dispose() {
+    _releaseStickyModifiers();
+    super.dispose();
+  }
+
+  void _releaseStickyModifiers() {
+    if (_stickyModifiers.isEmpty) return;
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    for (final code in _stickyModifiers.toList()) {
+      ctrl.sendKey(keyCode: code, isDown: false);
+    }
+    _stickyModifiers.clear();
+  }
+
+  void _toggleModifier(FarlinkController ctrl, int code) {
+    setState(() {
+      if (_stickyModifiers.remove(code)) {
+        ctrl.sendKey(keyCode: code, isDown: false);
+      } else {
+        _stickyModifiers.add(code);
+        ctrl.sendKey(keyCode: code, isDown: true);
+      }
+    });
+  }
+
+  void _tapKey(FarlinkController ctrl, int code) {
+    ctrl.sendKey(keyCode: code, isDown: true);
+    ctrl.sendKey(keyCode: code, isDown: false);
+    if (_stickyModifiers.isNotEmpty) {
+      setState(_releaseStickyModifiers);
+    }
+  }
+
+  void _sendChord(FarlinkController ctrl, List<int> keys) {
+    for (final code in keys) {
+      ctrl.sendKey(keyCode: code, isDown: true);
+    }
+    for (final code in keys.reversed) {
+      ctrl.sendKey(keyCode: code, isDown: false);
+    }
+  }
+
+  bool _isMacRemote(RemoteSessionState session) =>
+      session.platform.toLowerCase().contains('mac');
+
+  void _showDesktop(FarlinkController ctrl, RemoteSessionState session) {
+    if (_isMacRemote(session)) {
+      // macOS: Fn+F11 / F11 shows desktop; Command+F3 on older layouts.
+      _sendChord(ctrl, const [91, 114]); // Meta + F3
+    } else {
+      _sendChord(ctrl, const [91, 68]); // Win + D
+    }
+  }
+
+  void _showAllWindows(FarlinkController ctrl, RemoteSessionState session) {
+    if (_isMacRemote(session)) {
+      _sendChord(ctrl, const [17, 38]); // Ctrl + Up (Mission Control)
+    } else {
+      _sendChord(ctrl, const [91, 9]); // Win + Tab
+    }
+  }
+
+  String _formatClock(Duration d) {
+    final s = d.inSeconds;
+    return [
+      s ~/ 3600,
+      s ~/ 60 % 60,
+      s % 60,
+    ].map((n) => n.toString().padLeft(2, '0')).join(':');
+  }
+
+  String _formatBitrate(int? bps) {
+    if (bps == null || bps <= 0) return '—';
+    if (bps >= 1000000) {
+      return '${(bps / 1000000).toStringAsFixed(1)} Mbps';
+    }
+    return '${(bps / 1000).toStringAsFixed(0)} Kbps';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final needsLiveMetrics =
+        _drawerOpen ||
+        ref.watch(farlinkControllerProvider.select((v) => v.showStatsOverlay));
+    if (needsLiveMetrics) {
+      ref.watch(farlinkControllerProvider);
+    } else {
+      ref.watch(
+        farlinkControllerProvider.select(
+          (v) => (
+            activeSessionId: v.activeSessionId,
+            showStatsOverlay: v.showStatsOverlay,
+            status: v.activeSession?.status,
+            watchOnly: v.activeSession?.watchOnly,
+            viewOnlyLocked: v.activeSession?.viewOnlyLocked,
+            audioMuted: v.activeSession?.audioMuted,
+            platform: v.activeSession?.platform,
+            traversal: v.activeSession?.traversal,
+          ),
+        ),
+      );
+    }
+    final state = ref.read(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final session = state.activeSession;
+    if (session == null) return const SizedBox.shrink();
+    final tokens = FarlinkTokens.of(context);
+    final accent = tokens.brandBlue;
+    final safePadding = MediaQuery.paddingOf(context);
+    final rightInset = safePadding.right;
+    final leftInset = safePadding.left;
+
+    final routeText = sessionRouteLabel(
+      traversal: session.traversal,
+      lan: session.lanAddress.isNotEmpty,
+      encrypted: session.media.audioDataEncrypted ?? session.network.encrypted,
+    );
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Tap outside drawer to dismiss it cleanly.
+        if (_drawerOpen)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () => setState(() {
+                _drawerOpen = false;
+                _page = _MobilePanelPage.root;
+              }),
+              child: const SizedBox.expand(),
+            ),
+          ),
+
+        // Left-side compact translucent network HUD (matches UU Remote left HUD).
+        if (state.showStatsOverlay)
+          Positioned(
+            left: leftInset + 8,
+            top: 10,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('session-network-hud'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0x9E0D1017),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0x26FFFFFF), width: 0.6),
+                ),
+                child: ValueListenableBuilder<Duration>(
+                  valueListenable: widget.duration,
+                  builder: (_, d, __) {
+                    final net = session.network;
+                    final rtt = net.rttMs == null
+                        ? '—'
+                        : (net.rttMs! == net.rttMs!.roundToDouble()
+                              ? '${net.rttMs!.toStringAsFixed(0)} ms'
+                              : '${net.rttMs!.toStringAsFixed(1)} ms');
+                    final loss = net.videoLoss == null
+                        ? '0.0%'
+                        : '${(net.videoLoss! * 100).toStringAsFixed(1)}%';
+                    final res = session.width > 0 && session.height > 0
+                        ? '${session.width}×${session.height}'
+                        : '—';
+                    return DefaultTextStyle(
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        height: 1.35,
+                        color: Color(0xFFE5E7EB),
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(_formatClock(d)),
+                          Text(routeText),
+                          Text('${session.fps} fps'),
+                          Text(_formatBitrate(net.videoBitrateBps)),
+                          Text(rtt),
+                          Text('$loss loss'),
+                          Text(res),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+
+        // Zoom indicator pill when zoomed > 100%.
+        if (widget.zoomScale > 1.02)
+          Positioned(
+            top: 10,
+            left: 0,
+            right: _toolbarCollapsed ? 28 : 68,
+            child: Center(
+              child: GestureDetector(
+                onTap: widget.onResetZoom,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xB814171F),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: _dividerColor),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${(widget.zoomScale * 100).round()}%',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: _textPrimary,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      const Text(
+                        '点击复位',
+                        style: TextStyle(fontSize: 11, color: _textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Bottom quick-key & modifier strip when keyboard bar is open.
+        if (_keyboardBarOpen)
+          Positioned(
+            left: leftInset + 10,
+            right: rightInset + (_toolbarCollapsed ? 32 : 66),
+            bottom: 8,
+            child: _buildKeyboardStrip(ctrl, session, accent),
+          ),
+
+        // Right-side slide-over translucent control panel.
+        if (_drawerOpen)
+          Positioned(
+            top: 8,
+            bottom: 8,
+            right: rightInset + (_toolbarCollapsed ? 28 : 62),
+            width: 288,
+            child: Container(
+              decoration: BoxDecoration(
+                color: _drawerBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _dividerColor),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: _buildDrawerContent(
+                state,
+                ctrl,
+                session,
+                accent,
+                routeText,
+              ),
+            ),
+          ),
+
+        // Right-side docked vertical translucent toolbar (or collapsed handle).
+        Positioned(
+          top: 0,
+          bottom: 0,
+          right: rightInset,
+          child: Center(
+            child: _toolbarCollapsed
+                ? GestureDetector(
+                    onTap: () => setState(() => _toolbarCollapsed = false),
+                    child: Container(
+                      width: 24,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: _barBg,
+                        borderRadius: const BorderRadius.horizontal(
+                          left: Radius.circular(12),
+                        ),
+                        border: Border.all(color: _dividerColor),
+                      ),
+                      child: const Icon(
+                        LucideIcons.chevronLeft,
+                        size: 16,
+                        color: _textPrimary,
+                      ),
+                    ),
+                  )
+                : Container(
+                    width: 56,
+                    margin: const EdgeInsets.symmetric(vertical: 8),
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 8,
+                      horizontal: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _barBg,
+                      borderRadius: const BorderRadius.horizontal(
+                        left: Radius.circular(14),
+                      ),
+                      border: Border.all(color: _dividerColor),
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GestureDetector(
+                            onTap: () => setState(() {
+                              _toolbarCollapsed = true;
+                              _drawerOpen = false;
+                            }),
+                            behavior: HitTestBehavior.opaque,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 4),
+                              child: Icon(
+                                LucideIcons.chevronRight,
+                                size: 15,
+                                color: _textSecondary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          _ToolbarItem(
+                            icon: LucideIcons.slidersHorizontal,
+                            label: '操作',
+                            active: _drawerOpen,
+                            accent: accent,
+                            onTap: () => setState(() {
+                              _drawerOpen = !_drawerOpen;
+                              if (_drawerOpen) _page = _MobilePanelPage.root;
+                            }),
+                          ),
+                          const SizedBox(height: 10),
+                          _ToolbarItem(
+                            icon: LucideIcons.keyboard,
+                            label: '键盘',
+                            active: _keyboardBarOpen,
+                            accent: accent,
+                            onTap: () {
+                              if (session.watchOnly || session.viewOnlyLocked) {
+                                ctrl.emitToast('观看模式下无法输入键盘');
+                                return;
+                              }
+                              setState(
+                                () => _keyboardBarOpen = !_keyboardBarOpen,
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 10),
+                          _ToolbarItem(
+                            icon: LucideIcons.monitor,
+                            label: '显示桌面',
+                            active: false,
+                            accent: accent,
+                            onTap: () => _showDesktop(ctrl, session),
+                          ),
+                          const SizedBox(height: 10),
+                          if (widget.zoomScale > 1.02)
+                            _ToolbarItem(
+                              icon: LucideIcons.minimize2,
+                              label: '重置缩放',
+                              active: true,
+                              accent: accent,
+                              onTap: widget.onResetZoom,
+                            )
+                          else
+                            _ToolbarItem(
+                              icon: LucideIcons.layoutGrid,
+                              label: '所有窗口',
+                              active: false,
+                              accent: accent,
+                              onTap: () => _showAllWindows(ctrl, session),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDrawerContent(
+    FarlinkAppState state,
+    FarlinkController ctrl,
+    RemoteSessionState session,
+    Color accent,
+    String routeText,
+  ) {
+    return switch (_page) {
+      _MobilePanelPage.root => _buildRootDrawer(
+        state,
+        ctrl,
+        session,
+        accent,
+        routeText,
+      ),
+      _MobilePanelPage.display => _buildDisplaySubPage(ctrl, session, accent),
+      _MobilePanelPage.network => _buildNetworkSubPage(
+        state,
+        ctrl,
+        session,
+        accent,
+        routeText,
+      ),
+      _MobilePanelPage.more => _buildMoreSubPage(ctrl, session),
+    };
+  }
+
+  Widget _buildRootDrawer(
+    FarlinkAppState state,
+    FarlinkController ctrl,
+    RemoteSessionState session,
+    Color accent,
+    String routeText,
+  ) {
+    final audioOn = !session.audioMuted;
+    final canPrivacy = session.canRequestPrivacy(
+      coreLoaded: state.snapshot.coreLoaded,
+    );
+    final rttLabel = session.network.rttMs == null
+        ? routeText
+        : '${session.network.rttMs!.round()} ms';
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  session.displayName,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: _textPrimary,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: _cardBg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  routeText,
+                  style: const TextStyle(fontSize: 10.5, color: _textSecondary),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // Top 4 quick action tiles (matches UU Remote)
+          Row(
+            children: [
+              Expanded(
+                child: _QuickActionTile(
+                  icon: LucideIcons.logOut,
+                  label: '退出远控',
+                  active: false,
+                  accent: accent,
+                  onTap: () {
+                    setState(() => _drawerOpen = false);
+                    widget.onDisconnect();
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _QuickActionTile(
+                  icon: canPrivacy ? LucideIcons.eyeOff : LucideIcons.clipboard,
+                  label: canPrivacy ? '隐私屏' : '剪贴板',
+                  active: canPrivacy && session.privacyActive,
+                  accent: accent,
+                  onTap: () {
+                    if (canPrivacy) {
+                      ctrl.setPrivacyScreen(!session.privacyActive);
+                    } else {
+                      unawaited(_sendLocalClipboard(ctrl));
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _QuickActionTile(
+                  icon: audioOn ? LucideIcons.volume2 : LucideIcons.volumeX,
+                  label: '声音',
+                  active: audioOn,
+                  accent: accent,
+                  onTap: () => ctrl.setAudioMuted(audioOn),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _QuickActionTile(
+                  icon: LucideIcons.eye,
+                  label: '仅观看',
+                  active: session.watchOnly,
+                  accent: accent,
+                  onTap: session.viewOnlyLocked
+                      ? null
+                      : () => ctrl.setWatchOnly(!session.watchOnly),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          const Text(
+            '操作方式',
+            style: TextStyle(fontSize: 11.5, color: _textSecondary),
+          ),
+          const SizedBox(height: 6),
+          // Direct touch vs virtual cursor trackpad switch
+          Container(
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: _cardBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _SegmentPill(
+                    label: '屏幕触控',
+                    selected: !widget.touchTrackpadMode,
+                    accent: accent,
+                    onTap: () => widget.onToggleTouchTrackpadMode(false),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: _SegmentPill(
+                    label: '鼠标指针',
+                    selected: widget.touchTrackpadMode,
+                    accent: accent,
+                    onTap: () => widget.onToggleTouchTrackpadMode(true),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            widget.touchTrackpadMode
+                ? '单指拖动移动虚拟鼠标，轻点左键，双指滑动滚轮，双指捏合缩放'
+                : '单指点按操作屏幕，双指上下/左右滑动滚轮，双指捏合缩放画面',
+            style: const TextStyle(fontSize: 10.5, color: _textSecondary),
+          ),
+          const SizedBox(height: 12),
+          _DrawerNavRow(
+            icon: LucideIcons.monitor,
+            title: '显示与画质',
+            trailing: session.displayCount > 1
+                ? '显示屏 ${session.selectedDisplay + 1}'
+                : _qualityPresetLabel(session.qualityPreset),
+            onTap: () => setState(() => _page = _MobilePanelPage.display),
+          ),
+          const SizedBox(height: 8),
+          _DrawerNavRow(
+            icon: LucideIcons.activity,
+            title: '网络状态',
+            trailing: rttLabel,
+            onTap: () => setState(() => _page = _MobilePanelPage.network),
+          ),
+          const SizedBox(height: 8),
+          _DrawerNavRow(
+            icon: LucideIcons.ellipsis,
+            title: '更多工具',
+            trailing: '',
+            onTap: () => setState(() => _page = _MobilePanelPage.more),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSubHeader(String title) {
+    return Container(
+      height: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: _dividerColor)),
+      ),
+      child: Row(
+        children: [
+          GestureDetector(
+            onTap: () => setState(() => _page = _MobilePanelPage.root),
+            behavior: HitTestBehavior.opaque,
+            child: const Padding(
+              padding: EdgeInsets.all(4),
+              child: Icon(
+                LucideIcons.chevronLeft,
+                size: 18,
+                color: _textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: _textPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDisplaySubPage(
+    FarlinkController ctrl,
+    RemoteSessionState session,
+    Color accent,
+  ) {
+    const presets = <(int, String)>[
+      (4, '省流'),
+      (3, '标清'),
+      (2, '高清'),
+      (0, '原画'),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSubHeader('显示与画质'),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '画质模式',
+                  style: TextStyle(fontSize: 11.5, color: _textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: _cardBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      for (final (preset, label) in presets)
+                        Expanded(
+                          child: _SegmentPill(
+                            label: label,
+                            selected: session.qualityPreset == preset,
+                            accent: accent,
+                            onTap: () =>
+                                ctrl.setSessionQuality(qualityPreset: preset),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '帧率上限',
+                  style: TextStyle(fontSize: 11.5, color: _textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: _cardBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      for (final fps in const [30, 60])
+                        Expanded(
+                          child: _SegmentPill(
+                            label: '$fps FPS',
+                            selected: session.targetFps == fps,
+                            accent: accent,
+                            onTap: () => ctrl.setSessionQuality(targetFps: fps),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (session.displayCount > 1) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '多显示屏切换',
+                    style: TextStyle(fontSize: 11.5, color: _textSecondary),
+                  ),
+                  const SizedBox(height: 6),
+                  for (var i = 0; i < session.displayCount; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: GestureDetector(
+                        onTap: () => ctrl.selectMobileSessionDisplay(i),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: session.selectedDisplay == i
+                                ? accent.withValues(alpha: 0.25)
+                                : _cardBg,
+                            borderRadius: BorderRadius.circular(9),
+                            border: Border.all(
+                              color: session.selectedDisplay == i
+                                  ? accent
+                                  : const Color(0x00000000),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                LucideIcons.monitor,
+                                size: 15,
+                                color: session.selectedDisplay == i
+                                    ? accent
+                                    : _textSecondary,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '显示屏 ${i + 1}',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: _textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+                const SizedBox(height: 10),
+                _DrawerNavRow(
+                  icon: LucideIcons.maximize2,
+                  title: '画面缩放',
+                  trailing: '${(widget.zoomScale * 100).round()}% · 点击重置',
+                  onTap: widget.onResetZoom,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNetworkSubPage(
+    FarlinkAppState state,
+    FarlinkController ctrl,
+    RemoteSessionState session,
+    Color accent,
+    String routeText,
+  ) {
+    final net = session.network;
+    final codecText = [
+      if (net.codecName != null && net.codecName!.isNotEmpty) net.codecName!,
+      if (net.hardwareEncoder != null || net.hardwareDecoder != null)
+        '${net.hardwareEncoder == true ? "硬编" : "软编"}/${net.hardwareDecoder == true ? "硬解" : "软解"}',
+    ].join(' · ');
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSubHeader('网络状态'),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: _cardBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: ValueListenableBuilder<Duration>(
+                    valueListenable: widget.duration,
+                    builder: (_, d, __) => Column(
+                      children: [
+                        _MetricLine('连接时间', _formatClock(d)),
+                        _MetricLine('传输通道', routeText),
+                        _MetricLine(
+                          '网络延迟',
+                          net.rttMs == null
+                              ? '—'
+                              : '${net.rttMs!.toStringAsFixed(1)} ms',
+                        ),
+                        _MetricLine(
+                          '视频帧率',
+                          '${session.fps} fps',
+                        ),
+                        _MetricLine(
+                          '实时码率',
+                          _formatBitrate(net.videoBitrateBps),
+                        ),
+                        _MetricLine(
+                          '视频丢包',
+                          net.videoLoss == null
+                              ? '—'
+                              : '${(net.videoLoss! * 100).toStringAsFixed(1)}%',
+                        ),
+                        _MetricLine(
+                          '分辨率',
+                          session.width > 0 && session.height > 0
+                              ? '${session.width}×${session.height}'
+                              : '—',
+                        ),
+                        if (codecText.isNotEmpty)                         _MetricLine('编解码', codecText),
+                        if (session.privacyAvailable)
+                          _MetricLine('防窥模式', session.privacyActive ? '开启' : '关闭'),
+                        if (net.remoteIp != null && net.remoteIp!.isNotEmpty)
+                          _MetricLine('远端地址', net.remoteIp!),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _cardBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        LucideIcons.gauge,
+                        size: 15,
+                        color: _textSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          '常驻显示网络状态',
+                          style: TextStyle(fontSize: 12.5, color: _textPrimary),
+                        ),
+                      ),
+                      ShadSwitch(
+                        value: state.showStatsOverlay,
+                        onChanged: (_) => ctrl.toggleStatsOverlay(),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMoreSubPage(
+    FarlinkController ctrl,
+    RemoteSessionState session,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSubHeader('更多工具'),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _DrawerNavRow(
+                  icon: LucideIcons.type,
+                  title: '发送文字到远端',
+                  trailing: '',
+                  onTap: () {
+                    setState(() => _drawerOpen = false);
+                    widget.onOpenTextInput();
+                  },
+                ),
+                const SizedBox(height: 8),
+                _DrawerNavRow(
+                  icon: LucideIcons.clipboardPaste,
+                  title: '发送本机剪贴板',
+                  trailing: '',
+                  onTap: () => unawaited(_sendLocalClipboard(ctrl)),
+                ),
+                const SizedBox(height: 8),
+                _DrawerNavRow(
+                  icon: LucideIcons.lock,
+                  title: '锁定远端屏幕',
+                  trailing: '',
+                  onTap: () {
+                    if (_isMacRemote(session)) {
+                      _sendChord(ctrl, const [17, 91, 81]); // Ctrl+Cmd+Q
+                    } else {
+                      _sendChord(ctrl, const [91, 76]); // Win+L
+                    }
+                    ctrl.emitToast('已发送锁屏快捷键');
+                  },
+                ),
+                const SizedBox(height: 8),
+                _DrawerNavRow(
+                  icon: LucideIcons.shieldAlert,
+                  title: '发送 Ctrl+Alt+Del',
+                  trailing: '',
+                  onTap: () {
+                    _sendChord(ctrl, const [17, 18, 46]);
+                    ctrl.emitToast('已发送 Ctrl+Alt+Del');
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _sendLocalClipboard(FarlinkController ctrl) async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) {
+      ctrl.emitToast('本机剪贴板为空');
+      return;
+    }
+    ctrl.sendText(text);
+    ctrl.emitToast('已发送剪贴板内容');
+  }
+
+  Widget _buildKeyboardStrip(
+    FarlinkController ctrl,
+    RemoteSessionState session,
+    Color accent,
+  ) {
+    final isMac = _isMacRemote(session);
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: _barBg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _dividerColor),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            _KeyChip(
+              label: '输入文字',
+              accent: accent,
+              highlighted: true,
+              onTap: widget.onOpenTextInput,
+            ),
+            _KeyChip(
+              label: 'Esc',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 27),
+            ),
+            _KeyChip(
+              label: 'Tab',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 9),
+            ),
+            _KeyChip(
+              label: 'Ctrl',
+              accent: accent,
+              highlighted: _stickyModifiers.contains(17),
+              onTap: () => _toggleModifier(ctrl, 17),
+            ),
+            _KeyChip(
+              label: 'Alt',
+              accent: accent,
+              highlighted: _stickyModifiers.contains(18),
+              onTap: () => _toggleModifier(ctrl, 18),
+            ),
+            _KeyChip(
+              label: isMac ? 'Cmd' : 'Win',
+              accent: accent,
+              highlighted: _stickyModifiers.contains(91),
+              onTap: () => _toggleModifier(ctrl, 91),
+            ),
+            _KeyChip(
+              label: 'Shift',
+              accent: accent,
+              highlighted: _stickyModifiers.contains(16),
+              onTap: () => _toggleModifier(ctrl, 16),
+            ),
+            _KeyChip(
+              label: 'Del',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 46),
+            ),
+            _KeyChip(
+              label: '←',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 37),
+            ),
+            _KeyChip(
+              label: '↑',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 38),
+            ),
+            _KeyChip(
+              label: '↓',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 40),
+            ),
+            _KeyChip(
+              label: '→',
+              accent: accent,
+              onTap: () => _tapKey(ctrl, 39),
+            ),
+            _KeyChip(
+              label: '关闭',
+              accent: accent,
+              onTap: () {
+                _releaseStickyModifiers();
+                setState(() => _keyboardBarOpen = false);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _qualityPresetLabel(int preset) => switch (preset) {
+    0 => '原画',
+    1 => '超清',
+    2 => '高清',
+    3 => '标清',
+    4 => '省流',
+    _ => '自动',
+  };
+}
+
+class _ToolbarItem extends StatelessWidget {
+  const _ToolbarItem({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        width: 48,
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+        decoration: BoxDecoration(
+          color: active ? accent.withValues(alpha: 0.25) : accent.withValues(alpha: 0),
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: active ? accent : const Color(0xFFF3F4F6),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 9.5,
+                height: 1.15,
+                color: active ? accent : const Color(0xFFD1D5DB),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickActionTile extends StatelessWidget {
+  const _QuickActionTile({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final Color accent;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Opacity(
+        opacity: onTap == null ? 0.45 : 1,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+          decoration: BoxDecoration(
+            color: active ? accent : const Color(0xFF252A35),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 17, color: const Color(0xFFFFFFFF)),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  color: Color(0xFFFFFFFF),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SegmentPill extends StatelessWidget {
+  const _SegmentPill({
+    required this.label,
+    required this.selected,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        height: 30,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? accent : accent.withValues(alpha: 0),
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? const Color(0xFFFFFFFF) : const Color(0xFFD1D5DB),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DrawerNavRow extends StatelessWidget {
+  const _DrawerNavRow({
+    required this.icon,
+    required this.title,
+    required this.trailing,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String trailing;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFF252A35),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 15, color: const Color(0xFFD1D5DB)),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: Color(0xFFF3F4F6),
+                ),
+              ),
+            ),
+            if (trailing.isNotEmpty) ...[
+              Text(
+                trailing,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: Color(0xFF9CA3AF),
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
+            const Icon(
+              LucideIcons.chevronRight,
+              size: 14,
+              color: Color(0xFF9CA3AF),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MetricLine extends StatelessWidget {
+  const _MetricLine(this.label, this.value);
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Text(
+            label,
+            style: const TextStyle(fontSize: 11.5, color: Color(0xFF9CA3AF)),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                color: Color(0xFFF3F4F6),
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _KeyChip extends StatelessWidget {
+  const _KeyChip({
+    required this.label,
+    required this.accent,
+    this.highlighted = false,
+    required this.onTap,
+  });
+
+  final String label;
+  final Color accent;
+  final bool highlighted;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: 30,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: highlighted ? accent : const Color(0xFF252A35),
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Text(
+            label,
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color: Color(0xFFFFFFFF),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

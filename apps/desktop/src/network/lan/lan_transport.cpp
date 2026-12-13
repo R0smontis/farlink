@@ -1,12 +1,16 @@
 #include "lan_transport.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <exception>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <websocketpp/client.hpp>
 #include <websocketpp/config/asio.hpp>

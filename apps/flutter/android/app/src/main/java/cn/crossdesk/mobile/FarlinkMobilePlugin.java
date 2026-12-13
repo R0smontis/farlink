@@ -2,6 +2,8 @@ package cn.crossdesk.mobile;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.util.AtomicFile;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -10,11 +12,15 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.view.TextureRegistry;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -24,6 +30,14 @@ import org.json.JSONObject;
 public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
     private static final int DEFAULT_SIGNAL_PORT = 9092;
     private static final String ACCOUNT_SESSION_KEY = "mobile_account_session";
+    private static final String SAVE_PREVIEWS = "save_remote_previews";
+    private static final String PREVIEW_SOURCE = "remote_preview_source";
+    private static final String PREVIEW_DEVICES = "remote_preview_devices";
+    private final ArrayList<Map<String, Object>> recentDevices = new ArrayList<>();
+    private File previewDirectory;
+    private boolean savePreviews;
+    private String previewSource;
+    private long previewGeneration;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService credentials = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink credentials"));
     private Context context;
@@ -42,6 +56,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         context = binding.getApplicationContext();
         textures = binding.getTextureRegistry();
         preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        previewDirectory = new File(context.getNoBackupFilesDir(), "RecentConnectionThumbnails");
+        loadPreviews();
         secrets = new SecretStore(context);
         L10n.initialize(context);
         channel = new MethodChannel(binding.getBinaryMessenger(), "cn.farlink.app/native");
@@ -70,9 +86,48 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         refreshTrustedFingerprint();
                         started = true;
                     }
-                    result.success(mapOf("host", host, "port", port, "trustedCertFingerprint", trustedCertFingerprint));
+                    Map<String, Object> initial = previewState();
+                    initial.put("host", host);
+                    initial.put("port", port);
+                    initial.put("trustedCertFingerprint", trustedCertFingerprint);
+                    result.success(initial);
                     ensureSignaling();
                     break;
+                case "setSaveRemotePreviews": {
+                    boolean enabled = bool(arguments(call), "enabled");
+                    if (!preferences.edit().putBoolean(SAVE_PREVIEWS, enabled).commit()) {
+                        result.success(false);
+                        break;
+                    }
+                    savePreviews = enabled;
+                    ++previewGeneration;
+                    if (viewer != null) viewer.refreshPreview();
+                    if (!enabled) {
+                        for (Map<String, Object> record : recentDevices) record.remove("file");
+                        persistDevices();
+                        // This serial queue runs after any in-flight JPEG writer.
+                        credentials.execute(() -> {
+                            boolean cleared = clearPreviewFiles();
+                            main.post(() -> result.success(cleared));
+                        });
+                    } else result.success(true);
+                    publishPreviews();
+                    break;
+                }
+                case "setRemotePreviewSource": {
+                    String source = string(arguments(call), "source");
+                    if ((!source.equals("wallpaper") && !source.equals("screenshot")) ||
+                            !preferences.edit().putString(PREVIEW_SOURCE, source).commit()) {
+                        result.success(false);
+                        break;
+                    }
+                    previewSource = source;
+                    ++previewGeneration;
+                    if (viewer != null) viewer.refreshPreview();
+                    publishPreviews();
+                    result.success(true);
+                    break;
+                }
                 case "mobileConfigure": {
                     requireStarted();
                     Map<?, ?> args = arguments(call);
@@ -248,6 +303,68 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
     }
 
+    private void loadPreviews() {
+        savePreviews = preferences.getBoolean(SAVE_PREVIEWS, true);
+        previewSource = "screenshot".equals(preferences.getString(PREVIEW_SOURCE, "wallpaper"))
+                ? "screenshot" : "wallpaper";
+        recentDevices.clear();
+        try {
+            JSONArray records = new JSONArray(preferences.getString(PREVIEW_DEVICES, "[]"));
+            for (int i = 0; i < records.length(); ++i) {
+                JSONObject item = records.optJSONObject(i);
+                if (item == null || item.optString("id").isEmpty()) continue;
+                Map<String, Object> device = new HashMap<>();
+                for (var fields = item.keys(); fields.hasNext();) {
+                    String key = fields.next();
+                    device.put(key, item.opt(key));
+                }
+                recentDevices.add(device);
+            }
+        } catch (org.json.JSONException invalidIndex) {
+            preferences.edit().remove(PREVIEW_DEVICES).apply();
+        }
+        if (!savePreviews) credentials.execute(this::clearPreviewFiles);
+    }
+
+    private boolean clearPreviewFiles() {
+        File[] files = previewDirectory.listFiles();
+        if (files == null) return !previewDirectory.exists();
+        boolean ok = true;
+        for (File file : files) if (!file.delete() && file.exists()) ok = false;
+        return ok;
+    }
+
+    private String previewScope() {
+        return host.toLowerCase(java.util.Locale.ROOT) + ":" + port;
+    }
+
+    private File previewFile(Object value) {
+        if (!(value instanceof String name) || !name.endsWith(".jpg") || name.contains("/")) return null;
+        return new File(previewDirectory, name);
+    }
+
+    private Map<String, Object> previewState() {
+        ArrayList<Map<String, Object>> devices = new ArrayList<>();
+        String scope = previewScope();
+        for (Map<String, Object> record : recentDevices) {
+            if (!Boolean.TRUE.equals(record.get("lan")) && !scope.equals(record.get("scope"))) continue;
+            Map<String, Object> entry = new HashMap<>(record);
+            entry.remove("scope");
+            File file = previewFile(entry.remove("file"));
+            entry.put("thumbnail_path", savePreviews && file != null && file.isFile() ? file.getAbsolutePath() : "");
+            devices.add(entry);
+        }
+        return mapOf("settings", mapOf(SAVE_PREVIEWS, savePreviews, PREVIEW_SOURCE, previewSource), "devices", devices);
+    }
+
+    private void persistDevices() {
+        preferences.edit().putString(PREVIEW_DEVICES, new JSONArray(recentDevices).toString()).apply();
+    }
+
+    private void publishPreviews() {
+        if (started && channel != null) emit("mobilePreviewState", previewState());
+    }
+
     private String certificatePath(String server, int serverPort) {
         if (server.equalsIgnoreCase(host) && serverPort == port && !caCertPath.isEmpty()) return caCertPath;
         if (server.isEmpty()) return "";
@@ -279,6 +396,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         caCertPath = nextCaPath;
         trustedCertFingerprint = fingerprint;
         result.success(true);
+        publishPreviews();
         ensureSignaling();
     }
 
@@ -394,7 +512,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         boolean remember = bool(args, "rememberPassword");
         if (viewer != null) viewer.finish("closed", "superseded", false);
         lastAttempt = attempt;
-        viewer = new Viewer(attempt, direct, remote, password, viewOnly, remember, result);
+        String savedDeviceId = direct && args.get("savedDeviceId") instanceof String id ? id.trim() : "";
+        viewer = new Viewer(attempt, direct, remote, savedDeviceId, password, viewOnly, remember, result);
         viewer.begin();
     }
 
@@ -413,12 +532,34 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         int selectedDisplay, buttons;
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
-        boolean watchOnly, ready, audioEnabled, desiredPrivacy;
+        boolean watchOnly, ready, desiredPrivacy;
+        boolean audioEnabled = true;
+        final Map<String, Object> record;
+        byte[] wallpaper;
+        int videoWidth, videoHeight;
+        boolean copyPending, screenshotSaved, previewScheduled, finishing;
+        Bitmap fallbackFrame;
+        long revision;
+        final Runnable previewTick = () -> {
+            previewScheduled = false;
+            capturePreview();
+        };
 
-        Viewer(long attempt, boolean direct, String remote, String password, boolean viewOnly, boolean remember, MethodChannel.Result result) {
+        Viewer(long attempt, boolean direct, String remote, String savedDeviceId, String password,
+               boolean viewOnly, boolean remember, MethodChannel.Result result) {
             this.attempt = attempt;
             this.direct = direct;
             this.remote = remote;
+            String id = direct ? "lan:" + (savedDeviceId.isEmpty() ? remote : savedDeviceId) : remote;
+            record = mapOf("id", id, "scope", direct ? "" : previewScope(), "display_name", remote,
+                    "lan", direct, "has_saved_password", remember);
+            if (direct) {
+                int colon = remote.lastIndexOf(':');
+                record.put("endpoint", remote);
+                record.put("lan_address", remote.substring(0, colon).replace("[", "").replace("]", ""));
+                record.put("lan_port", Integer.parseInt(remote.substring(colon + 1)));
+                record.put("lan_device_id", savedDeviceId);
+            }
             this.password = password;
             this.watchOnly = this.viewOnlyLocked = viewOnly;
             this.remember = remember;
@@ -427,6 +568,114 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         boolean current() { return viewer == this; }
+
+        void rememberDevice() {
+            for (int i = 0; i < recentDevices.size(); ++i) {
+                Map<String, Object> previous = recentDevices.get(i);
+                if (!record.get("id").equals(previous.get("id")) || !record.get("scope").equals(previous.get("scope"))) continue;
+                for (String key : new String[]{"file", "host_name", "platform"})
+                    if (previous.containsKey(key)) record.putIfAbsent(key, previous.get(key));
+                if (record.containsKey("host_name")) record.put("display_name", record.get("host_name"));
+                recentDevices.remove(i);
+                break;
+            }
+            recentDevices.add(0, record);
+            persistDevices();
+            publishPreviews();
+            refreshPreview();
+        }
+
+        @Override public void wallpaperPreview(byte[] jpeg) {
+            if (!current() || !savePreviews || wallpaper != null) return;
+            wallpaper = jpeg;
+            if (ready && previewSource.equals("wallpaper")) refreshPreview();
+        }
+
+        void refreshPreview() {
+            main.removeCallbacks(previewTick);
+            ++revision;
+            copyPending = screenshotSaved = previewScheduled = false;
+            if (fallbackFrame != null) fallbackFrame.recycle();
+            fallbackFrame = null;
+            if (!savePreviews) { wallpaper = null; return; }
+            if (!ready) return;
+            if (useWallpaper()) savePreview(wallpaper, null);
+            else schedulePreview();
+        }
+
+        boolean useWallpaper() { return wallpaper != null && previewSource.equals("wallpaper"); }
+
+        void schedulePreview() {
+            if (!ready || !savePreviews || useWallpaper() || videoWidth <= 0 || videoHeight <= 0) return;
+            main.removeCallbacks(previewTick);
+            // Give the reliable wallpaper message a chance to arrive first.
+            previewScheduled = main.postDelayed(previewTick, previewSource.equals("wallpaper") ? 1800 : 300);
+        }
+
+        void capturePreview() {
+            if (!current() || !ready || !savePreviews || useWallpaper() || copyPending || session == null ||
+                    (!finishing && (screenshotSaved || fallbackFrame != null))) return;
+            long request = revision;
+            long generation = previewGeneration;
+            copyPending = session.copyVideoPreview(videoWidth, videoHeight, bitmap -> {
+                if (request != revision || generation != previewGeneration || !savePreviews ||
+                        useWallpaper() || credentials.isShutdown()) {
+                    if (bitmap != null) bitmap.recycle();
+                    return;
+                }
+                copyPending = false;
+                if (bitmap != null) {
+                    if (fallbackFrame != null) fallbackFrame.recycle();
+                    fallbackFrame = bitmap;
+                }
+                // Keep a fallback in memory until disconnect. A slow wallpaper
+                // transfer must never cause a screenshot to be written first.
+                if (finishing || previewSource.equals("screenshot")) saveCapturedFrame();
+            });
+            if (finishing && !copyPending) saveCapturedFrame();
+        }
+
+        void saveCapturedFrame() {
+            if (fallbackFrame == null) return;
+            savePreview(null, fallbackFrame);
+            fallbackFrame = null;
+        }
+
+        void savePreview(byte[] jpeg, Bitmap screenshot) {
+            final long generation = previewGeneration;
+            final long request = ++revision;
+            // Each version has a new path so Flutter's FileImage cache cannot
+            // serve the previous connection after mobilePreviewState arrives.
+            File target = new File(previewDirectory, UUID.randomUUID() + ".jpg");
+            credentials.execute(() -> {
+                AtomicFile file = new AtomicFile(target);
+                FileOutputStream stream = null;
+                try {
+                    stream = file.startWrite();
+                    if (jpeg != null) stream.write(jpeg);
+                    else if (!screenshot.compress(Bitmap.CompressFormat.JPEG, 78, stream))
+                        throw new IOException("Could not encode preview");
+                    file.finishWrite(stream);
+                } catch (IOException error) {
+                    file.failWrite(stream);
+                    return;
+                } finally {
+                    if (screenshot != null) screenshot.recycle();
+                }
+                main.post(() -> {
+                    if (!savePreviews || generation != previewGeneration || request != revision ||
+                            recentDevices.stream().noneMatch(entry -> entry == record)) {
+                        file.delete();
+                        return;
+                    }
+                    File old = previewFile(record.put("file", target.getName()));
+                    screenshotSaved = jpeg == null;
+                    persistDevices();
+                    if (old != null) old.delete();
+                    publishPreviews();
+                });
+            });
+        }
 
         void event(Map<String, Object> args) {
             java.util.HashMap<String, Object> value = new java.util.HashMap<>(args);
@@ -492,6 +741,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 main.post(() -> {
                     if (!current()) return;
                     ready = true;
+                    rememberDevice();
                     event(mapOf("status", "connected"));
                     if (connectionResult != null) {
                         connectionResult.success(producer.id());
@@ -515,10 +765,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 producer.setSize(width, height);
                 attachSurface();
             }
+            videoWidth = width;
+            videoHeight = height;
+            schedulePreview();
             event(mapOf("width", width, "height", height));
         }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) {
             if (!current() || !ready) return;
+            if (value.width > 0 && value.height > 0 && !screenshotSaved && !copyPending &&
+                    !previewScheduled && fallbackFrame == null && savePreviews && !useWallpaper()) capturePreview();
             Map<String, Object> stats = new java.util.HashMap<>();
             stats.put("fps", value.fps);
             stats.put("rtt_ms", Double.isFinite(value.rtt) ? value.rtt : null);
@@ -558,6 +813,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             if (!current()) return;
             JSONObject info = message.optJSONObject("host_info");
             if (info != null) {
+                String name = info.optString("host_name", "");
+                if (!name.isEmpty()) {
+                    record.put("host_name", name);
+                    record.put("display_name", name);
+                }
+                record.put("platform", info.optString("platform", "unknown"));
+                if (ready) { persistDevices(); publishPreviews(); }
                 JSONArray list = info.optJSONArray("displays");
                 if (list != null) displays = list;
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false));
@@ -722,6 +984,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
         void finish(String status, String code, boolean rejected, String reason) {
             if (!current()) return;
+            main.removeCallbacks(previewTick);
+            finishing = true;
+            capturePreview();
             releaseInput();
             if (session != null) session.detachSurfaceSync();
             if (producer != null) {

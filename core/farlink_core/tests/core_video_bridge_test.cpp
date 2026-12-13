@@ -165,6 +165,14 @@ void TestNativeDeliveryAndSnapshot() {
   CVPixelBufferRef buffer = nullptr;
   Check(CVPixelBufferCreate(nullptr, 4, 4, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                             nullptr, &buffer) == kCVReturnSuccess, "create native NV12 input");
+  Check(CVPixelBufferLockBaseAddress(buffer, 0) == kCVReturnSuccess, "lock native thumbnail source");
+  for (size_t plane = 0; plane < 2; ++plane) {
+    auto* data = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, plane));
+    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+    for (size_t row = 0; row < CVPixelBufferGetHeightOfPlane(buffer, plane); ++row)
+      std::fill_n(data + row * stride, 4, 80 + plane);
+  }
+  CVPixelBufferUnlockBaseAddress(buffer, 0);
   MiniRtcNativeVideoFrame native{};
   native.type = MiniRtcNativeVideoFrameCVPixelBuffer;
   native.width = native.height = 4;
@@ -184,6 +192,14 @@ void TestNativeDeliveryAndSnapshot() {
   Check(test.bridge.SubmitNativeFrame("apple", native, {}) == SubmitResult::dropped &&
             test.bridge.MediaOutput().hdr_input && seen == 2, "HDR cannot reach an SDR texture");
   CFRelease(buffer);
+  CheckLatest(test, 80);
+  test.bridge.DiscardStream("apple");
+  Check(!test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
+        "discard retires the hardware thumbnail with the texture");
+  test.callback = [](void*, const char*, int32_t, int32_t, const uint8_t*, size_t, void*, uint64_t) {};
+  NativeSource replacement(50);
+  Check(test.bridge.SubmitNativeFrame({}, replacement.Descriptor(), {}) == SubmitResult::submitted,
+        "software playback resumes after discarding the Apple stream");
 #endif
   CheckLatest(test, 50);
   test.bridge.SetSelectedStream("selected");
@@ -278,6 +294,11 @@ void TestTrueColorTexture() {
   Check(test.bridge.SubmitNativeFrame("apple", frame, {}) == SubmitResult::submitted && delivered,
         "deliver the converted image");
   CFRelease(input);
+  int width = 0, height = 0;
+  std::vector<uint8_t> preview;
+  Check(test.bridge.CopyLatestNv12({}, &preview, &width, &height) && width == 64 &&
+            height == 64 && preview.size() == 64 * 64 * 3 / 2,
+        "true-color texture can be saved as a packed screenshot after delivery");
   const auto report = test.bridge.MediaOutput();
   Check(std::string_view(report.chroma) == "444" && report.decoded_bits == 10 &&
         std::string_view(report.texture) == "bgra8" && !report.hdr_input,

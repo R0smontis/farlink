@@ -788,7 +788,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     } else {
       UnmuteRemoteAudio(session);
     }
-    session->audio_capture_button_pressed_ = !muted;
     if (!session->device_preference_key_.empty())
       config_center_->SetRemoteAudioEnabled(session->device_preference_key_, !muted);
     BumpVersion();
@@ -1936,11 +1935,29 @@ class FarlinkCoreEngine : public GuiRuntime {
       CloseConnectionPeer();
       signal_rebuild_pending_ = true;
     }
-    if (j.contains("save_remote_previews") &&
-        j["save_remote_previews"].is_boolean()) {
-      const bool v = j["save_remote_previews"].get<bool>();
-      if (config_center_->SetSaveRemotePreviews(v) != 0) return -1;
-      if (thumbnail_) thumbnail_->SetSavePreviews(v);
+    if (const auto source = j.find("remote_preview_source"); source != j.end()) {
+      if (!source->is_string()) return -2;
+      const int rc = config_center_->SetRemotePreviewSource(source->get_ref<const std::string&>());
+      if (rc != 0) return rc;
+    }
+    if (const auto setting = j.find("save_remote_previews"); setting != j.end()) {
+      if (!setting->is_boolean()) return -2;
+      const bool enabled = setting->get<bool>();
+      if (config_center_->SetSaveRemotePreviews(enabled) != 0) return -1;
+      if (!enabled) {
+        for (auto& [_, recent] : recent_connections_) recent.image_path.clear();
+      }
+      if (thumbnail_ && thumbnail_->SetSavePreviews(enabled) != 0) return -1;
+    }
+    if (j.contains("remote_preview_source") || j.contains("save_remote_previews")) {
+      std::shared_lock lock(remote_sessions_mutex_);
+      for (const auto& [_, session] : remote_sessions_) {
+        if (!session || session->closing_) continue;
+        std::lock_guard frame_lock(session->video_frame_mutex_);
+        if (!config_center_->IsSaveRemotePreviews()) session->wallpaper_preview_.reset();
+        else if (config_center_->UseWallpaperPreview() && session->wallpaper_preview_)
+          session->recent_connection_dirty_ = true;
+      }
     }
     if (j.contains("privacy_on_connect") &&
         j["privacy_on_connect"].is_boolean()) {
@@ -2065,7 +2082,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       local["allow_same_account_control"] = config_center_->AllowSameAccountControl();
       local["same_account_control_effective"] = IncomingAssistanceAllowed() && AllowAccountTrust();
     }
-    local["save_remote_previews"] = config_center_ && config_center_->IsSaveRemotePreviews();
+    local["save_remote_previews"] = !config_center_ || config_center_->IsSaveRemotePreviews();
+    local["remote_preview_source"] = config_center_ ? config_center_->GetRemotePreviewSource() : "wallpaper";
     if (started_ && !unattended_host_ && !managed_host_frontend_) {
       local["microphone_playback_allowed"] = microphone_playback_allowed_.load();
       if (const auto* reason = !IncomingAssistanceAllowed() ? "assistance_disabled" :

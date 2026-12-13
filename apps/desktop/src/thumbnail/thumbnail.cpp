@@ -1,6 +1,8 @@
 #include "thumbnail.h"
 
 #include "common/access_password.h"
+#include "platform/common/desktop_wallpaper_preview.h"
+#include <stream_names.h>
 
 #include <openssl/aes.h>
 #include <openssl/crypto.h>
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -145,6 +148,10 @@ std::string PasswordPlaintext(const std::string& encoded,
 // when the session closes. Preserve the source aspect ratio without bars.
 constexpr int kPreviewMaxEdge = 1024;
 
+void AppendImageBytes(void* output, void* data, int size) {
+  static_cast<std::string*>(output)->append(static_cast<const char*>(data), size);
+}
+
 bool ScaleNv12ToABGR(const char* src, int src_w, int src_h, int dst_w,
                      int dst_h, uint8_t* dst_rgba) {
   const auto* y = reinterpret_cast<const uint8_t*>(src);
@@ -173,6 +180,102 @@ bool ScaleNv12ToABGR(const char* src, int src_w, int src_h, int dst_w,
 }
 
 }  // namespace
+
+namespace wallpaper_preview {
+namespace {
+constexpr size_t kMaxBase64 = (kMaxBytes + 2) / 3 * 4;
+static_assert(kMaxBase64 + 256 < kMaxClipboardBytes);
+}  // namespace
+
+std::string Message(const Image& image) {
+  if (image.width <= 0 || image.width > kMaxWidth || image.height <= 0 ||
+      image.height > kMaxHeight || image.jpeg.empty() || image.jpeg.size() > kMaxBytes)
+    return {};
+  std::string base64(4 * ((image.jpeg.size() + 2) / 3) + 1, '\0');
+  const int count = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(base64.data()),
+      reinterpret_cast<const unsigned char*>(image.jpeg.data()), static_cast<int>(image.jpeg.size()));
+  if (count <= 0) return {};
+  base64.resize(count);
+  return nlohmann::json{{"type", kType}, {"mime", "image/jpeg"},
+                        {"width", image.width}, {"height", image.height},
+                        {"data_b64", std::move(base64)}}.dump();
+}
+
+std::shared_ptr<const std::string> Parse(std::string_view message, bool* matched) {
+  if (matched) *matched = false;
+  if (message.size() > kMaxClipboardBytes || message.find(kType) == std::string_view::npos) return {};
+  const auto object = nlohmann::json::parse(message, nullptr, false);
+  if (!object.is_object() || !object.contains("type") || object["type"] != kType) return {};
+  if (matched) *matched = true;
+  if (!object.contains("mime") || object["mime"] != "image/jpeg" ||
+      !object.contains("width") || !object["width"].is_number_integer() ||
+      !object.contains("height") || !object["height"].is_number_integer()) return {};
+  const auto data = object.find("data_b64");
+  if (data == object.end() || !data->is_string()) return {};
+  const auto& encoded = data->get_ref<const std::string&>();
+  if (encoded.empty() || encoded.size() > kMaxBase64 || encoded.size() % 4) return {};
+  const size_t padding = encoded.ends_with("==") ? 2 : encoded.ends_with('=') ? 1 : 0;
+  if (encoded.find('=') < encoded.size() - padding) return {};
+  auto jpeg = std::make_shared<std::string>(encoded.size() / 4 * 3, '\0');
+  const int count = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(jpeg->data()),
+      reinterpret_cast<const unsigned char*>(encoded.data()), static_cast<int>(encoded.size()));
+  if (count != static_cast<int>(jpeg->size())) return {};
+  jpeg->resize(jpeg->size() - padding);
+  if (jpeg->size() > kMaxBytes || !jpeg->starts_with("\xff\xd8") || !jpeg->ends_with("\xff\xd9"))
+    return {};
+  const auto* bytes = reinterpret_cast<const unsigned char*>(jpeg->data());
+  int width = 0, height = 0, channels = 0;
+  if (!stbi_info_from_memory(bytes, static_cast<int>(jpeg->size()), &width, &height, &channels) ||
+      width <= 0 || width > kMaxWidth || height <= 0 || height > kMaxHeight ||
+      object["width"] != width || object["height"] != height) return {};
+  // A truncated or otherwise undecodable image must not suppress the video fallback.
+  const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> decoded(
+      stbi_load_from_memory(bytes, static_cast<int>(jpeg->size()), &width, &height, &channels, 3),
+      stbi_image_free);
+  return decoded ? jpeg : nullptr;
+}
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+Image ReadFile(const std::filesystem::path& path) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error)) return {};
+#ifdef _WIN32
+  FILE* file = _wfopen(path.c_str(), L"rb");
+#else
+  FILE* file = std::fopen(path.c_str(), "rb");
+#endif
+  if (!file) return {};
+  std::unique_ptr<FILE, decltype(&std::fclose)> close_file(file, std::fclose);
+  int w = 0, h = 0, channels = 0;
+  if (!stbi_info_from_file(file, &w, &h, &channels) || w <= 0 || h <= 0 ||
+      w > 32768 || h > 32768 || size_t(w) * h > 64 * 1024 * 1024) return {};
+  const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> source(
+      stbi_load_from_file(file, &w, &h, &channels, 4), stbi_image_free);
+  if (!source) return {};
+  const double scale = std::min({1.0, double(kMaxWidth) / w, double(kMaxHeight) / h});
+  Image image;
+  std::vector<uint8_t> scaled;
+  for (double factor : {scale, scale * 0.65}) {
+    image.width = std::max(1, int(std::lround(w * factor)));
+    image.height = std::max(1, int(std::lround(h * factor)));
+    const uint8_t* pixels = source.get();
+    if (w != image.width || h != image.height) {
+      scaled.resize(size_t(image.width) * image.height * 4);
+      if (libyuv::ARGBScale(source.get(), w * 4, w, h, scaled.data(), image.width * 4,
+                            image.width, image.height, libyuv::kFilterBox) != 0) return {};
+      pixels = scaled.data();
+    }
+    for (int quality : {78, 62, 45}) {
+      image.jpeg.clear();
+      if (!stbi_write_jpg_to_func(AppendImageBytes, &image.jpeg, image.width,
+                                  image.height, 4, pixels, quality)) return {};
+      if (image.jpeg.size() <= kMaxBytes) return image;
+    }
+  }
+  return {};
+}
+#endif
+}  // namespace wallpaper_preview
 
 Thumbnail::Thumbnail(std::string save_path) {
   if (!save_path.empty()) {
@@ -377,9 +480,14 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
     }
     connection->platform =
         ParseHostPlatform(record.value("platform", "unknown"));
-    const auto image = path.parent_path() / (connection->remote_id + ".png");
-    if (save_previews_ && std::filesystem::is_regular_file(image)) {
-      connection->image_path = image;
+    if (save_previews_) {
+      for (const char* extension : {".jpg", ".png"}) {
+        const auto image = path.parent_path() / (connection->remote_id + extension);
+        if (std::filesystem::is_regular_file(image)) {
+          connection->image_path = image;
+          break;
+        }
+      }
     }
     return true;
   } catch (const nlohmann::json::exception&) {
@@ -397,12 +505,27 @@ int Thumbnail::SetSavePreviews(bool enabled) {
   return LoadThumbnailLocked(connections);
 }
 
+// Called with mutex_ held after the device id and metadata have been validated.
+int Thumbnail::SaveEncodedPreview(const std::string& remote_id, const std::string& bytes,
+                                  bool jpeg) {
+  const auto directory = std::filesystem::path(save_path_);
+  try {
+    private_file::Write(directory / (remote_id + (jpeg ? ".jpg" : ".png")), bytes);
+    std::filesystem::remove(directory / (remote_id + (jpeg ? ".png" : ".jpg")));
+    return 0;
+  } catch (const std::exception& error) {
+    LOG_ERROR("Failed to persist recent preview: {}", error.what());
+    return -1;
+  }
+}
+
 int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
                                const std::string& remote_id,
                                const std::string& host_name,
                                const std::string& password,
                                HostPlatform platform, const LanTarget* lan,
-                               std::string_view wake_mac_address) {
+                               std::string_view wake_mac_address,
+                               const std::string* wallpaper_jpeg) {
   std::lock_guard lock(mutex_);
   // Successful connections are history even without saved credentials.
   if (lan ? (!IsLanRecordId(remote_id) ||
@@ -428,25 +551,30 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
   }
   if (!WriteRecord(connection)) return -1;
 
-  const auto image = std::filesystem::path(save_path_) / (remote_id + ".png");
-  if (save_previews_ && nv12 && width > 0 && height > 0) {
+  if (!save_previews_) {
+    for (const char* extension : {".jpg", ".png"}) {
+      std::error_code error;
+      std::filesystem::remove(std::filesystem::path(save_path_) / (remote_id + extension), error);
+      if (error) return -1;
+    }
+    return 0;
+  }
+  if (wallpaper_jpeg && !wallpaper_jpeg->empty())
+    return SaveEncodedPreview(remote_id, *wallpaper_jpeg, true);
+  if (nv12 && width > 0 && height > 0) {
     const double scale = std::min(1.0, double(kPreviewMaxEdge) /
                                           std::max(width, height));
     const int image_width = std::max(1, int(std::lround(width * scale)));
     const int image_height = std::max(1, int(std::lround(height * scale)));
     std::vector<uint8_t> rgba(size_t(image_width) * image_height * 4);
+    std::string png;
     if (!ScaleNv12ToABGR(nv12, width, height, image_width, image_height,
                          rgba.data()) ||
-        !stbi_write_png(image.string().c_str(), image_width, image_height, 4,
-                         rgba.data(), image_width * 4))
-      return -1;
-  } else if (!save_previews_) {
-    std::error_code error;
-    std::filesystem::remove(image, error);
-    if (error) return -1;
+        !stbi_write_png_to_func(AppendImageBytes, &png, image_width, image_height,
+                                4, rgba.data(), image_width * 4)) return -1;
+    return SaveEncodedPreview(remote_id, png, false);
   }
   return 0;
-
 }
 
 int Thumbnail::ForgetPassword(const std::string& remote_id) {
@@ -516,8 +644,8 @@ int Thumbnail::DeletePairedContactRecord(const std::string& public_key) {
   if (!ReadRecord(path, &connection) || !connection.auto_paired) return 0;
   std::error_code error;
   std::filesystem::remove(path, error);
-  std::filesystem::remove(
-      std::filesystem::path(save_path_) / (record_id + ".png"), error);
+  for (const char* extension : {".jpg", ".png"})
+    std::filesystem::remove(std::filesystem::path(save_path_) / (record_id + extension), error);
   return 1;
 }
 
@@ -617,7 +745,7 @@ int Thumbnail::LoadThumbnailLocked(
   }
   if (!save_previews_) {
     for (const auto& path : FindThumbnailPath(save_path_)) {
-      if (path.extension() == ".png") {
+      if (path.extension() == ".png" || path.extension() == ".jpg") {
         std::error_code error;
         std::filesystem::remove(path, error);
         if (error) result = -1;
@@ -697,7 +825,7 @@ bool Thumbnail::DecodeImage(const std::filesystem::path& image_path,
 int Thumbnail::DeleteThumbnail(const std::string& filename_keyword) {
   std::lock_guard lock(mutex_);
   if (IsLanRecordId(filename_keyword)) {
-    for (const auto* extension : {".json", ".png"})
+    for (const auto* extension : {".json", ".png", ".jpg"})
       std::filesystem::remove(std::filesystem::path(save_path_) /
                               (filename_keyword + extension));
     return 0;

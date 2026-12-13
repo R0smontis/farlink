@@ -231,6 +231,7 @@ class ConfigCenter {
   int SetAccountAutoTrustEnabled(bool enabled);
   int SetAllowSameAccountControl(bool allowed);
   int SetSaveRemotePreviews(bool enabled);
+  int SetRemotePreviewSource(const std::string& source);
   int SetPauseVideoWhenMinimized(bool enabled);
   int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
   // mode: 0 = send shortcuts to the remote session (swallow locally),
@@ -358,6 +359,10 @@ class ConfigCenter {
   bool IsAccountAutoTrustEnabled() const;
   bool AllowSameAccountControl() const { return allow_same_account_control_.load(); }
   bool IsSaveRemotePreviews() const;
+  bool UseWallpaperPreview() const { return !remote_preview_screenshot_.load(); }
+  const char* GetRemotePreviewSource() const {
+    return UseWallpaperPreview() ? "wallpaper" : "screenshot";
+  }
   bool IsPauseVideoWhenMinimized() const;
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
   int GetWheelSensitivityPercent(const std::string& device) const;
@@ -509,6 +514,7 @@ class ConfigCenter {
   std::atomic<bool> account_auto_trust_enabled_{true};
   std::atomic<bool> allow_same_account_control_{true};
   std::atomic<bool> save_remote_previews_{true};
+  std::atomic<bool> remote_preview_screenshot_{false};
   std::atomic<bool> pause_video_when_minimized_{true};
   std::atomic<int> mouse_sensitivity_percent_{100};
   std::atomic<int> video_frame_rate_preference_{60};

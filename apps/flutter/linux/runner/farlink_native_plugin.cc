@@ -171,7 +171,7 @@ class VideoTextureState final {
 
     // Texture notifications must be delivered on the GLib main context, not
     // from MiniRTC's decoder thread.
-      auto pending_state = VideoRegistry::Instance().Find(token_);
+    auto pending_state = VideoRegistry::Instance().Find(token_);
     auto* pending = pending_state
                         ? new (std::nothrow)
                               std::shared_ptr<VideoTextureState>(
@@ -352,11 +352,12 @@ int64_t FarlinkNativePlugin::RegisterVideoTexture(const char* remote_id,
   registration->setter = setter;
   registration->texture = texture;
   registration->state = std::move(state);
-  registration->token = VideoRegistry::Instance().Insert(registration->state);
-  registration->state->SetToken(registration->token);
+  const uintptr_t token = VideoRegistry::Instance().Insert(registration->state);
+  registration->token = token;
+  registration->state->SetToken(token);
   const int64_t texture_id = fl_texture_get_id(FL_TEXTURE(texture));
   g_hash_table_insert(registrations_, g_strdup(remote_id), registration.release());
-  setter(core, OnVideoFrame, reinterpret_cast<void*>(registration->token));
+  setter(core, OnVideoFrame, reinterpret_cast<void*>(token));
   return texture_id;
 }
 

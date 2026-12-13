@@ -1738,6 +1738,8 @@ function setup_targets()
             add_syslinks("Wtsapi32", "Iphlpapi", "Ws2_32", "Advapi32",
                 "Crypt32", "Shell32", "OleAut32", "winmm")
         elseif is_os("linux") then
+            add_deps("headless_console")
+            add_includedirs("apps/desktop/src/platform/linux/common")
             add_syslinks("resolv")
         end
         after_build(copy_usbmmidd_package)

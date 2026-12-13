@@ -84,7 +84,6 @@ void GuiRuntime::MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props) {
   if (!props) return;
   std::lock_guard delivery_lock(audio_delivery_mutex_);
   props->audio_capture_button_pressed_ = false;
-  props->audio_allowed_ = false;
   devices_.ClearAudio(props->remote_id_);
   // Capable peers stop sending to this controller on the next subscription;
   // old peers remain muted by the local receive gate above.
@@ -520,21 +519,22 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   int video_width = 0;
   int video_height = 0;
   const bool save_preview = config_center_->IsSaveRemotePreviews();
+  std::shared_ptr<const std::string> wallpaper;
   if (save_preview) {
     std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
-    frame_snapshot = props->front_frame_;
-    video_width = props->video_width_;
-    video_height = props->video_height_;
-    if ((!frame_snapshot || frame_snapshot->empty()) &&
-        props->thumbnail_frame_ && !props->thumbnail_frame_->empty()) {
+    if (config_center_->UseWallpaperPreview()) wallpaper = props->wallpaper_preview_;
+    if (!wallpaper && props->front_frame_ && !props->front_frame_->empty()) {
+      frame_snapshot = props->front_frame_;
+      video_width = props->video_width_;
+      video_height = props->video_height_;
+    } else if (!wallpaper && props->thumbnail_frame_ && !props->thumbnail_frame_->empty()) {
       frame_snapshot = props->thumbnail_frame_;
       video_width = props->thumbnail_width_;
       video_height = props->thumbnail_height_;
     }
   }
   auto native_renderer = props->GetVideoRenderer();
-  if (save_preview && (!frame_snapshot || frame_snapshot->empty()) &&
-      native_renderer) {
+  if (save_preview && !wallpaper && !frame_snapshot && native_renderer) {
     auto native_snapshot = std::make_shared<std::vector<unsigned char>>();
     if (native_renderer->CopyLatestNv12(props->remote_id_,
                                         native_snapshot.get(), &video_width,
@@ -569,7 +569,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   props->remember_password_ = false;
   const auto queued_at = std::chrono::steady_clock::now();
   session_cleanup_tasks_[props->remote_id_] = session_cleanup_queue_.PostTask(
-      [props, peer, frame_snapshot, video_width, video_height, platform,
+      [props, peer, frame_snapshot, wallpaper, video_width, video_height, platform,
        wake_mac_address, remember_password, password, thumbnail = thumbnail_, queued_at]() mutable {
         if (props->peer_events_) props->peer_events_->Deactivate();
         if (peer && !props->lan_session_) {
@@ -594,7 +594,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
                   nv12, video_width, video_height, record_id,
                   props->remote_host_name_, remember_password ? password.data() : "",
                   platform, direct ? &target : nullptr,
-                  wake_mac_address) != 0) {
+                  wake_mac_address, wallpaper.get()) != 0) {
             LOG_ERROR("Failed to save recent connection");
           }
         }
@@ -837,6 +837,7 @@ void GuiRuntime::ResetRemoteSessionResources(
     props->front_frame_.reset();
     props->back_frame_.reset();
     props->thumbnail_frame_.reset();
+    props->wallpaper_preview_.reset();
     props->thumbnail_width_ = 0;
     props->thumbnail_height_ = 0;
     props->background_snapshot_time_ = {};

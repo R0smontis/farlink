@@ -20,6 +20,7 @@ import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
+import 'mobile_control_overlay.dart';
 import 'remote_key_code.dart';
 import 'session_network_panel.dart';
 import 'session_privacy_presentation.dart';
@@ -42,6 +43,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _focusNode = FocusNode();
   double _zoomScale = 1.0;
   final _zoomPercent = ValueNotifier(100);
+  double _mobileZoomScale = 1.0;
+  Offset _mobilePanOffset = Offset.zero;
+  bool _mobileTrackpadMode = false;
+  Offset _mobileVirtualCursor = const Offset(0.5, 0.5);
+  bool _mobileImmersiveApplied = false;
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
@@ -423,6 +429,45 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       unawaited(_alignWithTrafficLights());
     }
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      _enterMobileImmersiveLandscape();
+    }
+  }
+
+  void _enterMobileImmersiveLandscape() {
+    if (_mobileImmersiveApplied) return;
+    _mobileImmersiveApplied = true;
+    unawaited(
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]),
+    );
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
+    );
+  }
+
+  void _exitMobileImmersiveLandscape() {
+    if (!_mobileImmersiveApplied) return;
+    _mobileImmersiveApplied = false;
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    unawaited(
+      SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]),
+    );
+  }
+
+  void _resetMobileZoom() {
+    setState(() {
+      _mobileZoomScale = 1.0;
+      _mobilePanOffset = Offset.zero;
+    });
+    _setZoom(1.0);
   }
 
   Future<void> _alignWithTrafficLights() async {
@@ -561,6 +606,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   @override
   void dispose() {
+    _exitMobileImmersiveLandscape();
     if (_listeningWindowManager) {
       windowManager.removeListener(this);
     }
@@ -874,186 +920,226 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ? MediaQuery.paddingOf(context)
         : null;
 
-    final focusRoot = Focus(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleKeyEvent,
-      child: ColoredBox(
-        color: const Color(0xFF0A0B0E),
-        child: SafeArea(
-          child: LayoutBuilder(
-            builder: (context, constraints) => Stack(
-              key: _surfaceKey,
-              fit: StackFit.expand,
-              children: [
-                // Video surface with zoom/pan & pointer dispatch
-                Positioned.fill(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      top: state.fullscreen ? 0 : barHeight,
-                    ),
-                    child: _VideoViewport(
-                      textureId: state.activeTextureId,
-                      status: session.status,
-                      sourceWidth: session.width,
-                      sourceHeight: session.height,
-                      credentialRejected: session.credentialRejected,
-                      trustRejectMessage: session.trustRejectMessage,
-                      displayName: session.displayName,
-                      watchOnly: session.watchOnly,
-                      actualSize: _actualSize,
-                      annotating: _annotating,
-                      annotations: _annotations,
-                      smallWindowMode: state.smallWindowMode,
-                      mobileInsets: mobileInsets,
-                      pointerEpoch: pointerEpoch,
-                      shellRemote: session.shellFileDrag && !session.viewOnlyLocked &&
-                              _menuAnchor == null && _safetyAnchor == null &&
-                              _networkAnchor == null && !_localDialogOpen
-                          ? session.remoteId
-                          : null,
-                      shellClipKey: _surfaceKey,
-                      shellTopInset: state.fullscreen ? (showTopBar ? barHeight : 12) : barHeight,
-                      shellDisplayRevision: session.shellDisplayRevision,
-                      shellForSessionWindow: state.sessionViewId != null,
-                      transformController: _transformCtrl,
-                      onScaleChanged: _updateZoomScale,
-                      onPointerEvent: (flag, nx, ny, wheel, isHover) {
-                        if (!mounted || pointerEpoch != _pointerEpoch) return;
-                        if ((flag == 1 || flag == 3 || flag == 5) &&
-                            _canFocusViewport && !_focusNode.hasPrimaryFocus) {
-                          _focusNode.requestFocus();
-                        }
-                        if (!isHover) {
-                          _flushPendingModifiers();
-                        }
-                        ctrl.sendMouse(
-                          actionFlag: flag,
-                          normX: nx,
-                          normY: ny,
-                          wheelY: wheel,
-                        );
-                      },
-                      onReconnect: () async {
-                        final active = ref
-                            .read(farlinkControllerProvider)
-                            .activeSession;
-                        if (active != null &&
-                            active.remoteId == session.remoteId) {
-                          await _reconnect(ctrl, active);
-                        }
-                      },
-                      onDisconnect: ctrl.disconnectActiveSession,
-                    ),
-                  ),
-                ),
+    final viewportStack = LayoutBuilder(
+      builder: (context, constraints) => Stack(
+        key: _surfaceKey,
+        fit: StackFit.expand,
+        children: [
+          // Video surface with zoom/pan & pointer dispatch
+          Positioned.fill(
+            child: Padding(
+              padding: EdgeInsets.only(
+                top: (state.fullscreen || state.mobileViewer) ? 0 : barHeight,
+              ),
+              child: _VideoViewport(
+                textureId: state.activeTextureId,
+                status: session.status,
+                sourceWidth: session.width,
+                sourceHeight: session.height,
+                credentialRejected: session.credentialRejected,
+                trustRejectMessage: session.trustRejectMessage,
+                displayName: session.displayName,
+                watchOnly: session.watchOnly,
+                actualSize: _actualSize,
+                annotating: _annotating,
+                annotations: _annotations,
+                smallWindowMode: state.smallWindowMode,
+                mobileInsets: mobileInsets,
+                mobileZoomScale: _mobileZoomScale,
+                mobilePanOffset: _mobilePanOffset,
+                mobileTrackpadMode: _mobileTrackpadMode,
+                mobileVirtualCursor: _mobileVirtualCursor,
+                onMobileTransformChanged: (scale, pan) {
+                  setState(() {
+                    _mobileZoomScale = scale;
+                    _mobilePanOffset = pan;
+                  });
+                },
+                onMobileVirtualCursorChanged: (norm) {
+                  setState(() => _mobileVirtualCursor = norm);
+                },
+                pointerEpoch: pointerEpoch,
+                shellRemote: session.shellFileDrag && !session.viewOnlyLocked &&
+                        _menuAnchor == null && _safetyAnchor == null &&
+                        _networkAnchor == null && !_localDialogOpen
+                    ? session.remoteId
+                    : null,
+                shellClipKey: _surfaceKey,
+                shellTopInset: state.fullscreen
+                    ? (showTopBar ? barHeight : 12)
+                    : barHeight,
+                shellDisplayRevision: session.shellDisplayRevision,
+                shellForSessionWindow: state.sessionViewId != null,
+                transformController: _transformCtrl,
+                onScaleChanged: _updateZoomScale,
+                onPointerEvent: (flag, nx, ny, wheel, isHover) {
+                  if (!mounted || pointerEpoch != _pointerEpoch) return;
+                  if ((flag == 1 || flag == 3 || flag == 5) &&
+                      _canFocusViewport && !_focusNode.hasPrimaryFocus) {
+                    _focusNode.requestFocus();
+                  }
+                  if (!isHover) {
+                    _flushPendingModifiers();
+                  }
+                  ctrl.sendMouse(
+                    actionFlag: flag,
+                    normX: nx,
+                    normY: ny,
+                    wheelY: wheel,
+                  );
+                },
+                onReconnect: () async {
+                  final active = ref
+                      .read(farlinkControllerProvider)
+                      .activeSession;
+                  if (active != null && active.remoteId == session.remoteId) {
+                    await _reconnect(ctrl, active);
+                  }
+                },
+                onDisconnect: ctrl.disconnectActiveSession,
+              ),
+            ),
+          ),
 
-                // Top HotZone trigger strip for fullscreen mode (`HotZoneOverlay`)
-                if (state.fullscreen)
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: 12,
-                    child: MouseRegion(
-                      onEnter: (_) => _showHotZone(),
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
+          // Mobile landscape immersive overlay (right-side toolbar + drawer + HUD)
+          if (state.mobileViewer)
+            MobileRemoteControlOverlay(
+              duration: _elapsed,
+              zoomScale: session.watchOnly ? _zoomScale : _mobileZoomScale,
+              touchTrackpadMode: _mobileTrackpadMode,
+              onToggleTouchTrackpadMode: (trackpad) =>
+                  setState(() => _mobileTrackpadMode = trackpad),
+              onResetZoom: _resetMobileZoom,
+              onOpenTextInput: () => _enterRemoteText(ctrl),
+              onDisconnect: () => unawaited(_handleMobileBack(ctrl)),
+            ),
 
-                // Top bar: Small-window top bar OR ControlDeviceTitleBar / HotZone bar
-                AnimatedPositioned(
-                  duration: const Duration(milliseconds: 160),
-                  curve: Curves.easeOut,
-                  top: showTopBar ? 0 : -barHeight,
-                  left: 0,
-                  right: 0,
-                  child: MouseRegion(
-                    onEnter: (_) => _showHotZone(),
-                    onExit: (_) {
-                      if (state.fullscreen) _scheduleHideHotZone();
-                    },
-                    child: state.smallWindowMode
-                        ? _SmallWindowTopBar(
-                            title: session.displayName,
-                            height: barHeight,
-                            leadingInset: macTitleBar ? 84 : 12,
-                            popOutSessionWindow: state.sessionViewId != null,
-                            windowsTitleBar: windowsTitleBar,
-                            opacity: state.smallWindowOpacity,
-                            onOpacityChanged: ctrl.setSmallWindowOpacity,
-                            onRestore: () => ctrl.setSmallWindowMode(false),
-                            onOpenMenu: (anchor) => _openControlCenter(anchor),
-                          )
-                        : _SessionTopBar(
-                            title: session.displayName,
-                            status: session.status,
-                            traversal: session.traversal,
-                            onOpenNetwork: _openNetworkPopover,
-                            displayLabel: session.displayLabel,
-                            privacyBadge: session.privacyBadge,
-                            microphoneActive: session.microphoneActive,
-                            microphoneRequested: session.microphoneRequested,
-                            microphoneDetail: session.microphoneDetail,
-                            onOpenSafety: _openSafetyPopover,
-                            onToggleMicrophone: session.canToggleMicrophone
-                                ? () => ctrl.toggleSessionMicrophone(
-                                      session.remoteId, session.microphoneBinding,
-                                    )
-                                : null,
-                            onSwitchDisplay: session.canSwitchDisplay ? () {
-                              final current = ref.read(farlinkControllerProvider);
-                              final active = current.activeSession;
-                              if (active != null && active.remoteId == session.remoteId &&
-                                  active.displays.binding == session.displayBinding &&
-                                  active.displays.revision == session.displayRevision) {
-                                _selectNextDisplay(current, active);
+          // Top HotZone trigger strip for desktop fullscreen mode (`HotZoneOverlay`)
+          if (state.fullscreen && !state.mobileViewer)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 12,
+              child: MouseRegion(
+                onEnter: (_) => _showHotZone(),
+                child: const SizedBox.expand(),
+              ),
+            ),
+
+          // Desktop top bar: Small-window top bar OR ControlDeviceTitleBar / HotZone bar
+          if (!state.mobileViewer)
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+              top: showTopBar ? 0 : -barHeight,
+              left: 0,
+              right: 0,
+              child: MouseRegion(
+                onEnter: (_) => _showHotZone(),
+                onExit: (_) {
+                  if (state.fullscreen) _scheduleHideHotZone();
+                },
+                child: state.smallWindowMode
+                    ? _SmallWindowTopBar(
+                        title: session.displayName,
+                        height: barHeight,
+                        leadingInset: macTitleBar ? 84 : 12,
+                        popOutSessionWindow: state.sessionViewId != null,
+                        windowsTitleBar: windowsTitleBar,
+                        opacity: state.smallWindowOpacity,
+                        onOpacityChanged: ctrl.setSmallWindowOpacity,
+                        onRestore: () => ctrl.setSmallWindowMode(false),
+                        onOpenMenu: (anchor) => _openControlCenter(anchor),
+                      )
+                    : _SessionTopBar(
+                        title: session.displayName,
+                        status: session.status,
+                        traversal: session.traversal,
+                        onOpenNetwork: _openNetworkPopover,
+                        displayLabel: session.displayLabel,
+                        privacyBadge: session.privacyBadge,
+                        microphoneActive: session.microphoneActive,
+                        microphoneRequested: session.microphoneRequested,
+                        microphoneDetail: session.microphoneDetail,
+                        onOpenSafety: _openSafetyPopover,
+                        onToggleMicrophone: session.canToggleMicrophone
+                            ? () => ctrl.toggleSessionMicrophone(
+                                  session.remoteId,
+                                  session.microphoneBinding,
+                                )
+                            : null,
+                        onSwitchDisplay: session.canSwitchDisplay
+                            ? () {
+                                final current = ref.read(
+                                  farlinkControllerProvider,
+                                );
+                                final active = current.activeSession;
+                                if (active != null &&
+                                    active.remoteId == session.remoteId &&
+                                    active.displays.binding ==
+                                        session.displayBinding &&
+                                    active.displays.revision ==
+                                        session.displayRevision) {
+                                  _selectNextDisplay(current, active);
+                                }
                               }
-                            } : null,
-                            ownsVirtualDisplay: session.ownsVirtual,
-                            onChangeVirtualDisplay: session.canChangeVirtual ? () {
-                              final active = ref.read(farlinkControllerProvider).activeSession;
-                              if (active == null || active.remoteId != session.remoteId ||
-                                  active.displays.binding != session.displayBinding ||
-                                  active.displays.revision != session.displayRevision ||
-                                  (active.displays.ownedVirtualKey != null) != session.ownsVirtual) {
-                                return;
+                            : null,
+                        ownsVirtualDisplay: session.ownsVirtual,
+                        onChangeVirtualDisplay: session.canChangeVirtual
+                            ? () {
+                                final active = ref
+                                    .read(farlinkControllerProvider)
+                                    .activeSession;
+                                if (active == null ||
+                                    active.remoteId != session.remoteId ||
+                                    active.displays.binding !=
+                                        session.displayBinding ||
+                                    active.displays.revision !=
+                                        session.displayRevision ||
+                                    (active.displays.ownedVirtualKey != null) !=
+                                        session.ownsVirtual) {
+                                  return;
+                                }
+                                ctrl.changeSessionVirtualDisplay(
+                                  active,
+                                  ref.read(sessionDisplayToolProvider),
+                                  create: !session.ownsVirtual,
+                                );
                               }
-                              ctrl.changeSessionVirtualDisplay(active, ref.read(sessionDisplayToolProvider),
-                                  create: !session.ownsVirtual);
-                            } : null,
-                            windowsTitleBar: windowsTitleBar,
-                            macSessionWindow:
-                                macTitleBar && state.sessionViewId != null,
-                            popOutSessionWindow: state.sessionViewId != null,
-                            duration: _elapsed,
-                            onWindowsClose: ctrl.disconnectActiveSession,
-                            watchOnly: session.watchOnly,
-                            viewOnlyLocked: session.viewOnlyLocked,
-                            height: barHeight,
-                            leadingInset: macTitleBar ? 84 : 12,
-                            mobile: state.mobileViewer,
-                            onOpenMenu: (anchor) => _openControlCenter(anchor),
-                            onSendText:
-                                session.isConnected && !session.watchOnly
-                                ? () => _enterRemoteText(ctrl)
-                                : null,
-                            fullscreen: state.fullscreen,
-                            showMenuButton:
-                                !state.fullscreen || _hideFullscreenBall,
-                            onToggleWatch: () =>
-                                ctrl.setWatchOnly(!session.watchOnly),
-                            onToggleFullscreen: () =>
-                                ctrl.setFullscreen(!state.fullscreen),
-                          ),
-                  ),
-                ),
+                            : null,
+                        windowsTitleBar: windowsTitleBar,
+                        macSessionWindow:
+                            macTitleBar && state.sessionViewId != null,
+                        popOutSessionWindow: state.sessionViewId != null,
+                        duration: _elapsed,
+                        onWindowsClose: ctrl.disconnectActiveSession,
+                        watchOnly: session.watchOnly,
+                        viewOnlyLocked: session.viewOnlyLocked,
+                        height: barHeight,
+                        leadingInset: macTitleBar ? 84 : 12,
+                        mobile: state.mobileViewer,
+                        onOpenMenu: (anchor) => _openControlCenter(anchor),
+                        onSendText: session.isConnected && !session.watchOnly
+                            ? () => _enterRemoteText(ctrl)
+                            : null,
+                        fullscreen: state.fullscreen,
+                        showMenuButton:
+                            !state.fullscreen || _hideFullscreenBall,
+                        onToggleWatch: () =>
+                            ctrl.setWatchOnly(!session.watchOnly),
+                        onToggleFullscreen: () =>
+                            ctrl.setFullscreen(!state.fullscreen),
+                      ),
+              ),
+            ),
 
-                SessionNetworkHudOverlay(
-                  viewport: constraints.biggest,
-                  visible: state.showStatsOverlay && !state.smallWindowMode,
-                  onClose: ctrl.toggleStatsOverlay,
-                ),
+          if (!state.mobileViewer)
+            SessionNetworkHudOverlay(
+              viewport: constraints.biggest,
+              visible: state.showStatsOverlay && !state.smallWindowMode,
+              onClose: ctrl.toggleStatsOverlay,
+            ),
 
                 if (_networkAnchor case final anchor?)
                   Positioned.fill(
@@ -1082,40 +1168,40 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     ),
                   ),
 
-                // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
-                if (session.watchOnly && !state.smallWindowMode)
-                  Positioned(
-                    bottom: 18,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: ViewModeToolbar(
-                        zoomPercent: _zoomPercent,
-                        viewOnlyLocked: session.viewOnlyLocked,
-                        showSmallWindow: !state.mobileViewer,
-                        smallWindowMode: state.smallWindowMode,
-                        annotating: _annotating,
-                        onToggleAnnotation: session.isConnected
-                            ? () => setState(() => _annotating = !_annotating)
-                            : null,
-                        onClearAnnotations: _annotations.clear,
-                        onZoomOut: () => _setZoom(_zoomScale - 0.25),
-                        onZoomReset: () => _setActualSize(false),
-                        onZoomIn: () => _setZoom(_zoomScale + 0.25),
-                        onToggleSmallWindow: () =>
-                            ctrl.setSmallWindowMode(!state.smallWindowMode),
-                        onReturnToControl: () => ctrl.setWatchOnly(false),
-                      ),
-                    ),
-                  ),
+          // View-mode dedicated bottom toolbar (`ViewModeToolbarView`)
+          if (session.watchOnly && !state.smallWindowMode && !state.mobileViewer)
+            Positioned(
+              bottom: 18,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: ViewModeToolbar(
+                  zoomPercent: _zoomPercent,
+                  viewOnlyLocked: session.viewOnlyLocked,
+                  showSmallWindow: !state.mobileViewer,
+                  smallWindowMode: state.smallWindowMode,
+                  annotating: _annotating,
+                  onToggleAnnotation: session.isConnected
+                      ? () => setState(() => _annotating = !_annotating)
+                      : null,
+                  onClearAnnotations: _annotations.clear,
+                  onZoomOut: () => _setZoom(_zoomScale - 0.25),
+                  onZoomReset: () => _setActualSize(false),
+                  onZoomIn: () => _setZoom(_zoomScale + 0.25),
+                  onToggleSmallWindow: () =>
+                      ctrl.setSmallWindowMode(!state.smallWindowMode),
+                  onReturnToControl: () => ctrl.setWatchOnly(false),
+                ),
+              ),
+            ),
 
-                if (!state.smallWindowMode &&
-                    state.fullscreen &&
-                    !_hideFullscreenBall)
-                  FloatingBallOverlay(
-                    onOpen: (anchor) =>
-                        _openControlCenter(anchor, fromBall: true),
-                  ),
+          if (!state.mobileViewer &&
+              !state.smallWindowMode &&
+              state.fullscreen &&
+              !_hideFullscreenBall)
+            FloatingBallOverlay(
+              onOpen: (anchor) => _openControlCenter(anchor, fromBall: true),
+            ),
 
                 // Small-window corner opacity badge when dimmed
                 if (state.smallWindowMode && state.smallWindowOpacity < 0.99)
@@ -1164,10 +1250,25 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       ),
                     ),
                   ),
-              ],
-            ),
-          ),
-        ),
+        ],
+      ),
+    );
+
+    final focusRoot = Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _handleKeyEvent,
+      child: ColoredBox(
+        color: const Color(0xFF0A0B0E),
+        child: state.mobileViewer
+            ? SafeArea(
+                top: false,
+                bottom: false,
+                left: true,
+                right: true,
+                child: viewportStack,
+              )
+            : SafeArea(child: viewportStack),
       ),
     );
     if (!state.mobileViewer) {
@@ -1207,6 +1308,12 @@ class _VideoViewport extends StatelessWidget {
     required this.annotations,
     required this.smallWindowMode,
     required this.mobileInsets,
+    required this.mobileZoomScale,
+    required this.mobilePanOffset,
+    required this.mobileTrackpadMode,
+    required this.mobileVirtualCursor,
+    required this.onMobileTransformChanged,
+    required this.onMobileVirtualCursorChanged,
     required this.pointerEpoch,
     required this.shellRemote,
     required this.shellClipKey,
@@ -1233,6 +1340,12 @@ class _VideoViewport extends StatelessWidget {
   final ViewAnnotations annotations;
   final bool smallWindowMode;
   final EdgeInsets? mobileInsets;
+  final double mobileZoomScale;
+  final Offset mobilePanOffset;
+  final bool mobileTrackpadMode;
+  final Offset mobileVirtualCursor;
+  final void Function(double scale, Offset pan) onMobileTransformChanged;
+  final ValueChanged<Offset> onMobileVirtualCursorChanged;
   final int pointerEpoch;
   final String? shellRemote;
   final GlobalKey shellClipKey;
@@ -1347,6 +1460,24 @@ class _VideoViewport extends StatelessWidget {
             ? source.width / (dpr * fitted.width)
             : 1.0;
         final insets = mobileInsets;
+        if (insets != null && !watchOnly) {
+          return ClipRect(
+            child: _MobileZoomPointerViewport(
+              key: ValueKey(pointerEpoch),
+              textureId: textureId!,
+              viewportSize: constraints.biggest,
+              fittedSize: fitted,
+              insets: insets,
+              zoomScale: mobileZoomScale,
+              panOffset: mobilePanOffset,
+              trackpadMode: mobileTrackpadMode,
+              virtualCursorNorm: mobileVirtualCursor,
+              onTransformChanged: onMobileTransformChanged,
+              onVirtualCursorChanged: onMobileVirtualCursorChanged,
+              send: onPointerEvent,
+            ),
+          );
+        }
         final picture = Center(
           child: SizedBox.fromSize(
             size: fitted,
@@ -1373,13 +1504,7 @@ class _VideoViewport extends StatelessWidget {
                     shellTopInset: shellTopInset,
                     shellDisplayRevision: shellDisplayRevision,
                     shellForSessionWindow: shellForSessionWindow,
-                    mobileLayout: insets == null
-                        ? null
-                        : (
-                            viewport: constraints.biggest,
-                            insets: insets,
-                            scale: pixelScale,
-                          ),
+                    mobileLayout: null,
                     send: onPointerEvent,
                   ),
           ),
@@ -1416,6 +1541,478 @@ class _VideoViewport extends StatelessWidget {
           child: scaled,
         );
       },
+    );
+  }
+}
+
+enum _MobileTwoFingerGesture { undecided, scrollWheel, pinchZoom }
+
+/// Mobile interactive viewport supporting:
+/// - Direct touch or virtual cursor trackpad single-finger control
+/// - Two-finger vertical & horizontal swipe -> remote vertical/horizontal wheel
+/// - Two-finger pinch -> smooth zoom (1.0x–4.0x) and focal-anchored pan
+/// - Two-finger tap -> remote right-click
+class _MobileZoomPointerViewport extends StatefulWidget {
+  const _MobileZoomPointerViewport({
+    super.key,
+    required this.textureId,
+    required this.viewportSize,
+    required this.fittedSize,
+    required this.insets,
+    required this.zoomScale,
+    required this.panOffset,
+    required this.trackpadMode,
+    required this.virtualCursorNorm,
+    required this.onTransformChanged,
+    required this.onVirtualCursorChanged,
+    required this.send,
+  });
+
+  final int textureId;
+  final Size viewportSize;
+  final Size fittedSize;
+  final EdgeInsets insets;
+  final double zoomScale;
+  final Offset panOffset;
+  final bool trackpadMode;
+  final Offset virtualCursorNorm;
+  final void Function(double scale, Offset pan) onTransformChanged;
+  final ValueChanged<Offset> onVirtualCursorChanged;
+  final _RemotePointerDispatch send;
+
+  @override
+  State<_MobileZoomPointerViewport> createState() =>
+      _MobileZoomPointerViewportState();
+}
+
+class _MobileZoomPointerViewportState
+    extends State<_MobileZoomPointerViewport> {
+  int? _primaryPointer;
+  int _buttons = 0;
+  bool _primaryIsTouch = true;
+  bool _useCurrentTransform = false;
+  bool _trackpadMoved = false;
+  Offset? _lastPrimaryPos;
+  Offset? _lastValidNorm;
+  Duration? _firstTouchDownStamp;
+
+  final Map<int, Offset> _touchPoints = <int, Offset>{};
+  final Map<int, Offset> _touchStartPoints = <int, Offset>{};
+  bool _twoFingerActive = false;
+  _MobileTwoFingerGesture _twoFingerGesture = _MobileTwoFingerGesture.undecided;
+  Offset? _twoFingerStartMid;
+  Offset? _twoFingerLastMid;
+  double _twoFingerStartDist = 0;
+  double _pinchStartScale = 1.0;
+  Offset _pinchStartPan = Offset.zero;
+
+  @override
+  void didUpdateWidget(covariant _MobileZoomPointerViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_primaryPointer != null &&
+        (widget.viewportSize != oldWidget.viewportSize ||
+            widget.fittedSize != oldWidget.fittedSize ||
+            widget.insets != oldWidget.insets)) {
+      _useCurrentTransform = true;
+    }
+  }
+
+  Offset get _pictureOrigin => Offset(
+    (widget.viewportSize.width - widget.fittedSize.width) / 2,
+    (widget.viewportSize.height - widget.fittedSize.height) / 2,
+  );
+
+  Rect get _pictureRect => Rect.fromLTWH(
+    _pictureOrigin.dx + widget.panOffset.dx,
+    _pictureOrigin.dy + widget.panOffset.dy,
+    widget.fittedSize.width * widget.zoomScale,
+    widget.fittedSize.height * widget.zoomScale,
+  );
+
+  Offset? _resolveLocalPosition(PointerEvent event) {
+    if (!mounted) return null;
+    if (event.kind != PointerDeviceKind.touch) {
+      return event.localPosition.isFinite ? event.localPosition : null;
+    }
+    final Offset point;
+    if (_useCurrentTransform) {
+      final box = context.findRenderObject();
+      if (box is! RenderBox ||
+          !box.attached ||
+          !box.hasSize ||
+          box.size.isEmpty) {
+        return null;
+      }
+      final det = box.getTransformTo(null).determinant();
+      if (!det.isFinite || det == 0) return null;
+      point = box.globalToLocal(event.position);
+    } else {
+      point = event.localPosition;
+    }
+    return point.isFinite ? point : null;
+  }
+
+  Offset _viewportToNorm(Offset vp) {
+    final pic = (vp - _pictureOrigin - widget.panOffset) / widget.zoomScale;
+    final norm = Offset(
+      (pic.dx / widget.fittedSize.width).clamp(0.0, 1.0),
+      (pic.dy / widget.fittedSize.height).clamp(0.0, 1.0),
+    );
+    _lastValidNorm = norm;
+    return norm;
+  }
+
+  Offset _clampPan(Offset pan, double scale) {
+    if (scale <= 1.01) return Offset.zero;
+    final scaledW = widget.fittedSize.width * scale;
+    final scaledH = widget.fittedSize.height * scale;
+    final origin = _pictureOrigin;
+    final minX = math.min(0.0, widget.viewportSize.width - origin.dx - scaledW);
+    final maxX = math.max(0.0, -origin.dx);
+    final minY =
+        math.min(0.0, widget.viewportSize.height - origin.dy - scaledH);
+    final maxY = math.max(0.0, -origin.dy);
+    return Offset(
+      pan.dx.clamp(minX, maxX),
+      pan.dy.clamp(minY, maxY),
+    );
+  }
+
+  void _sendNorm(int flag, Offset norm, [double wheel = 0]) {
+    widget.send(flag, norm.dx, norm.dy, wheel, flag == 0 && _buttons == 0);
+  }
+
+  void _buttonsChanged(int next, Offset norm) {
+    for (final (mask, down) in const [
+      (kPrimaryButton, 1),
+      (kSecondaryButton, 3),
+      (kTertiaryButton, 5),
+    ]) {
+      if (((_buttons ^ next) & mask) != 0) {
+        _sendNorm((next & mask) != 0 ? down : down + 1, norm);
+      }
+    }
+    _buttons = next;
+  }
+
+  Offset _midpoint() {
+    if (_touchPoints.isEmpty) return Offset.zero;
+    var sx = 0.0;
+    var sy = 0.0;
+    for (final p in _touchPoints.values) {
+      sx += p.dx;
+      sy += p.dy;
+    }
+    return Offset(sx / _touchPoints.length, sy / _touchPoints.length);
+  }
+
+  double _pairDistance() {
+    if (_touchPoints.length < 2) return 0;
+    final it = _touchPoints.values.iterator;
+    it.moveNext();
+    final a = it.current;
+    it.moveNext();
+    final b = it.current;
+    return (a - b).distance;
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    final pos = _resolveLocalPosition(event);
+    if (pos == null) return;
+    if (event.kind == PointerDeviceKind.touch) {
+      if (_touchPoints.isEmpty &&
+          !widget.trackpadMode &&
+          !_pictureRect.contains(pos)) {
+        return;
+      }
+      if (_touchPoints.isEmpty) {
+        _firstTouchDownStamp = event.timeStamp;
+      }
+      final withinTwoFingerWindow =
+          !_useCurrentTransform &&
+          _firstTouchDownStamp != null &&
+          (event.timeStamp - _firstTouchDownStamp!).inMilliseconds <= 350;
+      if (_touchPoints.isNotEmpty &&
+          !_twoFingerActive &&
+          !withinTwoFingerWindow) {
+        return;
+      }
+      _touchPoints[event.pointer] = pos;
+      _touchStartPoints[event.pointer] = pos;
+
+      if (_touchPoints.length >= 2) {
+        if (!_twoFingerActive) {
+          if (_buttons != 0) {
+            _buttonsChanged(0, _lastValidNorm ?? _viewportToNorm(pos));
+          }
+          _primaryPointer = null;
+          _twoFingerActive = true;
+          _twoFingerGesture = _MobileTwoFingerGesture.undecided;
+          final mid = _midpoint();
+          _twoFingerStartMid = mid;
+          _twoFingerLastMid = mid;
+          _twoFingerStartDist = math.max(1.0, _pairDistance());
+          _pinchStartScale = widget.zoomScale;
+          _pinchStartPan = widget.panOffset;
+        }
+        return;
+      }
+    } else if (!_pictureRect.contains(pos)) {
+      return;
+    }
+
+    if (_primaryPointer != null) return;
+    _primaryPointer = event.pointer;
+    _primaryIsTouch = event.kind == PointerDeviceKind.touch;
+    _lastPrimaryPos = pos;
+    _trackpadMoved = false;
+
+    if (_primaryIsTouch && widget.trackpadMode) {
+      return;
+    }
+    final norm = _viewportToNorm(pos);
+    final nextButtons = _primaryIsTouch
+        ? (event.buttons != 0 ? event.buttons : kPrimaryButton)
+        : event.buttons;
+    _buttonsChanged(nextButtons, norm);
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    final pos = _resolveLocalPosition(event);
+    if (pos == null) return;
+    if (event.kind == PointerDeviceKind.touch) {
+      if (_touchPoints.containsKey(event.pointer)) {
+        _touchPoints[event.pointer] = pos;
+      }
+      if (_twoFingerActive) {
+        if (_touchPoints.length < 2) return;
+        final mid = _midpoint();
+        final prevMid = _twoFingerLastMid ?? mid;
+        final midStep = mid - prevMid;
+        _twoFingerLastMid = mid;
+        final curDist = math.max(1.0, _pairDistance());
+
+        if (_twoFingerGesture == _MobileTwoFingerGesture.undecided) {
+          final keys = _touchPoints.keys.take(2).toList(growable: false);
+          final v1 = _touchPoints[keys[0]]! - _touchStartPoints[keys[0]]!;
+          final v2 = _touchPoints[keys[1]]! - _touchStartPoints[keys[1]]!;
+          final dot = v1.dx * v2.dx + v1.dy * v2.dy;
+          final distDelta = (curDist - _twoFingerStartDist).abs();
+          final scaleRatio = curDist / _twoFingerStartDist;
+          final totalMidMove = (mid - (_twoFingerStartMid ?? mid)).distance;
+
+          if ((distDelta >= 16 &&
+                  (scaleRatio >= 1.10 || scaleRatio <= 0.91) &&
+                  dot <= 25) ||
+              distDelta >= 28) {
+            _twoFingerGesture = _MobileTwoFingerGesture.pinchZoom;
+          } else if (totalMidMove >= 10 && dot > 0) {
+            _twoFingerGesture = _MobileTwoFingerGesture.scrollWheel;
+          }
+        }
+
+        if (_twoFingerGesture == _MobileTwoFingerGesture.pinchZoom) {
+          final nextScale =
+              (_pinchStartScale * (curDist / _twoFingerStartDist))
+                  .clamp(1.0, 4.0);
+          final startMid = _twoFingerStartMid ?? mid;
+          final anchorPic =
+              (startMid - _pictureOrigin - _pinchStartPan) / _pinchStartScale;
+          final rawPan = mid - _pictureOrigin - anchorPic * nextScale;
+          final clampedPan = _clampPan(rawPan, nextScale);
+          widget.onTransformChanged(
+            nextScale <= 1.01 ? 1.0 : nextScale,
+            nextScale <= 1.01 ? Offset.zero : clampedPan,
+          );
+        } else if (_twoFingerGesture == _MobileTwoFingerGesture.scrollWheel) {
+          final norm = _viewportToNorm(mid);
+          if (midStep.dy != 0) _sendNorm(7, norm, midStep.dy);
+          if (midStep.dx != 0) _sendNorm(8, norm, midStep.dx);
+        }
+        return;
+      }
+    }
+
+    if (_primaryPointer != event.pointer) return;
+    final prev = _lastPrimaryPos ?? pos;
+    final delta = pos - prev;
+    _lastPrimaryPos = pos;
+
+    if (_primaryIsTouch && widget.trackpadMode) {
+      if (!_trackpadMoved &&
+          (pos - (_touchStartPoints[event.pointer] ?? pos)).distance >= 4) {
+        _trackpadMoved = true;
+      }
+      if (_trackpadMoved) {
+        final nextCursor = Offset(
+          (widget.virtualCursorNorm.dx +
+                  delta.dx / (widget.fittedSize.width * widget.zoomScale))
+              .clamp(0.0, 1.0),
+          (widget.virtualCursorNorm.dy +
+                  delta.dy / (widget.fittedSize.height * widget.zoomScale))
+              .clamp(0.0, 1.0),
+        );
+        widget.onVirtualCursorChanged(nextCursor);
+        _sendNorm(0, nextCursor);
+      }
+      return;
+    }
+
+    final norm = _viewportToNorm(pos);
+    final nextButtons = _primaryIsTouch && event.buttons == 0
+        ? kPrimaryButton
+        : event.buttons;
+    _buttonsChanged(nextButtons, norm);
+    _sendNorm(0, norm);
+  }
+
+  void _onPointerEnd(PointerEvent event) {
+    if (event.kind == PointerDeviceKind.touch) {
+      _touchPoints.remove(event.pointer);
+      _touchStartPoints.remove(event.pointer);
+      if (_touchPoints.isEmpty) _firstTouchDownStamp = null;
+
+      if (_twoFingerActive) {
+        if (event is PointerCancelEvent) {
+          _twoFingerGesture = _MobileTwoFingerGesture.scrollWheel;
+        }
+        if (_touchPoints.isEmpty) {
+          if (mounted &&
+              _twoFingerGesture == _MobileTwoFingerGesture.undecided) {
+            final mid = _twoFingerLastMid ?? _twoFingerStartMid;
+            if (mid != null) {
+              final norm = widget.trackpadMode
+                  ? widget.virtualCursorNorm
+                  : _viewportToNorm(mid);
+              _sendNorm(0, norm);
+              _sendNorm(3, norm);
+              _sendNorm(4, norm);
+            }
+          }
+          _twoFingerActive = false;
+          _twoFingerGesture = _MobileTwoFingerGesture.undecided;
+          _twoFingerStartMid = null;
+          _twoFingerLastMid = null;
+          _twoFingerStartDist = 0;
+          _primaryPointer = null;
+          _buttons = 0;
+          _useCurrentTransform = false;
+          _lastPrimaryPos = null;
+          _lastValidNorm = null;
+        }
+        return;
+      }
+    }
+
+    if (_primaryPointer != event.pointer) return;
+    if (mounted) {
+      if (_primaryIsTouch && widget.trackpadMode) {
+        if (!_trackpadMoved && event is PointerUpEvent) {
+          _sendNorm(0, widget.virtualCursorNorm);
+          _sendNorm(1, widget.virtualCursorNorm);
+          _sendNorm(2, widget.virtualCursorNorm);
+        }
+      } else if (_buttons != 0) {
+        final pos = _resolveLocalPosition(event);
+        final norm = pos != null ? _viewportToNorm(pos) : _lastValidNorm;
+        if (norm != null) {
+          _buttonsChanged(0, norm);
+        } else {
+          _buttons = 0;
+        }
+      }
+    }
+    _primaryPointer = null;
+    _buttons = 0;
+    _useCurrentTransform = false;
+    _trackpadMoved = false;
+    _lastPrimaryPos = null;
+    _lastValidNorm = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final origin = _pictureOrigin;
+    final matrix = Matrix4.identity()
+      ..translateByDouble(
+        origin.dx + widget.panOffset.dx,
+        origin.dy + widget.panOffset.dy,
+        0,
+        1,
+      )
+      ..scaleByDouble(widget.zoomScale, widget.zoomScale, 1, 1);
+
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerHover: (event) {
+        final pos = event.localPosition;
+        if (!pos.isFinite || !_pictureRect.contains(pos)) return;
+        _sendNorm(0, _viewportToNorm(pos));
+      },
+      onPointerDown: _onPointerDown,
+      onPointerMove: _onPointerMove,
+      onPointerUp: _onPointerEnd,
+      onPointerCancel: _onPointerEnd,
+      onPointerSignal: (event) {
+        if (event is PointerScrollEvent && _pictureRect.contains(event.localPosition)) {
+          final norm = _viewportToNorm(event.localPosition);
+          if (event.scrollDelta.dy != 0) {
+            _sendNorm(7, norm, -event.scrollDelta.dy);
+          }
+          if (event.scrollDelta.dx != 0) {
+            _sendNorm(8, norm, -event.scrollDelta.dx);
+          }
+        }
+      },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Transform(
+            alignment: Alignment.topLeft,
+            transform: matrix,
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox.fromSize(
+                size: widget.fittedSize,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Texture(
+                      textureId: widget.textureId,
+                      filterQuality: FilterQuality.medium,
+                    ),
+                    if (widget.trackpadMode)
+                      Positioned(
+                        left:
+                            widget.virtualCursorNorm.dx *
+                                widget.fittedSize.width -
+                            7,
+                        top:
+                            widget.virtualCursorNorm.dy *
+                                widget.fittedSize.height -
+                            7,
+                        child: IgnorePointer(
+                          child: Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: const Color(0xCCFFFFFF),
+                              border: Border.all(
+                                color: const Color(0xFF111827),
+                                width: 1.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

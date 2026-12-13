@@ -142,8 +142,8 @@ void main() {
       ('windows', false, true),
       ('windows', true, null),
       ('macos', true, 'false'),
-      ('android', true, true),
-      ('ios', true, false),
+      ('android', true, null),
+      ('ios', true, null),
     ]) {
       core.publish(setting, platform: platform, live: live);
       await tester.pumpAndSettle();

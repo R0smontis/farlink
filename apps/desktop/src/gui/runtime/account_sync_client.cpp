@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 #include <minirtc.h>
@@ -18,6 +19,7 @@
 #include <openssl/x509v3.h>
 
 #if defined(__linux__)
+#include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
 #include <pthread.h>

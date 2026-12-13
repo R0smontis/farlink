@@ -131,6 +131,8 @@ typedef struct {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceivePrivacyStatus:(NSData *)data;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveWallpaperPreview:(NSDictionary<NSString *, id> *)preview;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didSendPrivacyRequest:(uint32_t)requestID success:(BOOL)success;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didUpdateFileTransfer:(NSString *)fileName

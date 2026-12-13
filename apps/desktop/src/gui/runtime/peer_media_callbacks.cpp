@@ -287,6 +287,12 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     {
       std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
       const auto now = std::chrono::steady_clock::now();
+      if (background_snapshot_only &&
+          (!runtime->config_center_->IsSaveRemotePreviews() ||
+           (runtime->config_center_->UseWallpaperPreview() && props->wallpaper_preview_))) {
+        props->streaming_ = true;
+        return;
+      }
       if (background_snapshot_only && props->thumbnail_frame_ &&
           !props->thumbnail_frame_->empty() &&
           props->background_snapshot_time_ !=
@@ -379,7 +385,9 @@ void PeerEventHandler::OnReceiveAudioBuffer(
   std::lock_guard delivery_lock(runtime->audio_delivery_mutex_);
   const auto session =
       runtime->FindRemoteSession(handler->ConnectionKey(user_id, user_id_size));
-  if (!session || session->closing_ || !session->audio_allowed_.load()) return;
+  if (!session || session->peer_events_.get() != handler || session->closing_ ||
+      session->connection_status_ != MiniRtcConnectionConnected ||
+      !session->audio_capture_button_pressed_.load()) return;
   runtime->audio_buffer_fresh_ = true;
 
   runtime->devices_.PushAudio(session->remote_id_, data, size);

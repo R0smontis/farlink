@@ -165,7 +165,6 @@ struct RemoteSession {
   std::atomic<bool> clipboard_allowed_{false};
   std::atomic<bool> clipboard_requested_{true};
   std::atomic<uint64_t> input_generation_{0};
-  std::atomic<bool> audio_allowed_{false};
   std::atomic<int> gallery_preview_width_{0};
   std::mutex gallery_frame_mutex_;
   std::vector<unsigned char> gallery_rgba_;
@@ -228,7 +227,8 @@ struct RemoteSession {
   bool rejoin_ = false;
   bool enable_mouse_control_ = true;
   bool mouse_controller_is_started_ = false;
-  bool audio_capture_button_pressed_ = true;
+  // One playback preference for both subscription requests and audio delivery.
+  std::atomic<bool> audio_capture_button_pressed_{true};
   bool control_mouse_ = true;
   // Explicit view-only intent also excludes this session from gallery group input.
   // A background gallery preview alone does not impose that restriction.
@@ -258,6 +258,9 @@ struct RemoteSession {
   // Retains the most recent background CPU frame across disconnect cleanup
   // so closing a background window can still update its recent-item thumbnail.
   std::shared_ptr<std::vector<unsigned char>> thumbnail_frame_;
+  // Validated JPEG from this host. Protected by video_frame_mutex_ and kept
+  // until the final history write even if the renderer has already shut down.
+  std::shared_ptr<const std::string> wallpaper_preview_;
   int thumbnail_width_ = 0;
   int thumbnail_height_ = 0;
   std::chrono::steady_clock::time_point background_snapshot_time_;

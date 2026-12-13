@@ -218,6 +218,10 @@ void Data(const char* data, size_t size, const char*, size_t,
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
   if (name == kControlStream) {
     const auto message = json::parse(data, data + size, nullptr, false);
+    if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview") {
+      ctx->owner->Event(4, data, size);
+      return;
+    }
     if (message.is_object() && message.value("type", json{}) == "device_trust_rejected") {
       const auto value = message.find("reason");
       const std::string reason = value != message.end() && value->is_string()

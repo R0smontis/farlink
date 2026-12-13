@@ -47,6 +47,7 @@ class LocalDeviceState {
     this.confirmIncomingConnections,
     this.incomingConfirmationUi,
     bool? saveRemotePreviews,
+    this.reportedRemotePreviewSource,
     this.privacyOnConnect = false,
     this.hostFileTransferAllowed,
     this.microphonePlaybackAllowed,
@@ -96,6 +97,10 @@ class LocalDeviceState {
   // Keep the effective legacy default distinct from a reported preference.
   final bool? savedRemotePreviews;
   bool get saveRemotePreviews => savedRemotePreviews ?? true;
+  // 'wallpaper' (default) or 'screenshot'. Null means unsupported/unreported.
+  final String? reportedRemotePreviewSource;
+  String get remotePreviewSource =>
+      reportedRemotePreviewSource == 'screenshot' ? 'screenshot' : 'wallpaper';
   final bool privacyOnConnect;
   final bool? hostFileTransferAllowed;
   final bool? microphonePlaybackAllowed;
@@ -165,6 +170,12 @@ class LocalDeviceState {
       },
       saveRemotePreviews: switch (j['save_remote_previews']) {
         final bool value => value,
+        _ => null,
+      },
+      reportedRemotePreviewSource: switch (j['remote_preview_source']) {
+        final String value
+            when value == 'wallpaper' || value == 'screenshot' =>
+          value,
         _ => null,
       },
       privacyOnConnect: j['privacy_on_connect'] as bool? ?? false,

@@ -134,9 +134,10 @@ class FarlinkAppState {
   String? get configuredReceiveDirectory => snapshot.coreLoaded && !mobileViewer
       ? snapshot.local.fileTransferSavePath
       : null;
-  bool? get configuredSaveRemotePreviews => snapshot.coreLoaded && !mobileViewer
-      ? snapshot.local.savedRemotePreviews
-      : null;
+  bool? get configuredSaveRemotePreviews =>
+      snapshot.coreLoaded ? snapshot.local.savedRemotePreviews : null;
+  String? get configuredRemotePreviewSource =>
+      snapshot.coreLoaded ? snapshot.local.reportedRemotePreviewSource : null;
   bool? get configuredSameAccountControl => snapshot.coreLoaded && !mobileViewer
       ? snapshot.local.allowSameAccountControl
       : null;
@@ -360,6 +361,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String _mobileDeviceId = '';
   String _mobileTrustedCertFingerprint = '';
   String _mobileTrustedCertPem = '';
+  bool? _mobileSaveRemotePreviews;
+  String? _mobileRemotePreviewSource;
+  List<DeviceEntry> _mobileDevices = const [];
   MobileAccountSession? _mobileAccountSession;
   AccountState _mobileAccountState = const AccountState();
   int _mobileAccountGeneration = 0;
@@ -411,6 +415,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
       _mobileTrustedCertFingerprint =
           settings['trustedCertFingerprint'] as String? ?? '';
+      _applyMobilePreviewPayload(settings);
       final savedRaw = await FarlinkNativeBridge.loadMobileAccountSession();
       if (!mounted) return;
       final restored = MobileAccountSession.tryFromJsonString(savedRaw);
@@ -427,6 +432,32 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       }
     } catch (_) {
       if (mounted) _publishMobileLocal(error: '无法初始化远控核心');
+    }
+  }
+
+  void _applyMobilePreviewPayload(Map<String, dynamic> payload) {
+    final rawSettings = payload['settings'];
+    if (rawSettings is Map) {
+      final map = Map<String, dynamic>.from(rawSettings);
+      if (map['save_remote_previews'] case final bool save) {
+        _mobileSaveRemotePreviews = save;
+      }
+      if (map['remote_preview_source'] case final String src
+          when src == 'wallpaper' || src == 'screenshot') {
+        _mobileRemotePreviewSource = src;
+      }
+    }
+    final rawDevices = payload['devices'];
+    if (rawDevices is List) {
+      final parsed = <DeviceEntry>[];
+      for (final item in rawDevices) {
+        if (item is Map) {
+          parsed.add(
+            DeviceEntry.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+      _mobileDevices = parsed;
     }
   }
 
@@ -458,9 +489,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           serverPort: _mobilePort,
           trustedServerCertFingerprint: _mobileTrustedCertFingerprint,
           trustedServerCertManaged: _mobileTrustedCertFingerprint.isNotEmpty,
+          saveRemotePreviews: _mobileSaveRemotePreviews,
+          reportedRemotePreviewSource: _mobileRemotePreviewSource,
           lanAvailable: _mobileReady,
         ),
         account: account,
+        devices: _mobileDevices,
       ),
     );
   }
@@ -473,6 +507,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (args['trustedCertFingerprint'] case final String fp) {
         _mobileTrustedCertFingerprint = fp;
       }
+      _publishMobileLocal();
+      return;
+    }
+    if (method == 'mobilePreviewState') {
+      _applyMobilePreviewPayload(args);
       _publishMobileLocal();
       return;
     }
@@ -563,6 +602,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     String host = '',
     int port = 0,
     String remoteId = '',
+    String savedDeviceId = '',
     required String password,
     required bool rememberPassword,
     required bool viewOnly,
@@ -583,7 +623,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       watchOnly: viewOnly,
       viewOnlyLocked: viewOnly,
       qualityPreset: 2,
-      audioMuted: true,
+      audioMuted: false,
     );
     state = state.copyWith(
       activeSessionId: id,
@@ -600,6 +640,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         password: password,
         viewOnly: viewOnly,
         rememberPassword: rememberPassword,
+        savedDeviceId: savedDeviceId,
       );
       if (mounted && _mobileAttempt == attempt) {
         state = state.copyWith(activeTextureId: texture);
@@ -1274,6 +1315,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       await _connectMobile(
         host: host,
         port: port,
+        savedDeviceId: savedDeviceId,
         password: password,
         rememberPassword: rememberPassword,
         viewOnly: viewOnly,
@@ -2094,6 +2136,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   bool setSaveRemotePreviews(bool enabled) {
     if (state.configuredSaveRemotePreviews == null) return false;
+    if (state.mobileViewer) {
+      if (_mobileSaveRemotePreviews == enabled) return true;
+      unawaited(_setMobileSaveRemotePreviews(enabled));
+      return true;
+    }
     _pullSnapshot(force: true);
     final saved = state.configuredSaveRemotePreviews;
     if (saved == null) return false;
@@ -2114,10 +2161,93 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     return true;
   }
 
+  Future<bool> _setMobileSaveRemotePreviews(bool enabled) async {
+    final ok = await FarlinkNativeBridge.setMobileSaveRemotePreviews(enabled);
+    if (!mounted) return false;
+    if (!ok) {
+      emitToast('无法保存预览图设置', isError: true);
+      return false;
+    }
+    _mobileSaveRemotePreviews = enabled;
+    if (!enabled) {
+      _mobileDevices = [
+        for (final d in _mobileDevices)
+          DeviceEntry(
+            id: d.id,
+            displayName: d.displayName,
+            hostName: d.hostName,
+            lan: d.lan,
+            endpoint: d.endpoint,
+            lanAddress: d.lanAddress,
+            lanPort: d.lanPort,
+            lanDeviceId: d.lanDeviceId,
+            online: d.online,
+            presenceKnown: d.presenceKnown,
+            connected: d.connected,
+            platform: d.platform,
+            wakeMac: d.wakeMac,
+            hasSavedPassword: d.hasSavedPassword,
+            autoPaired: d.autoPaired,
+            thumbnailPath: '',
+            fromAccount: d.fromAccount,
+          ),
+      ];
+    }
+    _publishMobileLocal();
+    emitToast('已保存预览图设置');
+    return true;
+  }
+
+  bool setRemotePreviewSource(String source) {
+    if (source != 'wallpaper' && source != 'screenshot') return false;
+    if (state.configuredRemotePreviewSource == null) return false;
+    if (state.mobileViewer) {
+      if (_mobileRemotePreviewSource == source) return true;
+      unawaited(_setMobileRemotePreviewSource(source));
+      return true;
+    }
+    _pullSnapshot(force: true);
+    final saved = state.configuredRemotePreviewSource;
+    if (saved == null) return false;
+    if (saved == source) return true;
+
+    final rc = sendRemotePreviewSourceRequest(source);
+    if (rc != 0) {
+      emitToast('无法保存预览图来源设置', isError: true);
+      return false;
+    }
+    _pullSnapshot(force: true);
+    if (state.configuredRemotePreviewSource != source) {
+      emitToast('桌面核心未确认保存预览图来源', isError: true);
+      return false;
+    }
+    emitToast(source == 'wallpaper' ? '预览图已设为远端桌面壁纸' : '预览图已设为实时画面截图');
+    return true;
+  }
+
+  Future<bool> _setMobileRemotePreviewSource(String source) async {
+    final ok = await FarlinkNativeBridge.setMobileRemotePreviewSource(source);
+    if (!mounted) return false;
+    if (!ok) {
+      emitToast('无法保存预览图来源设置', isError: true);
+      return false;
+    }
+    _mobileRemotePreviewSource = source;
+    _publishMobileLocal();
+    emitToast(source == 'wallpaper' ? '预览图已设为远端桌面壁纸' : '预览图已设为实时画面截图');
+    return true;
+  }
+
   @protected
   int? sendSaveRemotePreviewsRequest(bool enabled) => _ffi?.updateSettingsJson(
     jsonEncode({'save_remote_previews': enabled}),
   );
+
+  @protected
+  int? sendRemotePreviewSourceRequest(String source) =>
+      _ffi?.updateSettingsJson(
+        jsonEncode({'remote_preview_source': source}),
+      );
 
   Future<bool> updateSettings(Map<String, dynamic> patch) async {
     if (state.mobileViewer) {

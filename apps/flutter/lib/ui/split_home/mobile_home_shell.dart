@@ -424,6 +424,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     _MobileDeviceCard(
                       device: d,
                       online: true,
+                      onQuickConnect: () {
+                        ctrl.selectDevice(d.id);
+                        unawaited(widget.onConnectDevice(d, viewOnly: false));
+                      },
                       onTap: () {
                         ctrl.selectDevice(d.id);
                         _pushSubView(_MobileSubView.deviceDetail);
@@ -445,6 +449,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       _MobileDeviceCard(
                         device: d,
                         online: false,
+                        onQuickConnect: () {
+                          ctrl.selectDevice(d.id);
+                          unawaited(widget.onConnectDevice(d, viewOnly: false));
+                        },
                         onTap: () {
                           ctrl.selectDevice(d.id);
                           _pushSubView(_MobileSubView.deviceDetail);
@@ -647,6 +655,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     _MobileDeviceCard(
                       device: d,
                       online: d.online,
+                      onQuickConnect: () => widget.onConnectPartner(d.id),
                       onTap: () => widget.onConnectPartner(d.id),
                     ),
                 ],
@@ -1064,15 +1073,43 @@ class _MobileSectionHeader extends StatelessWidget {
   }
 }
 
+Widget _buildDevicePreviewImage(
+  File file, {
+  required String platform,
+  required bool online,
+  double iconSize = 28,
+}) {
+  final stat = file.statSync();
+  final cacheKey = '${file.path}@${stat.modified.millisecondsSinceEpoch}:${stat.size}';
+  return Opacity(
+    opacity: online ? 0.96 : 0.45,
+    child: Image.file(
+      file,
+      key: ValueKey(cacheKey),
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      errorBuilder: (_, __, ___) => Center(
+        child: PlatformRoundedTile(
+          platform: platform,
+          size: iconSize,
+          active: online,
+        ),
+      ),
+    ),
+  );
+}
+
 class _MobileDeviceCard extends StatelessWidget {
   const _MobileDeviceCard({
     required this.device,
     required this.online,
+    required this.onQuickConnect,
     required this.onTap,
   });
 
   final DeviceEntry device;
   final bool online;
+  final VoidCallback onQuickConnect;
   final VoidCallback onTap;
 
   @override
@@ -1086,146 +1123,159 @@ class _MobileDeviceCard extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          height: 88,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-            borderRadius: BorderRadius.circular(14),
-            boxShadow: isDark
-                ? null
-                : const [
-                    BoxShadow(
-                      color: Color(0x0A000000),
-                      blurRadius: 10,
-                      offset: Offset(0, 2),
-                    ),
-                  ],
-          ),
-          child: Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: SizedBox(
-                  width: 112,
-                  height: double.infinity,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      ColoredBox(
-                        color: const Color(0xFF14171D),
-                        child: hasThumb
-                            ? Opacity(
-                                opacity: online ? 0.96 : 0.45,
-                                child: Image.file(
+      child: Container(
+        height: 88,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
+          borderRadius: BorderRadius.circular(14),
+          boxShadow: isDark
+              ? null
+              : const [
+                  BoxShadow(
+                    color: Color(0x0A000000),
+                    blurRadius: 10,
+                    offset: Offset(0, 2),
+                  ),
+                ],
+        ),
+        child: Row(
+          children: [
+            Semantics(
+              button: true,
+              label: '进入远程控制 ${device.displayName.isNotEmpty ? device.displayName : device.id}',
+              child: GestureDetector(
+                key: ValueKey('mobile-preview-connect-${device.id}'),
+                onTap: onQuickConnect,
+                behavior: HitTestBehavior.opaque,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: SizedBox(
+                    width: 118,
+                    height: double.infinity,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ColoredBox(
+                          color: const Color(0xFF14171D),
+                          child: hasThumb
+                              ? _buildDevicePreviewImage(
                                   thumbFile,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, __, ___) => Center(
-                                    child: PlatformRoundedTile(
-                                      platform: device.platform,
-                                      size: 28,
-                                      active: online,
-                                    ),
+                                  platform: device.platform,
+                                  online: online,
+                                )
+                              : Center(
+                                  child: PlatformRoundedTile(
+                                    platform: device.platform,
+                                    size: 28,
+                                    active: online,
                                   ),
                                 ),
-                              )
-                            : Center(
-                                child: PlatformRoundedTile(
-                                  platform: device.platform,
-                                  size: 28,
-                                  active: online,
-                                ),
-                              ),
-                      ),
-                      Positioned(
-                        left: 5,
-                        top: 5,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0x99000000),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: online
-                                      ? tokens.onlineGreen
-                                      : tokens.tileGray,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                online ? '在线' : '离线',
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: Color(0xFFFFFFFF),
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      device.displayName.isNotEmpty
-                          ? device.displayName
-                          : device.id,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        PlatformRoundedTile(
-                          platform: device.platform,
-                          size: 16,
-                          active: online,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            device.lan ? device.endpoint : device.id,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: tokens.textMuted,
+                        Positioned(
+                          left: 5,
+                          top: 5,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0x99000000),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: online
+                                        ? tokens.onlineGreen
+                                        : tokens.tileGray,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  online ? '在线' : '离线',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: Color(0xFFFFFFFF),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ],
                     ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: GestureDetector(
+                onTap: onTap,
+                behavior: HitTestBehavior.opaque,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            device.displayName.isNotEmpty
+                                ? device.displayName
+                                : device.id,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: tokens.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              PlatformRoundedTile(
+                                platform: device.platform,
+                                size: 16,
+                                active: online,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  device.lan ? device.endpoint : device.id,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: tokens.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      LucideIcons.chevronRight,
+                      size: 16,
+                      color: tokens.textMuted,
+                    ),
                   ],
                 ),
               ),
-              Icon(LucideIcons.chevronRight, size: 16, color: tokens.textMuted),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -1395,14 +1445,11 @@ class _MobileDeviceDetailView extends StatelessWidget {
                                 ColoredBox(
                                   color: const Color(0xFF14161A),
                                   child: hasThumb
-                                      ? Opacity(
-                                          opacity: isOnline ? 0.96 : 0.45,
-                                          child: Image.file(
-                                            thumbFile,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, __, ___) =>
-                                                const SizedBox.shrink(),
-                                          ),
+                                      ? _buildDevicePreviewImage(
+                                          thumbFile,
+                                          platform: device.platform,
+                                          online: isOnline,
+                                          iconSize: 42,
                                         )
                                       : null,
                                 ),

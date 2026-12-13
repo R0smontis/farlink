@@ -1931,8 +1931,27 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 }
 
 - (void)handleAudio:(const char *)data size:(size_t)size generation:(uint64_t)generation {
-  if (!data || size < sizeof(int16_t) || size % sizeof(int16_t) != 0) return;
-  NSData *pcm = [NSData dataWithBytes:data length:size];
+  // The player consumes 48 kHz interleaved stereo. A legacy peer delivers
+  // exactly 480 mono samples per callback. Duplicate them before dispatch
+  // because MiniRTC reuses its decode buffer as soon as this call returns.
+  constexpr size_t kMonoBytes = 480 * sizeof(int16_t);
+  constexpr size_t kStereoBytes = 2 * kMonoBytes;
+  if (!data || !size) return;
+  NSData *pcm;
+  if (size == kMonoBytes) {
+    NSMutableData *stereo = [NSMutableData dataWithLength:kStereoBytes];
+    auto *out = static_cast<int16_t *>(stereo.mutableBytes);
+    for (size_t i = 0; i < size; i += sizeof(int16_t)) {
+      int16_t sample;
+      std::memcpy(&sample, data + i, sizeof(sample));
+      *out++ = sample;
+      *out++ = sample;
+    }
+    pcm = stereo;
+  } else {
+    if (size % kStereoBytes != 0) return;
+    pcm = [NSData dataWithBytes:data length:size];
+  }
   DispatchMain(^{
     if (![self isControllerGenerationActive:generation]) return;
     id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
@@ -1953,6 +1972,17 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   if (source == kControlStream) {
     NSData *payload = [NSData dataWithBytesNoCopy:const_cast<char *>(data) length:size freeWhenDone:NO];
     id message = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+    if ([message isKindOfClass:NSDictionary.class] &&
+        [message[@"type"] isEqual:@"desktop_wallpaper_preview"]) {
+      if (size > kMaxClipboardBytes) return;
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveWallpaperPreview:)])
+          [delegate rtcBridge:self didReceiveWallpaperPreview:message];
+      });
+      return;
+    }
     if ([message isKindOfClass:NSDictionary.class] &&
         [message[@"type"] isEqual:@"device_trust_rejected"]) {
       NSString *reason = [message[@"reason"] isKindOfClass:NSString.class] ? message[@"reason"] : @"rejected";

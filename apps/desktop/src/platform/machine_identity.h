@@ -8,6 +8,7 @@
 #ifndef CROSSDESK_PLATFORM_MACHINE_IDENTITY_H_
 #define CROSSDESK_PLATFORM_MACHINE_IDENTITY_H_
 
+#include <cstdint>
 #include <string>
 
 namespace crossdesk::platform {

@@ -26,6 +26,7 @@
 #include "network/lan/wake_on_lan.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/gui_runtime.h"
+#include "runtime/desktop_wallpaper_file.h"
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
 #endif
@@ -566,7 +567,6 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->preview_needs_sync_ = true;
         props->preview_ack_ = 0;
         props->preview_accepted_ = false;
-        props->audio_allowed_ = false;
         props->clipboard_allowed_ = false;
         props->clipboard_requested_ =
             !props->watch_only_.load() && !props->view_only_locked_.load();
@@ -596,7 +596,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
           needs_native_snapshot =
-              !props->thumbnail_frame_ || props->thumbnail_frame_->empty();
+              (!props->thumbnail_frame_ || props->thumbnail_frame_->empty()) &&
+              !(runtime->config_center_->UseWallpaperPreview() && props->wallpaper_preview_);
         }
         if (needs_native_snapshot &&
             runtime->config_center_->IsSaveRemotePreviews()) {
@@ -659,6 +660,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       runtime->HandleServerControllerDisconnected(remote_id, "connection_closed");
       return;
     }
+    uint64_t new_ticket = 0;
     if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
       bool replaced;
       {
@@ -670,7 +672,10 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        const auto previous = runtime->incoming_sessions_.LastIssuedTicket();
         runtime->incoming_sessions_.Connected(remote_id, controller_instance);
+        if (runtime->incoming_sessions_.LastIssuedTicket() != previous)
+          new_ticket = runtime->incoming_sessions_.LastIssuedTicket();
         runtime->preview_subscriptions_.Remove(remote_id);
         // Local privacy requires explicit desktop capability. Host info may
         // arrive before Connected; consume that saved capability here.
@@ -699,6 +704,29 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 #endif
       if (!runtime->managed_host_frontend_ || handler->IsDirect())
         runtime->AnnounceHostCapabilities(remote_id);
+
+#if defined(__APPLE__) || defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+      // Windows' service has no user desktop. Its interactive frontend sends
+      // the user's picture through the same per-controller IPC route as input.
+      if (new_ticket && !runtime->unattended_host_) {
+        std::weak_ptr<PeerEventHandler> events = runtime->ControllerEvents(remote_id);
+        wallpaper_preview::Request([events, remote_id, new_ticket](const auto& image) {
+          auto owner = events.lock();
+          if (!owner) return;
+          auto active = owner->EnterCallback();
+          if (!active) return;
+          auto& runtime = owner->owner_;
+          if (!runtime.IsAuthorizedController(remote_id)) return;
+          const auto message = wallpaper_preview::Message(image);
+          if (message.empty()) return;
+          {
+            std::shared_lock lock(runtime.connection_status_mutex_);
+            if (!runtime.incoming_sessions_.Find(remote_id, new_ticket)) return;
+          }
+          runtime.SendControllerData(remote_id, message.data(), message.size(), kControlStream);
+        });
+      }
+#endif
 
       runtime->is_server_mode_ = true;
       runtime->devices_.StartSpeakerCapturer();

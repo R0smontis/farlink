@@ -531,16 +531,13 @@ void main() {
       );
       await gesture.up();
       expect(ctrl.mouseFlags, [3, 4]);
-      await tester.tap(find.text('控制中心'));
+      await tester.tap(find.text('操作'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('画质'));
+      await tester.tap(find.text('显示与画质'));
       await tester.pumpAndSettle();
-      expect(find.text('窗口'), findsNothing);
-      expect(find.text('90 帧'), findsNothing);
       expect(find.text('高清'), findsOneWidget);
-      await tester.tap(find.text('返回'));
-      await tester.pumpAndSettle();
-      expect(find.text('窗口'), findsOneWidget);
+      expect(find.text('30 FPS'), findsOneWidget);
+      expect(find.text('60 FPS'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

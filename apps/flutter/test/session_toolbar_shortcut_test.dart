@@ -362,7 +362,9 @@ void main() {
           (0xdc, false),
           (0xa2, false),
         ]);
-        expect(_toolbarVisible(tester), !fullscreen);
+        if (!mobile) {
+          expect(_toolbarVisible(tester), !fullscreen);
+        }
       },
     );
   }

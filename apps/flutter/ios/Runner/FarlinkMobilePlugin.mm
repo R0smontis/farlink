@@ -2,6 +2,8 @@
 #import "CrossDeskRTCBridge.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #include <cmath>
@@ -110,6 +112,50 @@ static NSNumber *Number(NSDictionary *args, NSString *key) {
 static NSString *Text(NSDictionary *args, NSString *key) {
   id value = args[key];
   return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+static NSString *const SavePreviewsKey = @"save_remote_previews";
+static NSString *const PreviewSourceKey = @"remote_preview_source";
+static NSString *const PreviewDevicesKey = @"remote_preview_devices";
+
+static NSData *WallpaperJPEG(NSDictionary *message) {
+  NSString *base64 = Text(message, @"data_b64");
+  NSInteger width = Number(message, @"width").integerValue;
+  NSInteger height = Number(message, @"height").integerValue;
+  if (![Text(message, @"mime") isEqualToString:@"image/jpeg"] || !base64.length ||
+      base64.length > 4 * ((80 * 1024 + 2) / 3) || width < 1 || width > 640 || height < 1 || height > 360) return nil;
+  NSData *jpeg = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
+  if (jpeg.length < 4 || jpeg.length > 80 * 1024) return nil;
+  const uint8_t *bytes = static_cast<const uint8_t *>(jpeg.bytes);
+  if (bytes[0] != 0xff || bytes[1] != 0xd8 || bytes[jpeg.length - 2] != 0xff || bytes[jpeg.length - 1] != 0xd9) return nil;
+  CGImageSourceRef image = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, nullptr);
+  if (!image) return nil;
+  NSDictionary *metadata = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(image, 0, nullptr));
+  BOOL valid = [metadata[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue] == width &&
+      [metadata[(__bridge NSString *)kCGImagePropertyPixelHeight] integerValue] == height;
+  if (valid) {
+    NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES};
+    CGImageRef decoded = CGImageSourceCreateImageAtIndex(image, 0, (__bridge CFDictionaryRef)options);
+    valid = decoded && CGImageSourceGetStatusAtIndex(image, 0) == kCGImageStatusComplete;
+    if (decoded) CGImageRelease(decoded);
+  }
+  CFRelease(image);
+  return valid ? jpeg : nil;
+}
+
+static NSData *VideoJPEG(CVPixelBufferRef buffer) {
+  CIImage *image = [CIImage imageWithCVPixelBuffer:buffer];
+  if (!image || CGRectIsEmpty(image.extent)) return nil;
+  CGFloat scale = MIN(1.0, MIN(640.0 / image.extent.size.width, 360.0 / image.extent.size.height));
+  image = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+  static CIContext *context;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ context = [CIContext contextWithOptions:nil]; });
+  CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  NSData *jpeg = [context JPEGRepresentationOfImage:image colorSpace:color
+      options:@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.78}];
+  CGColorSpaceRelease(color);
+  return jpeg;
 }
 
 static NSString *CodecLabel(NSString *name) {
@@ -228,6 +274,15 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSString *_customCAPath;
   NSString *_trustedCertFingerprint;
   NSString *_target;
+  dispatch_queue_t _previewQueue;
+  NSString *_previewDirectory;
+  NSMutableArray<NSMutableDictionary *> *_previewDevices;
+  NSMutableDictionary *_previewDevice;
+  BOOL _savePreviews;
+  NSString *_previewSource;
+  NSUInteger _previewGeneration;
+  NSData *_wallpaper;
+  BOOL _previewScheduled;
   NSString *_credentialAccount;
   NSString *_pendingPassword;
   BOOL _remember;
@@ -264,10 +319,125 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   plugin->_channel = [FlutterMethodChannel methodChannelWithName:@"cn.farlink.app/native" binaryMessenger:registrar.messenger];
   plugin->_textures = registrar.textures;
   plugin->_textureID = -1;
+  [plugin loadPreviews];
   [registrar addMethodCallDelegate:plugin channel:plugin->_channel];
   [registrar addApplicationDelegate:plugin];
   [NSNotificationCenter.defaultCenter addObserver:plugin selector:@selector(releaseInput) name:UIApplicationWillResignActiveNotification object:nil];
   [NSNotificationCenter.defaultCenter addObserver:plugin selector:@selector(recoverVideo) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+- (void)loadPreviews {
+  _previewQueue = dispatch_queue_create("cn.farlink.mobile.previews", DISPATCH_QUEUE_SERIAL);
+  NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  _previewDirectory = [support stringByAppendingPathComponent:@"RecentConnectionThumbnails"];
+  NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+  [defaults registerDefaults:@{SavePreviewsKey: @YES, PreviewSourceKey: @"wallpaper"}];
+  _savePreviews = [defaults boolForKey:SavePreviewsKey];
+  _previewSource = [[defaults stringForKey:PreviewSourceKey] isEqualToString:@"screenshot"] ? @"screenshot" : @"wallpaper";
+  _previewDevices = [NSMutableArray array];
+  for (id entry in [defaults arrayForKey:PreviewDevicesKey]) {
+    if ([entry isKindOfClass:NSDictionary.class] && Text(entry, @"id").length)
+      [_previewDevices addObject:[entry mutableCopy]];
+  }
+  if (!_savePreviews) [self clearPreviewFiles:nil];
+}
+- (void)clearPreviewFiles:(FlutterResult)result {
+  for (NSMutableDictionary *device in _previewDevices) [device removeObjectForKey:@"file"];
+  [NSUserDefaults.standardUserDefaults setObject:_previewDevices forKey:PreviewDevicesKey];
+  dispatch_async(_previewQueue, ^{
+    NSFileManager *files = NSFileManager.defaultManager;
+    BOOL ok = ![files fileExistsAtPath:self->_previewDirectory] ||
+        [files removeItemAtPath:self->_previewDirectory error:nil];
+    if (result) dispatch_async(dispatch_get_main_queue(), ^{ result(@(ok)); });
+  });
+}
+- (NSString *)previewScope {
+  return [NSString stringWithFormat:@"%@:%ld", NormalizedHost(_signalHost), (long)_signalPort];
+}
+- (NSString *)previewPath:(NSString *)name {
+  if (![name hasSuffix:@".jpg"] || [name containsString:@"/"]) return nil;
+  return [_previewDirectory stringByAppendingPathComponent:name];
+}
+- (NSDictionary *)previewState {
+  NSMutableArray *devices = [NSMutableArray array];
+  NSString *scope = [self previewScope];
+  for (NSDictionary *record in _previewDevices) {
+    if (![record[@"lan"] boolValue] && ![scope isEqualToString:record[@"scope"]]) continue;
+    NSMutableDictionary *device = [record mutableCopy];
+    NSString *path = [self previewPath:Text(record, @"file")];
+    [device removeObjectsForKeys:@[@"scope", @"file"]];
+    device[@"thumbnail_path"] = _savePreviews && path && [NSFileManager.defaultManager fileExistsAtPath:path] ? path : @"";
+    [devices addObject:device];
+  }
+  return @{@"settings": @{SavePreviewsKey: @(_savePreviews), PreviewSourceKey: _previewSource}, @"devices": devices};
+}
+- (void)publishPreviews {
+  [NSUserDefaults.standardUserDefaults setObject:_previewDevices forKey:PreviewDevicesKey];
+  [_channel invokeMethod:@"mobilePreviewState" arguments:[self previewState]];
+}
+- (void)rememberDevice {
+  for (NSUInteger i = 0; i < _previewDevices.count; ++i) {
+    NSDictionary *old = _previewDevices[i];
+    if (![old[@"id"] isEqual:_previewDevice[@"id"]] || ![old[@"scope"] isEqual:_previewDevice[@"scope"]]) continue;
+    for (NSString *key in @[@"file", @"host_name", @"platform"]) {
+      if (!_previewDevice[key] && old[key]) _previewDevice[key] = old[key];
+    }
+    if (_previewDevice[@"host_name"]) _previewDevice[@"display_name"] = _previewDevice[@"host_name"];
+    [_previewDevices removeObjectAtIndex:i];
+    break;
+  }
+  [_previewDevices insertObject:_previewDevice atIndex:0];
+  [self publishPreviews];
+  [self refreshPreview];
+}
+- (BOOL)useWallpaper { return _wallpaper && [_previewSource isEqualToString:@"wallpaper"]; }
+- (void)savePreview {
+  if (!_savePreviews || !_connected || !_previewDevice) return;
+  NSData *wallpaper = [self useWallpaper] ? _wallpaper : nil;
+  CVPixelBufferRef frame = wallpaper ? nullptr : [_texture copyPixelBuffer];
+  if (!wallpaper && !frame) return;
+  NSUInteger generation = _previewGeneration;
+  NSMutableDictionary *record = _previewDevice;
+  dispatch_async(_previewQueue, ^{
+    @autoreleasepool {
+      NSData *jpeg = wallpaper ?: VideoJPEG(frame);
+      if (frame) CVPixelBufferRelease(frame);
+      if (!jpeg.length) return;
+      NSFileManager *files = NSFileManager.defaultManager;
+      if (![files createDirectoryAtPath:self->_previewDirectory withIntermediateDirectories:YES attributes:nil error:nil]) return;
+      [[NSURL fileURLWithPath:self->_previewDirectory] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+      NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"jpg"];
+      NSString *path = [self previewPath:name];
+      if (![jpeg writeToFile:path options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
+                       error:nil]) return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_savePreviews || self->_previewGeneration != generation ||
+            [self->_previewDevices indexOfObjectIdenticalTo:record] == NSNotFound) {
+          [files removeItemAtPath:path error:nil];
+          return;
+        }
+        NSString *previous = [self previewPath:Text(record, @"file")];
+        record[@"file"] = name;
+        [self publishPreviews];
+        if (previous) [files removeItemAtPath:previous error:nil];
+      });
+    }
+  });
+}
+- (void)refreshPreview {
+  _previewScheduled = NO;
+  if (!_savePreviews) { _wallpaper = nil; return; }
+  if (!_connected) return;
+  if ([self useWallpaper]) { [self savePreview]; return; }
+  // The texture already owns the latest frame. Only commit a screenshot in
+  // wallpaper mode once disconnect confirms that no picture was delivered.
+  if (![_previewSource isEqualToString:@"screenshot"] || !_width || !_height) return;
+  _previewScheduled = YES;
+  NSMutableDictionary *record = _previewDevice;
+  NSUInteger generation = _previewGeneration;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (self->_previewDevice == record && generation == self->_previewGeneration &&
+        self->_previewScheduled && ![self useWallpaper]) [self savePreview];
+  });
 }
 - (void)emitSignal {
   [_channel invokeMethod:@"mobileSignal" arguments:@{@"status": _signalStatus ?: @"closed", @"deviceId": _deviceID ?: @"",
@@ -305,6 +475,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"crossdesk.mobile.custom-signal-server"];
   [_bridge configureWithSignalHost:host signalPort:host.length ? port : 0 customCAPath:path];
   [self emitSignal];
+  [self publishPreviews];
   return YES;
 }
 - (void)start {
@@ -344,7 +515,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
       ![session setActive:YES error:&error]) return NO;
   _audioEngine = [AVAudioEngine new];
   _audioPlayer = [AVAudioPlayerNode new];
-  _audioFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+  _audioFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:2];
   [_audioEngine attachNode:_audioPlayer];
   [_audioEngine connect:_audioPlayer to:_audioEngine.mainMixerNode format:_audioFormat];
   if (![_audioEngine startAndReturnError:&error]) { [self stopAudio]; return NO; }
@@ -354,6 +525,10 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
 }
 - (void)endSession:(BOOL)notify {
   if (!_attempt) return;
+  if (![self useWallpaper]) [self savePreview];
+  _previewDevice = nil;
+  _wallpaper = nil;
+  _previewScheduled = NO;
   if (notify) [self emitSession:@{@"status": @"closed"}];
   [_bridge disconnect]; // Native teardown releases every successfully sent pressed edge.
   [self stopAudio];
@@ -374,7 +549,29 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSDictionary *args = [call.arguments isKindOfClass:NSDictionary.class] ? call.arguments : @{};
   if ([call.method isEqualToString:@"mobileStart"]) {
     [self start];
-    result(@{@"host": _signalHost, @"port": @(_signalPort), @"trustedCertFingerprint": _trustedCertFingerprint ?: @""});
+    NSMutableDictionary *initial = [[self previewState] mutableCopy];
+    [initial addEntriesFromDictionary:@{@"host": _signalHost, @"port": @(_signalPort),
+        @"trustedCertFingerprint": _trustedCertFingerprint ?: @""}];
+    result(initial);
+  } else if ([call.method isEqualToString:@"setSaveRemotePreviews"]) {
+    NSNumber *enabled = Number(args, @"enabled");
+    if (!enabled || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) { result(@NO); return; }
+    _savePreviews = enabled.boolValue;
+    [NSUserDefaults.standardUserDefaults setBool:_savePreviews forKey:SavePreviewsKey];
+    ++_previewGeneration;
+    [self refreshPreview];
+    if (!_savePreviews) [self clearPreviewFiles:result];
+    else result(@YES);
+    [self publishPreviews];
+  } else if ([call.method isEqualToString:@"setRemotePreviewSource"]) {
+    NSString *source = Text(args, @"source");
+    if (![source isEqualToString:@"wallpaper"] && ![source isEqualToString:@"screenshot"]) { result(@NO); return; }
+    _previewSource = source;
+    [NSUserDefaults.standardUserDefaults setObject:source forKey:PreviewSourceKey];
+    ++_previewGeneration;
+    [self refreshPreview];
+    [self publishPreviews];
+    result(@YES);
   } else if ([call.method isEqualToString:@"mobileConfigure"]) {
     [self start];
     NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -457,6 +654,16 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     _credentialAccount = [NSString stringWithFormat:@"flutter.v1|%@|%ld|%@", host.length ? @"LAN" : _signalHost, host.length ? 0L : (long)_signalPort, target];
     NSString *password = Text(args, @"password");
     _remember = [Number(args, @"rememberPassword") boolValue];
+    NSString *savedID = [Text(args, @"savedDeviceId") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *recordID = host.length ? [@"lan:" stringByAppendingString:savedID.length ? savedID : target] : remote;
+    _previewDevice = [@{@"id": recordID, @"scope": host.length ? @"" : [self previewScope],
+        @"display_name": target, @"lan": @(host.length > 0), @"has_saved_password": @(_remember)} mutableCopy];
+    if (host.length) {
+      _previewDevice[@"endpoint"] = target;
+      _previewDevice[@"lan_address"] = EndpointIp(target);
+      _previewDevice[@"lan_port"] = @(port);
+      _previewDevice[@"lan_device_id"] = savedID;
+    }
     if (_remember && !password.length) {
       NSString *stored = nil;
       OSStatus status = ReadPassword(_credentialAccount, &stored);
@@ -598,7 +805,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeConnectionState:(CrossDeskConnectionState)state remoteID:(NSString *)remoteID trustReason:(NSString *)trustReason {
   if (bridge != _bridge || !_attempt || (remoteID.length && ![remoteID isEqualToString:_target])) return;
   if (state == CrossDeskConnectionStateConnected) {
-    _connected = YES;
+    if (_connected) return;
     if (_remember && _pendingPassword.length) {
       if (StorePassword(_credentialAccount, _pendingPassword) != errSecSuccess) {
         [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; return;
@@ -610,7 +817,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
       }
     }
     _pendingPassword = nil;
-    [_bridge setAudioEnabled:NO];
+    _connected = YES;
+    [self rememberDevice];
+    [_bridge setAudioEnabled:[self enableAudio]];
     [self emitSession:@{@"status": @"connected"}];
   } else if (state == CrossDeskConnectionStateConnecting || state == CrossDeskConnectionStateGathering) {
     [self emitSession:@{@"status": @"connecting"}];
@@ -645,6 +854,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [_textures textureFrameAvailable:_textureID];
   if (_width != width || _height != height) {
     _width = width; _height = height;
+    if (!_previewScheduled && ![self useWallpaper]) [self refreshPreview];
     [self emitSession:@{@"width": @(width), @"height": @(height)}];
   }
   _frames++;
@@ -664,6 +874,12 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion captureMethod:(NSString *)captureMethod platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
   if (bridge != _bridge || !_attempt) return;
+  if (hostName.length) {
+    _previewDevice[@"host_name"] = hostName;
+    _previewDevice[@"display_name"] = hostName;
+  }
+  if (platform.length) _previewDevice[@"platform"] = platform;
+  if (_connected) [self publishPreviews];
   _displayNames = displayNames;
   _supportsQuality = supportsVideoSettings;
   _supportsText = supportsTextInput;
@@ -672,17 +888,23 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (_selectedDisplay < displayNames.count) values[@"displayName"] = displayNames[_selectedDisplay];
   [self emitSession:values];
 }
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveWallpaperPreview:(NSDictionary<NSString *, id> *)preview {
+  if (bridge != _bridge || !_attempt || !_savePreviews || _wallpaper) return;
+  _wallpaper = WallpaperJPEG(preview);
+  if ([self useWallpaper]) [self refreshPreview];
+}
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveAudioPCM:(NSData *)pcmData {
-  if (bridge != _bridge || !_attempt || !_connected || !_audioEnabled || !_audioEngine.isRunning || _queuedAudio >= 80 || pcmData.length % 2) return;
-  AVAudioFrameCount count = (AVAudioFrameCount)(pcmData.length / 2);
+  if (bridge != _bridge || !_attempt || !_connected || !_audioEnabled || !_audioEngine.isRunning || _queuedAudio >= 80 || pcmData.length % 4) return;
+  AVAudioFrameCount count = (AVAudioFrameCount)(pcmData.length / 4);
   AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_audioFormat frameCapacity:count];
   if (!buffer || !count) return;
   buffer.frameLength = count;
   const uint8_t *bytes = (const uint8_t *)pcmData.bytes;
   for (AVAudioFrameCount i = 0; i < count; ++i) {
-    int16_t sample;
-    memcpy(&sample, bytes + i * sizeof(sample), sizeof(sample));
-    buffer.floatChannelData[0][i] = sample / 32768.0f;
+    int16_t stereo[2];
+    memcpy(stereo, bytes + i * sizeof(stereo), sizeof(stereo));
+    buffer.floatChannelData[0][i] = stereo[0] / 32768.0f;
+    buffer.floatChannelData[1][i] = stereo[1] / 32768.0f;
   }
   _queuedAudio++;
   NSUInteger generation = _audioGeneration;
@@ -743,6 +965,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [_bridge stopNetworking];
   _bridge = nil;
   [_channel setMethodCallHandler:nil];
+  _channel = nil;
 }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end

@@ -174,6 +174,7 @@ class FarlinkNativeBridge {
     required String password,
     required bool viewOnly,
     required bool rememberPassword,
+    String savedDeviceId = '',
   }) async =>
       (await _channel.invokeMethod<int>('mobileConnect', {
         'attempt': attempt,
@@ -183,8 +184,37 @@ class FarlinkNativeBridge {
         'password': password,
         'viewOnly': viewOnly,
         'rememberPassword': rememberPassword,
+        if (savedDeviceId.isNotEmpty) 'savedDeviceId': savedDeviceId,
       })) ??
       (throw StateError('No video texture'));
+
+  static Future<bool> setMobileSaveRemotePreviews(bool enabled) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setSaveRemotePreviews', {
+            'enabled': enabled,
+          }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<bool> setMobileRemotePreviewSource(String source) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setRemotePreviewSource', {
+            'source': source,
+          }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   static Future<void> disconnectMobile(int attempt) =>
       _channel.invokeMethod<void>('mobileDisconnect', {'attempt': attempt});

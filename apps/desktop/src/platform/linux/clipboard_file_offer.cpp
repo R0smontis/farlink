@@ -4,9 +4,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string_view>
 
 #include "clipboard_fuse_mount.h"
 #include "rd_log.h"

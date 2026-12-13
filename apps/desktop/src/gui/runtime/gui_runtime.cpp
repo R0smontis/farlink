@@ -906,6 +906,11 @@ void GuiRuntime::HandleRecentConnections() {
         platform = props->recent_platform_;
         wake_mac_address = props->recent_wake_mac_address_;
       }
+      std::shared_ptr<const std::string> wallpaper;
+      if (config_center_->IsSaveRemotePreviews() && config_center_->UseWallpaperPreview()) {
+        std::lock_guard lock(props->video_frame_mutex_);
+        wallpaper = props->wallpaper_preview_;
+      }
       // Record a successful connection before a preview or host info arrives.
       // The close path still updates its final thumbnail. Remember password
       // controls only credential storage, not whether this device is listed.
@@ -921,7 +926,7 @@ void GuiRuntime::HandleRecentConnections() {
       if (thumbnail_->SaveToThumbnail(
               nullptr, 0, 0, record_id, host_name,
               props->remember_password_ ? props->remote_password_ : "",
-              platform, direct ? &target : nullptr, wake_mac_address) == 0)
+              platform, direct ? &target : nullptr, wake_mac_address, wallpaper.get()) == 0)
         reload_recent_connections_ = true;
       else
         LOG_ERROR("Failed to save recent connection");

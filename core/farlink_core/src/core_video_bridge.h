@@ -16,6 +16,8 @@
 #ifdef __APPLE__
 #include "platform/macos/video_true_color.h"
 #include "platform/macos/video_pixel_format.h"
+#include <sdr_color.h>
+#include <type_traits>
 #endif
 
 namespace crossdesk {
@@ -153,6 +155,9 @@ class CoreVideoBridge final : public VideoRenderer {
     {
       std::lock_guard lock(frame_mutex_);
       if (generation_ != generation) return SubmitResult::dropped;
+#ifdef __APPLE__
+      latest_native_.reset();
+#endif
       if (latest_.use_count() == 1) spare_ = std::move(latest_);
       latest_ = std::move(writable);
     }
@@ -173,6 +178,9 @@ class CoreVideoBridge final : public VideoRenderer {
     {
       std::lock_guard lock(frame_mutex_);
       generation = generation_;
+#ifdef __APPLE__
+      latest_native_.reset();
+#endif
       // Plain CPU input has no owner to retain; preserve the snapshot copy.
       // Reuse its single slot when no reader/callback still uses it.
       if (latest_.use_count() != 1)
@@ -196,10 +204,19 @@ class CoreVideoBridge final : public VideoRenderer {
   bool CopyLatestNv12(std::string_view, std::vector<unsigned char>* output,
                      int* width, int* height) const override {
     std::shared_ptr<const PackedFrame> snapshot;
+#ifdef __APPLE__
+    NativeBuffer native(nullptr, CVPixelBufferRelease);
+#endif
     {
       std::lock_guard lock(frame_mutex_);
       snapshot = latest_;
+#ifdef __APPLE__
+      native.reset(CVPixelBufferRetain(latest_native_.get()));
+#endif
     }
+#ifdef __APPLE__
+    if (native) return CopyNativePreview(native.get(), output, width, height);
+#endif
     if (!snapshot || snapshot->pixels.empty()) return false;
     if (output) *output = snapshot->pixels;
     if (width) *width = snapshot->width;
@@ -208,6 +225,62 @@ class CoreVideoBridge final : public VideoRenderer {
   }
 
  private:
+#ifdef __APPLE__
+  using NativeBuffer = std::unique_ptr<std::remove_pointer_t<CVPixelBufferRef>, decltype(&CVPixelBufferRelease)>;
+
+  static bool CopyNativePreview(CVPixelBufferRef buffer, std::vector<uint8_t>* output,
+                                int* width, int* height) {
+    const size_t w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer);
+    if (!w || !h || ((w | h) & 1) || w > 16384 || h > 16384) return false;
+    if (width) *width = static_cast<int>(w);
+    if (height) *height = static_cast<int>(h);
+    if (!output) return true;
+    output->resize(w * h * 3 / 2);
+    const OSType format = CVPixelBufferGetPixelFormatType(buffer);
+    if (format == kCVPixelFormatType_32BGRA) {
+      // The true-color renderer already produced BGRA. Convert straight into
+      // the caller's packed NV12 buffer, only on a screenshot request.
+      void* planes[] = {output->data(), output->data() + w * h};
+      size_t widths[] = {w, w / 2}, heights[] = {h, h / 2}, strides[] = {w, w};
+      CVPixelBufferRef target = nullptr;
+      if (CVPixelBufferCreateWithPlanarBytes(nullptr, w, h,
+              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nullptr, 0, 2,
+              planes, widths, heights, strides, nullptr, nullptr, nullptr, &target) != kCVReturnSuccess)
+        return false;
+      NativeBuffer destination(target, CVPixelBufferRelease);
+      VTPixelTransferSessionRef transfer = nullptr;
+      if (VTPixelTransferSessionCreate(nullptr, &transfer) != noErr) return false;
+      VTSessionSetProperty(transfer, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+                           kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+      const auto status = VTPixelTransferSessionTransferImage(transfer, buffer, destination.get());
+      CFRelease(transfer);
+      return status == noErr;
+    }
+    if (!IsMacNv12(format) || CVPixelBufferGetPlaneCount(buffer) != 2 ||
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+      return false;
+    for (size_t plane = 0; plane < 2; ++plane) {
+      const auto* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, plane));
+      const auto stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+      const size_t rows = plane ? h / 2 : h;
+      if (!src || stride < w || CVPixelBufferGetHeightOfPlane(buffer, plane) < rows) {
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        return false;
+      }
+      auto* dst = output->data() + (plane ? w * h : 0);
+      for (size_t row = 0; row < rows; ++row)
+        std::memcpy(dst + row * w, src + row * stride, w);
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    CFTypeRef matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+    minirtc::SdrColor color{format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
+    if (matrix) CFRelease(matrix);
+    color.Normalize(output->data(), static_cast<int>(w), static_cast<int>(h));
+    return true;
+  }
+#endif
+
   struct PackedFrame {
     std::vector<unsigned char> pixels;
     int width = 0;
@@ -218,6 +291,9 @@ class CoreVideoBridge final : public VideoRenderer {
   void ResetFrames() {
     media_output_ = Format::unknown;
     ++generation_;
+#ifdef __APPLE__
+    latest_native_.reset();
+#endif
     latest_.reset();
     spare_.reset();
   }
@@ -248,6 +324,12 @@ class CoreVideoBridge final : public VideoRenderer {
     {
       std::lock_guard lock(frame_mutex_);
       if (generation_ != generation) return false;
+#ifdef __APPLE__
+      if (native_buffer) {
+        latest_native_.reset(CVPixelBufferRetain(static_cast<CVPixelBufferRef>(native_buffer)));
+        latest_.reset();
+      }
+#endif
       media_output_ = format;
       id = remote_id.empty() ? std::string_view(remote_id_) : remote_id;
     }
@@ -270,6 +352,7 @@ class CoreVideoBridge final : public VideoRenderer {
   bool delivering_ = true;  // Guarded by delivery_mutex_ (shared read, unique write).
   std::atomic<Format> media_output_{Format::unknown};
 #ifdef __APPLE__
+  NativeBuffer latest_native_{nullptr, CVPixelBufferRelease};
   MacTrueColorTexture true_color_texture_;
 #endif
 };

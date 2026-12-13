@@ -540,10 +540,90 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ],
     );
 
+    final previewSource = state.configuredRemotePreviewSource;
+    final previewCard = _WinCard(
+      isDark: isDark,
+      children: [
+        _WinSwitchRow(
+          icon: LucideIcons.image,
+          title: '保存远端桌面预览图',
+          subtitle: savePreviews == null
+              ? '当前客户端不提供预览图保存设置。'
+              : '在本机保存远程桌面的缩略图，供设备卡片显示。',
+          value: savePreviews,
+          onChanged: ctrl.setSaveRemotePreviews,
+        ),
+        if (savePreviews == true && previewSource != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(48, 0, 16, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '预览图来源',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '默认使用远端桌面壁纸保护隐私；也可切换为保存远控实时画面截图。',
+                  style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final (value, label) in const [
+                      ('wallpaper', '桌面壁纸（默认）'),
+                      ('screenshot', '实时画面截图'),
+                    ])
+                      GestureDetector(
+                        onTap: () => ctrl.setRemotePreviewSource(value),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: previewSource == value
+                                ? tokens.brandBlue
+                                : tokens.softButtonBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: previewSource == value
+                                  ? tokens.onBrand
+                                  : tokens.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+
     if (isMobile) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [appearanceCard],
+        children: [
+          appearanceCard,
+          if (savePreviews != null) ...[
+            const SizedBox(height: 10),
+            previewCard,
+          ],
+        ],
       );
     }
 
@@ -664,20 +744,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ],
         ),
         const SizedBox(height: 10),
-        _WinCard(
-          isDark: isDark,
-          children: [
-            _WinSwitchRow(
-              icon: LucideIcons.image,
-              title: '保存远端桌面预览图',
-              subtitle: savePreviews == null
-                  ? '当前客户端不提供预览图保存设置。'
-                  : '在本机保存远程桌面的缩略图，供设备卡片显示。',
-              value: savePreviews,
-              onChanged: ctrl.setSaveRemotePreviews,
-            ),
-          ],
-        ),
+        previewCard,
         const SizedBox(height: 10),
         _WinCard(
           isDark: isDark,

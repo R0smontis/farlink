@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_device_view.dart';
-import 'package:farlink_app/ui/session/session_network_panel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -151,7 +150,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.widget<Texture>(find.byType(Texture)).textureId, 12);
         expect(mobile.current.snapshot, same(localSnapshot));
-        await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+        await tester.tap(find.text('操作'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('网络状态'));
         await tester.pump();
         await mobile.notice({'privacyAvailable': true, 'privacyActive': true});
         await mobile.notice({'fps': 60});
@@ -161,15 +162,8 @@ void main() {
           'encrypted': true,
         });
         await tester.pumpAndSettle();
-        final panel = find.byType(SessionNetworkPanel);
-        expect(
-          find.descendant(of: panel, matching: find.text('60 fps')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: panel, matching: find.text('开启')),
-          findsOneWidget,
-        );
+        expect(find.text('60 fps'), findsOneWidget);
+        expect(find.text('开启'), findsOneWidget);
 
         final unchanged = platform == 'android'
             ? {'privacyAvailable': true, 'privacyActive': true}
@@ -195,14 +189,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(mobile.current.activeSession!.network.rttMs, isNull);
         expect(mobile.current.activeSession!.privacyActive, isFalse);
-        expect(
-          find.descendant(of: panel, matching: find.text('关闭')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: panel, matching: find.text('57 fps')),
-          findsOneWidget,
-        );
+        expect(find.text('关闭'), findsOneWidget);
+        expect(find.text('57 fps'), findsOneWidget);
 
         final beforeFailures = mobile.publications;
         await mobile.notice({'status': 'failed', 'credentialRejected': true});

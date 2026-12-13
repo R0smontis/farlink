@@ -1,6 +1,8 @@
 package cn.crossdesk.mobile;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -9,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
 import android.util.AtomicFile;
+import android.view.PixelCopy;
 import android.view.Surface;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -27,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
@@ -40,6 +44,7 @@ final class NativeSession implements AutoCloseable {
         void ended(String reason);
         void data(JSONObject message);
         void videoSize(int width, int height);
+        default void wallpaperPreview(byte[] jpeg) { }
         void clipboard(String text);
         void statistics(RemoteNetworkStatistics.Snapshot value);
         default void fileTransfer(String name,double progress,boolean sending,File received) { }
@@ -397,6 +402,13 @@ final class NativeSession implements AutoCloseable {
                         else fail(status >= 0 && status < reasons.length ? reasons[status] : L10n.tr("连接已结束"));
                     }
                 } else if (type == 4) {
+                    if ("desktop_wallpaper_preview".equals(event.optString("type"))) {
+                        if (!context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                                .getBoolean("save_remote_previews", true)) return;
+                        byte[] jpeg = wallpaperJpeg(event);
+                        if (jpeg != null) ui(() -> listener.wallpaperPreview(jpeg));
+                        return;
+                    }
                     if(event.optInt("type",-1)==14){
                         networkStatistics.receiveRemoteEncoder(event.getJSONObject("video_codec").getString("encoder"));
                         return;
@@ -462,6 +474,53 @@ final class NativeSession implements AutoCloseable {
             }catch(org.json.JSONException ignored){ }
         });
     }
+    private static byte[] wallpaperJpeg(JSONObject event) {
+        if (!"image/jpeg".equals(event.optString("mime"))) return null;
+        int width = event.optInt("width"), height = event.optInt("height");
+        String encoded = event.optString("data_b64");
+        if (width < 1 || width > 640 || height < 1 || height > 360 ||
+                encoded.isEmpty() || encoded.length() > 4 * ((80 * 1024 + 2) / 3)) return null;
+        byte[] jpeg;
+        try { jpeg = Base64.decode(encoded, Base64.NO_WRAP); }
+        catch (IllegalArgumentException malformed) { return null; }
+        if (jpeg.length < 4 || jpeg.length > 80 * 1024 ||
+                jpeg[jpeg.length - 2] != (byte)0xff || jpeg[jpeg.length - 1] != (byte)0xd9) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
+        if (!"image/jpeg".equals(bounds.outMimeType) || width != bounds.outWidth || height != bounds.outHeight)
+            return null;
+        Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        if (decoded == null) return null;
+        decoded.recycle();
+        return jpeg;
+    }
+
+    // Both MediaCodec and the software renderer submit to this Surface. Read
+    // back only a card-sized copy, never the Flutter window or its controls.
+    boolean copyVideoPreview(int width, int height, Consumer<Bitmap> completed) {
+        if (width <= 0 || height <= 0 || closed || !connected) return false;
+        synchronized (surfaceLock) {
+            if (surface == null || !surface.isValid()) return false;
+            double scale = Math.min(1.0, Math.min(640.0 / width, 360.0 / height));
+            Bitmap bitmap = Bitmap.createBitmap(Math.max(1, (int)Math.round(width * scale)),
+                    Math.max(1, (int)Math.round(height * scale)), Bitmap.Config.ARGB_8888);
+            try {
+                PixelCopy.request(surface, bitmap, status -> {
+                    if (status == PixelCopy.SUCCESS) completed.accept(bitmap);
+                    else {
+                        bitmap.recycle();
+                        completed.accept(null);
+                    }
+                }, main);
+                return true;
+            } catch (IllegalArgumentException invalidSurface) {
+                bitmap.recycle();
+                return false;
+            }
+        }
+    }
+
     void surface(Surface value) {
         if (value == null) { detachSurfaceSync(); return; }
         final long generation;

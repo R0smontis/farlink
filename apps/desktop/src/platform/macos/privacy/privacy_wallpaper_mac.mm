@@ -2,9 +2,13 @@
 
 #include "privacy_wallpaper_mac.h"
 
+#include <ImageIO/ImageIO.h>
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 
 #include "privacy_cover_style.h"
+#include "../../common/desktop_wallpaper_preview.h"
 
 namespace crossdesk {
 namespace {
@@ -39,6 +43,72 @@ NSImage* LoadWallpaperImage(NSURL* url) {
 }
 
 }  // namespace
+
+namespace wallpaper_preview {
+namespace {
+Image EncodeWallpaper(NSURL* url) {
+  CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+  if (!source) return {};
+  Image result;
+  // ImageIO decodes the first still of dynamic HEIC wallpapers at thumbnail
+  // resolution. Adjust the longer edge for tall and rotated pictures.
+  int edge = kMaxWidth;
+  while (edge > 0) {
+    NSDictionary* options = @{
+        (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+        (__bridge NSString*)kCGImageSourceCreateThumbnailWithTransform : @YES,
+        (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize : @(edge)};
+    CGImageRef pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    if (!pixels) break;
+    const int w = static_cast<int>(CGImageGetWidth(pixels));
+    const int h = static_cast<int>(CGImageGetHeight(pixels));
+    if (w > kMaxWidth || h > kMaxHeight) {
+      edge = static_cast<int>(std::floor(edge * std::min(double(kMaxWidth) / w, double(kMaxHeight) / h)));
+      CGImageRelease(pixels);
+      continue;
+    }
+    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:pixels];
+    CGImageRelease(pixels);
+    for (double quality : {0.78, 0.62, 0.45}) {
+      NSData* jpeg = [rep representationUsingType:NSBitmapImageFileTypeJPEG
+                                      properties:@{NSImageCompressionFactor : @(quality)}];
+      if (!jpeg.length || jpeg.length > kMaxBytes) continue;
+      result = {w, h, std::string(static_cast<const char*>(jpeg.bytes), jpeg.length)};
+      break;
+    }
+    if (!result.jpeg.empty()) break;
+    edge /= 2;
+  }
+  CFRelease(source);
+  return result;
+}
+}  // namespace
+
+void Request(Completion ready) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSScreen* screen = NSScreen.screens.firstObject;
+    if (!screen) return;
+    NSURL* url = [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen];
+    if (!url.isFileURL) return;
+    static dispatch_queue_t worker = dispatch_queue_create("cn.farlink.wallpaper", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(worker, ^{
+      @autoreleasepool {
+        static NSURL* cached_url = nil;
+        static NSDate* cached_date = nil;
+        static Image cached;
+        NSDate* modified = nil;
+        [url getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
+        if (![url isEqual:cached_url] || ![modified isEqual:cached_date]) {
+          cached = EncodeWallpaper(url);
+          cached_url = url;
+          cached_date = modified;
+        }
+        if (!cached.jpeg.empty()) ready(cached);
+      }
+    });
+  });
+}
+}  // namespace wallpaper_preview
 
 NSImage* MacPrivacyWallpaperImage(NSScreen* screen) {
   if (!screen) return nil;

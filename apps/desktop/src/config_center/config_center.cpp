@@ -723,6 +723,8 @@ int ConfigCenter::Load() {
   allow_same_account_control_.store(!allow_same || std::string_view(allow_same) == "true");
   save_remote_previews_.store(
       ini_->GetBoolValue(section_, "save_remote_previews", true));
+  remote_preview_screenshot_.store(std::string_view(
+      ini_->GetValue(section_, "remote_preview_source", "wallpaper")) == "screenshot");
   pause_video_when_minimized_.store(
       ini_->GetBoolValue(section_, "pause_video_when_minimized", true));
   if (const auto* text = ini_->GetValue(section_, "foreground_shortcuts", nullptr)) {
@@ -1130,6 +1132,7 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "allow_same_account_control", AllowSameAccountControl());
   ini_->SetBoolValue(section_, "save_remote_previews",
                     save_remote_previews_.load());
+  ini_->SetValue(section_, "remote_preview_source", GetRemotePreviewSource());
   ini_->SetBoolValue(section_, "pause_video_when_minimized",
                     pause_video_when_minimized_.load());
   ini_->SetLongValue(section_, "mouse_sensitivity_percent", GetMouseSensitivityPercent());
@@ -1884,6 +1887,15 @@ int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
 
 bool ConfigCenter::IsSaveRemotePreviews() const {
   return save_remote_previews_.load();
+}
+
+int ConfigCenter::SetRemotePreviewSource(const std::string& source) {
+  if (source != "wallpaper" && source != "screenshot") return -2;
+  std::lock_guard lock(preferences_mutex_);
+  const SettingValue entry{"remote_preview_source", source};
+  if (StoreValuesLocked(&entry, 1) != 0) return -1;
+  remote_preview_screenshot_.store(source == "screenshot");
+  return 0;
 }
 
 int ConfigCenter::SetPauseVideoWhenMinimized(bool enabled) {
@@ -3034,6 +3046,14 @@ bool ConfigCenter::TransferPortablePreferences(std::string_view payload,
     codec.BooleanField("video_gap_compensation", video_gap_compensation_);
     codec.BooleanField("desktop_realtime_rate_control", desktop_realtime_rate_control_);
     codec.BooleanField("save_remote_previews", save_remote_previews_);
+    if (!codec.Importing()) {
+      codec.Output()["remote_preview_source"] = GetRemotePreviewSource();
+    } else if (settings->contains("remote_preview_source")) {
+      const auto& source = codec.Member("remote_preview_source");
+      prefs::Require(source == "wallpaper" || source == "screenshot", "Invalid preview source");
+      codec.Write("remote_preview_source", source.get<std::string>());
+      codec.Publish(remote_preview_screenshot_, source == "screenshot");
+    }
     codec.BooleanField("pause_video_when_minimized", pause_video_when_minimized_);
     if (codec.Importing()) {
       // Portable preferences intentionally carry only the built-in cover
