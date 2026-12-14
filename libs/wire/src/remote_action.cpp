@@ -364,10 +364,23 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       else
         object["microphone"]["reply"] = action.microphone.reply;
       break;
+    case ControlType::super_screen_disconnect:
+    case ControlType::super_screen_disconnect_status: {
+      const auto& v = action.super_screen;
+      if (!v.request_id) return {};
+      object["super_screen"] = {{"request_id", v.request_id},
+                                {"keep_on_disconnect", v.keep_on_disconnect}};
+      if (action.type == ControlType::super_screen_disconnect_status)
+        object["super_screen"]["accepted"] = v.accepted;
+      break;
+    }
     case ControlType::super_screen:
     case ControlType::super_screen_status: {
       const auto& v = action.super_screen;
-      if (!v.request_id || v.driver.size() > 64 || v.error.size() > 256 ||
+      // Zero is reserved for the host's unsolicited active-session snapshot.
+      if ((!v.request_id && (action.type != ControlType::super_screen_status ||
+                             !v.enabled || !v.accepted)) ||
+          v.driver.size() > 64 || v.error.size() > 256 ||
           v.driver.find('\0') != std::string::npos ||
           v.error.find('\0') != std::string::npos ||
           v.applied_width < 0 || v.applied_width > 16384 ||
@@ -377,7 +390,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         if (v.accepted || v.applied_width || v.applied_height || v.applied_fps ||
             !v.driver.empty() || !v.error.empty() ||
             (v.enabled && (v.width < 2 || v.width > 16384 || v.height < 2 ||
-                           v.height > 16384 || !IsValidVideoFrameRate(v.fps))) ||
+                           v.height > 16384 || !IsValidSuperScreenRefresh(v.fps))) ||
             (!v.enabled && (v.width || v.height || v.fps))) return {};
       } else {
         if ((v.enabled && v.accepted &&
@@ -390,6 +403,11 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
                                 {"enabled", v.enabled},
                                 {"width", v.width}, {"height", v.height},
                                 {"fps", v.fps}};
+      // Old peers reject non-tier FPS. Only explicitly tagged display timings
+      // extend that contract, leaving untagged legacy validation intact.
+      if (v.enabled && !IsValidVideoFrameRate(v.fps))
+        object["super_screen"]["refresh_hz"] = v.fps;
+      if (v.keep_on_disconnect) object["super_screen"]["keep_on_disconnect"] = true;
       if (action.type == ControlType::super_screen_status) {
         object["super_screen"].update({{"accepted", v.accepted},
                                        {"applied_width", v.applied_width},
@@ -609,11 +627,28 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         break;
       }
+      case ControlType::super_screen_disconnect:
+      case ControlType::super_screen_disconnect_status: {
+        const auto& value = object.at("super_screen");
+        int64_t id = 0;
+        if (!ReadInteger(value, "request_id", 1, UINT32_MAX, id) ||
+            !value.contains("keep_on_disconnect") ||
+            !value.at("keep_on_disconnect").is_boolean()) return false;
+        auto& screen = output.super_screen;
+        screen = {};
+        screen.request_id = static_cast<uint32_t>(id);
+        screen.keep_on_disconnect = value.at("keep_on_disconnect").get<bool>();
+        if (output.type == ControlType::super_screen_disconnect_status) {
+          if (!value.at("accepted").is_boolean()) return false;
+          screen.accepted = value.at("accepted").get<bool>();
+        }
+        break;
+      }
       case ControlType::super_screen:
       case ControlType::super_screen_status: {
         const auto& value = object.at("super_screen");
         int64_t id = 0, width = 0, height = 0, fps = 0;
-        if (!ReadInteger(value, "request_id", 1, UINT32_MAX, id) ||
+        if (!ReadInteger(value, "request_id", 0, UINT32_MAX, id) ||
             !ReadInteger(value, "width", 0, 16384, width) ||
             !ReadInteger(value, "height", 0, 16384, height) ||
             !ReadInteger(value, "fps", 0, 1000, fps)) return false;
@@ -624,16 +659,25 @@ bool RemoteAction::FromJson(const std::string& json_string,
         screen.width = static_cast<int>(width);
         screen.height = static_cast<int>(height);
         screen.fps = static_cast<int>(fps);
+        if (value.contains("keep_on_disconnect")) {
+          if (!value.at("keep_on_disconnect").is_boolean()) return false;
+          screen.keep_on_disconnect = value.at("keep_on_disconnect").get<bool>();
+        }
+        const bool timed = value.contains("refresh_hz");
+        int64_t refresh = 0;
+        if (timed && (!ReadInteger(value, "refresh_hz", 1, 1000, refresh) ||
+                      !screen.enabled || refresh != fps)) return false;
         if (output.type == ControlType::super_screen) {
-          if ((screen.enabled &&
+          if (!id || (screen.enabled &&
                (screen.width < 2 || screen.height < 2 ||
-                !IsValidVideoFrameRate(screen.fps))) ||
+                (!timed && !IsValidVideoFrameRate(screen.fps)))) ||
               (!screen.enabled &&
                (screen.width || screen.height || screen.fps))) return false;
         } else {
           const auto& accepted = value.at("accepted");
           if (!accepted.is_boolean()) return false;
           screen.accepted = accepted.get<bool>();
+          if (!id && (!screen.enabled || !screen.accepted)) return false;
           int64_t applied_width = 0, applied_height = 0, applied_fps = 0;
           if (!ReadInteger(value, "applied_width", 0, 16384, applied_width) ||
               !ReadInteger(value, "applied_height", 0, 16384, applied_height) ||

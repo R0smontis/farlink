@@ -455,7 +455,9 @@ ShadThemeData buildFarlinkTheme(
   );
 
   final isMobile = Platform.isAndroid || Platform.isIOS;
-  final toastOffset = isMobile ? const Offset(0, 12) : const Offset(0, 18);
+  // On mobile leave theme offset null so ShadToaster's own safe-area top inset
+  // fallback applies to any toast that omits an explicit offset.
+  final Offset? toastOffset = isMobile ? null : const Offset(0, 18);
   final toastConstraints = BoxConstraints(
     maxWidth: isMobile ? 356 : 420,
     minWidth: isMobile ? 220 : 260,

@@ -22,9 +22,64 @@ struct Mode {
   }
 };
 
+inline bool SupportsMode(const std::vector<Mode>& supported, Mode requested) {
+  return std::find(supported.begin(), supported.end(), requested) != supported.end();
+}
+
+// MttVDD 26.12.3 loads the XML on device arrival. Put the requested timing
+// first (the preferred mode), retain the package's defaults and advertise the
+// other common rates on every raster for live, in-place changes.
+inline bool RegisterMttVddMode(Mode requested, std::string* settings) {
+  if (requested.width < 2 || requested.width > 16384 || requested.height < 2 ||
+      requested.height > 16384 || requested.refresh_hz < 1 || requested.refresh_hz > 1000)
+    return false;
+  constexpr char resolutions[] = "<resolutions>";
+  const auto start = settings->find(resolutions);
+  const auto global = settings->find("</global>");
+  if (start == std::string::npos || global == std::string::npos || global >= start)
+    return false;
+  settings->insert(start + sizeof(resolutions) - 1,
+      "<resolution><width>" + std::to_string(requested.width) + "</width><height>" +
+      std::to_string(requested.height) + "</height><refresh_rate>" +
+      std::to_string(requested.refresh_hz) + "</refresh_rate></resolution>");
+  settings->insert(global, "<g_refresh_rate>30</g_refresh_rate>"
+                           "<g_refresh_rate>75</g_refresh_rate>"
+                           "<g_refresh_rate>100</g_refresh_rate>"
+                           "<g_refresh_rate>180</g_refresh_rate>"
+                           "<g_refresh_rate>200</g_refresh_rate>");
+  return true;
+}
+
+// Keep is a lease for a single controller connection. The recovery journal
+// belongs to the host and outlives the lease. A new owner defaults to restore.
+struct Owner {
+  std::string id;
+  bool keep_on_disconnect = false;
+
+  bool Claim(const std::string& remote_id) {
+    if (remote_id.empty() || (!id.empty() && id != remote_id)) return false;
+    if (id.empty()) {
+      id = remote_id;
+      keep_on_disconnect = false;
+    }
+    return true;
+  }
+  bool SetKeep(const std::string& remote_id, bool keep) {
+    if (id.empty() || id != remote_id) return false;
+    keep_on_disconnect = keep;
+    return true;
+  }
+  bool Detach(const std::string& remote_id) {
+    if (id.empty() || id != remote_id || !keep_on_disconnect) return false;
+    id.clear();
+    keep_on_disconnect = false;
+    return true;
+  }
+};
+
 // Rank raster errors before refresh errors. For refresh ties prefer the higher
 // supported rate, which avoids falling back to 60 Hz when 120 Hz is available
-// for a 144 Hz request. Each tuple field has a bounded, integer-only score.
+// for a 144 Hz request.
 inline bool ChooseMode(const std::vector<Mode>& supported, Mode requested,
                        Mode* selected) {
   if (!selected || requested.width <= 0 || requested.height <= 0 ||
@@ -34,6 +89,10 @@ inline bool ChooseMode(const std::vector<Mode>& supported, Mode requested,
   int best_refresh_error = 0;
   for (const auto& mode : supported) {
     if (mode.width <= 0 || mode.height <= 0 || mode.refresh_hz <= 0) continue;
+    if (mode == requested) {
+      *selected = mode;
+      return true;
+    }
     const long double raster =
         std::abs(static_cast<long double>(mode.width) / requested.width - 1.0L) +
         std::abs(static_cast<long double>(mode.height) / requested.height - 1.0L) +
@@ -134,6 +193,9 @@ inline constexpr int kRecoveryVersion = 1;
 struct RecoveryRecord {
   std::string driver;
   std::string driver_id;
+  // During a live SudoVDA reconfiguration, the new target is journaled before
+  // the old target is removed so crash recovery can remove both.
+  std::string previous_driver_id;
   std::string display_device;
   std::string paths_hex;
   std::string modes_hex;
@@ -148,6 +210,7 @@ struct RecoveryRecord {
   nlohmann::json ToJson() const {
     return {{"version", kRecoveryVersion},
             {"driver", driver}, {"driver_id", driver_id},
+            {"previous_driver_id", previous_driver_id},
             {"display_device", display_device},
             {"paths", paths_hex}, {"modes", modes_hex},
             {"path_count", path_count}, {"mode_count", mode_count},
@@ -165,6 +228,7 @@ struct RecoveryRecord {
       RecoveryRecord result;
       result.driver = value.at("driver").get<std::string>();
       result.driver_id = value.at("driver_id").get<std::string>();
+      result.previous_driver_id = value.value("previous_driver_id", std::string());
       result.display_device = value.value("display_device", std::string());
       result.paths_hex = value.at("paths").get<std::string>();
       result.modes_hex = value.at("modes").get<std::string>();
@@ -178,7 +242,8 @@ struct RecoveryRecord {
       result.virtual_count = value.value("virtual_count", 0);
       result.driver_settings_backup = value.value("driver_settings_backup", std::string());
       if (result.driver.empty() || result.driver.size() > 64 ||
-          result.driver_id.size() > 128 || result.display_device.size() > 64 ||
+          result.driver_id.size() > 128 || result.previous_driver_id.size() > 128 ||
+          result.display_device.size() > 64 ||
           result.path_count <= 0 || result.path_count > 256 ||
           result.mode_count < 0 || result.mode_count > 1024 ||
           result.paths_hex.size() > 256 * 4096 ||

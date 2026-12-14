@@ -333,18 +333,13 @@ int PlatformKeyboardCapturer::SendKeyboardCommand(int key_code, bool is_down,
                                           uint32_t scan_code, bool extended) {
   INPUT input{};
   if (!BuildWindowsKeyboardInput(key_code, is_down, scan_code, extended, input)) {
+    LOG_WARN("Keyboard input failed: route=direct reason=invalid_keyboard_input "
+             "code={} sent=0 expected=1 foreground_elevated={}",
+             ERROR_INVALID_PARAMETER, ForegroundElevationForInputLog());
     SetLastError(ERROR_INVALID_PARAMETER);
     return -1;
   }
-  const UINT sent = SendInputOnUserDesktop(input);
-  if (sent != 1) {
-    const DWORD error = GetLastError();
-    LOG_WARN("SendInput failed for keyboard event, err={}", error);
-    SetLastError(error);
-    return -1;
-  }
-
-  return 0;
+  return SendInputOnUserDesktop(input) == 1 ? 0 : -1;
 }
 
 int PlatformKeyboardCapturer::SendTextCommand(const std::string& text) {
@@ -357,14 +352,6 @@ int PlatformKeyboardCapturer::SendTextCommand(const std::string& text) {
       inputs, [](INPUT* batch, UINT size) {
         return SendInputOnUserDesktop(batch, size);
       });
-  if (sent != count) {
-    const DWORD error = GetLastError();
-    LOG_WARN(
-        "SendInput failed for committed text, sent={}, expected={}, err={}",
-        sent, count, error);
-    SetLastError(error);
-    return -1;
-  }
-  return 0;
+  return sent == count ? 0 : -1;
 }
 }  // namespace crossdesk

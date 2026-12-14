@@ -791,11 +791,7 @@ void main() {
       final orangeMark = tester.widget<FarlinkLogoMark>(
         find.byType(FarlinkLogoMark),
       );
-      expect(
-        orangeMark.color,
-        FarlinkTokens.forPalette(Brightness.light, FarlinkAccent.signalOrange)
-            .onBrand,
-      );
+      expect(orangeMark.monochrome, isFalse);
 
       await tester.tap(find.byType(FarlinkLogoMark));
       await tester.pumpAndSettle();
@@ -803,14 +799,7 @@ void main() {
 
       await tester.pumpWidget(buildHarness(FarlinkAccent.mikuTeal));
       await tester.pumpAndSettle();
-      final tealMark = tester.widget<FarlinkLogoMark>(
-        find.byType(FarlinkLogoMark),
-      );
-      expect(
-        tealMark.color,
-        FarlinkTokens.forPalette(Brightness.light, FarlinkAccent.mikuTeal)
-            .onBrand,
-      );
+      expect(find.byType(FarlinkLogoMark), findsOneWidget);
     },
   );
 

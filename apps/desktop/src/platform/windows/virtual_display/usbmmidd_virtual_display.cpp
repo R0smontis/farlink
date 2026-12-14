@@ -353,12 +353,18 @@ std::vector<PhysicalDisplayTarget> ActivePhysicalDisplays(bool* queried) {
 std::vector<std::pair<std::wstring, bool>> QueryWindowsDisplayKinds() {
   std::vector<std::pair<std::wstring, bool>> result;
   if (GetSystemMetrics(SM_REMOTESESSION)) return result;
-  for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
-    if (adapter.attached_to_desktop) result.emplace_back(adapter.device_name, true);
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+    if ((adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+        KnownVirtualDisplayDriver(adapter)) result.emplace_back(adapter.DeviceName, true);
   }
   bool queried = false;
   for (const auto& source : ActivePhysicalDisplays(&queried)) {
-    if (source.cloned) continue;
+    if (source.cloned || std::any_of(result.begin(), result.end(), [&](const auto& item) {
+          return item.second && _wcsicmp(item.first.c_str(), source.device.c_str()) == 0;
+        })) continue;
     switch (source.target.outputTechnology) {
       case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:
       case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS:
@@ -438,6 +444,7 @@ bool RestoreAttachedPhysicalDisplayModes(std::string* error) {
   }
   bool restored = true;
   for (const auto& display : displays) {
+    if (IsAnyVirtualDisplayDevice(display.device)) continue;
     // One source mode affects every cloned target. Do not force a native 4K
     // mode onto another real/third-party screen sharing a 1080p clone source.
     if (display.cloned) {
@@ -613,6 +620,62 @@ bool IsUsbmmiddDisplayDevice(const std::wstring& device_name) {
   return false;
 }
 
+bool IsAnyVirtualDisplayDevice(const std::wstring& device_name) {
+  if (device_name.empty()) return false;
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+    if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+        _wcsicmp(adapter.DeviceName, device_name.c_str()) != 0)
+      continue;
+    return KnownVirtualDisplayDriver(adapter) != nullptr;
+  }
+  return false;
+}
+
+std::vector<super_screen_policy::Mode> EnumerateVirtualDisplayModes(
+    const std::wstring& device_name) {
+  return EnumerateTimedModes(device_name);
+}
+
+bool ResolveVirtualDisplaySource(
+    const std::function<bool(const DISPLAYCONFIG_PATH_TARGET_INFO&)>& matches,
+    super_screen_policy::Mode requested, std::wstring* device_name) {
+  UINT32 path_count = 0, mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
+    return false;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+  if (QueryDisplayConfig(QDC_ALL_PATHS, &path_count, paths.data(), &mode_count,
+                         modes.data(), nullptr) != ERROR_SUCCESS) return false;
+  paths.resize(path_count);
+  // Active paths are returned first. Do not pick an alternate path to an
+  // already active target or a source occupied by the old virtual monitor.
+  for (const auto& path : paths) {
+    if (!path.targetInfo.targetAvailable || !matches(path.targetInfo)) continue;
+    const bool active = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+    const auto& candidate = path.sourceInfo;
+    if (!active && std::any_of(paths.begin(), paths.end(), [&](const auto& other) {
+          const auto& source = other.sourceInfo;
+          return (other.flags & DISPLAYCONFIG_PATH_ACTIVE) && source.id == candidate.id &&
+                 source.adapterId.LowPart == candidate.adapterId.LowPart &&
+                 source.adapterId.HighPart == candidate.adapterId.HighPart;
+        })) continue;
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                     candidate.adapterId, candidate.id};
+    if (DisplayConfigGetDeviceInfo(&source.header) == ERROR_SUCCESS &&
+        source.viewGdiDeviceName[0] && super_screen_policy::SupportsMode(
+            EnumerateTimedModes(source.viewGdiDeviceName), requested)) {
+      *device_name = source.viewGdiDeviceName;
+      return true;
+    }
+    if (active) return false;
+  }
+  return false;
+}
+
 bool IsUsbmmiddDriverInstalled() {
   const HDEVINFO device_info = SetupDiGetClassDevsW(
       &GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
@@ -704,7 +767,8 @@ bool UnplugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
 bool ApplyVirtualDisplayMode(const std::wstring& device,
                              super_screen_policy::Mode requested,
                              super_screen_policy::Mode* applied,
-                             std::string* error) {
+                             std::string* error,
+                             bool require_exact) {
   DEVMODEW current{};
   current.dmSize = sizeof(current);
   const bool have_current = EnumDisplaySettingsExW(
@@ -725,6 +789,10 @@ bool ApplyVirtualDisplayMode(const std::wstring& device,
   }
   if (!super_screen_policy::ChooseMode(EnumerateTimedModes(device), requested, &chosen)) {
     SetError(error, "virtual_display_no_modes");
+    return false;
+  }
+  if (require_exact && !(chosen == requested)) {
+    SetError(error, "virtual_display_requested_timing_unavailable");
     return false;
   }
   if (matches(chosen)) {
@@ -752,11 +820,10 @@ bool ApplyVirtualDisplayMode(const std::wstring& device,
   if (!EnumDisplaySettingsExW(device.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) ||
       actual.dmPelsWidth != static_cast<DWORD>(chosen.width) ||
       actual.dmPelsHeight != static_cast<DWORD>(chosen.height) ||
-      actual.dmDisplayFrequency == 0 || actual.dmDisplayFrequency > 1000) {
+      actual.dmDisplayFrequency != static_cast<DWORD>(chosen.refresh_hz)) {
     SetError(error, "virtual_display_mode_not_applied");
     return false;
   }
-  chosen.refresh_hz = static_cast<int>(actual.dmDisplayFrequency);
   if (applied) *applied = chosen;
   LOG_INFO("Virtual display '{}' set to {}x{}@{} (requested {}x{}@{})",
            Narrow(device), chosen.width, chosen.height, chosen.refresh_hz,

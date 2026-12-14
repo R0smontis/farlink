@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -140,6 +141,11 @@ struct RemoteSession {
   std::mutex super_screen_mutex_;
   SuperScreenCommand super_screen_state_;
   uint32_t next_super_screen_request_id_ = 0;
+  std::condition_variable super_screen_disconnect_cv_;
+  uint32_t super_screen_disconnect_ack_ = 0;
+  bool super_screen_disconnect_accepted_ = false;
+  bool super_screen_disconnect_intent_ = false;
+  bool super_screen_keep_requested_ = false;
   // One-time seeding guard for video_bitrate_cap_bps_: the persisted
   // per-device cap loads once the device preference key is final, never
   // overwriting a cap the user picked in-session.

@@ -23,6 +23,21 @@ int main() {
   const auto physical = ResolveKey(0, 0x35, true, scan);
   check(!physical.vk && physical.scan == 0x35 && physical.extended,
         "an unknown VK still permits explicit scan input");
+  const auto packed = ResolveKey(0, 0xe035, false, scan);
+  check(packed.scan == physical.scan && packed.extended,
+        "packed E0 keypad divide must not become main-keyboard slash");
+  const auto keypad_enter = ResolveKey(0x0d, 0, true, [](int) { return 0x1cu; });
+  check(keypad_enter.scan == 0x1c && keypad_enter.extended,
+        "mapping a missing scan must preserve keypad Enter's explicit E0 flag");
+  check(!ResolveKey(0, 0xe11d, false, scan).scan,
+        "a scan-only E1 Pause prefix must never press Ctrl");
+  check(TextControlVk(L'\t', false, false) == 0x09 &&
+        TextControlVk(L'\r', false, false) == 0x0d &&
+        TextControlVk(L'\n', false, false) == 0x0d,
+        "unmodified text controls preserve Tab and Return");
+  check(!TextControlVk(L'\t', false, true) && !TextControlVk(L'\t', true, false) &&
+        !TextControlVk(L'\r', false, true) && !TextControlVk(L'\n', true, false),
+        "modified text controls must not trigger shortcuts or navigate focus");
   const auto lower = ResolveTextKey(L'a', 'A', false, false, resolve,
       [](Key key, bool shift) { return key.vk == 'A' && !shift; });
   check(lower.key.vk == 'A' && lower.key.scan == 0x1e && !lower.press_shift,
@@ -68,6 +83,13 @@ int main() {
   check(BuildWindowsKeyboardInput(0, true, 0x35, true, input) &&
         input.ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
         "scan-only mode is reserved for missing VKs");
+  check(BuildWindowsKeyboardInput(0, false, 0xe035, false, input) &&
+        !input.ki.wVk && input.ki.wScan == 0x35 &&
+        input.ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP) &&
+        input.ki.dwExtraInfo == kInjectedKeyboardInputMarker,
+        "a packed extended release must match its scan-only down edge");
+  check(!BuildWindowsKeyboardInput(0, true, 0xe11d, false, input),
+        "reject unrepresentable scan-only Pause instead of injecting Ctrl");
   std::vector<INPUT> batch;
   check(BuildWindowsTextInputs("\r\n\t\xf0\x9f\x98\x80", batch) &&
         batch.size() == 8 && batch[0].ki.wVk == VK_RETURN &&

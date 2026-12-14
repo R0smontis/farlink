@@ -1,0 +1,406 @@
+#include "mttvdd_display.h"
+
+#include <SetupAPI.h>
+#include <bcrypt.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <swdevice.h>
+
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <system_error>
+#include <utility>
+
+#include "../service/named_pipe_deadline.h"
+#include "display_readiness_poll.h"
+#include "usbmmidd_virtual_display.h"
+
+namespace crossdesk {
+namespace {
+
+using super_screen_policy::Mode;
+using pipe_deadline_detail::Handle;
+constexpr wchar_t kSettingsKey[] = L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
+constexpr wchar_t kXml[] = L"vdd_settings.xml";
+constexpr wchar_t kHelper[] = L"farlink_session_helper.exe";
+constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\Farlink-SuperScreen-";
+constexpr DWORD kCommandTimeout = 120000;
+
+struct CommandData {
+  int slot;
+  Mode mode;  // All zeros close the superseded software device.
+};
+struct CommandResult {
+  DWORD error = ERROR_SUCCESS;
+  wchar_t device[CCHDEVICENAME]{};
+};
+
+std::filesystem::path ExecutableDirectory() {
+  wchar_t module[MAX_PATH];
+  const DWORD size = GetModuleFileNameW(nullptr, module, MAX_PATH);
+  if (!size || size >= MAX_PATH) return {};
+  return std::filesystem::path(module).parent_path();
+}
+
+std::filesystem::path Package() {
+  const auto base = ExecutableDirectory();
+  if (base.empty()) return {};
+  return base / L"usbmmidd_v2" / L"mttvdd";
+}
+
+// Pin the individual release files even for a portable copy. SetupAPI also
+// validates the signed catalog. Never install a root or publisher certificate.
+bool StagePackage(const std::filesystem::path& package,
+                  const std::filesystem::path& directory, std::string* settings) {
+  struct File {
+    const wchar_t* name;
+    const char* digest;
+  };
+  constexpr File files[] = {
+      {L"MttVDD.inf", "2cb2bbf71a3174bc37e5e12be245eb8b767b6b3aac0ab2b36da55ccc61f943b9"},
+      {L"MttVDD.cat", "ee3501e3120210e16cf198b57cac55b23f4ad41a58f597199d99c47d6a5f5ac8"},
+      {L"MttVDD.dll", "b0e39e6ea01171f1dca7b047d09100400f40883ce6a4fe1b37eb80ac095d7828"},
+      {kXml, "f2d9d56cb62ab7f406b47b0c351aebe8b22486e7567953d591f69d439e03a535"}};
+  constexpr char hex[] = "0123456789abcdef";
+  for (const auto& file : files) {
+    std::ifstream in(package / file.name, std::ios::binary | std::ios::ate);
+    const auto size = in.tellg();
+    if (size <= 0 || size > 16 * 1024 * 1024) return false;
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!in.seekg(0).read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return false;
+    UCHAR hash[32];
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                   reinterpret_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()),
+                   hash, sizeof(hash)) != 0) return false;
+    for (size_t i = 0; i < std::size(hash); ++i) {
+      if (file.digest[i * 2] != hex[hash[i] >> 4] ||
+          file.digest[i * 2 + 1] != hex[hash[i] & 15]) return false;
+    }
+    if (file.name == kXml) {
+      *settings = std::move(bytes);
+    } else {
+      // Do not ask SetupAPI to reopen a portable, user-writable bundle after
+      // verification. Stage exactly the checked bytes in our private folder.
+      std::ofstream out(directory / file.name, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.close();
+      if (!out) return false;
+    }
+  }
+  return true;
+}
+
+// The UMDF host reads VDDPATH on driver entry, then vdd_settings.xml on
+// each device arrival. Keep one private directory for the lifetime of both
+// slots, but point VDDPATH there only while PnP brings up a device. Never
+// write through another application's path or edit its XML.
+class SettingsPath {
+ public:
+  ~SettingsPath() {
+    if (!key_) return;
+    if (changed_) {
+      wchar_t current[MAX_PATH]{};
+      DWORD size = sizeof(current);
+      if (RegGetValueW(key_, nullptr, L"VDDPATH", RRF_RT_REG_SZ, nullptr, current,
+                       &size) == ERROR_SUCCESS && path_ == current) {
+        if (previous_size_)
+          RegSetValueExW(key_, L"VDDPATH", 0, REG_SZ,
+                         reinterpret_cast<const BYTE*>(previous_), previous_size_);
+        else
+          RegDeleteValueW(key_, L"VDDPATH");
+      }
+    }
+    RegCloseKey(key_);
+  }
+  bool Set(const std::filesystem::path& directory) {
+    path_ = directory.wstring();
+    if (path_.size() >= MAX_PATH ||
+        RegCreateKeyExW(HKEY_LOCAL_MACHINE, kSettingsKey, 0, nullptr, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                        nullptr, &key_, nullptr) != ERROR_SUCCESS) return false;
+    previous_size_ = sizeof(previous_);
+    const LONG rc = RegGetValueW(key_, nullptr, L"VDDPATH", RRF_RT_REG_SZ,
+                                 nullptr, previous_, &previous_size_);
+    if (rc == ERROR_FILE_NOT_FOUND) previous_size_ = 0;
+    else if (rc != ERROR_SUCCESS) return false;
+    changed_ = RegSetValueExW(key_, L"VDDPATH", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(path_.c_str()),
+        static_cast<DWORD>((path_.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    return changed_;
+  }
+ private:
+  HKEY key_ = nullptr;
+  std::wstring path_;
+  wchar_t previous_[MAX_PATH]{};
+  DWORD previous_size_ = 0;
+  bool changed_ = false;
+};
+
+struct Arrival {
+  Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  HRESULT result = E_PENDING;
+  wchar_t instance[MAX_PATH]{};
+};
+
+void WINAPI DeviceCreated(HSWDEVICE, HRESULT result, void* context, PCWSTR instance) {
+  auto& arrival = *static_cast<Arrival*>(context);
+  arrival.result = result;
+  if (SUCCEEDED(result) && (!instance || wcscpy_s(arrival.instance, instance)))
+    arrival.result = E_INVALIDARG;
+  SetEvent(arrival.event.value);
+}
+
+// Device paths are opaque. Resolve the CCD interface to the PnP instance
+// reported by SwDeviceCreate instead of parsing its symbolic link or matching
+// a friendly name that could belong to another application's virtual monitor.
+bool IsAdapterInstance(PCWSTR path, PCWSTR instance) {
+  HDEVINFO devices = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+  if (devices == INVALID_HANDLE_VALUE) return false;
+  const std::unique_ptr<void, decltype(&SetupDiDestroyDeviceInfoList)>
+      close_devices(devices, &SetupDiDestroyDeviceInfoList);
+  SP_DEVICE_INTERFACE_DATA adapter{};
+  adapter.cbSize = sizeof(adapter);
+  if (!SetupDiOpenDeviceInterfaceW(devices, path, 0, &adapter)) return false;
+  SP_DEVINFO_DATA data{};
+  data.cbSize = sizeof(data);
+  DWORD required = 0;
+  // The size query also fills DeviceInfoData, even on insufficient buffer.
+  SetupDiGetDeviceInterfaceDetailW(devices, &adapter, nullptr, 0, &required, &data);
+  wchar_t id[MAX_PATH];
+  return required && SetupDiGetDeviceInstanceIdW(devices, &data, id, MAX_PATH, nullptr) &&
+         _wcsicmp(id, instance) == 0;
+}
+
+bool ResolveSource(PCWSTR instance, Mode mode, CommandResult* result) {
+  std::wstring device;
+  const bool found = ResolveVirtualDisplaySource([&](const auto& output) {
+    DISPLAYCONFIG_ADAPTER_NAME adapter{};
+    adapter.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof(adapter),
+                      output.adapterId, 0};
+    return DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS &&
+           IsAdapterInstance(adapter.adapterDevicePath, instance);
+  }, mode, &device);
+  return found && wcscpy_s(result->device, device.c_str()) == 0;
+}
+
+struct DeviceSlots {
+  std::filesystem::path directory;
+  std::string settings;
+  HSWDEVICE devices[2]{};
+
+  ~DeviceSlots() {
+    for (auto device : devices) if (device) SwDeviceClose(device);
+    if (!directory.empty()) {
+      for (const auto* name : {kXml, L"MttVDD.inf", L"MttVDD.cat", L"MttVDD.dll"})
+        DeleteFileW((directory / name).c_str());
+      RemoveDirectoryW(directory.c_str());
+    }
+  }
+
+  DWORD Prepare(const std::wstring& channel) {
+    const auto package = Package();
+    if (package.empty()) return ERROR_PATH_NOT_FOUND;
+    wchar_t program_files[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr,
+                                SHGFP_TYPE_CURRENT, program_files))) return ERROR_PATH_NOT_FOUND;
+    auto path = std::filesystem::path(program_files) / (L"Farlink-MttVDD-" + channel);
+    if (!CreateDirectoryW(path.c_str(), nullptr)) return GetLastError();
+    directory = std::move(path);
+    if (!StagePackage(package, directory, &settings)) return ERROR_INVALID_DATA;
+    if (!SetupCopyOEMInfW((directory / L"MttVDD.inf").c_str(), nullptr, SPOST_PATH, 0,
+                          nullptr, 0, nullptr, nullptr)) return GetLastError();
+    return ERROR_SUCCESS;
+  }
+
+  DWORD Apply(const CommandData& command, CommandResult* result) {
+    if (command.slot < 0 || command.slot > 1) return ERROR_INVALID_PARAMETER;
+    auto& device = devices[command.slot];
+    if (command.mode == Mode{}) {
+      if (device) SwDeviceClose(device);
+      device = nullptr;
+      return ERROR_SUCCESS;
+    }
+    if (device) return ERROR_BUSY;
+    std::string xml = settings;
+    if (!super_screen_policy::RegisterMttVddMode(command.mode, &xml)) return ERROR_INVALID_PARAMETER;
+    std::ofstream output(directory / kXml, std::ios::binary | std::ios::trunc);
+    output.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+    output.close();
+    if (!output) return ERROR_WRITE_FAULT;
+    SettingsPath config;
+    if (!config.Set(directory)) return ERROR_ACCESS_DENIED;
+    Arrival arrival;
+    if (!arrival.event.value) return GetLastError();
+    SW_DEVICE_CREATE_INFO info{};
+    info.cbSize = sizeof(info);
+    info.pszInstanceId = command.slot ? L"SuperScreen1" : L"SuperScreen0";
+    info.pszzHardwareIds = L"MttVDD\0";  // The INF's software-device hardware ID.
+    info.pszDeviceDescription = L"Farlink Super Screen";
+    info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesDriverRequired;
+    const HRESULT hr = SwDeviceCreate(L"FarlinkMttVDD", L"HTREE\\ROOT\\0", &info,
+                                      0, nullptr, DeviceCreated, &arrival, &device);
+    if (FAILED(hr)) return static_cast<DWORD>(hr);
+    if (WaitForSingleObject(arrival.event.value, 15000) != WAIT_OBJECT_0 ||
+        FAILED(arrival.result)) {
+      // SwDeviceClose drains a late creation callback before its context dies.
+      SwDeviceClose(device);
+      device = nullptr;
+      return SUCCEEDED(arrival.result) || arrival.result == E_PENDING
+          ? ERROR_TIMEOUT : static_cast<DWORD>(arrival.result);
+    }
+    if (!WaitForDisplayReadiness(10000,
+            [&] { return ResolveSource(arrival.instance, command.mode, result); },
+            [] { return false; }, [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); })) {
+      SwDeviceClose(device);
+      device = nullptr;
+      return ERROR_NOT_READY;
+    }
+    return ERROR_SUCCESS;
+  }
+};
+
+bool Failure(std::string* error, DWORD code) {
+  if (error) *error = (code == ERROR_ACCESS_DENIED || code == ERROR_CANCELLED)
+      ? "super_screen_elevation_required" : "super_screen_mttvdd_failed:" + std::to_string(code);
+  return false;
+}
+
+}  // namespace
+
+int RunMttVddHelper(const std::string& channel, bool (*trusted_parent)(DWORD)) {
+  if (channel.size() != 38 || channel.front() != '{' || channel.back() != '}') return 1;
+  std::wstring token(channel.begin(), channel.end());
+  GUID guid{};
+  if (FAILED(IIDFromString(token.c_str(), &guid))) return 1;
+  Handle pipe{CreateFileW((kPipePrefix + token).c_str(), GENERIC_READ | GENERIC_WRITE,
+      0, nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)};
+  ULONG pid = 0, session = 0;
+  DWORD own_session = 0;
+  if (pipe.value == INVALID_HANDLE_VALUE || !GetNamedPipeServerProcessId(pipe.value, &pid) ||
+      !GetNamedPipeServerSessionId(pipe.value, &session) ||
+      !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) ||
+      session != own_session || !trusted_parent(pid)) return 1;
+  // A process-scoped device survives controller disconnect, but cannot be
+  // stranded when the host is killed and Windows closes the server handle.
+  DeviceSlots slots;
+  CommandData command{};
+  DWORD bytes = 0;
+  while (ReadFile(pipe.value, &command, sizeof(command), &bytes, nullptr) && bytes == sizeof(command)) {
+    CommandResult result;
+    if (slots.directory.empty()) result.error = slots.Prepare(token);
+    if (!result.error) result.error = slots.Apply(command, &result);
+    if (!WriteFile(pipe.value, &result, sizeof(result), &bytes, nullptr) ||
+        bytes != sizeof(result)) break;
+  }
+  return 0;
+}
+
+bool MttVddDisplay::Available() {
+  const auto package = Package();
+  std::error_code ec;
+  return !package.empty() && std::filesystem::is_regular_file(ExecutableDirectory() / kHelper, ec) &&
+         std::filesystem::is_regular_file(package / L"MttVDD.inf", ec);
+}
+
+bool MttVddDisplay::Start(std::string* error) {
+  GUID id{};
+  wchar_t token[39]{};
+  if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, token, 39))
+    return Failure(error, ERROR_INVALID_DATA);
+  const auto name = std::wstring(kPipePrefix) + token;
+  pipe_ = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+      FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+      PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, nullptr);
+  if (pipe_ == INVALID_HANDLE_VALUE) return Failure(error, GetLastError());
+  const auto helper = ExecutableDirectory() / kHelper;
+  const std::wstring args = std::wstring(kMttVddHelperArgument,
+      kMttVddHelperArgument + sizeof(kMttVddHelperArgument) - 1) + L" " + token;
+  SHELLEXECUTEINFOW launch{};
+  launch.cbSize = sizeof(launch);
+  launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+  launch.lpVerb = L"runas";
+  launch.lpFile = helper.c_str();
+  launch.lpParameters = args.c_str();
+  launch.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&launch)) return Failure(error, GetLastError());
+  process_ = launch.hProcess;
+  Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  if (!event.value) return Failure(error, GetLastError());
+  OVERLAPPED pending{};
+  pending.hEvent = event.value;
+  if (!ConnectNamedPipe(pipe_, &pending)) {
+    const DWORD code = GetLastError();
+    if (code == ERROR_IO_PENDING) {
+      DWORD bytes = 0;
+      HANDLE waits[] = {event.value, process_};
+      if (WaitForMultipleObjects(2, waits, FALSE, 10000) != WAIT_OBJECT_0) {
+        CancelIoEx(pipe_, &pending);
+        GetOverlappedResult(pipe_, &pending, &bytes, TRUE);
+        return Failure(error, ERROR_TIMEOUT);
+      }
+      if (!GetOverlappedResult(pipe_, &pending, &bytes, FALSE)) return Failure(error, GetLastError());
+    } else if (code != ERROR_PIPE_CONNECTED) return Failure(error, code);
+  }
+  ULONG pid = 0;
+  if (!GetNamedPipeClientProcessId(pipe_, &pid) || pid != GetProcessId(process_))
+    return Failure(error, ERROR_ACCESS_DENIED);
+  return true;
+}
+
+bool MttVddDisplay::Command(int slot, Mode mode, std::wstring* device, std::string* error) {
+  Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+  if (!event.value) return Failure(error, GetLastError());
+  const auto deadline = GetTickCount64() + kCommandTimeout;
+  CommandData command{slot, mode};
+  CommandResult result;
+  DWORD bytes = 0, code = 0;
+  if (!pipe_deadline_detail::Transfer(pipe_, event.value, true, &command, sizeof(command),
+                                     deadline, &bytes, &code) || bytes != sizeof(command) ||
+      !pipe_deadline_detail::Transfer(pipe_, event.value, false, &result, sizeof(result),
+                                     deadline, &bytes, &code) || bytes != sizeof(result))
+    return Failure(error, code ? code : ERROR_INVALID_DATA);
+  if (result.error) return Failure(error, result.error);
+  if (device) *device = result.device;
+  return true;
+}
+
+bool MttVddDisplay::Add(Mode mode, std::wstring* device, std::string* error) {
+  if (pipe_ == INVALID_HANDLE_VALUE && !Start(error)) {
+    Close();
+    return false;
+  }
+  const int slot = active_slot_ == 0 ? 1 : 0;
+  if (!Command(slot, mode, device, error)) {
+    if (active_slot_ < 0) Close();
+    return false;
+  }
+  previous_slot_ = active_slot_;
+  active_slot_ = slot;
+  return true;
+}
+
+bool MttVddDisplay::RetirePrevious(std::string* error) {
+  if (previous_slot_ < 0) return true;
+  if (!Command(previous_slot_, {}, nullptr, error)) return false;
+  previous_slot_ = -1;
+  return true;
+}
+
+void MttVddDisplay::Close() {
+  if (pipe_ != INVALID_HANDLE_VALUE) {
+    CloseHandle(pipe_);
+    pipe_ = INVALID_HANDLE_VALUE;
+  }
+  if (process_) {
+    WaitForSingleObject(process_, 5000);
+    CloseHandle(process_);
+    process_ = nullptr;
+  }
+  active_slot_ = previous_slot_ = -1;
+}
+
+}  // namespace crossdesk

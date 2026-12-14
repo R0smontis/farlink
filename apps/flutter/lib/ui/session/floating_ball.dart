@@ -4,71 +4,125 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
 
-/// Sharp angular Farlink brand emblem (blade F + floating link bar + diamond node).
+/// Unified Farlink App icon matching the macOS & Android launcher icon.
+/// Renders the official multi-tone blue ribbon mark (or monochrome when
+/// [monochrome] is true).
 class FarlinkLogoMark extends StatelessWidget {
   const FarlinkLogoMark({
     super.key,
     required this.size,
-    required this.color,
+    this.color,
+    this.monochrome = false,
   });
 
   final double size;
-  final Color color;
+  final Color? color;
+  final bool monochrome;
 
   @override
   Widget build(BuildContext context) {
     return CustomPaint(
       size: Size.square(size),
-      painter: _FarlinkLogoPainter(color),
+      painter: _FarlinkAppMarkPainter(
+        monochromeColor: monochrome ? (color ?? const Color(0xFFFFFFFF)) : null,
+      ),
     );
   }
 }
 
-class _FarlinkLogoPainter extends CustomPainter {
-  const _FarlinkLogoPainter(this.color);
+/// Framed App icon badge matching the macOS/Android rounded app icon.
+class FarlinkAppIconBadge extends StatelessWidget {
+  const FarlinkAppIconBadge({
+    super.key,
+    required this.size,
+    this.borderRadius,
+  });
 
-  final Color color;
+  final double size;
+  final double? borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = borderRadius ?? (size * 0.24);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: Image.asset(
+        'assets/app_icon.png',
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFFFFF),
+            borderRadius: BorderRadius.circular(radius),
+          ),
+          child: Center(child: FarlinkLogoMark(size: size * 0.68)),
+        ),
+      ),
+    );
+  }
+}
+
+class _FarlinkAppMarkPainter extends CustomPainter {
+  const _FarlinkAppMarkPainter({this.monochromeColor});
+
+  final Color? monochromeColor;
 
   @override
   void paint(Canvas canvas, Size size) {
+    // Geometry faithfully matching apps/flutter/macos/.../app_icon_1024.png
+    // and apps/flutter/android/.../ic_launcher.png (24x24 normalized grid).
     final s = size.width / 24.0;
-    final fill = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
+    final lightBlue = monochromeColor ?? const Color(0xFF54C5F8);
+    final midBlue = monochromeColor != null
+        ? monochromeColor!.withValues(alpha: 0.84)
+        : const Color(0xFF29B6F6);
+    final darkBlue = monochromeColor != null
+        ? monochromeColor!.withValues(alpha: 0.64)
+        : const Color(0xFF01579B);
 
-    // Upper blade & chamfered spine
-    final topBlade = Path()
-      ..moveTo(4.8 * s, 4.6 * s)
-      ..lineTo(19.4 * s, 4.6 * s)
-      ..lineTo(17.1 * s, 8.1 * s)
-      ..lineTo(8.5 * s, 8.1 * s)
-      ..lineTo(8.5 * s, 19.4 * s)
-      ..lineTo(4.8 * s, 17.4 * s)
+    final upperRibbon = Path()
+      ..moveTo(14.316 * s, 2.0 * s)
+      ..lineTo(4.0 * s, 12.316 * s)
+      ..lineTo(7.176 * s, 15.492 * s)
+      ..lineTo(20.668 * s, 2.0 * s)
       ..close();
-    canvas.drawPath(topBlade, fill);
+    canvas.drawPath(upperRibbon, Paint()..color = lightBlue..isAntiAlias = true);
 
-    // Floating middle link bar with micro-gap
-    final midLink = Path()
-      ..moveTo(10.2 * s, 10.6 * s)
-      ..lineTo(17.4 * s, 10.6 * s)
-      ..lineTo(15.2 * s, 13.9 * s)
-      ..lineTo(10.2 * s, 13.9 * s)
+    final lowerUpperRibbon = Path()
+      ..moveTo(14.316 * s, 11.526 * s)
+      ..lineTo(8.764 * s, 17.078 * s)
+      ..lineTo(11.94 * s, 20.254 * s)
+      ..lineTo(20.668 * s, 11.526 * s)
       ..close();
-    canvas.drawPath(midLink, fill);
+    canvas.drawPath(
+      lowerUpperRibbon,
+      Paint()..color = lightBlue..isAntiAlias = true,
+    );
 
-    // Lower-right 45-degree diamond signal node
-    final diamondNode = Path()
-      ..moveTo(16.8 * s, 15.15 * s)
-      ..lineTo(18.95 * s, 17.3 * s)
-      ..lineTo(16.8 * s, 19.45 * s)
-      ..lineTo(14.65 * s, 17.3 * s)
+    final foldDiamond = Path()
+      ..moveTo(8.764 * s, 17.078 * s)
+      ..lineTo(11.94 * s, 13.902 * s)
+      ..lineTo(15.116 * s, 17.078 * s)
+      ..lineTo(11.94 * s, 20.254 * s)
       ..close();
-    canvas.drawPath(diamondNode, fill);
+    canvas.drawPath(foldDiamond, Paint()..color = midBlue..isAntiAlias = true);
+
+    final lowerTail = Path()
+      ..moveTo(11.94 * s, 20.254 * s)
+      ..lineTo(15.116 * s, 17.078 * s)
+      ..lineTo(20.668 * s, 22.63 * s)
+      ..lineTo(14.316 * s, 22.63 * s)
+      ..close();
+    canvas.drawPath(lowerTail, Paint()..color = darkBlue..isAntiAlias = true);
   }
 
   @override
-  bool shouldRepaint(_FarlinkLogoPainter oldDelegate) =>
-      oldDelegate.color != color;
+  bool shouldRepaint(_FarlinkAppMarkPainter oldDelegate) =>
+      oldDelegate.monochromeColor != monochromeColor;
 }
 
 class FloatingBallOverlay extends StatefulWidget {
@@ -100,12 +154,15 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
       10.0,
       rightEdge,
     );
-    final startColor = _hovered
-        ? Color.lerp(tokens.brandBlue, tokens.onBrand, 0.14)!
-        : tokens.brandBlue;
-    final endColor = _hovered
-        ? tokens.brandBlue
-        : Color.lerp(tokens.brandBlue, const Color(0xFF000000), 0.18)!;
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    final bgColor = _hovered
+        ? (isDark ? const Color(0xFF282D38) : const Color(0xFFFFFFFF))
+        : (isDark ? const Color(0xE81C2028) : const Color(0xF5FFFFFF));
+    final borderColor = _hovered
+        ? tokens.brandBlue.withValues(alpha: 0.72)
+        : (isDark
+            ? const Color(0xFF3A4150)
+            : tokens.brandBlue.withValues(alpha: 0.28));
 
     return Positioned(
       top: _y.clamp(
@@ -150,30 +207,23 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
                     height: diameter,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [startColor, endColor],
-                      ),
-                      border: Border.all(
-                        color: tokens.onBrand.withValues(
-                          alpha: _hovered ? 0.55 : 0.34,
-                        ),
-                        width: 1,
-                      ),
+                      color: bgColor,
+                      border: Border.all(color: borderColor, width: 1.2),
                       boxShadow: [
                         const BoxShadow(
-                          color: Color(0x55000000),
+                          color: Color(0x38000000),
                           blurRadius: 1,
                           spreadRadius: 0.5,
                         ),
                         BoxShadow(
-                          color: tokens.brandBlue.withValues(alpha: 0.34),
+                          color: tokens.brandBlue.withValues(
+                            alpha: _hovered ? 0.34 : 0.22,
+                          ),
                           blurRadius: 14,
                           offset: const Offset(0, 4),
                         ),
                         const BoxShadow(
-                          color: Color(0x38000000),
+                          color: Color(0x2E000000),
                           blurRadius: 10,
                           offset: Offset(0, 3),
                         ),
@@ -182,7 +232,6 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
                     child: Center(
                       child: FarlinkLogoMark(
                         size: mobile ? 24 : 20,
-                        color: tokens.onBrand,
                       ),
                     ),
                   ),

@@ -97,6 +97,8 @@ public:
   bool SuperScreenSupported() const;
   void RequestSuperScreen(std::string remote_id,
                           const SuperScreenCommand& command);
+  bool SetSuperScreenKeepOnDisconnect(const std::string& remote_id, bool keep);
+  void SuperScreenOwnerDisconnected(const std::string& remote_id);
   void UpdateSuperScreen(
       const std::function<bool(const std::string&)>& owner_active);
   std::vector<SuperScreenManager::Completion> TakeSuperScreenCompletions();

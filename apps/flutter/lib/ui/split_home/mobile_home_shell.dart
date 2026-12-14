@@ -230,24 +230,28 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
       },
       child: ColoredBox(
         color: _canvasBg(isDark, tokens),
-        child: Column(
-          children: [
-            Expanded(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 110),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: KeyedSubtree(
-                  key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
-                  child: content,
+        child: SafeArea(
+          top: true,
+          bottom: true,
+          child: Column(
+            children: [
+              Expanded(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 110),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  child: KeyedSubtree(
+                    key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
+                    child: content,
+                  ),
                 ),
               ),
-            ),
-            _MobileBottomBar(
-              activeIndex: _tabIndex,
-              onSelect: _selectTab,
-            ),
-          ],
+              _MobileBottomBar(
+                activeIndex: _tabIndex,
+                onSelect: _selectTab,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -276,17 +280,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
           color: _canvasBg(isDark, tokens),
           child: Row(
             children: [
-              Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  color: tokens.brandBlue,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Center(
-                  child: FarlinkLogoMark(size: 14, color: tokens.onBrand),
-                ),
-              ),
+              const FarlinkAppIconBadge(size: 24, borderRadius: 6),
               const SizedBox(width: 9),
               Text(
                 '可控设备',
@@ -709,20 +703,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   ),
                   child: Row(
                     children: [
-                      Container(
-                        width: 44,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color: tokens.brandBlue,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Center(
-                          child: FarlinkLogoMark(
-                            size: 24,
-                            color: tokens.onBrand,
-                          ),
-                        ),
-                      ),
+                      const FarlinkAppIconBadge(size: 44, borderRadius: 12),
                       const SizedBox(width: 14),
                       Expanded(
                         child: Column(

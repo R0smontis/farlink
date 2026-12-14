@@ -447,6 +447,38 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->QueueSessionVirtualDisplay(remote_id, handler, remote_action.virtual_display);
     return;
   }
+  if (remote_action.type == ControlType::super_screen_disconnect_status) {
+    if (!viewer || source_id != viewer->control_data_label_ || viewer->closing_ ||
+        viewer->connection_status_ != MiniRtcConnectionConnected) return;
+    {
+      std::lock_guard lock(viewer->super_screen_mutex_);
+      const auto& reply = remote_action.super_screen;
+      if (reply.request_id != viewer->next_super_screen_request_id_ ||
+          reply.keep_on_disconnect != viewer->super_screen_disconnect_intent_) return;
+      viewer->super_screen_disconnect_ack_ = reply.request_id;
+      viewer->super_screen_disconnect_accepted_ = reply.accepted;
+    }
+    viewer->super_screen_disconnect_cv_.notify_one();
+    return;
+  }
+  if (remote_action.type == ControlType::super_screen_disconnect) {
+#ifdef _WIN32
+    if (viewer || source_id != runtime->control_data_label_ || runtime->unattended_host_ ||
+        (runtime->managed_host_frontend_ && !handler->IsDirect()) ||
+        runtime->ControllerEvents(remote_id).get() != handler ||
+        !runtime->IsAuthorizedController(remote_id)) return;
+    // Commit on this callback, before acknowledging and before a disconnect
+    // can invalidate the usual GUI-thread command queue.
+    remote_action.type = ControlType::super_screen_disconnect_status;
+    auto& command = remote_action.super_screen;
+    command.accepted = runtime->devices_.SetSuperScreenKeepOnDisconnect(
+        remote_id, command.keep_on_disconnect);
+    const auto reply = remote_action.to_json();
+    runtime->SendControllerData(remote_id, reply.data(), reply.size(),
+                                runtime->control_data_label_.c_str());
+#endif
+    return;
+  }
   if (remote_action.type == ControlType::super_screen ||
       remote_action.type == ControlType::super_screen_status) {
     runtime->HandleSuperScreenAction(remote_id, handler, source_id, remote_action);

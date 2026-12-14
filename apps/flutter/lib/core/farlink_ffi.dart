@@ -174,6 +174,10 @@ typedef _SendMouseDart =
       double,
     );
 
+typedef _SendRelativeMouseNative =
+    Void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Double, Double);
+typedef _SendRelativeMouseDart =
+    void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, double, double);
 typedef _SendKeyNative =
     Void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>, Int32, Int32);
 typedef _SendKeyDart =
@@ -542,6 +546,13 @@ class FarlinkCoreFfi {
       _lib.providesSymbol('farlink_core_session_set_super_screen')
       ? _lib.lookupFunction<_SessionSuperScreenNative, _SessionSuperScreenDart>(
           'farlink_core_session_set_super_screen',
+        )
+      : null;
+
+  late final _SendRelativeMouseDart? _sendRelativeMouse =
+      _lib.providesSymbol('farlink_core_send_relative_mouse')
+      ? _lib.lookupFunction<_SendRelativeMouseNative, _SendRelativeMouseDart>(
+          'farlink_core_send_relative_mouse',
         )
       : null;
 
@@ -1063,6 +1074,22 @@ class FarlinkCoreFfi {
     final idPtr = remoteId.toNativeUtf8();
     try {
       _sendMouse(h, idPtr, actionFlag, normX, normY, dx, dy, wheelY);
+    } finally {
+      malloc.free(idPtr);
+    }
+  }
+
+  void sendRelativeMouse({
+    required String remoteId,
+    required double dx,
+    required double dy,
+  }) {
+    final h = _handle;
+    final fn = _sendRelativeMouse;
+    if (h == null || fn == null) return;
+    final idPtr = remoteId.toNativeUtf8();
+    try {
+      fn(h, idPtr, dx, dy);
     } finally {
       malloc.free(idPtr);
     }

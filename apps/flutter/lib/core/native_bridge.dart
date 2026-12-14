@@ -17,13 +17,17 @@ class FarlinkNativeBridge {
   static ValueChanged<bool>? _onSessionFullscreenChanged;
   static ValueChanged<bool>? _onSessionMaximizedChanged;
   static ValueChanged<bool>? _onSessionWindowFocusChanged;
+  static void Function(double dx, double dy)? _onRelativeMouseDelta;
+  static ValueChanged<bool>? _onPointerLockChanged;
 
   static void _syncMethodCallHandler() {
     if (_mobileHandler == null &&
         _onSessionWindowCloseRequested == null &&
         _onSessionFullscreenChanged == null &&
         _onSessionMaximizedChanged == null &&
-        _onSessionWindowFocusChanged == null) {
+        _onSessionWindowFocusChanged == null &&
+        _onRelativeMouseDelta == null &&
+        _onPointerLockChanged == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -42,6 +46,14 @@ class FarlinkNativeBridge {
         case 'onSessionWindowFocusChanged':
           if (call.arguments case final Map args) {
             _onSessionWindowFocusChanged?.call(args['focused'] == true);
+          }
+        case 'onRelativeMouseDelta':
+          if (call.arguments case {'dx': final num dx, 'dy': final num dy}) {
+            _onRelativeMouseDelta?.call(dx.toDouble(), dy.toDouble());
+          }
+        case 'onPointerLockChanged':
+          if (call.arguments case {'locked': final bool locked}) {
+            _onPointerLockChanged?.call(locked);
           }
         default:
           if (_mobileHandler != null && call.arguments is Map) {
@@ -77,6 +89,15 @@ class FarlinkNativeBridge {
 
   static void setSessionWindowMaximizedListener(ValueChanged<bool>? listener) {
     _onSessionMaximizedChanged = listener;
+    _syncMethodCallHandler();
+  }
+
+  static void setPointerLockHandlers({
+    void Function(double dx, double dy)? onRelativeMouseDelta,
+    ValueChanged<bool>? onPointerLockChanged,
+  }) {
+    _onRelativeMouseDelta = onRelativeMouseDelta;
+    _onPointerLockChanged = onPointerLockChanged;
     _syncMethodCallHandler();
   }
 
@@ -311,16 +332,75 @@ class FarlinkNativeBridge {
   }
 
   static Future<({int width, int height})?> windowDisplayPixels() async {
+    final metrics = await windowDisplayMetrics();
+    if (metrics == null) return null;
+    return (width: metrics.width, height: metrics.height);
+  }
+
+  static Future<({int width, int height, int? refreshHz})?>
+  windowDisplayMetrics() async {
     try {
-      final size = await _channel.invokeMapMethod<String, int>('windowDisplayPixels');
+      final size = await _channel.invokeMapMethod<String, int>(
+        'windowDisplayPixels',
+      );
       final width = size?['width'];
       final height = size?['height'];
-      if (width == null || height == null || width <= 0 || height <= 0) return null;
-      return (width: width, height: height);
+      if (width == null || height == null || width <= 0 || height <= 0) {
+        return null;
+      }
+      return (width: width, height: height, refreshHz: size?['refreshHz']);
     } on MissingPluginException {
       return null;
     } on PlatformException {
       return null;
+    }
+  }
+
+  static Future<bool> setPointerLock(bool enabled) async {
+    if (!Platform.isMacOS && !Platform.isWindows) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setPointerLock', {
+            'enabled': enabled,
+          }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<void> setRemoteCursor({
+    required bool active,
+    required String shape,
+    required bool visible,
+    String? imageBase64,
+    int imageWidth = 0,
+    int imageHeight = 0,
+    double imageScale = 1.0,
+    int hotspotX = 0,
+    int hotspotY = 0,
+    int imageSeq = 0,
+  }) async {
+    if (!Platform.isMacOS && !Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setRemoteCursor', {
+        'active': active,
+        'shape': shape,
+        'visible': visible,
+        if (active && visible && imageBase64 != null && imageBase64.isNotEmpty)
+          'imageBase64': imageBase64,
+        'imageWidth': imageWidth,
+        'imageHeight': imageHeight,
+        'imageScale': imageScale,
+        'hotspotX': hotspotX,
+        'hotspotY': hotspotY,
+        'imageSeq': imageSeq,
+      });
+    } on MissingPluginException {
+      // Older desktop runners use Flutter's MouseRegion cursor.
+    } on PlatformException {
+      // Ignore if runner or test harness rejects cursor channel calls.
     }
   }
 

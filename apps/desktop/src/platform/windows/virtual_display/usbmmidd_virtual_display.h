@@ -10,6 +10,7 @@
 #include <Windows.h>
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,6 +68,18 @@ int CountUsbmmiddMonitors();
 // GDI device name of an attached usbmmidd output, or empty while settling.
 std::wstring FindUsbmmiddDisplayDeviceName();
 bool IsUsbmmiddDisplayDevice(const std::wstring& device_name);
+// True when |device_name| names any attached virtual display adapter supported
+// by Super Screen. This is intentionally broader than the usbmmidd-specific
+// helper because cursor embedding and capture must handle every IDD backend.
+bool IsAnyVirtualDisplayDevice(const std::wstring& device_name);
+// Enumerate valid timed modes advertised by a GDI display source.
+std::vector<super_screen_policy::Mode> EnumerateVirtualDisplayModes(
+    const std::wstring& device_name);
+// Find the active or free GDI source for one newly arrived virtual target.
+// QDC_ALL_PATHS can also list sources already driving another target.
+bool ResolveVirtualDisplaySource(
+    const std::function<bool(const DISPLAYCONFIG_PATH_TARGET_INFO&)>& matches,
+    super_screen_policy::Mode requested, std::wstring* device_name);
 // Root-enumerated device node present, plugged or not.
 bool IsUsbmmiddDriverInstalled();
 
@@ -81,7 +94,8 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);
 bool ApplyVirtualDisplayMode(const std::wstring& device,
                              super_screen_policy::Mode requested,
                              super_screen_policy::Mode* applied,
-                             std::string* error);
+                             std::string* error,
+                             bool require_exact = false);
 std::string BackupUsbmmiddModeRegistry();
 bool ConfigureUsbmmiddCustomResolution(VirtualDisplayMode requested,
                                        std::string* error);

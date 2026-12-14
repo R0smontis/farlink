@@ -3009,9 +3009,43 @@ namespace {
 constexpr ULONGLONG kMissingServicePipeCooldownMs = 2000;
 std::atomic<ULONGLONG> g_service_pipe_missing_until_tick{0};
 
-std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms) {
-  const bool user_desktop = IsCurrentSessionUserDesktopActive();
-  if (user_desktop) {
+enum class InputRequest { mouse, key, text };
+
+void LogKeyboardRelayFailure(InputRequest request, const std::string& error,
+                             DWORD code) {
+  if (request == InputRequest::mouse) return;
+  static thread_local ULONGLONG last_failure[2]{};
+  auto& last = last_failure[request == InputRequest::text];
+  const auto now = GetTickCount64();
+  if (last && now - last < 2000) return;
+  last = now;
+
+  // Only fixed protocol reasons may reach the GUI log. A failed pipe read
+  // can follow insertion and the helper doesn't report partial text counts.
+  const char* reason = "invalid_response";
+  for (const char* known : {"pipe_unavailable", "pipe_connect_failed",
+       "pipe_server_mismatch", "pipe_write_failed", "pipe_read_failed",
+       "service_client_denied", "client_session_query_failed",
+       "service_session_mismatch", "no_active_console_session",
+       "secure_input_helper_not_ready", "secure_input_not_active",
+       "helper_client_denied", "switch_interactive_desktop_failed",
+       "invalid_keyboard_input", "invalid_text_input", "send_input_failed",
+       "unknown_command"}) {
+    if (error == known) {
+      reason = known;
+      break;
+    }
+  }
+  LOG_WARN("{} input failed: route=service reason={} code={} foreground_elevated={}",
+           request == InputRequest::text ? "Text" : "Keyboard", reason, code,
+           ForegroundElevationForInputLog());
+}
+
+std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms,
+                              InputRequest request = InputRequest::mouse) {
+  // A transient missing pipe on a mouse move must not discard key edges or a
+  // text commit after the service is back. Only throttle high-rate mouse IPC.
+  if (request == InputRequest::mouse && IsCurrentSessionUserDesktopActive()) {
     const ULONGLONG cooldown_until =
         g_service_pipe_missing_until_tick.load(std::memory_order_relaxed);
     if (cooldown_until != 0 && GetTickCount64() < cooldown_until) {
@@ -3024,37 +3058,39 @@ std::string QueryDesktopInput(const std::string& command, DWORD timeout_ms) {
   const ULONGLONG deadline = GetTickCount64() + timeout_ms;
   for (;;) {
     const auto now = GetTickCount64();
-    if (now >= deadline) return BuildErrorJson("secure_input_helper_not_ready", ERROR_NOT_READY);
+    if (now >= deadline) {
+      LogKeyboardRelayFailure(request, "secure_input_helper_not_ready", ERROR_NOT_READY);
+      return BuildErrorJson("secure_input_helper_not_ready", ERROR_NOT_READY);
+    }
     const std::string response = QueryCrossDeskService(
         command, static_cast<DWORD>(deadline - now));
     const auto json = Json::parse(response, nullptr, false);
-    if (!json.is_object() || json.value("ok", false)) {
-      if (json.is_object() && json.value("ok", false)) {
-        g_service_pipe_missing_until_tick.store(0, std::memory_order_relaxed);
-      }
+    if (!json.is_object()) {
+      LogKeyboardRelayFailure(request, "invalid_response", ERROR_INVALID_DATA);
+      return response;
+    }
+    if (json.value("ok", false)) {
+      g_service_pipe_missing_until_tick.store(0, std::memory_order_relaxed);
       return response;
     }
     const std::string error = json.value("error", "");
-    if (error == "pipe_unavailable" &&
-        json.value("code", DWORD{0}) == ERROR_FILE_NOT_FOUND) {
-      g_service_pipe_missing_until_tick.store(
-          GetTickCount64() + kMissingServicePipeCooldownMs,
-          std::memory_order_relaxed);
-      return response;
-    }
-    g_service_pipe_missing_until_tick.store(0, std::memory_order_relaxed);
+    const DWORD code = json.value("code", DWORD{0});
+    const bool missing = error == "pipe_unavailable" && code == ERROR_FILE_NOT_FOUND;
+    g_service_pipe_missing_until_tick.store(
+        missing ? GetTickCount64() + kMissingServicePipeCooldownMs : 0,
+        std::memory_order_relaxed);
     // Retry only explicit pre-injection rejections during helper startup.
     // Never replay an uncertain timeout or a partially injected mouse action.
     // The SYSTEM helper may now be starting for an elevated application on
     // Default too. Old services still reject that with secure_input_not_active;
     // preserve their ordinary-desktop return instead of retrying indefinitely.
-    if (!IsDesktopInputSetupPending(error) ||
+    const auto remaining = pipe_deadline_detail::Remaining(deadline);
+    if (!remaining || !IsDesktopInputSetupPending(error) ||
         (error == "secure_input_not_active" &&
          IsCurrentSessionUserDesktopActive())) {
+      LogKeyboardRelayFailure(request, error, code);
       return response;
     }
-    const auto remaining = pipe_deadline_detail::Remaining(deadline);
-    if (remaining == 0) return response;
     Sleep((std::min)(DWORD{10}, remaining));
   }
 }
@@ -3065,8 +3101,8 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
                                                bool extended,
                                                DWORD timeout_ms) {
   return QueryDesktopInput(BuildSecureDesktopKeyboardIpcCommand(
-                                   key_code, is_down, scan_code, extended),
-                               timeout_ms);
+                               key_code, is_down, scan_code, extended),
+                           timeout_ms, InputRequest::key);
 }
 
 std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
@@ -3084,7 +3120,8 @@ std::string SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
 
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
                                                 DWORD timeout_ms) {
-  return QueryDesktopInput(BuildSecureTextInputCommand(text), timeout_ms);
+  return QueryDesktopInput(BuildSecureTextInputCommand(text), timeout_ms,
+                           InputRequest::text);
 }
 
 }  // namespace crossdesk

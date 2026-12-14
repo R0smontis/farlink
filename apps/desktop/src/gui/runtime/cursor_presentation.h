@@ -14,6 +14,19 @@
 
 namespace crossdesk {
 
+// Neither motion nor a heartbeat changes the controller's cursor artwork.
+// The image hash covers the pixels, dimensions, hotspot and display scale.
+inline bool SameCursorAppearance(const CursorState& a, const CursorState& b) {
+  return a.visible == b.visible && a.shape == b.shape &&
+         a.render_mode == b.render_mode && a.hidden_reason == b.hidden_reason &&
+         a.image_hash == b.image_hash;
+}
+
+inline bool CursorHiddenByHost(const CursorState& state) {
+  return state.render_mode == CursorRenderMode::hidden &&
+         state.hidden_reason != CursorHiddenReason::no_pointing_device;
+}
+
 // All times use one monotonic millisecond clock. The owning session's cursor
 // mutex protects this policy from the transport and UI threads.
 class CursorPresentation {

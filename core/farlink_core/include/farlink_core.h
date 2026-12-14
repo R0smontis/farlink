@@ -191,6 +191,11 @@ FARLINK_CORE_API void farlink_core_send_mouse(FarlinkCore* core,
                                               float dx,
                                               float dy,
                                               float wheel_y);
+// Optional ABI 2 entry point. Pass unnormalized deltas in host pixels/points
+// on the same UI thread as tick. Requires session.supports_relative_mouse.
+// Both manual game mode and automatic cursor.hidden_by_host use this path.
+FARLINK_CORE_API void farlink_core_send_relative_mouse(
+    FarlinkCore* core, const char* remote_id, double dx, double dy);
 FARLINK_CORE_API void farlink_core_send_key(FarlinkCore* core,
                                             const char* remote_id,
                                             int32_t key_code,

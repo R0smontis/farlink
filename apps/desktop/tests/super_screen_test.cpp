@@ -1,4 +1,5 @@
 #include "super_screen_policy.h"
+#include <remote_action.h>
 
 #include <cassert>
 #include <vector>
@@ -8,7 +9,105 @@ using crossdesk::super_screen_policy::Mode;
 using crossdesk::super_screen_policy::RecoveryRecord;
 using crossdesk::super_screen_policy::State;
 
+namespace {
+
+void TestLiveTimingSelection() {
+  using namespace crossdesk::super_screen_policy;
+  const std::vector<Mode> advertised{{3024, 1964, 60}, {3024, 1964, 144},
+                                     {1920, 1080, 144}, {3024, 1964, 120}};
+  Mode selected;
+  for (const int hz : {120, 144, 60}) {
+    const Mode requested{3024, 1964, hz};
+    assert(SupportsMode(advertised, requested));
+    assert(ChooseMode(advertised, requested, &selected) && selected == requested);
+  }
+  // A single-timing target needs replacing even when only Hz changed.
+  assert(!SupportsMode({{3024, 1964, 60}}, {3024, 1964, 120}));
+  assert(!SupportsMode(advertised, {2560, 1600, 120}));
+  std::string xml = "<vdd_settings><global><g_refresh_rate>120</g_refresh_rate>"
+                    "<g_refresh_rate>144</g_refresh_rate></global><resolutions>"
+                    "<resolution><width>1920</width><height>1080</height>"
+                    "<refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>";
+  assert(RegisterMttVddMode({3024, 1964, 165}, &xml));
+  assert(xml.find("<resolutions><resolution><width>3024</width><height>1964</height>"
+                  "<refresh_rate>165</refresh_rate></resolution>") != std::string::npos);
+  assert(xml.find("<g_refresh_rate>120</g_refresh_rate>") != std::string::npos);
+  assert(xml.find("<g_refresh_rate>144</g_refresh_rate>") != std::string::npos);
+  assert(xml.find("<width>1920</width>") != std::string::npos);
+  assert(!RegisterMttVddMode({3024, 1964, 0}, &xml));
+}
+
+void TestDisconnectOwnership() {
+  crossdesk::super_screen_policy::Owner owner;
+  assert(owner.Claim("first"));
+  assert(!owner.Detach("first"));  // No opt-in: restore on disconnect.
+  assert(!owner.SetKeep("other", true));
+  assert(owner.SetKeep("first", true));
+  assert(!owner.Claim("other") && !owner.Detach("other"));
+  assert(owner.Detach("first") && owner.id.empty());
+  assert(!owner.SetKeep("first", true));
+  assert(owner.Claim("second") && !owner.keep_on_disconnect);
+  assert(owner.SetKeep("second", true) && owner.SetKeep("second", false));
+  assert(!owner.Detach("second"));
+}
+
+void TestDisconnectWire() {
+  using namespace crossdesk;
+  RemoteAction request{}, decoded{};
+  request.type = ControlType::super_screen;
+  auto& command = request.super_screen;
+  command.request_id = 7;
+  command.enabled = true;
+  command.width = 3024;
+  command.height = 1964;
+  command.fps = 120;
+  const auto legacy = request.to_json();
+  command.keep_on_disconnect = true;
+  command.fps = 165;
+  assert(decoded.from_json(request.to_json()));
+  assert(decoded.super_screen.keep_on_disconnect && decoded.super_screen.fps == 165);
+  assert(decoded.from_json(legacy) && !decoded.super_screen.keep_on_disconnect);
+  auto malformed = nlohmann::json::parse(request.to_json());
+  malformed["super_screen"]["refresh_hz"] = 120;
+  assert(!decoded.from_json(malformed.dump()));
+  malformed = nlohmann::json::parse(legacy);
+  malformed["super_screen"]["keep_on_disconnect"] = "true";
+  assert(!decoded.from_json(malformed.dump()));
+  command.fps = 1001;
+  assert(request.to_json().empty());
+
+  request.type = ControlType::super_screen_disconnect;
+  assert(decoded.from_json(request.to_json()) && decoded.super_screen.keep_on_disconnect);
+  assert(!decoded.super_screen.enabled && !decoded.super_screen.width);
+  request.type = ControlType::super_screen_disconnect_status;
+  command.accepted = true;
+  assert(decoded.from_json(request.to_json()) && decoded.super_screen.request_id == 7 &&
+         decoded.super_screen.accepted && decoded.super_screen.keep_on_disconnect);
+  malformed = nlohmann::json::parse(request.to_json());
+  malformed["super_screen"].erase("keep_on_disconnect");
+  assert(!decoded.from_json(malformed.dump()));
+
+  request.type = ControlType::super_screen_status;
+  command.request_id = 0;
+  command.driver = "mttvdd";
+  command.applied_width = command.width;
+  command.applied_height = command.height;
+  command.fps = command.applied_fps = 144;
+  command.keep_on_disconnect = false;
+  assert(decoded.from_json(request.to_json()) && decoded.super_screen.enabled &&
+         decoded.super_screen.accepted && decoded.super_screen.applied_fps == 144 &&
+         decoded.super_screen.request_id == 0);
+  malformed = nlohmann::json::parse(legacy);
+  malformed["super_screen"]["request_id"] = 0;
+  assert(!decoded.from_json(malformed.dump()));
+}
+
+}  // namespace
+
 int main() {
+  TestLiveTimingSelection();
+  TestDisconnectOwnership();
+  TestDisconnectWire();
   Mode selected;
   assert(crossdesk::super_screen_policy::ChooseMode(
       {{1920, 1080, 60}, {1920, 1080, 120}, {2560, 1440, 144}},
@@ -54,4 +153,14 @@ int main() {
   auto corrupt = serialized;
   corrupt["paths"] = "zz";
   assert(!RecoveryRecord::FromJson(corrupt, &decoded));
+
+  recovery.driver = "sudovda";
+  recovery.driver_id = "{B6443B20-0E8F-4EAB-B965-257011DC7710}";
+  recovery.previous_driver_id = "{7483EA42-652A-400F-AAA0-56C6E4A48ABC}";
+  auto handoff = recovery.ToJson();
+  assert(RecoveryRecord::FromJson(handoff, &decoded));
+  assert(decoded.driver_id == recovery.driver_id &&
+         decoded.previous_driver_id == recovery.previous_driver_id);
+  handoff.erase("previous_driver_id");
+  assert(RecoveryRecord::FromJson(handoff, &decoded) && decoded.previous_driver_id.empty());
 }

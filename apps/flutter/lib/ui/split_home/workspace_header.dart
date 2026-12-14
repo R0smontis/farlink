@@ -582,17 +582,7 @@ void showFarlinkAboutDialog(BuildContext context, WidgetRef ref) {
         padding: const EdgeInsets.symmetric(vertical: 10),
         child: Row(
           children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: tokens.brandBlue,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Center(
-                child: FarlinkLogoMark(size: 28, color: tokens.onBrand),
-              ),
-            ),
+            const FarlinkAppIconBadge(size: 48, borderRadius: 12),
             const SizedBox(width: 14),
             Expanded(
               child: Column(

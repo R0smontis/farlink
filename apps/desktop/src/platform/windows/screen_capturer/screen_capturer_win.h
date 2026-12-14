@@ -117,12 +117,18 @@ class ScreenCapturerWin : public ScreenCapturer {
   cb_desktop_data cb_;
   cb_desktop_data cb_orig_;
 
-  std::unordered_map<void*, size_t> handle_to_canonical_index_;
-  // Backend wire IDs and legacy output names map to canonical slots.
-  std::unordered_map<std::string, size_t> stream_id_alias_;
+  // Prepare a complete mapping before starting a candidate. Only a successful
+  // start replaces the published display identities and wire slots.
+  struct DisplayAliases {
+    std::unordered_map<void*, size_t> handles;
+    std::unordered_map<std::string, size_t> stream_ids;
+    std::vector<DisplayInfo> canonical;
+    std::vector<int> backend_to_canonical;
+
+    int BackendIndex(int slot) const;
+  };
   std::mutex alias_mutex_;
-  std::vector<DisplayInfo> canonical_displays_;
-  std::vector<int> backend_to_canonical_;
+  DisplayAliases aliases_;
   std::atomic<bool> invalid_stream_id_logged_{false};
   std::atomic<bool> native_output_logged_{false};
   std::atomic<bool> native_output_error_logged_{false};
@@ -176,9 +182,9 @@ class ScreenCapturerWin : public ScreenCapturer {
   ULONGLONG secure_shared_last_keepalive_ = 0;
   std::shared_ptr<CapturedNv12FramePool> native_frame_pool_;
 
-  void BuildCanonicalFromImpl();
-  void RebuildAliasesFromImpl(bool preserve_backend_slots = false);
-  void RestoreMonitor(int monitor_index);
+  DisplayAliases PrepareAliasesLocked(const std::vector<DisplayInfo>& current,
+                                      bool stable_slots) const;
+  void RebuildAliasesFromImpl();
   bool TryStartBackend(std::unique_ptr<ScreenCapturer> candidate,
                        int monitor_index);
   bool StartPreferredBackend(int monitor_index,

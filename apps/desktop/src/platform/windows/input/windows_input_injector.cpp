@@ -190,6 +190,7 @@ UINT SendInputOnUserDesktop(const INPUT& input) {
 
 UINT SendInputOnUserDesktop(INPUT* inputs, UINT count) {
   if (!inputs || count == 0) {
+    user_input_zero_insertions = false;
     SetLastError(ERROR_INVALID_PARAMETER);
     return 0;
   }
@@ -202,7 +203,22 @@ UINT SendInputOnUserDesktop(INPUT* inputs, UINT count) {
   }
   user_input_zero_insertions = result.send_input_attempted && !result.sent;
   const DWORD error = result.error;
-  if (error != ERROR_SUCCESS) {
+  if (error != ERROR_SUCCESS && inputs[0].type == INPUT_KEYBOARD) {
+    // A burst of mouse failures must not suppress a keyboard diagnostic.
+    // Text commits contain at least one down/up pair. Never log the buffer.
+    static thread_local ULONGLONG last_failure[2]{};
+    auto& last = last_failure[count > 1];
+    const auto now = GetTickCount64();
+    if (!last || now - last >= 2000) {
+      last = now;
+      LOG_WARN("{} input failed: route=direct reason={} code={} sent={} "
+               "expected={} foreground_elevated={}",
+               count > 1 ? "Text" : "Keyboard",
+               !result.send_input_attempted ? "desktop_unavailable" :
+               result.sent ? "partial_send" : "zero_insertions",
+               error, result.sent, count, ForegroundElevationForInputLog());
+    }
+  } else if (error != ERROR_SUCCESS) {
     // Include session identity even when Windows reports no useful SendInput
     // error (for example UIPI). Keep repeated mouse-move failures bounded.
     static std::mutex log_mutex;

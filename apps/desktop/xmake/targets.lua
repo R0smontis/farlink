@@ -32,6 +32,31 @@ function setup_targets()
         local destination = path.join(target:targetdir(), "usbmmidd_v2")
         os.tryrm(destination)
         os.cp(source, destination)
+        -- Flutter stages this driver directory recursively for both setup and
+        -- portable builds. Keep headless usbmmidd available alongside MttVDD.
+        if target:arch() == "x64" then
+            import("net.http")
+            import("utils.archive")
+            local cache = path.join(target:autogendir(), "mttvdd-26.12.3")
+            local function fetch(name, url, digest)
+                local file = path.join(cache, name)
+                if not os.isfile(file) or hash.sha256(file) ~= digest then
+                    os.mkdir(cache)
+                    http.download(url, file)
+                    assert(hash.sha256(file) == digest, "Unverified MttVDD file: " .. name)
+                end
+                return file
+            end
+            local package = fetch("driver.zip",
+                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip",
+                "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066")
+            local license = fetch("LICENSE",
+                "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/baae153a41ab5f2fae47a29268456116ecc12599/LICENSE",
+                "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03")
+            local driver = path.join(destination, "mttvdd")
+            archive.extract(package, driver)
+            os.cp(license, path.join(driver, "LICENSE"))
+        end
     end
 
     target("rd_log")
@@ -1492,8 +1517,9 @@ function setup_targets()
             set_kind("object")
             add_deps("rd_log")
             add_packages("nlohmann_json")
-            add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp")
-            add_syslinks("Setupapi", "User32", "Advapi32", "Ole32", {public = true})
+            add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp",
+                "apps/desktop/src/platform/windows/virtual_display/mttvdd_display.cpp")
+            add_syslinks("Setupapi", "User32", "Advapi32", "Ole32", "Shell32", "Swdevice", "Bcrypt", {public = true})
 
         target("windows_service_host")
             set_kind("object")

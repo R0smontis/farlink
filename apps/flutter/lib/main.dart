@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' show FlutterView;
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -19,6 +21,9 @@ import 'ui/split_home/split_home_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isAndroid || Platform.isIOS) {
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+  }
   if (Platform.isWindows || Platform.isLinux) {
     await windowManager.ensureInitialized();
     final options = WindowOptions(
@@ -60,24 +65,43 @@ Widget _buildThemedShadApp(
     FarlinkThemeMode.system => MediaQuery.platformBrightnessOf(context),
   };
 
-  return ShadApp(
-    title: 'Farlink',
-    debugShowCheckedModeBanner: false,
-    theme: buildFarlinkTheme(resolvedBrightness, accent: accentColor),
-    builder: (_, child) => FarlinkThemeScope(
-      tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
-      accent: accentColor,
-      child: DefaultTextStyle.merge(
-        style: TextStyle(
-          fontFamily: farlinkDefaultFontFamily(),
-          fontFamilyFallback: farlinkFontFamilyFallback(),
+  final isDark = resolvedBrightness == Brightness.dark;
+  final overlayStyle = SystemUiOverlayStyle(
+    statusBarColor: const Color(0x00000000),
+    systemNavigationBarColor: const Color(0x00000000),
+    systemNavigationBarDividerColor: const Color(0x00000000),
+    statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+    statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+    systemNavigationBarIconBrightness:
+        isDark ? Brightness.light : Brightness.dark,
+    systemStatusBarContrastEnforced: false,
+    systemNavigationBarContrastEnforced: false,
+  );
+  if (Platform.isAndroid || Platform.isIOS) {
+    SystemChrome.setSystemUIOverlayStyle(overlayStyle);
+  }
+
+  return AnnotatedRegion<SystemUiOverlayStyle>(
+    value: overlayStyle,
+    child: ShadApp(
+      title: 'Farlink',
+      debugShowCheckedModeBanner: false,
+      theme: buildFarlinkTheme(resolvedBrightness, accent: accentColor),
+      builder: (_, child) => FarlinkThemeScope(
+        tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
+        accent: accentColor,
+        child: DefaultTextStyle.merge(
+          style: TextStyle(
+            fontFamily: farlinkDefaultFontFamily(),
+            fontFamilyFallback: farlinkFontFamilyFallback(),
+          ),
+          child: enableAppLock
+              ? AppLockHost(child: child ?? const SizedBox.shrink())
+              : (child ?? const SizedBox.shrink()),
         ),
-        child: enableAppLock
-            ? AppLockHost(child: child ?? const SizedBox.shrink())
-            : (child ?? const SizedBox.shrink()),
       ),
+      home: home,
     ),
-    home: home,
   );
 }
 
@@ -128,9 +152,25 @@ void _scheduleToastDisplay(BuildContext context, ToastMessage toast) {
     if (!context.mounted) return;
     final toaster = ShadToaster.maybeOf(context);
     if (toaster == null) return;
-    final topInset = MediaQuery.viewPaddingOf(context).top;
     final isMobile = Platform.isAndroid || Platform.isIOS;
-    final verticalOffset = isMobile ? topInset + 10.0 : 18.0;
+    final viewTop = math.max(
+      MediaQuery.viewPaddingOf(context).top,
+      MediaQuery.paddingOf(context).top,
+    );
+    final view = View.maybeOf(context);
+    final rawTop = view != null && view.devicePixelRatio > 0
+        ? view.viewPadding.top / view.devicePixelRatio
+        : 0.0;
+    final topInset = math.max(viewTop, rawTop);
+    final isPortrait =
+        MediaQuery.orientationOf(context) == Orientation.portrait;
+    // Always avoid the Android/iOS status bar even if a toast fires mid-transition
+    // before viewPadding settles.
+    final safeTop = isMobile
+        ? (topInset > 0 ? topInset : (isPortrait ? 32.0 : 12.0))
+        : 0.0;
+    final verticalOffset = isMobile ? safeTop + 12.0 : 18.0;
+    final horizontalOffset = isMobile ? 14.0 : 0.0;
     final duration = toast.isError
         ? const Duration(seconds: 5)
         : const Duration(milliseconds: 900);
@@ -140,13 +180,13 @@ void _scheduleToastDisplay(BuildContext context, ToastMessage toast) {
               title: Text(toast.title),
               description: toast.detail != null ? Text(toast.detail!) : null,
               duration: duration,
-              offset: Offset(0, verticalOffset),
+              offset: Offset(horizontalOffset, verticalOffset),
             )
           : ShadToast(
               title: Text(toast.title),
               description: toast.detail != null ? Text(toast.detail!) : null,
               duration: duration,
-              offset: Offset(0, verticalOffset),
+              offset: Offset(horizontalOffset, verticalOffset),
             ),
     );
   });
@@ -373,7 +413,7 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     return IncomingConfirmationPrompt(
       child: renderInlineSession
           ? const ControlDeviceView()
-          : const SafeArea(child: SplitHomeShell()),
+          : const SplitHomeShell(),
     );
   }
 }

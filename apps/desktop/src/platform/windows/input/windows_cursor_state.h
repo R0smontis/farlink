@@ -29,15 +29,20 @@ namespace crossdesk {
 class WindowsCursorState {
  public:
   void Sample(const CURSORINFO& info, bool embedded, CursorState* state,
-              std::string* encoded_image_b64 = nullptr) {
+              std::string* encoded_image_b64 = nullptr,
+              bool custom_images_only = false) {
     if (encoded_image_b64) encoded_image_b64->clear();
     const bool showing = (info.flags & CURSOR_SHOWING) != 0;
-    state->render_mode = embedded ? CursorRenderMode::embedded
-                         : showing ? CursorRenderMode::separate
-                                   : CursorRenderMode::hidden;
+    // A frame can still advertise the previous cursor when a game hides it.
+    // CURSOR_SHOWING is authoritative even on a software-cursor output.
+    state->render_mode = !showing ? CursorRenderMode::hidden
+                         : embedded ? CursorRenderMode::embedded
+                                    : CursorRenderMode::separate;
     state->visible = state->render_mode == CursorRenderMode::separate;
-    state->shape = state->visible ? ShapeFromWindowsCursor(info.hCursor)
-                                  : RemoteCursorShape::none;
+    const bool arrow = state->visible && info.hCursor == LoadCursorW(nullptr, IDC_ARROW);
+    state->shape = !state->visible ? RemoteCursorShape::none
+                   : arrow ? RemoteCursorShape::default_cursor
+                           : ShapeFromWindowsCursor(info.hCursor);
     state->image_hash = 0;
     state->image_width = 0;
     state->image_height = 0;
@@ -45,14 +50,17 @@ class WindowsCursorState {
     state->hotspot_y = 0;
     state->image_scale = 1.0f;
     state->hidden_reason = CursorHiddenReason::unspecified;
-    if (!showing && !embedded) {
+    if (!showing) {
       state->hidden_reason = (info.flags & CURSOR_SUPPRESSED)
                                  ? CursorHiddenReason::system_suppressed
                              : NoPointingDevice()
                                  ? CursorHiddenReason::no_pointing_device
                                  : CursorHiddenReason::system_hidden;
     }
-    if (state->visible && info.hCursor) {
+    // The semantic mapper uses default_cursor for both IDC_ARROW and artwork
+    // owned by an application. Only the latter needs a bitmap on the wire.
+    if (state->visible && info.hCursor && encoded_image_b64 &&
+        (!custom_images_only || (!arrow && state->shape == RemoteCursorShape::default_cursor))) {
       PopulateCursorBitmap(info.hCursor, state, encoded_image_b64);
     }
   }

@@ -399,6 +399,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $app = 'apps/flutter/build/windows/x64/runner/Release'
           $required = @(
+            'usbmmidd_v2/deviceinstaller64.exe',
+            'usbmmidd_v2/mttvdd/MttVDD.inf',
+            'usbmmidd_v2/mttvdd/MttVDD.cat',
+            'usbmmidd_v2/mttvdd/MttVDD.dll',
+            'usbmmidd_v2/mttvdd/vdd_settings.xml',
+            'usbmmidd_v2/mttvdd/LICENSE',
             'farlink_app.exe',
             'farlink_core.dll',
             'farlink_service.exe',
@@ -412,6 +418,12 @@ jobs:
           foreach ($file in $required) {
             if (!(Test-Path -LiteralPath "$app/$file" -PathType Leaf)) {
               throw "Missing Flutter Windows bundle file: $app/$file"
+            }
+          }
+          foreach ($file in 'MttVDD.cat', 'MttVDD.dll') {
+            $signature = Get-AuthenticodeSignature -LiteralPath "$app/usbmmidd_v2/mttvdd/$file"
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SignPath Foundation') {
+              throw "Invalid Super Screen driver signature: $file ($($signature.Status))"
             }
           }
           @'

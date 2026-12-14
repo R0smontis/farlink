@@ -15,12 +15,12 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "display_color_state.h"
+#include "dxgi_capture_gate.h"
 #include "captured_nv12_frame.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
@@ -60,7 +60,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   void RequestTopologyRefresh() { topology_refresh_requested_.store(true); }
 
   std::vector<DisplayInfo> GetDisplayInfoList() override {
-    std::lock_guard<std::mutex> lock(switch_mutex_);
+    auto lock = capture_gate_.LockForControl();
     return display_info_list_;
   }
   int GetCurrentMonitorIndex() const override {
@@ -95,7 +95,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_context_;
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
-  bool frame_acquired_ = false;  // Guarded by switch_mutex_ while capturing.
+  bool frame_acquired_ = false;  // Guarded by capture_gate_ while capturing.
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
   // A texture's description is fixed at creation; valid whenever staging_ is set.
   D3D11_TEXTURE2D_DESC staging_desc_{};
@@ -125,7 +125,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;
-  std::mutex switch_mutex_;
+  DxgiCaptureGate capture_gate_;
 
   std::shared_ptr<CapturedNv12FramePool> cpu_frames_;
   std::vector<uint8_t> rotated_frame_;

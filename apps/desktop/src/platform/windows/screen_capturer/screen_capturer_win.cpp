@@ -26,6 +26,7 @@
 #include "display_presence.h"
 #include "display_label.h"
 #include "virtual_display_binding.h"
+#include "dxgi_capture_gate.h"
 #include "dxgi_cursor_state.h"
 #include "interactive_desktop.h"
 #include "interactive_state.h"
@@ -95,7 +96,7 @@ bool CapturesUsbmmiddOutput(ScreenCapturer* capturer) {
   info.cbSize = sizeof(info);
   return displays[selected].handle &&
          GetMonitorInfoW(static_cast<HMONITOR>(displays[selected].handle), &info) &&
-         IsUsbmmiddDisplayDevice(info.szDevice);
+         IsAnyVirtualDisplayDevice(info.szDevice);
 }
 
 bool BackendCursorCapture(ScreenCapturer* capturer, bool requested) {
@@ -499,7 +500,7 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
               const MiniRtcNativeVideoFrame* native_frame) {
     if (size == ScreenCapturer::kDisplayTopologyChanged) {
       SharedCapturedCursorState().Reset();
-      RebuildAliasesFromImpl(true);
+      RebuildAliasesFromImpl();
       display_probe_requested_.store(true, std::memory_order_relaxed);
       return;
     }
@@ -528,9 +529,9 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
     void* frame_monitor = nullptr;
     {
       std::lock_guard<std::mutex> lock(alias_mutex_);
-      const auto it = stream_id_alias_.find(raw_stream_id);
+      const auto it = aliases_.stream_ids.find(raw_stream_id);
       std::optional<size_t> alias;
-      if (it != stream_id_alias_.end()) {
+      if (it != aliases_.stream_ids.end()) {
         alias = it->second;
       } else if (!replacement_display_name_.empty()) {
         // During IDD takeover, never relabel a late frame from the old output
@@ -540,12 +541,12 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
       // Unknown backend labels fall back to the selected logical display.
       // Keep the validated slot for the matching cursor handle as well.
       mapped_slot = ResolveCapturedDisplaySlot(
-          alias, canonical_displays_.size(),
+          alias, aliases_.canonical.size(),
           monitor_index_.load(std::memory_order_relaxed));
       if (mapped_slot) {
         mapped_stream_id = MakeDisplayStreamId(*mapped_slot);
         if (current_frame_has_cursor) {
-          frame_monitor = canonical_displays_[*mapped_slot].handle;
+          frame_monitor = aliases_.canonical[*mapped_slot].handle;
         }
       }
     }
@@ -607,25 +608,27 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
   if (impl_) {
     LOG_INFO("Windows capturer: using {}{}", CaptureBackendName(impl_.get()),
              headless ? " (headless desktop)" : "");
-    BuildCanonicalFromImpl();
-    monitor_index_.store(0, std::memory_order_relaxed);
+    const auto displays = impl_->GetDisplayInfoList();
+    {
+      std::lock_guard lock(alias_mutex_);
+      aliases_ = {};
+      if (prepared_display && !displays.empty()) {
+        // Only register the replacement's wire slot on a headless host.
+        aliases_.canonical.push_back(displays.front());
+      }
+      aliases_ = PrepareAliasesLocked(displays, false);
+      monitor_index_.store(0, std::memory_order_relaxed);
+    }
     if (prepared_display) {
-      const auto name = replacement_display_name_;
-      const auto displays = impl_->GetDisplayInfoList();
-      if (std::none_of(displays.begin(), displays.end(), [&name](const DisplayInfo& display) {
-            return display.name == name && display.width > 0 && display.height > 0;
-          })) {
-        LOG_ERROR("Prepared startup display '{}' is not available to capture", name);
+      if (SwitchTo(0) != 0) {
+        LOG_ERROR("Prepared startup display '{}' is not available to capture",
+                  replacement_display_name_);
         return -1;
       }
-      {
-        std::lock_guard lock(alias_mutex_);
-        canonical_displays_.erase(canonical_displays_.begin() + 1, canonical_displays_.end());
-      }
-      RestoreMonitor(0);
-      const auto selected = GetDisplayInfoList().front();
+      std::lock_guard lock(alias_mutex_);
+      const auto& selected = aliases_.canonical.front();
       LOG_INFO("Startup display '{}' bound to Display1: {}x{}",
-               name, selected.width, selected.height);
+               selected.name, selected.width, selected.height);
     }
     return 0;
   }
@@ -646,8 +649,7 @@ int ScreenCapturerWin::Destroy() {
   }
   {
     std::lock_guard<std::mutex> lock(alias_mutex_);
-    stream_id_alias_.clear();
-    handle_to_canonical_index_.clear();
+    aliases_ = {};
   }
   native_frame_pool_.reset();
   return 0;
@@ -721,11 +723,6 @@ void ScreenCapturerWin::EmitCapturedFrame(
   owned_frame->Release();
 }
 
-void ScreenCapturerWin::RestoreMonitor(int monitor_index) {
-  RebuildAliasesFromImpl();
-  if (monitor_index >= 0) SwitchTo(monitor_index);
-}
-
 bool ScreenCapturerWin::TryStartBackend(
     std::unique_ptr<ScreenCapturer> candidate, int monitor_index) {
   if (!candidate) {
@@ -734,58 +731,68 @@ bool ScreenCapturerWin::TryStartBackend(
   }
   const char* name = CaptureBackendName(candidate.get());
   const bool show_cursor = show_cursor_.load(std::memory_order_relaxed);
-  // A candidate may deliver immediately from Start(). Publish frames only
-  // after its display selection and wire aliases have been committed.
-  auto committed = std::make_shared<std::atomic<bool>>(false);
-  int ret = candidate->Init(fps_, [this, committed](
+  auto startup = std::make_shared<CaptureStartupGate>();
+  int ret = candidate->Init(fps_, [this, startup](
       unsigned char* data, int size, int width, int height,
       const char* stream, const MiniRtcNativeVideoFrame* native) {
-    if (committed->load(std::memory_order_acquire))
+    // A reset can be synchronous inside WGC startup. Only worker-delivered
+    // frames and DXGI topology notifications may wait for Start to return.
+    if (startup->CanDeliver(size != ScreenCapturer::kBackendReset))
       cb_(data, size, width, height, stream, native);
   });
+  DisplayAliases prepared;
   std::string required_display;
-  {
-    std::lock_guard<std::mutex> lock(alias_mutex_);
-    required_display = replacement_display_name_;
-  }
-  if (ret == 0 && !required_display.empty()) {
+  int selected = -1;
+  if (ret == 0) {
     const auto displays = candidate->GetDisplayInfoList();
-    const auto found = std::find_if(displays.begin(), displays.end(),
-        [&](const DisplayInfo& display) {
-          return display.name == required_display &&
-                 display.width > 0 && display.height > 0;
-        });
-    ret = found == displays.end() ? -1 :
-        candidate->SwitchTo(static_cast<int>(found - displays.begin()));
+    {
+      std::lock_guard lock(alias_mutex_);
+      required_display = replacement_display_name_;
+      prepared = PrepareAliasesLocked(displays, false);
+      const int slot = required_display.empty() ? monitor_index
+                                                : replacement_display_slot_;
+      selected = prepared.BackendIndex(slot);
+    }
+    // If a physical monitor was unplugged, keep the backend's mapped default.
+    // A pinned virtual/returning display must never fall back to another one.
+    if (selected < 0 && required_display.empty())
+      selected = candidate->GetCurrentMonitorIndex();
+    if (selected < 0 ||
+        selected >= static_cast<int>(prepared.backend_to_canonical.size()) ||
+        prepared.backend_to_canonical[selected] < 0) {
+      ret = -1;
+    } else {
+      ret = candidate->SwitchTo(selected);
+    }
   }
   if (ret == 0) {
     UpdateNativeCursor(candidate.get());
-    backend_frame_received_.store(false, std::memory_order_relaxed);
-    backend_reset_pending_.store(false, std::memory_order_relaxed);
-    last_capture_progress_tick_.store(GetTickCount64(), std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> lock(impl_mutex_);
-      candidate->SetTrueColorEnabled(true_color_);
+    const bool effective_cursor = BackendCursorCapture(candidate.get(), show_cursor);
+    // Take the publication locks before launching capture. No DXGI queries,
+    // monitor switches or old-backend destruction may hold up the first frame.
+    std::lock_guard impl_lock(impl_mutex_);
+    candidate->SetTrueColorEnabled(true_color_);
+    std::lock_guard alias_lock(alias_mutex_);
+    ret = candidate->Start(effective_cursor);
+    if (ret == 0) {
+      impl_.swap(candidate);
+      std::swap(aliases_, prepared);
+      monitor_index_.store(aliases_.backend_to_canonical[selected],
+                           std::memory_order_relaxed);
+      applied_show_cursor_.store(effective_cursor, std::memory_order_relaxed);
+      backend_frame_received_.store(false, std::memory_order_relaxed);
+      backend_reset_pending_.store(false, std::memory_order_relaxed);
+      last_capture_progress_tick_.store(GetTickCount64(), std::memory_order_relaxed);
+      startup->Complete(true);
     }
-    ret = candidate->Start(BackendCursorCapture(candidate.get(), show_cursor));
   }
   if (ret != 0) {
+    startup->Complete(false);
     LOG_WARN("Windows capturer: {} initialization/start failed (ret={})", name,
              ret);
     candidate->Destroy();
     return false;
   }
-  // Commit only after the replacement is running. Failed candidates release
-  // their resources without replacing the current backend.
-  {
-    std::lock_guard<std::mutex> lock(impl_mutex_);
-    candidate->SetTrueColorEnabled(true_color_);
-    impl_ = std::move(candidate);
-  }
-  applied_show_cursor_.store(BackendCursorCapture(impl_.get(), show_cursor),
-                             std::memory_order_relaxed);
-  RestoreMonitor(monitor_index);
-  committed->store(true, std::memory_order_release);
   LOG_INFO("Windows capturer: started {}", name);
   if (!required_display.empty())
     LOG_INFO("Windows capturer: replacement display '{}' captured via {}",
@@ -863,10 +870,6 @@ int ScreenCapturerWin::Start(bool show_cursor) {
     ReleaseNativeCursor();
     return -1;
   }
-  applied_show_cursor_.store(
-      BackendCursorCapture(impl_.get(),
-                           show_cursor_.load(std::memory_order_relaxed)),
-      std::memory_order_relaxed);
   running_.store(true, std::memory_order_relaxed);
   NotifyPrivacyCapture(true);
   if (!secure_capture_thread_.joinable()) {
@@ -1014,18 +1017,12 @@ int ScreenCapturerWin::SwitchToImpl(int monitor_index, const std::string* expect
   int backend_index = -1;
   {
     std::lock_guard<std::mutex> lock(alias_mutex_);
-    if (monitor_index < 0 ||
-        monitor_index >= static_cast<int>(canonical_displays_.size()) ||
-        canonical_displays_[monitor_index].width <= 0 ||
-        canonical_displays_[monitor_index].height <= 0) return -1;
-    if (expected && !WindowsCaptureKeyMatches(canonical_displays_[monitor_index], *expected))
+    backend_index = aliases_.BackendIndex(monitor_index);
+    if (backend_index < 0) return -1;
+    if (expected &&
+        !WindowsCaptureKeyMatches(aliases_.canonical[monitor_index], *expected))
       return -1;
-    const auto found = std::find(backend_to_canonical_.begin(),
-                                  backend_to_canonical_.end(), monitor_index);
-    if (found != backend_to_canonical_.end())
-      backend_index = static_cast<int>(found - backend_to_canonical_.begin());
   }
-  if (backend_index < 0) return -1;
   const int ret = expected ? impl_->SwitchToKeyed(backend_index, *expected)
                            : impl_->SwitchTo(backend_index);
   if (ret == 0) {
@@ -1039,75 +1036,65 @@ int ScreenCapturerWin::ResetToInitialMonitor() {
   std::lock_guard<std::mutex> lock(impl_mutex_);
   if (!impl_) return -1;
   const int ret = impl_->ResetToInitialMonitor();
-  RebuildAliasesFromImpl(true);
+  RebuildAliasesFromImpl();
   return ret;
 }
 
 std::vector<DisplayInfo> ScreenCapturerWin::GetDisplayInfoList() {
-  if (!impl_) return {};
+  // Keep reporting the published slots while a replacement is starting.
   std::lock_guard<std::mutex> lock(alias_mutex_);
-  return canonical_displays_;
+  return aliases_.canonical;
 }
 
 int ScreenCapturerWin::GetCurrentMonitorIndex() const {
   return monitor_index_.load(std::memory_order_relaxed);
 }
 
-void ScreenCapturerWin::BuildCanonicalFromImpl() {
-  std::lock_guard<std::mutex> lock(alias_mutex_);
-  handle_to_canonical_index_.clear();
-  stream_id_alias_.clear();
-  canonical_displays_ = impl_->GetDisplayInfoList();
-  backend_to_canonical_.clear();
-  std::unordered_map<std::string, size_t> name_counts;
-  for (const auto& display : canonical_displays_) {
-    if (!display.name.empty()) {
-      ++name_counts[display.name];
-    }
-  }
-  for (size_t i = 0; i < canonical_displays_.size(); ++i) {
-    backend_to_canonical_.push_back(static_cast<int>(i));
-    auto& di = canonical_displays_[i];
-    const std::string stream_id = MakeDisplayStreamId(i);
-    if (di.name.empty()) {
-      di.name = stream_id;
-    }
-    handle_to_canonical_index_[di.handle] = i;
-    stream_id_alias_[stream_id] = i;
-    if (name_counts[di.name] == 1) {
-      // Compatibility with an older WGC plugin that reports display names.
-      stream_id_alias_[di.name] = i;
-    }
-  }
+int ScreenCapturerWin::DisplayAliases::BackendIndex(int slot) const {
+  if (slot < 0 || slot >= static_cast<int>(canonical.size()) ||
+      canonical[slot].width <= 0 || canonical[slot].height <= 0) return -1;
+  const auto found = std::find(backend_to_canonical.begin(),
+                               backend_to_canonical.end(), slot);
+  return found == backend_to_canonical.end()
+             ? -1 : static_cast<int>(found - backend_to_canonical.begin());
 }
 
-void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
-  std::lock_guard<std::mutex> lock(alias_mutex_);
-  stream_id_alias_.clear();
-  auto current = impl_->GetDisplayInfoList();
-  if (current.empty() || canonical_displays_.empty()) return;
-  if (!replacement_display_name_.empty() && replacement_display_slot_ >= 0 &&
-      replacement_display_slot_ < static_cast<int>(canonical_displays_.size())) {
+void ScreenCapturerWin::RebuildAliasesFromImpl() {
+  const auto current = impl_->GetDisplayInfoList();
+  const bool stable_slots = dynamic_cast<ScreenCapturerDxgi*>(impl_.get()) != nullptr;
+  std::lock_guard lock(alias_mutex_);
+  aliases_ = PrepareAliasesLocked(current, stable_slots);
+  const int active = replacement_display_name_.empty()
+                         ? impl_->GetCurrentMonitorIndex()
+                         : aliases_.BackendIndex(replacement_display_slot_);
+  if (active >= 0 && active < static_cast<int>(aliases_.backend_to_canonical.size()) &&
+      aliases_.backend_to_canonical[active] >= 0)
+    monitor_index_.store(aliases_.backend_to_canonical[active]);
+}
+
+ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
+    const std::vector<DisplayInfo>& current, bool stable_slots) const {
+  DisplayAliases next;
+  const bool initial = aliases_.canonical.empty();
+  next.canonical = initial ? current : aliases_.canonical;
+  if (current.empty() || next.canonical.empty()) return next;
+  if (!initial && !replacement_display_name_.empty()) {
     // Bind IDD (or the returning physical screen) to the same wire slot.
     // The first enumerated output may still be a phantom NVIDIA desktop.
-    handle_to_canonical_index_.clear();
     const int i = BindVirtualDisplayToStream(current, replacement_display_name_,
-        replacement_display_slot_, &canonical_displays_, &backend_to_canonical_);
+        replacement_display_slot_, &next.canonical, &next.backend_to_canonical);
     if (i >= 0) {
       const auto slot = static_cast<size_t>(replacement_display_slot_);
-      stream_id_alias_[MakeDisplayStreamId(i)] = slot;
-      stream_id_alias_[current[i].name] = slot;
-      if (current[i].handle)
-        handle_to_canonical_index_[current[i].handle] = replacement_display_slot_;
-      monitor_index_.store(replacement_display_slot_, std::memory_order_relaxed);
+      next.stream_ids[MakeDisplayStreamId(i)] = slot;
+      next.stream_ids[current[i].name] = slot;
+      if (current[i].handle) next.handles[current[i].handle] = slot;
     }
-    return;
+    return next;
   }
-  const bool stable_slots = preserve_backend_slots &&
-                           dynamic_cast<ScreenCapturerDxgi*>(impl_.get());
-  if (!stable_slots) backend_to_canonical_.assign(current.size(), -1);
-  const auto previous_handles = handle_to_canonical_index_;
-  handle_to_canonical_index_.clear();
+  if (stable_slots)
+    next.backend_to_canonical = aliases_.backend_to_canonical;
+  else
+    next.backend_to_canonical.assign(current.size(), -1);
   std::unordered_map<std::string, size_t> name_counts;
   for (const auto& display : current) {
     if (!display.name.empty()) {
@@ -1121,33 +1108,33 @@ void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
     int dh = std::abs(a.height - b.height);
     return dl <= 10 && dt <= 10 && dw <= 20 && dh <= 20;
   };
-  std::vector<bool> used(canonical_displays_.size(), false);
+  std::vector<bool> used(next.canonical.size(), false);
   for (size_t current_index = 0; current_index < current.size();
        ++current_index) {
     const auto& di = current[current_index];
-    int canonical_index = -1;
+    int canonical_index = initial ? static_cast<int>(current_index) : -1;
     if (stable_slots) {
       // New outputs have no registered wire stream in this session.
-      if (current_index >= backend_to_canonical_.size() ||
-          backend_to_canonical_[current_index] < 0) continue;
-      canonical_index = backend_to_canonical_[current_index];
-    }
-    auto old_handle = previous_handles.find(di.handle);
-    if (canonical_index < 0 && old_handle != previous_handles.end() &&
-        old_handle->second < canonical_displays_.size() &&
-        !used[old_handle->second]) {
-      canonical_index = static_cast<int>(old_handle->second);
+      if (current_index >= next.backend_to_canonical.size() ||
+          next.backend_to_canonical[current_index] < 0) continue;
+      canonical_index = next.backend_to_canonical[current_index];
     }
     if (canonical_index < 0) {
-      for (size_t i = 0; i < canonical_displays_.size(); ++i) {
-        if (!used[i] && (similar(di, canonical_displays_[i]) ||
-                         (di.is_primary && canonical_displays_[i].is_primary))) {
+      const auto old_handle = aliases_.handles.find(di.handle);
+      if (old_handle != aliases_.handles.end() &&
+          old_handle->second < next.canonical.size() && !used[old_handle->second])
+        canonical_index = static_cast<int>(old_handle->second);
+    }
+    if (canonical_index < 0) {
+      for (size_t i = 0; i < next.canonical.size(); ++i) {
+        if (!used[i] && (similar(di, next.canonical[i]) ||
+                         (di.is_primary && next.canonical[i].is_primary))) {
           canonical_index = static_cast<int>(i);
           break;
         }
       }
     }
-    if (canonical_index < 0 && current_index < canonical_displays_.size() &&
+    if (canonical_index < 0 && current_index < next.canonical.size() &&
         !used[current_index]) {
       canonical_index = static_cast<int>(current_index);
     }
@@ -1159,28 +1146,18 @@ void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
     }
 
     used[canonical_index] = true;
-    backend_to_canonical_[current_index] = canonical_index;
-    auto& canonical = canonical_displays_[canonical_index];
-    const std::string backend_stream_id =
-        MakeDisplayStreamId(current_index);
-    const std::string stable_stream_id =
-        MakeDisplayStreamId(static_cast<size_t>(canonical_index));
-    stream_id_alias_[backend_stream_id] = static_cast<size_t>(canonical_index);
+    next.backend_to_canonical[current_index] = canonical_index;
+    auto& canonical = next.canonical[canonical_index];
+    next.stream_ids[MakeDisplayStreamId(current_index)] = canonical_index;
     if (!di.name.empty() && name_counts[di.name] == 1) {
-      stream_id_alias_[di.name] = static_cast<size_t>(canonical_index);
+      // Compatibility with older WGC plugins reporting display names.
+      next.stream_ids[di.name] = canonical_index;
     }
-    if (di.handle)
-      handle_to_canonical_index_[di.handle] =
-          static_cast<size_t>(canonical_index);
-    canonical = di;
-    if (canonical.name.empty()) {
-      canonical.name = stable_stream_id;
-    }
+    if (di.handle) next.handles[di.handle] = canonical_index;
+    if (!initial) canonical = di;
+    if (canonical.name.empty()) canonical.name = MakeDisplayStreamId(canonical_index);
   }
-  const int active = impl_->GetCurrentMonitorIndex();
-  if (active >= 0 && active < static_cast<int>(backend_to_canonical_.size()) &&
-      backend_to_canonical_[active] >= 0)
-    monitor_index_.store(backend_to_canonical_[active]);
+  return next;
 }
 
 void ScreenCapturerWin::StopSecureCaptureThread() {
@@ -1388,17 +1365,17 @@ bool ScreenCapturerWin::GetCurrentCaptureRegion(int* left, int* top, int* width,
   }
 
   std::lock_guard<std::mutex> lock(alias_mutex_);
-  if (canonical_displays_.empty()) {
+  if (aliases_.canonical.empty()) {
     return false;
   }
 
   int current_monitor = monitor_index_.load(std::memory_order_relaxed);
   if (current_monitor < 0 ||
-      current_monitor >= static_cast<int>(canonical_displays_.size())) {
+      current_monitor >= static_cast<int>(aliases_.canonical.size())) {
     current_monitor = 0;
   }
 
-  const auto& display = canonical_displays_[current_monitor];
+  const auto& display = aliases_.canonical[current_monitor];
   const int capture_width = display.width & ~1;
   const int capture_height = display.height & ~1;
   if (capture_width <= 0 || capture_height <= 0) {

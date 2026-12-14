@@ -34,6 +34,7 @@ constexpr char kRestoreFailed[] = "super_screen_restore_failed";
 constexpr char kCancelled[] = "super_screen_cancelled";
 constexpr char kBusy[] = "super_screen_busy";
 constexpr char kSudoVda[] = "sudovda";
+constexpr char kMttVdd[] = "mttvdd";
 constexpr char kUsbmmidd[] = "usbmmidd";
 
 bool Fail(std::string* error, std::string message) {
@@ -126,23 +127,6 @@ bool PingSudoVda(HANDLE handle, uint64_t interval, uint64_t* next) {
   return true;
 }
 
-bool ResolveSudoTarget(const SudoTarget& target, std::wstring* device) {
-  DisplayTopologySnapshot active;
-  if (!QueryActiveDisplayTopology(&active)) return false;
-  for (const auto& path : active.paths) {
-    const auto& output = path.targetInfo;
-    if (output.id != target.id || output.adapterId.HighPart != target.adapter.HighPart ||
-        output.adapterId.LowPart != target.adapter.LowPart) continue;
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
-                     path.sourceInfo.adapterId, path.sourceInfo.id};
-    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) return false;
-    *device = source.viewGdiDeviceName;
-    return !device->empty();
-  }
-  return false;
-}
-
 }  // namespace
 
 SuperScreenManager::~SuperScreenManager() {
@@ -156,14 +140,17 @@ void SuperScreenManager::SetRecoveryPath(std::filesystem::path path) {
 
 bool SuperScreenManager::Recover(std::string* error) {
   std::lock_guard lock(mutex_);
-  if (worker_running_ || !owner_id_.empty()) return Fail(error, kBusy);
+  // Only controller disconnect can retain a virtual-only desktop. Startup
+  // recovery and explicit shutdown always restore the journaled topology.
+  if (worker_running_ || (phase_ != Phase::idle && phase_ != Phase::failed))
+    return Fail(error, kBusy);
   if (recovery_path_.empty()) return Fail(error, "super_screen_recovery_path_missing");
   std::error_code ec;
   const bool present = std::filesystem::exists(recovery_path_, ec);
   if (ec || (present &&
       (!LoadSuperScreenRecovery(recovery_path_, &recovery_record_, error) ||
        !ParseRecoveryRecord(recovery_record_, &original_topology_, error) ||
-       !RestoreAndRelease({}, false, error)))) {
+       !RestoreAndRelease(false, error)))) {
     if (ec) Fail(error, "super_screen_recovery_record_unavailable");
     // Do not replace an unreadable or unresolved backup on the next request.
     phase_ = Phase::failed;
@@ -174,8 +161,8 @@ bool SuperScreenManager::Recover(std::string* error) {
   phase_ = Phase::idle;
   rollback_error_.clear();
   supported_ = !GetSystemMetrics(SM_REMOTESESSION) && HasActivePhysicalDisplay() &&
-      (LocateUsbmmiddPackage().Available() || FindExistingVirtualDisplay(nullptr) ||
-       SudoAvailable());
+      (MttVddDisplay::Available() || LocateUsbmmiddPackage().Available() ||
+       FindExistingVirtualDisplay(nullptr) || SudoAvailable());
   return true;
 }
 
@@ -188,6 +175,41 @@ void SuperScreenManager::Request(std::string remote_id,
                                  const SuperScreenCommand& command) {
   std::lock_guard lock(mutex_);
   requests_.push_back({std::move(remote_id), command});
+}
+
+bool SuperScreenManager::SetKeepOnDisconnect(const std::string& remote_id, bool keep) {
+  std::lock_guard lock(mutex_);
+  return phase_ == Phase::active && !cancel_requested_ && owner_.SetKeep(remote_id, keep);
+}
+
+void SuperScreenManager::OnOwnerDisconnected(const std::string& remote_id) {
+  std::lock_guard lock(mutex_);
+  if (owner_.id.empty() || owner_.id != remote_id) return;
+  if (phase_ == Phase::active && owner_.Detach(remote_id)) {
+    cancel_requested_ = false;
+    return;
+  }
+  // Do not lose a real disconnect to a fast reconnect under the same ID.
+  cancel_requested_ = true;
+}
+
+bool SuperScreenManager::NeedsOwner() const {
+  std::lock_guard lock(mutex_);
+  return phase_ == Phase::active && owner_.id.empty();
+}
+
+bool SuperScreenManager::Adopt(const std::string& remote_id) {
+  std::lock_guard lock(mutex_);
+  if (phase_ != Phase::active || !owner_.id.empty() || !owner_.Claim(remote_id)) return false;
+  // A zero-ID snapshot cannot supersede an in-flight controller request.
+  SuperScreenCommand snapshot;
+  snapshot.enabled = snapshot.accepted = true;
+  snapshot.width = snapshot.applied_width = applied_mode_.width;
+  snapshot.height = snapshot.applied_height = applied_mode_.height;
+  snapshot.fps = snapshot.applied_fps = applied_mode_.refresh_hz;
+  snapshot.driver = driver_;
+  completions_.push_back({remote_id, std::move(snapshot)});
+  return true;
 }
 
 std::vector<SuperScreenManager::Completion> SuperScreenManager::TakeCompletions() {
@@ -257,7 +279,7 @@ void SuperScreenManager::JoinFinishedWorker() {
 
 std::optional<std::wstring> SuperScreenManager::FindExistingVirtualDisplay(
     std::string* driver) const {
-  constexpr const char* kPriority[] = {"mttvdd", "sudovda", "parsec", "usbmmidd"};
+  constexpr const char* kPriority[] = {kMttVdd, kSudoVda, "parsec", kUsbmmidd};
   std::array<std::optional<std::wstring>, std::size(kPriority)> found;
   for (DWORD index = 0;; ++index) {
     DISPLAY_DEVICEW adapter{};
@@ -300,6 +322,9 @@ bool SuperScreenManager::AddSudoVdaDisplay(const Mode& requested,
   sudo_vda_ping_interval_ms_ = static_cast<uint64_t>(watchdog[0]) * 1000 / 3;
   sudo_vda_next_ping_ = 0;
   // The GUID is our removal token even if Windows never publishes a source.
+  // Never journal a borrowed adapter's DISPLAYn as an owned removal token.
+  if (recovery_record_.virtual_device_owned)
+    recovery_record_.previous_driver_id = recovery_record_.driver_id;
   recovery_record_.driver_id = *guid;
   recovery_record_.virtual_device_owned = true;
   if (!SaveSuperScreenRecovery(recovery_path_, recovery_record_, error)) return false;
@@ -310,7 +335,9 @@ bool SuperScreenManager::AddSudoVdaDisplay(const Mode& requested,
   if (!DeviceIoControl(sudo_vda_handle_, SudoControl(0x800), &input, sizeof(input),
                        &target, sizeof(target), &received, nullptr)) {
     const DWORD code = GetLastError();
-    recovery_record_.virtual_device_owned = false;
+    recovery_record_.driver_id = std::move(recovery_record_.previous_driver_id);
+    recovery_record_.previous_driver_id.clear();
+    recovery_record_.virtual_device_owned = !recovery_record_.driver_id.empty();
     const bool journaled = SaveSuperScreenRecovery(recovery_path_, recovery_record_, error);
     if (!journaled) return false;
     return Fail(error, code == ERROR_ACCESS_DENIED ? "super_screen_elevation_required"
@@ -319,7 +346,12 @@ bool SuperScreenManager::AddSudoVdaDisplay(const Mode& requested,
   virtual_device_owned_ = true;
   if (received != sizeof(target)) return Fail(error, "super_screen_sudovda_target_invalid");
   const bool ready = WaitForDisplayReadiness(5000,
-      [&] { return ResolveSudoTarget(target, device); },
+      [&] {
+        return ResolveVirtualDisplaySource([&](const auto& output) {
+          return output.id == target.id && output.adapterId.HighPart == target.adapter.HighPart &&
+                 output.adapterId.LowPart == target.adapter.LowPart;
+        }, requested, device);
+      },
       [this] {
         std::lock_guard lock(mutex_);
         return cancel_requested_ || !PingSudoVda(sudo_vda_handle_,
@@ -368,31 +400,21 @@ bool SuperScreenManager::ApplyDisplayMode(const std::wstring& device,
   if (!attached) {
     // A zero-sized DEVMODE with DM_POSITION detaches an output. Pick an
     // enumerated driver mode before explicitly attaching the output instead.
-    std::vector<Mode> supported;
-    for (DWORD index = 0;; ++index) {
-      DEVMODEW available{};
-      available.dmSize = sizeof(available);
-      if (!EnumDisplaySettingsExW(device.c_str(), index, &available, 0)) break;
-      if (available.dmBitsPerPel == 32 && available.dmPelsWidth >= 2 &&
-          available.dmPelsWidth <= 16384 && available.dmPelsHeight >= 2 &&
-          available.dmPelsHeight <= 16384 && available.dmDisplayFrequency > 0 &&
-          available.dmDisplayFrequency <= 1000) {
-        const Mode candidate{static_cast<int>(available.dmPelsWidth),
-            static_cast<int>(available.dmPelsHeight),
-            static_cast<int>(available.dmDisplayFrequency)};
-        if (std::find(supported.begin(), supported.end(), candidate) == supported.end())
-          supported.push_back(candidate);
-      }
-    }
     Mode chosen;
-    if (!super_screen_policy::ChooseMode(supported, requested, &chosen))
+    if (!super_screen_policy::ChooseMode(EnumerateVirtualDisplayModes(device), requested, &chosen))
       return Fail(error, "virtual_display_no_modes");
+    if ((driver_ == kMttVdd || driver_ == kSudoVda) && !(chosen == requested))
+      return Fail(error, "virtual_display_requested_timing_unavailable");
     DEVMODEW position{};
     position.dmSize = sizeof(position);
     position.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT |
                         DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    // The live desktop during handoff is the previous virtual raster. Its
+    // right edge can differ from that of the saved physical desktop.
+    DisplayTopologySnapshot live;
+    if (!QueryActiveDisplayTopology(&live, error)) return false;
     int64_t right = 0;
-    for (const auto& mode : original_topology_.modes) {
+    for (const auto& mode : live.modes) {
       if (mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
       const auto& source = mode.sourceMode;
       const int64_t edge = static_cast<int64_t>(source.position.x) + source.width;
@@ -415,14 +437,16 @@ bool SuperScreenManager::ApplyDisplayMode(const std::wstring& device,
     if (rc != DISP_CHANGE_SUCCESSFUL)
       return Fail(error, "super_screen_virtual_attach_failed:" + std::to_string(rc));
   }
-  return ApplyVirtualDisplayMode(device, requested, applied, error);
+  return ApplyVirtualDisplayMode(device, requested, applied, error,
+                                 driver_ == kMttVdd || driver_ == kSudoVda);
 }
 
 void SuperScreenManager::StartEnable(const PendingRequest& request) {
   const bool reconfigure = phase_ == Phase::active;
   phase_ = Phase::provisioning;
   in_flight_ = request;
-  owner_id_ = request.remote_id;
+  owner_.Claim(request.remote_id);
+  owner_.keep_on_disconnect = request.command.keep_on_disconnect;
   requested_mode_ = {request.command.width, request.command.height, request.command.fps};
   cancel_requested_ = physical_capture_selected_ = false;
   rollback_error_.clear();
@@ -434,27 +458,61 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
       DisplayTopologySnapshot original;
       if (!QueryActiveDisplayTopology(&original, &error) || !HasActivePhysicalDisplay())
         return SetWorkerResult(error.empty() ? "super_screen_physical_display_missing" : error);
-      auto existing = FindExistingVirtualDisplay(&driver_);
-      if (!existing) {
-        sudo_vda_handle_ = OpenSudoVda();
-        driver_ = sudo_vda_handle_ != INVALID_HANDLE_VALUE ? kSudoVda : kUsbmmidd;
-        if (driver_ == kUsbmmidd && !LocateUsbmmiddPackage().Available())
-          return SetWorkerResult(kDriverMissing);
-      }
+      std::string existing_driver;
+      auto existing = FindExistingVirtualDisplay(&existing_driver);
+      // Reuse a virtual source only when the requested timing is present.
+      // An already attached 60 Hz usbmmidd must not mask either dynamic IDD.
+      const bool reuse = existing && (existing_driver == kMttVdd || existing_driver == kSudoVda) &&
+          super_screen_policy::SupportsMode(EnumerateVirtualDisplayModes(*existing),
+                                            requested_mode_);
+      if (!reuse) sudo_vda_handle_ = OpenSudoVda();
+      driver_ = reuse ? existing_driver :
+          (sudo_vda_handle_ != INVALID_HANDLE_VALUE ? kSudoVda : kMttVdd);
       auto record = MakeRecoveryRecord(original, driver_, {}, requested_mode_, false);
-      if (existing) {
-        display_device_ = std::move(*existing);
-        driver_id_ = Ascii(display_device_);
-        record.display_device = record.driver_id = driver_id_;
-      }
       if (!SaveSuperScreenRecovery(recovery_path_, record, &error))
         return SetWorkerResult(std::move(error));
       original_topology_ = std::move(original);
       recovery_record_ = std::move(record);
-      if (!existing && driver_ == kSudoVda) {
-        if (!AddSudoVdaDisplay(requested_mode_, &display_device_, &driver_id_, &error))
+      if (reuse) {
+        display_device_ = std::move(*existing);
+        driver_id_ = Ascii(display_device_);
+      } else if (driver_ == kSudoVda &&
+                 !AddSudoVdaDisplay(requested_mode_, &display_device_, &driver_id_, &error)) {
+        // A target already created must go through journaled rollback. A
+        // rejected add (e.g. incompatible existing installation) may fall back.
+        if (recovery_record_.virtual_device_owned) return SetWorkerResult(std::move(error));
+        LOG_WARN("Super Screen: SudoVDA unavailable: {}", error);
+        CloseHandle(sudo_vda_handle_);
+        sudo_vda_handle_ = INVALID_HANDLE_VALUE;
+        sudo_vda_ping_interval_ms_ = sudo_vda_next_ping_ = 0;
+        recovery_record_.driver = driver_ = kMttVdd;
+        error.clear();
+        if (!SaveSuperScreenRecovery(recovery_path_, recovery_record_, &error))
           return SetWorkerResult(std::move(error));
-      } else if (!existing) {
+      }
+      if (!reuse && driver_ == kMttVdd) {
+        if (MttVddDisplay::Available() && mttvdd_.Add(requested_mode_, &display_device_, &error)) {
+          virtual_device_owned_ = true;
+          driver_id_ = Ascii(display_device_);
+        } else {
+          if (!error.empty()) LOG_WARN("Super Screen: MttVDD unavailable: {}", error);
+          // Prefer an existing usable fallback to installing another adapter.
+          if (existing && (existing_driver == kUsbmmidd || existing_driver == "parsec")) {
+            driver_ = existing_driver;
+            display_device_ = std::move(*existing);
+            driver_id_ = Ascii(display_device_);
+          } else {
+            if (!LocateUsbmmiddPackage().Available())
+              return SetWorkerResult(error.empty() ? kDriverMissing : error);
+            driver_ = kUsbmmidd;
+          }
+          error.clear();
+          recovery_record_.driver = driver_;
+          if (!SaveSuperScreenRecovery(recovery_path_, recovery_record_, &error))
+            return SetWorkerResult(std::move(error));
+        }
+      }
+      if (driver_ == kUsbmmidd && display_device_.empty()) {
         // ProvisionUsbmmiddDisplay registers the custom raster before plug,
         // in the correct token (the session helper for an unelevated host).
         const auto before_plug = [this](bool helper, std::string* failure) {
@@ -481,6 +539,26 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
         recovery_record_.driver_settings_backup.clear();
         driver_settings_backup_.clear();
       }
+    } else if ((driver_ == kSudoVda || driver_ == kMttVdd) &&
+               !super_screen_policy::SupportsMode(EnumerateVirtualDisplayModes(display_device_),
+                                                 requested_mode_)) {
+      // These drivers load their advertised modes on target arrival. Keep the
+      // old display alive and captured until we have a frame from the new one.
+      std::wstring replacement;
+      std::string token;
+      if (driver_ == kSudoVda) {
+        if (sudo_vda_handle_ == INVALID_HANDLE_VALUE) sudo_vda_handle_ = OpenSudoVda();
+        if (sudo_vda_handle_ == INVALID_HANDLE_VALUE ||
+            !AddSudoVdaDisplay(requested_mode_, &replacement, &token, &error))
+          return SetWorkerResult(error.empty() ? kVirtualFailed : error);
+      } else {
+        if (!mttvdd_.Add(requested_mode_, &replacement, &error))
+          return SetWorkerResult(std::move(error));
+        token = Ascii(replacement);
+      }
+      display_device_ = std::move(replacement);
+      driver_id_ = std::move(token);
+      virtual_device_owned_ = true;
     }
     {
       std::unique_lock lock(mutex_);
@@ -504,10 +582,7 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
   });
 }
 
-bool SuperScreenManager::RestoreAndRelease(const std::string& owner,
-                                            bool restoring_capture,
-                                            std::string* error) {
-  if (owner != owner_id_) return Fail(error, kBusy);
+bool SuperScreenManager::RestoreAndRelease(bool restoring_capture, std::string* error) {
   // No worker modified the desktop if it failed before the initial save.
   if (original_topology_.paths.empty()) return true;
   if (!RestorePhysicalDisplayTopology(original_topology_, error)) return false;
@@ -534,9 +609,16 @@ bool SuperScreenManager::ReleaseOwnedVirtualDisplay(const RecoveryRecord& record
     if (!record.driver_settings_backup.empty() &&
         BackupUsbmmiddModeRegistry() != record.driver_settings_backup &&
         !RestoreUsbmmiddModeRegistry(record.driver_settings_backup, error)) return false;
+  } else if (record.driver == kMttVdd) {
+    // Software devices are scoped to the helper's pipe. An old process's
+    // slots have already been released on crash. Never remove third-party IDs.
+    mttvdd_.Close();
+    recovery_record_.virtual_device_owned = false;
   } else if (record.virtual_device_owned) {
     if (record.driver != kSudoVda) return Fail(error, "super_screen_unknown_owner");
     if (!RemoveSudoVdaDisplay(record.driver_id, error)) return false;
+    if (!record.previous_driver_id.empty() &&
+        !RemoveSudoVdaDisplay(record.previous_driver_id, error)) return false;
     recovery_record_.virtual_device_owned = false;
   }
   if (!HasActivePhysicalDisplay()) return Fail(error, kRestoreFailed);
@@ -559,7 +641,7 @@ void SuperScreenManager::StartDisable(const PendingRequest& request) {
   phase_ = Phase::restoring_topology;
   LaunchWorker([this] {
     std::string error;
-    if (!RestoreAndRelease(owner_id_, true, &error) && error.empty()) error = kRestoreFailed;
+    if (!RestoreAndRelease(true, &error) && error.empty()) error = kRestoreFailed;
     SetWorkerResult(std::move(error));
   });
 }
@@ -571,7 +653,7 @@ void SuperScreenManager::StartRollback(std::string error, bool restore_capture) 
   virtual_capture_selected_ = restore_capture;
   LaunchWorker([this, restore_capture] {
     std::string failure;
-    if (!RestoreAndRelease(owner_id_, restore_capture, &failure) && failure.empty())
+    if (!RestoreAndRelease(restore_capture, &failure) && failure.empty())
       failure = kRestoreFailed;
     SetWorkerResult(std::move(failure));
   });
@@ -596,6 +678,7 @@ void SuperScreenManager::FinishEnable() {
   phase_ = Phase::active;
   phase_started_tick_ = GetTickCount64();
   Complete(in_flight_, true);
+  in_flight_ = {};
 }
 
 void SuperScreenManager::FinishDisable() {
@@ -606,7 +689,7 @@ void SuperScreenManager::FinishDisable() {
     sudo_vda_ping_interval_ms_ = sudo_vda_next_ping_ = 0;
   }
   phase_ = Phase::idle;
-  owner_id_.clear();
+  owner_ = {};
   in_flight_ = disable_request_ = {};
   virtual_capture_selected_ = physical_capture_selected_ = false;
   cancel_requested_ = virtual_device_owned_ = false;
@@ -644,6 +727,8 @@ void SuperScreenManager::Update(
   std::unique_lock lock(mutex_);
   JoinFinishedWorker();
   if (phase_ == Phase::idle && requests_.empty()) return;
+  // The detached display still needs the same watchdog and topology checks
+  // as an attached one. Only the controller liveness test is suspended.
   const auto connected = [&](const std::string& id) {
     lock.unlock();
     const bool result = owner_active(id);
@@ -654,26 +739,31 @@ void SuperScreenManager::Update(
     auto request = std::move(requests_.front());
     requests_.pop_front();
     if (!connected(request.remote_id)) continue;
-    if (!owner_id_.empty() && owner_id_ != request.remote_id) {
+    if ((!owner_.id.empty() && owner_.id != request.remote_id) ||
+        (phase_ == Phase::active && cancel_requested_)) {
       Complete(request, false, kBusy);
     } else if (request.command.enabled) {
       if (phase_ != Phase::idle && phase_ != Phase::active) {
         Complete(request, false, phase_ == Phase::failed ? kRestoreFailed : kBusy);
       } else if (!supported_) {
         Complete(request, false, kDriverMissing);
-      } else if (phase_ == Phase::active && requested_mode_ ==
+      } else if (phase_ == Phase::active && applied_mode_ ==
                      Mode{request.command.width, request.command.height, request.command.fps}) {
+        owner_.Claim(request.remote_id);
+        owner_.keep_on_disconnect = request.command.keep_on_disconnect;
         Complete(request, true);
       } else {
         StartEnable(request);
       }
     } else if (phase_ == Phase::idle) {
       Complete(request, true);
-    } else if (phase_ == Phase::failed && owner_id_.empty()) {
+    } else if (phase_ == Phase::failed && original_topology_.paths.empty()) {
       Complete(request, false, kRestoreFailed);
     } else if (phase_ == Phase::active) {
+      owner_.Claim(request.remote_id);
       StartDisable(request);
-    } else if (phase_ == Phase::failed && !owner_id_.empty()) {
+    } else if (phase_ == Phase::failed) {
+      owner_.Claim(request.remote_id);
       disable_request_ = request;
       StartRollback(kRestoreFailed, virtual_capture_selected_);
     } else if (disable_request_.command.request_id) {
@@ -684,16 +774,22 @@ void SuperScreenManager::Update(
     }
   }
   if (phase_ == Phase::idle) return;
-  const bool online = !owner_id_.empty() && connected(owner_id_);
+  // Detach can run on the transport thread while owner_active is unlocked.
+  // Pass a stable ID to that callback, not a reference to mutable state.
+  const auto owner_id = owner_.id;
+  const bool online = !owner_id.empty() && connected(owner_id);
   if (phase_ == Phase::failed) {
-    if (!owner_id_.empty() && !online)
+    if (!owner_.id.empty() && !online)
       StartRollback(kCancelled, virtual_capture_selected_);
     return;
   }
   const bool enabling = phase_ == Phase::provisioning ||
       phase_ == Phase::capture_virtual_pending || phase_ == Phase::verify_virtual_capture ||
       phase_ == Phase::switching_virtual_only || phase_ == Phase::active;
-  if (enabling && !online) cancel_requested_ = true;
+  if (enabling && !online) {
+    if (phase_ == Phase::active) owner_.Detach(owner_id);
+    if (phase_ != Phase::active || !owner_.id.empty()) cancel_requested_ = true;
+  }
   if (worker_running_) {
     if (cancel_requested_ && phase_ == Phase::provisioning) usbmmidd_.RequestCancel();
     return;
@@ -753,7 +849,7 @@ void SuperScreenManager::Update(
           StartRollback(kVirtualFailed, true);
         return;
       }
-      if (!connected(owner_id_)) {
+      if (!connected(owner_id)) {
         StartRollback(kCancelled, true);
         return;
       }
@@ -764,6 +860,17 @@ void SuperScreenManager::Update(
             !ConfigureVirtualOnlyTopology(virtual_topology_, &error) ||
             !CurrentMode(display_device_, applied_mode_) || HasActivePhysicalDisplay())
           return SetWorkerResult(error.empty() ? kTopologyFailed : error);
+        // At this point capture and CCD both refer to the replacement. The
+        // original physical snapshot is unchanged across every reconfiguration.
+        if (driver_ == kSudoVda && !recovery_record_.previous_driver_id.empty()) {
+          if (!RemoveSudoVdaDisplay(recovery_record_.previous_driver_id, &error))
+            return SetWorkerResult(std::move(error));
+          recovery_record_.previous_driver_id.clear();
+          if (!SaveSuperScreenRecovery(recovery_path_, recovery_record_, &error))
+            return SetWorkerResult(std::move(error));
+        }
+        if (driver_ == kMttVdd && !mttvdd_.RetirePrevious(&error))
+          return SetWorkerResult(std::move(error));
         SetWorkerResult({});
       });
       return;
@@ -790,7 +897,8 @@ void SuperScreenManager::Update(
         return;
       }
       if (phase_ == Phase::rolling_back && !virtual_capture_selected_) {
-        release(true);
+        // RestoreAndRelease(false) already released all journaled targets.
+        FinishRollback();
         return;
       }
       phase_ = phase_ == Phase::rolling_back ? Phase::rollback_capture_pending
@@ -836,9 +944,6 @@ void SuperScreenManager::Update(
       FinishRollback();
       return;
     case Phase::failed:
-      if (!owner_id_.empty() && !online)
-        StartRollback(kCancelled, virtual_capture_selected_);
-      return;
     case Phase::idle:
       return;
   }
@@ -855,11 +960,13 @@ void SuperScreenManager::Shutdown(const CaptureHooks& capture) {
     lock.lock();
     worker_running_ = worker_done_ = false;
   }
-  if (!owner_id_.empty() && !original_topology_.paths.empty()) {
+  // A detached desktop is only kept while this host is alive. On clean exit
+  // restore before releasing it. On crash Recover() replays the same journal.
+  if (!original_topology_.paths.empty()) {
     const bool switch_capture = virtual_capture_selected_ && !physical_capture_selected_ &&
                                 static_cast<bool>(capture.capture_physical);
     std::string error;
-    bool restored = RestoreAndRelease(owner_id_, switch_capture, &error);
+    bool restored = RestoreAndRelease(switch_capture, &error);
     if (restored && switch_capture) {
       lock.unlock();
       const bool selected = capture.capture_physical();
@@ -874,6 +981,7 @@ void SuperScreenManager::Shutdown(const CaptureHooks& capture) {
     }
   }
   // A second Shutdown from the destructor must never attempt a second unplug.
+  original_topology_ = {};
   disable_request_ = {};
   FinishDisable();
   completions_.clear();

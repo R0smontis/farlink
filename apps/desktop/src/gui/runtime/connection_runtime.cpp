@@ -340,6 +340,9 @@ void GuiRuntime::HandleServerControllerDisconnected(
     std::unique_lock lock(connection_status_mutex_);
     connection_status_.erase(remote_id);
     incoming_sessions_.Remove(remote_id);
+#ifdef _WIN32
+    devices_.SuperScreenOwnerDisconnected(remote_id);
+#endif
     incoming_controllers_changed_ = true;
     preview_subscriptions_.Remove(remote_id);
     remote_input_.Disconnect(remote_id);

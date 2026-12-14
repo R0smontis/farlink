@@ -28,6 +28,19 @@ namespace {
 // Keep static streams available to joining viewers and inside MiniRTC's
 // 100 ms active-stream window. Actual presents and cursor changes bypass this.
 constexpr auto kStaticRefreshInterval = std::chrono::milliseconds(65);
+constexpr auto kFirstPresentTimeout = std::chrono::milliseconds(150);
+constexpr auto kTopologyCheckInterval = std::chrono::milliseconds(500);
+
+// Request a real desktop present through the compositor, keeping HDR and
+// cursor handling on the normal DXGI path. Do not wait for WM_PAINT handlers.
+void RequestDesktopPresent(RECT area, int monitor) {
+  const HWND desktop = GetDesktopWindow();
+  MapWindowPoints(nullptr, desktop, reinterpret_cast<POINT*>(&area), 2);
+  if (!RedrawWindow(desktop, &area, nullptr,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN)) {
+    LOG_WARN("DXGI: first desktop repaint request failed for monitor {}", monitor);
+  }
+}
 
 std::wstring GetOutputDeviceId(const std::wstring& device_name) {
   DISPLAY_DEVICEW device{sizeof(device)};
@@ -130,6 +143,7 @@ int ScreenCapturerDxgi::Stop() {
   if (!running_) return 0;
   running_ = false;
   if (thread_.joinable()) thread_.join();
+  auto lock = capture_gate_.LockForControl();
   ReleaseDuplication();
   return 0;
 }
@@ -145,14 +159,14 @@ int ScreenCapturerDxgi::Resume(int monitor_index) {
 }
 
 int ScreenCapturerDxgi::SwitchToKeyed(int slot, const std::string& key) {
-  std::lock_guard<std::mutex> lock(switch_mutex_);
+  auto lock = capture_gate_.LockForControl();
   if (slot < 0 || slot >= static_cast<int>(display_info_list_.size()) ||
       !WindowsCaptureKeyMatches(display_info_list_[slot], key)) return -1;
   return SwitchToLocked(slot);
 }
 
 int ScreenCapturerDxgi::SwitchTo(int monitor_index) {
-  std::lock_guard<std::mutex> lock(switch_mutex_);
+  auto lock = capture_gate_.LockForControl();
   return SwitchToLocked(monitor_index);
 }
 
@@ -167,7 +181,6 @@ int ScreenCapturerDxgi::SwitchToLocked(int monitor_index) {
     monitor_index_ = monitor_index;
     return 0;
   }
-  paused_ = true;
   const int previous = monitor_index_.exchange(monitor_index);
   ReleaseDuplication();
   if (!CreateDuplicationForMonitor(monitor_index)) {
@@ -178,10 +191,8 @@ int ScreenCapturerDxgi::SwitchToLocked(int monitor_index) {
     if (!CreateDuplicationForMonitor(previous)) {
       LOG_WARN("DXGI: could not restore duplication for monitor {}", previous);
     }
-    paused_ = false;
     return -2;
   }
-  paused_ = false;
   LOG_INFO("DXGI: switched to monitor {}:{}", monitor_index_.load(),
            display_info_list_[monitor_index_].name);
   return 0;
@@ -427,7 +438,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   DXGI_OUTPUT_DESC output_desc{};
   software_cursor_output_ =
       SUCCEEDED(outputs_[monitor_index]->GetDesc(&output_desc)) &&
-      IsUsbmmiddDisplayDevice(output_desc.DeviceName);
+      IsAnyVirtualDisplayDevice(output_desc.DeviceName);
   SharedDxgiCursorState().BeginOutput(
       display_info_list_[monitor_index].handle, software_cursor_output_);
   last_logged_cursor_embedding_ = -1;
@@ -625,7 +636,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
   // True while staging_ holds the latest desktop present, which happens after
   // a CPU conversion. A GPU-only present leaves only source_ current.
   bool staging_current = false;
-  const auto deliver = [&](const std::string& stream_id, bool embedded) {
+  const auto deliver = [&](int monitor, bool embedded) {
+    const auto stream_id = MakeDisplayStreamId(monitor);
     CapturedCursorFrameScope cursor_scope(embedded);
     if (cached_gpu) {
       const auto* frame = cached_gpu->Descriptor();
@@ -643,11 +655,15 @@ void ScreenCapturerDxgi::CaptureLoop() {
   std::chrono::steady_clock::time_point last_delivery{};
   int cached_monitor = -1;
   uint64_t cached_generation = 0;
-  auto next_topology_check = std::chrono::steady_clock::now();
+  const auto started = std::chrono::steady_clock::now();
+  auto next_topology_check = started + kTopologyCheckInterval;
+  auto request_present_at = started + kFirstPresentTimeout;
   unsigned acquire_failures = 0;
   auto cursor_revision = SharedDxgiCursorState().CursorVisibilityRevision();
   while (running_) {
     if (paused_) {
+      if (cached_frame_valid)
+        request_present_at = std::chrono::steady_clock::now() + kFirstPresentTimeout;
       cached_gpu.Reset();
       cached_cpu.reset();
       cached_gpu_has_cursor = false;
@@ -659,17 +675,19 @@ void ScreenCapturerDxgi::CaptureLoop() {
 
     // Duplication/staging textures belong to one monitor. Do not release or
     // replace them in SwitchTo while AcquireNextFrame/Map is using them.
-    std::unique_lock capture_lock(switch_mutex_);
+    auto capture_lock = capture_gate_.LockForCapture();
     if (paused_ || !running_) continue;
+    const auto now = std::chrono::steady_clock::now();
     if (cached_generation != duplication_generation_) {
       // A switched or lost output may never deliver another present.
+      cached_generation = duplication_generation_;
+      request_present_at = now + kFirstPresentTimeout;
       cached_gpu.Reset();
       cached_cpu.reset();
       cached_gpu_has_cursor = false;
       staging_current = false;
       cached_frame_valid = false;
     }
-    const auto now = std::chrono::steady_clock::now();
     const auto revision = SharedDxgiCursorState().CursorVisibilityRevision();
     // An IDD can bake the pointer into the last desktop texture. Retire that
     // cached texture when the user helper hides/restores the system cursor;
@@ -678,7 +696,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
                          revision != cursor_revision;
     cursor_revision = revision;
     if (refresh || now >= next_topology_check) {
-      next_topology_check = now + std::chrono::milliseconds(500);
+      next_topology_check = now + kTopologyCheckInterval;
       const bool changed = EnumerateDisplays();
       if (changed || refresh || !duplication_) {
         cached_frame_valid = false;
@@ -707,9 +725,19 @@ void ScreenCapturerDxgi::CaptureLoop() {
     };
     const bool true_color = true_color_.load();
     const auto deliver_cached = [&](bool pointer_shape_changed) {
-      if (!cached_frame_valid || cached_generation != duplication_generation_ ||
-          cached_monitor != monitor_index_.load() || !callback_)
+      if (!cached_frame_valid) {
+        // Timeouts and pointer-only updates carry no desktop image. Ask for
+        // one repaint per start, output change or resume on a static desktop.
+        if (std::chrono::steady_clock::now() >= request_present_at) {
+          request_present_at = (std::chrono::steady_clock::time_point::max)();
+          const auto& display = display_info_list_[frame_monitor];
+          const RECT area{display.left, display.top, display.right, display.bottom};
+          capture_lock.unlock();
+          RequestDesktopPresent(area, frame_monitor);
+        }
         return;
+      }
+      if (cached_monitor != frame_monitor || !callback_) return;
       const auto cursor = read_cursor();
       const bool format_changed = true_color != (cached_planar != nullptr);
       const bool redraw = format_changed || !cursor.SameImageAs(cached_cursor) ||
@@ -794,14 +822,14 @@ void ScreenCapturerDxgi::CaptureLoop() {
       }
       cached_cursor = cursor;
       last_delivery = delivery_time;
-      const auto stream_id = MakeDisplayStreamId(cached_monitor);
       capture_lock.unlock();
-      deliver(stream_id, cached_cursor_embedded);
+      deliver(cached_monitor, cached_cursor_embedded);
     };
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     Microsoft::WRL::ComPtr<IDXGIResource> desktop_resource;
     HRESULT hr = duplication_->AcquireNextFrame(
-        timeout_ms, &frame_info, desktop_resource.GetAddressOf());
+        cached_frame_valid ? timeout_ms : (std::min)(timeout_ms, 16),
+        &frame_info, desktop_resource.GetAddressOf());
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
       // DXGI explicitly reports an unchanged desktop. Re-emit only a frame
       // successfully acquired for this monitor to keep delivering static frames.
@@ -944,8 +972,6 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
     if (!converted) cached_frame_valid = false;
 
-    const std::string stream_id = MakeDisplayStreamId(frame_monitor);
-    cached_generation = duplication_generation_;
     if (converted && frame_monitor == monitor_index_.load() && callback_) {
       if (last_logged_cursor_embedding_ < 0 ||
           (software_cursor_output_ &&
@@ -974,7 +1000,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (converted && frame_monitor == monitor_index_.load() && callback_) {
       cached_cursor = cursor;
       last_delivery = std::chrono::steady_clock::now();
-      deliver(stream_id, cursor_embedded);
+      deliver(frame_monitor, cursor_embedded);
       cached_cursor_embedded = cursor_embedded;
       cached_monitor = frame_monitor;
       cached_frame_valid = true;

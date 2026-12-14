@@ -130,6 +130,16 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var mainWindowObservers: [NSObjectProtocol] = []
   private var sessionWindowObservers: [NSObjectProtocol] = []
   private var preFullscreenFrame: NSRect?
+  private var pointerLocked = false
+  private var cursorHiddenForLock = false
+  private var pointerLockMonitor: Any?
+  private var pointerLockObservers: [NSObjectProtocol] = []
+  private var remoteCursor: NSCursor?
+  private var remoteCursorObserver: CFRunLoopObserver?
+  private var cachedCursor: (sequence: Int64, cursor: NSCursor)?
+  private static let invisibleCursor = NSCursor(
+    image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero
+  )
   private static var sharedForCallback: FarlinkNativePlugin?
 
   private var activeSessionTargetWindow: NSWindow? {
@@ -154,6 +164,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   deinit {
+    clearRemoteCursor()
+    unlockPointer()
     let center = NotificationCenter.default
     for observer in mainWindowObservers {
       center.removeObserver(observer)
@@ -300,7 +312,35 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         result(nil)
         return
       }
-      result(["width": mode.pixelWidth, "height": mode.pixelHeight])
+      var usableHeight = mode.pixelHeight
+      let top = screen.safeAreaInsets.top
+      if top > 0 {
+        // The menu bar includes the extra point below the housing on some panels.
+        let menuBarPt = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let notchPt = (top...top + 12).contains(menuBarPt) ? menuBarPt : top
+        let scaleY = screen.frame.height > 0
+          ? Double(mode.pixelHeight) / Double(screen.frame.height)
+          : Double(screen.backingScaleFactor)
+        let notchPx = Int((Double(notchPt) * scaleY).rounded())
+        usableHeight = max(2, (mode.pixelHeight - notchPx) & ~1)
+      }
+      var metrics = ["width": mode.pixelWidth, "height": usableHeight]
+      if mode.refreshRate > 0 {
+        metrics["refreshHz"] = Int(mode.refreshRate.rounded())
+      }
+      result(metrics)
+
+    case "setPointerLock":
+      if args["enabled"] as? Bool == true {
+        result(lockPointer())
+      } else {
+        unlockPointer()
+        result(true)
+      }
+
+    case "setRemoteCursor":
+      setRemoteCursor(args)
+      result(nil)
 
     case "trafficLightCenter":
       let forSession = args["forSessionWindow"] as? Bool ?? false
@@ -395,6 +435,200 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
 
+  private func centerPointer(in win: NSWindow) -> Bool {
+    guard let primary = NSScreen.screens.first else { return false }
+    let frame = win.frame
+    let center = CGPoint(x: frame.midX, y: primary.frame.height - frame.midY)
+    return CGWarpMouseCursorPosition(center) == .success
+  }
+
+  private func lockPointer() -> Bool {
+    guard let win = activeSessionTargetWindow, win.isKeyWindow, NSApp.isActive else { return false }
+    if pointerLocked { return true }
+    guard centerPointer(in: win),
+          CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
+    let events: NSEvent.EventTypeMask = [
+      .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+    ]
+    guard let monitor = NSEvent.addLocalMonitorForEvents(matching: events, handler: {
+      [weak self, weak win] event in
+      guard let self, self.pointerLocked, let win, win.isKeyWindow,
+            event.window == nil || event.window === win else {
+        return event
+      }
+      if event.deltaX != 0 || event.deltaY != 0 {
+        self.channel.invokeMethod("onRelativeMouseDelta", arguments: [
+          "dx": Double(event.deltaX), "dy": Double(event.deltaY),
+        ])
+      }
+      return event
+    }) else {
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+      return false
+    }
+    pointerLockMonitor = monitor
+    pointerLocked = true
+    if !cursorHiddenForLock {
+      NSCursor.hide()
+      cursorHiddenForLock = true
+    }
+    pointerLockObservers = [NSWindow.didMoveNotification, NSWindow.didResizeNotification].map {
+      NotificationCenter.default.addObserver(forName: $0, object: win, queue: .main) {
+        [weak self, weak win] _ in
+        guard let self, self.pointerLocked, let win else { return }
+        if !self.centerPointer(in: win) { self.unlockPointer() }
+      }
+    }
+    channel.invokeMethod("onPointerLockChanged", arguments: ["locked": true])
+    return true
+  }
+
+  private func unlockPointer() {
+    guard pointerLocked else { return }
+    pointerLocked = false
+    if let monitor = pointerLockMonitor {
+      NSEvent.removeMonitor(monitor)
+      pointerLockMonitor = nil
+    }
+    for observer in pointerLockObservers { NotificationCenter.default.removeObserver(observer) }
+    pointerLockObservers.removeAll()
+    CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    if cursorHiddenForLock {
+      NSCursor.arrow.set()
+      NSCursor.unhide()
+      cursorHiddenForLock = false
+    }
+    applyRemoteCursor()
+    channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false])
+  }
+
+  private func suspendPointer() {
+    unlockPointer()
+    // A transparent remote cursor may still be selected without a lock.
+    // Keep its cached image so the active session can restore it on focus.
+    if let cursor = remoteCursor, NSCursor.current === cursor { NSCursor.arrow.set() }
+  }
+
+  private static func symbolCursor(_ name: String) -> NSCursor {
+    guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
+      return .arrow
+    }
+    return NSCursor(image: image, hotSpot: NSPoint(x: image.size.width / 2, y: image.size.height / 2))
+  }
+
+  private static func systemCursor(_ shape: String) -> NSCursor {
+    switch shape {
+    case "none": return invisibleCursor
+    case "pointer": return .pointingHand
+    case "text": return .iBeam
+    case "crosshair": return .crosshair
+    case "grab": return .openHand
+    case "grabbing": return .closedHand
+    case "move", "all_scroll": return symbolCursor("arrow.up.and.down.and.arrow.left.and.right")
+    case "alias": return .dragLink
+    case "copy": return .dragCopy
+    case "no_drop", "not_allowed": return .operationNotAllowed
+    case "help": return symbolCursor("questionmark.circle")
+    case "wait": return symbolCursor("hourglass")
+    case "progress": return symbolCursor("arrow.clockwise")
+    case "ew_resize", "col_resize": return .resizeLeftRight
+    case "ns_resize", "row_resize": return .resizeUpDown
+    case "n_resize": return .resizeUp
+    case "s_resize": return .resizeDown
+    case "e_resize": return .resizeRight
+    case "w_resize": return .resizeLeft
+    case "nesw_resize", "ne_resize", "sw_resize":
+      if #available(macOS 15.0, *) {
+        return .frameResize(position: .topRight, directions: .all)
+      }
+      return symbolCursor("arrow.up.right.and.arrow.down.left")
+    case "nwse_resize", "nw_resize", "se_resize":
+      if #available(macOS 15.0, *) {
+        return .frameResize(position: .topLeft, directions: .all)
+      }
+      return symbolCursor("arrow.up.left.and.arrow.down.right")
+    default: return .arrow
+    }
+  }
+
+  private func bitmapCursor(_ args: [String: Any]) -> NSCursor? {
+    guard let encoded = args["imageBase64"] as? String, !encoded.isEmpty else { return nil }
+    let sequence = (args["imageSeq"] as? NSNumber)?.int64Value ?? 0
+    if sequence != 0, let cachedCursor, cachedCursor.sequence == sequence {
+      return cachedCursor.cursor
+    }
+    guard encoded.utf8.count <= 128 * 1024, let data = Data(base64Encoded: encoded),
+          let provider = CGDataProvider(data: data as CFData) else { return nil }
+    let width = (args["imageWidth"] as? NSNumber)?.intValue ?? 0
+    let height = (args["imageHeight"] as? NSNumber)?.intValue ?? 0
+    let bitmap: CGImage?
+    // The core expands the wire RLE to top-down, straight RGBA8.
+    if (1...128).contains(width), (1...128).contains(height), data.count == width * height * 4 {
+      bitmap = CGImage(
+        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+        bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)],
+        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+      )
+    } else {
+      bitmap = CGImage(pngDataProviderSource: provider, decode: nil,
+                       shouldInterpolate: true, intent: .defaultIntent)
+    }
+    guard let bitmap, bitmap.width <= 128, bitmap.height <= 128 else { return nil }
+    let scale = (args["imageScale"] as? NSNumber)?.doubleValue ?? 1
+    guard (0.25...8.0).contains(scale) else { return nil }
+    let size = NSSize(width: Double(bitmap.width) / scale, height: Double(bitmap.height) / scale)
+    let hotX = (args["hotspotX"] as? NSNumber)?.intValue ?? 0
+    let hotY = (args["hotspotY"] as? NSNumber)?.intValue ?? 0
+    let hotSpot = NSPoint(x: Double(max(0, min(hotX, bitmap.width - 1))) / scale,
+                          y: Double(max(0, min(hotY, bitmap.height - 1))) / scale)
+    let cursor = NSCursor(image: NSImage(cgImage: bitmap, size: size), hotSpot: hotSpot)
+    cachedCursor = (sequence, cursor)
+    return cursor
+  }
+
+  private func setRemoteCursor(_ args: [String: Any]) {
+    guard args["active"] as? Bool == true else {
+      clearRemoteCursor()
+      return
+    }
+    if args["visible"] as? Bool == false {
+      remoteCursor = Self.invisibleCursor
+    } else {
+      remoteCursor = bitmapCursor(args) ?? Self.systemCursor(args["shape"] as? String ?? "default")
+    }
+    if remoteCursorObserver == nil {
+      // FlutterView restores its MouseRegion cursor on the next run-loop turn.
+      // Reassert only when changed, after AppKit and Flutter dispatch their events.
+      let observer = CFRunLoopObserverCreateWithHandler(
+        nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
+      ) { [weak self] _, _ in self?.applyRemoteCursor() }
+      remoteCursorObserver = observer
+      CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+    applyRemoteCursor()
+  }
+
+  private func applyRemoteCursor() {
+    guard !pointerLocked, let cursor = remoteCursor, NSCursor.current !== cursor,
+          let win = activeSessionTargetWindow, win.isKeyWindow, NSApp.isActive,
+          let content = win.contentView,
+          content.bounds.contains(content.convert(win.mouseLocationOutsideOfEventStream, from: nil)),
+          NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+            == win.windowNumber else { return }
+    cursor.set()
+  }
+
+  private func clearRemoteCursor() {
+    if let observer = remoteCursorObserver {
+      CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+      remoteCursorObserver = nil
+    }
+    if let cursor = remoteCursor, NSCursor.current === cursor { NSCursor.arrow.set() }
+    remoteCursor = nil
+    cachedCursor = nil
+  }
+
   private func registerTexture(remoteId: String, core: UnsafeMutableRawPointer,
                                setter: UnsafeMutableRawPointer) -> Int64? {
     texturesLock.lock()
@@ -468,6 +702,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         self?.closeSessionWindow()
       }
     )
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSApplication.didResignActiveNotification,
+        object: NSApplication.shared,
+        queue: .main
+      ) { [weak self] _ in self?.suspendPointer() }
+    )
     guard let win = window else { return }
     mainWindowObservers.append(
       center.addObserver(
@@ -485,6 +726,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         object: win,
         queue: .main
       ) { [weak self] _ in
+        self?.suspendPointer()
         guard let self, let controller = self.mainViewController, controller.attached() else { return }
         self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: false)
       }
@@ -527,6 +769,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       return nil
     }
 
+    clearRemoteCursor()
+    unlockPointer()
     let vc = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
     let darkBg = NSColor(srgbRed: 0.039, green: 0.043, blue: 0.055, alpha: 1.0)
     vc.backgroundColor = darkBg
@@ -582,6 +826,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         queue: .main
       ) { [weak self, weak vc] _ in
         guard let self else { return }
+        self.suspendPointer()
         if let vc, vc.attached() {
           self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
         }
@@ -598,6 +843,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func closeSessionWindow() {
+    clearRemoteCursor()
+    unlockPointer()
     guard let win = sessionWindow else { return }
     let vc = sessionViewController
     let center = NotificationCenter.default
@@ -657,6 +904,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     if sender === sessionWindow && !closingSessionProgrammatically {
+      unlockPointer()
       DispatchQueue.main.async { [weak self] in
         self?.channel.invokeMethod("onSessionWindowCloseRequested", arguments: nil)
       }

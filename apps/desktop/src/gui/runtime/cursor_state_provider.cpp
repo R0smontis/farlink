@@ -10,6 +10,7 @@
 #include "platform/windows/screen_capturer/captured_cursor_state.h"
 #include "platform/windows/screen_capturer/dxgi_cursor_state.h"
 #include "platform/windows/screen_capturer/secure_desktop_cursor_state.h"
+#include "platform/windows/windows_thread_dpi.h"
 #include "runtime/cursor_position.h"
 
 namespace crossdesk {
@@ -27,6 +28,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   if (!state) return false;
   if (encoded_image_b64) encoded_image_b64->clear();
 
+  *state = {};
   SecureDesktopCursorSnapshot secure_cursor{};
   if (SharedSecureDesktopCursorState().Get(&secure_cursor)) {
     if (!secure_cursor.valid) {
@@ -46,6 +48,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
     return true;
   }
 
+  ScopedWindowsPhysicalCoordinates physical_coordinates;
   CURSORINFO info{};
   info.cbSize = sizeof(info);
   if (!GetCursorInfo(&info)) return false;
@@ -53,13 +56,14 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   state->seq = 0;
   NormalizeCursorPosition(info.ptScreenPos.x, info.ptScreenPos.y, displays,
                           preferred_display, state);
-  void* cursor_monitor = state->position_valid
-                             ? displays[state->display_id].handle
-                             : nullptr;
-  const bool embedded = SharedCapturedCursorState().IsEmbedded(cursor_monitor) ||
-      ((info.flags & CURSOR_SHOWING) != 0 &&
+  // The display list refreshes asynchronously after a virtual output takes
+  // over. Match the monitor used by the frame even during that interval.
+  void* cursor_monitor = MonitorFromPoint(info.ptScreenPos, MONITOR_DEFAULTTONULL);
+  const bool embedded = (info.flags & CURSOR_SHOWING) != 0 &&
+      (SharedCapturedCursorState().IsEmbedded(cursor_monitor) ||
        !SharedDxgiCursorState().ShouldDrawCursor(true, cursor_monitor));
-  impl_->cursor.Sample(info, embedded, state, encoded_image_b64);
+  impl_->cursor.Sample(info, embedded, state, encoded_image_b64,
+                       /*custom_images_only=*/true);
   return true;
 }
 

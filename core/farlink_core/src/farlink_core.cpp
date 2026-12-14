@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <string_view>
 #include <vector>
 #include <thread>
+#include <unordered_map>
 
 #include <nlohmann/json.hpp>
 
@@ -49,6 +51,7 @@
 #include "rd_log.h"
 #include "local_preferences_patch.h"
 #include "host_file_drop.h"
+#include "runtime/cursor_state_provider.h"
 #include "runtime/gui_runtime.h"
 
 namespace crossdesk {
@@ -110,6 +113,58 @@ const char* PlatformName(HostPlatform p) {
     case HostPlatform::IOS: return "ios";
     default: return "unknown";
   }
+}
+
+const char* CursorShapeName(RemoteCursorShape shape) {
+  using Shape = RemoteCursorShape;
+  switch (shape) {
+    case Shape::none: return "none";
+    case Shape::help: return "help";
+    case Shape::alias:
+    case Shape::copy:
+    case Shape::pointer: return "pointer";
+    case Shape::progress: return "progress";
+    case Shape::wait: return "wait";
+    case Shape::crosshair: return "crosshair";
+    case Shape::text: return "text";
+    case Shape::move: return "move";
+    case Shape::no_drop:
+    case Shape::not_allowed: return "not_allowed";
+    case Shape::grab: return "grab";
+    case Shape::grabbing: return "grabbing";
+    case Shape::col_resize:
+    case Shape::e_resize:
+    case Shape::w_resize:
+    case Shape::ew_resize: return "ew_resize";
+    case Shape::row_resize:
+    case Shape::n_resize:
+    case Shape::s_resize:
+    case Shape::ns_resize: return "ns_resize";
+    case Shape::ne_resize:
+    case Shape::sw_resize:
+    case Shape::nesw_resize: return "nesw_resize";
+    case Shape::nw_resize:
+    case Shape::se_resize:
+    case Shape::nwse_resize: return "nwse_resize";
+    default: return "default";
+  }
+}
+
+const char* CursorRenderModeName(CursorRenderMode mode) {
+  switch (mode) {
+    case CursorRenderMode::separate: return "separate";
+    case CursorRenderMode::embedded: return "embedded";
+    case CursorRenderMode::hidden: return "hidden";
+    default: return "unknown";
+  }
+}
+
+CursorState InitialCursor(bool embedded = false) {
+  CursorState state{};
+  state.visible = !embedded;
+  state.shape = embedded ? RemoteCursorShape::none : RemoteCursorShape::default_cursor;
+  state.render_mode = embedded ? CursorRenderMode::embedded : CursorRenderMode::unknown;
+  return state;
 }
 
 const char* LocalPlatformLabel() {
@@ -340,6 +395,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     HandlePrivacy();
     HandleCursorModes();
     devices_.UpdateInteractions();
+    BroadcastHostCursor();
     PollPortForward();
     transfers_.Poll();
     TickSessionClipboard();
@@ -396,9 +452,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!app_lock_.locked()) {
       AttachVideoBridgesToSessions();
       ConfirmDisplaySources();
+      PollRemoteCursors();
       SyncVideoSubscriptions();
     }
-    // Refresh version periodically (10 Hz) while sessions/presence are active
+    // Periodic fallback for traffic and presence independent of cursor updates.
     if (now - last_bump_ >= std::chrono::milliseconds(200)) {
       last_bump_ = now;
       BumpVersion();
@@ -685,7 +742,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!session->supports_super_screen_.load(std::memory_order_relaxed)) return -2;
     if (enabled) {
       if (width < 2 || width > 16384 || height < 2 || height > 16384 ||
-          !IsValidVideoFrameRate(fps)) return -2;
+          !IsValidSuperScreenRefresh(fps)) return -2;
     } else if (width || height || fps) {
       return -2;
     }
@@ -786,8 +843,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     target.selected_display_ = display_index;
     // The same normalized point can map to a different desktop location.
     // Let the next binary scroll use its existing reliable pointer sync.
-    if (display_changed)
+    if (display_changed) {
+      if (relative_input_binding_ == target.media_binding_.load()) relative_input_binding_ = 0;
       target.last_pointer_synced_.store(false, std::memory_order_relaxed);
+    }
     target.preview_needs_sync_ = true;
     if (!target.device_preference_key_.empty())
       config_center_->SetSelectedDisplay(target.device_preference_key_, display_index);
@@ -799,7 +858,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if (session->view_only_locked_.load(std::memory_order_relaxed)) return -2;
-    if (watch_only && controlled_remote_id_ == remote_id) RetireInputTarget();
+    if (watch_only && controlled_remote_id_ == session->remote_id_) RetireInputTarget();
+    if (watch_only && game_mode_target_ == session->remote_id_) ClearGameMouse();
     if (watch_only) {
       StopSessionMicrophone(*session, true);
       SetClipboardFocus(session, false);
@@ -827,12 +887,16 @@ class FarlinkCoreEngine : public GuiRuntime {
   int SessionSetCursorMode(const std::string& remote_id, int cursor_mode) {
     if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
-    if (!session || cursor_mode < 0 || cursor_mode > 2 ||
-        !session->supports_cursor_modes_ || session->watch_only_ || session->view_only_locked_) return -1;
-    RemoteAction action{};
-    action.type = ControlType::cursor_mode_request;
-    action.cursor_mode = static_cast<CursorMode>(cursor_mode);
-    if (SendSessionAction(*session, action) != 0) return -1;
+    if (!InteractiveSessionReady(session) || cursor_mode < 0 || cursor_mode > 2 ||
+        !session->supports_cursor_modes_) return -1;
+    auto& cursor = SessionCursorFor(*session);
+    const auto preference = static_cast<CursorMode>(cursor_mode);
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      if (!SendCursorModeLocked(*session, cursor,
+              SuperScreenActive(*session) ? CursorMode::host : preference)) return -1;
+    }
+    cursor.preference = preference;
     if (!session->device_preference_key_.empty())
       config_center_->SetDeviceCursorMode(session->device_preference_key_, cursor_mode);
     BumpVersion();
@@ -843,9 +907,17 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
-    if (enabled && !session->supports_relative_mouse_.load()) return -2;
-    game_mode_active_ = enabled;
-    game_mode_target_ = enabled ? remote_id : std::string{};
+    if (enabled) {
+      if (!InteractiveSessionReady(session)) return -1;
+      if (!session->supports_relative_mouse_) return -2;
+      if (ManualGameMouse(*session)) return 0;
+      game_mode_target_ = session->remote_id_;
+      game_mode_binding_ = session->media_binding_.load();
+      game_mode_active_ = true;
+    } else {
+      if (game_mode_target_ != session->remote_id_) return 0;
+      ClearGameMouse();
+    }
     BumpVersion();
     return 0;
   }
@@ -1053,6 +1125,18 @@ class FarlinkCoreEngine : public GuiRuntime {
       session->preview_needs_sync_.store(true);
       BumpVersion();
       return reply(true);
+    }
+    if (op == "set_super_screen_keep_on_disconnect") {
+      const auto keep = command.find("keep");
+      if (!session || keep == command.end() || !keep->is_boolean()) {
+        return reply(false, "invalid_request");
+      }
+      if (!InteractiveSessionReady(session)) {
+        return reply(false, "session_not_allowed");
+      }
+      const int rc = SetSuperScreenKeepOnDisconnect(remote_id, keep->get<bool>());
+      BumpVersion();
+      return rc == 0 ? reply(true) : reply(false, "super_screen_keep_failed");
     }
     if (op == "viewport_focus" || op == "share_clipboard") {
       const auto enabled = command.find("enabled");
@@ -1750,18 +1834,45 @@ class FarlinkCoreEngine : public GuiRuntime {
   void SendMouse(const std::string& remote_id, int action_flag,
                  float norm_x, float norm_y, float dx, float dy,
                  float wheel_y) {
-    if (!PrepareInputTarget(remote_id)) return;
+    if (action_flag == MouseFlag::move_relative) {
+      SendRelativeMouse(remote_id, dx, dy);
+      return;
+    }
+    const auto session = PrepareInputTarget(remote_id);
+    if (!session) return;
+    if (action_flag == MouseFlag::move) relative_input_binding_ = 0;
     RemoteAction action{};
     action.type = ControlType::mouse;
+    action.m = {};
     action.m.flag = static_cast<MouseFlag>(action_flag);
     action.m.x = norm_x;
     action.m.y = norm_y;
     action.m.s = static_cast<int>(wheel_y);
-    if (action.m.flag == MouseFlag::move_relative) {
-      action.m.x = dx;
-      action.m.y = dy;
+    // Buttons and scroll must stay at the host's current pointer during
+    // mouse-look. Binary clicks then also carry the latest motion counters.
+    if (action.m.flag != MouseFlag::move && session->supports_relative_mouse_ &&
+        (ManualGameMouse(*session) || CursorHiddenByHost(SessionCursorFor(*session).state))) {
+      BeginRelativeInput(*session);
+      action.m.position = MousePosition::current;
     }
     SendRemoteInput(action, wheel_y);
+  }
+
+  void SendRelativeMouse(const std::string& remote_id, double dx, double dy) {
+    if (!std::isfinite(dx) || !std::isfinite(dy) || (dx == 0 && dy == 0)) return;
+    const auto session = PrepareInputTarget(remote_id, /*relative=*/true);
+    if (!session) return;
+    const auto extent = RelativeMouseExtent(*session);
+    if (extent.width <= 0 || extent.height <= 0) return;
+    BeginRelativeInput(*session);
+    constexpr double kMaxDelta = 32767.0;  // Same bound as both injectors.
+    RemoteAction action{};
+    action.type = ControlType::mouse;
+    action.m = {};
+    action.m.flag = MouseFlag::move_relative;
+    action.m.dx = static_cast<float>(std::clamp(dx, -kMaxDelta, kMaxDelta) / extent.width);
+    action.m.dy = static_cast<float>(std::clamp(dy, -kMaxDelta, kMaxDelta) / extent.height);
+    SendRemoteInput(action);
   }
 
   void SendKey(const std::string& remote_id, int key_code, bool is_down) {
@@ -2440,8 +2551,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["view_only_locked"] = s->view_only_locked_.load();
         sj["mouse_control"] = s->enable_mouse_control_;
         if (clipboard_available_) sj["clipboard_requested"] = s->clipboard_requested_.load();
-        sj["game_mouse_available"] = s->supports_relative_mouse_.load();
-        sj["game_mouse_active"] = game_mode_active_ && game_mode_target_ == id;
+        const bool relative = s->supports_relative_mouse_.load();
+        sj["game_mouse_available"] = relative;
+        sj["supports_relative_mouse"] = relative;
+        sj["game_mouse_active"] = ManualGameMouse(*s);
+        if (!s->closing_ && s->connection_status_ == MiniRtcConnectionConnected) {
+          sj["cursor"] = SessionCursorFor(*s).ToJson();
+        }
         sj["audio_muted"] = !s->audio_capture_button_pressed_;
         sj["volume_percent"] = s->device_preference_key_.empty() ? 100 :
             config_center_->GetAudioVolumePercent(s->device_preference_key_);
@@ -2530,8 +2646,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       shell_viewport_->Clear();
     }
 #endif
-    game_mode_active_ = false;
-    game_mode_target_.clear();
+    ClearGameMouse();
+    session_cursors_.clear();
     cloud_watch_requests_.clear();
     for (auto& [_, request] : pending_reconnects_)
       OPENSSL_cleanse(request.password.data(), request.password.size());
@@ -3082,16 +3198,63 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
   }
 
-  bool PrepareInputTarget(const std::string& remote_id) {
-    const auto target = FindRemoteSession(remote_id);
-    if (remote_id == controlled_remote_id_ && target == foreground_input_target_.lock()) {
-      return InteractiveSessionReady(target);
+  void BeginRelativeInput(RemoteSession& session) {
+    const auto binding = session.media_binding_.load();
+    if (relative_input_binding_ == binding) return;
+    // A lost final delta from a previous lock must not move the next click.
+    // Start a new cumulative epoch only at the beginning of a burst.
+    std::lock_guard lock(session.input_encoder_mutex_);
+    session.input_encoder_.ResetRelative();
+    session.last_pointer_synced_.store(false, std::memory_order_relaxed);
+    relative_input_binding_ = binding;
+  }
+
+  static DisplayResolution RelativeMouseExtent(RemoteSession& session) {
+    // The Super Screen status can arrive before the new host display list.
+    // Its accepted mode replaces the old physical display, including slot 0.
+    if (session.supports_super_screen_) {
+      std::lock_guard lock(session.super_screen_mutex_);
+      const auto& screen = session.super_screen_state_;
+      if (screen.enabled && screen.accepted) {
+        return {screen.applied_width > 0 ? screen.applied_width : screen.width,
+                screen.applied_height > 0 ? screen.applied_height : screen.height};
+      }
     }
-    if (!InteractiveSessionReady(target)) return false;
-    RetireInputTarget();
-    controlled_remote_id_ = remote_id;
-    foreground_input_target_ = target;
-    return true;
+    std::lock_guard lock(session.remote_version_mutex_);
+    const int index = session.selected_display_;
+    if (index < 0 || index >= static_cast<int>(session.display_info_list_.size())) return {};
+    const auto& display = session.display_info_list_[index];
+    // Windows injects pixels. Core Graphics uses the inclusive point extent.
+    const int inset = session.remote_platform_ == HostPlatform::MacOS ? 1 : 0;
+    return {display.width - inset, display.height - inset};
+  }
+
+  bool ManualGameMouse(const RemoteSession& session) const {
+    return game_mode_active_ && game_mode_target_ == session.remote_id_ &&
+           game_mode_binding_ == session.media_binding_.load() &&
+           session.supports_relative_mouse_ && !session.closing_ &&
+           !session.watch_only_ && !session.view_only_locked_ &&
+           session.connection_status_ == MiniRtcConnectionConnected;
+  }
+
+  void ClearGameMouse() {
+    game_mode_active_ = false;
+    game_mode_target_.clear();
+    game_mode_binding_ = 0;
+    relative_input_binding_ = 0;
+  }
+
+  std::shared_ptr<RemoteSession> PrepareInputTarget(const std::string& remote_id,
+                                                    bool relative = false) {
+    auto target = FindRemoteSession(remote_id);
+    if (!InteractiveSessionReady(target) || (relative && !target->supports_relative_mouse_))
+      return nullptr;
+    if (controlled_remote_id_ != target->remote_id_ || foreground_input_target_.lock() != target) {
+      RetireInputTarget();
+      controlled_remote_id_ = target->remote_id_;
+      foreground_input_target_ = target;
+    }
+    return target;
   }
 
   bool CurrentInputTargetReady() {
@@ -3101,6 +3264,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void RetireInputTarget() {
     if (controlled_remote_id_.empty()) return;
+    relative_input_binding_ = 0;
     // A reconnect may reuse the textual ID. Never send a held key's release
     // or heartbeat to a replacement peer that did not receive the down.
     if (const auto target = foreground_input_target_.lock();
@@ -3159,6 +3323,263 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!session.peer_ || session.closing_) return -1;
     return MiniRtcSendReliableDataFrame(session.peer_, message.data(), message.size(),
                                         session.control_data_label_.c_str());
+  }
+
+  // UI-thread host state. A new admission must receive a complete first
+  // sample even if it reuses a previous controller's textual ID.
+  struct CursorDelivery {
+    uint64_t ticket = 0;
+    bool accepts_images = false;
+    CursorState sent{};
+    std::chrono::steady_clock::time_point heartbeat{};
+    std::chrono::steady_clock::time_point retry_at{};
+  };
+
+  void BroadcastHostCursor() {
+    if (!screen_capturer_is_started_ || devices_.IsHostScreenLocked() ||
+        !IncomingAssistanceAllowed()) {
+      cursor_deliveries_.clear();
+      return;
+    }
+    bool images = false;
+    {
+      std::shared_lock lock(connection_status_mutex_);
+      std::erase_if(cursor_deliveries_, [&](const auto& entry) {
+        return !incoming_sessions_.Find(entry.first, entry.second.ticket);
+      });
+      for (const auto& [id, session] : incoming_sessions_.rows()) {
+        if (id.find("web") != std::string::npos ||
+            (managed_host_frontend_ && !id.starts_with("lan/"))) continue;
+        auto& delivery = cursor_deliveries_[id];
+        delivery.ticket = session.ticket;
+        delivery.accepts_images = cursor_image_controllers_.contains(id);
+        images |= delivery.accepts_images;
+      }
+    }
+    if (cursor_deliveries_.empty()) return;
+    if (!host_cursor_) host_cursor_.emplace();
+    CursorState sample{};
+    if (!host_cursor_->Sample(devices_.display_info_list(), selected_display_.load(),
+                              &sample, images ? &host_cursor_image_ : nullptr)) {
+      sample.render_mode = CursorRenderMode::unknown;
+      if (sample.hidden_reason == CursorHiddenReason::unspecified)
+        sample.hidden_reason = CursorHiddenReason::sampling_failed;
+    }
+#ifdef __APPLE__
+    // ScreenCaptureKit publishes its completed showsCursor configuration.
+    // Windows supplies per-frame metadata directly from the captured output.
+    if (sample.visible && devices_.CaptureCursorEmbedded()) {
+      sample.render_mode = CursorRenderMode::embedded;
+      sample.visible = false;
+      sample.shape = RemoteCursorShape::none;
+      sample.image_hash = 0;
+    }
+#endif
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& [id, delivery] : cursor_deliveries_) {
+      if (now < delivery.retry_at) continue;
+      const bool refresh = TakeCursorPositionRefresh(id);
+      CursorState state = sample;
+      if (!delivery.accepts_images) state.image_hash = 0;
+      if (!refresh && now < delivery.heartbeat &&
+          SameCursorAppearance(delivery.sent, state)) continue;
+      if (!refresh && state.position_update) {
+        std::lock_guard lock(remote_pointer_input_mutex_);
+        const auto it = last_remote_pointer_input_time_.find(id);
+        if (it != last_remote_pointer_input_time_.end() &&
+            now - it->second < std::chrono::milliseconds(150)) state.position_update = false;
+      }
+      state.seq = ++host_cursor_sequence_;
+      RemoteAction action{};
+      action.type = ControlType::cursor_state;
+      action.cs = state;
+      // The mouse stream can open before the viewer commits Connected. The
+      // first negotiated mode refresh must also seed its bitmap cache.
+      if (state.image_hash && (refresh || state.image_hash != delivery.sent.image_hash))
+        action.cursor_image_rgba_rle_b64.swap(host_cursor_image_);
+      const auto wire = action.to_json();
+      if (!action.cursor_image_rgba_rle_b64.empty())
+        action.cursor_image_rgba_rle_b64.swap(host_cursor_image_);
+      if (SendControllerData(id, wire.data(), wire.size(), mouse_label_.c_str()) == 0) {
+        delivery.sent = state;
+        delivery.heartbeat = now + std::chrono::milliseconds(500);
+      } else {
+        delivery.sent = {};
+        delivery.heartbeat = {};
+        delivery.retry_at = now + std::chrono::milliseconds(100);
+      }
+    }
+  }
+
+  // One projection per connection. The peer callback owns the decoded RGBA
+  // cache. Encode a payload for Flutter only when a different bitmap arrives.
+  struct SessionCursor {
+    uint64_t binding = 0;
+    CursorState state = InitialCursor();
+    uint64_t image_seq = 0;
+    std::string image_b64;
+    bool relative = false;
+    std::optional<CursorMode> preference;
+    std::optional<CursorMode> sent_mode;
+    std::optional<CursorMode> attempted_mode;
+    std::chrono::steady_clock::time_point next_mode_request{};
+
+    // The caller holds remote_cursor_state_mutex_ and samples the clock after
+    // acquiring it, so a transport update cannot be newer than the UI tick.
+    bool UpdateLocked(RemoteSession& session, bool super_screen, uint64_t now) {
+      const bool previous_relative = relative;
+      relative = session.supports_relative_mouse_.load();
+      const int ack = session.cursor_mode_ack_.load(std::memory_order_acquire);
+      const bool acknowledged_embedded = sent_mode &&
+          ack == EncodeCursorModeAck(*sent_mode, true);
+      auto& presentation = session.cursor_presentation_;
+      const auto& received = session.remote_cursor_state_;
+      CursorState next = InitialCursor(super_screen || acknowledged_embedded);
+      if (session.remote_cursor_state_received_ && presentation.HasFreshSample(now)) {
+        if (received.render_mode == CursorRenderMode::unknown) {
+          // Preserve the last valid appearance across short sampling failures.
+          next = state;
+        } else {
+          next = received;
+          if (next.render_mode == CursorRenderMode::legacy) {
+            if (acknowledged_embedded || super_screen) next = InitialCursor(true);
+            else next.render_mode = next.visible ? CursorRenderMode::separate
+                                                : CursorRenderMode::unknown;
+          }
+          if (next.render_mode == CursorRenderMode::hidden &&
+              next.hidden_reason == CursorHiddenReason::no_pointing_device) {
+            next.shape = presentation.Resolve(now, session.remote_platform_atomic_.load());
+            next.visible = next.shape != RemoteCursorShape::none;
+            if (next.visible) next.render_mode = CursorRenderMode::separate;
+          }
+        }
+      }
+      if (!next.visible || next.render_mode == CursorRenderMode::embedded ||
+          next.render_mode == CursorRenderMode::hidden) {
+        next.visible = false;
+        next.shape = RemoteCursorShape::none;
+        next.image_hash = 0;
+      }
+      if (next.image_hash && next.image_hash != state.image_hash) {
+        const auto it = session.remote_cursor_images_.find(next.image_hash);
+        if (it == session.remote_cursor_images_.end()) {
+          // Metadata may precede the reliable bitmap. Recheck on the next tick.
+          next.image_hash = 0;
+        } else {
+          const auto& image = it->second;
+          next.image_width = image.width;
+          next.image_height = image.height;
+          next.hotspot_x = image.hotspot_x;
+          next.hotspot_y = image.hotspot_y;
+          next.image_scale = image.scale;
+          image_b64.resize(4 * ((image.rgba.size() + 2) / 3) + 1);
+          const int bytes = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(image_b64.data()),
+              image.rgba.data(), static_cast<int>(image.rgba.size()));
+          image_b64.resize(bytes);
+        }
+      }
+      if (state.image_hash != next.image_hash) {
+        ++image_seq;
+        if (!next.image_hash) image_b64.clear();
+      }
+      if (SameCursorAppearance(state, next)) return previous_relative != relative;
+      state = next;
+      return true;
+    }
+
+    nlohmann::json ToJson() const {
+      nlohmann::json cursor;
+      cursor["shape"] = state.image_hash ? "custom" : CursorShapeName(state.shape);
+      cursor["visible"] = state.visible;
+      cursor["render_mode"] = CursorRenderModeName(state.render_mode);
+      cursor["embedded"] = state.render_mode == CursorRenderMode::embedded;
+      cursor["hidden_by_host"] = CursorHiddenByHost(state);
+      cursor["image_seq"] = image_seq;
+      cursor["image_b64"] = image_b64;
+      cursor["image_width"] = state.image_hash ? state.image_width : 0;
+      cursor["image_height"] = state.image_hash ? state.image_height : 0;
+      cursor["image_scale"] = state.image_hash ? state.image_scale : 1.0f;
+      cursor["hotspot_x"] = state.image_hash ? state.hotspot_x : 0;
+      cursor["hotspot_y"] = state.image_hash ? state.hotspot_y : 0;
+      return cursor;
+    }
+  };
+
+  SessionCursor& SessionCursorFor(const RemoteSession& session) {
+    auto& cursor = session_cursors_[session.remote_id_];
+    const auto binding = session.media_binding_.load();
+    if (cursor.binding != binding) {
+      cursor = {};
+      cursor.binding = binding;
+    }
+    return cursor;
+  }
+
+  static bool SuperScreenActive(RemoteSession& session) {
+    if (!session.supports_super_screen_) return false;
+    std::lock_guard lock(session.super_screen_mutex_);
+    return session.super_screen_state_.enabled && session.super_screen_state_.accepted;
+  }
+
+  static bool SendCursorModeLocked(RemoteSession& session, SessionCursor& cursor,
+                                   CursorMode mode) {
+    if (!session.peer_ || session.closing_) return false;
+    if (cursor.sent_mode == mode) {
+      const int ack = session.cursor_mode_ack_.load(std::memory_order_acquire);
+      if (ack == EncodeCursorModeAck(mode, false) || ack == EncodeCursorModeAck(mode, true))
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (cursor.attempted_mode == mode && now < cursor.next_mode_request)
+      return cursor.sent_mode == mode;
+    cursor.attempted_mode = mode;
+    cursor.next_mode_request = now + std::chrono::seconds(1);
+    RemoteAction action{};
+    action.type = ControlType::cursor_mode_request;
+    action.cursor_mode = mode;
+    const auto message = action.to_json();
+    const int result = MiniRtcSendReliableDataFrame(session.peer_, message.data(),
+        message.size(), session.control_data_label_.c_str());
+    if (result != 0) return false;
+    cursor.sent_mode = mode;
+    return true;
+  }
+
+  void PollRemoteCursors() {
+    std::shared_lock lock(remote_sessions_mutex_);
+    std::erase_if(session_cursors_, [&](const auto& entry) {
+      const auto it = remote_sessions_.find(entry.first);
+      return it == remote_sessions_.end() || !it->second || it->second->closing_ ||
+             it->second->connection_status_ != MiniRtcConnectionConnected;
+    });
+    if (game_mode_active_) {
+      const auto it = remote_sessions_.find(game_mode_target_);
+      if (it == remote_sessions_.end() || !it->second || !ManualGameMouse(*it->second)) {
+        ClearGameMouse();
+        BumpVersion();
+      }
+    }
+    for (const auto& [id, session] : remote_sessions_) {
+      if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
+        continue;
+      auto& cursor = SessionCursorFor(*session);
+      const bool super_screen = SuperScreenActive(*session);
+      if (session->supports_cursor_modes_ && !session->watch_only_ && !session->view_only_locked_) {
+        if (!cursor.preference) cursor.preference = static_cast<CursorMode>(
+            config_center_->GetDeviceCursorMode(session->device_preference_key_));
+        // A virtual output with a separate hardware plane must be composed
+        // by the capturer. Restore the saved preference after Super Screen.
+        SendCursorModeLocked(*session, cursor,
+                             super_screen ? CursorMode::host : *cursor.preference);
+      }
+      std::lock_guard cursor_lock(session->remote_cursor_state_mutex_);
+      const bool was_hidden = CursorHiddenByHost(cursor.state);
+      if (cursor.UpdateLocked(*session, super_screen, SDL_GetTicks())) {
+        if (was_hidden && !CursorHiddenByHost(cursor.state) && !ManualGameMouse(*session) &&
+            relative_input_binding_ == cursor.binding) relative_input_binding_ = 0;
+        BumpVersion();
+      }
+    }
   }
 
   void SyncVideoSubscriptions() {
@@ -3304,6 +3725,13 @@ class FarlinkCoreEngine : public GuiRuntime {
   bool proxy_rebuild_deferred_ = false;
   core_detail::LocalPreferencesRuntime local_preferences_{app_version_};
   std::weak_ptr<RemoteSession> foreground_input_target_;
+  uint64_t game_mode_binding_ = 0;
+  uint64_t relative_input_binding_ = 0;
+  std::optional<CursorStateProvider> host_cursor_;
+  std::string host_cursor_image_;
+  uint32_t host_cursor_sequence_ = 0;
+  std::unordered_map<std::string, CursorDelivery> cursor_deliveries_;
+  std::unordered_map<std::string, SessionCursor> session_cursors_;
   std::unordered_map<std::string, bool> cloud_watch_requests_;
   std::set<std::string> dismissed_sessions_;
   std::set<std::string> confirming_display_sources_;
@@ -3599,6 +4027,12 @@ void farlink_core_send_mouse(FarlinkCore* core, const char* remote_id,
     core->engine->SendMouse(remote_id, action_flag, norm_x, norm_y, dx, dy,
                             wheel_y);
   }
+}
+
+void farlink_core_send_relative_mouse(FarlinkCore* core, const char* remote_id,
+                                      double dx, double dy) {
+  if (core && core->engine && remote_id)
+    core->engine->SendRelativeMouse(remote_id, dx, dy);
 }
 
 void farlink_core_send_key(FarlinkCore* core, const char* remote_id,

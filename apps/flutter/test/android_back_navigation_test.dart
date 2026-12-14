@@ -15,10 +15,12 @@ class _BackTestController extends FarlinkController {
   }
 
   int disconnectCalls = 0;
+  bool? lastKeepVirtualDisplay;
 
   @override
-  Future<void> disconnectActiveSession() async {
+  Future<void> disconnectActiveSession({bool keepVirtualDisplay = false}) async {
     disconnectCalls++;
+    lastKeepVirtualDisplay = keepVirtualDisplay;
     state = state.copyWith(clearActiveSession: true, clearTextureId: true);
   }
 }

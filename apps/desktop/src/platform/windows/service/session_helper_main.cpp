@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,6 +41,7 @@
 #include "shutdown_order.h"
 #include "shared_capture_lifecycle.h"
 #include "shared_capture_configuration.h"
+#include "mttvdd_display.h"
 #include "usbmmidd_policy.h"
 #include "usbmmidd_virtual_display.h"
 #include "windows_cursor_state.h"
@@ -2198,6 +2200,12 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  if (argc == 3 && std::string_view(argv[1]) == crossdesk::kMttVddHelperArgument) {
+    return crossdesk::RunMttVddHelper(argv[2], [](DWORD pid) {
+      return crossdesk::input_service::IsSiblingClient(
+          pid, crossdesk::platform::GetExecutableDirectory());
+    });
+  }
   const DWORD shutdown_error = crossdesk::ConfigureWindowsShutdownOrder(
       crossdesk::WindowsShutdownRole::helper);
   EnablePerMonitorDpiAwareness();

@@ -509,6 +509,95 @@ class SessionPrivacyReport {
   }
 }
 
+class RemoteCursorState {
+  const RemoteCursorState({
+    this.shape = 'default',
+    this.visible = true,
+    this.renderMode = 'separate',
+    this.embedded = false,
+    this.hiddenByHost = false,
+    this.imageSeq = 0,
+    this.imageBase64 = '',
+    this.imageWidth = 0,
+    this.imageHeight = 0,
+    this.imageScale = 1.0,
+    this.hotspotX = 0,
+    this.hotspotY = 0,
+  });
+
+  static const initial = RemoteCursorState();
+
+  final String shape;
+  final bool visible;
+  final String renderMode;
+  final bool embedded;
+  final bool hiddenByHost;
+  final int imageSeq;
+  final String imageBase64;
+  final int imageWidth;
+  final int imageHeight;
+  final double imageScale;
+  final int hotspotX;
+  final int hotspotY;
+
+  bool get hasCustomImage =>
+      shape == 'custom' &&
+      imageBase64.isNotEmpty &&
+      imageWidth > 0 &&
+      imageHeight > 0;
+
+  factory RemoteCursorState.fromJson(Object? raw) {
+    if (raw is! Map) return initial;
+    return RemoteCursorState(
+      shape: raw['shape'] as String? ?? 'default',
+      visible: raw['visible'] as bool? ?? true,
+      renderMode: raw['render_mode'] as String? ?? 'separate',
+      embedded: raw['embedded'] as bool? ?? false,
+      hiddenByHost: raw['hidden_by_host'] as bool? ?? false,
+      imageSeq: (raw['image_seq'] as num?)?.toInt() ?? 0,
+      imageBase64: raw['image_b64'] as String? ?? '',
+      imageWidth: (raw['image_width'] as num?)?.toInt() ?? 0,
+      imageHeight: (raw['image_height'] as num?)?.toInt() ?? 0,
+      imageScale: (raw['image_scale'] as num?)?.toDouble() ?? 1.0,
+      hotspotX: (raw['hotspot_x'] as num?)?.toInt() ?? 0,
+      hotspotY: (raw['hotspot_y'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RemoteCursorState &&
+          shape == other.shape &&
+          visible == other.visible &&
+          renderMode == other.renderMode &&
+          embedded == other.embedded &&
+          hiddenByHost == other.hiddenByHost &&
+          imageSeq == other.imageSeq &&
+          imageWidth == other.imageWidth &&
+          imageHeight == other.imageHeight &&
+          imageScale == other.imageScale &&
+          hotspotX == other.hotspotX &&
+          hotspotY == other.hotspotY &&
+          imageBase64 == other.imageBase64;
+
+  @override
+  int get hashCode => Object.hash(
+    shape,
+    visible,
+    renderMode,
+    embedded,
+    hiddenByHost,
+    imageSeq,
+    imageWidth,
+    imageHeight,
+    imageScale,
+    hotspotX,
+    hotspotY,
+    imageBase64,
+  );
+}
+
 class RemoteSessionState {
   const RemoteSessionState({
     required this.remoteId,
@@ -528,6 +617,8 @@ class RemoteSessionState {
     this.mouseControl = true,
     this.gameMouseAvailable = false,
     this.gameMouseActive = false,
+    this.supportsRelativeMouse = false,
+    this.cursor = RemoteCursorState.initial,
     this.audioMuted = false,
     this.hostMute = false,
     this.hostMuteSupported = false,
@@ -577,6 +668,8 @@ class RemoteSessionState {
   final bool mouseControl;
   final bool gameMouseAvailable;
   final bool gameMouseActive;
+  final bool supportsRelativeMouse;
+  final RemoteCursorState cursor;
   final bool audioMuted;
   final bool hostMute;
   final bool hostMuteSupported;
@@ -681,6 +774,10 @@ class RemoteSessionState {
       mouseControl: mouseControl,
       gameMouseAvailable: gameMouseAvailable,
       gameMouseActive: gameMouseActive ?? this.gameMouseActive,
+      supportsRelativeMouse: supportsRelativeMouse,
+      cursor: status != null && status != this.status
+          ? RemoteCursorState.initial
+          : cursor,
       audioMuted: audioMuted ?? this.audioMuted,
       hostMute: hostMute ?? this.hostMute,
       hostMuteSupported: hostMuteSupported,
@@ -747,6 +844,10 @@ class RemoteSessionState {
       mouseControl: j['mouse_control'] as bool? ?? true,
       gameMouseAvailable: j['game_mouse_available'] as bool? ?? false,
       gameMouseActive: j['game_mouse_active'] as bool? ?? false,
+      supportsRelativeMouse:
+          j['supports_relative_mouse'] as bool? ??
+          (j['game_mouse_available'] as bool? ?? false),
+      cursor: RemoteCursorState.fromJson(j['cursor']),
       audioMuted: j['audio_muted'] as bool? ?? false,
       volumePercent: (j['volume_percent'] as num?)?.toInt() ?? 100,
       hostMute: j['host_mute'] as bool? ?? false,

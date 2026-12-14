@@ -349,7 +349,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         if (Platform.isMacOS || Platform.isWindows) {
           _sessionHandlersRegistered = true;
           FarlinkNativeBridge.setSessionWindowHandlers(
-            onCloseRequested: () => unawaited(disconnectActiveSession()),
+            onCloseRequested: () {
+              final handler = _sessionClosePromptHandler;
+              if (handler != null) {
+                handler();
+              } else {
+                unawaited(disconnectActiveSession());
+              }
+            },
             onFullscreenChanged: (full) {
               if (mounted && state.fullscreen != full) {
                 state = state.copyWith(fullscreen: full);
@@ -364,6 +371,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   final Map<String, ({double x, double y, double width, double height})>
       _sessionWindowFrames = {};
+
+  VoidCallback? _sessionClosePromptHandler;
+
+  void setSessionClosePromptHandler(VoidCallback? handler) {
+    _sessionClosePromptHandler = handler;
+  }
 
   File? _localUiPrefsFile() {
     try {
@@ -1525,9 +1538,31 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
   }
 
-  Future<void> disconnectActiveSession() async {
+  Future<void> disconnectActiveSession({bool keepVirtualDisplay = false}) async {
     final id = state.activeSessionId;
     if (id == null) return;
+    if (keepVirtualDisplay && !state.mobileViewer && _ffi != null) {
+      final reply = _ffi!.sessionTool(id, {
+        'op': 'set_super_screen_keep_on_disconnect',
+        'keep': true,
+      });
+      if (reply?['ok'] != true) {
+        if (mounted) {
+          emitToast('无法保持远端虚拟显示器，请重试或选择恢复物理显示器', isError: true);
+        }
+        return;
+      }
+    }
+    if (!state.mobileViewer && _ffi != null) {
+      unawaited(FarlinkNativeBridge.setPointerLock(false));
+      unawaited(
+        FarlinkNativeBridge.setRemoteCursor(
+          active: false,
+          shape: 'default',
+          visible: true,
+        ),
+      );
+    }
     await _saveCurrentSessionWindowFrame(id);
     suspendSessionMicrophone();
     releaseSessionInput();
@@ -3028,6 +3063,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         } catch (_) {}
       }
     }
+  }
+
+  void sendRelativeMouse({required double dx, required double dy}) {
+    final s = state._activeInputSession;
+    if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
+    if (state.mobileViewer) return;
+    if (dx == 0 && dy == 0) return;
+    _ffi?.sendRelativeMouse(remoteId: s.remoteId, dx: dx, dy: dy);
   }
 
   void sendMouse({

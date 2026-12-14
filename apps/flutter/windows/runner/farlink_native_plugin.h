@@ -27,6 +27,7 @@ class FarlinkNativePlugin final {
 
  private:
   class SessionWindow;
+  class PointerState;
   struct VideoRegistration;
 
   void HandleMethodCall(
@@ -56,6 +57,7 @@ class FarlinkNativePlugin final {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
   std::unique_ptr<SessionWindow> session_window_;
+  std::unique_ptr<PointerState> pointer_;
   std::optional<RECT> saved_pre_session_rect_;
   std::optional<RECT> saved_inline_small_rect_;
   bool inline_small_window_ = false;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -14,6 +15,7 @@ import '../../core/session_displays.dart';
 import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../core/farlink_ffi.dart';
+import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
@@ -263,6 +265,7 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     required this.onTogglePinnedToolbar,
     required this.fullscreenBallHidden,
     required this.onToggleFullscreenBall,
+    this.onRequestDisconnect,
     this.fromBall = false,
   });
 
@@ -275,6 +278,7 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final VoidCallback onTogglePinnedToolbar;
   final bool fullscreenBallHidden;
   final VoidCallback onToggleFullscreenBall;
+  final VoidCallback? onRequestDisconnect;
   final bool fromBall;
 
   @override
@@ -288,10 +292,18 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   final _layoutKey = GlobalKey();
   double? _groupRowTop;
   double? _subGroupRowTop;
+  ({int width, int height, int? refreshHz})? _localDisplayMetrics;
 
   @override
   void initState() {
     super.initState();
+    unawaited(
+      FarlinkNativeBridge.windowDisplayMetrics().then((metrics) {
+        if (mounted && metrics != null) {
+          setState(() => _localDisplayMetrics = metrics);
+        }
+      }),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _menuFocus.requestFocus();
     });
@@ -828,21 +840,25 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                     (ss.supported || ss.enabled);
                 final view = View.of(itemCtx);
                 final displaySize = view.display.size;
-                final physW = displaySize.width > 0
+                final fallbackW = displaySize.width > 0
                     ? displaySize.width.round()
                     : view.physicalSize.width.round();
-                final physH = displaySize.height > 0
+                final fallbackH = displaySize.height > 0
                     ? displaySize.height.round()
                     : view.physicalSize.height.round();
-                final targetFps = session.targetFps > 0 ? session.targetFps : 60;
+                final physW = _localDisplayMetrics?.width ?? fallbackW;
+                final physH = _localDisplayMetrics?.height ?? fallbackH;
+                final targetFps = session.targetFps > 0
+                    ? session.targetFps
+                    : (_localDisplayMetrics?.refreshHz ?? 60);
                 final superSubtitle = ss.error.isNotEmpty
                     ? sessionSuperScreenError(ss.error)
                     : ss.pending
                     ? '正在切换虚拟显示器并调整显示拓扑…'
                     : ss.enabled
-                    ? '已禁用物理屏，当前虚拟屏 ${ss.width > 0 ? ss.width : physW}×${ss.height > 0 ? ss.height : physH} @ ${ss.fps > 0 ? ss.fps : targetFps}Hz${ss.driver.isNotEmpty ? '（${ss.driver}）' : ''}，关闭或断开后自动恢复'
+                    ? '已禁用物理屏，当前虚拟屏 ${ss.width > 0 ? ss.width : physW}×${ss.height > 0 ? ss.height : physH} @ ${ss.fps > 0 ? ss.fps : targetFps}Hz${ss.driver.isNotEmpty ? '（${ss.driver}）' : ''}，断开时可选择恢复物理屏或保持虚拟屏'
                     : ss.supported
-                    ? '禁用物理显示器并启用虚拟屏，默认匹配本机物理分辨率（$physW×$physH @ ${targetFps}Hz）'
+                    ? '禁用物理显示器并启用虚拟屏，默认匹配本机去刘海物理分辨率（$physW×$physH @ ${targetFps}Hz）'
                     : '当前被控端暂不支持超级屏';
                 return row(
                   ss.enabled ? '关闭超级屏' : '超级屏',
@@ -1422,7 +1438,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                             '退出远控',
                             () {
                               widget.onClose();
-                              ctrl.disconnectActiveSession();
+                              final onDisconnect = widget.onRequestDisconnect;
+                              if (onDisconnect != null) {
+                                onDisconnect();
+                              } else {
+                                ctrl.disconnectActiveSession();
+                              }
                             },
                             icon: LucideIcons.logOut,
                             danger: true,

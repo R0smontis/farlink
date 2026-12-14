@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <shared_mutex>
 #include <utility>
 
 #include "app/launch_options.h"
@@ -238,7 +239,22 @@ bool SessionDeviceManager::SuperScreenSupported() const {
 
 void SessionDeviceManager::RequestSuperScreen(
     std::string remote_id, const SuperScreenCommand& command) {
+  std::shared_lock lock(owner_.connection_status_mutex_);
+  if (!owner_.incoming_sessions_.rows().contains(remote_id) ||
+      owner_.incoming_sessions_.WatchOnly(remote_id)) return;
   super_screen_manager_.Request(std::move(remote_id), command);
+}
+
+bool SessionDeviceManager::SetSuperScreenKeepOnDisconnect(
+    const std::string& remote_id, bool keep) {
+  std::shared_lock lock(owner_.connection_status_mutex_);
+  return owner_.incoming_sessions_.rows().contains(remote_id) &&
+         !owner_.incoming_sessions_.WatchOnly(remote_id) &&
+         super_screen_manager_.SetKeepOnDisconnect(remote_id, keep);
+}
+
+void SessionDeviceManager::SuperScreenOwnerDisconnected(const std::string& remote_id) {
+  super_screen_manager_.OnOwnerDisconnected(remote_id);
 }
 
 bool SessionDeviceManager::RouteSuperScreenCapture(
@@ -263,6 +279,9 @@ bool SessionDeviceManager::RoutePhysicalScreenCapture() {
   if (owner_.screen_capturer_is_started_ && StopScreenCapturer() != 0)
     return false;
   windows->SetSuperScreenDisplay({}, {});
+  // No viewer remains on ordinary disconnect. Keep the backend ready for the
+  // next capture without making physical restoration depend on a new frame.
+  if (owner_.ConnectedControllers().empty()) return true;
   if (StartScreenCapturer() != 0) return false;
   owner_.screen_capturer_is_started_ = true;
   return true;
@@ -290,6 +309,14 @@ SessionDeviceManager::SuperScreenCaptureHooks() {
 void SessionDeviceManager::UpdateSuperScreen(
     const std::function<bool(const std::string&)>& owner_active) {
   super_screen_manager_.Update(owner_active, SuperScreenCaptureHooks());
+  if (super_screen_manager_.NeedsOwner()) {
+    for (const auto& id : owner_.ConnectedControllers()) {
+      if (!owner_active(id)) continue;
+      std::shared_lock lock(owner_.connection_status_mutex_);
+      if (owner_.incoming_sessions_.rows().contains(id) &&
+          !owner_.incoming_sessions_.WatchOnly(id) && super_screen_manager_.Adopt(id)) break;
+    }
+  }
 }
 
 std::vector<SuperScreenManager::Completion>
@@ -298,7 +325,9 @@ SessionDeviceManager::TakeSuperScreenCompletions() {
 }
 
 void SessionDeviceManager::ShutdownSuperScreen() {
-  super_screen_manager_.Shutdown(SuperScreenCaptureHooks());
+  // DestroyDevices tears down capture immediately after the topology restore.
+  // A disconnect-only keep choice must not restart capture during shutdown.
+  super_screen_manager_.Shutdown({});
 }
 #endif
 

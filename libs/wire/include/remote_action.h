@@ -69,6 +69,10 @@ enum ControlType {
   // Controller -> host Super Screen lifecycle; status echoes its request ID.
   super_screen = 39,
   super_screen_status = 40,
+  // Independent of enable/disable so a legacy host can never interpret a
+  // disconnect preference as a display change.
+  super_screen_disconnect = 41,
+  super_screen_disconnect_status = 42,
 };
 
 enum class HostMuteState : uint8_t { unknown, unmuted, muted };
@@ -347,6 +351,12 @@ struct MicrophoneMessage {
   bool enable = false;
   MicrophoneReply reply = MicrophoneReply::off;
 };
+
+// Display timings are independent of the encoder's fixed FPS tiers.
+inline constexpr bool IsValidSuperScreenRefresh(int hz) {
+  return hz >= 1 && hz <= 1000;
+}
+
 struct SuperScreenCommand {
   uint32_t request_id = 0;
   bool enabled = false;
@@ -359,6 +369,7 @@ struct SuperScreenCommand {
   int applied_fps = 0;
   std::string driver;
   std::string error;
+  bool keep_on_disconnect = false;
 };
 
 struct RemoteAction {

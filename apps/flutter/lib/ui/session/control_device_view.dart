@@ -79,10 +79,99 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _displaySyncScheduled = false;
   ({String remoteId, int? binding, int? revision, int slot, String key,
       SessionDisplaySize local})? _lastDisplaySync;
+  bool _pointerInsideSurface = false;
+  bool _pointerLocked = false;
+  bool _pointerLockRequested = false;
+  bool _autoLockEscaped = false;
+  bool _nativeCursorActive = false;
+  (bool, String, bool, int, int, int, double, int, int)? _lastRemoteCursorSync;
 
   bool get _canFocusViewport =>
       _windowFocused && _appActive && !_localDialogOpen &&
       _menuAnchor == null && _safetyAnchor == null && _networkAnchor == null;
+
+  void _syncPointerLockAndCursor() {
+    if (!mounted || !context.mounted) return;
+    final appState = ref.read(farlinkControllerProvider);
+    if (appState.mobileViewer) return;
+    final session = appState.activeSession;
+    final interactive =
+        session != null &&
+        session.isConnected &&
+        !session.watchOnly &&
+        !session.viewOnlyLocked;
+    final cursor = session?.cursor ?? RemoteCursorState.initial;
+
+    // Auto-clear temporary escape once the host unhides its cursor again.
+    if (!cursor.hiddenByHost && _autoLockEscaped) {
+      _autoLockEscaped = false;
+    }
+
+    final shouldLock =
+        interactive &&
+        _canFocusViewport &&
+        session.supportsRelativeMouse &&
+        (session.gameMouseActive ||
+            (cursor.hiddenByHost && _pointerInsideSurface && !_autoLockEscaped));
+
+    if (shouldLock != _pointerLockRequested) {
+      _pointerLockRequested = shouldLock;
+      unawaited(
+        FarlinkNativeBridge.setPointerLock(shouldLock).then((ok) {
+          if (!mounted) return;
+          if (shouldLock && !ok) {
+            _pointerLockRequested = false;
+            if (_pointerLocked) setState(() => _pointerLocked = false);
+          } else if (!shouldLock && _pointerLocked) {
+            setState(() => _pointerLocked = false);
+          } else if (shouldLock && ok && !_pointerLocked) {
+            setState(() => _pointerLocked = true);
+          }
+        }),
+      );
+    }
+
+    final cursorActive =
+        interactive && _canFocusViewport && (_pointerInsideSurface || _pointerLocked);
+    final cursorVisible =
+        cursorActive && !_pointerLocked && !cursor.embedded && cursor.visible;
+    final shape = cursorActive
+        ? (cursorVisible ? cursor.shape : 'none')
+        : 'default';
+    final syncKey = (
+      cursorActive,
+      shape,
+      cursorVisible,
+      cursorVisible && cursor.hasCustomImage ? cursor.imageSeq : 0,
+      cursorVisible && cursor.hasCustomImage ? cursor.imageWidth : 0,
+      cursorVisible && cursor.hasCustomImage ? cursor.imageHeight : 0,
+      cursorVisible && cursor.hasCustomImage ? cursor.imageScale : 1.0,
+      cursorVisible && cursor.hasCustomImage ? cursor.hotspotX : 0,
+      cursorVisible && cursor.hasCustomImage ? cursor.hotspotY : 0,
+    );
+    if (syncKey != _lastRemoteCursorSync &&
+        (cursorActive || _nativeCursorActive)) {
+      _lastRemoteCursorSync = syncKey;
+      _nativeCursorActive = cursorActive;
+      unawaited(
+        FarlinkNativeBridge.setRemoteCursor(
+          active: cursorActive,
+          shape: shape,
+          visible: cursorVisible,
+          imageBase64:
+              cursorVisible && cursor.hasCustomImage ? cursor.imageBase64 : null,
+          imageWidth: cursorVisible && cursor.hasCustomImage ? cursor.imageWidth : 0,
+          imageHeight:
+              cursorVisible && cursor.hasCustomImage ? cursor.imageHeight : 0,
+          imageScale:
+              cursorVisible && cursor.hasCustomImage ? cursor.imageScale : 1.0,
+          hotspotX: cursorVisible && cursor.hasCustomImage ? cursor.hotspotX : 0,
+          hotspotY: cursorVisible && cursor.hasCustomImage ? cursor.hotspotY : 0,
+          imageSeq: cursorVisible && cursor.hasCustomImage ? cursor.imageSeq : 0,
+        ),
+      );
+    }
+  }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final key = event.physicalKey;
@@ -256,6 +345,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _onPrimaryFocusChanged() {
     if (!_focusNode.hasPrimaryFocus) _releaseInput();
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
   }
 
   void _onNativeSessionFocusChanged(bool focused) {
@@ -286,6 +376,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void onWindowFocus() {
     _windowFocused = true;
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
     _scheduleDisplayFollowSync();
   }
 
@@ -295,6 +386,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _controller.suspendSessionMicrophone();
     _releaseInput();
     _setViewportFocus(null);
+    _syncPointerLockAndCursor();
   }
 
   @override
@@ -308,6 +400,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _releaseInput();
     }
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
     if (_appActive) _scheduleDisplayFollowSync();
   }
 
@@ -423,6 +516,25 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _onNativeSessionFocusChanged,
       );
     }
+    _controller.setSessionClosePromptHandler(
+      () => unawaited(_handleMobileBack(_controller)),
+    );
+    if (!ref.read(farlinkControllerProvider).mobileViewer) {
+      FarlinkNativeBridge.setPointerLockHandlers(
+        onRelativeMouseDelta: (dx, dy) {
+          if (!mounted || !_pointerLocked) return;
+          _controller.sendRelativeMouse(dx: dx, dy: dy);
+        },
+        onPointerLockChanged: (locked) {
+          if (!mounted) return;
+          if (!locked) _pointerLockRequested = false;
+          if (_pointerLocked != locked) {
+            setState(() => _pointerLocked = locked);
+          }
+          _syncPointerLockAndCursor();
+        },
+      );
+    }
     _setClockRunning(
       ref.read(farlinkControllerProvider).activeSession?.isConnected == true,
     );
@@ -494,12 +606,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
       _menuFromBall = fromBall;
     });
+    _syncPointerLockAndCursor();
   }
 
   void _closeControlCenter() {
     setState(() => _menuAnchor = null);
     _focusNode.requestFocus();
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
   }
 
   void _openSafetyPopover(BuildContext anchor) {
@@ -514,12 +628,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _safetyAnchor =
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
     });
+    _syncPointerLockAndCursor();
   }
 
   void _closeSafetyPopover() {
     setState(() => _safetyAnchor = null);
     _focusNode.requestFocus();
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
   }
 
   void _openNetworkPopover(BuildContext anchor) {
@@ -534,12 +650,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _networkAnchor =
           button.localToGlobal(Offset.zero, ancestor: surface) & button.size;
     });
+    _syncPointerLockAndCursor();
   }
 
   void _closeNetworkPopover() {
     setState(() => _networkAnchor = null);
     _focusNode.requestFocus();
     _syncViewportFocus();
+    _syncPointerLockAndCursor();
   }
 
   Future<void> _enterRemoteText(FarlinkController ctrl) async {
@@ -572,14 +690,51 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_confirmingMobileDisconnect || _localDialogOpen) return;
     final appState = ref.read(farlinkControllerProvider);
     final current = appState.activeSession;
-    if (current == null || !current.isConnected || appState.skipCloseSessionConfirm) {
+    final superScreenActive =
+        current != null && current.isConnected && current.superScreen.enabled;
+    if (current == null ||
+        !current.isConnected ||
+        (!superScreenActive && appState.skipCloseSessionConfirm)) {
       await ctrl.disconnectActiveSession();
       return;
     }
     _confirmingMobileDisconnect = true;
     _localDialogOpen = true;
+    _syncPointerLockAndCursor();
     var dontAskAgain = false;
     try {
+      if (superScreenActive) {
+        final choice = await showShadDialog<String>(
+          context: context,
+          builder: (dialog) => ShadDialog.alert(
+            title: const Text('退出超级屏远控'),
+            description: const Text(
+              '当前会话正在使用虚拟显示器，请选择断开连接后的显示器处理方式：',
+            ),
+            actions: [
+              ShadButton.outline(
+                onPressed: () => Navigator.of(dialog).pop('cancel'),
+                child: const Text('取消'),
+              ),
+              ShadButton.secondary(
+                onPressed: () => Navigator.of(dialog).pop('keep'),
+                child: const Text('保持虚拟显示器'),
+              ),
+              ShadButton.destructive(
+                onPressed: () => Navigator.of(dialog).pop('restore'),
+                child: const Text('恢复物理显示器'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (choice == 'keep') {
+          await ctrl.disconnectActiveSession(keepVirtualDisplay: true);
+        } else if (choice == 'restore') {
+          await ctrl.disconnectActiveSession(keepVirtualDisplay: false);
+        }
+        return;
+      }
       final confirmed = await showShadDialog<bool>(
         context: context,
         builder: (dialog) => StatefulBuilder(
@@ -616,6 +771,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     } finally {
       _confirmingMobileDisconnect = false;
       _localDialogOpen = false;
+      if (mounted) _syncPointerLockAndCursor();
     }
   }
 
@@ -627,6 +783,25 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     if (_listeningNativeSessionFocus) {
       FarlinkNativeBridge.setSessionWindowFocusListener(null);
+    }
+    if (_controller.mounted) {
+      _controller.setSessionClosePromptHandler(null);
+    }
+    FarlinkNativeBridge.setPointerLockHandlers();
+    if (_pointerLockRequested || _pointerLocked) {
+      _pointerLockRequested = false;
+      _pointerLocked = false;
+      unawaited(FarlinkNativeBridge.setPointerLock(false));
+    }
+    if (_nativeCursorActive) {
+      _nativeCursorActive = false;
+      unawaited(
+        FarlinkNativeBridge.setRemoteCursor(
+          active: false,
+          shape: 'default',
+          visible: true,
+        ),
+      );
     }
     WidgetsBinding.instance.removeObserver(this);
     _focusNode.removeListener(_onPrimaryFocusChanged);
@@ -812,8 +987,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       !s.watchOnly && !s.viewOnlyLocked && !s.displays.busy &&
                       (s.displays.canCreateVirtual || s.displays.ownedVirtualKey != null),
                   watchOnly: s.watchOnly,
-                  shellFileDrag: s.shellFileDragSupported && !s.gameMouseActive,
+                  shellFileDrag: s.shellFileDragSupported &&
+                      !s.gameMouseActive &&
+                      !s.cursor.hiddenByHost,
                   viewOnlyLocked: s.viewOnlyLocked,
+                  gameMouseActive: s.gameMouseActive,
+                  supportsRelativeMouse: s.supportsRelativeMouse,
+                  cursor: s.cursor,
                   privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
                   ),
@@ -829,6 +1009,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final session = state.session;
     _scheduleDisplayFollowSync();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncPointerLockAndCursor();
+    });
     final tokens = FarlinkTokens.of(context);
     ref.listen(
       farlinkControllerProvider.select((value) {
@@ -985,17 +1168,34 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     : barHeight,
                 shellDisplayRevision: session.shellDisplayRevision,
                 shellForSessionWindow: state.sessionViewId != null,
+                remoteCursor: session.cursor,
+                pointerLocked: _pointerLocked,
+                onDesktopHoverChanged: (inside) {
+                  if (_pointerInsideSurface == inside) return;
+                  _pointerInsideSurface = inside;
+                  _syncPointerLockAndCursor();
+                },
                 transformController: _transformCtrl,
                 onScaleChanged: _updateZoomScale,
                 onPointerEvent: (flag, nx, ny, wheel, isHover) {
                   if (!mounted || pointerEpoch != _pointerEpoch) return;
                   if ((flag == 1 || flag == 3 || flag == 5) &&
-                      _canFocusViewport && !_focusNode.hasPrimaryFocus) {
-                    _focusNode.requestFocus();
+                      _canFocusViewport) {
+                    if (!_focusNode.hasPrimaryFocus) {
+                      _focusNode.requestFocus();
+                    }
+                    if (_autoLockEscaped) {
+                      _autoLockEscaped = false;
+                      _syncPointerLockAndCursor();
+                    }
                   }
                   if (!isHover) {
                     _flushPendingModifiers();
                   }
+                  // While native pointer lock is active, relative deltas arrive
+                  // via onRelativeMouseDelta; suppress absolute move warps so
+                  // center-locked games never see conflicting absolute moves.
+                  if (_pointerLocked && flag == 0) return;
                   ctrl.sendMouse(
                     actionFlag: flag,
                     normX: nx,
@@ -1264,6 +1464,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       onToggleFullscreenBall: () => setState(
                         () => _hideFullscreenBall = !_hideFullscreenBall,
                       ),
+                      onRequestDisconnect: () => unawaited(_handleMobileBack(ctrl)),
                     ),
                   ),
         ],
@@ -1336,6 +1537,9 @@ class _VideoViewport extends StatelessWidget {
     required this.shellTopInset,
     required this.shellDisplayRevision,
     this.shellForSessionWindow = false,
+    this.remoteCursor = RemoteCursorState.initial,
+    this.pointerLocked = false,
+    this.onDesktopHoverChanged,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -1368,6 +1572,9 @@ class _VideoViewport extends StatelessWidget {
   final double shellTopInset;
   final (int?, int) shellDisplayRevision;
   final bool shellForSessionWindow;
+  final RemoteCursorState remoteCursor;
+  final bool pointerLocked;
+  final ValueChanged<bool>? onDesktopHoverChanged;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
   final _RemotePointerDispatch onPointerEvent;
@@ -1520,6 +1727,9 @@ class _VideoViewport extends StatelessWidget {
                     shellTopInset: shellTopInset,
                     shellDisplayRevision: shellDisplayRevision,
                     shellForSessionWindow: shellForSessionWindow,
+                    remoteCursor: remoteCursor,
+                    pointerLocked: pointerLocked,
+                    onHoverChanged: onDesktopHoverChanged,
                     mobileLayout: null,
                     send: onPointerEvent,
                   ),
@@ -2268,6 +2478,9 @@ class _RemotePointerSurface extends StatefulWidget {
     required this.shellTopInset,
     required this.shellDisplayRevision,
     this.shellForSessionWindow = false,
+    this.remoteCursor = RemoteCursorState.initial,
+    this.pointerLocked = false,
+    this.onHoverChanged,
   });
   final int textureId;
   final Size size;
@@ -2278,6 +2491,9 @@ class _RemotePointerSurface extends StatefulWidget {
   final double shellTopInset;
   final (int?, int) shellDisplayRevision;
   final bool shellForSessionWindow;
+  final RemoteCursorState remoteCursor;
+  final bool pointerLocked;
+  final ValueChanged<bool>? onHoverChanged;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -2370,6 +2586,38 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   void dispose() {
     _clearShell();
     super.dispose();
+  }
+
+  MouseCursor _resolveMouseCursor() {
+    if (widget.pointerLocked ||
+        widget.remoteCursor.embedded ||
+        !widget.remoteCursor.visible) {
+      return SystemMouseCursors.none;
+    }
+    if (widget.remoteCursor.hasCustomImage) {
+      // Let native setRemoteCursor own the custom host bitmap without Flutter
+      // overriding it with a system arrow on hover.
+      return MouseCursor.defer;
+    }
+    return switch (widget.remoteCursor.shape) {
+      'pointer' => SystemMouseCursors.click,
+      'text' => SystemMouseCursors.text,
+      'move' => SystemMouseCursors.move,
+      'grab' => SystemMouseCursors.grab,
+      'grabbing' => SystemMouseCursors.grabbing,
+      'ew_resize' => SystemMouseCursors.resizeLeftRight,
+      'ns_resize' => SystemMouseCursors.resizeUpDown,
+      'nesw_resize' => SystemMouseCursors.resizeUpRightDownLeft,
+      'nwse_resize' => SystemMouseCursors.resizeUpLeftDownRight,
+      'all_scroll' => SystemMouseCursors.allScroll,
+      'crosshair' => SystemMouseCursors.precise,
+      'wait' => SystemMouseCursors.wait,
+      'progress' => SystemMouseCursors.progress,
+      'not_allowed' => SystemMouseCursors.forbidden,
+      'help' => SystemMouseCursors.help,
+      'none' => SystemMouseCursors.none,
+      _ => SystemMouseCursors.basic,
+    };
   }
 
   @override
@@ -2510,9 +2758,16 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
     } else {
       _clearShell();
     }
-    return Listener(
-      behavior: HitTestBehavior.opaque,
-      onPointerHover: (event) => _send(0, event.localPosition),
+    return MouseRegion(
+      cursor: _resolveMouseCursor(),
+      onEnter: (_) => widget.onHoverChanged?.call(true),
+      onExit: (_) => widget.onHoverChanged?.call(false),
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerHover: (event) {
+          widget.onHoverChanged?.call(true);
+          _send(0, event.localPosition);
+        },
       onPointerDown: (event) {
         final location = _capturedLocation(event);
         if (location == null) return;
@@ -2627,9 +2882,10 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           _send(8, event.localPosition, event.localPanDelta.dx * trackpadGain);
         }
       },
-      child: Texture(
-        textureId: widget.textureId,
-        filterQuality: FilterQuality.medium,
+        child: Texture(
+          textureId: widget.textureId,
+          filterQuality: FilterQuality.medium,
+        ),
       ),
     );
   }

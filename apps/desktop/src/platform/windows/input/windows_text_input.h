@@ -48,7 +48,9 @@ inline bool BuildWindowsTextInputs(const std::string& text,
     const wchar_t character = characters[index];
     windows_keyboard::TextKey stroke;
     if (character == L'\r' || character == L'\n' || character == L'\t') {
-      stroke.key = resolve(character == L'\t' ? VK_TAB : VK_RETURN);
+      const int control = windows_keyboard::TextControlVk(
+          character, shift_held, shortcuts);
+      if (control) stroke.key = resolve(control);
       if (character == L'\r' && index + 1 < characters.size() &&
           characters[index + 1] == L'\n') ++index;
     } else if (!shortcuts && character >= L' ' && character <= L'~') {

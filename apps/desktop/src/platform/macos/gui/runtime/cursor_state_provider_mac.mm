@@ -13,6 +13,7 @@
 #include <cmath>
 #include <deque>
 #include <dlfcn.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -188,7 +189,8 @@ std::vector<KnownCursor> BuildKnownCursors() {
   return cursors;
 }
 
-RemoteCursorShape ShapeFromFingerprint(const CursorFingerprint& fingerprint) {
+std::optional<RemoteCursorShape> ShapeFromFingerprint(
+    const CursorFingerprint& fingerprint) {
   // Sampling begins from the UI tick, after AppKit has initialized its cursor
   // catalog. Cache those fingerprints because only the current cursor needs
   // to be decoded on subsequent frames.
@@ -196,7 +198,7 @@ RemoteCursorShape ShapeFromFingerprint(const CursorFingerprint& fingerprint) {
   for (const KnownCursor& known : known_cursors) {
     if (SameCursor(fingerprint, known.fingerprint)) return known.shape;
   }
-  return RemoteCursorShape::default_cursor;
+  return std::nullopt;
 }
 
 bool TryGetMacCursorSeed(int* seed_out) {
@@ -256,7 +258,7 @@ bool ExtractMacCursorImage(NSCursor* cursor, CachedEncodedCursor* out) {
   if (!cs) return false;
   CGContextRef ctx = CGBitmapContextCreate(
       rgba.data(), dst_w, dst_h, 8, dst_w * 4, cs,
-      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+      static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
   CGColorSpaceRelease(cs);
   if (!ctx) return false;
   CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
@@ -360,19 +362,22 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       if (!cursor && privacy_hidden) cursor = NSCursor.arrowCursor;
 #pragma clang diagnostic pop
 
-      state->visible = cg_visible && cursor != nil;
+      // A failed AppKit lookup is an unavailable sample, not pointer lock.
+      if (cg_visible && !cursor) return false;
+      state->visible = cg_visible;
       state->shape = RemoteCursorShape::none;
       bool has_encoded = false;
       uint64_t fp_key = 0;
       if (state->visible && cursor != nil) {
         CursorFingerprint fp{};
         if (FingerprintCursor(cursor, &fp)) {
-          state->shape = ShapeFromFingerprint(fp);
+          const auto standard = ShapeFromFingerprint(fp);
+          state->shape = standard.value_or(RemoteCursorShape::default_cursor);
           fp_key = fp.pixel_hash ^
               (static_cast<uint64_t>(std::lround(fp.hot_spot.x * 16.0)) << 16) ^
               (static_cast<uint64_t>(std::lround(fp.hot_spot.y * 16.0)) << 32);
-          auto it = impl_->encoded_cache.find(fp_key);
-          if (it == impl_->encoded_cache.end()) {
+          auto it = standard ? impl_->encoded_cache.end() : impl_->encoded_cache.find(fp_key);
+          if (!standard && it == impl_->encoded_cache.end()) {
             CachedEncodedCursor entry{};
             if (ExtractMacCursorImage(cursor, &entry)) {
               while (impl_->cache_order.size() >= Impl::kMaxCacheEntries) {
@@ -409,6 +414,10 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       }
     }
 
+    state->render_mode = state->visible ? CursorRenderMode::separate
+                                        : CursorRenderMode::hidden;
+    state->hidden_reason = state->visible ? CursorHiddenReason::unspecified
+                                          : CursorHiddenReason::system_hidden;
     ResetCursorPosition(state);
     CGEventRef event = CGEventCreate(nullptr);
     if (event) {
@@ -416,7 +425,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       NormalizeCursorPosition(location.x, location.y, displays,
                               preferred_display, state);
       if (state->position_valid && state->visible &&
-          state->shape == RemoteCursorShape::default_cursor &&
+          state->shape == RemoteCursorShape::default_cursor && !state->image_hash &&
           state->display_id >= 0 &&
           state->display_id < static_cast<int>(displays.size())) {
         const double display_height =

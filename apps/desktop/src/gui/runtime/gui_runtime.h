@@ -78,6 +78,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool IsTrustedServerCertManaged() const;
   std::string AccountErrorCode() const;
   bool AccountTlsError() const;
+  // An explicit keep request must be acknowledged before LeaveConnection.
+  int SetSuperScreenKeepOnDisconnect(const std::string& remote_id, bool keep);
 
  protected:
   using FileTransferState = gui_detail::FileTransferState;

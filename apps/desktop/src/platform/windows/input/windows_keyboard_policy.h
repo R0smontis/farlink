@@ -20,10 +20,14 @@ Key ResolveKey(int vk, uint32_t scan, bool extended, MapScan map_scan) {
   if (vk < 0 || vk > 254) return {};
   if (scan == 0 && vk != 0 &&
       !LookupWindowsKeyMetadataFromVk(vk, &scan, &extended)) {
-    const auto mapped = map_scan(vk);
-    scan = mapped & 0xff;
-    extended = (mapped & 0xff00) == 0xe000;
+    scan = map_scan(vk);
   }
+  // The wire can carry MAPVK_VK_TO_VSC_EX's packed E0 prefix or a
+  // separate flag. A keypad Enter may have only the flag and a VK.
+  extended = extended || (scan & 0xff00) == 0xe000;
+  // E1 cannot be represented by KEYEVENTF_EXTENDEDKEY. Never turn a
+  // scan-only Pause sequence into a bare Ctrl press by truncating it.
+  if (!vk && (scan & 0xff00) == 0xe100) return {};
   return {static_cast<uint16_t>(vk), static_cast<uint16_t>(scan & 0xff),
           extended};
 }
@@ -32,6 +36,15 @@ struct TextKey {
   Key key;
   bool press_shift = false;
 };
+
+// A text commit must not turn into Alt+Tab, Shift+Tab or Ctrl+Enter.
+// Zero selects the same literal Unicode path as other conflicting chords.
+constexpr int TextControlVk(wchar_t character, bool shift_held, bool shortcuts) {
+  if (shift_held || shortcuts) return 0;
+  if (character == L'\t') return 0x09;  // VK_TAB
+  if (character == L'\r' || character == L'\n') return 0x0d;  // VK_RETURN
+  return 0;
+}
 
 // VkKeyScanExW returns VK in the low byte and modifier requirements above it.
 // Committed text must never become a Ctrl/Alt shortcut, a dead key or a

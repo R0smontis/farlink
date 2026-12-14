@@ -16,6 +16,7 @@
 #include <remote_action.h>
 
 #include "display_topology_win.h"
+#include "mttvdd_display.h"
 #include "virtual_display_provisioner.h"
 
 namespace crossdesk {
@@ -53,6 +54,10 @@ class SuperScreenManager {
   bool Recover(std::string* error = nullptr);
   bool Supported() const;
   void Request(std::string remote_id, const SuperScreenCommand& command);
+  bool SetKeepOnDisconnect(const std::string& remote_id, bool keep);
+  void OnOwnerDisconnected(const std::string& remote_id);
+  bool NeedsOwner() const;
+  bool Adopt(const std::string& remote_id);
   void Update(const std::function<bool(const std::string&)>& owner_active,
               const CaptureHooks& capture);
   void Shutdown(const CaptureHooks& capture);
@@ -91,8 +96,7 @@ class SuperScreenManager {
   void FinishRollback();
   void Complete(const PendingRequest& request, bool accepted,
                 std::string error = {});
-  bool RestoreAndRelease(const std::string& owner, bool restoring_capture,
-                         std::string* error);
+  bool RestoreAndRelease(bool restoring_capture, std::string* error);
   bool ReleaseOwnedVirtualDisplay(const super_screen_policy::RecoveryRecord& record,
                                   std::string* error);
   bool AddSudoVdaDisplay(const super_screen_policy::Mode& requested,
@@ -110,7 +114,7 @@ class SuperScreenManager {
   mutable std::mutex mutex_;
   std::filesystem::path recovery_path_;
   Phase phase_ = Phase::idle;
-  std::string owner_id_;
+  super_screen_policy::Owner owner_;
   std::deque<PendingRequest> requests_;
   std::deque<Completion> completions_;
   std::thread worker_;
@@ -138,6 +142,7 @@ class SuperScreenManager {
   HANDLE sudo_vda_handle_ = INVALID_HANDLE_VALUE;
   uint64_t sudo_vda_next_ping_ = 0;
   uint64_t sudo_vda_ping_interval_ms_ = 0;
+  MttVddDisplay mttvdd_;
   VirtualDisplayProvisioner usbmmidd_;
 };
 

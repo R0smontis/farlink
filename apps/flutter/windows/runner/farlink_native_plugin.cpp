@@ -1,5 +1,6 @@
 #include "farlink_native_plugin.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/flutter_engine.h>
 #include <flutter/plugin_registrar.h>
@@ -7,6 +8,9 @@
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
 #include <windows.h>
+#include <wincodec.h>
+#include <wincrypt.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -19,10 +23,15 @@
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "farlink_core.h"
 #include "farlink_native_pixel_frame.h"
 #include "resource.h"
+
+#pragma comment(lib, "Comctl32.lib")
+#pragma comment(lib, "Crypt32.lib")
+#pragma comment(lib, "Windowscodecs.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -316,8 +325,375 @@ void ApplyWindowOpacityAndTopmost(HWND hwnd, bool enabled, double opacity,
   }
 }
 
+HCURSOR SystemCursor(const std::string& shape) {
+  if (shape == "none") return nullptr;
+  LPCWSTR id = IDC_ARROW;
+  if (shape == "pointer" || shape == "grab" || shape == "alias" || shape == "copy") {
+    id = IDC_HAND;
+  } else if (shape == "text") {
+    id = IDC_IBEAM;
+  } else if (shape == "move" || shape == "all_scroll" || shape == "grabbing") {
+    id = IDC_SIZEALL;
+  } else if (shape == "ew_resize" || shape == "col_resize" ||
+             shape == "e_resize" || shape == "w_resize") {
+    id = IDC_SIZEWE;
+  } else if (shape == "ns_resize" || shape == "row_resize" ||
+             shape == "n_resize" || shape == "s_resize") {
+    id = IDC_SIZENS;
+  } else if (shape == "nesw_resize" || shape == "ne_resize" || shape == "sw_resize") {
+    id = IDC_SIZENESW;
+  } else if (shape == "nwse_resize" || shape == "nw_resize" || shape == "se_resize") {
+    id = IDC_SIZENWSE;
+  } else if (shape == "crosshair") {
+    id = IDC_CROSS;
+  } else if (shape == "wait") {
+    id = IDC_WAIT;
+  } else if (shape == "progress") {
+    id = IDC_APPSTARTING;
+  } else if (shape == "not_allowed" || shape == "no_drop") {
+    id = IDC_NO;
+  } else if (shape == "help") {
+    id = IDC_HELP;
+  }
+  return LoadCursorW(nullptr, id);
+}
+
+HCURSOR BitmapCursor(const flutter::EncodableMap& args,
+                     const std::string& encoded, UINT dpi) {
+  using Microsoft::WRL::ComPtr;
+  if (encoded.empty() || encoded.size() > 128 * 1024 || encoded.size() % 4) {
+    return nullptr;
+  }
+  DWORD size = static_cast<DWORD>(encoded.size() / 4 * 3);
+  std::vector<BYTE> bytes(size);
+  if (!CryptStringToBinaryA(encoded.data(), static_cast<DWORD>(encoded.size()),
+                            CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,
+                            bytes.data(), &size, nullptr, nullptr)) {
+    return nullptr;
+  }
+  int64_t width = 0, height = 0, hot_x = 0, hot_y = 0;
+  double image_scale = 1.0;
+  ReadInt64(args, "imageWidth", &width);
+  ReadInt64(args, "imageHeight", &height);
+  ReadInt64(args, "hotspotX", &hot_x);
+  ReadInt64(args, "hotspotY", &hot_y);
+  ReadDouble(args, "imageScale", &image_scale);
+  if (!std::isfinite(image_scale) || image_scale < 0.25 || image_scale > 8.0) {
+    return nullptr;
+  }
+
+  ComPtr<IWICImagingFactory> factory;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+    return nullptr;
+  }
+  ComPtr<IWICBitmapSource> source;
+  if (width > 0 && width <= 128 && height > 0 && height <= 128 &&
+      size == static_cast<DWORD>(width * height * 4)) {
+    // Core snapshots contain straight RGBA8, already expanded from the wire RLE.
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromMemory(
+            static_cast<UINT>(width), static_cast<UINT>(height),
+            GUID_WICPixelFormat32bppRGBA, static_cast<UINT>(width * 4), size,
+            bytes.data(), &bitmap))) {
+      return nullptr;
+    }
+    source = std::move(bitmap);
+  } else {
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT w = 0, h = 0;
+    if (FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(bytes.data(), size)) ||
+        FAILED(factory->CreateDecoder(GUID_ContainerFormatPng, nullptr, &decoder)) ||
+        FAILED(decoder->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) ||
+        !w || !h || w > 128 || h > 128) {
+      return nullptr;
+    }
+    width = w;
+    height = h;
+    source = std::move(frame);
+  }
+  ComPtr<IWICBitmapSource> bgra;
+  if (FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, source.Get(), &bgra))) {
+    return nullptr;
+  }
+  const double scale = static_cast<double>(dpi) / (96.0 * image_scale);
+  const LONG w = std::clamp(std::lround(static_cast<double>(width) * scale), 1L, 512L);
+  const LONG h = std::clamp(std::lround(static_cast<double>(height) * scale), 1L, 512L);
+  if (w != width || h != height) {
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(bgra.Get(), w, h, WICBitmapInterpolationModeFant))) {
+      return nullptr;
+    }
+    bgra = std::move(scaler);
+  }
+
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = w;
+  info.bmiHeader.biHeight = -h;  // top-down
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* pixels = nullptr;
+  ICONINFO icon{};  // fIcon == FALSE creates a cursor with a hotspot.
+  icon.hbmColor = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  if (!icon.hbmColor) return nullptr;
+  HCURSOR cursor = nullptr;
+  if (SUCCEEDED(bgra->CopyPixels(nullptr, w * 4, w * h * 4, static_cast<BYTE*>(pixels)))) {
+    const auto hotspot = [](int64_t point, int64_t extent, LONG scaled) {
+      point = std::clamp<int64_t>(point, 0, extent - 1);
+      return static_cast<DWORD>(std::min<int64_t>(scaled - 1, (point * scaled + extent / 2) / extent));
+    };
+    icon.xHotspot = hotspot(hot_x, width, w);
+    icon.yHotspot = hotspot(hot_y, height, h);
+    // A fully transparent cursor has no nonzero alpha. Give the legacy AND
+    // mask all ones so Windows still treats those pixels as transparent.
+    const std::vector<BYTE> mask(static_cast<size_t>((w + 15) / 16 * 2 * h), 0xff);
+    icon.hbmMask = CreateBitmap(w, h, 1, 1, mask.data());
+    if (icon.hbmMask) {
+      cursor = CreateIconIndirect(&icon);
+      DeleteObject(icon.hbmMask);
+    }
+  }
+  DeleteObject(icon.hbmColor);
+  return cursor;
+}
+
 constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
 }  // namespace
+
+class FarlinkNativePlugin::PointerState final {
+ public:
+  explicit PointerState(flutter::MethodChannel<flutter::EncodableValue>* channel)
+      : channel_(channel) {}
+
+  ~PointerState() { Reset(); }
+
+  void Reset() {
+    ClearRemoteCursor();
+    Unlock();
+    const UINT_PTR id = reinterpret_cast<UINT_PTR>(this);
+    if (view_ && view_ != root_) RemoveWindowSubclass(view_, WindowProc, id);
+    if (root_) RemoveWindowSubclass(root_, WindowProc, id);
+    root_ = nullptr;
+    view_ = nullptr;
+  }
+
+  bool SetLock(bool enabled, HWND hwnd, HWND view) {
+    if (!enabled) {
+      Unlock();
+      ApplyCursor();
+      return true;
+    }
+    if (!hwnd || GetForegroundWindow() != hwnd || !Attach(hwnd, view)) return false;
+    if (pointer_locked_) return true;
+    RAWINPUTDEVICE device{0x01, 0x02, 0, hwnd};
+    if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return false;
+    raw_input_registered_ = true;
+    locked_hwnd_ = hwnd;
+    if (!CenterPointer()) {
+      Unlock();
+      return false;
+    }
+    do {
+      ++cursor_hidden_for_lock_;
+    } while (ShowCursor(FALSE) >= 0);
+    SetCursor(nullptr);
+    pointer_locked_ = true;
+    NotifyLock();
+    return true;
+  }
+
+  void SetRemoteCursor(const flutter::EncodableMap& args, HWND hwnd, HWND view) {
+    bool active = false, visible = true;
+    ReadBool(args, "active", &active);
+    if (!active || !Attach(hwnd, view)) {
+      ClearRemoteCursor();
+      return;
+    }
+    ReadBool(args, "visible", &visible);
+    remote_active_ = true;
+    remote_cursor_ = nullptr;
+    if (visible) {
+      const auto* image = FindValue(args, "imageBase64");
+      const auto* encoded = image ? std::get_if<std::string>(image) : nullptr;
+      if (encoded && !encoded->empty()) {
+        int64_t sequence = 0;
+        ReadInt64(args, "imageSeq", &sequence);
+        const UINT dpi = SafeDpiForWindow(hwnd);
+        if (!custom_cursor_ || !sequence || sequence != image_sequence_ || dpi != image_dpi_) {
+          ReleaseBitmap();
+          custom_cursor_ = BitmapCursor(args, *encoded, dpi);
+          image_sequence_ = sequence;
+          image_dpi_ = dpi;
+        }
+        remote_cursor_ = custom_cursor_;
+      }
+      if (!remote_cursor_) {
+        std::string shape;
+        ReadString(args, "shape", &shape);
+        remote_cursor_ = SystemCursor(shape);
+      }
+    }
+    ApplyCursor();
+  }
+
+ private:
+  bool Attach(HWND hwnd, HWND view) {
+    if (!hwnd || !view) return false;
+    if (root_ == hwnd && view_ == view) return true;
+    Reset();
+    // Flutter consumes WM_SETCURSOR on its own child HWND. The parent receives
+    // WM_INPUT and activation changes, so both must be hooked for either view.
+    const UINT_PTR id = reinterpret_cast<UINT_PTR>(this);
+    if (!SetWindowSubclass(hwnd, WindowProc, id, 0)) return false;
+    if (view != hwnd && !SetWindowSubclass(view, WindowProc, id, 0)) {
+      RemoveWindowSubclass(hwnd, WindowProc, id);
+      return false;
+    }
+    root_ = hwnd;
+    view_ = view;
+    return true;
+  }
+
+  bool CenterPointer() {
+    RECT client{};
+    if (!GetClientRect(locked_hwnd_, &client) || IsRectEmpty(&client)) return false;
+    center_ = {(client.left + client.right) / 2, (client.top + client.bottom) / 2};
+    if (!ClientToScreen(locked_hwnd_, &center_)) return false;
+    RECT clip{center_.x, center_.y, center_.x + 1, center_.y + 1};
+    return ClipCursor(&clip) && SetCursorPos(center_.x, center_.y);
+  }
+
+  void Unlock() {
+    if (locked_hwnd_) {
+      ClipCursor(nullptr);
+      locked_hwnd_ = nullptr;
+    }
+    if (raw_input_registered_) {
+      RAWINPUTDEVICE remove{0x01, 0x02, RIDEV_REMOVE, nullptr};
+      RegisterRawInputDevices(&remove, 1, sizeof(remove));
+      raw_input_registered_ = false;
+    }
+    while (cursor_hidden_for_lock_ > 0) {
+      ShowCursor(TRUE);
+      --cursor_hidden_for_lock_;
+    }
+    if (pointer_locked_) {
+      pointer_locked_ = false;
+      SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+      NotifyLock();
+    }
+  }
+
+  void NotifyLock() {
+    flutter::EncodableMap args;
+    args.emplace(flutter::EncodableValue("locked"), flutter::EncodableValue(pointer_locked_));
+    channel_->InvokeMethod("onPointerLockChanged",
+                           std::make_unique<flutter::EncodableValue>(std::move(args)));
+  }
+
+  void OnRawInput(HRAWINPUT handle) {
+    RAWINPUT input{};
+    UINT size = sizeof(input);
+    if (GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) ==
+            static_cast<UINT>(-1) || input.header.dwType != RIM_TYPEMOUSE) {
+      return;
+    }
+    const auto& mouse = input.data.mouse;
+    if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) || (!mouse.lLastX && !mouse.lLastY)) return;
+    POINT pos{};
+    if (GetCursorPos(&pos) && (pos.x != center_.x || pos.y != center_.y)) {
+      SetCursorPos(center_.x, center_.y);
+    }
+    flutter::EncodableMap args;
+    args.emplace(flutter::EncodableValue("dx"), flutter::EncodableValue(static_cast<double>(mouse.lLastX)));
+    args.emplace(flutter::EncodableValue("dy"), flutter::EncodableValue(static_cast<double>(mouse.lLastY)));
+    channel_->InvokeMethod("onRelativeMouseDelta",
+                           std::make_unique<flutter::EncodableValue>(std::move(args)));
+  }
+
+  void ApplyCursor() const {
+    if (!remote_active_ || pointer_locked_ || GetForegroundWindow() != root_) return;
+    POINT pos{};
+    if (GetCursorPos(&pos) && WindowFromPoint(pos) == view_) SetCursor(remote_cursor_);
+  }
+
+  void ReleaseBitmap() {
+    if (!custom_cursor_) return;
+    if (GetCursor() == custom_cursor_) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    DestroyIcon(custom_cursor_);
+    custom_cursor_ = nullptr;
+  }
+
+  void ClearRemoteCursor() {
+    if (remote_active_ && !pointer_locked_ && GetCursor() == remote_cursor_) {
+      SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
+    remote_active_ = false;
+    remote_cursor_ = nullptr;
+    ReleaseBitmap();
+  }
+
+  static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam,
+                                      LPARAM lparam, UINT_PTR id, DWORD_PTR) {
+    auto* self = reinterpret_cast<PointerState*>(id);
+    switch (message) {
+      case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT && (self->pointer_locked_ ||
+            (self->remote_active_ && GetForegroundWindow() == self->root_))) {
+          SetCursor(self->pointer_locked_ ? nullptr : self->remote_cursor_);
+          return TRUE;
+        }
+        break;
+      case WM_INPUT:
+        if (self->pointer_locked_ && hwnd == self->locked_hwnd_) {
+          self->OnRawInput(reinterpret_cast<HRAWINPUT>(lparam));
+        }
+        break;  // Foreground raw input still needs DefWindowProc cleanup.
+      case WM_SIZE:
+      case WM_MOVE:
+        if (self->pointer_locked_ && hwnd == self->locked_hwnd_ &&
+            ((message == WM_SIZE && wparam == SIZE_MINIMIZED) || !self->CenterPointer())) {
+          self->Unlock();
+        }
+        break;
+      case WM_ACTIVATE:
+        if (LOWORD(wparam) != WA_INACTIVE) break;
+        [[fallthrough]];
+      case WM_KILLFOCUS:
+      case WM_CLOSE:
+        self->Unlock();
+        if (self->remote_active_ && GetCursor() == self->remote_cursor_) {
+          SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        }
+        break;
+      case WM_DESTROY:
+        self->Reset();
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wparam, lparam);
+  }
+
+  flutter::MethodChannel<flutter::EncodableValue>* channel_;
+  HWND root_ = nullptr;
+  HWND view_ = nullptr;
+  HWND locked_hwnd_ = nullptr;
+  POINT center_{};
+  bool pointer_locked_ = false;
+  int cursor_hidden_for_lock_ = 0;
+  bool raw_input_registered_ = false;
+  bool remote_active_ = false;
+  HCURSOR remote_cursor_ = nullptr;
+  HCURSOR custom_cursor_ = nullptr;
+  int64_t image_sequence_ = 0;
+  UINT image_dpi_ = 0;
+};
 
 class FarlinkNativePlugin::SessionWindow final {
  public:
@@ -845,6 +1221,7 @@ FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       engine->messenger(), kNativeChannel,
       &flutter::StandardMethodCodec::GetInstance());
+  pointer_ = std::make_unique<PointerState>(channel_.get());
   channel_->SetMethodCallHandler(
       [this](const auto& call, auto result) {
         HandleMethodCall(call, std::move(result));
@@ -876,6 +1253,7 @@ HWND FarlinkNativePlugin::ActiveTargetWindow() const {
 std::optional<int64_t> FarlinkNativePlugin::OpenSessionWindow(
     int64_t engine_id, const std::string& title, double width, double height) {
   if (!session_window_) {
+    pointer_->Reset();
     session_window_ = std::make_unique<SessionWindow>(channel_.get());
   }
   if (!session_window_->Open(engine_id, MainRootWindow(), title, width, height)) {
@@ -886,6 +1264,7 @@ std::optional<int64_t> FarlinkNativePlugin::OpenSessionWindow(
 }
 
 void FarlinkNativePlugin::CloseSessionWindow() {
+  if (pointer_) pointer_->Reset();
   if (session_window_) {
     session_window_->Close();
     session_window_.reset();
@@ -1050,10 +1429,31 @@ void FarlinkNativePlugin::HandleMethodCall(
       result->Success();
       return;
     }
-    result->Success(flutter::EncodableValue(flutter::EncodableMap{
+    flutter::EncodableMap metrics{
         {flutter::EncodableValue("width"), flutter::EncodableValue(static_cast<int>(mode.dmPelsWidth))},
         {flutter::EncodableValue("height"), flutter::EncodableValue(static_cast<int>(mode.dmPelsHeight))},
-    }));
+    };
+    // Frequencies 0 and 1 both mean the monitor's default rate.
+    if (mode.dmDisplayFrequency > 1) {
+      metrics.emplace(flutter::EncodableValue("refreshHz"),
+                      flutter::EncodableValue(static_cast<int>(mode.dmDisplayFrequency)));
+    }
+    result->Success(flutter::EncodableValue(std::move(metrics)));
+    return;
+  }
+  if (call.method_name() == "setPointerLock" || call.method_name() == "setRemoteCursor") {
+    const HWND root = ActiveTargetWindow();
+    const HWND view = session_window_ && session_window_->child_hwnd()
+                          ? session_window_->child_hwnd()
+                          : static_cast<HWND>(view_);
+    if (call.method_name() == "setPointerLock") {
+      bool enabled = false;
+      if (map) ReadBool(*map, "enabled", &enabled);
+      result->Success(flutter::EncodableValue(pointer_->SetLock(enabled, root, view)));
+    } else {
+      if (map) pointer_->SetRemoteCursor(*map, root, view);
+      result->Success();
+    }
     return;
   }
   if (call.method_name() == "shellDragView") {

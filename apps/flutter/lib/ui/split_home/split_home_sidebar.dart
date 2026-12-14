@@ -11,6 +11,7 @@ import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../session/floating_ball.dart';
+import '../widgets/device_platform_icon.dart';
 import 'home_devices_provider.dart';
 import 'incoming_sessions_button.dart';
 
@@ -133,20 +134,7 @@ class SplitHomeSidebar extends ConsumerWidget {
                     alignment: Alignment.centerLeft,
                     child: Row(
                       children: [
-                        Container(
-                          width: 26,
-                          height: 26,
-                          decoration: BoxDecoration(
-                            color: tokens.brandBlue,
-                            borderRadius: BorderRadius.circular(7),
-                          ),
-                          child: Center(
-                            child: FarlinkLogoMark(
-                              size: 16,
-                              color: tokens.onBrand,
-                            ),
-                          ),
-                        ),
+                        const FarlinkAppIconBadge(size: 26, borderRadius: 7),
                         const SizedBox(width: 9),
                         Text(
                           'Farlink',
@@ -590,13 +578,6 @@ class PlatformRoundedTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final iconData = switch (platform) {
-      'macos' => LucideIcons.laptop,
-      'windows' => LucideIcons.layoutGrid,
-      'linux' => LucideIcons.terminal,
-      'android' || 'ios' => LucideIcons.smartphone,
-      _ => LucideIcons.monitor,
-    };
     return Container(
       width: size,
       height: size,
@@ -604,10 +585,12 @@ class PlatformRoundedTile extends StatelessWidget {
         color: active ? tokens.tileBlue : tokens.tileGray,
         borderRadius: BorderRadius.circular(size * 0.22),
       ),
-      child: Icon(
-        iconData,
-        size: size * 0.56,
-        color: const Color(0xFFFFFFFF),
+      child: Center(
+        child: DevicePlatformIcon(
+          platform: platform,
+          size: size * 0.56,
+          color: const Color(0xFFFFFFFF),
+        ),
       ),
     );
   }
