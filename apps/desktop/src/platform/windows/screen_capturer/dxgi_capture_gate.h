@@ -14,21 +14,29 @@ class CaptureStartupGate {
   bool CanDeliver(bool wait_for_start) const {
     auto state = state_.load(std::memory_order_acquire);
     if (state == State::Pending && wait_for_start) {
-      state_.wait(State::Pending, std::memory_order_acquire);
+      std::unique_lock<std::mutex> lock(mutex_);
+      ready_.wait(lock, [this] {
+        return state_.load(std::memory_order_acquire) != State::Pending;
+      });
       state = state_.load(std::memory_order_acquire);
     }
     return state == State::Committed;
   }
 
   void Complete(bool started) {
-    state_.store(started ? State::Committed : State::Failed,
-                 std::memory_order_release);
-    state_.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state_.store(started ? State::Committed : State::Failed,
+                   std::memory_order_release);
+    }
+    ready_.notify_all();
   }
 
  private:
   enum class State { Pending, Committed, Failed };
   std::atomic<State> state_{State::Pending};
+  mutable std::mutex mutex_;
+  mutable std::condition_variable ready_;
 };
 
 // One capture thread shares the duplication and immediate D3D context with
