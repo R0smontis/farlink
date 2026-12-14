@@ -9,12 +9,26 @@
 #define CROSSDESK_PORTABLE 0
 #endif
 
+#if defined(_WIN32) && CROSSDESK_PORTABLE
+#include "platform/windows/service/installation_directory.h"
+#endif
+
 namespace {
 
 #if CROSSDESK_PORTABLE
 std::filesystem::path GetPortableRootPath() {
   std::filesystem::path executable_dir =
       crossdesk::platform::GetExecutableDirectory();
+#if defined(_WIN32)
+  // The installed binary shares the portable build. Keep the existing user's
+  // data and logs where earlier per-user installs wrote them without granting
+  // write access to Program Files (Flutter loads executable code from data).
+  if (crossdesk::platform::SameWindowsPath(
+          executable_dir, crossdesk::platform::InstalledFarlinkDirectory())) {
+    const auto local = crossdesk::platform::FarlinkKnownFolder(FOLDERID_LocalAppData);
+    if (!local.empty()) return local / L"Programs" / crossdesk::platform::kMachineAppNameWide;
+  }
+#endif
   if (!executable_dir.empty()) return executable_dir;
 
   std::error_code error;

@@ -74,7 +74,8 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
                                        const std::string& command,
                                        DWORD timeout_ms,
                                        std::vector<uint8_t>* response,
-                                       std::string* error, DWORD* error_code) {
+                                       std::string* error, DWORD* error_code,
+                                       DWORD expected_server_pid = 0) {
   using namespace pipe_deadline_detail;
   response->clear();
   error->clear();
@@ -89,7 +90,8 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
     if (WaitNamedPipeW(name.c_str(), remaining)) {
       pipe.value =
           CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
+                                         SECURITY_IDENTIFICATION, nullptr);
       if (pipe.value != INVALID_HANDLE_VALUE) break;
     }
     *error_code = GetLastError();
@@ -108,6 +110,14 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
   if (pipe.value == INVALID_HANDLE_VALUE) {
     *error = "pipe_unavailable";
     if (*error_code == ERROR_SUCCESS) *error_code = ERROR_SEM_TIMEOUT;
+    return false;
+  }
+  // Authenticate the server on this connected handle, before sending input.
+  ULONG server = 0;
+  if (expected_server_pid &&
+      (!GetNamedPipeServerProcessId(pipe.value, &server) || server != expected_server_pid)) {
+    *error = "pipe_server_mismatch";
+    *error_code = ERROR_ACCESS_DENIED;
     return false;
   }
   DWORD mode = PIPE_READMODE_MESSAGE;

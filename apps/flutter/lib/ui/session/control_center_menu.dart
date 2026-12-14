@@ -818,6 +818,56 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           if (!mobile) ...[
             divider(),
+            Builder(
+              builder: (itemCtx) {
+                final ss = session.superScreen;
+                final canToggleSuperScreen =
+                    interactive &&
+                    coreLoaded &&
+                    !ss.pending &&
+                    (ss.supported || ss.enabled);
+                final view = View.of(itemCtx);
+                final displaySize = view.display.size;
+                final physW = displaySize.width > 0
+                    ? displaySize.width.round()
+                    : view.physicalSize.width.round();
+                final physH = displaySize.height > 0
+                    ? displaySize.height.round()
+                    : view.physicalSize.height.round();
+                final targetFps = session.targetFps > 0 ? session.targetFps : 60;
+                final superSubtitle = ss.error.isNotEmpty
+                    ? sessionSuperScreenError(ss.error)
+                    : ss.pending
+                    ? '正在切换虚拟显示器并调整显示拓扑…'
+                    : ss.enabled
+                    ? '已禁用物理屏，当前虚拟屏 ${ss.width > 0 ? ss.width : physW}×${ss.height > 0 ? ss.height : physH} @ ${ss.fps > 0 ? ss.fps : targetFps}Hz${ss.driver.isNotEmpty ? '（${ss.driver}）' : ''}，关闭或断开后自动恢复'
+                    : ss.supported
+                    ? '禁用物理显示器并启用虚拟屏，默认匹配本机物理分辨率（$physW×$physH @ ${targetFps}Hz）'
+                    : '当前被控端暂不支持超级屏';
+                return row(
+                  ss.enabled ? '关闭超级屏' : '超级屏',
+                  canToggleSuperScreen
+                      ? () => ctrl.setSuperScreen(
+                          enabled: !ss.enabled,
+                          width: physW,
+                          height: physH,
+                          fps: targetFps,
+                        )
+                      : null,
+                  icon: LucideIcons.sparkles,
+                  checked: ss.enabled,
+                  inlineTag: ss.pending
+                      ? '切换中'
+                      : ss.enabled && ss.width > 0 && ss.height > 0
+                      ? '${ss.width}×${ss.height}@${ss.fps > 0 ? ss.fps : targetFps}'
+                      : ss.supported
+                      ? '虚拟屏'
+                      : '暂不支持',
+                  subtitle: superSubtitle,
+                  onHover: sideBySide ? _dismissSubGroup : null,
+                );
+              },
+            ),
             row(
               ownsVirtual ? '销毁会话虚拟屏幕' : '创建虚拟屏幕',
               canChangeDisplay && (ownsVirtual || displays.canCreateVirtual)
@@ -834,45 +884,31 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         ],
         _Group.quality => [
-          if (state.snapshot.local.preferences.bitrateTiers == null)
+          for (final (index, label, tag, capMbps, desc) in const [
+            (0, '原画', '30M', 60, '原始分辨率 · 码率上限 60Mbps'),
+            (1, '超清', '14M', 30, '2K 分辨率 · 码率上限 30Mbps'),
+            (2, '高清', '8M', 16, '1080P 分辨率 · 码率上限 16Mbps'),
+            (3, '标清', '4M', 6, '720P 分辨率 · 码率上限 6Mbps'),
+            (4, '省流', '2M', 3, '480P 分辨率 · 码率上限 3Mbps'),
+          ])
             row(
-              '自动（高清）',
+              label,
               () => ctrl.setSessionQuality(
-                qualityPreset: 2,
-                bitrateCapBps: 0,
+                qualityPreset: index,
+                bitrateCapBps: capMbps * 1000000,
                 customBitrate: false,
               ),
-              checked: session.qualityPreset == 2 && session.bitrateCapBps == 0,
+              inlineTag: tag,
+              subtitle: mobile ? null : desc,
+              checked:
+                  !session.customBitrateEnabled &&
+                  session.qualityPreset == index,
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
-          for (final (index, label) in const [
-            (0, '原画'),
-            (1, '超清'),
-            (2, '高清'),
-            (3, '标清'),
-            (4, '省流'),
-          ])
-            if (!mobile || index >= 2)
-              row(
-                label,
-                () => ctrl.setSessionQuality(qualityPreset: index),
-                checked: session.qualityPreset == index,
-                onHover: sideBySide ? _dismissSubGroup : null,
-              ),
           if (!mobile) ...[
             divider(),
-            section('码率上限'),
-            for (final tier in state.bitrateTiers)
-              row(
-                tier.name,
-                () => ctrl.setSessionBitrate(tier.mbps),
-                inlineTag: tier.mbps > 0 ? '${tier.mbps}M' : null,
-                checked: !session.customBitrateEnabled &&
-                    session.bitrateCapBps == tier.mbps * 1000000,
-                onHover: sideBySide ? _dismissSubGroup : null,
-              ),
             subGroupRow(
-              '自定义',
+              '自定义码率',
               _SubGroup.customBitrate,
               checked:
                   session.customBitrateEnabled && session.bitrateCapBps > 0
@@ -883,22 +919,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   ? '${(session.bitrateCapBps / 1000000).round()}M'
                   : null,
             ),
-            if (state.snapshot.local.preferences.bitrateTiers != null)
-              row(
-                '编辑档位码率',
-                () async {
-                  widget.onClose();
-                  await showShadDialog<void>(
-                    context: navigatorContext,
-                    builder: (_) => _QualityTierBitratesDialog(
-                      initial: state.bitrateTiers,
-                      onSave: ctrl.setBitrateTiers,
-                    ),
-                  );
-                },
-                icon: LucideIcons.pencil,
-                onHover: sideBySide ? _dismissSubGroup : null,
-              ),
           ],
           divider(),
           for (final fps
@@ -1205,6 +1225,17 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 : ctrl.togglePersistStatsOverlay,
             checked: state.persistStatsOverlay,
           ),
+          row(
+            '网络状态显示字段名',
+            () => ctrl.setStatsOverlayShowLabels(!state.statsOverlayShowLabels),
+            checked: state.statsOverlayShowLabels,
+          ),
+          if (state.skipCloseSessionConfirm)
+            row(
+              '断开会话时二次确认',
+              () => ctrl.setSkipCloseSessionConfirm(false),
+              checked: false,
+            ),
           if (!mobile)
             row(
               '全屏状态隐藏悬浮球',

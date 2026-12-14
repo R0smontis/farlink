@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,6 +25,9 @@
 #include "device_controller.h"
 #include "display_info.h"
 #include "platform/shell_file_drag.h"
+#ifdef _WIN32
+#include "platform/windows/virtual_display/super_screen_manager.h"
+#endif
 #include "features/input/captured_keyboard_queue.h"
 #include "features/input/captured_mouse_queue.h"
 #include "features/input/remote_mouse_buttons.h"
@@ -89,6 +93,14 @@ public:
     return remote_mouse_buttons_.Apply(remote_id, flag, std::move(send));
   }
 #ifdef _WIN32
+  void SetSuperScreenRecoveryPath(const std::filesystem::path& path);
+  bool SuperScreenSupported() const;
+  void RequestSuperScreen(std::string remote_id,
+                          const SuperScreenCommand& command);
+  void UpdateSuperScreen(
+      const std::function<bool(const std::string&)>& owner_active);
+  std::vector<SuperScreenManager::Completion> TakeSuperScreenCompletions();
+  void ShutdownSuperScreen();
   bool OwnsNativeCursor() const;
   void SetNativeCursorPolicy(bool default_enabled, bool current_enabled);
   std::string SendServiceMouseCommand(int x, int y, int wheel, int flag,
@@ -229,6 +241,11 @@ private:
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};
 #endif
 #ifdef _WIN32
+  SuperScreenManager super_screen_manager_;
+  bool RouteSuperScreenCapture(const std::wstring& device,
+                               super_screen_policy::Mode mode);
+  bool RoutePhysicalScreenCapture();
+  SuperScreenManager::CaptureHooks SuperScreenCaptureHooks();
   std::mutex service_mouse_mutex_;
   WindowsPixelWheelAccumulator service_wheel_accumulator_;
   unsigned service_mouse_buttons_ = 0;

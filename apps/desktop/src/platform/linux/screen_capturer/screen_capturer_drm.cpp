@@ -402,6 +402,16 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
     return false;
   }
 
+  if (true_color_.load()) {
+    const auto* frame = planar_frames_.Convert(mapped_ptr, static_cast<int>(pitch),
+                                                capture_width, capture_height);
+    UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
+    if (frame && emit_callback && callback_)
+      callback_(nullptr, static_cast<int>(minirtc::I444Size(*frame)), capture_width,
+                capture_height, output.stream_id.c_str(), frame);
+    return frame != nullptr;
+  }
+
   const size_t y_size =
       static_cast<size_t>(capture_width) * static_cast<size_t>(capture_height);
   const size_t uv_size = y_size / 2;

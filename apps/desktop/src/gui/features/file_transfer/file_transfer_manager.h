@@ -44,6 +44,7 @@ class FileTransferManager {
   void Connected(PeerEventHandler* handler, const std::string& remote);
   void Cancel(PeerEventHandler* handler, const std::string& remote = "");
   void RevokeHosted(const std::string& remote);
+  void SetControllerWatchOnly(const std::string& remote, const FileBrowser::Json& enabled);
   bool CancelSend(uint32_t file_id);
   void Poll();
   void Shutdown();
@@ -127,6 +128,7 @@ class FileTransferManager {
   std::unordered_map<uint32_t, Sender> senders_;
   std::unordered_map<PeerEventHandler*, std::unordered_map<std::string, Receiver>> receivers_;
   std::unordered_map<PeerEventHandler*, std::set<std::string>> disconnected_;
+  std::set<std::string> pending_clipboard_resets_;
   GuiRuntime& owner_;
   FileTransferState global_state_;
   // Keep received files separate from outgoing queues.

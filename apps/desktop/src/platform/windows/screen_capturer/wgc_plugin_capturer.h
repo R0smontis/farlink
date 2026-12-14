@@ -86,6 +86,9 @@ class WgcPluginCapturer final : public ScreenCapturer {
     }
     return impl_->Start(show_cursor);
   }
+  void SetTrueColorEnabled(bool enabled) override {
+    if (set_color_fn_) set_color_fn_(impl_, enabled);
+  }
   int SetCursorCapture(bool enabled) override {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
@@ -117,6 +120,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
       : module_(module), impl_(impl), destroy_fn_(destroy_fn) {
     switch_keyed_ = reinterpret_cast<decltype(switch_keyed_)>(
         GetProcAddress(module, "CrossDeskSwitchWgcKeyed"));
+    set_color_fn_ = reinterpret_cast<decltype(set_color_fn_)>(
+        GetProcAddress(module, "CrossDeskSetWgcTrueColor"));
     set_cursor_fn_ = reinterpret_cast<SetCursorFn>(
         GetProcAddress(module, "CrossDeskSetWgcCursorCapture"));
     frame_cursor_fn_ = reinterpret_cast<FrameCursorFn>(
@@ -130,6 +135,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   ScreenCapturer* impl_;
   DestroyFn destroy_fn_;
   decltype(&CrossDeskSwitchWgcKeyed) switch_keyed_ = nullptr;
+  decltype(&CrossDeskSetWgcTrueColor) set_color_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};

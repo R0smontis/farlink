@@ -5,6 +5,9 @@
 #include <string>
 
 #include "interactive_state.h"
+#ifdef _WIN32
+#include "interactive_desktop.h"
+#endif
 
 namespace {
 
@@ -111,11 +114,21 @@ int main() {
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "WaitForSessionHelperStateChange(stop_event, "
                        "desktop_switch_event)");
-  ok &= ExpectContains("session_helper_main.cpp", session_helper,
-                       "inaccessible_secure_input_desktop");
-  ok &= ExpectContains("session_helper_main.cpp", session_helper,
-                       "desktop_info.error_code == ERROR_ACCESS_DENIED");
-  ok &= ExpectContains("session_helper_main.cpp", session_helper,
-                       "secure_desktop_active = input_desktop_is_winlogon ||");
+  ok &= ExpectTrue("an active secure desktop prevents premature unlock",
+      !crossdesk::ShouldNormalizeUnlockToUserDesktop(
+          true, "lock-screen", false, false, true, false, false, false, "session-unlock"));
+  ok &= ExpectTrue("a stale lock-screen sample can clear after unlock",
+      crossdesk::ShouldNormalizeUnlockToUserDesktop(
+          true, "lock-screen", false, false, false, false, false, false, "session-unlock"));
+#ifdef _WIN32
+  ok &= ExpectTrue("access denied while probing the input desktop requires the relay",
+      crossdesk::IsSecureInputDesktop(false, "", ERROR_ACCESS_DENIED));
+  ok &= ExpectTrue("an unrelated probe failure does not imply a secure desktop",
+      !crossdesk::IsSecureInputDesktop(false, "", ERROR_INVALID_HANDLE));
+  ok &= ExpectTrue("Winlogon is secure even without a lock notification",
+      crossdesk::IsSecureInputDesktop(true, "Winlogon", ERROR_SUCCESS));
+  ok &= ExpectTrue("ordinary desktop names are case insensitive",
+      !crossdesk::IsSecureInputDesktop(true, "DEFAULT", ERROR_SUCCESS));
+#endif
   return ok ? 0 : 1;
 }

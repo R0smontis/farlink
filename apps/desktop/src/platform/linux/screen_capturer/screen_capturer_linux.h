@@ -28,6 +28,10 @@ class ScreenCapturerLinux : public ScreenCapturer {
   void SetPrivacyController(PrivacyController* privacy) override { privacy_ = privacy; }
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetTrueColorEnabled(bool enabled) override {
+    true_color_ = enabled;
+    if (impl_) impl_->SetTrueColorEnabled(enabled);
+  }
   int Stop() override;
 
   int Pause(int monitor_index) override;
@@ -70,6 +74,7 @@ class ScreenCapturerLinux : public ScreenCapturer {
   bool capture_announced_ = false;
   bool capture_paused_ = false;
   std::atomic<BackendType> backend_{BackendType::kNone};
+  bool true_color_ = false;
   int fps_ = 60;
   cb_desktop_data callback_;
   cb_desktop_data callback_orig_;

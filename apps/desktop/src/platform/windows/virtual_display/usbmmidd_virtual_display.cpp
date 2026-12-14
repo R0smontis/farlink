@@ -14,7 +14,9 @@
 // clang-format on
 
 #include <algorithm>
+#include <cwchar>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -29,6 +31,9 @@ namespace {
 constexpr DWORD kInstallerPollIntervalMs = 250;
 constexpr DWORD kDriverInstallTimeoutMs = 90 * 1000;
 constexpr DWORD kInstallerCommandTimeoutMs = 20 * 1000;
+
+constexpr wchar_t kUsbmmiddMonitorRegistryPath[] =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\usbmmIdd\\Parameters\\Monitors";
 
 std::string Narrow(const std::wstring& value) {
   if (value.empty()) return {};
@@ -63,7 +68,8 @@ struct UsbmmiddAdapter {
 std::vector<UsbmmiddAdapter> EnumerateUsbmmiddAdapters() {
   std::vector<UsbmmiddAdapter> adapters;
   for (DWORD index = 0;; ++index) {
-    DISPLAY_DEVICEW device{sizeof(device)};
+    DISPLAY_DEVICEW device{};
+    device.cb = sizeof(device);
     if (!EnumDisplayDevicesW(nullptr, index, &device, 0)) break;
     if (!IsUsbmmiddAdapter(device.DeviceString, device.DeviceID)) continue;
     UsbmmiddAdapter adapter;
@@ -73,6 +79,15 @@ std::vector<UsbmmiddAdapter> EnumerateUsbmmiddAdapters() {
     adapters.push_back(std::move(adapter));
   }
   return adapters;
+}
+
+int CountPluggedUsbmmiddMonitors() {
+  int count = 0;
+  for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
+    if (adapter.attached_to_desktop ||
+        HasConnectedDisplayMonitor(adapter.device_name.c_str())) ++count;
+  }
+  return count;
 }
 
 // Runs "<installer> <arguments>" hidden with the package folder as the
@@ -176,20 +191,61 @@ bool DeviceHasUsbmmiddHardwareId(HDEVINFO device_info,
   return false;
 }
 
-std::vector<VirtualDisplayMode> EnumerateModes(const std::wstring& device) {
-  std::vector<VirtualDisplayMode> modes;
+std::vector<super_screen_policy::Mode> EnumerateTimedModes(const std::wstring& device) {
+  std::vector<super_screen_policy::Mode> modes;
   for (DWORD index = 0;; ++index) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     if (!EnumDisplaySettingsExW(device.c_str(), index, &mode, 0)) break;
-    if (mode.dmBitsPerPel != 32) continue;
-    const VirtualDisplayMode candidate{static_cast<int>(mode.dmPelsWidth),
-                                       static_cast<int>(mode.dmPelsHeight)};
-    if (std::find(modes.begin(), modes.end(), candidate) == modes.end()) {
-      modes.push_back(candidate);
-    }
+    if (mode.dmBitsPerPel != 32 || mode.dmPelsWidth < 2 ||
+        mode.dmPelsWidth > 16384 || mode.dmPelsHeight < 2 ||
+        mode.dmPelsHeight > 16384 || mode.dmDisplayFrequency < 1 ||
+        mode.dmDisplayFrequency > 1000) continue;
+    const super_screen_policy::Mode candidate{static_cast<int>(mode.dmPelsWidth),
+        static_cast<int>(mode.dmPelsHeight),
+        static_cast<int>(mode.dmDisplayFrequency)};
+    modes.push_back(candidate);
+  }
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  if (EnumDisplaySettingsExW(device.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) &&
+      current.dmBitsPerPel == 32 && current.dmPelsWidth >= 2 &&
+      current.dmPelsWidth <= 16384 && current.dmPelsHeight >= 2 &&
+      current.dmPelsHeight <= 16384 && current.dmDisplayFrequency > 0 &&
+      current.dmDisplayFrequency <= 1000) {
+    const super_screen_policy::Mode candidate{static_cast<int>(current.dmPelsWidth),
+        static_cast<int>(current.dmPelsHeight),
+        static_cast<int>(current.dmDisplayFrequency)};
+    modes.push_back(candidate);
   }
   return modes;
+}
+
+std::string EncodeBytes(const BYTE* bytes, size_t size) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string result(size * 2, '0');
+  for (size_t i = 0; i < size; ++i) {
+    result[2 * i] = hex[bytes[i] >> 4];
+    result[2 * i + 1] = hex[bytes[i] & 15];
+  }
+  return result;
+}
+
+bool DecodeBytes(const std::string& text, std::vector<BYTE>* bytes) {
+  if (text.size() % 2 || text.size() > 1024 * 1024) return false;
+  auto digit = [](char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  bytes->resize(text.size() / 2);
+  for (size_t i = 0; i < bytes->size(); ++i) {
+    const int hi = digit(text[2 * i]), lo = digit(text[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    (*bytes)[i] = static_cast<BYTE>((hi << 4) | lo);
+  }
+  return true;
 }
 
 bool ValidDisplayMode(VirtualDisplayMode mode) {
@@ -328,12 +384,13 @@ VirtualDisplayMode QueryAttachedPhysicalDisplayMode(std::wstring* device_name) {
     bool queried = false;
     const auto sources = ActivePhysicalDisplays(&queried);
     for (DWORD index = 0;; ++index) {
-      DISPLAY_DEVICEW adapter{sizeof(adapter)};
+      DISPLAY_DEVICEW adapter{};
+      adapter.cb = sizeof(adapter);
       if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
       if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
           (adapter.StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER |
                                  DISPLAY_DEVICE_REMOTE)) ||
-          IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID)) continue;
+          KnownVirtualDisplayDriver(adapter)) continue;
       // A converter can retain an active EnumDisplayDevices monitor after its
       // real target disappears. Require the corresponding available CCD path
       // when CCD is accessible; an IDD path must not validate a phantom GPU.
@@ -343,7 +400,8 @@ VirtualDisplayMode QueryAttachedPhysicalDisplayMode(std::wstring* device_name) {
           })) continue;
       bool present = false;
       for (DWORD child = 0; !present; ++child) {
-        DISPLAY_DEVICEW monitor{sizeof(monitor)};
+        DISPLAY_DEVICEW monitor{};
+        monitor.cb = sizeof(monitor);
         if (!EnumDisplayDevicesW(adapter.DeviceName, child, &monitor, 0)) break;
         present = (monitor.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 &&
                   monitor.DeviceID[0] != L'\0' &&
@@ -501,6 +559,36 @@ UsbmmiddPackage LocateUsbmmiddPackage() {
   return package;
 }
 
+const char* KnownVirtualDisplayDriver(const DISPLAY_DEVICEW& adapter) {
+  if (adapter.StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE))
+    return nullptr;
+  const std::wstring name = adapter.DeviceString;
+  const std::wstring id = adapter.DeviceID;
+  if (IsUsbmmiddAdapter(name, id)) return "usbmmidd";
+  if (ContainsCaseInsensitive(name, L"SudoMaker Virtual Display") ||
+      ContainsCaseInsensitive(name, L"SudoVDA") ||
+      ContainsCaseInsensitive(id, L"SudoVDA")) return "sudovda";
+  if (ContainsCaseInsensitive(name, L"Parsec Virtual Display") ||
+      ContainsCaseInsensitive(name, L"Parsec VDD") ||
+      ContainsCaseInsensitive(id, L"ParsecVDA")) return "parsec";
+  if (ContainsCaseInsensitive(name, L"MttVDD") ||
+      ContainsCaseInsensitive(id, L"MttVDD") ||
+      _wcsicmp(adapter.DeviceString, L"Virtual Display Driver") == 0 ||
+      ContainsCaseInsensitive(name, L"Virtual Display Driver by MTT"))
+    return "mttvdd";
+  return nullptr;
+}
+
+bool HasConnectedDisplayMonitor(const wchar_t* device) {
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW monitor{};
+    monitor.cb = sizeof(monitor);
+    if (!EnumDisplayDevicesW(device, index, &monitor, 0)) return false;
+    if (monitor.StateFlags & (DISPLAY_DEVICE_ATTACHED | DISPLAY_DEVICE_ACTIVE))
+      return true;
+  }
+}
+
 int CountUsbmmiddMonitors() {
   int count = 0;
   for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
@@ -599,71 +687,271 @@ bool PlugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
 
 bool UnplugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                            std::string* error) {
-  const int before = CountUsbmmiddMonitors();
+  const int before = CountPluggedUsbmmiddMonitors();
   if (before == 0) return true;
   if (!RunUsbmmiddInstaller(package, L"enableidd 0",
                             kInstallerCommandTimeoutMs, error)) {
     return false;
   }
   if (!WaitUntil(timeout_ms,
-                 [before] { return CountUsbmmiddMonitors() < before; })) {
+                 [before] { return CountPluggedUsbmmiddMonitors() < before; })) {
     SetError(error, "usbmmidd_monitor_still_attached");
     return false;
   }
   return true;
 }
 
-bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
-                              std::string* error) {
-  std::wstring device;
-  for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
-    if (adapter.attached_to_desktop) {
-      device = adapter.device_name;
-      break;
-    }
-  }
-  if (device.empty()) {
-    SetError(error, "usbmmidd_monitor_not_attached");
-    return false;
-  }
-  // Recheck immediately before changing a mode: a physical monitor can return
-  // while the driver is being installed/plugged. A cloned topology could resize
-  // that monitor too; the capture owner will retire its fallback instead.
-  if (ValidDisplayMode(QueryAttachedPhysicalDisplayMode())) {
-    SetError(error, "physical_display_present");
-    return false;
-  }
+bool ApplyVirtualDisplayMode(const std::wstring& device,
+                             super_screen_policy::Mode requested,
+                             super_screen_policy::Mode* applied,
+                             std::string* error) {
   DEVMODEW current{};
   current.dmSize = sizeof(current);
   const bool have_current = EnumDisplaySettingsExW(
       device.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) != FALSE;
-  const VirtualDisplayMode current_mode = have_current
-      ? VirtualDisplayMode{static_cast<int>(current.dmPelsWidth),
-                           static_cast<int>(current.dmPelsHeight)}
-      : VirtualDisplayMode{};
-  VirtualDisplayMode chosen;
-  if (!ResolveVirtualDisplayModeForApply(
-          requested, current_mode, have_current ? current.dmBitsPerPel : 0,
-          [&device] { return EnumerateModes(device); }, &chosen)) {
-    SetError(error, "usbmmidd_no_display_modes");
+  if (requested.refresh_hz <= 0)
+    requested.refresh_hz = have_current && current.dmDisplayFrequency > 0
+        ? static_cast<int>(current.dmDisplayFrequency) : 60;
+  super_screen_policy::Mode chosen;
+  const auto matches = [&](super_screen_policy::Mode mode) {
+    return have_current && current.dmBitsPerPel == 32 &&
+           current.dmPelsWidth == static_cast<DWORD>(mode.width) &&
+           current.dmPelsHeight == static_cast<DWORD>(mode.height) &&
+           current.dmDisplayFrequency == static_cast<DWORD>(mode.refresh_hz);
+  };
+  if (matches(requested)) {
+    if (applied) *applied = requested;
+    return true;
+  }
+  if (!super_screen_policy::ChooseMode(EnumerateTimedModes(device), requested, &chosen)) {
+    SetError(error, "virtual_display_no_modes");
     return false;
   }
-  if (have_current && current_mode == chosen) return true;
+  if (matches(chosen)) {
+    if (applied) *applied = chosen;
+    return true;
+  }
   DEVMODEW mode{};
   mode.dmSize = sizeof(mode);
-  mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+  mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                  DM_DISPLAYFREQUENCY;
   mode.dmPelsWidth = static_cast<DWORD>(chosen.width);
   mode.dmPelsHeight = static_cast<DWORD>(chosen.height);
   mode.dmBitsPerPel = 32;
-  const LONG result = ChangeDisplaySettingsExW(device.c_str(), &mode, nullptr,
-                                               0, nullptr);
+  mode.dmDisplayFrequency = static_cast<DWORD>(chosen.refresh_hz);
+  LONG result = ChangeDisplaySettingsExW(device.c_str(), &mode, nullptr,
+                                          CDS_TEST, nullptr);
+  if (result == DISP_CHANGE_SUCCESSFUL)
+    result = ChangeDisplaySettingsExW(device.c_str(), &mode, nullptr, 0, nullptr);
   if (result != DISP_CHANGE_SUCCESSFUL) {
-    SetError(error, "usbmmidd_mode_change_failed:" + std::to_string(result));
+    SetError(error, "virtual_display_mode_change_failed:" + std::to_string(result));
     return false;
   }
-  LOG_INFO("usbmmidd: display '{}' set to {}x{} (requested {}x{})",
-           Narrow(device), chosen.width, chosen.height, requested.width,
-           requested.height);
+  DEVMODEW actual{};
+  actual.dmSize = sizeof(actual);
+  if (!EnumDisplaySettingsExW(device.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) ||
+      actual.dmPelsWidth != static_cast<DWORD>(chosen.width) ||
+      actual.dmPelsHeight != static_cast<DWORD>(chosen.height) ||
+      actual.dmDisplayFrequency == 0 || actual.dmDisplayFrequency > 1000) {
+    SetError(error, "virtual_display_mode_not_applied");
+    return false;
+  }
+  chosen.refresh_hz = static_cast<int>(actual.dmDisplayFrequency);
+  if (applied) *applied = chosen;
+  LOG_INFO("Virtual display '{}' set to {}x{}@{} (requested {}x{}@{})",
+           Narrow(device), chosen.width, chosen.height, chosen.refresh_hz,
+           requested.width, requested.height, requested.refresh_hz);
+  return true;
+}
+
+bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
+                              std::string* error) {
+  const auto device = FindUsbmmiddDisplayDeviceName();
+  if (device.empty()) {
+    SetError(error, "usbmmidd_monitor_not_attached");
+    return false;
+  }
+  return ApplyVirtualDisplayMode(device,
+      {requested.width, requested.height, requested.refresh_hz}, nullptr, error);
+}
+
+std::string BackupUsbmmiddModeRegistry() {
+  using Json = nlohmann::json;
+  Json backup = {{"version", 1}, {"key_existed", false},
+                 {"entries", Json::array()}};
+  HKEY key = nullptr;
+  const LONG opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+      kUsbmmiddMonitorRegistryPath, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+  if (opened == ERROR_FILE_NOT_FOUND) return backup.dump();
+  if (opened != ERROR_SUCCESS) return {};
+  backup["key_existed"] = true;
+  DWORD index = 0;
+  for (;;) {
+    wchar_t name[256] = {};
+    DWORD name_size = static_cast<DWORD>(std::size(name));
+    DWORD type = 0, data_size = 0;
+    LONG rc = RegEnumValueW(key, index, name, &name_size, nullptr, &type,
+                            nullptr, &data_size);
+    if (rc == ERROR_NO_MORE_ITEMS) break;
+    if (rc != ERROR_SUCCESS || data_size > 1024 * 1024) {
+      RegCloseKey(key);
+      return {};
+    }
+    // These are the only values ConfigureUsbmmiddCustomResolution touches.
+    if (name_size > 1 || (name_size == 1 && (name[0] < L'0' || name[0] > L'9'))) {
+      ++index;
+      continue;
+    }
+    std::vector<BYTE> data(data_size);
+    name_size = static_cast<DWORD>(std::size(name));
+    rc = RegEnumValueW(key, index, name, &name_size, nullptr, &type,
+                       data.data(), &data_size);
+    if (rc != ERROR_SUCCESS) {
+      RegCloseKey(key);
+      return {};
+    }
+    std::string ascii_name;
+    for (DWORD i = 0; i < name_size; ++i) {
+      if (name[i] > 0x7f) {
+        RegCloseKey(key);
+        return {};
+      }
+      ascii_name.push_back(static_cast<char>(name[i]));
+    }
+    backup["entries"].push_back({{"name", ascii_name}, {"type", type},
+                                  {"data", EncodeBytes(data.data(), data.size())}});
+    ++index;
+  }
+  RegCloseKey(key);
+  return backup.dump();
+}
+
+bool ConfigureUsbmmiddCustomResolution(VirtualDisplayMode requested,
+                                       std::string* error) {
+  if (!ValidDisplayMode(requested)) {
+    SetError(error, "usbmmidd_invalid_custom_resolution");
+    return false;
+  }
+  HKEY key = nullptr;
+  const LONG open = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+      kUsbmmiddMonitorRegistryPath, 0, nullptr, 0,
+      KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
+  if (open != ERROR_SUCCESS) {
+    SetError(error, open == ERROR_ACCESS_DENIED ?
+        "super_screen_elevation_required" :
+        "usbmmidd_custom_resolution_registry_failed:" + std::to_string(open));
+    return false;
+  }
+  const std::wstring requested_value = std::to_wstring(requested.width) + L"," +
+                                       std::to_wstring(requested.height);
+  int free_slot = -1;
+  bool already_listed = false;
+  for (int index = 0; index < 10; ++index) {
+    const std::wstring name = std::to_wstring(index);
+    wchar_t value[64] = {};
+    DWORD type = 0, bytes = sizeof(value);
+    const LONG result = RegQueryValueExW(key, name.c_str(), nullptr, &type,
+        reinterpret_cast<BYTE*>(value), &bytes);
+    if (result == ERROR_FILE_NOT_FOUND) {
+      if (free_slot < 0) free_slot = index;
+      continue;
+    }
+    if (result == ERROR_SUCCESS && type == REG_SZ && value == requested_value)
+      already_listed = true;
+  }
+  if (!already_listed) {
+    const int slot = free_slot >= 0 ? free_slot : 9;
+    const std::wstring name = std::to_wstring(slot);
+    if (RegSetValueExW(key, name.c_str(), 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(requested_value.c_str()),
+        static_cast<DWORD>((requested_value.size() + 1) * sizeof(wchar_t))) !=
+        ERROR_SUCCESS) {
+      RegCloseKey(key);
+      SetError(error, "usbmmidd_custom_resolution_write_failed");
+      return false;
+    }
+  }
+  const LONG result = RegSetValueExW(key, nullptr, 0, REG_SZ,
+      reinterpret_cast<const BYTE*>(requested_value.c_str()),
+      static_cast<DWORD>((requested_value.size() + 1) * sizeof(wchar_t)));
+  RegCloseKey(key);
+  if (result != ERROR_SUCCESS) {
+    SetError(error, "usbmmidd_custom_resolution_default_failed:" +
+                         std::to_string(result));
+    return false;
+  }
+  return true;
+}
+
+bool RestoreUsbmmiddModeRegistry(const std::string& backup,
+                                  std::string* error) {
+  using Json = nlohmann::json;
+  const Json saved = Json::parse(backup, nullptr, false);
+  if (saved.is_discarded() || !saved.is_object() ||
+      saved.value("version", 0) != 1 || !saved.contains("entries") ||
+      !saved["entries"].is_array() || saved["entries"].size() > 16) {
+    SetError(error, "super_screen_driver_settings_backup_invalid");
+    return false;
+  }
+  const bool key_existed = saved.value("key_existed", false);
+  HKEY key = nullptr;
+  if (!key_existed) {
+    const LONG result = RegDeleteKeyExW(HKEY_LOCAL_MACHINE,
+        kUsbmmiddMonitorRegistryPath, KEY_WOW64_64KEY, 0);
+    if (result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND) return true;
+    SetError(error, "usbmmidd_custom_resolution_restore_failed:" +
+                        std::to_string(result));
+    return false;
+  }
+  const LONG open = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+      kUsbmmiddMonitorRegistryPath, 0, nullptr, 0,
+      KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
+  if (open != ERROR_SUCCESS) {
+    SetError(error, "usbmmidd_custom_resolution_restore_failed:" +
+                         std::to_string(open));
+    return false;
+  }
+  for (int index = 0; index < 10; ++index) {
+    const std::wstring name = std::to_wstring(index);
+    RegDeleteValueW(key, name.c_str());
+  }
+  RegDeleteValueW(key, nullptr);
+  for (const auto& entry : saved["entries"]) {
+    if (!entry.is_object() || !entry.contains("name") ||
+        !entry["name"].is_string() || !entry.contains("type") ||
+        !entry["type"].is_number_unsigned() || !entry.contains("data") ||
+        !entry["data"].is_string()) {
+      RegCloseKey(key);
+      SetError(error, "super_screen_driver_settings_backup_invalid");
+      return false;
+    }
+    const std::string ascii_name = entry["name"].get<std::string>();
+    if (ascii_name.size() > 255 || ascii_name.find_first_not_of("0123456789") !=
+                                      std::string::npos) {
+      if (!ascii_name.empty()) {
+        RegCloseKey(key);
+        SetError(error, "super_screen_driver_settings_backup_invalid");
+        return false;
+      }
+    }
+    const std::wstring name(ascii_name.begin(), ascii_name.end());
+    const auto type = entry["type"].get<DWORD>();
+    std::vector<BYTE> data;
+    if (!DecodeBytes(entry["data"].get<std::string>(), &data)) {
+      RegCloseKey(key);
+      SetError(error, "super_screen_driver_settings_backup_invalid");
+      return false;
+    }
+    const LONG rc = RegSetValueExW(key, ascii_name.empty() ? nullptr : name.c_str(),
+        0, type, data.data(), static_cast<DWORD>(data.size()));
+    if (rc != ERROR_SUCCESS) {
+      RegCloseKey(key);
+      SetError(error, "usbmmidd_custom_resolution_restore_failed:" +
+                           std::to_string(rc));
+      return false;
+    }
+  }
+  RegCloseKey(key);
   return true;
 }
 
@@ -676,19 +964,31 @@ bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
     return false;
   }
   if (!InstallUsbmmiddDriver(package, error)) return false;
+  std::string backup;
+  bool ready = true;
   if (CountUsbmmiddMonitors() == 0) {
-    if (!PlugUsbmmiddMonitor(package, 10 * 1000, error)) return false;
-    if (plugged != nullptr) *plugged = 1;
+    // The elevated helper must also undo custom modes for a non-elevated
+    // Super Screen owner. The driver reads them when the monitor is plugged.
+    if (mode.refresh_hz > 0) {
+      backup = BackupUsbmmiddModeRegistry();
+      if (backup.empty()) {
+        SetError(error, "super_screen_driver_settings_backup_failed");
+        return false;
+      }
+    }
+    ready = ConfigureUsbmmiddCustomResolution(mode, error) &&
+            PlugUsbmmiddMonitor(package, 10 * 1000, error);
+    if (ready && plugged) *plugged = 1;
   }
-  std::string mode_error;
-  if (!ApplyUsbmmiddDisplayMode(mode, &mode_error)) {
-    LOG_WARN("usbmmidd: keeping the driver default mode, error={}", mode_error);
-  }
-  return true;
+  const bool applied = ready && ApplyUsbmmiddDisplayMode(mode, error);
+  if (!backup.empty() && BackupUsbmmiddModeRegistry() != backup &&
+      !RestoreUsbmmiddModeRegistry(backup, error)) return false;
+  return applied;
 }
 
 bool ReleaseUsbmmiddDisplays(int count, std::string* error) {
-  const int to_unplug = (std::min)(count, CountUsbmmiddMonitors());
+  if (count <= 0) return true;
+  const int to_unplug = (std::min)(count, CountPluggedUsbmmiddMonitors());
   if (to_unplug <= 0) return true;
   const UsbmmiddPackage package = LocateUsbmmiddPackage();
   if (!package.Available()) {

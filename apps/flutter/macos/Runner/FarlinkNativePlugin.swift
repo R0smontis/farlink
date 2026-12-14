@@ -129,6 +129,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var savedPreSessionMinSize: NSSize?
   private var mainWindowObservers: [NSObjectProtocol] = []
   private var sessionWindowObservers: [NSObjectProtocol] = []
+  private var preFullscreenFrame: NSRect?
   private static var sharedForCallback: FarlinkNativePlugin?
 
   private var activeSessionTargetWindow: NSWindow? {
@@ -226,7 +227,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
     case "shellDragView":
       let forSession = args["forSessionWindow"] as? Bool ?? false
-      let currentMainView = view ?? mainViewController?.viewIfLoaded ?? window?.contentViewController?.view
+      let currentMainView = view ?? mainViewController?.view ?? window?.contentViewController?.view
       let targetView = forSession ? (sessionViewController?.view ?? currentMainView) : currentMainView
       guard let targetView,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
@@ -257,6 +258,39 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         unregisterTexture(remoteId: remoteId)
       }
       result(nil)
+
+    case "setCloseToTray":
+      if let enabled = args["enabled"] as? Bool {
+        (window as? MainFlutterWindow)?.closeToTrayEnabled = enabled
+      }
+      result(nil)
+
+    case "getSessionWindowFrame":
+      result(sessionWindow.map { framePayload(savedNormalFrame ?? preFullscreenFrame ?? $0.frame) })
+
+    case "setSessionWindowFrame":
+      guard let win = sessionWindow, savedNormalFrame == nil, preFullscreenFrame == nil,
+            !win.styleMask.contains(.fullScreen),
+            let x = (args["x"] as? NSNumber)?.doubleValue,
+            let y = (args["y"] as? NSNumber)?.doubleValue,
+            let width = (args["width"] as? NSNumber)?.doubleValue,
+            let height = (args["height"] as? NSNumber)?.doubleValue,
+            x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0 else {
+        result(false)
+        return
+      }
+      // Saved origins use global AppKit points, including negative coordinates
+      // on external displays. Recover the window if its monitor was unplugged.
+      var frame = NSRect(x: x, y: y, width: width, height: height)
+      let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }
+        ?? win.screen ?? NSScreen.main
+      guard let visible = screen?.visibleFrame else { result(false); return }
+      frame.size.width = min(visible.width, max(win.minSize.width, width))
+      frame.size.height = min(visible.height, max(win.minSize.height, height))
+      frame.origin.x = max(visible.minX, min(x, visible.maxX - frame.width))
+      frame.origin.y = max(visible.minY, min(y, visible.maxY - frame.height))
+      win.setFrame(frame, display: true)
+      result(true)
 
     case "windowDisplayPixels":
       let displayKey = NSDeviceDescriptionKey("NSScreenNumber")
@@ -412,6 +446,15 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
     let fn = unsafeBitCast(imp, to: FlutterEngineWindowKeyNotifyC.self)
     fn(engine, selector, viewIdentifier)
+  }
+
+  private func framePayload(_ frame: NSRect) -> [String: Double] {
+    [
+      "x": Double(frame.origin.x),
+      "y": Double(frame.origin.y),
+      "width": Double(frame.size.width),
+      "height": Double(frame.size.height),
+    ]
   }
 
   private func installMainWindowObservers() {
@@ -582,6 +625,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     win.close()
     sessionWindow = nil
     sessionViewController = nil
+    preFullscreenFrame = nil
     savedNormalFrame = nil
     savedMinSize = nil
     closingSessionProgrammatically = false
@@ -621,6 +665,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     return true
   }
 
+  func windowWillEnterFullScreen(_ notification: Notification) {
+    if let win = sessionWindow, notification.object as? NSWindow === win {
+      preFullscreenFrame = win.frame
+    }
+  }
+
   func windowDidEnterFullScreen(_ notification: Notification) {
     if (notification.object as? NSWindow) === sessionWindow {
       channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": true])
@@ -629,6 +679,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   func windowDidExitFullScreen(_ notification: Notification) {
     if (notification.object as? NSWindow) === sessionWindow {
+      preFullscreenFrame = nil
       channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": false])
     }
   }

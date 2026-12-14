@@ -94,7 +94,11 @@ class VideoTextureState final {
     }
     const size_t nv12_required = pixels + pixels / 2;
     const size_t rgba_size = pixels * 4;
-    if (nv12_size < nv12_required || rgba_size > kMaximumTextureBytes) return;
+    const bool is_bgra = nv12_size == rgba_size;
+    if ((!is_bgra && nv12_size < nv12_required) ||
+        rgba_size > kMaximumTextureBytes) {
+      return;
+    }
 
     std::lock_guard lock(mutex_);
     if (!active_ || !registrar_) return;
@@ -105,7 +109,11 @@ class VideoTextureState final {
     auto& frame = frame_pool_[slot];
     if (!frame) frame = std::make_shared<NativePixelFrame>();
     auto writable = frame;
-    if (!writable->WriteNv12(nv12, w, h)) return;
+    if (is_bgra) {
+      if (!writable->WriteBgra(nv12, w, h)) return;
+    } else {
+      if (!writable->WriteNv12(nv12, w, h)) return;
+    }
     latest_frame_ = std::move(writable);
 
     // Serialize against Deactivate(): after it returns no producer can touch
@@ -1121,6 +1129,64 @@ void FarlinkNativePlugin::HandleMethodCall(
     const bool maximized =
         session_window_ ? session_window_->IsMaximized() : false;
     result->Success(flutter::EncodableValue(maximized));
+    return;
+  }
+  if (call.method_name() == "getSessionWindowFrame") {
+    if (!session_window_ || !session_window_->hwnd()) {
+      result->Success();
+      return;
+    }
+    RECT rect{};
+    if (!GetWindowRect(session_window_->hwnd(), &rect)) {
+      result->Success();
+      return;
+    }
+    flutter::EncodableMap frame;
+    frame[flutter::EncodableValue("x")] =
+        flutter::EncodableValue(static_cast<double>(rect.left));
+    frame[flutter::EncodableValue("y")] =
+        flutter::EncodableValue(static_cast<double>(rect.top));
+    frame[flutter::EncodableValue("width")] =
+        flutter::EncodableValue(static_cast<double>(rect.right - rect.left));
+    frame[flutter::EncodableValue("height")] =
+        flutter::EncodableValue(static_cast<double>(rect.bottom - rect.top));
+    result->Success(flutter::EncodableValue(frame));
+    return;
+  }
+  if (call.method_name() == "setSessionWindowFrame") {
+    double x = 0, y = 0, width = 0, height = 0;
+    if (!session_window_ || !session_window_->hwnd() || !map ||
+        !ReadDouble(*map, "x", &x) || !ReadDouble(*map, "y", &y) ||
+        !ReadDouble(*map, "width", &width) ||
+        !ReadDouble(*map, "height", &height) ||
+        width < 200.0 || height < 150.0) {
+      result->Success(flutter::EncodableValue(false));
+      return;
+    }
+    RECT target{static_cast<LONG>(x), static_cast<LONG>(y),
+                static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
+    MONITORINFO mi{sizeof(mi)};
+    HMONITOR mon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+      const LONG w = (std::min)(static_cast<LONG>(width),
+                                mi.rcWork.right - mi.rcWork.left);
+      const LONG h = (std::min)(static_cast<LONG>(height),
+                                mi.rcWork.bottom - mi.rcWork.top);
+      LONG left = (std::max)(mi.rcWork.left,
+                             (std::min)(static_cast<LONG>(x),
+                                        mi.rcWork.right - w));
+      LONG top = (std::max)(mi.rcWork.top,
+                            (std::min)(static_cast<LONG>(y),
+                                       mi.rcWork.bottom - h));
+      SetWindowPos(session_window_->hwnd(), nullptr, left, top, w, h,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+      SetWindowPos(session_window_->hwnd(), nullptr,
+                   static_cast<int>(x), static_cast<int>(y),
+                   static_cast<int>(width), static_cast<int>(height),
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    result->Success(flutter::EncodableValue(true));
     return;
   }
   if (call.method_name() == "setSessionFullscreen") {

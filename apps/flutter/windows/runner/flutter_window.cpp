@@ -30,6 +30,12 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  // A second ordinary launch must still be able to reveal the elevated tray
+  // window. Only the parameterless show request crosses integrity levels.
+  if (kShowMainMessage) {
+    ChangeWindowMessageFilterEx(GetHandle(), kShowMainMessage, MSGFLT_ALLOW, nullptr);
+  }
+
   RECT frame = GetClientArea();
 
   // The size here must match the window dimensions to avoid unnecessary surface

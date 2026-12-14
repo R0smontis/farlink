@@ -6,10 +6,9 @@
 
 namespace crossdesk {
 
-// The user's desktop picture for the given screen, loaded through the public
-// NSWorkspace API and cached per display. Returns nil when the wallpaper URL
-// is unreadable, undecodable or blocked, so the caller can fall back to the
-// gradient. Safe to call on the main thread only (NSWorkspace/AppKit).
+// The current desktop picture, including the still for a dynamic aerial.
+// Cached per display. Returns nil when neither the file nor the wallpaper
+// window is available. Main thread only (NSWorkspace/AppKit).
 NSImage* MacPrivacyWallpaperImage(NSScreen* screen);
 
 // Aspect-fill center-cropped drawing matching the macOS desktop's "Fill

@@ -25,6 +25,10 @@ class ScopedUserDesktopInputThread {
   inline static thread_local unsigned depth_ = 0;
 };
 
+// Only an actual SendInput call returning zero is safe to retry regardless of
+// GetLastError (UIPI has no specific code). Validation errors never set this.
+inline thread_local bool user_input_zero_insertions = false;
+
 // Executes directly on an opted-in worker, or on the fallback input worker,
 // attached to this process's current user input desktop. Returns a SendInput
 // count and preserves the failure code in the calling thread's last-error value.

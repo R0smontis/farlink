@@ -142,7 +142,8 @@ bool WaitForDisplayPresence(DWORD timeout_ms,
 
 bool VirtualDisplayProvisioner::AcquireViaHelper(VirtualDisplayMode mode,
                                                  std::string* error,
-                                                 bool* helper_reachable) {
+                                                 bool* helper_reachable,
+                                                 const BeforePlug& before_plug) {
   *helper_reachable = false;
   const std::wstring pipe = OwnSessionHelperPipeName();
   if (pipe.empty()) {
@@ -165,6 +166,9 @@ bool VirtualDisplayProvisioner::AcquireViaHelper(VirtualDisplayMode mode,
     if (!WaitForHelperJob(pipe, kUnplugTimeoutMs, cancelled, &status, error))
       return false;
   }
+  const int monitors_before = status.plugged_monitors;
+  if (monitors_before == 0 && before_plug && !before_plug(true, error))
+    return false;
   Json json;
   if (!QueryHelper(pipe, BuildVirtualDisplayPlugCommand(mode),
                    kHelperCommandTimeoutMs, &json, error)) {
@@ -173,28 +177,47 @@ bool VirtualDisplayProvisioner::AcquireViaHelper(VirtualDisplayMode mode,
   const DWORD timeout =
       status.driver_installed ? kPlugTimeoutMs : kInstallAndPlugTimeoutMs;
   if (!WaitForHelperJob(pipe, timeout, cancelled, &status, error)) {
-    // The helper finishes the plug on its own; Release() must undo it.
-    if (*error == "cancelled") pending_helper_release_ = true;
+    // The helper can still plug after a local timeout; leave its ownership
+    // journal in place until a subsequent unplug job confirms completion.
+    pending_helper_release_ = monitors_before == 0 &&
+        (status.busy || !status.ok || status.plugged_monitors > 0);
     return false;
   }
+  if (before_plug && monitors_before == 0) pending_helper_release_ = true;
   if (status.plugged_monitors <= 0) {
+    if (pending_helper_release_) {
+      std::string release_error;
+      if (ReleaseSessionHelperOwnedUsbmmiddDisplays(&release_error))
+        pending_helper_release_ = false;
+      else
+        LOG_WARN("Virtual display: releasing an unsuccessful plug failed: {}",
+                 release_error);
+    }
     *error = "usbmmidd_monitor_not_attached";
     return false;
   }
+  helper_plugged_ = before_plug && monitors_before == 0
+      ? (std::max)(1, status.plugged_monitors - monitors_before)
+      : (std::max)(0, status.plugged_monitors - monitors_before);
+  pending_helper_release_ = false;
   return true;
 }
 
 bool VirtualDisplayProvisioner::AcquireLocally(VirtualDisplayMode mode,
-                                               std::string* error) {
+                                               std::string* error,
+                                               const BeforePlug& before_plug) {
   if (!LocateUsbmmiddPackage().Available()) {
     *error = "usbmmidd_package_missing";
     return false;
   }
+  if (before_plug && CountUsbmmiddMonitors() == 0 && !before_plug(false, error))
+    return false;
   return ProvisionUsbmmiddDisplay(mode, &plugged_locally_, error);
 }
 
 bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
-                                        std::string* error) {
+                                        std::string* error,
+                                        const BeforePlug& before_plug) {
   std::string local_error;
   if (error == nullptr) error = &local_error;
   if (Cancelled()) {
@@ -217,15 +240,15 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
     // A user-token helper cannot inspect/authorize a SYSTEM caller. SYSTEM
     // and elevated GUI hosts already have the rights required by the driver.
     LOG_INFO("Virtual display: provisioning with this host's administrator/SYSTEM token");
-    ok = AcquireLocally(mode, error);
+    ok = AcquireLocally(mode, error, before_plug);
     via_helper_ = false;
   } else {
-    ok = AcquireViaHelper(mode, error, &helper_reachable);
+    ok = AcquireViaHelper(mode, error, &helper_reachable, before_plug);
     via_helper_ = ok;
     if (!ok && !helper_reachable && *error != "cancelled") {
       LOG_INFO("Virtual display: session helper unreachable ({}), trying in-process provisioning", *error);
       error->clear();
-      ok = AcquireLocally(mode, error);
+      ok = AcquireLocally(mode, error, before_plug);
     }
   }
   if (!ok) {
@@ -248,42 +271,59 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
   return true;
 }
 
-void VirtualDisplayProvisioner::Release() {
+void VirtualDisplayProvisioner::DeferReleaseToRecovery() {
+  active_.store(false, std::memory_order_relaxed);
+  via_helper_ = pending_helper_release_ = false;
+  plugged_locally_ = helper_plugged_ = 0;
+}
+
+bool ReleaseSessionHelperOwnedUsbmmiddDisplays(std::string* error) {
+  std::string local_error;
+  if (!error) error = &local_error;
+  const std::wstring pipe = OwnSessionHelperPipeName();
+  if (pipe.empty()) {
+    *error = "session_id_unavailable";
+    return false;
+  }
+  Json json;
+  if (!QueryHelper(pipe, kCrossDeskVirtualDisplayUnplugCommand,
+                   kHelperCommandTimeoutMs, &json, error)) return false;
+  // A queued unplug runs at the end of the plug job. Keep the recovery
+  // journal until the helper actually finishes it.
+  HelperVirtualDisplayStatus status;
+  return WaitForHelperJob(pipe, kUnplugTimeoutMs, [] { return false; },
+                          &status, error);
+}
+
+bool VirtualDisplayProvisioner::Release(std::string* error) {
   const bool was_active = active_.exchange(false, std::memory_order_relaxed);
   // via_helper_ is only set by a completed helper plug; a cancelled one is
   // tracked by pending_helper_release_ instead.
   const bool release_helper =
-      (via_helper_ && was_active) || pending_helper_release_;
+      (via_helper_ && helper_plugged_ > 0) || pending_helper_release_;
   const bool release_local = !release_helper && plugged_locally_ > 0;
-  if (!release_helper && !release_local) return;
-  std::string error;
+  if (!release_helper && !release_local) return true;
+  std::string local_error;
+  if (error == nullptr) error = &local_error;
   bool ok = false;
   if (release_helper) {
-    const std::wstring pipe = OwnSessionHelperPipeName();
-    Json json;
-    HelperVirtualDisplayStatus status;
-    ok = !pipe.empty() &&
-         QueryHelper(pipe, kCrossDeskVirtualDisplayUnplugCommand,
-                     kHelperCommandTimeoutMs, &json, &error);
-    // Wait for the unplug so a Start() right after this Stop() probes the
-    // desktop without the outgoing monitor. A plug still running in the helper
-    // queues the unplug behind itself; the next Acquire() waits for that job.
-    if (ok && !json.value("queued", false)) {
-      ok = WaitForHelperJob(pipe, kUnplugTimeoutMs, [] { return false; },
-                            &status, &error);
+    ok = ReleaseSessionHelperOwnedUsbmmiddDisplays(error);
+    if (ok) {
+      pending_helper_release_ = false;
+      helper_plugged_ = 0;
     }
-    if (ok) pending_helper_release_ = false;
   } else {
-    ok = ReleaseUsbmmiddDisplays(plugged_locally_, &error);
+    ok = ReleaseUsbmmiddDisplays(plugged_locally_, error);
     if (ok) plugged_locally_ = 0;
   }
   if (ok) {
     LOG_INFO("Virtual display: usbmmidd monitor released");
-  } else {
-    LOG_WARN("Virtual display: release failed, error={}", error);
-    // Keep the owner eligible to retry after a physical-monitor hotplug.
-    active_.store(was_active, std::memory_order_relaxed);
+    return true;
   }
+  LOG_WARN("Virtual display: release failed, error={}", *error);
+  // Keep the owner eligible to retry after a physical-monitor hotplug.
+  active_.store(was_active, std::memory_order_relaxed);
+  return false;
 }
 
 }  // namespace crossdesk

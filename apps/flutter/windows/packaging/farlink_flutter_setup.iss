@@ -1,14 +1,14 @@
-; Farlink Flutter per-user Windows installer (Inno Setup 7.0.2+).
+; Farlink Flutter Windows installer (Inno Setup 7.0.2+).
 ;
 ; Compile with:
 ;   ISCC.exe --define=AppVersion=1.8.0-beta.8 --define=VersionNumeric=1.8.0.8
 ;     --define=PayloadDir=C:\path\to\Release --output-dir=C:\out farlink_flutter_setup.iss
 ;
 ; Deliberately mirrors apps\desktop\scripts\windows\farlink_setup.iss:
-;   * per-user install under %LOCALAPPDATA%\Programs\Farlink (no elevation required);
+;   * installs the relay under Program Files by default, with a per-user opt-out;
 ;   * shared AppId so upgrades replace legacy or previous Flutter installs cleanly;
 ;   * Start Menu always, desktop shortcut optional;
-;   * preserves user data under {app}\data and {app}\logs on uninstall.
+;   * keeps user state under %LOCALAPPDATA%\Programs\Farlink on upgrade and uninstall.
 
 #if Ver < EncodeVer(7, 0, 2)
   #error "Inno Setup 7.0.2 or newer is required (7.1.1 x64 recommended)."
@@ -46,16 +46,17 @@ AppPublisherURL={#FarlinkUrl}
 AppSupportURL={#FarlinkUrl}
 AppCopyright=Copyright (C) Farlink contributors
 
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
-DefaultDirName={localappdata}\Programs\{#FarlinkAppName}
+DefaultDirName={autopf}\{#FarlinkAppName}
 DefaultGroupName={#FarlinkAppName}
-DisableDirPage=auto
+DisableDirPage=yes
 DisableProgramGroupPage=yes
 AllowNoIcons=no
-UsePreviousAppDir=yes
+UsePreviousAppDir=no
 UsePreviousTasks=yes
 UsePreviousLanguage=yes
 UsePreviousSetupType=yes
@@ -96,6 +97,8 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+#include "..\..\..\desktop\scripts\windows\input_service.iss"
+
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "*.pdb,*.lib,*.exp"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -124,8 +127,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningFarlink();
-  Result := '';
+  Result := PrepareInputService();
+  if Result = '' then
+    StopRunningFarlink();
 end;
 
 function InitializeUninstall(): Boolean;

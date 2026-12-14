@@ -24,6 +24,7 @@
 #include "captured_nv12_frame.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
+#include "i444_frame.h"
 #include "stable_display_slots.h"
 
 namespace crossdesk {
@@ -41,6 +42,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
   int Stop() override;
   int SetCursorCapture(bool enabled) override {
     show_cursor_.store(enabled, std::memory_order_relaxed);
@@ -79,7 +81,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   void RefreshDisplayColorState(int monitor_index);
   OwnedCapturedNv12Frame ConvertFrame(int frame_monitor, const FrameCursor& cursor,
                                       bool* cursor_embedded,
-                                      CursorFrameCompositor& compositor);
+                                      CursorFrameCompositor& compositor, bool true_color,
+                                      const MiniRtcNativeVideoFrame*& planar);
   void ReleaseDuplication();
   HRESULT ReleaseAcquiredFrame();
 
@@ -118,6 +121,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<int> monitor_index_{0};
   std::atomic<bool> show_cursor_{true};
   std::thread thread_;
+  std::atomic<bool> true_color_{false};
+  minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;
   std::mutex switch_mutex_;

@@ -453,6 +453,18 @@ void ScreenCapturerX11::OnFrame() {
 
   const uint8_t* src_argb = reinterpret_cast<const uint8_t*>(image->data);
   const int src_stride_argb = image->bytes_per_line;
+  if (true_color_.load()) {
+    const auto* frame = planar_frames_.Convert(src_argb, src_stride_argb, width_, height_,
+                                                use_abgr_to_nv12_);
+    XDestroyImage(image);
+    if (frame && callback_) {
+      capture_error_count_ = 0;
+      const auto stream_id = MakeDisplayStreamId(monitor_index);
+      callback_(nullptr, static_cast<int>(minirtc::I444Size(*frame)), width_, height_,
+                stream_id.c_str(), frame);
+    }
+    return;
+  }
 
   const size_t y_size =
       static_cast<size_t>(width_) * static_cast<size_t>(height_);

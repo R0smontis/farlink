@@ -393,6 +393,17 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       return;
     }
 
+    const std::string stream_id = MakeDisplayStreamId(id);
+    CapturedCursorFrameScope cursor_scope(frame.cursor_captured);
+    if (true_color_.load()) {
+      const auto* planar = planar_frames_.Convert(reinterpret_cast<const uint8_t*>(frame.data),
+          static_cast<int>(frame.row_pitch), even_width, even_height);
+      if (planar)
+        on_data_(nullptr, static_cast<int>(minirtc::I444Size(*planar)), even_width,
+                 even_height, stream_id.c_str(), planar);
+      return;
+    }
+
     int nv12_size = even_width * even_height * 3 / 2;
 
     if (!nv12_frame_ || nv12_width_ != even_width ||
@@ -409,8 +420,6 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
                        (uint8_t*)(nv12_frame_ + even_width * even_height),
                        even_width, even_width, even_height);
 
-    const std::string stream_id = MakeDisplayStreamId(id);
-    CapturedCursorFrameScope cursor_scope(frame.cursor_captured);
     on_data_(nv12_frame_, nv12_size, even_width, even_height,
              stream_id.c_str(), nullptr);
   }

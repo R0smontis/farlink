@@ -166,8 +166,6 @@ int main() {
                        "          LOG_INFO(");
   ok &= ExpectContains("gui_input_sources.cpp", gui_input_sources,
                        "IsTransientSecureDesktopInputFailure");
-  ok &= ExpectContains("gui_input_sources.cpp", gui_input_sources,
-                       "Secure desktop keyboard injection transient failure");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,

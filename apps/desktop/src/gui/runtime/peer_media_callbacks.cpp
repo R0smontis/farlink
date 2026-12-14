@@ -1,5 +1,6 @@
 #include <display_stream_id.h>
 #include <libyuv.h>
+#include <i444_frame.h>
 #ifdef __APPLE__
 #include "platform/macos/gallery_nv12_scale.h"
 #include "platform/macos/video_pixel_format.h"
@@ -28,11 +29,10 @@ const MiniRtcNativeVideoFrame* GetNativeVideoFrame(const MiniRtcVideoFrame* fram
     return nullptr;
   }
   const auto* native = frame->native_frame;
-  return native->struct_size >=
-                     static_cast<uint32_t>(sizeof(MiniRtcNativeVideoFrame)) &&
-                 native->owner && native->copy_to_nv12
-             ? native
-             : nullptr;
+  if (native->struct_size < sizeof(*native) || !native->owner) return nullptr;
+  if (native->type == MiniRtcNativeVideoFrameCpuI444)
+    return minirtc::ValidI444(*native) ? native : nullptr;
+  return native->copy_to_nv12 ? native : nullptr;
 }
 
 }  // namespace
@@ -59,7 +59,9 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     const auto local_now_us = MiniRtcGetSystemTimeMicros(
         handler->IsDirect() ? handler->DirectPeer() : props->peer_);
     const auto* received_native = GetNativeVideoFrame(video_frame);
-    bool native_only = false;
+    // Planar I444 is submitted directly, including descriptors with no NV12
+    // conversion callback. Only the optional NV12 preview path is ineligible.
+    bool native_only = received_native && received_native->type == MiniRtcNativeVideoFrameCpuI444;
 #ifdef __APPLE__
     if (received_native && received_native->type == MiniRtcNativeVideoFrameCVPixelBuffer &&
         received_native->payload.cv_pixel_buffer) {

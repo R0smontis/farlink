@@ -25,7 +25,9 @@ typedef struct FarlinkCore FarlinkCore;
 // Zero-copy native video frame callback invoked from MiniRTC decode thread.
 // - On macOS/iOS: native_pixel_buffer is a CVPixelBufferRef valid for the
 //   duration of this callback (retain if held asynchronously).
-// - Fallback: nv12_data / nv12_size carries tightly packed NV12 planes.
+// - Fallback: nv12_data / nv12_size carries tightly packed NV12 planes
+//   (width * height * 3 / 2), or tightly packed BGRA8 (width * height * 4)
+//   for True Color 4:4:4 software/planar output.
 typedef void (*FarlinkVideoFrameCallback)(void* user_data,
                                           const char* remote_id,
                                           int32_t width,
@@ -138,6 +140,11 @@ FARLINK_CORE_API int32_t farlink_core_session_set_host_mute(
     FarlinkCore* core, const char* remote_id, int32_t muted);
 FARLINK_CORE_API int32_t farlink_core_session_set_privacy(
     FarlinkCore* core, const char* remote_id, int32_t enabled);
+// Request the controller's physical pixel size and negotiated capture rate.
+// enabled=false requires width=height=fps=0. Returns 0 when queued.
+FARLINK_CORE_API int32_t farlink_core_session_set_super_screen(
+    FarlinkCore* core, const char* remote_id, int32_t enabled,
+    int32_t width, int32_t height, int32_t fps);
 
 // Isolated file-transfer command group. Call on the same UI thread as tick.
 // `open` is a LOCAL, explicit connection-scoped consent action: it uses the

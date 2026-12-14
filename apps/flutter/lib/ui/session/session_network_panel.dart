@@ -602,31 +602,47 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
   }
 }
 
-enum _HudMetricField {
-  rtt('网络延时'),
-  frameLatency('帧延时'),
-  fps('帧率'),
-  loss('丢包率'),
-  bitrate('带宽占用'),
-  resolution('分辨率'),
-  codec('编解码'),
-  channel('连接通道');
-
-  const _HudMetricField(this.label);
-  final String label;
+String _shortResolutionLabel(int width, int height) {
+  if (width <= 0 || height <= 0) return '—';
+  final longEdge = math.max(width, height);
+  final shortEdge = math.min(width, height);
+  if (longEdge >= 3800 || shortEdge >= 2100) return '4K';
+  if (longEdge >= 2500 || shortEdge >= 1400) return '2K';
+  if (shortEdge >= 1000) return '1080P';
+  if (shortEdge >= 700) return '720P';
+  return '${shortEdge}P';
 }
 
-/// 黑色底可调位置与大小的网络状态悬浮小窗 (`显示网络状态` / `常驻显示网络状态` 控制)。
+String _uuChannelTag(_NetworkReadout s) {
+  if (s.lanAddress.isNotEmpty || s.traversal == 'lan') return 'UDP LAN';
+  return switch (s.traversal) {
+    'direct' => 'UDP P2P',
+    'relay' => 'RELAY',
+    _ => 'UDP',
+  };
+}
+
+String _formatHudClock(Duration d) {
+  final secs = d.inSeconds < 0 ? 0 : d.inSeconds;
+  final h = (secs ~/ 3600).toString().padLeft(2, '0');
+  final m = ((secs ~/ 60) % 60).toString().padLeft(2, '0');
+  final s = (secs % 60).toString().padLeft(2, '0');
+  return '$h:$m:$s';
+}
+
+/// UU 远程风格半透明、点击穿透、单列纯数值悬浮网络状态条（桌面端默认右下角）。
 class SessionNetworkHudOverlay extends ConsumerStatefulWidget {
   const SessionNetworkHudOverlay({
     super.key,
     required this.viewport,
     required this.visible,
+    this.duration,
     this.onClose,
   });
 
   final Size viewport;
   final bool visible;
+  final ValueListenable<Duration>? duration;
   final VoidCallback? onClose;
 
   @override
@@ -636,125 +652,6 @@ class SessionNetworkHudOverlay extends ConsumerStatefulWidget {
 
 class _SessionNetworkHudOverlayState
     extends ConsumerState<SessionNetworkHudOverlay> {
-  final Set<_HudMetricField> _fields = {
-    _HudMetricField.rtt,
-    _HudMetricField.fps,
-    _HudMetricField.loss,
-    _HudMetricField.bitrate,
-    _HudMetricField.codec,
-    _HudMetricField.channel,
-  };
-  Offset? _position;
-  double _width = 212;
-  double _height = 172;
-  double _fontSize = 11.0;
-  bool _showLabels = true;
-  bool _locked = false;
-
-  Future<void> _openSettings() async {
-    final ctrl = ref.read(farlinkControllerProvider.notifier);
-    await showShadDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final uiState = ref.watch(
-            farlinkControllerProvider.select(
-              (s) => (
-                opacity: s.statsOverlayOpacity,
-                horizontal: s.statsOverlayHorizontal,
-              ),
-            ),
-          );
-          void update(VoidCallback fn) {
-            setState(fn);
-            setDialogState(() {});
-          }
-
-          return ShadDialog(
-            title: const Text('网络悬浮窗设置'),
-            actions: [
-              ShadButton.outline(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('完成'),
-              ),
-            ],
-            child: SizedBox(
-              width: 300,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final f in _HudMetricField.values)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: ShadCheckbox(
-                        value: _fields.contains(f),
-                        onChanged: (v) => update(() {
-                          if (v) {
-                            _fields.add(f);
-                          } else if (_fields.length > 1) {
-                            _fields.remove(f);
-                          }
-                        }),
-                        label: Text(f.label),
-                      ),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: ShadCheckbox(
-                      value: _showLabels,
-                      onChanged: (v) => update(() => _showLabels = v),
-                      label: const Text('显示字段名'),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: ShadCheckbox(
-                      value: uiState.horizontal,
-                      onChanged: (v) {
-                        ctrl.setStatsOverlayHorizontal(v);
-                        update(() {
-                          if (v && _width < 320) {
-                            _width = 400;
-                            _height = 84;
-                          } else if (!v && _height < 140) {
-                            _width = 212;
-                            _height = 172;
-                          }
-                        });
-                      },
-                      label: const Text('横向紧凑排列'),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text('字号 ${_fontSize.toStringAsFixed(0)}'),
-                  ShadSlider(
-                    initialValue: _fontSize,
-                    min: 10,
-                    max: 18,
-                    divisions: 8,
-                    onChanged: (v) => update(() => _fontSize = v),
-                  ),
-                  const SizedBox(height: 6),
-                  Text('背景不透明度 ${(uiState.opacity * 100).round()}%'),
-                  ShadSlider(
-                    initialValue: uiState.opacity,
-                    min: 0.4,
-                    max: 1.0,
-                    divisions: 12,
-                    onChanged: (v) {
-                      ctrl.setStatsOverlayOpacity(v);
-                      setDialogState(() {});
-                    },
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -769,269 +666,84 @@ class _SessionNetworkHudOverlayState
       farlinkControllerProvider.select(
         (v) => (
           opacity: v.statsOverlayOpacity,
-          horizontal: v.statsOverlayHorizontal,
+          showLabels: v.statsOverlayShowLabels,
         ),
       ),
     );
 
-    final maxW = math.max(160.0, widget.viewport.width - 16);
-    final maxH = math.max(76.0, widget.viewport.height - 16);
-    final w = _width.clamp(math.min(156.0, maxW), maxW).toDouble();
-    final h = _height.clamp(math.min(72.0, maxH), maxH).toDouble();
-    final offset = _position ?? const Offset(16, 54);
-    final at = Offset(
-      offset.dx
-          .clamp(8.0, math.max(8.0, widget.viewport.width - w - 8))
-          .toDouble(),
-      offset.dy
-          .clamp(8.0, math.max(8.0, widget.viewport.height - h - 8))
-          .toDouble(),
-    );
+    const fg = Color(0xFFF3F4F6);
+    const muted = Color(0xFFB4BAC6);
+    final lossText = s.videoLoss != null
+        ? '${(s.videoLoss! * 100).toStringAsFixed(1)}% loss'
+        : '0.0% loss';
+    final frmText = s.frameLatencyMs != null
+        ? '${s.frameLatencyMs!.round()} ms frm.'
+        : null;
+    final resText = _shortResolutionLabel(s.width, s.height);
 
-    const fg = Color(0xFFF4F4F6);
-    const muted = Color(0xFFA1A7B3);
-    final rttColor = s.rttMs == null
-        ? fg
-        : s.rttMs! <= 40
-        ? const Color(0xFF4ADE80)
-        : s.rttMs! <= 100
-        ? const Color(0xFFFBBF24)
-        : const Color(0xFFF87171);
-
-    final metrics = <(String, String, Color?)>[
-      if (_fields.contains(_HudMetricField.rtt))
-        ('延时', _formatRtt(s.rttMs), rttColor),
-      if (_fields.contains(_HudMetricField.frameLatency))
-        (
-          '帧延时',
-          s.frameLatencyMs != null
-              ? '${s.frameLatencyMs!.toStringAsFixed(1)} ms'
-              : '—',
-          null,
+    Widget buildColumn(Duration elapsed) {
+      final rows = <(String, String)>[
+        ('时长', _formatHudClock(elapsed)),
+        ('通道', _uuChannelTag(s)),
+        ('帧率', s.fps > 0 ? '${s.fps} fps' : '0 fps'),
+        ('带宽', formatBitrateBps(s.videoBitrateBps)),
+        ('延迟', _formatRtt(s.rttMs)),
+        if (frmText != null) ('帧延迟', frmText),
+        ('丢包', lossText),
+        if (resText != '—') ('画质', resText),
+      ];
+      return DefaultTextStyle(
+        style: const TextStyle(
+          fontSize: 11.5,
+          height: 1.32,
+          color: fg,
+          fontFeatures: [FontFeature.tabularFigures()],
         ),
-      if (_fields.contains(_HudMetricField.fps))
-        ('帧率', s.fps > 0 ? '${s.fps} fps' : '—', null),
-      if (_fields.contains(_HudMetricField.loss))
-        (
-          '丢包',
-          s.videoLoss != null
-              ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%'
-              : '0.0%',
-          null,
-        ),
-      if (_fields.contains(_HudMetricField.bitrate))
-        ('带宽', formatBitrateBps(s.videoBitrateBps), null),
-      if (_fields.contains(_HudMetricField.resolution))
-        ('分辨率', s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '—', null),
-      if (_fields.contains(_HudMetricField.codec))
-        ('编码', s.codecName ?? '—', null),
-      if (_fields.contains(_HudMetricField.channel))
-        ('通道', _channelLabel(s), null),
-    ];
-
-    final headerControls = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (!_locked)
-          GestureDetector(
-            onTap: _openSettings,
-            child: const Padding(
-              padding: EdgeInsets.all(2),
-              child: Icon(
-                LucideIcons.slidersHorizontal,
-                size: 12,
-                color: muted,
-                semanticLabel: '悬浮窗设置',
-              ),
-            ),
-          ),
-        GestureDetector(
-          onTap: () => setState(() => _locked = !_locked),
-          child: Padding(
-            padding: const EdgeInsets.all(2),
-            child: Icon(
-              _locked ? LucideIcons.lock : LucideIcons.lockOpen,
-              size: 12,
-              color: _locked ? fg : muted,
-              semanticLabel: _locked ? '解锁悬浮窗' : '锁定悬浮窗',
-            ),
-          ),
-        ),
-        if (widget.onClose != null && !_locked)
-          GestureDetector(
-            onTap: widget.onClose,
-            child: const Padding(
-              padding: EdgeInsets.all(2),
-              child: Icon(
-                LucideIcons.x,
-                size: 12,
-                color: muted,
-                semanticLabel: '关闭网络悬浮窗',
-              ),
-            ),
-          ),
-      ],
-    );
-
-    Widget buildBody() {
-      if (uiPrefs.horizontal) {
-        return Wrap(
-          spacing: 10,
-          runSpacing: 4,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            for (final (label, val, color) in metrics)
+            for (final (label, val) in rows)
               Text.rich(
                 TextSpan(
                   children: [
-                    if (_showLabels)
+                    if (uiPrefs.showLabels)
                       TextSpan(
                         text: '$label ',
-                        style: TextStyle(fontSize: _fontSize, color: muted),
+                        style: const TextStyle(color: muted, fontSize: 10.5),
                       ),
-                    TextSpan(
-                      text: val,
-                      style: TextStyle(
-                        fontSize: _fontSize,
-                        fontWeight: FontWeight.w600,
-                        color: color ?? fg,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
+                    TextSpan(text: val),
                   ],
                 ),
+                maxLines: 1,
+                softWrap: false,
               ),
           ],
-        );
-      }
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final (label, val, color) in metrics)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 1.5),
-              child: Row(
-                children: [
-                  if (_showLabels)
-                    Text(
-                      label,
-                      style: TextStyle(fontSize: _fontSize, color: muted),
-                    ),
-                  if (_showLabels) const Spacer(),
-                  Flexible(
-                    child: Text(
-                      val,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: _fontSize,
-                        fontWeight: FontWeight.w600,
-                        color: color ?? fg,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
+        ),
       );
     }
 
-    final hudBox = Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF1A1C20).withValues(alpha: uiPrefs.opacity),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0x33FFFFFF)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x45000000),
-            blurRadius: 12,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: IgnorePointer(
-              ignoring: _locked,
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onPanUpdate: _locked
-                    ? null
-                    : (d) => setState(() => _position = at + d.delta),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            '网络监控',
-                            style: TextStyle(
-                              fontSize: math.max(10.5, _fontSize - 0.5),
-                              fontWeight: FontWeight.w600,
-                              color: fg,
-                            ),
-                          ),
-                          const Spacer(),
-                          const SizedBox(width: 44),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Expanded(
-                        child: SingleChildScrollView(child: buildBody()),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(top: 5, right: 6, child: headerControls),
-          if (!_locked)
-            Positioned(
-              right: 2,
-              bottom: 2,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.resizeDownRight,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanUpdate: (d) => setState(() {
-                    _width = (w + d.delta.dx).clamp(
-                      math.min(156.0, maxW),
-                      maxW,
-                    );
-                    _height = (h + d.delta.dy).clamp(
-                      math.min(72.0, maxH),
-                      maxH,
-                    );
-                  }),
-                  child: const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: Icon(
-                      LucideIcons.grip,
-                      size: 11,
-                      color: muted,
-                      semanticLabel: '调整悬浮窗大小',
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
+    final content = widget.duration != null
+        ? ValueListenableBuilder<Duration>(
+            valueListenable: widget.duration!,
+            builder: (_, d, __) => buildColumn(d),
+          )
+        : buildColumn(Duration.zero);
 
     return Positioned(
       key: const ValueKey('session-network-hud'),
-      left: at.dx,
-      top: at.dy,
-      width: w,
-      height: h,
-      child: hudBox,
+      right: 14,
+      bottom: 14,
+      child: IgnorePointer(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1F232B).withValues(alpha: uiPrefs.opacity),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: content,
+        ),
+      ),
     );
   }
 }

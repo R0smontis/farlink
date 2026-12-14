@@ -10,6 +10,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 
 #include <atomic>
+#include <bitset>
 
 #include "device_controller.h"
 #include "macos_keyboard_modifier_state.h"
@@ -73,6 +74,8 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   CFRunLoopRef hooked_run_loop_ = nullptr;
   CGEventSourceRef inject_event_source_ = nullptr;
   ShortcutMode shortcut_mode_ = ShortcutMode::kSendToRemote;
+  // Track consumed VK edges even if a modifier is released before the key.
+  std::bitset<256> suppressed_system_shortcuts_;
  public:
   // Written only on the tap thread and at hook/unhook time; the tracker is
   // the side-aware replacement for the type-collapsed flag booleans this

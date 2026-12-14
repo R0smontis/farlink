@@ -2,6 +2,19 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  var closeToTrayEnabled = true
+
+  // window_manager owns the NSWindowDelegate. Intercept the close itself so
+  // the Flutter view and any separate session window stay alive and the
+  // Dock icon remains available for reopening the main window.
+  override func close() {
+    if closeToTrayEnabled {
+      orderOut(nil)
+    } else {
+      super.close()
+    }
+  }
+
   override func awakeFromNib() {
     let engine = FlutterEngine(
       name: "io.flutter",

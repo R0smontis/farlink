@@ -52,6 +52,7 @@ inline constexpr char kCrossDeskVirtualDisplayUnplugCommand[] =
 struct VirtualDisplayMode {
   int width = 0;
   int height = 0;
+  int refresh_hz = 0;
   bool operator==(const VirtualDisplayMode& other) const {
     return width == other.width && height == other.height;
   }
@@ -135,8 +136,10 @@ inline bool ResolveVirtualDisplayModeForApply(
 
 // "virtual-display-plug:1920x1080"
 inline std::string BuildVirtualDisplayPlugCommand(VirtualDisplayMode mode) {
-  return std::string(kCrossDeskVirtualDisplayPlugCommandPrefix) +
-         std::to_string(mode.width) + "x" + std::to_string(mode.height);
+  std::string command = std::string(kCrossDeskVirtualDisplayPlugCommandPrefix) +
+      std::to_string(mode.width) + "x" + std::to_string(mode.height);
+  if (mode.refresh_hz > 0) command += "@" + std::to_string(mode.refresh_hz);
+  return command;
 }
 
 inline bool ParseVirtualDisplayPlugCommand(const std::string& command,
@@ -153,11 +156,20 @@ inline bool ParseVirtualDisplayPlugCommand(const std::string& command,
   char* end = nullptr;
   const long width = std::strtol(payload.c_str(), &end, 10);
   if (end != payload.c_str() + separator) return false;
-  const long height = std::strtol(payload.c_str() + separator + 1, &end, 10);
+  const char* height_start = payload.c_str() + separator + 1;
+  const long height = std::strtol(height_start, &end, 10);
+  if (end == height_start) return false;
+  long refresh_hz = 0;
+  if (*end == '@') {
+    const char* refresh_start = end + 1;
+    refresh_hz = std::strtol(refresh_start, &end, 10);
+    if (end == refresh_start || refresh_hz < 1 || refresh_hz > 1000) return false;
+  }
   if (end == nullptr || *end != '\0') return false;
   if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
   mode->width = static_cast<int>(width);
   mode->height = static_cast<int>(height);
+  mode->refresh_hz = static_cast<int>(refresh_hz);
   return true;
 }
 

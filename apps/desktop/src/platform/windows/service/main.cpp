@@ -3,6 +3,7 @@
 #include <iostream>
 #include <string>
 
+#include "input_service_security.h"
 #include "service_host.h"
 
 namespace {
@@ -18,11 +19,13 @@ std::wstring GetExecutablePath() {
 
 void PrintUsage() {
   std::cout
-      << "CrossDesk Windows service skeleton\n"
+      << "Farlink Windows input service\n"
       << "  --service    Run under the Windows Service Control Manager\n"
       << "  --console    Run the service loop in console mode\n"
       << "  --install    Install the service for the current executable\n"
       << "  --install-autostart Install and configure automatic startup\n"
+      << "  --bootstrap-service Install, start and verify the input service\n"
+      << "  --prepare-install Check the installation directory and stop the previous service\n"
       << "  --uninstall  Remove the installed service\n"
       << "  --start      Start the installed service\n"
       << "  --stop       Stop the installed service\n"
@@ -34,14 +37,24 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  crossdesk::CrossDeskServiceHost host;
-
   if (argc <= 1) {
     PrintUsage();
     return 0;
   }
 
   std::string command = argv[1];
+  if (command == "--prepare-install") {
+    return crossdesk::input_service::AdministratorProcess() &&
+           crossdesk::input_service::ProtectedInstallDirectory(true) &&
+           crossdesk::StopCrossDeskService() ? 0 : 1;
+  }
+  crossdesk::CrossDeskServiceHost host;
+  if (command == "--bootstrap-service") {
+    const auto executable_path = GetExecutablePath();
+    return crossdesk::input_service::AdministratorProcess() &&
+           crossdesk::RepairCrossDeskService(executable_path) &&
+           crossdesk::SetCrossDeskServiceAutoStart(true) ? 0 : 1;
+  }
   if (command == "--service") {
     return host.RunAsService();
   }

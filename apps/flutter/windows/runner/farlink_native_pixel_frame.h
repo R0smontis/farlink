@@ -44,6 +44,33 @@ struct NativePixelFrame {
     return true;
   }
 
+  bool WriteBgra(const uint8_t* src, size_t w, size_t h) {
+    return WriteBgra(src, w, h, [](size_t bytes) {
+      return std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bytes]);
+    });
+  }
+
+  template <typename Allocate>
+  bool WriteBgra(const uint8_t* src, size_t w, size_t h, Allocate&& allocate) {
+    const size_t bytes = w * h * 4;
+    if (bytes > capacity_) {
+      auto grown = allocate(bytes);
+      if (!grown) return false;
+      pixels_ = std::move(grown);
+      capacity_ = bytes;
+    }
+    uint8_t* dst = pixels_.get();
+    for (size_t i = 0; i < bytes; i += 4) {
+      dst[i + 0] = src[i + 2];
+      dst[i + 1] = src[i + 1];
+      dst[i + 2] = src[i + 0];
+      dst[i + 3] = 255;
+    }
+    width = w;
+    height = h;
+    return true;
+  }
+
  private:
   std::unique_ptr<uint8_t[]> pixels_;
   size_t capacity_ = 0;

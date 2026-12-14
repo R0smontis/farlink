@@ -109,9 +109,8 @@ void main() {
     expect(appearance(), Brightness.dark);
   });
 
-  testWidgets('edit tier names and caps independently of quality and retain invalid edits', (tester) async {
+  testWidgets('unified quality presets merge resolution and bitrate without duplicate tier rows', (tester) async {
     final ctrl = _PreferencesController();
-    ctrl.saved['bitrate_tiers'] = defaultBitrateTiers.map((e) => e.toJson()).toList();
     ctrl.publish();
     ctrl.state = ctrl.state.copyWith(activeSessionId: 'viewer', sessionOverrides: const {
       'viewer': RemoteSessionState(remoteId: 'viewer', displayName: 'Studio', status: 'connected'),
@@ -125,25 +124,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('编辑档位码率'));
-    await tester.pumpAndSettle();
-    final inputs = find.byType(EditableText);
-    await tester.enterText(inputs.at(0), 'Studio');
-    await tester.enterText(inputs.at(1), '501');
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('1–500 Mbps'), findsOneWidget);
-    expect(ctrl.state.bitrateTiers[1], const BitrateTier('高', 30));
-    await tester.enterText(inputs.at(1), '320');
-    ctrl.acceptWrite = false;
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(find.text('码率档位未保存。'), findsOneWidget);
-    ctrl.acceptWrite = true;
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(ctrl.state.bitrateTiers[1], const BitrateTier('Studio', 320));
-    expect(find.text('编辑档位码率（Mbps）'), findsNothing);
+    expect(find.text('原画'), findsOneWidget);
+    expect(find.text('30M'), findsOneWidget);
+    expect(find.text('超清'), findsOneWidget);
+    expect(find.text('14M'), findsOneWidget);
+    expect(find.text('高清'), findsOneWidget);
+    expect(find.text('8M'), findsOneWidget);
+    expect(find.text('标清'), findsOneWidget);
+    expect(find.text('省流'), findsOneWidget);
+    expect(find.text('编辑档位码率'), findsNothing);
   });
 
   testWidgets('assist clipboard is opt-in, foreground-only and never connects automatically', (tester) async {

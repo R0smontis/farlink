@@ -272,14 +272,19 @@ int main() {
            "rejected frame-rate preference must leave the default in place");
   }
 
-  // 7. True color is opt-in. Loading and saving either choice must preserve it.
+  // 7. A missing setting permits true color. Explicit choices survive reloads.
   SeedIni(config, "[Settings]\nvideo_true_color_444 = 2\n");
   Expect(!ConfigCenter(config).IsVideoTrueColor444(), "invalid 4:4:4 preference must be off");
   fs::remove(config);
   {
     ConfigCenter fresh(config);
-    Expect(!fresh.IsVideoTrueColor444(), "fresh profile must use 4:2:0");
-    Expect(fresh.SetVideoTrueColor444(true) == 0, "must persist 4:4:4");
+    Expect(fresh.IsVideoTrueColor444(), "fresh profile must allow 4:4:4 negotiation");
+    Expect(fresh.SetVideoTrueColor444(false) == 0, "must persist an explicit opt-out");
+  }
+  {
+    ConfigCenter disabled(config);
+    Expect(!disabled.IsVideoTrueColor444(), "an explicit 0 overrides the default");
+    Expect(disabled.SetVideoTrueColor444(true) == 0, "must persist 4:4:4");
   }
   {
     ConfigCenter saved(config);

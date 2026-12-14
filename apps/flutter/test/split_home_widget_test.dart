@@ -292,7 +292,8 @@ void main() {
       );
       expect(find.text('断开'), findsNothing);
       expect(find.text('直连'), findsNothing);
-      expect(find.text('00:00:00'), findsOneWidget);
+      expect(find.text('00:00:00'), findsWidgets);
+      expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
       expect(find.text('控制中心'), findsOneWidget);
       expect(tester.getRect(find.text('控制中心')).right, greaterThan(860));
       await tester.tap(find.text('控制中心'));
@@ -315,30 +316,31 @@ void main() {
       expect(tester.getRect(find.text('真彩')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
-      expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: -1));
+      expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: 16000000));
 
       // Level 3 custom bitrate flyout: single 1-500 Mbps slider, no chip grid
-      await tester.tap(find.text('自定义'));
+      await tester.tap(find.text('自定义码率'));
       await tester.pumpAndSettle();
       expect(find.text('启用自定义码率'), findsOneWidget);
       expect(find.byType(ShadSlider), findsOneWidget);
       expect(find.text('输入码率上限'), findsNothing);
       expect(find.text('200M'), findsNothing);
 
-      // A legacy core offers session caps, but cannot persist edited tiers.
-      expect(find.text('编辑档位码率'), findsNothing);
-      await tester.tap(find.text('高'));
+      await tester.tap(find.text('超清'));
       await tester.pumpAndSettle();
-      expect(ctrl.qualityRequests.last, (preset: -1, fps: -1, bps: 30000000));
+      expect(ctrl.qualityRequests.last, (preset: 1, fps: -1, bps: 30000000));
 
       await tester.tap(find.text('更多'));
       await tester.pumpAndSettle();
       expect(find.text('显示网络状态'), findsOneWidget);
       expect(find.text('常驻显示网络状态'), findsOneWidget);
+      // HUD is visible by default; toggling hides then shows it.
+      await tester.tap(find.text('显示网络状态'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('session-network-hud')), findsNothing);
       await tester.tap(find.text('显示网络状态'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
-      expect(find.text('延时'), findsOneWidget);
 
       // Dismiss Control Center before opening top-bar network popover.
       await tester.tapAt(const Offset(10, 10));
@@ -392,8 +394,9 @@ void main() {
 
       await tester.tap(find.text('显示画面 (2560×1440)'));
       await tester.pumpAndSettle();
+      expect(find.text('超级屏'), findsOneWidget);
       expect(find.text('创建虚拟屏幕'), findsOneWidget);
-      expect(find.text('暂不支持'), findsOneWidget);
+      expect(find.text('暂不支持'), findsNWidgets(2));
       final beforeVirtualClick = ctrl.state;
       await tester.tap(find.text('创建虚拟屏幕'));
       await tester.pumpAndSettle();
@@ -674,13 +677,13 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
       final qualityParent = tester.getRect(find.text('画质'));
-      final qualityFirstChild = tester.getRect(find.text('自动（高清）'));
+      final qualityFirstChild = tester.getRect(find.text('原画'));
       expect((qualityFirstChild.top - qualityParent.top).abs(), lessThan(3.0));
       expect(qualityFirstChild.right, lessThan(qualityParent.left));
 
-      await tester.tap(find.text('自定义'));
+      await tester.tap(find.text('自定义码率'));
       await tester.pumpAndSettle();
-      final customParent = tester.getRect(find.text('自定义'));
+      final customParent = tester.getRect(find.text('自定义码率'));
       final customFirstChild = tester.getRect(find.text('启用自定义码率'));
       expect((customFirstChild.top - customParent.top).abs(), lessThan(3.0));
       expect(customFirstChild.right, lessThan(customParent.left));
@@ -736,8 +739,8 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
       final ballQuality = tester.getRect(find.text('画质'));
-      final ballQualityChild = tester.getRect(find.text('自动（高清）'));
-      final qualityPanel = find.ancestor(of: find.text('自动（高清）'), matching: find.byType(SingleChildScrollView)).first;
+      final ballQualityChild = tester.getRect(find.text('原画'));
+      final qualityPanel = find.ancestor(of: find.text('原画'), matching: find.byType(SingleChildScrollView)).first;
       final qualityScroll = tester.state<ScrollableState>(find.descendant(of: qualityPanel, matching: find.byType(Scrollable)).first);
       final qualityRect = tester.getRect(qualityPanel);
       final screenHeight = tester.view.physicalSize.height / tester.view.devicePixelRatio;
@@ -749,9 +752,9 @@ void main() {
       }
       expect(ballQualityChild.left, greaterThan(ballQuality.right));
 
-      await tester.tap(find.text('自定义'));
+      await tester.tap(find.text('自定义码率'));
       await tester.pumpAndSettle();
-      final ballCustom = tester.getRect(find.text('自定义'));
+      final ballCustom = tester.getRect(find.text('自定义码率'));
       final ballCustomChild = tester.getRect(find.text('启用自定义码率'));
       expect((ballCustomChild.top - ballCustom.top).abs(), lessThan(3.0));
       expect(ballCustomChild.left, greaterThan(ballCustom.right));

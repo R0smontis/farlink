@@ -18,12 +18,18 @@ class IncomingSessions {
     Clock::time_point connected;
     std::chrono::system_clock::time_point started;
     uint64_t clipboard_grant = 0;
+    bool clipboard_requested = true;
+    bool watch_only = false;
   };
 
   void Connected(const std::string& id, uint64_t transport) {
     const auto it = rows_.find(id);
     if (it != rows_.end() && it->second.transport == transport) return;
-    rows_.insert_or_assign(id, Entry{++next_, transport, Clock::now(), std::chrono::system_clock::now()});
+    // One fresh generation for this admission. Repeated Connected notifications
+    // must keep both the ticket and any explicit clipboard opt-out intact.
+    const auto ticket = ++next_;
+    rows_.insert_or_assign(id, Entry{ticket, transport, Clock::now(),
+                                    std::chrono::system_clock::now(), ticket});
   }
   // Leave no admission available while the runtime drains the old file work.
   bool RetireReplaced(const std::string& id, uint64_t transport) {
@@ -40,9 +46,20 @@ class IncomingSessions {
   bool SetClipboard(const std::string& id, uint64_t ticket, bool enabled) {
     auto it = rows_.find(id);
     if (it == rows_.end() || it->second.ticket != ticket) return false;
-    auto& grant = it->second.clipboard_grant;
-    if (enabled != (grant != 0)) grant = enabled ? ++next_ : 0;
+    it->second.clipboard_requested = enabled;
+    UpdateClipboardGrant(it->second);
     return true;
+  }
+  bool SetWatchOnly(const std::string& id, bool watch_only) {
+    auto it = rows_.find(id);
+    if (it == rows_.end() || it->second.watch_only == watch_only) return false;
+    it->second.watch_only = watch_only;
+    UpdateClipboardGrant(it->second);
+    return true;
+  }
+  bool WatchOnly(const std::string& id) const {
+    const auto it = rows_.find(id);
+    return it != rows_.end() && it->second.watch_only;
   }
   uint64_t ClipboardGrant(const std::string& id) const {
     const auto it = rows_.find(id);
@@ -59,6 +76,11 @@ class IncomingSessions {
   const auto& rows() const { return rows_; }
 
  private:
+  void UpdateClipboardGrant(Entry& entry) {
+    const bool enabled = entry.clipboard_requested && !entry.watch_only;
+    if (enabled != (entry.clipboard_grant != 0)) entry.clipboard_grant = enabled ? ++next_ : 0;
+  }
+
   uint64_t next_ = 0;
   uint64_t last_file_revocation_ = 0;
   std::map<std::string, Entry> rows_;

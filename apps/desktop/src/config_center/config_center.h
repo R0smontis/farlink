@@ -508,7 +508,7 @@ class ConfigCenter {
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> remote_assist_allowed_{false};
   std::atomic<bool> confirm_incoming_connections_{false};
-  std::atomic<bool> host_file_transfer_allowed_{false};
+  std::atomic<bool> host_file_transfer_allowed_{true};
   std::atomic<bool> share_lan_wake_mac_{true};
   std::atomic<bool> headless_virtual_display_{false};
   std::atomic<bool> account_auto_trust_enabled_{true};
@@ -518,7 +518,7 @@ class ConfigCenter {
   std::atomic<bool> pause_video_when_minimized_{true};
   std::atomic<int> mouse_sensitivity_percent_{100};
   std::atomic<int> video_frame_rate_preference_{60};
-  std::atomic<int> video_true_color_444_{0};
+  std::atomic<int> video_true_color_444_{1};
   int legacy_wheel_sensitivity_percent_ = 100;
   std::map<std::string, int> device_wheel_sensitivity_;
   std::map<std::string, int> device_keyboard_shortcut_mode_;

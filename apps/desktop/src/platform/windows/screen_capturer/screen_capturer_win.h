@@ -24,6 +24,7 @@
 #include "privacy_controller.h"
 // Relative: platform include directories stay private to the capture target.
 #include "../virtual_display/virtual_display_provisioner.h"
+#include "../virtual_display/super_screen_policy.h"
 #include "../service/shared_capture_configuration.h"
 #include "headless_recovery.h"
 
@@ -41,6 +42,11 @@ class ScreenCapturerWin : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetTrueColorEnabled(bool enabled) override {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    true_color_ = enabled;
+    if (impl_) impl_->SetTrueColorEnabled(enabled);
+  }
   int Stop() override;
   // Queues the change for the capture-management thread, which applies it to
   // the current backend (including secure-desktop capture).
@@ -76,6 +82,15 @@ class ScreenCapturerWin : public ScreenCapturer {
   void SetPrivacyController(PrivacyController* privacy) override { privacy_ = privacy; }
   // Set before Init(), while capture is stopped.
   void SetUnattendedHost(bool enabled) { unattended_host_ = enabled; }
+  // Pins the existing video stream slot 0 to a confirmed virtual output.
+  void SetSuperScreenDisplay(const std::wstring& device_name,
+                             super_screen_policy::Mode mode);
+  bool HasCapturedSuperScreenMode() const {
+    return super_screen_frame_ready_.load(std::memory_order_acquire);
+  }
+  bool HasCapturedAnyFrame() const {
+    return backend_frame_received_.load(std::memory_order_acquire);
+  }
   // Query synchronously inside the frame callback, on the delivering thread.
   // This describes the actual frame, independently of service status polling.
   static bool CurrentFrameIsFromSecureDesktop();
@@ -86,6 +101,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // management thread) against the public entry points that dereference it.
   // Lock order: impl_mutex_ before alias_mutex_; never the reverse.
   mutable std::mutex impl_mutex_;
+  bool true_color_ = false;
   bool unattended_host_ = false;
   bool PrepareUnattendedDisplay();
   void UpdateNativeCursor(ScreenCapturer* backend);
@@ -111,6 +127,10 @@ class ScreenCapturerWin : public ScreenCapturer {
   std::atomic<bool> native_output_logged_{false};
   std::atomic<bool> native_output_error_logged_{false};
   std::atomic<bool> running_{false};
+  std::atomic<bool> super_screen_requested_{false};
+  std::atomic<bool> super_screen_frame_ready_{false};
+  std::atomic<int> super_screen_width_{0}, super_screen_height_{0};
+  std::wstring super_screen_device_name_;  // updated before Start, under alias_mutex_
   std::atomic<ULONGLONG> last_capture_progress_tick_{0};
   std::atomic<bool> backend_frame_received_{false}, backend_reset_pending_{false};
   std::atomic<bool> display_probe_requested_{false};

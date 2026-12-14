@@ -100,10 +100,7 @@ class MacTrueColorTexture {
     if (transfer_) CFRelease(transfer_);
   }
 
-  CVPixelBufferRef Convert(CVPixelBufferRef source) {
-    const auto w = CVPixelBufferGetWidth(source);
-    const auto h = CVPixelBufferGetHeight(source);
-    if (!transfer_ && VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return nullptr;
+  CVPixelBufferRef Allocate(size_t w, size_t h) {
     if (!pool_ || width_ != w || height_ != h) {
       if (pool_) CFRelease(pool_);
       pool_ = nullptr;
@@ -113,6 +110,13 @@ class MacTrueColorTexture {
     }
     CVPixelBufferRef output = nullptr;
     if (CVPixelBufferPoolCreatePixelBuffer(nullptr, pool_, &output) != kCVReturnSuccess) return nullptr;
+    return output;
+  }
+
+  CVPixelBufferRef Convert(CVPixelBufferRef source) {
+    if (!transfer_ && VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return nullptr;
+    auto output = Allocate(CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source));
+    if (!output) return nullptr;
     if (VTPixelTransferSessionTransferImage(transfer_, source, output) == noErr) return output;
     CFRelease(output);
     return nullptr;

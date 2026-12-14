@@ -545,6 +545,12 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nText)(JNIEnv* env, jclass, jlong h
   // Java supplies standard UTF-8, including supplementary Unicode characters.
   s->Send(kKeyboardStream, action.to_json());
 }
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nWatchOnly)(
+    JNIEnv*, jclass, jlong handle, jboolean enabled) {
+  auto* s = From(handle);
+  if (s) s->Send(kControlStream, json{{"type", "session_watch_only"},
+                                    {"enabled", enabled == JNI_TRUE}}.dump());
+}
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nControl)(
     JNIEnv*, jclass, jlong handle, jint type, jint value) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;

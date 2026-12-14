@@ -157,6 +157,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    // Auto-authorize and open immediately for active interactive remote sessions
+    // (click-to-use, zero redundant local confirmation prompt).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_consented) {
+        _open();
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _pollTimer?.cancel();
     for (final pane in [_local, _remote]) {

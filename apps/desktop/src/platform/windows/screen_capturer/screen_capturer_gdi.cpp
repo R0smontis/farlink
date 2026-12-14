@@ -290,13 +290,17 @@ void ScreenCapturerGdi::CaptureLoop() {
     }
     capture_error_logged = false;
 
-    auto frame = cpu_frames_->ConvertFromArgb(surface.bits(), width * 4, width,
-                                              height);
-    if (frame && callback_) {
+    if (callback_) {
       CapturedCursorFrameScope cursor_scope(cursor_embedded);
       const std::string stream_id = MakeDisplayStreamId(idx);
-      callback_(nullptr, static_cast<int>(frame->Size()), width, height,
-                stream_id.c_str(), frame->Descriptor());
+      if (true_color_.load()) {
+        if (const auto* frame = planar_frames_.Convert(surface.bits(), width * 4, width, height))
+          callback_(nullptr, static_cast<int>(minirtc::I444Size(*frame)), width, height,
+                    stream_id.c_str(), frame);
+      } else if (auto frame = cpu_frames_->ConvertFromArgb(surface.bits(), width * 4, width, height)) {
+        callback_(nullptr, static_cast<int>(frame->Size()), width, height,
+                  stream_id.c_str(), frame->Descriptor());
+      }
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));

@@ -375,7 +375,10 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:ASSET_VERSION" --CROSSDESK_PORTABLE=y --USE_CUDA=n
-          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test
+          xmake b -y farlink_core farlink_service farlink_session_helper server_tls_trust_test settings_cache_transaction_test incoming_sessions_test windows_input_startup_test windows_keyboard_injection_test windows_keyboard_capturer_test
+          xmake r windows_input_startup_test
+          xmake r windows_keyboard_injection_test
+          xmake r windows_keyboard_capturer_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
@@ -398,6 +401,10 @@ jobs:
           $required = @(
             'farlink_app.exe',
             'farlink_core.dll',
+            'farlink_service.exe',
+            'farlink_session_helper.exe',
+            'farlink_privacy_cursor_helper.exe',
+            'wgc_plugin.dll',
             'flutter_windows.dll',
             'data/app.so',
             'data/flutter_assets/AssetManifest.bin'
@@ -422,7 +429,7 @@ jobs:
               machine = struct.unpack_from('<H', data, pe_offset + 4)[0]
               if machine != 0x8664:
                   raise SystemExit(f'{path} has unexpected PE machine 0x{machine:04x}, expected 0x8664')
-          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll"
+          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll" "$app/farlink_service.exe" "$app/farlink_session_helper.exe" "$app/farlink_privacy_cursor_helper.exe" "$app/wgc_plugin.dll"
 
           $version = $env:ASSET_VERSION
           $versionMatch = [regex]::Match($version, '^(?<major>[0-9]+)\.(?<minor>[0-9]+)\.(?<patch>[0-9]+)(?:\.(?<build>[0-9]+))?(?:-(?<pre>[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?$')

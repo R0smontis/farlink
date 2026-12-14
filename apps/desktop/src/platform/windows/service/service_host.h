@@ -78,12 +78,15 @@ class CrossDeskServiceHost {
   std::string SendSecureAttentionSequence(DWORD client_session_id);
   struct SecureInputTarget {
     DWORD session_id = 0xFFFFFFFF;
+    DWORD helper_pid = 0;
     std::string stage;
     std::string desktop;
   };
   // Returns an error response, or an empty string with a validated snapshot.
   std::string ResolveSecureInputTarget(DWORD client_session_id,
                                         SecureInputTarget& target);
+  std::string QuerySecureInputHelper(const SecureInputTarget& target,
+                                     const std::string& command);
   std::string SendSecureDesktopKeyboardInput(DWORD client_session_id,
                                              int key_code, bool is_down,
                                              uint32_t scan_code = 0,

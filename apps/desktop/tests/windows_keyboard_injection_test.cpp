@@ -1,0 +1,92 @@
+#include <array>
+#include <iostream>
+
+#include "platform/windows/input/windows_keyboard_policy.h"
+#if defined(_WIN32)
+#include "platform/windows/input/windows_text_input.h"
+#endif
+
+int main() {
+  using namespace crossdesk::windows_keyboard;
+  int failures = 0;
+  const auto check = [&](bool condition, const char* message) {
+    if (!condition) { ++failures; std::cerr << message << '\n'; }
+  };
+  const auto scan = [](int vk) { return vk == 'A' ? 0x1eu : 0u; };
+  const auto resolve = [&](int vk) { return ResolveKey(vk, 0, false, scan); };
+  const auto right_ctrl = resolve(0xa3);
+  check(right_ctrl.vk == 0xa3 && right_ctrl.scan == 0x1d && right_ctrl.extended,
+        "right Ctrl requires E0 metadata");
+  const auto numpad = ResolveKey(0x25, 0x4b, false, scan);
+  check(numpad.vk == 0x25 && numpad.scan == 0x4b && !numpad.extended,
+        "preserve non-extended keypad navigation metadata");
+  const auto physical = ResolveKey(0, 0x35, true, scan);
+  check(!physical.vk && physical.scan == 0x35 && physical.extended,
+        "an unknown VK still permits explicit scan input");
+  const auto lower = ResolveTextKey(L'a', 'A', false, false, resolve,
+      [](Key key, bool shift) { return key.vk == 'A' && !shift; });
+  check(lower.key.vk == 'A' && lower.key.scan == 0x1e && !lower.press_shift,
+        "lowercase text carries the VK and foreground scan");
+  const auto shifted = [](Key, bool shift) { return shift; };
+  check(ResolveTextKey(L'A', 0x141, false, false, resolve, shifted).press_shift,
+        "uppercase text must synthesize a Shift pair");
+  check(ResolveTextKey(L'a', 0x41, true, false, resolve, shifted).press_shift,
+        "Caps Lock reverses the Shift requirement for lowercase text");
+  const auto held = ResolveTextKey(L'A', 0x141, false, true, resolve, shifted);
+  check(held.key.vk == 'A' && !held.press_shift, "never release a pre-existing Shift");
+  const auto matches = [](Key, bool) { return true; };
+  check(!ResolveTextKey(L'a', 0x41, false, true, resolve, matches).key.vk,
+        "a conflicting held modifier requires literal text");
+  check(!ResolveTextKey(L'@', 0x641, false, false, resolve, matches).key.vk &&
+        !ResolveTextKey(L'?', -1, false, false, resolve, matches).key.vk,
+        "unsupported chords must not turn text into a shortcut");
+  check(!ResolveTextKey(L'^', 0x41, false, false, resolve,
+                        [](Key, bool) { return false; }).key.vk,
+        "dead keys and failed round trips need Unicode fallback");
+
+  constexpr std::array<bool, 8> ups = {false, true, false, false, true, true, false, true};
+  const auto cleanup = [&](size_t n, size_t first, size_t count) {
+    const auto releases = MissingReleases(n, ups.size(), [&](size_t i) { return ups.at(i); });
+    check(releases.first == first && releases.count == count,
+          "a short batch must release exactly the keys it pressed");
+  };
+  cleanup(0, 0, 0); cleanup(1, 1, 1); cleanup(2, 0, 0);
+  cleanup(3, 5, 1); cleanup(4, 4, 2); cleanup(5, 5, 1);
+  cleanup(6, 0, 0); cleanup(7, 7, 1); cleanup(8, 0, 0);
+
+#if defined(_WIN32)
+  using namespace crossdesk;
+  INPUT input{};
+  check(BuildWindowsKeyboardInput('A', true, 0x1e, false, input) &&
+        input.ki.wVk == 'A' && input.ki.wScan == 0x1e && !input.ki.dwFlags &&
+        input.ki.dwExtraInfo == kInjectedKeyboardInputMarker,
+        "known keys must retain the VK, scan and privacy marker");
+  check(BuildWindowsKeyboardInput(VK_RCONTROL, false, 0, false, input) &&
+        input.ki.wVk == VK_RCONTROL && input.ki.wScan == 0x1d &&
+        input.ki.dwFlags == (KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        "right Ctrl release preserves the extended flag");
+  check(BuildWindowsKeyboardInput(0, true, 0x35, true, input) &&
+        input.ki.dwFlags == (KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY),
+        "scan-only mode is reserved for missing VKs");
+  std::vector<INPUT> batch;
+  check(BuildWindowsTextInputs("\r\n\t\xf0\x9f\x98\x80", batch) &&
+        batch.size() == 8 && batch[0].ki.wVk == VK_RETURN &&
+        batch[2].ki.wVk == VK_TAB && batch[4].ki.wScan == 0xd83d &&
+        batch[6].ki.wScan == 0xde00 && batch[6].ki.dwFlags == KEYEVENTF_UNICODE,
+        "CRLF normalization and surrogate pairs survive keyboard conversion");
+  check(!BuildWindowsTextInputs("A\xc0\x80", batch) && batch.empty(),
+        "reject invalid UTF-8 before emitting any keystrokes");
+  batch = {WindowsKeyInput({VK_LSHIFT, 0x2a}, true), WindowsKeyInput({'A', 0x1e}, true),
+           WindowsKeyInput({'A', 0x1e}, false), WindowsKeyInput({VK_LSHIFT, 0x2a}, false)};
+  int calls = 0;
+  const auto sent = SendWindowsTextInputs(batch, [&](INPUT* data, UINT count) -> UINT {
+    if (++calls == 1) { SetLastError(ERROR_ACCESS_DENIED); return 2; }
+    check(data == batch.data() + 2 && count == 2, "recover A and Shift without replay");
+    SetLastError(ERROR_SUCCESS);
+    return count;
+  });
+  check(sent == 2 && calls == 2 && GetLastError() == ERROR_ACCESS_DENIED,
+        "cleanup preserves the original short count and failure");
+#endif
+  return failures ? 1 : 0;
+}

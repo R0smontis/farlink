@@ -200,6 +200,7 @@ UINT SendInputOnUserDesktop(INPUT* inputs, UINT count) {
     static UserDesktopInputWorker worker;
     result = worker.Send(inputs, count);
   }
+  user_input_zero_insertions = result.send_input_attempted && !result.sent;
   const DWORD error = result.error;
   if (error != ERROR_SUCCESS) {
     // Include session identity even when Windows reports no useful SendInput

@@ -478,6 +478,14 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // connection's cursor acknowledgement.
         props->supports_cursor_modes_ = false;
         props->cursor_mode_ack_ = kCursorModeAckNone;
+        if (props->watch_only_.load(std::memory_order_relaxed) ||
+            props->view_only_locked_.load(std::memory_order_relaxed)) {
+          static constexpr const char kWatchOnlyMsg[] =
+              R"({"type":"session_watch_only","enabled":true})";
+          MiniRtcSendReliableDataFrame(
+              props->peer_, kWatchOnlyMsg, sizeof(kWatchOnlyMsg) - 1,
+              runtime->control_data_label_.c_str());
+        }
         {
           const auto msg = runtime->BuildHostInformation(true,
               runtime->config_center_->GetRemoteDisplayPreferences(props->device_preference_key_));
@@ -868,6 +876,10 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   const bool owns_capture = !managed_host_frontend_ || direct_controller;
   if (!owns_capture) OmitDisplaySourceCapabilities(action.display_resolutions);
   action.i.supports_session_virtual_display = owns_capture && !unattended_host_ && devices_.SessionVirtualSupported();
+#ifdef _WIN32
+  action.i.supports_super_screen =
+      owns_capture && !unattended_host_ && devices_.SuperScreenSupported();
+#endif
   action.i.supports_display_mode_restore = owns_capture && !unattended_host_ && !action.display_resolutions.empty();
   action.i.supports_microphone_playback = owns_capture && MicrophonePlaybackSupported();
   action.i.microphone_playback_allowed = action.i.supports_microphone_playback &&

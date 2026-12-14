@@ -19,9 +19,6 @@
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/device_presence_request.h"
 #include "runtime/gui_runtime.h"
-#ifdef __APPLE__
-#include "platform/macos/video_true_color.h"
-#endif
 
 namespace crossdesk {
 
@@ -53,31 +50,21 @@ bool GuiRuntime::HasActiveSession() {
 
 void GuiRuntime::ApplyTrueColorToSession(RemoteSession& props, bool enabled) {
   props.true_color_444_ = enabled;
-  devices_.SetTrueColorEnabled(enabled);  // One capture source shared by all encoders.
-  // MiniRTC snapshots chroma at creation; never rewrite a live peer's params.
+  devices_.SetTrueColorEnabled(enabled);  // Shared capture source for outgoing encoders.
+  // Controller intent belongs to this peer. Shared host capture follows the
+  // host preference, even when a different outgoing session requests 4:2:0.
   if (!props.peer_) {
-    // W2C: requires minirtc feat/w2c-truecolor-444
-    props.params_.video_chroma_format = enabled ? MiniRtcVideoChromaFormat::Yuv444
-                                                : MiniRtcVideoChromaFormat::Yuv420;
+    props.params_.video_chroma_format = enabled && LocalTrueColorPlaybackAvailable()
+        ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
   }
 }
 
 bool GuiRuntime::HostTrueColorReady() const {
-#ifdef __APPLE__
-  return config_center_ && config_center_->IsVideoTrueColor444() &&
-      config_center_->GetVideoEncodeFormat() == MiniRtcVideoCodec::H265 &&
-      MacTrueColorEncoderAvailable();
-#else
-  return false;
-#endif
+  return config_center_ && config_center_->IsVideoTrueColor444() && MiniRtcCanEncodeHevc444();
 }
 
 bool GuiRuntime::LocalTrueColorPlaybackAvailable() const {
-#ifdef __APPLE__
-  return MacTrueColorTexture::PlaybackAvailable();
-#else
-  return false;
-#endif
+  return MiniRtcCanDecodeHevc444();
 }
 
 void GuiRuntime::MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props) {
@@ -629,8 +616,8 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
 }
 
 uint64_t GuiRuntime::HostClipboardGrant(const std::string& id) {
-  if (!per_session_clipboard_) return 1;
   std::shared_lock lock(connection_status_mutex_);
+  if (!per_session_clipboard_) return incoming_sessions_.WatchOnly(id) ? 0 : 1;
   return incoming_sessions_.ClipboardGrant(id);
 }
 
@@ -1018,10 +1005,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
         props->params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
         props->params_.disable_receiver_padding_probing = config_center_->IsReceiverPaddingProbingDisabled();
-        props->true_color_444_ = media.true_color ? *media.true_color :
-            config_center_->IsVideoTrueColor444();
-        props->params_.video_chroma_format = props->true_color_444_ && LocalTrueColorPlaybackAvailable()
-            ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
+        ApplyTrueColorToSession(*props, media.true_color ? *media.true_color :
+            config_center_->IsVideoTrueColor444());
         props->params_.user_id = props->local_id_.c_str();
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();

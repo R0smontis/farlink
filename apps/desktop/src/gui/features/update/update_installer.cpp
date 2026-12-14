@@ -348,7 +348,9 @@ try {
   }
 )PS";
   if (kind == UpdateAssetKind::windows_setup_exe) {
-    ps << R"PS(  $arguments = @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+    ps << R"PS(  $machineDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Farlink'
+  $scope = if ($dest -eq $machineDir) { '/ALLUSERS' } else { '/CURRENTUSER' }
+  $arguments = @($scope, '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
                   '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', ('/DIR="' + $dest + '"'))
   $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -WindowStyle Hidden
   $null = $proc.Handle

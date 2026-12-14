@@ -542,6 +542,7 @@ class RemoteSessionState {
     this.selectedDisplay = 0,
     this.displayCount = 1,
     this.displays = SessionDisplays.unavailable,
+    this.superScreen = SessionSuperScreenState.unsupported,
     this.targetFps = 60,
     this.supportsHighFps = false,
     this.maxFps = 60,
@@ -590,6 +591,7 @@ class RemoteSessionState {
   final int selectedDisplay;
   final int displayCount;
   final SessionDisplays displays;
+  final SessionSuperScreenState superScreen;
   final int targetFps;
   final bool supportsHighFps;
   final int maxFps;
@@ -646,6 +648,7 @@ class RemoteSessionState {
     bool? customBitrateEnabled,
     int? customBitrateMbps,
     int? selectedDisplay,
+    SessionSuperScreenState? superScreen,
     int? targetFps,
     bool? supportsHighFps,
     int? maxFps,
@@ -694,6 +697,10 @@ class RemoteSessionState {
       displays: retireDisplays || (status != null && status != this.status)
           ? SessionDisplays.unavailable
           : displays,
+      superScreen: superScreen ??
+          (retireDisplays || (status != null && status != this.status)
+              ? SessionSuperScreenState.unsupported
+              : this.superScreen),
       targetFps: targetFps ?? this.targetFps,
       supportsHighFps: supportsHighFps ?? this.supportsHighFps,
       maxFps: maxFps ?? this.maxFps,
@@ -756,6 +763,7 @@ class RemoteSessionState {
       selectedDisplay: (j['selected_display'] as num?)?.toInt() ?? 0,
       displayCount: (j['display_count'] as num?)?.toInt() ?? 1,
       displays: SessionDisplays.parse(j),
+      superScreen: SessionSuperScreenState.fromJson(j['super_screen']),
       targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
       supportsHighFps: j['supports_high_fps'] as bool? ?? false,
       maxFps: (j['max_fps'] as num?)?.toInt() ??

@@ -450,6 +450,60 @@ class FarlinkNativeBridge {
     }
   }
 
+  static Future<void> setCloseToTray(bool enabled) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('setCloseToTray', {'enabled': enabled});
+    } on MissingPluginException {
+      // Ignore in tests or older hosts.
+    }
+  }
+
+  static Future<({double x, double y, double width, double height})?>
+      getSessionWindowFrame() async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'getSessionWindowFrame',
+      );
+      if (raw == null) return null;
+      final x = (raw['x'] as num?)?.toDouble();
+      final y = (raw['y'] as num?)?.toDouble();
+      final w = (raw['width'] as num?)?.toDouble();
+      final h = (raw['height'] as num?)?.toDouble();
+      if (x == null || y == null || w == null || h == null || w < 200 || h < 150) {
+        return null;
+      }
+      return (x: x, y: y, width: w, height: h);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<bool> setSessionWindowFrame({
+    required double x,
+    required double y,
+    required double width,
+    required double height,
+  }) async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setSessionWindowFrame', {
+            'x': x,
+            'y': y,
+            'width': width,
+            'height': height,
+          }) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   static Future<void> setMainFullscreen(bool enabled) async {
     if (!Platform.isMacOS) return;
     try {

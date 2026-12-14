@@ -128,15 +128,25 @@ void _scheduleToastDisplay(BuildContext context, ToastMessage toast) {
     if (!context.mounted) return;
     final toaster = ShadToaster.maybeOf(context);
     if (toaster == null) return;
+    final topInset = MediaQuery.viewPaddingOf(context).top;
+    final isMobile = Platform.isAndroid || Platform.isIOS;
+    final verticalOffset = isMobile ? topInset + 10.0 : 18.0;
+    final duration = toast.isError
+        ? const Duration(seconds: 5)
+        : const Duration(milliseconds: 900);
     toaster.show(
       toast.isError
           ? ShadToast.destructive(
               title: Text(toast.title),
               description: toast.detail != null ? Text(toast.detail!) : null,
+              duration: duration,
+              offset: Offset(0, verticalOffset),
             )
           : ShadToast(
               title: Text(toast.title),
               description: toast.detail != null ? Text(toast.detail!) : null,
+              duration: duration,
+              offset: Offset(0, verticalOffset),
             ),
     );
   });

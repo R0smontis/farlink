@@ -1,0 +1,207 @@
+#ifndef FARLINK_SUPER_SCREEN_POLICY_H_
+#define FARLINK_SUPER_SCREEN_POLICY_H_
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace crossdesk::super_screen_policy {
+
+struct Mode {
+  int width = 0;
+  int height = 0;
+  int refresh_hz = 0;
+
+  bool operator==(const Mode& other) const {
+    return width == other.width && height == other.height &&
+           refresh_hz == other.refresh_hz;
+  }
+};
+
+// Rank raster errors before refresh errors. For refresh ties prefer the higher
+// supported rate, which avoids falling back to 60 Hz when 120 Hz is available
+// for a 144 Hz request. Each tuple field has a bounded, integer-only score.
+inline bool ChooseMode(const std::vector<Mode>& supported, Mode requested,
+                       Mode* selected) {
+  if (!selected || requested.width <= 0 || requested.height <= 0 ||
+      requested.refresh_hz <= 0) return false;
+  const Mode* best = nullptr;
+  long double best_raster = 0;
+  int best_refresh_error = 0;
+  for (const auto& mode : supported) {
+    if (mode.width <= 0 || mode.height <= 0 || mode.refresh_hz <= 0) continue;
+    const long double raster =
+        std::abs(static_cast<long double>(mode.width) / requested.width - 1.0L) +
+        std::abs(static_cast<long double>(mode.height) / requested.height - 1.0L) +
+        2.0L * std::abs(static_cast<long double>(mode.width) * requested.height -
+                        static_cast<long double>(mode.height) * requested.width) /
+            (static_cast<long double>(requested.width) * requested.height);
+    const int refresh_error = std::abs(mode.refresh_hz - requested.refresh_hz);
+    if (!best || raster < best_raster ||
+        (raster == best_raster && refresh_error < best_refresh_error) ||
+        (raster == best_raster && refresh_error == best_refresh_error &&
+         mode.refresh_hz > best->refresh_hz)) {
+      best = &mode;
+      best_raster = raster;
+      best_refresh_error = refresh_error;
+    }
+  }
+  if (!best) return false;
+  *selected = *best;
+  return true;
+}
+
+enum class State {
+  idle,
+  provisioning,
+  configuring,
+  capturing,
+  topology_switching,
+  active,
+  restoring,
+  physical_restored,
+  failed,
+};
+
+enum class Event {
+  enable,
+  virtual_ready,
+  virtual_configured,
+  capture_ready,
+  topology_applied,
+  topology_restored,
+  release_complete,
+  failure,
+};
+
+// Pure topology lifecycle used by the Win32 coordinator and deterministic
+// tests. In particular, no transition can disable the old topology before the
+// virtual output has been captured, and no virtual device is released before
+// the old physical topology has been restored.
+inline bool Transition(State& state, Event event) {
+  switch (event) {
+    case Event::enable:
+      if (state != State::idle && state != State::failed) return false;
+      state = State::provisioning;
+      return true;
+    case Event::virtual_ready:
+      if (state != State::provisioning) return false;
+      state = State::configuring;
+      return true;
+    case Event::virtual_configured:
+      if (state != State::configuring) return false;
+      state = State::capturing;
+      return true;
+    case Event::capture_ready:
+      if (state != State::capturing) return false;
+      state = State::topology_switching;
+      return true;
+    case Event::topology_applied:
+      if (state != State::topology_switching) return false;
+      state = State::active;
+      return true;
+    case Event::failure:
+      if (state == State::idle) return false;
+      state = State::restoring;
+      return true;
+    case Event::topology_restored:
+      if (state != State::restoring) return false;
+      state = State::physical_restored;
+      return true;
+    case Event::release_complete:
+      if (state != State::physical_restored) return false;
+      state = State::idle;
+      return true;
+  }
+  return false;
+}
+
+// The recovery sidecar uses the same bounded tagged representation in tests
+// and on Windows. Native CCD arrays are stored losslessly as base16 payloads
+// by display_topology_win; they never contain pointers.
+inline bool IsHex(const std::string& text) {
+  return std::all_of(text.begin(), text.end(), [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+  });
+}
+
+inline constexpr int kRecoveryVersion = 1;
+struct RecoveryRecord {
+  std::string driver;
+  std::string driver_id;
+  std::string display_device;
+  std::string paths_hex;
+  std::string modes_hex;
+  int path_count = 0;
+  int mode_count = 0;
+  Mode applied;
+  bool virtual_device_owned = false;
+  bool helper_owned = false;
+  int virtual_count = 0;
+  std::string driver_settings_backup;
+
+  nlohmann::json ToJson() const {
+    return {{"version", kRecoveryVersion},
+            {"driver", driver}, {"driver_id", driver_id},
+            {"display_device", display_device},
+            {"paths", paths_hex}, {"modes", modes_hex},
+            {"path_count", path_count}, {"mode_count", mode_count},
+            {"applied", {{"width", applied.width}, {"height", applied.height},
+                          {"fps", applied.refresh_hz}}},
+            {"virtual_device_owned", virtual_device_owned},
+            {"helper_owned", helper_owned}, {"virtual_count", virtual_count},
+            {"driver_settings_backup", driver_settings_backup}};
+  }
+  static bool FromJson(const nlohmann::json& value, RecoveryRecord* out) {
+    if (!out || !value.is_object() || value.value("version", 0) != kRecoveryVersion)
+      return false;
+    try {
+      const auto& applied = value.at("applied");
+      RecoveryRecord result;
+      result.driver = value.at("driver").get<std::string>();
+      result.driver_id = value.at("driver_id").get<std::string>();
+      result.display_device = value.value("display_device", std::string());
+      result.paths_hex = value.at("paths").get<std::string>();
+      result.modes_hex = value.at("modes").get<std::string>();
+      result.path_count = value.at("path_count").get<int>();
+      result.mode_count = value.at("mode_count").get<int>();
+      result.applied = {applied.at("width").get<int>(),
+                        applied.at("height").get<int>(),
+                        applied.at("fps").get<int>()};
+      result.virtual_device_owned = value.at("virtual_device_owned").get<bool>();
+      result.helper_owned = value.value("helper_owned", false);
+      result.virtual_count = value.value("virtual_count", 0);
+      result.driver_settings_backup = value.value("driver_settings_backup", std::string());
+      if (result.driver.empty() || result.driver.size() > 64 ||
+          result.driver_id.size() > 128 || result.display_device.size() > 64 ||
+          result.path_count <= 0 || result.path_count > 256 ||
+          result.mode_count < 0 || result.mode_count > 1024 ||
+          result.paths_hex.size() > 256 * 4096 ||
+          result.modes_hex.size() > 1024 * 4096 ||
+          result.virtual_count < 0 || result.virtual_count > 4 ||
+          result.driver_settings_backup.size() > 4 * 1024 * 1024 ||
+          result.paths_hex.size() % (static_cast<size_t>(result.path_count) * 2) != 0 ||
+          result.modes_hex.size() % (static_cast<size_t>((std::max)(result.mode_count, 1)) * 2) != 0 ||
+          result.paths_hex.size() / (static_cast<size_t>(result.path_count) * 2) > 4096 ||
+          result.modes_hex.size() / (static_cast<size_t>((std::max)(result.mode_count, 1)) * 2) > 4096 ||
+          !IsHex(result.paths_hex) || !IsHex(result.modes_hex) ||
+          result.applied.width <= 0 || result.applied.height <= 0 ||
+          result.applied.width > 16384 || result.applied.height > 16384 ||
+          result.applied.refresh_hz < 1 || result.applied.refresh_hz > 1000)
+        return false;
+      *out = std::move(result);
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+};
+
+}  // namespace crossdesk::super_screen_policy
+
+#endif

@@ -8,9 +8,12 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/session_displays.dart';
 import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
+import 'mobile_uu_keyboard.dart';
+import 'mobile_virtual_mouse.dart';
 
 enum _MobilePanelPage { root, display, network, more }
 
@@ -49,6 +52,8 @@ class _MobileRemoteControlOverlayState
   bool _toolbarCollapsed = false;
   bool _drawerOpen = false;
   bool _keyboardBarOpen = false;
+  bool _virtualMouseVisible = false;
+  Offset _floatingCursorNorm = const Offset(0.5, 0.5);
   _MobilePanelPage _page = _MobilePanelPage.root;
   final Set<int> _stickyModifiers = <int>{};
 
@@ -72,25 +77,6 @@ class _MobileRemoteControlOverlayState
       ctrl.sendKey(keyCode: code, isDown: false);
     }
     _stickyModifiers.clear();
-  }
-
-  void _toggleModifier(FarlinkController ctrl, int code) {
-    setState(() {
-      if (_stickyModifiers.remove(code)) {
-        ctrl.sendKey(keyCode: code, isDown: false);
-      } else {
-        _stickyModifiers.add(code);
-        ctrl.sendKey(keyCode: code, isDown: true);
-      }
-    });
-  }
-
-  void _tapKey(FarlinkController ctrl, int code) {
-    ctrl.sendKey(keyCode: code, isDown: true);
-    ctrl.sendKey(keyCode: code, isDown: false);
-    if (_stickyModifiers.isNotEmpty) {
-      setState(_releaseStickyModifiers);
-    }
   }
 
   void _sendChord(FarlinkController ctrl, List<int> keys) {
@@ -194,19 +180,18 @@ class _MobileRemoteControlOverlayState
             ),
           ),
 
-        // Left-side compact translucent network HUD (matches UU Remote left HUD).
+        // Top-left compact translucent network HUD (UU Remote click-through style).
         if (state.showStatsOverlay)
           Positioned(
             left: leftInset + 8,
-            top: 10,
+            top: 8,
             child: IgnorePointer(
               child: Container(
                 key: const ValueKey('session-network-hud'),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
                 decoration: BoxDecoration(
-                  color: const Color(0x9E0D1017),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0x26FFFFFF), width: 0.6),
+                  color: const Color(0x8812161E),
+                  borderRadius: BorderRadius.circular(6),
                 ),
                 child: ValueListenableBuilder<Duration>(
                   valueListenable: widget.duration,
@@ -214,20 +199,35 @@ class _MobileRemoteControlOverlayState
                     final net = session.network;
                     final rtt = net.rttMs == null
                         ? '—'
-                        : (net.rttMs! == net.rttMs!.roundToDouble()
-                              ? '${net.rttMs!.toStringAsFixed(0)} ms'
-                              : '${net.rttMs!.toStringAsFixed(1)} ms');
+                        : '${net.rttMs!.round()}ms';
+                    final frm = net.frameLatencyMs == null
+                        ? null
+                        : '${net.frameLatencyMs!.round()}ms frm.';
                     final loss = net.videoLoss == null
                         ? '0.0%'
                         : '${(net.videoLoss! * 100).toStringAsFixed(1)}%';
-                    final res = session.width > 0 && session.height > 0
-                        ? '${session.width}×${session.height}'
+                    final shortRes = session.width > 0 && session.height > 0
+                        ? (session.height >= 2100
+                            ? '4K'
+                            : session.height >= 1400
+                            ? '2K'
+                            : session.height >= 1000
+                            ? '1080P'
+                            : '${session.height}P')
                         : '—';
+                    final chan = session.lanAddress.isNotEmpty ||
+                            session.traversal == 'lan'
+                        ? 'UDP LAN'
+                        : session.traversal == 'direct'
+                        ? 'UDP P2P'
+                        : session.traversal == 'relay'
+                        ? 'RELAY'
+                        : routeText;
                     return DefaultTextStyle(
                       style: const TextStyle(
                         fontSize: 10.5,
-                        height: 1.35,
-                        color: Color(0xFFE5E7EB),
+                        height: 1.32,
+                        color: Color(0xFFECEFF4),
                         fontFeatures: [FontFeature.tabularFigures()],
                       ),
                       child: Column(
@@ -235,18 +235,83 @@ class _MobileRemoteControlOverlayState
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(_formatClock(d)),
-                          Text(routeText),
-                          Text('${session.fps} fps'),
+                          Text(chan),
+                          Text('${session.fps}fps'),
                           Text(_formatBitrate(net.videoBitrateBps)),
                           Text(rtt),
+                          if (frm != null) Text(frm),
                           Text('$loss loss'),
-                          Text(res),
+                          if (shortRes != '—') Text(shortRes),
                         ],
                       ),
                     );
                   },
                 ),
               ),
+            ),
+          ),
+
+        // Coexisting UU Remote floating virtual mouse overlay (works alongside direct touch).
+        if (_virtualMouseVisible && !session.watchOnly && !session.viewOnlyLocked)
+          LayoutBuilder(
+            builder: (_, box) => Stack(
+              children: [
+                MobileFloatingVirtualMouse(
+                  viewport: box.biggest,
+                  accent: accent,
+                  onMoveDelta: (dx, dy) {
+                    _floatingCursorNorm = Offset(
+                      (_floatingCursorNorm.dx + dx).clamp(0.0, 1.0),
+                      (_floatingCursorNorm.dy + dy).clamp(0.0, 1.0),
+                    );
+                    ctrl.sendMouse(
+                      actionFlag: 0,
+                      normX: _floatingCursorNorm.dx,
+                      normY: _floatingCursorNorm.dy,
+                    );
+                  },
+                  onLeftClick: () {
+                    ctrl.sendMouse(
+                      actionFlag: 1,
+                      normX: _floatingCursorNorm.dx,
+                      normY: _floatingCursorNorm.dy,
+                    );
+                    ctrl.sendMouse(
+                      actionFlag: 2,
+                      normX: _floatingCursorNorm.dx,
+                      normY: _floatingCursorNorm.dy,
+                    );
+                  },
+                  onLeftDown: () => ctrl.sendMouse(
+                    actionFlag: 1,
+                    normX: _floatingCursorNorm.dx,
+                    normY: _floatingCursorNorm.dy,
+                  ),
+                  onLeftUp: () => ctrl.sendMouse(
+                    actionFlag: 2,
+                    normX: _floatingCursorNorm.dx,
+                    normY: _floatingCursorNorm.dy,
+                  ),
+                  onRightClick: () {
+                    ctrl.sendMouse(
+                      actionFlag: 3,
+                      normX: _floatingCursorNorm.dx,
+                      normY: _floatingCursorNorm.dy,
+                    );
+                    ctrl.sendMouse(
+                      actionFlag: 4,
+                      normX: _floatingCursorNorm.dx,
+                      normY: _floatingCursorNorm.dy,
+                    );
+                  },
+                  onWheel: (deltaY) => ctrl.sendMouse(
+                    actionFlag: 7,
+                    normX: _floatingCursorNorm.dx,
+                    normY: _floatingCursorNorm.dy,
+                    wheelY: deltaY,
+                  ),
+                ),
+              ],
             ),
           ),
 
@@ -293,13 +358,14 @@ class _MobileRemoteControlOverlayState
             ),
           ),
 
-        // Bottom quick-key & modifier strip when keyboard bar is open.
+        // Bottom UU Remote-style 3-tab keyboard panel when keyboard is open.
         if (_keyboardBarOpen)
-          Positioned(
-            left: leftInset + 10,
-            right: rightInset + (_toolbarCollapsed ? 32 : 66),
-            bottom: 8,
-            child: _buildKeyboardStrip(ctrl, session, accent),
+          MobileUuKeyboardPanel(
+            isMacHost: session.platform == 'macos',
+            accent: accent,
+            onSendKey: (vk, down) => ctrl.sendKey(keyCode: vk, isDown: down),
+            onSendText: (text) => ctrl.sendText(text),
+            onClose: () => setState(() => _keyboardBarOpen = false),
           ),
 
         // Right-side slide-over translucent control panel.
@@ -614,11 +680,35 @@ class _MobileRemoteControlOverlayState
           const SizedBox(height: 6),
           Text(
             widget.touchTrackpadMode
-                ? '单指拖动移动虚拟鼠标，轻点左键，双指滑动滚轮，双指捏合缩放'
-                : '单指点按操作屏幕，双指上下/左右滑动滚轮，双指捏合缩放画面',
+                ? '单指拖动移动虚拟鼠标，轻点左键，双指单击右键，双指滑动滚轮，双指捏合缩放'
+                : '单指点按屏幕，双指单击右键，双指滑动滚轮，放大后单指平移/长按拖动',
             style: const TextStyle(fontSize: 10.5, color: _textSecondary),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: _cardBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                const Icon(LucideIcons.mouse, size: 15, color: _textPrimary),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '悬浮虚拟鼠标（与触屏共存）',
+                    style: TextStyle(fontSize: 12, color: _textPrimary),
+                  ),
+                ),
+                ShadSwitch(
+                  value: _virtualMouseVisible,
+                  onChanged: (v) => setState(() => _virtualMouseVisible = v),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
           _DrawerNavRow(
             icon: LucideIcons.monitor,
             title: '显示与画质',
@@ -767,6 +857,59 @@ class _MobileRemoteControlOverlayState
                     ],
                   ),
                 ),
+                if (session.superScreen.supported ||
+                    session.superScreen.enabled) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '超级屏（虚拟显示器）',
+                    style: TextStyle(fontSize: 11.5, color: _textSecondary),
+                  ),
+                  const SizedBox(height: 6),
+                  Builder(
+                    builder: (btnCtx) {
+                      final ss = session.superScreen;
+                      final view = View.of(btnCtx);
+                      final pw = view.physicalSize.width.round();
+                      final ph = view.physicalSize.height.round();
+                      final reqW = pw >= ph ? pw : ph;
+                      final reqH = pw >= ph ? ph : pw;
+                      final reqFps =
+                          session.targetFps > 0 ? session.targetFps : 60;
+                      return _QuickActionTile(
+                        icon: LucideIcons.sparkles,
+                        label: ss.pending
+                            ? '超级屏切换中…'
+                            : ss.enabled
+                            ? '关闭超级屏（${ss.width > 0 ? ss.width : reqW}×${ss.height > 0 ? ss.height : reqH}@${ss.fps > 0 ? ss.fps : reqFps}）'
+                            : '开启超级屏（$reqW×$reqH@${reqFps}Hz）',
+                        active: ss.enabled,
+                        accent: accent,
+                        onTap: ss.pending ||
+                                session.watchOnly ||
+                                session.viewOnlyLocked
+                            ? null
+                            : () => ctrl.setSuperScreen(
+                                enabled: !ss.enabled,
+                                width: reqW,
+                                height: reqH,
+                                fps: reqFps,
+                              ),
+                      );
+                    },
+                  ),
+                  if (sessionSuperScreenError(session.superScreen.error)
+                      case final err when err.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        err,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFFFF8A80),
+                        ),
+                      ),
+                    ),
+                ],
                 if (session.displayCount > 1) ...[
                   const SizedBox(height: 12),
                   const Text(
@@ -1016,103 +1159,6 @@ class _MobileRemoteControlOverlayState
     ctrl.emitToast('已发送剪贴板内容');
   }
 
-  Widget _buildKeyboardStrip(
-    FarlinkController ctrl,
-    RemoteSessionState session,
-    Color accent,
-  ) {
-    final isMac = _isMacRemote(session);
-    return Container(
-      height: 44,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      decoration: BoxDecoration(
-        color: _barBg,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: _dividerColor),
-      ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: [
-            _KeyChip(
-              label: '输入文字',
-              accent: accent,
-              highlighted: true,
-              onTap: widget.onOpenTextInput,
-            ),
-            _KeyChip(
-              label: 'Esc',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 27),
-            ),
-            _KeyChip(
-              label: 'Tab',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 9),
-            ),
-            _KeyChip(
-              label: 'Ctrl',
-              accent: accent,
-              highlighted: _stickyModifiers.contains(17),
-              onTap: () => _toggleModifier(ctrl, 17),
-            ),
-            _KeyChip(
-              label: 'Alt',
-              accent: accent,
-              highlighted: _stickyModifiers.contains(18),
-              onTap: () => _toggleModifier(ctrl, 18),
-            ),
-            _KeyChip(
-              label: isMac ? 'Cmd' : 'Win',
-              accent: accent,
-              highlighted: _stickyModifiers.contains(91),
-              onTap: () => _toggleModifier(ctrl, 91),
-            ),
-            _KeyChip(
-              label: 'Shift',
-              accent: accent,
-              highlighted: _stickyModifiers.contains(16),
-              onTap: () => _toggleModifier(ctrl, 16),
-            ),
-            _KeyChip(
-              label: 'Del',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 46),
-            ),
-            _KeyChip(
-              label: '←',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 37),
-            ),
-            _KeyChip(
-              label: '↑',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 38),
-            ),
-            _KeyChip(
-              label: '↓',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 40),
-            ),
-            _KeyChip(
-              label: '→',
-              accent: accent,
-              onTap: () => _tapKey(ctrl, 39),
-            ),
-            _KeyChip(
-              label: '关闭',
-              accent: accent,
-              onTap: () {
-                _releaseStickyModifiers();
-                setState(() => _keyboardBarOpen = false);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   String _qualityPresetLabel(int preset) => switch (preset) {
     0 => '原画',
     1 => '超清',
@@ -1359,43 +1405,3 @@ class _MetricLine extends StatelessWidget {
   }
 }
 
-class _KeyChip extends StatelessWidget {
-  const _KeyChip({
-    required this.label,
-    required this.accent,
-    this.highlighted = false,
-    required this.onTap,
-  });
-
-  final String label;
-  final Color accent;
-  final bool highlighted;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          height: 30,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: highlighted ? accent : const Color(0xFF252A35),
-            borderRadius: BorderRadius.circular(7),
-          ),
-          child: Text(
-            label,
-            style: const TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w500,
-              color: Color(0xFFFFFFFF),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}

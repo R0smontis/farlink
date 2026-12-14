@@ -160,6 +160,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_microphone_playback = false;
   info.microphone_playback_allowed = false;
   info.true_color_444_ready = false;
+  info.supports_super_screen = false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -363,6 +364,42 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       else
         object["microphone"]["reply"] = action.microphone.reply;
       break;
+    case ControlType::super_screen:
+    case ControlType::super_screen_status: {
+      const auto& v = action.super_screen;
+      if (!v.request_id || v.driver.size() > 64 || v.error.size() > 256 ||
+          v.driver.find('\0') != std::string::npos ||
+          v.error.find('\0') != std::string::npos ||
+          v.applied_width < 0 || v.applied_width > 16384 ||
+          v.applied_height < 0 || v.applied_height > 16384 ||
+          v.applied_fps < 0 || v.applied_fps > 1000) return {};
+      if (action.type == ControlType::super_screen) {
+        if (v.accepted || v.applied_width || v.applied_height || v.applied_fps ||
+            !v.driver.empty() || !v.error.empty() ||
+            (v.enabled && (v.width < 2 || v.width > 16384 || v.height < 2 ||
+                           v.height > 16384 || !IsValidVideoFrameRate(v.fps))) ||
+            (!v.enabled && (v.width || v.height || v.fps))) return {};
+      } else {
+        if ((v.enabled && v.accepted &&
+             (v.applied_width < 2 || v.applied_height < 2 ||
+              v.applied_fps < 1)) ||
+            (!v.enabled && v.accepted &&
+             (v.applied_width || v.applied_height || v.applied_fps))) return {};
+      }
+      object["super_screen"] = {{"request_id", v.request_id},
+                                {"enabled", v.enabled},
+                                {"width", v.width}, {"height", v.height},
+                                {"fps", v.fps}};
+      if (action.type == ControlType::super_screen_status) {
+        object["super_screen"].update({{"accepted", v.accepted},
+                                       {"applied_width", v.applied_width},
+                                       {"applied_height", v.applied_height},
+                                       {"applied_fps", v.applied_fps},
+                                       {"driver", v.driver},
+                                       {"error", v.error}});
+      }
+      break;
+    }
     case ControlType::session_virtual_display:
     case ControlType::session_virtual_display_status: {
       const auto& v = action.virtual_display;
@@ -499,6 +536,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_privacy_screen", action.i.supports_privacy_screen},
           {"supports_session_virtual_display", action.i.supports_session_virtual_display},
           {"supports_display_mode_restore", action.i.supports_display_mode_restore},
+          {"supports_super_screen", action.i.supports_super_screen},
           {"supports_microphone_playback", action.i.supports_microphone_playback},
           {"microphone_playback_allowed", action.i.microphone_playback_allowed},
           {"true_color_444_ready", action.i.true_color_444_ready},
@@ -568,6 +606,54 @@ bool RemoteAction::FromJson(const std::string& json_string,
           if (!ReadInteger(value, "reply", 0, static_cast<int>(MicrophoneReply::not_allowed), reply))
             return false;
           output.microphone.reply = static_cast<MicrophoneReply>(reply);
+        }
+        break;
+      }
+      case ControlType::super_screen:
+      case ControlType::super_screen_status: {
+        const auto& value = object.at("super_screen");
+        int64_t id = 0, width = 0, height = 0, fps = 0;
+        if (!ReadInteger(value, "request_id", 1, UINT32_MAX, id) ||
+            !ReadInteger(value, "width", 0, 16384, width) ||
+            !ReadInteger(value, "height", 0, 16384, height) ||
+            !ReadInteger(value, "fps", 0, 1000, fps)) return false;
+        auto& screen = output.super_screen;
+        screen = {};
+        screen.request_id = static_cast<uint32_t>(id);
+        screen.enabled = value.at("enabled").get<bool>();
+        screen.width = static_cast<int>(width);
+        screen.height = static_cast<int>(height);
+        screen.fps = static_cast<int>(fps);
+        if (output.type == ControlType::super_screen) {
+          if ((screen.enabled &&
+               (screen.width < 2 || screen.height < 2 ||
+                !IsValidVideoFrameRate(screen.fps))) ||
+              (!screen.enabled &&
+               (screen.width || screen.height || screen.fps))) return false;
+        } else {
+          const auto& accepted = value.at("accepted");
+          if (!accepted.is_boolean()) return false;
+          screen.accepted = accepted.get<bool>();
+          int64_t applied_width = 0, applied_height = 0, applied_fps = 0;
+          if (!ReadInteger(value, "applied_width", 0, 16384, applied_width) ||
+              !ReadInteger(value, "applied_height", 0, 16384, applied_height) ||
+              !ReadInteger(value, "applied_fps", 0, 1000, applied_fps)) return false;
+          screen.applied_width = static_cast<int>(applied_width);
+          screen.applied_height = static_cast<int>(applied_height);
+          screen.applied_fps = static_cast<int>(applied_fps);
+          if (!value.at("driver").is_string() || !value.at("error").is_string())
+            return false;
+          screen.driver = value.at("driver").get<std::string>();
+          screen.error = value.at("error").get<std::string>();
+          if (screen.driver.size() > 64 || screen.error.size() > 256 ||
+              screen.driver.find('\0') != std::string::npos ||
+              screen.error.find('\0') != std::string::npos ||
+              (screen.enabled && screen.accepted &&
+               (screen.applied_width < 2 || screen.applied_height < 2 ||
+                screen.applied_fps < 1)) ||
+              (!screen.enabled && screen.accepted &&
+               (screen.applied_width || screen.applied_height ||
+                screen.applied_fps))) return false;
         }
         break;
       }
@@ -934,6 +1020,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.contains("supports_session_virtual_display") && host_info_object["supports_session_virtual_display"] == true;
         output.i.supports_display_mode_restore =
             host_info_object.value("supports_display_mode_restore", json{}) == true;
+        output.i.supports_super_screen =
+            host_info_object.value("supports_super_screen", false);
         output.i.supports_microphone_playback = host_info_object.value("supports_microphone_playback", json{}) == true;
         output.i.microphone_playback_allowed = host_info_object.value("microphone_playback_allowed", json{}) == true;
         output.i.true_color_444_ready = host_info_object.value("true_color_444_ready", json{}) == true;

@@ -105,7 +105,18 @@ BEGIN
     END
 END
 
+STRINGTABLE
+BEGIN
+    IDS_PORTABLE_ELEVATION "Restart Farlink as administrator for this session so you can control elevated windows?\n\nOnly choose Yes if you trust this copy and its folder. To enable automatic input without future prompts, use the official installer for all users in Program Files.\n\nChoose No to continue normally and stop asking for this copy."
+END
+
 #endif    // English (United States) resources
+
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
+STRINGTABLE
+BEGIN
+    IDS_PORTABLE_ELEVATION "是否以管理员身份重新启动 Farlink，以便在本次使用期间控制管理员权限的窗口？\n\n请仅在信任此程序及其所在文件夹时选择“是”。使用官方安装包为所有用户安装到 Program Files 后，即可自动控制管理员窗口，无需再次提权。\n\n选择“否”将以普通权限继续运行，此副本不再提示。"
+END
 /////////////////////////////////////////////////////////////////////////////
 
 

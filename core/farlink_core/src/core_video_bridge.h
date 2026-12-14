@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "farlink_core.h"
+#include "i444_frame.h"
 #include "platform/video_renderer.h"
 #ifdef __APPLE__
 #include "platform/macos/video_true_color.h"
@@ -89,6 +90,26 @@ class CoreVideoBridge final : public VideoRenderer {
     }
     const int width = static_cast<int>(frame.width);
     const int height = static_cast<int>(frame.height);
+    const bool planar = frame.type == MiniRtcNativeVideoFrameCpuI444;
+    if (planar && !minirtc::ValidI444(frame)) return SubmitResult::failed;
+    const auto planar_format = planar && frame.payload.cpu_i444.bit_depth == 10
+        ? Format::true_color_10 : Format::true_color_8;
+#ifdef __APPLE__
+    if (planar) {
+      const auto generation = generation_.load();
+      std::lock_guard lock(gpu_delivery_mutex_);
+      const NativeBuffer buffer(true_color_texture_.Allocate(width, height), CVPixelBufferRelease);
+      if (!buffer || CVPixelBufferLockBaseAddress(buffer.get(), 0) != kCVReturnSuccess)
+        return SubmitResult::failed;
+      ConvertPlanar(frame, static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(buffer.get())),
+                    CVPixelBufferGetBytesPerRow(buffer.get()));
+      CVPixelBufferUnlockBaseAddress(buffer.get(), 0);
+      if (!Dispatch(remote_id, width, height, nullptr, 0, buffer.get(), planar_format, generation))
+        return SubmitResult::dropped;
+      timing.MarkSubmitted();
+      return SubmitResult::submitted;
+    }
+#endif
     if (frame.type == MiniRtcNativeVideoFrameCVPixelBuffer) {
       void* buffer = frame.payload.cv_pixel_buffer;
       if (!buffer) return SubmitResult::failed;
@@ -119,13 +140,13 @@ class CoreVideoBridge final : public VideoRenderer {
 #endif
       return SubmitResult::dropped;
     }
-    if (!frame.owner || !frame.copy_to_nv12) return SubmitResult::failed;
+    if (!planar && (!frame.owner || !frame.copy_to_nv12)) return SubmitResult::failed;
 
     // Keep device readback and delivery ordered as before. As with the
     // original bridge, the packed/CPU-native and CVPixelBuffer paths do not
     // use this hardware lock.
     std::unique_lock gpu_delivery(gpu_delivery_mutex_, std::defer_lock);
-    if (frame.type != MiniRtcNativeVideoFrameCpuNv12) gpu_delivery.lock();
+    if (!planar && frame.type != MiniRtcNativeVideoFrameCpuNv12) gpu_delivery.lock();
 
     std::shared_ptr<PackedFrame> writable;
     uint64_t generation;
@@ -135,14 +156,18 @@ class CoreVideoBridge final : public VideoRenderer {
       generation = generation_;
     }
     if (!writable) writable = std::make_shared<PackedFrame>();
-    const size_t size = static_cast<size_t>(width) * height * 3 / 2;
+    const size_t pixels = static_cast<size_t>(width) * height;
+    const size_t size = planar ? pixels * 4 : pixels * 3 / 2;
+    writable->bgra = planar;
     writable->pixels.resize(size);
     writable->width = width;
     writable->height = height;
     // One materialization for both the callback and snapshot. This covers
     // padded CPU NV12 as well as native GPU readback without lending a decoder
     // surface beyond its callback or assuming both source planes are packed.
-    if (frame.copy_to_nv12(frame.owner, writable->pixels.data(), size) != 0) {
+    if (planar) {
+      ConvertPlanar(frame, writable->pixels.data(), static_cast<size_t>(width) * 4);
+    } else if (frame.copy_to_nv12(frame.owner, writable->pixels.data(), size) != 0) {
       std::lock_guard lock(frame_mutex_);
       if (generation_ == generation && !spare_) spare_ = std::move(writable);
       // The dispatcher retries CPU-native materialization only on failed.
@@ -162,7 +187,7 @@ class CoreVideoBridge final : public VideoRenderer {
       latest_ = std::move(writable);
     }
     if (!Dispatch(remote_id, width, height, published->pixels.data(), size, nullptr,
-                  Format::cpu_nv12, generation))
+                  planar ? planar_format : Format::cpu_nv12, generation))
       return SubmitResult::dropped;
     timing.MarkSubmitted();
     return SubmitResult::submitted;
@@ -185,6 +210,8 @@ class CoreVideoBridge final : public VideoRenderer {
       // Reuse its single slot when no reader/callback still uses it.
       if (latest_.use_count() != 1)
         latest_ = spare_ ? std::move(spare_) : std::make_shared<PackedFrame>();
+      latest_->bgra = false;
+      size = static_cast<size_t>(width) * height * 3 / 2;
       latest_->pixels.assign(data, data + size);
       latest_->width = width;
       latest_->height = height;
@@ -218,7 +245,16 @@ class CoreVideoBridge final : public VideoRenderer {
     if (native) return CopyNativePreview(native.get(), output, width, height);
 #endif
     if (!snapshot || snapshot->pixels.empty()) return false;
-    if (output) *output = snapshot->pixels;
+    if (output && snapshot->bgra) {
+      // Only a requested screenshot uses the compatibility NV12 format.
+      output->resize(static_cast<size_t>(snapshot->width) * snapshot->height * 3 / 2);
+      minirtc::WriteNv12(snapshot->width, snapshot->height, output->data(), [&](int x, int y) {
+        const auto* p = snapshot->pixels.data() + (static_cast<size_t>(y) * snapshot->width + x) * 4;
+        return minirtc::RgbToI444(p[2], p[1], p[0]);
+      });
+    } else if (output) {
+      *output = snapshot->pixels;
+    }
     if (width) *width = snapshot->width;
     if (height) *height = snapshot->height;
     return true;
@@ -281,8 +317,51 @@ class CoreVideoBridge final : public VideoRenderer {
   }
 #endif
 
+  // BT.709 in Q14. Load one chroma sample per pixel even for 10-bit I410.
+  template <int Bytes, bool Limited>
+  static void ConvertPlanarRows(const MiniRtcNativeVideoFrame& frame, uint8_t* dst, size_t pitch) {
+    const auto& p = frame.payload.cpu_i444;
+    constexpr int shift = Bytes == 2 ? 2 : 0;
+    constexpr int bias = 1 << (13 + shift);
+    const auto sample = [](const uint8_t* row, uint32_t x) {
+      if constexpr (Bytes == 2) return int(row[2 * x]) | (int(row[2 * x + 1]) << 8);
+      return int(row[x]);
+    };
+    const auto code = [](int n) {
+      return static_cast<uint8_t>(std::clamp(n >> (14 + shift), 0, 255));
+    };
+    for (uint32_t row = 0; row < frame.height; ++row) {
+      const auto* y = p.planes[0] + row * p.strides[0];
+      const auto* u = p.planes[1] + row * p.strides[1];
+      const auto* v = p.planes[2] + row * p.strides[2];
+      auto* out = dst + row * pitch;
+      for (uint32_t x = 0; x < frame.width; ++x, out += 4) {
+        const int luma = (sample(y, x) - (Limited ? 16 << shift : 0)) *
+                         (Limited ? 19077 : 16384) + bias;
+        const int cb = sample(u, x) - (128 << shift);
+        const int cr = sample(v, x) - (128 << shift);
+        out[0] = code(luma + (Limited ? 34610 : 30402) * cb);
+        out[1] = code(luma - (Limited ? 3494 : 3069) * cb - (Limited ? 8731 : 7670) * cr);
+        out[2] = code(luma + (Limited ? 29372 : 25802) * cr);
+        out[3] = 255;
+      }
+    }
+  }
+
+  static void ConvertPlanar(const MiniRtcNativeVideoFrame& frame, uint8_t* dst, size_t pitch) {
+    const auto& p = frame.payload.cpu_i444;
+    if (p.bit_depth == 10) {
+      if (p.video_range) ConvertPlanarRows<2, true>(frame, dst, pitch);
+      else ConvertPlanarRows<2, false>(frame, dst, pitch);
+    } else {
+      if (p.video_range) ConvertPlanarRows<1, true>(frame, dst, pitch);
+      else ConvertPlanarRows<1, false>(frame, dst, pitch);
+    }
+  }
+
   struct PackedFrame {
     std::vector<unsigned char> pixels;
+    bool bgra = false;
     int width = 0;
     int height = 0;
   };

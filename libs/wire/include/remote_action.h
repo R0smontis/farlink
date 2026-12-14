@@ -66,6 +66,9 @@ enum ControlType {
   restore_display_resolution = 36,
   restore_display_resolution_status = 37,
   host_mute_status = 38,
+  // Controller -> host Super Screen lifecycle; status echoes its request ID.
+  super_screen = 39,
+  super_screen_status = 40,
 };
 
 enum class HostMuteState : uint8_t { unknown, unmuted, muted };
@@ -272,6 +275,8 @@ struct HostInfo {
   bool supports_microphone_playback;
   bool microphone_playback_allowed;
   bool true_color_444_ready;
+  // Only a native Windows host that can keep physical displays recoverable.
+  bool supports_super_screen;
 };
 
 struct ServiceStatus {
@@ -342,6 +347,19 @@ struct MicrophoneMessage {
   bool enable = false;
   MicrophoneReply reply = MicrophoneReply::off;
 };
+struct SuperScreenCommand {
+  uint32_t request_id = 0;
+  bool enabled = false;
+  int width = 0;
+  int height = 0;
+  int fps = 0;
+  bool accepted = false;
+  int applied_width = 0;
+  int applied_height = 0;
+  int applied_fps = 0;
+  std::string driver;
+  std::string error;
+};
 
 struct RemoteAction {
   ControlType type = ControlType::invalid;
@@ -369,6 +387,7 @@ struct RemoteAction {
   // Source selection shares the identity and request ID, not the resolution.
   DisplayResolutionChange resolution_change;
   SessionVirtualDisplayCommand virtual_display;
+  SuperScreenCommand super_screen;
   MicrophoneMessage microphone;
   // Controller preferences sent with its initial host information.
   std::vector<DisplayResolutionPreference> preferred_display_resolutions;

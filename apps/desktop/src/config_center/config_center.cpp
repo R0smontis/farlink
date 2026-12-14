@@ -708,8 +708,10 @@ int ConfigCenter::Load() {
       ini_->GetValue(section_, "flutter_remote_assist_allowed", "false")) == "true");
   const char* confirmation = ini_->GetValue(section_, "confirm_incoming_connections", nullptr);
   confirm_incoming_connections_.store(confirmation && std::string_view(confirmation) != "false");
-  host_file_transfer_allowed_.store(std::string_view(
-      ini_->GetValue(section_, "host_file_transfer_allowed", "")) == "true");
+  // Active interactive remote sessions and same-account devices allow file
+  // transfer out of the box unless explicitly disabled; malformed values fail closed.
+  const char* host_ft = ini_->GetValue(section_, "host_file_transfer_allowed", nullptr);
+  host_file_transfer_allowed_.store(!host_ft || std::string_view(host_ft) == "true");
   // Profiles predating the preference keep the original direct-LAN behavior.
   // A malformed explicit value cannot accidentally opt a host into sharing.
   const char* share_lan_wake_mac = ini_->GetValue(section_, "share_lan_wake_mac", nullptr);
@@ -744,7 +746,7 @@ int ConfigCenter::Load() {
     video_frame_rate_preference_ =
         IsValidVideoFrameRate(static_cast<int>(preferred)) ? static_cast<int>(preferred) : 60;
   }
-  video_true_color_444_ = ini_->GetLongValue(section_, "video_true_color_444", 0) == 1;
+  video_true_color_444_ = ini_->GetLongValue(section_, "video_true_color_444", 1) == 1;
   legacy_wheel_sensitivity_percent_ = read_sensitivity("wheel_sensitivity_percent");
   const auto read_device_numbers = [&](const char* key, int min, int max, int multiple = 1) {
     const char* text = ini_->GetValue(section_, key, nullptr);

@@ -152,7 +152,7 @@ void TestHostedFilePermission(const fs::path& dir) {
   fs::create_directories(dir);
   const auto path = dir / "config.ini";
   ConfigCenter fresh(path.string());
-  Expect(!fresh.HostFileTransferAllowed(), "a fresh host exposed file transfer");
+  Expect(fresh.HostFileTransferAllowed(), "a fresh host should allow file transfer by default");
   Write(path, "[Settings]\nhost_file_transfer_allowed=invalid\n");
   ConfigCenter host(path.string());
   Expect(!host.HostFileTransferAllowed(), "malformed file permission granted access");

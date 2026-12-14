@@ -4,6 +4,11 @@
 
 #include <nlohmann/json.hpp>
 
+#if defined(_WIN32) && defined(CROSSDESK_PORTABLE)
+#include "platform/windows/executable_path.h"
+#include "platform/windows/service/installation_directory.h"
+#endif
+
 namespace crossdesk::updates {
 namespace {
 
@@ -257,7 +262,11 @@ ReleasePlatform CurrentReleasePlatform() {
   p.arch = "x64";
 #endif
 #if defined(CROSSDESK_PORTABLE)
-  p.portable = true;
+  // The installer and the ZIP share a build. Program Files upgrades must
+  // stop the relay and replace its protected binaries through Setup.
+  const std::filesystem::path executable(platform::CurrentExecutablePath());
+  p.portable = !platform::SameWindowsPath(executable.parent_path(),
+                                          platform::InstalledFarlinkDirectory());
 #endif
 #else
   p.os = ReleasePlatform::Os::linux_other;

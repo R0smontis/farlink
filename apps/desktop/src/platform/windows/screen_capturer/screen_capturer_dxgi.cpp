@@ -533,7 +533,9 @@ ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
 
 OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
     int frame_monitor, const FrameCursor& cursor, bool* cursor_embedded,
-    CursorFrameCompositor& compositor) {
+    CursorFrameCompositor& compositor, bool true_color,
+    const MiniRtcNativeVideoFrame*& planar) {
+  planar = nullptr;
   *cursor_embedded = false;
   if (!staging_) return {};
   D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -595,6 +597,11 @@ OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
     }
   }
 
+  if (true_color) {
+    planar = planar_frames_.Convert(pixels, stride, even_width, even_height);
+    d3d_context_->Unmap(staging_.Get(), 0);
+    return {};
+  }
   auto frame = cpu_frames_->ConvertFromArgb(pixels, stride, even_width,
                                              even_height);
   d3d_context_->Unmap(staging_.Get(), 0);
@@ -611,6 +618,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
   // Static replays borrow the last immutable frame. A new conversion acquires
   // independent storage even if MiniRTC still retains an earlier descriptor.
   OwnedCapturedNv12Frame cached_cpu;
+  // The pool owns this slot until the next conversion on this thread.
+  const MiniRtcNativeVideoFrame* cached_planar = nullptr;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> cached_gpu;
   bool cached_gpu_has_cursor = false;
   // True while staging_ holds the latest desktop present, which happens after
@@ -622,6 +631,9 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const auto* frame = cached_gpu->Descriptor();
       callback_(nullptr, frame->width * frame->height * 3 / 2, frame->width,
                 frame->height, stream_id.c_str(), frame);
+    } else if (cached_planar) {
+      callback_(nullptr, static_cast<int>(minirtc::I444Size(*cached_planar)),
+                cached_planar->width, cached_planar->height, stream_id.c_str(), cached_planar);
     } else if (cached_cpu) {
       const auto* frame = cached_cpu->Descriptor();
       callback_(nullptr, static_cast<int>(cached_cpu->Size()), frame->width,
@@ -693,12 +705,14 @@ void ScreenCapturerDxgi::CaptureLoop() {
       return FrameCursor(display_info_list_[frame_monitor],
                          show_cursor_.load(std::memory_order_relaxed));
     };
+    const bool true_color = true_color_.load();
     const auto deliver_cached = [&](bool pointer_shape_changed) {
       if (!cached_frame_valid || cached_generation != duplication_generation_ ||
           cached_monitor != monitor_index_.load() || !callback_)
         return;
       const auto cursor = read_cursor();
-      const bool redraw = !cursor.SameImageAs(cached_cursor) ||
+      const bool format_changed = true_color != (cached_planar != nullptr);
+      const bool redraw = format_changed || !cursor.SameImageAs(cached_cursor) ||
                           (cursor.draw && pointer_shape_changed);
       const auto delivery_time = std::chrono::steady_clock::now();
       if (!redraw && delivery_time - last_delivery < kStaticRefreshInterval)
@@ -719,15 +733,15 @@ void ScreenCapturerDxgi::CaptureLoop() {
         cached_gpu_has_cursor = false;
         cached_cpu.reset();
         cached_cpu = ConvertFrame(cached_monitor, cursor, &cached_cursor_embedded,
-                                  cursor_compositor);
-        return static_cast<bool>(cached_cpu);
+                                  cursor_compositor, true_color, cached_planar);
+        return cached_cpu || cached_planar;
       };
       if (needs_conversion) {
         bool have_frame = false;
         if (cursor.draw) {
           // Pointer-only updates reuse the clean desktop already on the
           // device. No new acquire and no full-screen readback is involved.
-          if (gpu_frames_) {
+          if (gpu_frames_ && !true_color && !staging_current) {
             // This redraw supersedes the cached frame. Release our reference
             // before asking the pool for a slot; encoder-owned slots remain
             // protected and the CPU fallback uses the clean desktop.
@@ -752,11 +766,11 @@ void ScreenCapturerDxgi::CaptureLoop() {
             have_frame = true;
           }
         } else {
-          if (cached_gpu && !cached_gpu_has_cursor) {
+          if (cached_gpu && !cached_gpu_has_cursor && !true_color) {
             // The cached frame already matches the hidden/embedded pointer.
             cached_cursor_embedded = cursor.already_embedded;
             have_frame = true;
-          } else if (gpu_frames_) {
+          } else if (gpu_frames_ && !true_color && !staging_current) {
             // Removing a drawn cursor also supersedes the cached image.
             cached_gpu.Reset();
             auto gpu = gpu_frames_->Recapture();
@@ -893,12 +907,13 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     const auto cursor = read_cursor();
+    cached_planar = nullptr;
     cached_cpu.reset();
     cached_gpu.Reset();
     cached_gpu_has_cursor = false;
     bool cursor_embedded = cursor.already_embedded;
     bool converted = false;
-    if (gpu_frames_) {
+    if (gpu_frames_ && !true_color) {
       if (cursor.draw) {
         const auto& display = display_info_list_[frame_monitor];
         bool drawn = false;
@@ -923,8 +938,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (!converted) {
       if (StageTexture(desktop_bgra.Get(), desktop_bgra_desc))
         cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
-                                  cursor_compositor);
-      converted = static_cast<bool>(cached_cpu);
+                                  cursor_compositor, true_color, cached_planar);
+      converted = cached_cpu || cached_planar;
       staging_current = converted;
     }
     if (!converted) cached_frame_valid = false;

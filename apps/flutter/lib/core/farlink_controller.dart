@@ -105,9 +105,12 @@ class FarlinkAppState {
     this.smallWindowMode = false,
     this.smallWindowOpacity = 0.92,
     this.fullscreen = false,
-    this.showStatsOverlay = false,
-    this.statsOverlayOpacity = 0.80,
+    this.showStatsOverlay = true,
+    this.statsOverlayOpacity = 0.62,
     this.statsOverlayHorizontal = false,
+    this.statsOverlayShowLabels = false,
+    this.skipCloseSessionConfirm = false,
+    this.closeToTray = true,
     this.activeTextureId,
     this.pendingError,
     this.latestToast,
@@ -156,9 +159,13 @@ class FarlinkAppState {
   final double smallWindowOpacity;
   final bool fullscreen;
   final bool showStatsOverlay;
-  bool get persistStatsOverlay => snapshot.local.preferences.showNetworkOverlay == true;
+  bool get persistStatsOverlay =>
+      snapshot.local.preferences.showNetworkOverlay ?? true;
   final double statsOverlayOpacity;
   final bool statsOverlayHorizontal;
+  final bool statsOverlayShowLabels;
+  final bool skipCloseSessionConfirm;
+  final bool closeToTray;
   final int? activeTextureId;
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
@@ -262,6 +269,9 @@ class FarlinkAppState {
     bool? showStatsOverlay,
     double? statsOverlayOpacity,
     bool? statsOverlayHorizontal,
+    bool? statsOverlayShowLabels,
+    bool? skipCloseSessionConfirm,
+    bool? closeToTray,
     int? activeTextureId,
     bool clearTextureId = false,
     ConnectErrorReport? pendingError,
@@ -297,6 +307,11 @@ class FarlinkAppState {
       statsOverlayOpacity: statsOverlayOpacity ?? this.statsOverlayOpacity,
       statsOverlayHorizontal:
           statsOverlayHorizontal ?? this.statsOverlayHorizontal,
+      statsOverlayShowLabels:
+          statsOverlayShowLabels ?? this.statsOverlayShowLabels,
+      skipCloseSessionConfirm:
+          skipCloseSessionConfirm ?? this.skipCloseSessionConfirm,
+      closeToTray: closeToTray ?? this.closeToTray,
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
@@ -323,10 +338,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
                : null),
        super(const FarlinkAppState()) {
     if (autoStartCore) {
+      _loadLocalUiPrefs();
       if (_mobilePlatform != null) {
         FarlinkNativeBridge.setMobileEventHandler(_onMobileEvent);
         unawaited(_startMobile());
       } else {
+        if (Platform.isMacOS) {
+          unawaited(FarlinkNativeBridge.setCloseToTray(state.closeToTray));
+        }
         if (Platform.isMacOS || Platform.isWindows) {
           _sessionHandlersRegistered = true;
           FarlinkNativeBridge.setSessionWindowHandlers(
@@ -341,6 +360,136 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         _initCore();
       }
     }
+  }
+
+  final Map<String, ({double x, double y, double width, double height})>
+      _sessionWindowFrames = {};
+
+  File? _localUiPrefsFile() {
+    try {
+      final home = Platform.environment['HOME'] ??
+          Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['APPDATA'];
+      if (home == null || home.isEmpty) return null;
+      final dir = Platform.isMacOS
+          ? Directory('$home/Library/Application Support/Farlink')
+          : Platform.isWindows
+          ? Directory('$home/Farlink')
+          : Directory('$home/.config/Farlink');
+      return File('${dir.path}/flutter_ui_prefs.json');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _loadLocalUiPrefs() {
+    final file = _localUiPrefsFile();
+    if (file == null || !file.existsSync()) return;
+    try {
+      final raw = jsonDecode(file.readAsStringSync());
+      if (raw is! Map) return;
+      final skipClose = raw['skip_close_session_confirm'] == true;
+      final closeToTray = raw['close_to_tray'] is bool
+          ? raw['close_to_tray'] as bool
+          : true;
+      final showLabels = raw['hud_show_labels'] == true;
+      final opacity = (raw['hud_opacity'] as num?)?.toDouble();
+      final frames = raw['window_frames'];
+      if (frames is Map) {
+        for (final entry in frames.entries) {
+          final k = entry.key;
+          final v = entry.value;
+          if (k is String && v is Map) {
+            final x = (v['x'] as num?)?.toDouble();
+            final y = (v['y'] as num?)?.toDouble();
+            final w = (v['width'] as num?)?.toDouble();
+            final h = (v['height'] as num?)?.toDouble();
+            if (x != null && y != null && w != null && h != null &&
+                w >= 200 && h >= 150) {
+              _sessionWindowFrames[k] = (x: x, y: y, width: w, height: h);
+            }
+          }
+        }
+      }
+      state = state.copyWith(
+        skipCloseSessionConfirm: skipClose,
+        closeToTray: closeToTray,
+        statsOverlayShowLabels: showLabels,
+        statsOverlayOpacity: opacity?.clamp(0.35, 1.0),
+      );
+    } catch (_) {}
+  }
+
+  void _saveLocalUiPrefs() {
+    final file = _localUiPrefsFile();
+    if (file == null) return;
+    try {
+      file.parent.createSync(recursive: true);
+      final frames = <String, Map<String, double>>{};
+      for (final entry in _sessionWindowFrames.entries) {
+        frames[entry.key] = {
+          'x': entry.value.x,
+          'y': entry.value.y,
+          'width': entry.value.width,
+          'height': entry.value.height,
+        };
+      }
+      file.writeAsStringSync(
+        jsonEncode({
+          'skip_close_session_confirm': state.skipCloseSessionConfirm,
+          'close_to_tray': state.closeToTray,
+          'hud_show_labels': state.statsOverlayShowLabels,
+          'hud_opacity': state.statsOverlayOpacity,
+          'window_frames': frames,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  void setSkipCloseSessionConfirm(bool skip) {
+    state = state.copyWith(skipCloseSessionConfirm: skip);
+    _saveLocalUiPrefs();
+  }
+
+  void setCloseToTray(bool enabled) {
+    state = state.copyWith(closeToTray: enabled);
+    _saveLocalUiPrefs();
+    unawaited(FarlinkNativeBridge.setCloseToTray(enabled));
+  }
+
+  void setStatsOverlayShowLabels(bool show) {
+    state = state.copyWith(statsOverlayShowLabels: show);
+    _saveLocalUiPrefs();
+  }
+
+  String _windowFrameKey(String sessionId) {
+    final s = state.activeSession;
+    if (s != null && s.remoteId == sessionId && s.lanDeviceId.isNotEmpty) {
+      return s.lanDeviceId;
+    }
+    return sessionId;
+  }
+
+  Future<void> _saveCurrentSessionWindowFrame(String sessionId) async {
+    if (!(Platform.isMacOS || Platform.isWindows) || state.mobileViewer) return;
+    if (state.fullscreen || state.smallWindowMode) return;
+    final frame = await FarlinkNativeBridge.getSessionWindowFrame();
+    if (frame == null) return;
+    _sessionWindowFrames[_windowFrameKey(sessionId)] = frame;
+    _saveLocalUiPrefs();
+  }
+
+  Future<void> _restoreSessionWindowFrame(String sessionId) async {
+    if (!(Platform.isMacOS || Platform.isWindows) || state.mobileViewer) return;
+    final frame = _sessionWindowFrames[_windowFrameKey(sessionId)] ??
+        _sessionWindowFrames[sessionId];
+    if (frame == null) return;
+    await FarlinkNativeBridge.setSessionWindowFrame(
+      x: frame.x,
+      y: frame.y,
+      width: frame.width,
+      height: frame.height,
+    );
   }
 
   FarlinkCoreFfi? _ffi;
@@ -1255,10 +1404,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     int? sessionViewId = state.sessionViewId;
     if ((Platform.isMacOS || Platform.isWindows) && !state.mobileViewer) {
+      final savedFrame = _sessionWindowFrames[sessionId];
       try {
         sessionViewId = await FarlinkNativeBridge.openSessionWindow(
           title: displayName,
+          width: savedFrame?.width ?? 1120,
+          height: savedFrame?.height ?? 700,
         );
+        if (savedFrame != null) {
+          unawaited(_restoreSessionWindowFrame(sessionId));
+        }
       } catch (_) {
         sessionViewId = null;
       }
@@ -1373,6 +1528,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   Future<void> disconnectActiveSession() async {
     final id = state.activeSessionId;
     if (id == null) return;
+    await _saveCurrentSessionWindowFrame(id);
     suspendSessionMicrophone();
     releaseSessionInput();
     final attempt = _mobileAttempt;
@@ -2527,6 +2683,52 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       'display_binding': expected.displays.binding,
       if (!create) 'display_key': key,
     });
+  }
+
+  void setSuperScreen({
+    required bool enabled,
+    int width = 0,
+    int height = 0,
+    int fps = 0,
+  }) {
+    final s = state.activeSession;
+    if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) {
+      emitToast(sessionSuperScreenError('session_not_allowed'), isError: true);
+      return;
+    }
+    final reqW = enabled && width > 0 ? width : 0;
+    final reqH = enabled && height > 0 ? height : 0;
+    final reqFps = enabled ? (fps > 0 ? fps : (s.targetFps > 0 ? s.targetFps : 60)) : 0;
+    if (state.mobileViewer) {
+      unawaited(
+        _mobileSetting(
+          s,
+          'superScreen',
+          {'enabled': enabled, 'width': reqW, 'height': reqH, 'fps': reqFps},
+          (cur) => cur.copyWith(
+            superScreen: cur.superScreen.copyWith(pending: true, error: ''),
+          ),
+        ),
+      );
+      return;
+    }
+    final rc = _ffi?.sessionSetSuperScreen(
+      s.remoteId,
+      enabled: enabled,
+      width: reqW,
+      height: reqH,
+      fps: reqFps,
+    );
+    _pullSnapshot(force: true);
+    if (rc != 0) {
+      emitToast(sessionSuperScreenError('super_screen_unsupported'), isError: true);
+      return;
+    }
+    emitToast(
+      enabled
+          ? '正在启用超级屏（$reqW × $reqH @ ${reqFps}Hz）…'
+          : '正在关闭超级屏并恢复物理显示器…',
+    );
   }
 
   void _sendSessionDisplayAction(RemoteSessionState expected,

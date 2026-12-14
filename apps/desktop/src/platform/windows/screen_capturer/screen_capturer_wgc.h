@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "screen_capturer.h"
+#include "i444_frame.h"
 #include "wgc_session.h"
 #include "wgc_session_impl.h"
 
@@ -26,6 +27,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
   int Stop() override;
   int SetCursorCapture(bool enabled) override;
 
@@ -66,6 +68,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   std::atomic_bool running_{false};
   std::atomic_bool inited_{false};
 
+  std::atomic<bool> true_color_{false};
+  minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
 
   cb_desktop_data on_data_ = nullptr;

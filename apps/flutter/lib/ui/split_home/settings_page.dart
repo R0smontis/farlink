@@ -643,6 +643,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               enabled: preferences.loginItemStatus != 'unavailable',
               onChanged: ctrl.setOpenAtLogin,
             ),
+            if (local.platform == 'macos')
+              _WinSwitchRow(
+                indentWithoutIcon: true,
+                title: '关闭主窗口时隐藏到菜单栏托盘',
+                subtitle: '关闭窗口后继续在后台运行，可从菜单栏图标重新打开或退出',
+                value: state.closeToTray,
+                onChanged: ctrl.setCloseToTray,
+              ),
+            _WinSwitchRow(
+              indentWithoutIcon: true,
+              title: '断开远控会话时二次确认',
+              subtitle: '关闭连接窗口或退出远控前弹出确认提示',
+              value: !state.skipCloseSessionConfirm,
+              onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
+            ),
             _WinSwitchRow(
               indentWithoutIcon: true,
               title: '向直连设备提供本机唤醒地址',

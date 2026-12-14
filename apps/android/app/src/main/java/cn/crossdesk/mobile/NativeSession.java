@@ -75,6 +75,7 @@ final class NativeSession implements AutoCloseable {
     private long surfaceGeneration;
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput;
+    private volatile boolean watchOnly;
     final RemotePrivacyScreen privacyScreen = new RemotePrivacyScreen();
     private int signalState;
     private volatile long signalGeneration;
@@ -386,6 +387,7 @@ final class NativeSession implements AutoCloseable {
                     if (status == 1) {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         connected = true; main.removeCallbacks(timeout);
+                        if (watchOnly) nWatchOnly(handle, true);
                         nReady(handle,appVersion,resolutionStore.load(host,port,remote).toString().getBytes(StandardCharsets.UTF_8));
                         audio = new AudioPlayer();
                         nControl(handle, 2, 1);
@@ -414,7 +416,11 @@ final class NativeSession implements AutoCloseable {
                         return;
                     }
                     JSONObject info=event.optJSONObject("host_info");
-                    if(info!=null)supportsTextInput=info.optBoolean("supports_text_input",false);
+                    if (info != null) {
+                        supportsTextInput = info.optBoolean("supports_text_input", false);
+                        // Host admission may finish after our own transport is ready.
+                        if (watchOnly) nWatchOnly(handle, true);
+                    }
                     ui(() -> {
                         if(event.optInt("type",-1)==10){
                             privacyScreen.receive(event,android.os.SystemClock.elapsedRealtime());
@@ -571,6 +577,10 @@ final class NativeSession implements AutoCloseable {
         });
         return true;
     }
+    void setWatchOnly(boolean enabled) {
+        watchOnly = enabled;
+        if (connected) execute(() -> nWatchOnly(handle, enabled));
+    }
     void control(int type, int value) {
         AudioPlayer player = audio;
         if (type == 2 && player != null) player.setEnabled(value != 0);
@@ -643,6 +653,7 @@ final class NativeSession implements AutoCloseable {
     private static native void nKey(long handle, int code, boolean down);
     private static native void nText(long handle,byte[] text);
     private static native void nControl(long handle, int type, int value);
+    private static native void nWatchOnly(long handle, boolean enabled);
     private static native boolean nDisplayResolution(long handle,int displayId,String displayKey,int width,int height,long requestId);
     private static native boolean nVideoSettings(long handle,int quality,int frameRate,int preference,long requestId);
     private static native boolean nPresenceRequest(long handle,byte[] data);

@@ -21,6 +21,7 @@ struct pw_thread_loop;
 #include <vector>
 
 #include "screen_capturer.h"
+#include "i444_frame.h"
 
 namespace crossdesk {
 
@@ -38,6 +39,7 @@ class ScreenCapturerWayland : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
   int Stop() override;
 
   int Pause(int monitor_index) override;
@@ -80,6 +82,8 @@ class ScreenCapturerWayland : public ScreenCapturer {
   std::atomic<int64_t> pipewire_last_frame_ms_{0};
   int initial_monitor_index_ = 0;
   std::atomic<bool> show_cursor_{true};
+  std::atomic<bool> true_color_{false};
+  minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;
   std::vector<DisplayInfo> display_info_list_;

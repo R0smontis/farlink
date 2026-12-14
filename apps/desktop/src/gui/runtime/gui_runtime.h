@@ -487,6 +487,11 @@ class GuiRuntime : protected gui_detail::GuiState {
   void QueueSessionVirtualDisplay(const std::string& id, PeerEventHandler* source,
                                   const SessionVirtualDisplayCommand& command);
   void HandleSessionVirtualDisplay(bool shutdown = false);
+  void HandleSuperScreenAction(const std::string& remote_id,
+                               PeerEventHandler* source,
+                               const std::string& source_id,
+                               const RemoteAction& action);
+  void HandleSuperScreenChanges();
   void HandleDisplayResolutionChanges();
   void RestoreHostDisplayResolutions(bool force = false);
   bool ApplyHostDisplayResolution(const DisplayResolutionChange& change);
@@ -685,6 +690,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   PrivacySessionPolicy privacy_sessions_;
   std::mutex privacy_commands_mutex_;
   std::deque<std::pair<std::string, PrivacyCommand>> privacy_commands_;
+  struct PendingSuperScreenCommand {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    SuperScreenCommand command;
+  };
+  std::mutex super_screen_commands_mutex_;
+  std::deque<PendingSuperScreenCommand> super_screen_commands_;
   struct PendingDisplayResolution {
     std::string remote_id;
     std::weak_ptr<PeerEventHandler> source;

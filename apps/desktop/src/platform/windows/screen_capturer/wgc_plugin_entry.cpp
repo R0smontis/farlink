@@ -30,6 +30,10 @@ void CrossDeskDestroyWgcCapturer(crossdesk::ScreenCapturer* capturer) {
   delete capturer;
 }
 
+void CrossDeskSetWgcTrueColor(crossdesk::ScreenCapturer* capturer, bool enabled) {
+  capturer->SetTrueColorEnabled(enabled);
+}
+
 int CrossDeskSetWgcCursorCapture(crossdesk::ScreenCapturer* capturer, bool enabled) {
   return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)->SetCursorCapture(enabled);
 }

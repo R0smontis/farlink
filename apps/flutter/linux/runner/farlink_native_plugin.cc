@@ -121,9 +121,9 @@ class VideoTextureState final {
     return TRUE;
   }
 
-  void Submit(const char* remote_id, const uint8_t* nv12, size_t nv12_size,
+  void Submit(const char* remote_id, const uint8_t* data, size_t size,
               int32_t width, int32_t height) {
-    if (!remote_id || remote_id_ != remote_id || !nv12 || width <= 0 ||
+    if (!remote_id || remote_id_ != remote_id || !data || width <= 0 ||
         height <= 0 || (width & 1) || (height & 1) || width > 16384 ||
         height > 16384) {
       return;
@@ -138,7 +138,7 @@ class VideoTextureState final {
     }
     const size_t required = pixels + pixels / 2;
     const size_t rgba_size = pixels * 4;
-    if (nv12_size < required || rgba_size > kMaximumTextureBytes) return;
+    if ((size != required && size != rgba_size) || rgba_size > kMaximumTextureBytes) return;
 
     {
       std::lock_guard lock(mutex_);
@@ -163,7 +163,18 @@ class VideoTextureState final {
           return;
         }
       }
-      ConvertNv12ToRgba(nv12, w, h, writable->pixels.data());
+      if (size == rgba_size) {
+        // CoreVideoBridge's true-color output is tightly packed BGRA8.
+        auto* out = writable->pixels.data();
+        for (size_t i = 0; i < rgba_size; i += 4) {
+          out[i] = data[i + 2];
+          out[i + 1] = data[i + 1];
+          out[i + 2] = data[i];
+          out[i + 3] = data[i + 3];
+        }
+      } else {
+        ConvertNv12ToRgba(data, w, h, writable->pixels.data());
+      }
       writable->width = static_cast<uint32_t>(w);
       writable->height = static_cast<uint32_t>(h);
       latest_frame_ = std::move(writable);

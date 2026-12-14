@@ -414,20 +414,84 @@ void main() {
         center + const Offset(20, 0),
         kind: PointerDeviceKind.touch,
       );
-      // Small 8px swipe should immediately trigger vertical scroll (flag 7)
-      await f1.moveBy(const Offset(0, -8));
-      await f2.moveBy(const Offset(0, -8));
+      // Parallel 12px swipe moves cursor ONCE to midpoint at start, then scrolls (flag 7)
+      // with zero clicks and zero cursor moves during scrolling.
+      await f1.moveBy(const Offset(0, -12));
+      await f2.moveBy(const Offset(0, -12));
+      await tester.pump();
+      await f1.moveBy(const Offset(0, -12));
+      await f2.moveBy(const Offset(0, -12));
       await tester.pump();
       await f1.up();
       await f2.up();
       await tester.pumpAndSettle();
 
-      // ZERO cursor-move or stray click events (flags 0, 1, 2, 3)
+      // Zero stray clicks (flags 1, 2, 3, 4) and at most one initial midpoint move (flag 0).
       expect(
-        ctrl.mouseEvents.where((e) => e.flag != 7 && e.flag != 8),
+        ctrl.mouseEvents.where((e) => e.flag == 1 || e.flag == 2 || e.flag == 3 || e.flag == 4),
         isEmpty,
       );
+      expect(ctrl.mouseEvents.where((e) => e.flag == 0), hasLength(1));
       expect(ctrl.mouseEvents.where((e) => e.flag == 7), isNotEmpty);
+    },
+  );
+
+  testWidgets(
+    'Mobile control: two-finger pinch zoom never triggers scroll and two-finger tap sends right-click',
+    (tester) async {
+      tester.view.physicalSize = const Size(900, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final ctrl = _MobileTestController(
+        platform: 'android',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Windows PC',
+          status: 'connected',
+          platform: 'windows',
+          width: 1920,
+          height: 1080,
+        ),
+      );
+
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      final center = tester.getCenter(find.byType(Texture));
+      // 1) Pinch apart: opposing directions must zoom, NEVER scroll
+      final p1 = await tester.startGesture(
+        center - const Offset(30, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      final p2 = await tester.startGesture(
+        center + const Offset(30, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      await p1.moveBy(const Offset(-30, 0));
+      await p2.moveBy(const Offset(30, 0));
+      await tester.pump();
+      await p1.up();
+      await p2.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.mouseEvents.where((e) => e.flag == 7 || e.flag == 8), isEmpty);
+
+      // 2) Two-finger single tap -> right click (flags 3, 4)
+      ctrl.mouseEvents.clear();
+      final t1 = await tester.startGesture(
+        center - const Offset(20, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      final t2 = await tester.startGesture(
+        center + const Offset(20, 0),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+      await t1.up();
+      await t2.up();
+      await tester.pumpAndSettle();
+      expect(ctrl.mouseEvents.any((e) => e.flag == 3), isTrue);
+      expect(ctrl.mouseEvents.any((e) => e.flag == 4), isTrue);
     },
   );
 
@@ -472,9 +536,9 @@ void main() {
       final vert = ctrl.mouseEvents.where((e) => e.flag == 7).toList();
       final horiz = ctrl.mouseEvents.where((e) => e.flag == 8).toList();
       expect(vert, hasLength(1));
-      expect(vert.single.wheel, -24.0);
+      expect(vert.single.wheel, closeTo(-24.0 * 2.4, 0.01));
       expect(horiz, hasLength(1));
-      expect(horiz.single.wheel, 16.0);
+      expect(horiz.single.wheel, closeTo(16.0 * 2.4, 0.01));
     },
   );
 

@@ -115,6 +115,25 @@ typedef _Account3Dart =
       Pointer<Utf8>,
     );
 
+typedef _SessionSuperScreenNative =
+    Int32 Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef _SessionSuperScreenDart =
+    int Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      int,
+      int,
+      int,
+      int,
+    );
+
 typedef _SessionQualityNative =
     Int32 Function(
       Pointer<FarlinkCoreOpaque>,
@@ -516,6 +535,13 @@ class FarlinkCoreFfi {
       _lib.providesSymbol('farlink_core_clear_trusted_server_cert')
       ? _lib.lookupFunction<_StartNative, _StartDart>(
           'farlink_core_clear_trusted_server_cert',
+        )
+      : null;
+
+  late final _SessionSuperScreenDart? _sessionSetSuperScreen =
+      _lib.providesSymbol('farlink_core_session_set_super_screen')
+      ? _lib.lookupFunction<_SessionSuperScreenNative, _SessionSuperScreenDart>(
+          'farlink_core_session_set_super_screen',
         )
       : null;
 
@@ -1004,6 +1030,24 @@ class FarlinkCoreFfi {
 
   int sessionSetPrivacy(String remoteId, bool enabled) =>
       _callSessionInt(_sessionSetPrivacy, remoteId, enabled ? 1 : 0);
+
+  int sessionSetSuperScreen(
+    String remoteId, {
+    required bool enabled,
+    int width = 0,
+    int height = 0,
+    int fps = 0,
+  }) {
+    final h = _handle;
+    final fn = _sessionSetSuperScreen;
+    if (h == null || fn == null) return -1;
+    final idPtr = remoteId.toNativeUtf8();
+    try {
+      return fn(h, idPtr, enabled ? 1 : 0, width, height, fps);
+    } finally {
+      malloc.free(idPtr);
+    }
+  }
 
   void sendMouse({
     required String remoteId,

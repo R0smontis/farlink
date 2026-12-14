@@ -20,7 +20,6 @@
 #include "desktop_transition_policy.h"
 #include "interactive_desktop.h"
 #include "service_host.h"
-#include "unattended_config.h"
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/input/windows_text_input.h"
 #endif
@@ -214,24 +213,14 @@ bool KeyboardController::InjectRemoteKey(int key_code, bool is_down,
   if (owner_.privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable()) {
     owner_.privacy_.SuspendForDesktop();
   }
-  if (owner_.is_server_mode_ || !owner_.WindowsInputStage().empty()) {
-    static const bool process_elevated = IsAdministratorProcess();
+  {
     return DispatchDesktopInput(
+        [&] { return PreferUserDesktopInput(owner_.windows_consent_ui_.load()); },
         [&] {
-          return PreferUserDesktopInput(IsCurrentSessionUserDesktopActive(),
-                                        owner_.windows_consent_ui_.load(),
-                                        owner_.local_service_available_.load(),
-                                        process_elevated);
-        },
-        [&] {
-          SetLastError(ERROR_SUCCESS);
-          const bool sent = owner_.devices_.SendKeyboardCommand(
-              key_code, is_down, scan_code, extended);
-          const DWORD error = GetLastError();
-          const bool blocked =
-              error == ERROR_ACCESS_DENIED || error == ERROR_GEN_FAILURE;
-          return DesktopInputResult{
-              sent, IsDesktopTransitionInputError(error) || blocked, blocked};
+          return SendUserDesktopEvent([&] {
+            return owner_.devices_.SendKeyboardCommand(
+                key_code, is_down, scan_code, extended);
+          });
         },
         [&]() -> DesktopInputResult {
           const std::string response = SendCrossDeskSecureDesktopKeyInput(
@@ -244,10 +233,7 @@ bool KeyboardController::InjectRemoteKey(int key_code, bool is_down,
               return {false, true};
             }
             if (IsTransientSecureDesktopInputFailure(json, is_down)) {
-              LOG_INFO(
-                  "Secure desktop keyboard injection transient failure, "
-                  "key_code={}, is_down={}, response={}",
-                  key_code, is_down, response);
+              LOG_INFO("Secure desktop keyboard release deferred during transition");
               // The release was not injected. Keep it tracked so cleanup can
               // retry on the ordinary desktop after the transition.
               return {false, false};
@@ -256,19 +242,16 @@ bool KeyboardController::InjectRemoteKey(int key_code, bool is_down,
             LogSecureDesktopInputBlocked(
                 &owner_.last_local_secure_input_block_log_tick_,
                 owner_.WindowsInputStage().c_str());
-            LOG_WARN(
-                "Secure desktop keyboard injection failed, key_code={}, "
-                "is_down={}, "
-                "response={}",
-                key_code, is_down, response);
+            LOG_WARN("Secure desktop keyboard injection failed, error={}", error);
             return {};
           }
           return {true, false};
         });
   }
-#endif
+#else
   return owner_.devices_.SendKeyboardCommand(key_code, is_down, scan_code,
                                              extended);
+#endif
 }
 
 InputOutcome KeyboardController::ApplyRemoteEvent(const std::string& remote_id,
@@ -297,31 +280,24 @@ InputOutcome KeyboardController::ApplyRemoteText(const std::string& remote_id,
   if (!owner_.IsAuthorizedController(remote_id)) return InputOutcome::ignored;
   if (!owner_.devices_.SupportsTextInput()) return InputOutcome::failed;
 #if _WIN32
-  std::vector<INPUT> inputs;
-  if (!BuildWindowsTextInputs(text, inputs)) return InputOutcome::failed;
   if (owner_.privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable())
     owner_.privacy_.SuspendForDesktop();
-  static const bool process_elevated = IsAdministratorProcess();
   const bool injected = DispatchDesktopInput(
-      [&] {
-        return PreferUserDesktopInput(IsCurrentSessionUserDesktopActive(),
-                                      owner_.windows_consent_ui_.load(),
-                                      owner_.local_service_available_.load(),
-                                      process_elevated);
-      },
-      [&] {
+      [&] { return PreferUserDesktopInput(owner_.windows_consent_ui_.load()); },
+      [&]() -> DesktopInputResult {
+        // Map the commit only on the injecting desktop. The session helper
+        // obtains its own layout and modifier state after binding there.
+        std::vector<INPUT> inputs;
+        if (!BuildWindowsTextInputs(text, inputs)) return {};
         const UINT sent = SendWindowsTextInputs(
             inputs, [](INPUT* batch, UINT count) {
               return SendInputOnUserDesktop(batch, count);
             });
         const DWORD error = GetLastError();
-        const bool blocked =
-            error == ERROR_ACCESS_DENIED || error == ERROR_GEN_FAILURE;
-        // A text commit is a batch: only zero insertion permits a retry.
-        return DesktopInputResult{
-            sent == inputs.size(),
-            sent == 0 && (IsDesktopTransitionInputError(error) || blocked),
-            sent == 0 && blocked};
+        // Cleanup may itself call SendInput. A partial commit is never retried.
+        return UserDesktopResult(sent == inputs.size(),
+            sent == 0 && user_input_zero_insertions,
+            sent == 0 && IsDesktopTransitionInputError(error));
       },
       [&]() -> DesktopInputResult {
         const auto response = SendCrossDeskSecureDesktopTextInput(text, 1000);

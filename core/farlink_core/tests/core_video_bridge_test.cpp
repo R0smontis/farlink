@@ -269,6 +269,73 @@ void TestDiscardDuringReadback() {
         "native work cannot resurrect a discarded snapshot");
 }
 
+void TestPlanarCheckerboard() {
+  Harness test;
+  constexpr int w = 8, h = 4;
+  std::array<uint8_t, h * 20> y{}, u{}, v{};
+  MiniRtcNativeVideoFrame frame{};
+  frame.struct_size = sizeof(frame);
+  frame.type = MiniRtcNativeVideoFrameCpuI444;
+  frame.width = w;
+  frame.height = h;
+  auto& p = frame.payload.cpu_i444;
+  p = {{y.data(), u.data(), v.data()}, {16, 18, 20}, 8, 0};
+  int calls = 0;
+  test.callback = [&](void*, const char*, int32_t width, int32_t height,
+                      const uint8_t* data, size_t size, void* native, uint64_t) {
+    Check(width == w && height == h, "checkerboard dimensions survive conversion");
+    size_t pitch = w * 4;
+#ifdef __APPLE__
+    auto buffer = static_cast<CVPixelBufferRef>(native);
+    Check(buffer && !data && !size && CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA &&
+          CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess,
+          "planar decode produces a native BGRA texture");
+    data = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+    pitch = CVPixelBufferGetBytesPerRow(buffer);
+#else
+    Check(!native && data && size == w * h * 4, "planar decode produces packed BGRA");
+#endif
+    for (int row = 0; row < h; ++row) {
+      for (int x = 0; x < w; ++x) {
+        const auto* pixel = data + row * pitch + x * 4;
+        const bool blue = (row + x) & 1;
+        Check(pixel[blue ? 0 : 2] >= 252 && pixel[blue ? 2 : 0] <= 2 &&
+              pixel[1] <= 2 && pixel[3] == 255, "every pixel preserves its own chroma");
+      }
+    }
+#ifdef __APPLE__
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+#endif
+    ++calls;
+  };
+  for (int bits : {8, 10}) {
+    p.bit_depth = static_cast<uint8_t>(bits);
+    for (int row = 0; row < h; ++row) {
+      for (int x = 0; x < w; ++x) {
+        const bool blue = (row + x) & 1;
+        const auto put = [&](uint8_t* plane, int stride, int sample) {
+          auto* dst = plane + row * stride + x * (bits == 8 ? 1 : 2);
+          if (bits == 10) {
+            dst[0] = static_cast<uint8_t>(sample << 2);
+            dst[1] = static_cast<uint8_t>(sample >> 6);
+          } else dst[0] = static_cast<uint8_t>(sample);
+        };
+        put(y.data(), p.strides[0], blue ? 18 : 54);
+        put(u.data(), p.strides[1], blue ? 255 : 99);
+        put(v.data(), p.strides[2], blue ? 116 : 255);
+      }
+    }
+    Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::submitted,
+          "I444 without an NV12 callback is valid");
+    const auto report = test.bridge.MediaOutput();
+    Check(std::string_view(report.chroma) == "444" && report.decoded_bits == bits &&
+          std::string_view(report.texture) == "bgra8", "report planar input precision");
+  }
+  p.strides[1] = 7;
+  Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::failed && calls == 2,
+        "truncated chroma stride must never be read or delivered");
+}
+
 #ifdef __APPLE__
 void TestTrueColorTexture() {
   Harness test;
@@ -310,6 +377,7 @@ void TestTrueColorTexture() {
 
 int main() {
   TestNativeDeliveryAndSnapshot();
+  TestPlanarCheckerboard();
 #ifdef __APPLE__
   TestTrueColorTexture();
 #endif

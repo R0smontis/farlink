@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 
+#include "input_service_security.h"
 #include "interactive_state.h"
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
@@ -40,9 +41,7 @@ using Json = nlohmann::json;
 
 constexpr char kSecureDesktopKeyboardIpcCommandPrefix[] = "secure-input-key:";
 constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
-constexpr wchar_t kCrossDeskClientProcessName[] = L"crossdesk.exe";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
-constexpr ULONGLONG kCrossDeskClientMonitorStartupGraceMs = 5000;
 constexpr ULONGLONG kSasSecureDesktopGraceMs = 15000;
 constexpr ULONGLONG kUserDesktopInputIdleMs = 5000;
 
@@ -185,42 +184,6 @@ std::string BuildErrorJson(const char* error, DWORD error_code = 0) {
   return stream.str();
 }
 
-bool HasRunningCrossDeskClientProcess() {
-  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) {
-    LOG_ERROR("CreateToolhelp32Snapshot failed, error={}", GetLastError());
-    return true;
-  }
-
-  PROCESSENTRY32W entry{};
-  entry.dwSize = sizeof(entry);
-  if (!Process32FirstW(snapshot, &entry)) {
-    DWORD error = GetLastError();
-    CloseHandle(snapshot);
-    if (error != ERROR_NO_MORE_FILES) {
-      LOG_ERROR("Process32FirstW failed, error={}", error);
-      return true;
-    }
-    return false;
-  }
-
-  do {
-    if (_wcsicmp(entry.szExeFile, kCrossDeskClientProcessName) == 0) {
-      CloseHandle(snapshot);
-      return true;
-    }
-  } while (Process32NextW(snapshot, &entry));
-
-  DWORD error = GetLastError();
-  CloseHandle(snapshot);
-  if (error != ERROR_NO_MORE_FILES) {
-    LOG_ERROR("Process32NextW failed, error={}", error);
-    return true;
-  }
-
-  return false;
-}
-
 bool GrantCrossDeskServiceStartAccessToAuthenticatedUsers(SC_HANDLE service) {
   if (service == nullptr) {
     return false;
@@ -279,12 +242,12 @@ bool GrantCrossDeskServiceStartAccessToAuthenticatedUsers(SC_HANDLE service) {
 
 std::string QueryNamedPipeMessage(const std::wstring& pipe_name,
                                   const std::string& command,
-                                  DWORD timeout_ms) {
+                                  DWORD timeout_ms, DWORD expected_pid) {
   std::vector<uint8_t> response;
   std::string error;
   DWORD code = ERROR_SUCCESS;
   if (!QueryNamedPipeWithDeadline(pipe_name, command, timeout_ms,
-                                  &response, &error, &code)) {
+                                  &response, &error, &code, expected_pid)) {
     return BuildErrorJson(error.c_str(), code);
   }
   return std::string(response.begin(), response.end());
@@ -1178,7 +1141,6 @@ void CrossDeskServiceHost::RequestStop() {
 }
 
 void CrossDeskServiceHost::ClientProcessMonitorLoop() {
-  const ULONGLONG monitor_started_at = GetTickCount64();
   uint64_t logoff_generation = unattended_logoff_generation_.load();
 
   while (stop_event_ != nullptr) {
@@ -1216,22 +1178,8 @@ void CrossDeskServiceHost::ClientProcessMonitorLoop() {
         WaitForSingleObject(stop_event_, 4000);
       }
     }
-    // An enabled host is independent of the GUI, including while Windows is
-    // between console sessions or the host is retrying startup.
-    if (enabled) continue;
-
-    if (GetTickCount64() - monitor_started_at <
-        kCrossDeskClientMonitorStartupGraceMs) {
-      continue;
-    }
-
-    if (HasRunningCrossDeskClientProcess()) {
-      continue;
-    }
-
-    LOG_INFO("No crossdesk client process detected, stopping service");
-    RequestStop();
-    return;
+    // The SCM owns relay lifetime. An idle relay must survive boot and GUI
+    // exits. Only an explicit unattended preference arms the separate host.
   }
 }
 
@@ -1410,8 +1358,10 @@ void CrossDeskServiceHost::IpcServerLoop() {
     // made high-rate mouse clients observe FILE_NOT_FOUND and sleep on retries.
     if (pipe == INVALID_HANDLE_VALUE) {
       pipe = CreateNamedPipeW(
-          kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
+          kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+              FILE_FLAG_FIRST_PIPE_INSTANCE,
+          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
+              PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0,
           pipe_attributes);
     }
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -2124,16 +2074,16 @@ void CrossDeskServiceHost::EnsureSessionHelper() {
 
 void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
   DWORD target_session_id = 0xFFFFFFFF;
-  bool helper_running = false;
+  DWORD helper_pid = 0;
   uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     target_session_id = session_helper_session_id_;
-    helper_running = session_helper_running_;
+    if (session_helper_running_) helper_pid = session_helper_process_id_;
     generation = session_state_generation_;
   }
 
-  if (!helper_running || target_session_id == 0xFFFFFFFF) {
+  if (!helper_pid || target_session_id == 0xFFFFFFFF) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (generation != session_state_generation_) return;
     ResetSessionHelperReportedStateLocked("helper_not_running", 0);
@@ -2142,7 +2092,7 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
 
   std::string response = QueryNamedPipeMessage(
       GetCrossDeskSessionHelperPipeName(target_session_id),
-      kCrossDeskSessionHelperStatusCommand, 300);
+      kCrossDeskSessionHelperStatusCommand, 300, helper_pid);
   Json json = Json::parse(response, nullptr, false);
   if (json.is_discarded()) {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2268,6 +2218,17 @@ void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
 std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
                                                  DWORD client_session_id,
                                                  HANDLE client_pipe) {
+  // Ping and status remain available to diagnostic tools. An authenticated
+  // user's session ID alone does not authorize privileged input. Only the
+  // installed GUI and the service CLI in this protected directory can send it.
+  if (command != "ping" && command != "status" && command != kRdpHandoffCommand) {
+    static const auto directory = std::filesystem::path(GetCurrentExecutablePathW()).parent_path();
+    ULONG pid = 0;
+    if (!GetNamedPipeClientProcessId(client_pipe, &pid) ||
+        !input_service::IsSiblingClient(pid, directory, true))
+      return BuildErrorJson("service_client_denied", ERROR_ACCESS_DENIED);
+    if (command == "ping-input") return "{\"ok\":true,\"reply\":\"pong\"}";
+  }
   // Password text is case/whitespace sensitive. Parse before normalizing the
   // legacy command verbs, and never accept the caller's desktop selection.
   if (command.rfind(kSecureTextInputCommandPrefix, 0) == 0) {
@@ -2613,6 +2574,7 @@ std::string CrossDeskServiceHost::ResolveSecureInputTarget(
     target.desktop = ResolveInteractiveDesktopLocked(target.stage);
     helper_running = secure_input_helper_running_ &&
                      secure_input_helper_session_id_ == target.session_id;
+    target.helper_pid = secure_input_helper_process_id_;
     can_inject = GetEffectiveSessionLockedLocked() || HasSecureInputUiLocked();
     if (target.stage == "user-desktop") {
       // Ordinary GUI input can be blocked by an elevated foreground window.
@@ -2629,11 +2591,29 @@ std::string CrossDeskServiceHost::ResolveSecureInputTarget(
     return BuildErrorJson("secure_input_not_active");
   }
 
-  if (!helper_running) {
+  if (!helper_running || !target.helper_pid) {
     WakeSessionState();
     return BuildErrorJson("secure_input_helper_not_ready", ERROR_NOT_READY);
   }
   return {};
+}
+
+std::string CrossDeskServiceHost::QuerySecureInputHelper(
+    const SecureInputTarget& target, const std::string& command) {
+  const auto response = QueryNamedPipeMessage(
+      GetCrossDeskSecureInputHelperPipeName(target.session_id), command, 1000,
+      target.helper_pid);
+  const auto json = Json::parse(response, nullptr, false);
+  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
+    ReapSecureInputHelper();
+    WakeSessionState();
+    // The helper process can exist before its pipe. A failed connection never
+    // wrote the command, so the caller may retry within its original deadline.
+    // A read/write timeout is ambiguous and must never trigger a replay.
+    if (json.value("code", DWORD{0}) == ERROR_FILE_NOT_FOUND)
+      return BuildErrorJson("secure_input_helper_not_ready", ERROR_NOT_READY);
+  }
+  return response;
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
@@ -2643,18 +2623,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
-  std::string response = QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
-      BuildSecureInputHelperKeyboardCommand(key_code, is_down, scan_code,
-                                            extended, target.stage,
-                                            target.desktop),
-      1000);
-  const auto json = Json::parse(response, nullptr, false);
-  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
-    ReapSecureInputHelper();
-    WakeSessionState();
-  }
-  return response;
+  return QuerySecureInputHelper(target, BuildSecureInputHelperKeyboardCommand(
+      key_code, is_down, scan_code, extended, target.stage, target.desktop));
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
@@ -2664,18 +2634,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
-  std::string response = QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
-      BuildSecureInputHelperMouseCommand(
-          x, y, wheel, flag, wheel_units, has_wheel_units, target.stage,
-          target.desktop),
-      1000);
-  const auto json = Json::parse(response, nullptr, false);
-  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
-    ReapSecureInputHelper();
-    WakeSessionState();
-  }
-  return response;
+  return QuerySecureInputHelper(target, BuildSecureInputHelperMouseCommand(
+      x, y, wheel, flag, wheel_units, has_wheel_units, target.stage, target.desktop));
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
@@ -2683,15 +2643,8 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
   SecureInputTarget target;
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
-  std::string response = QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
-      BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
-  const auto json = Json::parse(response, nullptr, false);
-  if (json.is_object() && json.value("error", "") == "pipe_unavailable") {
-    ReapSecureInputHelper();
-    WakeSessionState();
-  }
-  return response;
+  return QuerySecureInputHelper(target,
+      BuildSecureTextInputCommand(text, target.stage, target.desktop));
 }
 
 ServiceRegistrationState QueryCrossDeskServiceRegistration(
@@ -2766,6 +2719,11 @@ ServiceRegistrationState QueryCrossDeskServiceRegistration(
 }
 
 bool InstallCrossDeskService(const std::wstring& binary_path) {
+  // Apply the same rule to installer, GUI repair and all legacy CLI modes.
+  if (!input_service::ProtectedServicePair(binary_path)) {
+    LOG_ERROR("Refusing service registration outside a protected Farlink installation");
+    return false;
+  }
   SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
   if (manager == nullptr) {
     LOG_ERROR("OpenSCManagerW failed, error={}", GetLastError());
@@ -2798,9 +2756,9 @@ bool InstallCrossDeskService(const std::wstring& binary_path) {
       return false;
     }
 
-    if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, start_type,
+    if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS, start_type,
                               SERVICE_NO_CHANGE, service_command.c_str(),
-                              nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr, L"LocalSystem", L"",
                               kCrossDeskServiceDisplayName)) {
       LOG_ERROR("ChangeServiceConfigW failed, error={}", GetLastError());
       CloseServiceHandle(service);
@@ -2897,7 +2855,7 @@ bool RepairCrossDeskService(const std::wstring& binary_path) {
   }
   const ULONGLONG deadline = GetTickCount64() + 10000;
   while (GetTickCount64() < deadline) {
-    const auto response = Json::parse(QueryCrossDeskService("ping", 500),
+    const auto response = Json::parse(QueryCrossDeskService("ping-input", 500),
                                       nullptr, false);
     if (response.is_object() && response.value("ok", false) &&
         response.value("reply", std::string{}) == "pong") {
@@ -3041,7 +2999,10 @@ bool UninstallCrossDeskService() {
 
 std::string QueryCrossDeskService(const std::string& command,
                                   DWORD timeout_ms) {
-  return QueryNamedPipeMessage(kCrossDeskServicePipeName, command, timeout_ms);
+  // Never hand a text commit to a pipe impersonating a missing service.
+  const DWORD pid = input_service::RunningServicePid();
+  if (!pid) return BuildErrorJson("pipe_unavailable", ERROR_FILE_NOT_FOUND);
+  return QueryNamedPipeMessage(kCrossDeskServicePipeName, command, timeout_ms, pid);
 }
 
 namespace {

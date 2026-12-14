@@ -1175,11 +1175,42 @@ function setup_targets()
         set_default(false)
         add_files("apps/desktop/tests/windows_service_mouse_ipc_test.cpp")
 
+    target("windows_input_startup_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src",
+            "apps/desktop/src/platform/common/input",
+            "libs/wire/include")
+        add_files("apps/desktop/tests/windows_input_startup_test.cpp")
+
+    target("windows_keyboard_injection_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src",
+            "apps/desktop/src/platform/common/input",
+            "libs/wire/include")
+        add_files("apps/desktop/tests/windows_keyboard_injection_test.cpp")
+        if is_os("windows") then
+            add_syslinks("User32")
+        end
+
     target("windows_unattended_policy_test")
         set_kind("binary")
         set_default(false)
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/windows_unattended_policy_test.cpp")
+
+    target("super_screen_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_deps("crossdesk_wire")
+        add_packages("nlohmann_json")
+        add_includedirs("apps/desktop/src",
+            "apps/desktop/src/platform/windows/virtual_display")
+        add_files("apps/desktop/tests/super_screen_test.cpp")
 
     -- Pure policy vectors run on every desktop host; the Windows branch also
     -- builds a headless WARP device and drives the production ScRgbNormalizer.
@@ -1317,7 +1348,9 @@ function setup_targets()
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_gdi.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp",
                 "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_factory.cpp")
-            add_files("apps/desktop/src/platform/windows/virtual_display/virtual_display_provisioner.cpp")
+            add_files("apps/desktop/src/platform/windows/virtual_display/virtual_display_provisioner.cpp",
+                "apps/desktop/src/platform/windows/virtual_display/display_topology_win.cpp",
+                "apps/desktop/src/platform/windows/virtual_display/super_screen_manager.cpp")
             add_includedirs("apps/desktop/src/platform/windows",
                 "apps/desktop/src/platform/windows/screen_capturer",
                 "apps/desktop/src/platform/windows/service",
@@ -1458,8 +1491,9 @@ function setup_targets()
         target("windows_virtual_display")
             set_kind("object")
             add_deps("rd_log")
+            add_packages("nlohmann_json")
             add_files("apps/desktop/src/platform/windows/virtual_display/usbmmidd_virtual_display.cpp")
-            add_syslinks("Setupapi", "User32", "Advapi32", {public = true})
+            add_syslinks("Setupapi", "User32", "Advapi32", "Ole32", {public = true})
 
         target("windows_service_host")
             set_kind("object")

@@ -377,6 +377,22 @@ bool QuerySecureDesktopHelperFrame(
 }  // namespace
 
 ScreenCapturerWin::ScreenCapturerWin() {}
+void ScreenCapturerWin::SetSuperScreenDisplay(
+    const std::wstring& device_name, super_screen_policy::Mode mode) {
+  super_screen_frame_ready_.store(false, std::memory_order_release);
+  super_screen_width_.store(mode.width, std::memory_order_relaxed);
+  super_screen_height_.store(mode.height, std::memory_order_relaxed);
+  std::lock_guard lock(alias_mutex_);
+  super_screen_device_name_ = device_name;
+  super_screen_requested_.store(!device_name.empty(), std::memory_order_release);
+  if (device_name.empty()) {
+    replacement_display_name_.clear();
+    replacement_display_slot_ = -1;
+  } else {
+    replacement_display_name_ = GetDisplayLabel(device_name);
+    replacement_display_slot_ = 0;
+  }
+}
 ScreenCapturerWin::~ScreenCapturerWin() { Destroy(); }
 
 const char* ScreenCapturerWin::CaptureBackendLabel() const {
@@ -508,6 +524,7 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
 
     const char* raw_stream_id = reported_stream_id ? reported_stream_id : "";
     std::string mapped_stream_id;
+    std::optional<size_t> mapped_slot;
     void* frame_monitor = nullptr;
     {
       std::lock_guard<std::mutex> lock(alias_mutex_);
@@ -522,13 +539,13 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
       }
       // Unknown backend labels fall back to the selected logical display.
       // Keep the validated slot for the matching cursor handle as well.
-      const auto slot = ResolveCapturedDisplaySlot(
+      mapped_slot = ResolveCapturedDisplaySlot(
           alias, canonical_displays_.size(),
           monitor_index_.load(std::memory_order_relaxed));
-      if (slot) {
-        mapped_stream_id = MakeDisplayStreamId(*slot);
+      if (mapped_slot) {
+        mapped_stream_id = MakeDisplayStreamId(*mapped_slot);
         if (current_frame_has_cursor) {
-          frame_monitor = canonical_displays_[*slot].handle;
+          frame_monitor = canonical_displays_[*mapped_slot].handle;
         }
       }
     }
@@ -543,6 +560,12 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
                  raw_stream_id, w, h, size);
       }
       return;
+    }
+    if (super_screen_requested_.load(std::memory_order_acquire)) {
+      if (!mapped_slot || *mapped_slot != 0) return;
+      if (w == super_screen_width_.load(std::memory_order_relaxed) &&
+          h == super_screen_height_.load(std::memory_order_relaxed))
+        super_screen_frame_ready_.store(true, std::memory_order_release);
     }
     invalid_stream_id_logged_.store(false, std::memory_order_relaxed);
     SharedCapturedCursorState().Update(current_frame_has_cursor, frame_monitor);
@@ -740,6 +763,10 @@ bool ScreenCapturerWin::TryStartBackend(
     backend_frame_received_.store(false, std::memory_order_relaxed);
     backend_reset_pending_.store(false, std::memory_order_relaxed);
     last_capture_progress_tick_.store(GetTickCount64(), std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(impl_mutex_);
+      candidate->SetTrueColorEnabled(true_color_);
+    }
     ret = candidate->Start(BackendCursorCapture(candidate.get(), show_cursor));
   }
   if (ret != 0) {
@@ -752,6 +779,7 @@ bool ScreenCapturerWin::TryStartBackend(
   // their resources without replacing the current backend.
   {
     std::lock_guard<std::mutex> lock(impl_mutex_);
+    candidate->SetTrueColorEnabled(true_color_);
     impl_ = std::move(candidate);
   }
   applied_show_cursor_.store(BackendCursorCapture(impl_.get(), show_cursor),
@@ -801,6 +829,7 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   paused_.store(false, std::memory_order_relaxed);
   invalid_stream_id_logged_.store(false, std::memory_order_relaxed);
   last_capture_progress_tick_.store(0, std::memory_order_relaxed);
+  super_screen_frame_ready_.store(false, std::memory_order_release);
 
   // Refresh physical monitor identities before every session. HMONITOR and
   // DXGI output handles may change after an HDMI hotplug while CrossDesk stays
@@ -811,7 +840,11 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   // the backend for the desktop as it is now, not as it was at Init.
   JoinVirtualDisplayThread();
   // Reconcile the live target, not the display name cached at process startup.
-  if (!PrepareUnattendedDisplay()) {
+  if (super_screen_requested_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(alias_mutex_);
+    replacement_display_name_ = GetDisplayLabel(super_screen_device_name_);
+    replacement_display_slot_ = 0;
+  } else if (!PrepareUnattendedDisplay()) {
     std::lock_guard<std::mutex> lock(alias_mutex_);
     replacement_display_name_.clear();
     replacement_display_slot_ = -1;

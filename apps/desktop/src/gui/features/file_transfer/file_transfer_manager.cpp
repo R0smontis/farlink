@@ -33,9 +33,29 @@ uint64_t GuiRuntime::HostFileTransferTicket(const std::string& remote) {
     const auto events = ControllerEvents(remote);
     if (!events || !events->DataAllowed()) return 0;
   }
-  std::shared_lock lock(connection_status_mutex_);
-  return config_center_->HostFileTransferAllowed()
-      ? incoming_sessions_.FileTransferTicket(remote) : 0;
+  // The admission ticket already covers interactive file access. A second
+  // prompt would leave browser and shell transfers waiting on a nonexistent
+  // host dialog. Never reuse a ticket after a disconnect or local revocation.
+  uint64_t ticket, transport;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    ticket = incoming_sessions_.FileTransferTicket(remote);
+    if (!ticket || !config_center_->HostFileTransferAllowed()) return 0;
+    const auto& entry = *incoming_sessions_.Find(remote, ticket);
+    if (!entry.watch_only) return ticket;
+    transport = entry.transport;
+  }
+  // A watch-only viewer cannot request file access on the strength of its
+  // connection alone. Only an independently verified device on that same
+  // transport can use the host's trusted-device grant.
+  std::lock_guard lock(controller_trust_mutex_);
+  const auto it = controller_trust_.find(remote);
+  if (it == controller_trust_.end() || it->second.pending || it->second.transport != transport)
+    return 0;
+  const auto source = it->second.VerifiedSource(trusted_devices_.get());
+  const bool trusted = source == TrustedDevices::Source::Manual ||
+      (source == TrustedDevices::Source::Account && AllowAccountTrust());
+  return trusted ? ticket : 0;
 }
 
 bool GuiRuntime::HostFileTransferAuthorized(const std::string& remote) {
@@ -519,6 +539,22 @@ void FileTransferManager::RevokeHosted(const std::string& remote) {
     CancelPeer(events.get(), remote, true);
 }
 
+void FileTransferManager::SetControllerWatchOnly(const std::string& remote,
+                                                 const FileBrowser::Json& enabled) {
+  if (!enabled.is_boolean()) return;
+  const bool watch_only = enabled.get<bool>();
+  {
+    std::unique_lock lock(owner_.connection_status_mutex_);
+    if (!owner_.incoming_sessions_.SetWatchOnly(remote, watch_only)) return;
+    owner_.incoming_controllers_changed_ = true;
+  }
+  if (watch_only && !owner_.HostFileTransferAuthorized(remote)) RevokeHosted(remote);
+  // Clipboard offers belong to the UI thread. Reset them in Poll after
+  // revoking access immediately on the transport thread.
+  std::lock_guard lock(sessions_mutex_);
+  pending_clipboard_resets_.insert(remote);
+}
+
 void FileTransferManager::CancelPeer(PeerEventHandler* handler, const std::string& remote,
                                     bool revoke_host) {
   if (revoke_host && shell_drag_) shell_drag_->RevokeHosted(handler, remote);
@@ -553,11 +589,14 @@ void FileTransferManager::CancelPeer(PeerEventHandler* handler, const std::strin
 void FileTransferManager::Poll() {
   if (shell_drag_) shell_drag_->Poll();
   std::vector<std::shared_ptr<FileReceiver>> receivers;
+  std::set<std::string> clipboard_resets;
   {
     std::lock_guard lock(sessions_mutex_);
+    clipboard_resets.swap(pending_clipboard_resets_);
     for (const auto& [handler, peers] : receivers_)
       for (const auto& [remote, receiver] : peers) receivers.push_back(receiver.session);
   }
+  for (const auto& remote : clipboard_resets) owner_.clipboard_.ResetHostedFileGrant(remote);
   for (const auto& receiver : receivers) receiver->Poll();
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard lock(received_state_.file_transfer_list_mutex_);

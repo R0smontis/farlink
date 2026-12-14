@@ -306,6 +306,7 @@ void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
 void GuiRuntime::HandleDisplayResolutionChanges() {
   RestoreHostDisplayResolutions();
   HandleSessionVirtualDisplay();
+  HandleSuperScreenChanges();
   std::vector<std::pair<std::string, InitialDisplayResolutions>> initial;
   {
     std::lock_guard lock(display_resolution_commands_mutex_);

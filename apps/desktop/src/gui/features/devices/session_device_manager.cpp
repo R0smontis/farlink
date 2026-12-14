@@ -223,6 +223,85 @@ void SessionDeviceManager::Initialize() {
           DeviceControllerFactory::Device::Keyboard));
 }
 
+#ifdef _WIN32
+void SessionDeviceManager::SetSuperScreenRecoveryPath(
+    const std::filesystem::path& path) {
+  super_screen_manager_.SetRecoveryPath(path);
+  std::string error;
+  if (!super_screen_manager_.Recover(&error))
+    LOG_ERROR("Super Screen crash recovery failed: {}", error);
+}
+
+bool SessionDeviceManager::SuperScreenSupported() const {
+  return !owner_.unattended_host_ && super_screen_manager_.Supported();
+}
+
+void SessionDeviceManager::RequestSuperScreen(
+    std::string remote_id, const SuperScreenCommand& command) {
+  super_screen_manager_.Request(std::move(remote_id), command);
+}
+
+bool SessionDeviceManager::RouteSuperScreenCapture(
+    const std::wstring& device, super_screen_policy::Mode mode) {
+  if (GetLaunchOptions().no_local_capture) return false;
+  if (EnsureCaptureReady() != 0) return false;
+  auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+  if (!windows) return false;
+  if (owner_.screen_capturer_is_started_ && StopScreenCapturer() != 0)
+    return false;
+  windows->SetSuperScreenDisplay(device, mode);
+  if (StartScreenCapturer() != 0) return false;
+  owner_.screen_capturer_is_started_ = true;
+  return true;
+}
+
+bool SessionDeviceManager::RoutePhysicalScreenCapture() {
+  if (GetLaunchOptions().no_local_capture) return false;
+  if (EnsureCaptureReady() != 0) return false;
+  auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+  if (!windows) return false;
+  if (owner_.screen_capturer_is_started_ && StopScreenCapturer() != 0)
+    return false;
+  windows->SetSuperScreenDisplay({}, {});
+  if (StartScreenCapturer() != 0) return false;
+  owner_.screen_capturer_is_started_ = true;
+  return true;
+}
+
+SuperScreenManager::CaptureHooks
+SessionDeviceManager::SuperScreenCaptureHooks() {
+  SuperScreenManager::CaptureHooks hooks;
+  hooks.capture_virtual = [this](const std::wstring& device,
+                                 super_screen_policy::Mode mode) {
+    return RouteSuperScreenCapture(device, mode);
+  };
+  hooks.captured_virtual = [this](super_screen_policy::Mode) {
+    auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+    return windows && windows->HasCapturedSuperScreenMode();
+  };
+  hooks.capture_physical = [this] { return RoutePhysicalScreenCapture(); };
+  hooks.captured_physical = [this] {
+    auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+    return windows && windows->HasCapturedAnyFrame();
+  };
+  return hooks;
+}
+
+void SessionDeviceManager::UpdateSuperScreen(
+    const std::function<bool(const std::string&)>& owner_active) {
+  super_screen_manager_.Update(owner_active, SuperScreenCaptureHooks());
+}
+
+std::vector<SuperScreenManager::Completion>
+SessionDeviceManager::TakeSuperScreenCompletions() {
+  return super_screen_manager_.TakeCompletions();
+}
+
+void SessionDeviceManager::ShutdownSuperScreen() {
+  super_screen_manager_.Shutdown(SuperScreenCaptureHooks());
+}
+#endif
+
 int SessionDeviceManager::EnsureCaptureReady() {
   // A captureless instance reports readiness without initializing anything:
   // LAN sessions may legitimately be outgoing-only, and the prepare hook must
@@ -1338,6 +1417,9 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
+#ifdef _WIN32
+  ShutdownSuperScreen();
+#endif
   session_virtual_slot_reserved_ = false;
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);

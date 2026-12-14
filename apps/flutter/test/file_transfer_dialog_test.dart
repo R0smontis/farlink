@@ -114,7 +114,6 @@ Finder _button(Finder child) =>
     find.ancestor(of: child, matching: find.byType(ShadButton));
 
 Future<void> _open(WidgetTester tester, _FileClient client) async {
-  await tester.tap(find.text('允许本次连接并打开'));
   await tester.pump();
   for (final req in client.listings) {
     if (req.path == '@roots') {
@@ -129,16 +128,11 @@ Future<void> _open(WidgetTester tester, _FileClient client) async {
 }
 
 void main() {
-  testWidgets('No file access or peer grant before explicit local consent', (
+  testWidgets('Interactive session file transfer auto-opens immediately without extra consent prompt', (
     tester,
   ) async {
     final client = _FileClient();
     await _pumpDialog(tester, client);
-    await tester.pump(const Duration(seconds: 1));
-    expect(client.openCalls, 0);
-    expect(client.listings, isEmpty);
-    expect(client.sent, isEmpty);
-    expect(find.textContaining('这不是仅授权所选文件'), findsOneWidget);
     await _open(tester, client);
     expect(client.openCalls, 1);
     expect(find.text('Local Mac'), findsOneWidget);

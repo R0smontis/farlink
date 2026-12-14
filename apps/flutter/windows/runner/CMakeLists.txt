@@ -10,6 +10,7 @@ add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "farlink_native_plugin.cpp"
   "main.cpp"
+  "windows_input_startup.cpp"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -34,11 +35,24 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app flutter_wrapper_plugin)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "Advapi32.lib" "Shell32.lib" "Ole32.lib")
+target_include_directories(${BINARY_NAME} PRIVATE "${FARLINK_REPO_ROOT}/apps/desktop/src")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 target_include_directories(${BINARY_NAME} PRIVATE "${FARLINK_CORE_INCLUDE_DIR}")
 target_link_libraries(${BINARY_NAME} PRIVATE "${FARLINK_CORE_LIBRARY}")
 
+# Local core-only builds remain portable. The release job builds and verifies
+# all three helpers. Install-time copies also pick up rebuilt service binaries
+# when the Flutter executable itself did not need relinking.
+foreach(FARLINK_HELPER IN ITEMS farlink_service.exe farlink_session_helper.exe farlink_privacy_cursor_helper.exe)
+  install(FILES "${FARLINK_CORE_DIR}/${FARLINK_HELPER}"
+    DESTINATION "$<TARGET_FILE_DIR:${BINARY_NAME}>" COMPONENT Runtime OPTIONAL)
+endforeach()
+set(FARLINK_USBMMIDD_DIR "${FARLINK_CORE_DIR}/usbmmidd_v2")
+if(EXISTS "${FARLINK_USBMMIDD_DIR}")
+  install(DIRECTORY "${FARLINK_USBMMIDD_DIR}"
+    DESTINATION "$<TARGET_FILE_DIR:${BINARY_NAME}>" COMPONENT Runtime)
+endif()
 foreach(FARLINK_RUNTIME_DLL IN LISTS FARLINK_CORE_RUNTIME_DLLS)
   add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

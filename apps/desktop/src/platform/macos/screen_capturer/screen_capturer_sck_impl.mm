@@ -32,6 +32,7 @@
 #include <display_stream_id.h>
 #include "rd_log.h"
 #include "sdr_color.h"
+#include "i444_frame.h"
 #include "privacy_controller.h"
 #include "../privacy/privacy_capture_state.h"
 #include "../video_pixel_format.h"
@@ -162,6 +163,55 @@ static void ReleaseCapturedPixelBuffer(void *owner) {
   }
 }
 
+static bool CopyCaptured444ToPlanar(CVPixelBufferRef source,
+                                    minirtc::I444FramePool::Buffer& destination) {
+  const auto format = CVPixelBufferGetPixelFormatType(source);
+  const bool ten_bit = format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+                       format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+  const bool limited = format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ||
+                       format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+  const auto* frame = destination.Descriptor();
+  const size_t width = frame->width, height = frame->height;
+  if ((ten_bit && !limited && format != kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) ||
+      (!ten_bit && !limited && format != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) ||
+      !CVPixelBufferIsPlanar(source) || CVPixelBufferGetPlaneCount(source) != 2 ||
+      CVPixelBufferGetWidth(source) != width || CVPixelBufferGetHeight(source) != height ||
+      CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+    return false;
+  const auto* y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(source, 0));
+  const auto* uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(source, 1));
+  const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(source, 0);
+  const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(source, 1);
+  const size_t bytes_per_sample = ten_bit ? 2 : 1;
+  const bool valid = y && uv && y_stride >= width * bytes_per_sample &&
+      uv_stride >= width * bytes_per_sample * 2 &&
+      CVPixelBufferGetHeightOfPlane(source, 0) >= height &&
+      CVPixelBufferGetHeightOfPlane(source, 1) >= height;
+  if (valid) {
+    auto* dst_y = destination.Plane(0);
+    auto* dst_u = destination.Plane(1);
+    auto* dst_v = destination.Plane(2);
+    const auto code = [limited](int sample, int range) {
+      return limited ? static_cast<uint8_t>(std::clamp((sample - 16) * 255 + range / 2, 0, range * 255) / range)
+                     : static_cast<uint8_t>(sample);
+    };
+    for (size_t row = 0; row < height; ++row) {
+      const auto* row_y = y + row * y_stride + bytes_per_sample - 1;
+      const auto* row_uv = uv + row * uv_stride + bytes_per_sample - 1;
+      for (size_t x = 0; x < width; ++x) {
+        const int yy = row_y[x * bytes_per_sample];
+        const int uu = row_uv[2 * x * bytes_per_sample];
+        const int vv = row_uv[(2 * x + 1) * bytes_per_sample];
+        *dst_y++ = code(yy, 219);
+        *dst_u++ = code(uu, 224);
+        *dst_v++ = code(vv, 224);
+      }
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+  return valid;
+}
+
 static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
                                          size_t destination_size) {
   auto pixel_buffer = static_cast<CVPixelBufferRef>(owner);
@@ -171,17 +221,26 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
     return -1;
   }
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
-  if (IsMacYuv444(pixel_format)) {
-    static std::once_flag notice;
-    std::call_once(notice, [] { LOG_WARN("4:4:4 capture requires native CVPixelBuffer input"); });
-    return -1;  // Neither 4:4:4 plane has NV12's layout.
-  }
-  if (!IsMacNv12(pixel_format)) return -1;
 
   const size_t width = CVPixelBufferGetWidth(pixel_buffer);
   const size_t height = CVPixelBufferGetHeight(pixel_buffer);
   const size_t required_size = width * height * 3U / 2U;
-  if (destination_size < required_size ||
+  if (destination_size < required_size) return -1;
+
+  if (IsMacYuv444(pixel_format)) {
+    // This path serves only legacy 4:2:0 encoders. Keep the original native
+    // 4:4:4 descriptor for all 4:4:4 consumers; never mutate its surfaces.
+    static minirtc::I444FramePool planar_frames;
+    static std::mutex conversion_mutex;
+    std::lock_guard<std::mutex> conversion_lock(conversion_mutex);
+    auto* planar = planar_frames.Acquire(static_cast<int>(width), static_cast<int>(height));
+    return planar && CopyCaptured444ToPlanar(pixel_buffer, *planar) &&
+                   minirtc::I444ToNv12(*planar->Descriptor(), destination, destination_size)
+               ? 0
+               : -1;
+  }
+  if (!IsMacNv12(pixel_format) || !CVPixelBufferIsPlanar(pixel_buffer) ||
+      CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
       CVPixelBufferLockBaseAddress(pixel_buffer,
                                    kCVPixelBufferLock_ReadOnly) !=
           kCVReturnSuccess) {
@@ -326,6 +385,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   bool reconfigure_pending_ = false;
   SCStreamConfiguration* __strong applied_configuration_ = nil;
   bool true_color_enabled_ = false;
+  std::mutex planar_frames_mutex_;
+  minirtc::I444FramePool planar_frames_;
 
  public:
   // Called by SckHelper when shareable content is returned by ScreenCaptureKit. `content` will be
@@ -1050,8 +1111,22 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   // accepts 420f natively and emits self-describing VUI (full_range=1,
   // BT.709) straight from the pixel buffer attachments; CopyCapturedPixel-
   // BufferToNv12 and the Metal renderer both read those same attachments.
-  config.pixelFormat = true_color_enabled_ ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+#if defined(__arm64__) || defined(__aarch64__)
+  if (@available(macOS 14.0, *)) {
+    config.pixelFormat = true_color_enabled_
+                             ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+                             : ResolveSck420PixelFormat();
+  } else {
+    // Pre-14 systems still negotiate 4:4:4 through the BGRA/x265 path.
+    config.pixelFormat = true_color_enabled_ ? kCVPixelFormatType_32BGRA
+                                             : ResolveSck420PixelFormat();
+  }
+#else
+  // Intel VideoToolbox has no supported HEVC 4:4:4 surface encoder. BGRA is
+  // the lossless capture format there; the CPU I444 fallback handles HEVC.
+  config.pixelFormat = true_color_enabled_ ? kCVPixelFormatType_32BGRA
                                            : ResolveSck420PixelFormat();
+#endif
   if (GetMacPrivacyCaptureState().revision != revision) {
     lock.unlock();
     RetryPrivacyFilter();
@@ -1306,10 +1381,12 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   const size_t height = CVPixelBufferGetHeight(pixelBuffer);
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixelBuffer);
   const bool nv12 = IsMacNv12(pixel_format);
+  const bool bgra = pixel_format == kCVPixelFormatType_32BGRA;
+  const bool planar = IsMacYuv444(pixel_format) || nv12;
   constexpr size_t max_size = std::numeric_limits<int>::max();
   if (width == 0 || height == 0 || width > max_size || height > max_size ||
-      (width & 1U) || (height & 1U) || !CVPixelBufferIsPlanar(pixelBuffer) ||
-      CVPixelBufferGetPlaneCount(pixelBuffer) < 2 || (!nv12 && !IsMacYuv444(pixel_format))) {
+      (width & 1U) || (height & 1U) || (!bgra && (!planar || !CVPixelBufferIsPlanar(pixelBuffer) ||
+      CVPixelBufferGetPlaneCount(pixelBuffer) < 2))) {
     LOG_ERROR("Invalid CVPixelBuffer: width={}, height={}, format={}, planes={}",
               width, height, pixel_format,
               CVPixelBufferGetPlaneCount(pixelBuffer));
@@ -1359,6 +1436,32 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     }
   }
 
+  if (log_native_output) {
+    LOG_INFO("macOS ScreenCaptureKit native frame output enabled");
+  }
+  if (bgra) {
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) return;
+    const auto* pixels = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixelBuffer));
+    const size_t pitch = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    const MiniRtcNativeVideoFrame* planar_frame = nullptr;
+    if (pixels && pitch <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+      std::lock_guard<std::mutex> conversion_lock(planar_frames_mutex_);
+      planar_frame = planar_frames_.Convert(pixels, static_cast<int>(pitch),
+                                            static_cast<int>(width), static_cast<int>(height));
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    if (!planar_frame) return;
+    // Intel macOS lacks a native 4:4:4 ScreenCaptureKit surface. Capture
+    // lossless BGRA and convert each pixel to independent BT.709 Y/Cb/Cr
+    // samples. A legacy H.264/HEVC 4:2:0 encoder uses copy_to_nv12 later.
+    callback(nullptr, static_cast<int>(minirtc::I444Size(*planar_frame)),
+             static_cast<int>(width), static_cast<int>(height),
+             stream_id.c_str(), planar_frame);
+    LogMacCaptureStartup(startup);
+    return;
+  }
+
   MiniRtcNativeVideoFrame native_frame{};
   native_frame.struct_size = sizeof(native_frame);
   native_frame.type = MiniRtcNativeVideoFrameCVPixelBuffer;
@@ -1369,9 +1472,6 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   native_frame.retain = &RetainCapturedPixelBuffer;
   native_frame.release = &ReleaseCapturedPixelBuffer;
   native_frame.copy_to_nv12 = &CopyCapturedPixelBufferToNv12;
-  if (log_native_output) {
-    LOG_INFO("macOS ScreenCaptureKit native CVPixelBuffer output enabled");
-  }
   callback(nullptr, static_cast<int>(logical_size), static_cast<int>(width),
            static_cast<int>(height), stream_id.c_str(), &native_frame);
   LogMacCaptureStartup(startup);

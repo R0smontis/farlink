@@ -1,4 +1,5 @@
 #include "unattended_config.h"
+#include "input_service_security.h"
 
 #include <Aclapi.h>
 #include <ShlObj.h>
@@ -121,13 +122,7 @@ bool IsSharedIdentityServiceConfigured() {
       RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &version, &size) == ERROR_SUCCESS && version == 1;
 }
 
-bool IsAdministratorProcess() {
-  BYTE sid[SECURITY_MAX_SID_SIZE];
-  DWORD size = sizeof(sid);
-  BOOL member = FALSE;
-  return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
-         CheckTokenMembership(nullptr, sid, &member) && member;
-}
+bool IsAdministratorProcess() { return input_service::AdministratorProcess(); }
 
 bool IsLocalSystemProcess() {
   HANDLE token = nullptr;

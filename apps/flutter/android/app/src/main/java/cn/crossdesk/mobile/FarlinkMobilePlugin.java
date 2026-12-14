@@ -1,5 +1,8 @@
 package cn.crossdesk.mobile;
 
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -406,13 +409,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
     public void setWindowFocused(boolean value) {
         focused = value;
-        if (!value && viewer != null) viewer.releaseInput();
+        if (viewer == null) return;
+        if (!value) viewer.releaseInput();
+        viewer.updateClipboardMonitor();
     }
 
     public void setForeground(boolean value) {
         foreground = value;
         if (viewer == null) return;
         if (!value) viewer.releaseInput();
+        viewer.updateClipboardMonitor();
         if (viewer.session != null) {
             viewer.session.control(2, value && viewer.audioEnabled ? 1 : 0);
             if (value) viewer.attachSurface();
@@ -537,6 +543,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         double wheelRemainderX, wheelRemainderY;
         boolean watchOnly, ready, desiredPrivacy;
         boolean audioEnabled = true;
+        boolean shareClipboard = true;
+        private final ClipboardManager clipboardManager = context.getSystemService(ClipboardManager.class);
+        private final ClipboardManager.OnPrimaryClipChangedListener clipboardListener = this::sendLocalClipboard;
+        private boolean monitoringClipboard;
+        private long clipboardTimestamp;
         final Map<String, Object> record;
         byte[] wallpaper;
         int videoWidth, videoHeight;
@@ -777,6 +788,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     try {
                         producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
                         session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
+                        session.setWatchOnly(watchOnly);
                         if (direct) session.setLocalDeviceId(deviceId);
                         session.detachSurfaceSync();
                         producer.setSize(1280, 720);
@@ -820,6 +832,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 main.post(() -> {
                     if (!current()) return;
                     ready = true;
+                    updateClipboardMonitor();
                     rememberDevice();
                     Map<String, Object> connectedEvent = mapOf("status", "connected");
                     connectedEvent.putAll(videoSettingsState());
@@ -948,6 +961,63 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 completePrivacy(privacy.fresh(now) && privacy.enabled(now) == desiredPrivacy && privacy.failure.isEmpty());
         }
 
+        private boolean canShareClipboard() {
+            return current() && ready && !finishing && session != null && !session.isClosed()
+                    && shareClipboard && !watchOnly && !viewOnlyLocked && clipboardManager != null;
+        }
+
+        private void updateClipboardMonitor() {
+            boolean enabled = canShareClipboard();
+            boolean active = enabled && foreground && focused;
+            if (!enabled) clipboardTimestamp = 0;
+            if (active == monitoringClipboard) return;
+            monitoringClipboard = active;
+            if (!active) {
+                clipboardManager.removePrimaryClipChangedListener(clipboardListener);
+                return;
+            }
+            clipboardManager.addPrimaryClipChangedListener(clipboardListener);
+            // Android restricts clipboard access to the focused activity. Only
+            // pick up text copied outside Farlink during this session.
+            if (clipboardTimestamp == 0) clipboardTimestamp = System.currentTimeMillis();
+            else sendLocalClipboard();
+        }
+
+        private void sendLocalClipboard() {
+            if (!monitoringClipboard || !canShareClipboard()) return;
+            try {
+                ClipDescription description = clipboardManager.getPrimaryClipDescription();
+                if (description == null || description.getTimestamp() <= clipboardTimestamp) return;
+                ClipData clip = clipboardManager.getPrimaryClip();
+                if (clip == null || clip.getItemCount() != 1) return;
+                description = clip.getDescription();
+                clipboardTimestamp = description.getTimestamp();
+                if (description.getExtras() != null &&
+                        description.getExtras().getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)) return;
+                CharSequence value = clip.getItemAt(0).getText();
+                if (value == null || value.length() == 0 || value.length() > NativeSession.MAX_CLIPBOARD_BYTES) return;
+                String text = value.toString();
+                if (text.indexOf('\0') >= 0) return;
+                byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                if (bytes.length <= NativeSession.MAX_CLIPBOARD_BYTES) session.sendClipboard(bytes);
+            } catch (SecurityException ignored) {
+                // Window focus can be withdrawn between the two clipboard calls.
+            }
+        }
+
+        @Override public void clipboard(String text) {
+            if (!monitoringClipboard || !canShareClipboard() || text.isEmpty() || text.indexOf('\0') >= 0) return;
+            try {
+                clipboardManager.setPrimaryClip(ClipData.newPlainText("Farlink", text));
+                // The callback is asynchronous. Mark this write before it can
+                // be observed as a new local copy and sent back to the peer.
+                ClipDescription description = clipboardManager.getPrimaryClipDescription();
+                if (description != null) clipboardTimestamp = description.getTimestamp();
+            } catch (SecurityException ignored) {
+                // A device policy may disallow updates to the system clipboard.
+            }
+        }
+
         void releaseInput() {
             if (session != null) {
                 for (int code : keys) session.key(code, false);
@@ -966,10 +1036,23 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (!enabled && viewOnlyLocked) { result.success(false); return; }
                 if (enabled) releaseInput();
                 watchOnly = enabled;
+                if (session != null) session.setWatchOnly(enabled);
+                updateClipboardMonitor();
                 result.success(true);
                 return;
             }
             if (!ready || session == null || session.isClosed()) { result.success(false); return; }
+            if (action.equals("shareClipboard")) {
+                boolean enabled = bool(args, "enabled");
+                if (enabled && (watchOnly || viewOnlyLocked || clipboardManager == null)) {
+                    result.success(false);
+                    return;
+                }
+                shareClipboard = enabled;
+                updateClipboardMonitor();
+                result.success(true);
+                return;
+            }
             boolean canInput = !watchOnly && !viewOnlyLocked && foreground;
             switch (action) {
                 case "mouse": {
@@ -980,7 +1063,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         throw new IllegalArgumentException("Invalid pointer coordinates");
                     int amount = 0;
                     if (flag == 7 || flag == 8) {
-                        double scaled = wheel / 14.0;
+                        double scaled = wheel / 9.0;
                         double prev = flag == 7 ? wheelRemainderY : wheelRemainderX;
                         if (prev * scaled < 0.0) prev = 0.0;
                         double total = prev + scaled;
@@ -1101,6 +1184,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             main.removeCallbacks(previewTick);
             cancelInitialSettingsTimeout();
             finishing = true;
+            updateClipboardMonitor();
             capturePreview();
             releaseInput();
             if (session != null) session.detachSurfaceSync();

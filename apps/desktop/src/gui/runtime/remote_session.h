@@ -135,6 +135,11 @@ struct RemoteSession {
   // UI-thread intent: whether this controller asked the host to mute. The
   // wire command is re-sent on capability advertisement reconnect.
   std::atomic<bool> host_mute_requested_{false};
+  std::atomic<bool> supports_super_screen_{false};
+  std::atomic<bool> super_screen_pending_{false};
+  std::mutex super_screen_mutex_;
+  SuperScreenCommand super_screen_state_;
+  uint32_t next_super_screen_request_id_ = 0;
   // One-time seeding guard for video_bitrate_cap_bps_: the persisted
   // per-device cap loads once the device preference key is final, never
   // overwriting a cap the user picked in-session.

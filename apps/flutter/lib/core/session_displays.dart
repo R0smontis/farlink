@@ -241,3 +241,92 @@ String sessionDisplayActionError(Object? code) => switch (code) {
   null || 'unsupported' => '当前客户端不支持此功能',
   _ => '显示操作失败',
 };
+
+class SessionSuperScreenState {
+  const SessionSuperScreenState({
+    this.supported = false,
+    this.enabled = false,
+    this.pending = false,
+    this.driver = '',
+    this.width = 0,
+    this.height = 0,
+    this.fps = 0,
+    this.error = '',
+  });
+
+  static const SessionSuperScreenState unsupported = SessionSuperScreenState();
+
+  factory SessionSuperScreenState.fromJson(Object? raw) {
+    if (raw is! Map) return unsupported;
+    return SessionSuperScreenState(
+      supported: raw['supported'] == true,
+      enabled: raw['enabled'] == true,
+      pending: raw['pending'] == true,
+      driver: raw['driver'] is String ? raw['driver'] as String : '',
+      width: (raw['width'] as num?)?.toInt() ?? 0,
+      height: (raw['height'] as num?)?.toInt() ?? 0,
+      fps: (raw['fps'] as num?)?.toInt() ?? 0,
+      error: raw['error'] is String ? raw['error'] as String : '',
+    );
+  }
+
+  final bool supported;
+  final bool enabled;
+  final bool pending;
+  final String driver;
+  final int width;
+  final int height;
+  final int fps;
+  final String error;
+
+  SessionSuperScreenState copyWith({
+    bool? supported,
+    bool? enabled,
+    bool? pending,
+    String? driver,
+    int? width,
+    int? height,
+    int? fps,
+    String? error,
+  }) => SessionSuperScreenState(
+    supported: supported ?? this.supported,
+    enabled: enabled ?? this.enabled,
+    pending: pending ?? this.pending,
+    driver: driver ?? this.driver,
+    width: width ?? this.width,
+    height: height ?? this.height,
+    fps: fps ?? this.fps,
+    error: error ?? this.error,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is SessionSuperScreenState &&
+      other.supported == supported &&
+      other.enabled == enabled &&
+      other.pending == pending &&
+      other.driver == driver &&
+      other.width == width &&
+      other.height == height &&
+      other.fps == fps &&
+      other.error == error;
+
+  @override
+  int get hashCode =>
+      Object.hash(supported, enabled, pending, driver, width, height, fps, error);
+}
+
+String sessionSuperScreenError(Object? code) => switch (code) {
+  '' || null => '',
+  'super_screen_driver_missing' || 'usbmmidd_package_missing' =>
+    '被控端未检测到虚拟显示器驱动（支持 MttVDD / SudoVDA / Parsec VDD / usbmmidd）',
+  'super_screen_elevation_required' => '被控端需要管理员权限或后台服务才能切换超级屏',
+  'super_screen_virtual_display_failed' => '虚拟显示器启动或设置分辨率失败，已保持原显示器',
+  'super_screen_topology_switch_failed' => '切换物理显示器拓扑失败，已自动恢复原显示器',
+  'super_screen_restore_failed' => '恢复物理显示器时出现异常，请检查被控端显示设置',
+  'super_screen_busy' => '超级屏正在切换中，请稍候',
+  'super_screen_unsupported' || 'unsupported' => '当前被控端暂不支持超级屏',
+  'session_not_connected' || 'session_not_allowed' => '需要处于可操作的已连接会话',
+  final String other => '超级屏切换失败（$other）',
+  _ => '超级屏切换失败',
+};

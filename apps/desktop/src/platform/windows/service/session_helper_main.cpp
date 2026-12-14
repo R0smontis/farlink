@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "input_service_security.h"
 #include "interactive_desktop.h"
 #include "named_pipe_deadline.h"
 #include "path_manager.h"
@@ -46,7 +47,7 @@
 #include "dxgi_cursor_state.h"
 #include "windows_input_marker.h"
 #include "windows_text_input.h"
-#include "windows_key_metadata.h"
+#include "windows_keyboard_input.h"
 #include "../windows_thread_dpi.h"
 #include "../privacy/privacy_cursor_guard.h"
 
@@ -503,29 +504,10 @@ struct VirtualDisplayJobState {
 // change the interactive desktop's topology as SYSTEM, so those commands are
 // accepted only from a Farlink executable in this helper's own directory.
 bool IsTrustedVirtualDisplayClient(HANDLE pipe) {
-  ULONG client_pid = 0;
-  if (!GetNamedPipeClientProcessId(pipe, &client_pid)) return false;
-  HANDLE process =
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, client_pid);
-  if (process == nullptr) return false;
-  wchar_t image[MAX_PATH] = {0};
-  DWORD length = MAX_PATH;
-  const bool queried =
-      QueryFullProcessImageNameW(process, 0, image, &length) && length > 0;
-  CloseHandle(process);
-  if (!queried) return false;
-
-  wchar_t own[MAX_PATH] = {0};
-  const DWORD own_length = GetModuleFileNameW(nullptr, own, MAX_PATH);
-  if (own_length == 0 || own_length >= MAX_PATH) return false;
-  std::error_code ignored;
-  const std::filesystem::path client(image);
-  if (_wcsicmp(client.filename().c_str(), L"Farlink.exe") != 0) return false;
-  const std::filesystem::path client_directory =
-      std::filesystem::weakly_canonical(client.parent_path(), ignored);
-  const std::filesystem::path own_directory = std::filesystem::weakly_canonical(
-      std::filesystem::path(own).parent_path(), ignored);
-  return _wcsicmp(client_directory.c_str(), own_directory.c_str()) == 0;
+  ULONG pid = 0;
+  return GetNamedPipeClientProcessId(pipe, &pid) &&
+         crossdesk::input_service::IsSiblingClient(
+             pid, crossdesk::platform::GetExecutableDirectory());
 }
 
 std::string BuildVirtualDisplayStatusResponse(VirtualDisplayJobState* job) {
@@ -676,8 +658,8 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
     HANDLE pipe = CreateNamedPipeW(
         pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
-        pipe_attributes);
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 4096, 4096, 0, pipe_attributes);
     if (pipe == INVALID_HANDLE_VALUE) {
       LOG_ERROR("CreateNamedPipeW failed in helper, error={}", GetLastError());
       if (stop_event != nullptr) {
@@ -886,22 +868,6 @@ bool EnsureThreadInteractiveDesktopForStage(
   return false;
 }
 
-bool PreferSideSpecificVkInjection(int key_code) {
-  switch (key_code) {
-    case VK_LSHIFT:
-    case VK_RSHIFT:
-    case VK_LCONTROL:
-    case VK_RCONTROL:
-    case VK_LMENU:
-    case VK_RMENU:
-    case VK_LWIN:
-    case VK_RWIN:
-      return true;
-    default:
-      return false;
-  }
-}
-
 InputInjectionResult InjectKeyboardInput(
     int key_code, bool is_down, uint32_t scan_code, bool extended,
     const std::string& interactive_stage,
@@ -919,49 +885,12 @@ InputInjectionResult InjectKeyboardInput(
                              desktop_switch);
   }
 
-  INPUT input = {0};
-  input.type = INPUT_KEYBOARD;
-  input.ki.dwExtraInfo = static_cast<ULONG_PTR>(
-      crossdesk::kInjectedKeyboardInputMarker);
-
-  if (scan_code == 0) {
-    crossdesk::LookupWindowsKeyMetadataFromVk(key_code, &scan_code, &extended);
+  INPUT input{};
+  if (!crossdesk::BuildWindowsKeyboardInput(key_code, is_down, scan_code,
+                                            extended, input)) {
+    return BuildInputFailure("invalid_keyboard_input", ERROR_INVALID_PARAMETER,
+                             desktop_switch);
   }
-  const bool prefer_vk = PreferSideSpecificVkInjection(key_code);
-  const UINT resolved_scan_code =
-      scan_code != 0
-          ? static_cast<UINT>(scan_code & 0xFF) | (extended ? 0xE000u : 0u)
-          : MapVirtualKeyW(static_cast<UINT>(key_code), MAPVK_VK_TO_VSC_EX);
-
-  if (scan_code != 0 && !prefer_vk) {
-    input.ki.wVk = 0;
-    input.ki.wScan = static_cast<WORD>(scan_code & 0xFF);
-    input.ki.dwFlags |= KEYEVENTF_SCANCODE;
-    if (extended) {
-      input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-    }
-  } else {
-    input.ki.wVk = static_cast<WORD>(key_code);
-
-    if (prefer_vk && resolved_scan_code != 0) {
-      input.ki.wScan = static_cast<WORD>(resolved_scan_code & 0xFF);
-      if ((resolved_scan_code & 0xFF00) != 0) {
-        input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-      }
-    } else if (resolved_scan_code != 0) {
-      input.ki.wVk = 0;
-      input.ki.wScan = static_cast<WORD>(resolved_scan_code & 0xFF);
-      input.ki.dwFlags |= KEYEVENTF_SCANCODE;
-      if ((resolved_scan_code & 0xFF00) != 0) {
-        input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-      }
-    }
-  }
-
-  if (!is_down) {
-    input.ki.dwFlags |= KEYEVENTF_KEYUP;
-  }
-
   SetLastError(ERROR_SUCCESS);
   UINT sent = SendInput(1, &input, sizeof(INPUT));
   if (sent != 1) {
@@ -976,18 +905,18 @@ InputInjectionResult InjectKeyboardInput(
 
 InputInjectionResult InjectTextInput(
     const crossdesk::SecureTextInputRequest& request) {
-  std::vector<INPUT> inputs;
-  if (!crossdesk::BuildWindowsTextInputs(request.text, inputs)) {
-    return BuildInputFailure("invalid_text_input", ERROR_INVALID_PARAMETER,
-                            BuildDesktopSwitchDetails(request.stage,
-                                                       request.desktop));
-  }
   std::lock_guard<std::mutex> injection_lock(g_secure_input_injection_mutex);
   ScopedInteractiveDesktop desktop;
   DesktopSwitchDetails desktop_switch;
   if (!EnsureThreadInteractiveDesktopForStage(request.stage, request.desktop,
                                                &desktop, &desktop_switch)) {
     return BuildInputFailure("switch_interactive_desktop_failed", GetLastError(),
+                             desktop_switch);
+  }
+  // Foreground layout and modifiers belong to the bound desktop.
+  std::vector<INPUT> inputs;
+  if (!crossdesk::BuildWindowsTextInputs(request.text, inputs)) {
+    return BuildInputFailure("invalid_text_input", ERROR_INVALID_PARAMETER,
                              desktop_switch);
   }
   const UINT sent = crossdesk::SendWindowsTextInputs(
@@ -2073,10 +2002,8 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
                             interactive_stage, interactive_desktop);
     if (!inject_result.ok) {
       LOG_WARN(
-          "Secure input helper input failed for key_code={}, is_down={}, "
-          "scan_code={}, extended={}, error='{}', stage='{}', target='{}', "
-          "current='{}', code={}",
-          key_code, is_down, scan_code, extended, inject_result.error,
+          "Secure input helper keyboard injection failed, error='{}', stage='{}', "
+          "target='{}', current='{}', code={}", inject_result.error,
           interactive_stage, inject_result.desktop.target_desktop,
           inject_result.desktop.current_desktop, inject_result.error_code);
       return BuildTextResponseBytes(BuildInputFailureJson(inject_result).dump());
@@ -2085,10 +2012,6 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
     Json json;
     json["ok"] = true;
     json["injected"] = "keyboard";
-    json["key_code"] = key_code;
-    json["is_down"] = is_down;
-    json["scan_code"] = scan_code;
-    json["extended"] = extended;
     json["stage"] = interactive_stage;
     json["interactive_desktop"] = interactive_desktop;
     json["desktop"] = inject_result.desktop.current_desktop;
@@ -2151,9 +2074,22 @@ void HandleSecureInputHelperPipeClient(
       if (process) owner_process = std::shared_ptr<void>(process,
           [](void* handle) { CloseHandle(handle); });
     }
-    std::vector<uint8_t> response = HandleSecureInputHelperCommand(
-        std::string(buffer, buffer + bytes_read), capture_state.get(),
-        owner_process, owner_pid);
+    const std::string command(buffer, bytes_read);
+    const bool input = command.rfind(crossdesk::kSecureTextInputCommandPrefix, 0) == 0 ||
+        command.rfind(crossdesk::kCrossDeskSecureInputKeyboardCommandPrefix, 0) == 0 ||
+        command.rfind(crossdesk::kCrossDeskSecureInputMouseCommandPrefix, 0) == 0;
+    // Only the SCM service can submit input. Capture still uses a direct
+    // connection from a sibling GUI on the helper's interactive session.
+    static const auto directory = crossdesk::platform::GetExecutableDirectory();
+    ULONG session = 0;
+    const bool allowed = owner_pid && (input
+        ? owner_pid == crossdesk::input_service::RunningServicePid()
+        : GetNamedPipeClientSessionId(pipe, &session) &&
+          session == capture_state->session_id &&
+          crossdesk::input_service::IsSiblingClient(owner_pid, directory));
+    std::vector<uint8_t> response = allowed
+        ? HandleSecureInputHelperCommand(command, capture_state.get(), owner_process, owner_pid)
+        : BuildTextResponseBytes(BuildErrorJson("helper_client_denied"));
     DWORD bytes_written = 0;
     if (!response.empty()) {
       if (crossdesk::pipe_deadline_detail::Transfer(
@@ -2188,7 +2124,7 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
     HANDLE pipe = CreateNamedPipeW(
         pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES,
         crossdesk::kCrossDeskSecureInputPipeBufferBytes, 4096, 0,
         pipe_attributes);

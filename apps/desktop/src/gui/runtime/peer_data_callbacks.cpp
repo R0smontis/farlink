@@ -41,7 +41,6 @@
 #include "service_host.h"
 #include "platform/windows/screen_capturer/secure_desktop_cursor_state.h"
 #include "platform/windows/windows_thread_dpi.h"
-#include "unattended_config.h"
 #endif
 
 namespace crossdesk {
@@ -298,9 +297,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
   }
   const auto preview_json =
-      json_str.find("\"deskhub_preview") != std::string::npos
+      (json_str.find("\"deskhub_preview") != std::string::npos ||
+       json_str.find("\"session_watch_only\"") != std::string::npos)
           ? nlohmann::json::parse(json_str, nullptr, false)
           : nlohmann::json{};
+  if (preview_json.is_object() &&
+      preview_json.value("type", nlohmann::json{}) == "session_watch_only") {
+    if (!viewer && source_id == runtime->control_data_label_ &&
+        runtime->IsAuthorizedController(remote_id)) {
+      runtime->transfers_.SetControllerWatchOnly(
+          remote_id, preview_json.value("enabled", nlohmann::json{}));
+    }
+    return;
+  }
   if (preview_json.is_object() &&
       preview_json.value("type", nlohmann::json{}) == "deskhub_preview") {
     if (source_id != runtime->control_data_label_ ||
@@ -308,6 +317,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       return;
     const auto subscription = PreviewSubscription::Parse(preview_json);
     if (!subscription) return;
+    runtime->transfers_.SetControllerWatchOnly(
+        remote_id, preview_json.value("watch_only", nlohmann::json{}));
     if (runtime->managed_host_frontend_ && !handler->IsDirect()) {
       runtime->preview_subscriptions_.Set(remote_id, *subscription);
       if (subscription->audio) runtime->devices_.StartSpeakerCapturer();
@@ -434,6 +445,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!viewer && source_id == runtime->control_data_label_ &&
         (!runtime->managed_host_frontend_ || handler->IsDirect()) && !runtime->unattended_host_)
       runtime->QueueSessionVirtualDisplay(remote_id, handler, remote_action.virtual_display);
+    return;
+  }
+  if (remote_action.type == ControlType::super_screen ||
+      remote_action.type == ControlType::super_screen_status) {
+    runtime->HandleSuperScreenAction(remote_id, handler, source_id, remote_action);
     return;
   }
   if (remote_action.type == ControlType::display_resolution_status ||
@@ -888,6 +904,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->display_resolution_.ReplaceDisplays(std::move(remote_action.display_resolutions));
           props->display_resolution_.virtual_supported = remote_action.i.supports_session_virtual_display;
           props->display_resolution_.mode_restore_supported = remote_action.i.supports_display_mode_restore;
+          props->supports_super_screen_ = remote_action.i.supports_super_screen;
           props->remote_host_info_received_ = true;
         }
         if (props->remote_host_name_.empty()) {
@@ -1063,23 +1080,14 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
 InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
                                           int display) {
 #if _WIN32
-  if (is_server_mode_) {
-    static const bool process_elevated = IsAdministratorProcess();
+  {
     std::string response;
     const bool delivered = DispatchDesktopInput(
+        [&] { return PreferUserDesktopInput(windows_consent_ui_.load()); },
         [&] {
-          return PreferUserDesktopInput(
-              IsCurrentSessionUserDesktopActive(), windows_consent_ui_.load(),
-              local_service_available_.load(), process_elevated);
-        },
-        [&] {
-          SetLastError(ERROR_SUCCESS);
-          const bool sent = devices_.SendMouseCommand(remote_action, display);
-          const DWORD error = GetLastError();
-          const bool blocked =
-              error == ERROR_ACCESS_DENIED || error == ERROR_GEN_FAILURE;
-          return DesktopInputResult{
-              sent, IsDesktopTransitionInputError(error) || blocked, blocked};
+          return SendUserDesktopEvent([&] {
+            return devices_.SendMouseCommand(remote_action, display);
+          });
         },
         [&]() -> DesktopInputResult {
           // The service accepts physical points (or physical pixel deltas for
@@ -1162,9 +1170,10 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
     }
     return delivered ? InputOutcome::applied : InputOutcome::failed;
   }
-#endif
+#else
   return devices_.SendMouseCommand(remote_action, display)
       ? InputOutcome::applied : InputOutcome::failed;
+#endif
 }
 
 bool GuiRuntime::DecodeBinaryInput(const std::string& remote_id,

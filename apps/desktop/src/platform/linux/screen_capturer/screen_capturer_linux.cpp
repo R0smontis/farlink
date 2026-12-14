@@ -190,6 +190,7 @@ int ScreenCapturerLinux::Start(bool show_cursor) {
     LOG_WARN("Linux screen capturer backend refresh failed: {}", refresh_ret);
   }
 
+  impl_->SetTrueColorEnabled(true_color_);
   const int ret = impl_->Start(show_cursor);
   if (ret == 0) {
     return 0;
@@ -463,6 +464,7 @@ bool ScreenCapturerLinux::TryFallbackToDrm(bool show_cursor) {
   }
 
   UpdateAliasesFromBackend(drm_backend.get());
+  drm_backend->SetTrueColorEnabled(true_color_);
   ret = drm_backend->Start(show_cursor);
   if (ret != 0) {
     drm_backend->Destroy();
@@ -495,6 +497,7 @@ bool ScreenCapturerLinux::TryFallbackToX11(bool show_cursor) {
   }
 
   UpdateAliasesFromBackend(x11_backend.get());
+  x11_backend->SetTrueColorEnabled(true_color_);
   ret = x11_backend->Start(show_cursor);
   if (ret != 0) {
     x11_backend->Destroy();
@@ -523,6 +526,7 @@ bool ScreenCapturerLinux::TryFallbackToWayland(bool show_cursor) {
   }
 
   UpdateAliasesFromBackend(wayland_backend.get());
+  wayland_backend->SetTrueColorEnabled(true_color_);
   ret = wayland_backend->Start(show_cursor);
   if (ret != 0) {
     wayland_backend->Destroy();

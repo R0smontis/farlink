@@ -66,5 +66,19 @@ int main() {
   ok &= ExpectEqual("state reusable after clear", state.Update(0xA1, true),
                     crossdesk::kMacInjectedModifierShift);
 
+  using crossdesk::DockShortcutForKey;
+  using crossdesk::MacDockShortcut;
+  using crossdesk::MacModifierVk;
+  state.Clear();
+  state.Update(MacModifierVk(17, 0, false), true);
+  ok &= DockShortcutForKey(38, state.flags()) == MacDockShortcut::MissionControl;
+  state.Update(MacModifierVk(17, 0, false), false);
+  ok &= DockShortcutForKey(38, state.flags()) == MacDockShortcut::None;
+  ok &= DockShortcutForKey(0x7A, state.flags()) == MacDockShortcut::ShowDesktop;
+  state.Update(91, true);
+  ok &= DockShortcutForKey(114, state.flags()) == MacDockShortcut::ShowDesktop;
+  state.Update(0xA0, true);
+  ok &= DockShortcutForKey(114, state.flags()) == MacDockShortcut::None;
+
   return ok ? 0 : 1;
 }

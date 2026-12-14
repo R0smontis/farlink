@@ -261,10 +261,11 @@ void main() {
 
         controller.pointer.clear();
         await send(mouse.scroll(const Offset(17, -24)));
-        expect(controller.pointer.map((e) => (e.$1, e.$4)), [
-          (7, 24),
-          (8, -17),
-        ]);
+        expect(controller.pointer, hasLength(2));
+        expect(controller.pointer[0].$1, 7);
+        expect(controller.pointer[0].$4, closeTo(24 * 1.4, 0.01));
+        expect(controller.pointer[1].$1, 8);
+        expect(controller.pointer[1].$4, closeTo(-17 * 1.4, 0.01));
       }
 
       controller.keys.clear();

@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "super_screen_policy.h"
 #include "usbmmidd_policy.h"
 
 namespace crossdesk {
@@ -56,7 +57,12 @@ VirtualDisplayMode QueryAttachedPhysicalDisplayMode(
 // Returns false while topology/EDID is settling, so the owner can retry.
 bool RestoreAttachedPhysicalDisplayModes(std::string* error = nullptr);
 
-// Adapters attached to the desktop, i.e. monitors currently plugged in.
+// Some IDDs report HDMI connectors, so the CCD connector alone cannot prove
+// that the machine has a physical display.
+const char* KnownVirtualDisplayDriver(const DISPLAY_DEVICEW& adapter);
+// A plugged target can be detached from the desktop by SetDisplayConfig.
+bool HasConnectedDisplayMonitor(const wchar_t* device);
+// Only usbmmidd outputs currently attached to the desktop, for capture.
 int CountUsbmmiddMonitors();
 // GDI device name of an attached usbmmidd output, or empty while settling.
 std::wstring FindUsbmmiddDisplayDeviceName();
@@ -70,9 +76,17 @@ bool PlugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                          std::string* error);
 bool UnplugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                            std::string* error);
-// Applies a temporary mode to usbmmidd only while no physical screen is active.
-// Never persists the virtual resolution in Windows display configuration.
+// Applies a temporary mode without changing the persisted Windows layout.
 bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);
+bool ApplyVirtualDisplayMode(const std::wstring& device,
+                             super_screen_policy::Mode requested,
+                             super_screen_policy::Mode* applied,
+                             std::string* error);
+std::string BackupUsbmmiddModeRegistry();
+bool ConfigureUsbmmiddCustomResolution(VirtualDisplayMode requested,
+                                       std::string* error);
+bool RestoreUsbmmiddModeRegistry(const std::string& backup,
+                                  std::string* error);
 
 // Installs the driver on first use, plugs one monitor when none is attached
 // and applies |mode|. A mode failure is logged but keeps the display.
@@ -80,8 +94,7 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);
 // usbmmidd monitor was reused) so the caller can release exactly those.
 bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
                               std::string* error);
-// Unplugs up to |count| usbmmidd monitors, never more than are attached. A
-// monitor plugged by the user or another program is left alone.
+// Release only the caller's plug count, including detached targets.
 bool ReleaseUsbmmiddDisplays(int count, std::string* error);
 
 }  // namespace crossdesk

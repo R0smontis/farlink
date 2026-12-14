@@ -16,6 +16,28 @@ inline constexpr uint32_t kMacInjectedModifierControl = 1u << 1;
 inline constexpr uint32_t kMacInjectedModifierOption = 1u << 2;
 inline constexpr uint32_t kMacInjectedModifierCommand = 1u << 3;
 
+// Mobile controllers can send the side-neutral Windows modifier codes. Both
+// the event converter and the modifier mirror need the same concrete key.
+constexpr int MacModifierVk(int key_code, uint32_t scan_code, bool extended) {
+  switch (key_code) {
+    case 0x10: return (scan_code & 0xff) == 0x36 ? 0xA1 : 0xA0;
+    case 0x11: return extended ? 0xA3 : 0xA2;
+    case 0x12: return extended ? 0xA5 : 0xA4;
+    default: return key_code;
+  }
+}
+
+enum class MacDockShortcut { None, ShowDesktop, MissionControl };
+
+constexpr MacDockShortcut DockShortcutForKey(int key_code, uint32_t flags) {
+  if ((key_code == 0x72 && flags == kMacInjectedModifierCommand) ||  // Command + F3
+      (key_code == 0x7A && (flags == 0 || flags == kMacInjectedModifierCommand)))  // F11
+    return MacDockShortcut::ShowDesktop;
+  if (key_code == 0x26 && flags == kMacInjectedModifierControl)  // Control + Up
+    return MacDockShortcut::MissionControl;
+  return MacDockShortcut::None;
+}
+
 class MacKeyboardModifierState {
  public:
   uint32_t Update(int key_code, bool is_down) {

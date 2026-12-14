@@ -211,6 +211,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!path_manager_->CreateDirectories(cache_dir)) return -1;
     cache_path_ = cache_dir.string();
     config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
+#ifdef _WIN32
+    devices_.SetSuperScreenRecoveryPath(
+        cache_dir / "super_screen_topology_backup.json");
+#endif
 
     if (!unattended_host_)
       app_lock_.Load(path_manager_->GetConfigPath(), AppLock::Clock::now());
@@ -650,7 +654,70 @@ class FarlinkCoreEngine : public GuiRuntime {
         config_center_->SetCustomBitrateEnabled(key, false);
       }
     }
+    SuperScreenCommand active_super_screen;
+    bool refresh_super_screen = false;
+    {
+      std::lock_guard lock(session->super_screen_mutex_);
+      active_super_screen = session->super_screen_state_;
+      refresh_super_screen = target_fps > 0 && active_super_screen.enabled &&
+                             active_super_screen.accepted;
+    }
+    if (refresh_super_screen) {
+      const int effective_fps =
+          NegotiatedVideoFrameRate(target_fps, session->high_fps_supported_);
+      DispatchSuperScreen(*session, true,
+          active_super_screen.applied_width > 0
+              ? active_super_screen.applied_width : active_super_screen.width,
+          active_super_screen.applied_height > 0
+              ? active_super_screen.applied_height : active_super_screen.height,
+          effective_fps);
+    }
     session->preview_needs_sync_.store(true, std::memory_order_relaxed);
+    BumpVersion();
+    return 0;
+  }
+
+  int SessionSetSuperScreen(const std::string& remote_id, bool enabled,
+                            int width, int height, int fps) {
+    if (LocalClientLocked()) return -3;
+    auto session = FindRemoteSession(remote_id);
+    if (!InteractiveSessionReady(session)) return -1;
+    if (!session->supports_super_screen_.load(std::memory_order_relaxed)) return -2;
+    if (enabled) {
+      if (width < 2 || width > 16384 || height < 2 || height > 16384 ||
+          !IsValidVideoFrameRate(fps)) return -2;
+    } else if (width || height || fps) {
+      return -2;
+    }
+    return DispatchSuperScreen(*session, enabled, width, height, fps);
+  }
+
+  int DispatchSuperScreen(RemoteSession& session, bool enabled, int width,
+                          int height, int fps) {
+    RemoteAction action{};
+    action.type = ControlType::super_screen;
+    auto& request = action.super_screen;
+    request.enabled = enabled;
+    request.width = width;
+    request.height = height;
+    request.fps = fps;
+    {
+      std::lock_guard lock(session.super_screen_mutex_);
+      request.request_id = ++session.next_super_screen_request_id_;
+      if (!request.request_id)
+        request.request_id = ++session.next_super_screen_request_id_;
+      session.super_screen_state_ = request;
+      session.super_screen_pending_.store(true, std::memory_order_relaxed);
+    }
+    if (SendSessionAction(session, action) != 0) {
+      std::lock_guard lock(session.super_screen_mutex_);
+      if (session.super_screen_state_.request_id == request.request_id) {
+        session.super_screen_pending_.store(false, std::memory_order_relaxed);
+        session.super_screen_state_.error = "send_failed";
+      }
+      BumpVersion();
+      return -1;
+    }
     BumpVersion();
     return 0;
   }
@@ -735,16 +802,20 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (watch_only && controlled_remote_id_ == remote_id) RetireInputTarget();
     if (watch_only) {
       StopSessionMicrophone(*session, true);
-      session->clipboard_requested_ = false;
       SetClipboardFocus(session, false);
     }
     session->watch_only_.store(watch_only, std::memory_order_relaxed);
     session->enable_mouse_control_ = !watch_only;
     session->control_mouse_ = !watch_only;
-    const bool clip_on =
-        !watch_only && !session->view_only_locked_.load(std::memory_order_relaxed);
-    session->clipboard_requested_.store(clip_on, std::memory_order_relaxed);
-    if (clipboard_available_) {
+    session->preview_needs_sync_ = true;
+    if (watch_only) {
+      if (clipboard_available_) {
+        SetClipboardAllowed(*session, false);
+      }
+    } else if (clipboard_available_) {
+      const bool clip_on =
+          session->clipboard_requested_.load(std::memory_order_relaxed) &&
+          !session->view_only_locked_.load(std::memory_order_relaxed);
       SetClipboardAllowed(*session, clip_on && clipboard_focus_.lock() == session);
     }
     if (!session->device_preference_key_.empty())
@@ -2376,6 +2447,19 @@ class FarlinkCoreEngine : public GuiRuntime {
             config_center_->GetAudioVolumePercent(s->device_preference_key_);
         sj["host_mute"] = s->host_mute_requested_.load();
         sj["host_mute_supported"] = s->host_mute_supported_.load();
+        {
+          std::lock_guard super_lock(s->super_screen_mutex_);
+          const auto& state = s->super_screen_state_;
+          sj["super_screen"] = {
+              {"supported", s->supports_super_screen_.load()},
+              {"enabled", state.enabled && state.accepted},
+              {"pending", s->super_screen_pending_.load()},
+              {"driver", state.driver},
+              {"width", state.applied_width > 0 ? state.applied_width : state.width},
+              {"height", state.applied_height > 0 ? state.applied_height : state.height},
+              {"fps", state.applied_fps > 0 ? state.applied_fps : state.fps},
+              {"error", state.error}};
+        }
         const auto output_mute = s->host_output_mute_.load();
         if (s->host_mute_supported_ && output_mute != HostMuteState::unknown)
           sj["host_output_muted"] = output_mute == HostMuteState::muted;
@@ -2506,11 +2590,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   const char* HostTrueColorUnavailable() {
     if (HasActiveSession()) return "active_session";
-#ifdef __APPLE__
-    if (config_center_->GetVideoEncodeFormat() != MiniRtcVideoCodec::H265)
-      return "host_true_color_codec";
-    if (MacTrueColorEncoderAvailable()) return nullptr;
-#endif
+    if (MiniRtcCanEncodeHevc444()) return nullptr;
     return "host_true_color_encoder";
   }
 
@@ -3120,7 +3200,10 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
       demand.request_id = ++s->preview_request_;
       if (!demand.request_id) demand.request_id = ++s->preview_request_;
-      const auto message = demand.ToJson().dump();
+      auto fields = demand.ToJson();
+      fields["watch_only"] = s->watch_only_.load(std::memory_order_relaxed) ||
+                             s->view_only_locked_.load(std::memory_order_relaxed);
+      const auto message = fields.dump();
       s->preview_request_at_ = now;
       if (MiniRtcSendReliableDataFrame(s->peer_, message.data(), message.size(),
                                      s->control_data_label_.c_str()) == 0)
@@ -3140,11 +3223,30 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!focused && previous != session) return;
     if (previous && (!focused || previous != session)) SetClipboardAllowed(*previous, false);
     if (!focused) {
+      if (previous && previous->clipboard_requested_.load() &&
+          InteractiveSessionReady(previous)) {
+        last_clipboard_viewer_ = previous;
+        last_clipboard_blur_count_ = Clipboard::ChangeCount();
+      } else {
+        last_clipboard_viewer_.reset();
+      }
       clipboard_focus_.reset();
       return;
     }
+    const bool same_viewer = last_clipboard_viewer_.lock() == session;
+    const uint64_t blur_count = last_clipboard_blur_count_;
+    last_clipboard_viewer_.reset();
     clipboard_focus_ = session;
-    SetClipboardAllowed(*session, session->clipboard_requested_.load());
+    const bool allow =
+        session->clipboard_requested_.load() && InteractiveSessionReady(session);
+    SetClipboardAllowed(*session, allow);
+    if (allow && same_viewer) {
+      const auto current = Clipboard::ChangeCount();
+      if (current != blur_count) {
+        clipboard_baseline_ = current;
+        clipboard_.HandleLocalUpdate(true);
+      }
+    }
   }
 
   void TickSessionClipboard() {
@@ -3162,8 +3264,11 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
     }
     clipboard_.ApplyPendingRemoteText();
-    if (!sharing) return;
     const auto change = Clipboard::ChangeCount();
+    if (!sharing) {
+      clipboard_baseline_ = change;
+      return;
+    }
     if (change == clipboard_baseline_) return;
     clipboard_baseline_ = change;
     clipboard_.HandleLocalUpdate(true);
@@ -3191,6 +3296,8 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
   bool clipboard_available_ = false;
   std::weak_ptr<RemoteSession> clipboard_focus_;
+  std::weak_ptr<RemoteSession> last_clipboard_viewer_;
+  uint64_t last_clipboard_blur_count_ = 0;
   uint64_t clipboard_baseline_ = 0;
   std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool sdl_inited_ = false;
@@ -3448,6 +3555,18 @@ int32_t farlink_core_session_set_privacy(FarlinkCore* core,
                                          int32_t enabled) {
   if (!core || !core->engine || !remote_id) return -1;
   return core->engine->SessionSetPrivacy(remote_id, enabled != 0);
+}
+
+int32_t farlink_core_session_set_super_screen(FarlinkCore* core,
+                                              const char* remote_id,
+                                              int32_t enabled,
+                                              int32_t width,
+                                              int32_t height,
+                                              int32_t fps) {
+  if (!core || !core->engine || !remote_id ||
+      (enabled != 0 && enabled != 1)) return -1;
+  return core->engine->SessionSetSuperScreen(
+      remote_id, enabled != 0, width, height, fps);
 }
 
 char* farlink_core_files_command_json(FarlinkCore* core, const char* remote_id,

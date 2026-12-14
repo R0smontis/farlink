@@ -179,9 +179,7 @@ void main() {
           );
         }
 
-        // Verify dark floating HUD overlay also isolates rebuilds.
-        controller.toggleStatsOverlay();
-        await tester.pumpAndSettle();
+        // Verify UU-style floating HUD is visible by default and isolates rebuilds.
         expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
         rootBuilds = sessionBuilds = 0;
         for (var i = 25; i <= 28; i++) {
@@ -189,7 +187,10 @@ void main() {
           await tester.pump();
         }
         expect((rootBuilds, sessionBuilds), (0, 0));
-        expect(find.text('28.5 ms'), findsOneWidget);
+        expect(
+          find.text(mobile ? '29ms' : '28.5 ms'),
+          findsOneWidget,
+        );
 
         controller.sample(session: connected.copyWith(status: 'failed'));
         await tester.pumpAndSettle();

@@ -1,6 +1,7 @@
 #include "keyboard_capturer.h"
 
 #include <cstdint>
+#include <dlfcn.h>
 #include <unordered_map>
 
 #include "keyboard_converter.h"
@@ -12,6 +13,18 @@ namespace crossdesk {
 static OnKeyAction g_on_key_action = nullptr;
 static void* g_user_ptr = nullptr;
 static std::unordered_map<int, int> g_unmapped_keycode_to_vk;
+
+namespace {
+bool NotifyDock(MacDockShortcut shortcut) {
+  using SendNotification = CGError (*)(CFStringRef, int);
+  static const auto send = reinterpret_cast<SendNotification>(
+      dlsym(RTLD_DEFAULT, "CoreDockSendNotification"));
+  if (!send) return false;
+  const auto name = shortcut == MacDockShortcut::ShowDesktop
+      ? CFSTR("com.apple.showdesktop.awake") : CFSTR("com.apple.expose.awake");
+  return send(name, 0) == kCGErrorSuccess;
+}
+}  // namespace
 
 static int VkCodeFromUnicode(UniChar ch) {
   if (ch >= 'a' && ch <= 'z') {
@@ -307,6 +320,7 @@ int PlatformKeyboardCapturer::Unhook() {
   // with capture gone those events no longer arrive, so a stale mirror
   // would corrupt the flags of everything injected after re-hooking.
   injected_modifier_state_.Clear();
+  suppressed_system_shortcuts_.reset();
 
   if (event_tap_) {
     CGEventTapEnable(event_tap_, false);
@@ -375,13 +389,22 @@ CGEventFlags ToCGEventFlags(uint32_t injected_flags) {
 
 int PlatformKeyboardCapturer::SendKeyboardCommand(int key_code, bool is_down,
                                           uint32_t scan_code, bool extended) {
-  (void)scan_code;
-  (void)extended;
-  const uint32_t injected_flags =
-      injected_modifier_state_.Update(key_code, is_down);
-
-  if (vkCodeToCGKeyCode.find(key_code) != vkCodeToCGKeyCode.end()) {
-    CGKeyCode cg_key_code = vkCodeToCGKeyCode[key_code];
+  key_code = MacModifierVk(key_code, scan_code, extended);
+  const uint32_t injected_flags = injected_modifier_state_.Update(key_code, is_down);
+  if (const auto key = vkCodeToCGKeyCode.find(key_code); key != vkCodeToCGKeyCode.end()) {
+    if (suppressed_system_shortcuts_[key_code]) {
+      if (!is_down) suppressed_system_shortcuts_.reset(key_code);
+      return 0;
+    }
+    // Dock handles these global actions outside the ordinary keyboard event
+    // path. If the SPI is unavailable or rejects the request, post the
+    // original chord and its matching release through Core Graphics.
+    const auto shortcut = DockShortcutForKey(key_code, injected_flags);
+    if (is_down && shortcut != MacDockShortcut::None && NotifyDock(shortcut)) {
+      suppressed_system_shortcuts_.set(key_code);
+      return 0;
+    }
+    CGKeyCode cg_key_code = key->second;
     CGEventSourceRef source = EnsureInjectEventSource();
     CGEventRef event = CGEventCreateKeyboardEvent(source, cg_key_code, is_down);
     if (!event) {

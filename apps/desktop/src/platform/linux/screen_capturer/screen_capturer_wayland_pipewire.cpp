@@ -1030,6 +1030,20 @@ void ScreenCapturerWayland::HandlePipeWireBuffer() {
     return;
   }
 
+  if (true_color_.load()) {
+    const bool rgba = spa_video_format_ == SPA_VIDEO_FORMAT_RGBx ||
+                      spa_video_format_ == SPA_VIDEO_FORMAT_RGBA;
+    const auto* frame = planar_frames_.Convert(src, stride, even_width, even_height, rgba);
+    requeue();
+    if (frame && callback_) {
+      const auto stream_id = MakeDisplayStreamId(0);
+      callback_(nullptr, static_cast<int>(minirtc::I444Size(*frame)), even_width,
+                even_height, stream_id.c_str(), frame);
+      pipewire_last_frame_ms_.store(NowMs());
+    }
+    return;
+  }
+
   const size_t y_size = static_cast<size_t>(even_width) * even_height;
   const size_t uv_size = y_size / 2;
   if (y_plane_.size() != y_size) {
