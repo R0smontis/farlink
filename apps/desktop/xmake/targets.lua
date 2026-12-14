@@ -1775,6 +1775,7 @@ function setup_targets()
             add_deps("headless_console")
             add_includedirs("apps/desktop/src/platform/linux/common")
             add_syslinks("resolv")
+            add_shflags("-Wl,-Bsymbolic", {force = true})
         end
         after_build(copy_usbmmidd_package)
     target_end()
