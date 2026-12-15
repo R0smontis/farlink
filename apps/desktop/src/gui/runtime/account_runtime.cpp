@@ -2,12 +2,15 @@
  * Copyright (c) 2026 Farlink Contributors
  */
 
+#include "runtime/account_runtime.h"
+
 #include "runtime/gui_runtime.h"
 
 #include <algorithm>
 #include <chrono>
 #include <utility>
 
+#include "network/lan/wake_on_lan.h"
 #include "platform.h"
 #include "rd_log.h"
 
@@ -55,7 +58,166 @@ std::optional<std::chrono::steady_clock::time_point> AccountSyncRetryAt(
       std::chrono::seconds(std::clamp(error.retry_after, 5, 60));
 }
 
+std::optional<AccountApiError> SyncLocalMetadata(const AccountEndpoint& endpoint,
+                                                 AccountSession& session,
+                                                 const std::string& local_key,
+                                                 bool supports_wake_mac) {
+  if (local_key.empty() || session.bound_device_id.empty()) return std::nullopt;
+  for (auto& device : session.devices) {
+    if (device.device_id != session.bound_device_id || device.public_key != local_key) continue;
+    // The account binding is authenticated. LAN peer advertising is separately
+    // gated by ShareLanWakeMac() in the peer event handler.
+    const auto patch = AccountDevicePatch::LocalChanges(
+        device, GetHostName(), supports_wake_mac ? lan::GetLocalLanWakeMac() : std::string{});
+    if (!patch.host_name && !patch.wake_mac) return std::nullopt;
+    auto update = AccountSyncClient::UpdateDevice(endpoint, session.access_token,
+                                                   device.device_id, patch);
+    if (!update.error.Ok()) return std::move(update.error);
+    // Keep trust decisions tied to the list revision, never to a metadata PUT.
+    if (patch.host_name) device.host_name = std::move(update.device.host_name);
+    if (patch.wake_mac) {
+      device.wake_mac = std::move(update.device.wake_mac);
+      device.wake_mac_inferred = false;
+    }
+    device.updated_at = update.device.updated_at;
+    break;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+AccountSnapshot AccountRuntime::Snapshot() const {
+  std::lock_guard lock(runtime_.account_state_mutex_);
+  const auto& session = runtime_.account_session_;
+  return session && session->IsSignedIn() ? session->router_state : AccountSnapshot{};
+}
+
+bool AccountRuntime::HasOnlineRouter() const {
+  return Snapshot().router_online;
+}
+
+AccountApiError AccountRuntime::RefreshCredentials(const AccountEndpoint& endpoint,
+                                                   uint64_t generation, AccountSession& session) {
+  auto refreshed = AccountSyncClient::Refresh(endpoint, session);
+  if (!refreshed.error.Ok()) return std::move(refreshed.error);
+  session = std::move(refreshed.session);
+  // Rotation invalidates the old refresh token, even when the device list
+  // becomes stale or local logout starts while the request is in flight.
+  std::lock_guard lock(runtime_.account_state_mutex_);
+  auto& current = runtime_.account_session_;
+  if (current && generation == runtime_.account_session_generation_) {
+    current->access_token = session.access_token;
+    current->refresh_token = session.refresh_token;
+    current->access_expires_at = session.access_expires_at;
+    current->refresh_expires_at = session.refresh_expires_at;
+    if (runtime_.account_session_store_) runtime_.account_session_store_->Save(*current);
+    if (SameAccountEndpoint(endpoint, runtime_.CurrentAccountEndpoint())) return std::move(refreshed.error);
+  } else if (runtime_.account_logout_pending_) {
+    runtime_.QueueAccountLogoutLocked(endpoint, session);
+  }
+  AccountApiError error;
+  error.code = "account_session_changed";
+  return error;
+}
+
+template <class Send, class Apply>
+bool AccountRuntime::Perform(Send&& send, Apply&& apply, std::string* error) {
+  if (error) error->clear();
+  const auto endpoint = runtime_.CurrentAccountEndpoint();
+  std::unique_lock lock(runtime_.account_state_mutex_);
+  const auto generation = runtime_.account_session_generation_;
+  auto& current = runtime_.account_session_;
+  // Serialize token rotation with login/sync, without holding state across
+  // their network calls. A queued action cannot follow a switch of account.
+  while (runtime_.account_busy_.load(std::memory_order_acquire)) {
+    lock.unlock();
+    runtime_.account_busy_.wait(true, std::memory_order_acquire);
+    lock.lock();
+  }
+  if (!current || !current->IsSignedIn() || generation != runtime_.account_session_generation_ ||
+      !MatchesAccountServer(*current, endpoint) || !SameAccountEndpoint(endpoint, runtime_.CurrentAccountEndpoint())) {
+    if (error) *error = "account_not_signed_in";
+    return false;
+  }
+  AccountSession credentials;
+  credentials.server_host = current->server_host;
+  credentials.server_port = current->server_port;
+  credentials.username = current->username;
+  credentials.bound_device_id = current->bound_device_id;
+  credentials.access_token = current->access_token;
+  credentials.refresh_token = current->refresh_token;
+  runtime_.account_busy_.store(true, std::memory_order_release);
+  lock.unlock();
+
+  auto result = send(endpoint, credentials.access_token);
+  if (result.error.http_status == 401 && !credentials.refresh_token.empty()) {
+    auto refreshed = RefreshCredentials(endpoint, generation, credentials);
+    if (refreshed.Ok()) result = send(endpoint, credentials.access_token);
+    else result.error = std::move(refreshed);
+  }
+
+  lock.lock();
+  const bool active = current && generation == runtime_.account_session_generation_ &&
+                      SameAccountEndpoint(endpoint, runtime_.CurrentAccountEndpoint());
+  if (!active) {
+    if (error) *error = "account_session_changed";
+  } else if (!result.error.Ok()) {
+    if (error) *error = FormatApiErrorMessage(result.error);
+    if (result.error.code == "router_offline") current->router_state = {};
+    if (result.error.http_status == 401) runtime_.ClearAccountSessionLocked();
+    runtime_.SetAccountErrorLocked(result.error);
+  } else {
+    runtime_.ClearAccountErrorLocked();
+    apply(*current, result);
+  }
+  runtime_.FinishAccountOperation();
+  return active && result.error.Ok();
+}
+
+bool AccountRuntime::RenameDevice(const std::string& device_id, const std::string& alias,
+                                  std::string* error) {
+  if (device_id.empty()) {
+    if (error) *error = "missing_device_id";
+    return false;
+  }
+  AccountDevicePatch patch;
+  patch.alias = TrimAscii(alias);
+  return Perform([&](const AccountEndpoint& endpoint, const std::string& token) {
+    return AccountSyncClient::UpdateDevice(endpoint, token, device_id, patch);
+  }, [&](AccountSession& session, AccountSingleDeviceResult& result) {
+    for (auto& device : session.devices) {
+      if (device.device_id != device_id || device.public_key != result.device.public_key) continue;
+      device.alias = std::move(result.device.alias);
+      device.updated_at = result.device.updated_at;
+      runtime_.ApplyAccountTrustMeshLocked();
+      if (runtime_.account_session_store_) runtime_.account_session_store_->Save(session);
+      break;
+    }
+    runtime_.account_device_feed_.NoteChange();
+    runtime_.account_sync_requested_ = true;
+  }, error);
+}
+
+bool AccountRuntime::WakeDeviceViaRouter(const std::string& mac, const std::string& device_id,
+                                         std::string* out_router_name, std::string* error) {
+  if (out_router_name) out_router_name->clear();
+  std::string address;
+  if (!mac.empty()) {
+    const auto parsed = lan::ParseMacAddress(mac);
+    if (!parsed || ((*parsed)[0] & 1)) {
+      if (error) *error = "invalid_mac";
+      return false;
+    }
+    address = lan::FormatMacAddress(*parsed);
+  }
+  return Perform([&](const AccountEndpoint& endpoint, const std::string& token) {
+    return AccountSyncClient::WakeDeviceViaRouter(endpoint, token, address, device_id);
+  }, [&](AccountSession& session, AccountRouterWakeResult& result) {
+    if (out_router_name) *out_router_name = std::move(result.router_name);
+    if (!session.router_state.router_online) session.router_state = {true, 1};
+  }, error);
+}
 
 void GuiRuntime::SetServerCapabilities(const ServerCapabilities& caps) {
   std::lock_guard lock(server_capabilities_mutex_);
@@ -287,6 +449,7 @@ void GuiRuntime::StartAccountLogin(const std::string& username,
     params.device_id = device_id;
     params.public_key = pub_key;
     params.host_name = host_name;
+    params.wake_mac = lan::GetLocalLanWakeMac();
     params.platform = platform;
     params.auto_trust_enabled = auto_trust;
     if (trusted_devices_) {
@@ -337,6 +500,7 @@ void GuiRuntime::StartAccountRegister(const std::string& invite_code,
     params.device_id = device_id;
     params.public_key = pub_key;
     params.host_name = host_name;
+    params.wake_mac = lan::GetLocalLanWakeMac();
     params.platform = platform;
     params.auto_trust_enabled = auto_trust;
     if (trusted_devices_) {
@@ -366,8 +530,12 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
   if (result.error.Ok() && result.session.IsSignedIn()) {
     auto devices = AccountSyncClient::ListDevices(endpoint, result.session.access_token);
     verified_devices = devices.error.Ok();
-    if (verified_devices) result.session.devices = std::move(devices.devices);
-    else followup_error = std::move(devices.error);
+    if (verified_devices) {
+      result.session.devices = std::move(devices.devices);
+      result.session.router_state = devices.router_state;
+    } else {
+      followup_error = std::move(devices.error);
+    }
     auto groups = AccountSyncClient::ListGroups(endpoint, result.session.access_token);
     if (groups.error.Ok()) result.session.groups = std::move(groups.groups);
     else if (!followup_error) followup_error = std::move(groups.error);
@@ -430,32 +598,18 @@ void GuiRuntime::StartAccountSync() {
   PushAccountTask(std::async(std::launch::async, [this, ep, revision, generation, snapshot = std::move(snapshot)]() mutable {
     auto devs = AccountSyncClient::ListDevices(ep, snapshot.access_token);
     if (devs.error.http_status == 401 && !snapshot.refresh_token.empty()) {
-      auto refreshed = AccountSyncClient::Refresh(ep, snapshot);
-      if (refreshed.error.Ok()) {
-        snapshot = std::move(refreshed.session);
-        // Rotation invalidates the old refresh token, even if a pending
-        // revocation or reconnect makes this request's device list stale.
-        {
-          std::lock_guard lock(account_state_mutex_);
-          if (account_session_ && generation == account_session_generation_) {
-            account_session_->access_token = snapshot.access_token;
-            account_session_->refresh_token = snapshot.refresh_token;
-            account_session_->access_expires_at = snapshot.access_expires_at;
-            account_session_->refresh_expires_at = snapshot.refresh_expires_at;
-            if (account_session_store_) account_session_store_->Save(*account_session_);
-          } else if (account_logout_pending_) {
-            QueueAccountLogoutLocked(ep, snapshot);
-            FinishAccountOperation();
-            return;
-          }
-        }
-        devs = AccountSyncClient::ListDevices(ep, snapshot.access_token);
-      } else {
-        devs.error = std::move(refreshed.error);
-      }
+      auto refreshed = AccountRuntime(*this).RefreshCredentials(ep, generation, snapshot);
+      if (refreshed.Ok()) devs = AccountSyncClient::ListDevices(ep, snapshot.access_token);
+      else devs.error = std::move(refreshed);
     }
     if (devs.error.Ok()) {
       snapshot.devices = std::move(devs.devices);
+      snapshot.router_state = devs.router_state;
+      std::optional<AccountApiError> metadata_error;
+      if (trusted_devices_) {
+        metadata_error = SyncLocalMetadata(ep, snapshot, trusted_devices_->PublicKey(),
+                                           devs.supports_wake_mac);
+      }
       auto grps = AccountSyncClient::ListGroups(ep, snapshot.access_token);
       if (grps.error.Ok()) snapshot.groups = std::move(grps.groups);
       std::lock_guard lock(account_state_mutex_);
@@ -466,8 +620,9 @@ void GuiRuntime::StartAccountSync() {
         account_session_ = std::move(snapshot);
         account_sync_retry_at_.reset();
         account_device_feed_.ReplaceList(revision, true);
-        if (grps.error.Ok()) ClearAccountErrorLocked();
-        else SetAccountErrorLocked(grps.error);
+        if (metadata_error) SetAccountErrorLocked(*metadata_error);
+        else if (!grps.error.Ok()) SetAccountErrorLocked(grps.error);
+        else ClearAccountErrorLocked();
         ApplyAccountTrustMeshLocked();
         if (account_session_store_) account_session_store_->Save(*account_session_);
         need_to_send_recent_connections_.store(true, std::memory_order_release);

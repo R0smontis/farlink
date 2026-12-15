@@ -30,15 +30,17 @@ bool ConfigureLaunchAgent(const std::string& app_name,
     NSString* executable = @(executable_path.c_str());
     NSURL* url = [NSURL fileURLWithPath:@(path.c_str())];
     NSMutableDictionary* agent = [NSMutableDictionary dictionary];
+    NSDictionary* existing = nil;
     NSArray* arguments = @[executable];
     if (std::filesystem::exists(path, error)) {
-      // Add the marker to our existing job without losing launchd overrides.
-      NSDictionary* existing = [NSDictionary dictionaryWithContentsOfURL:url error:nullptr];
+      // Migrate our existing job without losing unrelated launchd overrides.
+      existing = [NSDictionary dictionaryWithContentsOfURL:url error:nullptr];
       if (!existing) return false;
       arguments = existing[@"ProgramArguments"];
       if (![existing[@"Label"] isEqual:label] || ![arguments isKindOfClass:NSArray.class] ||
           ![arguments.firstObject isEqual:executable]) return !create;
-      if ([arguments containsObject:@"--autostart"] || (!create && arguments.count != 1)) return true;
+      if (!create && arguments.count != 1 && ![arguments containsObject:@"--autostart"])
+        return true;
       [agent addEntriesFromDictionary:existing];
     } else {
       if (error) return false;
@@ -46,9 +48,16 @@ bool ConfigureLaunchAgent(const std::string& app_name,
       std::filesystem::create_directories(path.parent_path(), error);
       if (error) return false;
       agent[@"Label"] = label;
-      agent[@"RunAtLoad"] = @YES;
     }
-    agent[@"ProgramArguments"] = [arguments arrayByAddingObject:@"--autostart"];
+    if (![arguments containsObject:@"--autostart"])
+      arguments = [arguments arrayByAddingObject:@"--autostart"];
+    agent[@"ProgramArguments"] = arguments;
+    agent[@"LimitLoadToSessionType"] = @"Aqua";
+    agent[@"RunAtLoad"] = @YES;
+    agent[@"KeepAlive"] = @YES;
+    agent[@"ProcessType"] = @"Interactive";
+    agent[@"AbandonProcessGroup"] = @NO;
+    if ([agent isEqualToDictionary:existing]) return true;
     NSData* plist = [NSPropertyListSerialization
         dataWithPropertyList:agent format:NSPropertyListXMLFormat_v1_0
                      options:0 error:nullptr];

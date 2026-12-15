@@ -238,10 +238,22 @@ class PermissionState {
   }
 }
 
+bool isGenericPlaceholderDeviceName(String? value) {
+  final lower = (value ?? '').trim().toLowerCase();
+  return lower.isEmpty ||
+      lower == 'localhost' ||
+      lower == 'localhost.localdomain' ||
+      lower == 'unknown' ||
+      lower == 'android';
+}
+
 class AccountDeviceEntry {
   const AccountDeviceEntry({
     required this.deviceId,
     required this.name,
+    this.alias = '',
+    this.hostName = '',
+    this.wakeMac = '',
     required this.platform,
     required this.publicKey,
     required this.online,
@@ -256,6 +268,9 @@ class AccountDeviceEntry {
 
   final String deviceId;
   final String name;
+  final String alias;
+  final String hostName;
+  final String wakeMac;
   final String platform;
   final String publicKey;
   final bool online;
@@ -268,9 +283,22 @@ class AccountDeviceEntry {
   final int preferredFps;
 
   factory AccountDeviceEntry.fromJson(Map<String, dynamic> j) {
+    final alias = (j['alias'] as String? ?? '').trim();
+    final hostName = (j['host_name'] as String? ?? '').trim();
+    final rawName = (j['name'] as String? ?? '').trim();
+    final resolvedName = !isGenericPlaceholderDeviceName(alias)
+        ? alias
+        : !isGenericPlaceholderDeviceName(rawName)
+        ? rawName
+        : !isGenericPlaceholderDeviceName(hostName)
+        ? hostName
+        : '';
     return AccountDeviceEntry(
       deviceId: j['device_id'] as String? ?? '',
-      name: j['name'] as String? ?? '',
+      name: resolvedName,
+      alias: alias,
+      hostName: hostName,
+      wakeMac: (j['wake_mac'] as String? ?? '').trim(),
       platform: j['platform'] as String? ?? 'unknown',
       publicKey: j['public_key'] as String? ?? '',
       online: j['online'] as bool? ?? false,
@@ -312,6 +340,8 @@ class AccountState {
     this.serverHost = '',
     this.serverPort = 0,
     this.totpRequired = false,
+    this.routerOnline = false,
+    this.onlineRouterCount = 0,
     this.devices = const [],
     this.groups = const [],
   });
@@ -325,10 +355,13 @@ class AccountState {
   final String serverHost;
   final int serverPort;
   final bool totpRequired;
+  final bool routerOnline;
+  final int onlineRouterCount;
   final List<AccountDeviceEntry> devices;
   final List<AccountGroupEntry> groups;
 
   factory AccountState.fromJson(Map<String, dynamic> j) {
+    final onlineCount = (j['online_router_count'] as num?)?.toInt() ?? 0;
     return AccountState(
       signedIn: j['signed_in'] as bool? ?? false,
       busy: j['busy'] as bool? ?? false,
@@ -343,6 +376,8 @@ class AccountState {
       serverHost: j['server_host'] as String? ?? '',
       serverPort: (j['server_port'] as num?)?.toInt() ?? 0,
       totpRequired: j['totp_required'] as bool? ?? false,
+      routerOnline: j['router_online'] == true || onlineCount > 0,
+      onlineRouterCount: onlineCount,
       devices: (j['devices'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(AccountDeviceEntry.fromJson)
@@ -606,8 +641,11 @@ class RemoteSessionState {
     this.lanPort = 0,
     this.lanDeviceId = '',
     this.status = 'connecting',
+    this.connectionPhase = '',
+    this.connectionDetail = '',
     this.traversal = 'unknown',
     this.connectionMode = 'auto',
+    this.supportsPowerActions = false,
     this.width = 0,
     this.height = 0,
     this.fps = 0,
@@ -657,8 +695,11 @@ class RemoteSessionState {
   final int lanPort;
   final String lanDeviceId;
   final String status;
+  final String connectionPhase;
+  final String connectionDetail;
   final String traversal;
   final String connectionMode;
+  final bool supportsPowerActions;
   final int width;
   final int height;
   final int fps;
@@ -720,8 +761,11 @@ class RemoteSessionState {
   RemoteSessionState copyWith({
     String? displayName,
     String? status,
+    String? connectionPhase,
+    String? connectionDetail,
     String? traversal,
     String? connectionMode,
+    bool? supportsPowerActions,
     int? width,
     int? height,
     int? fps,
@@ -763,8 +807,11 @@ class RemoteSessionState {
       lanPort: lanPort,
       lanDeviceId: lanDeviceId,
       status: status ?? this.status,
+      connectionPhase: connectionPhase ?? this.connectionPhase,
+      connectionDetail: connectionDetail ?? this.connectionDetail,
       traversal: traversal ?? this.traversal,
       connectionMode: connectionMode ?? this.connectionMode,
+      supportsPowerActions: supportsPowerActions ?? this.supportsPowerActions,
       width: width ?? this.width,
       height: height ?? this.height,
       fps: fps ?? this.fps,
@@ -833,8 +880,11 @@ class RemoteSessionState {
       lanPort: (j['lan_port'] as num?)?.toInt() ?? 0,
       lanDeviceId: j['lan_device_id'] as String? ?? '',
       status: j['status'] as String? ?? 'connecting',
+      connectionPhase: (j['connection_phase'] as String? ?? '').trim(),
+      connectionDetail: (j['connection_detail'] as String? ?? '').trim(),
       traversal: j['traversal'] as String? ?? 'unknown',
       connectionMode: j['connection_mode'] as String? ?? 'auto',
+      supportsPowerActions: j['supports_power_actions'] == true,
       width: (j['width'] as num?)?.toInt() ?? 0,
       height: (j['height'] as num?)?.toInt() ?? 0,
       fps: (j['fps'] as num?)?.toInt() ?? 0,
@@ -1008,6 +1058,8 @@ class CoreSnapshot {
     this.sessions = const [],
     this.incomingSessions = const [],
     this.incomingConfirmationRequests = const [],
+    this.shellDragNotices = const [],
+    this.deviceActionResults = const [],
   });
 
   final int abiVersion;
@@ -1024,6 +1076,8 @@ class CoreSnapshot {
   final List<TrustedDeviceEntry> trustedDevices;
   final List<DeviceEntry> devices;
   final List<RemoteSessionState> sessions;
+  final List<Map<String, dynamic>> shellDragNotices;
+  final List<Map<String, dynamic>> deviceActionResults;
 
   bool _includesAccountDevice(AccountDeviceEntry entry) =>
       entry.deviceId.isNotEmpty && entry.deviceId != local.deviceId;
@@ -1187,12 +1241,21 @@ class CoreSnapshot {
       if (!_includesAccountDevice(ad)) continue;
       final existing = byId[ad.deviceId];
       if (existing != null) {
+        final mergedDisplayName = !isGenericPlaceholderDeviceName(ad.alias)
+            ? ad.alias
+            : (!isGenericPlaceholderDeviceName(existing.displayName) &&
+                  existing.displayName != existing.id)
+            ? existing.displayName
+            : (ad.name.isNotEmpty ? ad.name : existing.displayName);
+        final mergedHostName = !isGenericPlaceholderDeviceName(ad.hostName)
+            ? ad.hostName
+            : !isGenericPlaceholderDeviceName(existing.hostName)
+            ? existing.hostName
+            : ad.name;
         byId[ad.deviceId] = DeviceEntry(
           id: existing.id,
-          displayName: existing.displayName.isNotEmpty
-              ? existing.displayName
-              : ad.name,
-          hostName: existing.hostName.isNotEmpty ? existing.hostName : ad.name,
+          displayName: mergedDisplayName,
+          hostName: mergedHostName,
           lan: existing.lan,
           endpoint: existing.endpoint,
           lanAddress: existing.lanAddress,
@@ -1206,7 +1269,7 @@ class CoreSnapshot {
           platform: existing.platform != 'unknown'
               ? existing.platform
               : ad.platform,
-          wakeMac: existing.wakeMac,
+          wakeMac: existing.wakeMac.isNotEmpty ? existing.wakeMac : ad.wakeMac,
           hasSavedPassword: existing.hasSavedPassword,
           autoPaired: existing.autoPaired,
           thumbnailPath: existing.thumbnailPath,
@@ -1225,10 +1288,13 @@ class CoreSnapshot {
         byId[ad.deviceId] = DeviceEntry(
           id: ad.deviceId,
           displayName: ad.name.isNotEmpty ? ad.name : ad.deviceId,
-          hostName: ad.name,
+          hostName: !isGenericPlaceholderDeviceName(ad.hostName)
+              ? ad.hostName
+              : ad.name,
           online: ad.online,
           presenceKnown: ad.presenceKnown,
           platform: ad.platform,
+          wakeMac: ad.wakeMac,
           fromAccount: true,
           preferredConnectionMode: ad.preferredConnectionMode,
           preferredLanAddress: ad.preferredLanAddress,
@@ -1309,6 +1375,13 @@ class CoreSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(RemoteSessionState.fromJson)
           .toList(),
+      shellDragNotices: (j['shell_drag_notices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList(),
+      deviceActionResults:
+          (j['device_action_results'] as List<dynamic>? ?? const [])
+              .whereType<Map<String, dynamic>>()
+              .toList(),
     );
   }
 }

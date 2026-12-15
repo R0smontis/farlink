@@ -837,9 +837,8 @@ FileTransferManager::MakeShellDragController() {
     if (TraceShellDrag()) LOG_INFO("Shell drag source hit: x={}, y={}, files={}", point.x, point.y, files.size());
     return files;
   };
-  callbacks.directory_at = [](shell_drag::Point point) {
-    return shell_drag::DirectoryAt(point);
-  };
+  callbacks.directory_at = shell_drag::DirectoryAt;
+  callbacks.user_folder = shell_drag::UserFolderPath;
   callbacks.notice = [this](const shell_drag::Notice& notice) {
     PushShellNotice(notice);
   };

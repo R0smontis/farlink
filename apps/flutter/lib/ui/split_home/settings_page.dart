@@ -619,6 +619,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           appearanceCard,
+          const SizedBox(height: 10),
+          _WinCard(
+            isDark: isDark,
+            children: [
+              _WinSwitchRow(
+                icon: LucideIcons.logOut,
+                title: '断开远控会话时二次确认',
+                subtitle: '退出远控连接前弹出确认提示',
+                value: !state.skipCloseSessionConfirm,
+                onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
+              ),
+            ],
+          ),
           if (savePreviews != null) ...[
             const SizedBox(height: 10),
             previewCard,

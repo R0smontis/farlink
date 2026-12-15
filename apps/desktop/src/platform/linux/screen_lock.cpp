@@ -12,6 +12,54 @@
 #include "rd_log.h"
 
 namespace crossdesk {
+namespace {
+
+bool RequestSystemPower(const char* method, std::string* error) {
+  if (error) error->clear();
+  if (!dbus_threads_init_default()) {
+    if (error) *error = "Cannot initialize D-Bus";
+    return false;
+  }
+  DBusError failure;
+  dbus_error_init(&failure);
+  DBusConnection* bus = dbus_bus_get_private(DBUS_BUS_SYSTEM, &failure);
+  bool accepted = false;
+  if (bus) {
+    dbus_connection_set_exit_on_disconnect(bus, false);
+    DBusMessage* request = dbus_message_new_method_call(
+        "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager", method);
+    if (request) {
+      // Respect logind's session and inhibitor policy without opening a
+      // password dialog on an unattended host.
+      const dbus_bool_t interactive = false;
+      if (dbus_message_append_args(request, DBUS_TYPE_BOOLEAN, &interactive,
+                                   DBUS_TYPE_INVALID)) {
+        DBusMessage* reply = dbus_connection_send_with_reply_and_block(
+            bus, request, 3000, &failure);
+        if (reply) {
+          accepted = dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN;
+          dbus_message_unref(reply);
+        }
+      }
+      dbus_message_unref(request);
+    }
+    dbus_connection_close(bus);
+    dbus_connection_unref(bus);
+  }
+  if (!accepted) {
+    const char* reason = failure.message ? failure.message : "Cannot send logind request";
+    if (error) *error = reason;
+    LOG_WARN("logind {} failed: {}", method, reason);
+  }
+  dbus_error_free(&failure);
+  return accepted;
+}
+
+}  // namespace
+
+bool ShutdownSystem(std::string* error) { return RequestSystemPower("PowerOff", error); }
+bool RebootSystem(std::string* error) { return RequestSystemPower("Reboot", error); }
 
 ScreenLockState QueryScreenLock() {
   dbus_threads_init_default();

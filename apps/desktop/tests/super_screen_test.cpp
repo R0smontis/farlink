@@ -37,6 +37,17 @@ void TestLiveTimingSelection() {
   assert(!RegisterMttVddMode({3024, 1964, 0}, &xml));
 }
 
+void TestProvisioningFailure() {
+  using namespace crossdesk::super_screen_policy;
+  const auto denied = RequiresElevation("super_screen_elevation_required");
+  assert(std::string(ProvisioningFailure("helper_job_timeout", denied)) ==
+         "super_screen_elevation_required");
+  assert(std::string(ProvisioningFailure("usbmmidd_installer_launch_failed:740", false)) ==
+         "super_screen_elevation_required");
+  assert(std::string(ProvisioningFailure("helper_job_timeout", false)) ==
+         "super_screen_virtual_display_failed");
+}
+
 void TestDisconnectOwnership() {
   crossdesk::super_screen_policy::Owner owner;
   assert(owner.Claim("first"));
@@ -106,6 +117,7 @@ void TestDisconnectWire() {
 
 int main() {
   TestLiveTimingSelection();
+  TestProvisioningFailure();
   TestDisconnectOwnership();
   TestDisconnectWire();
   Mode selected;
@@ -125,7 +137,14 @@ int main() {
   assert(crossdesk::super_screen_policy::Transition(state, Event::virtual_ready));
   assert(crossdesk::super_screen_policy::Transition(state, Event::virtual_configured));
   assert(crossdesk::super_screen_policy::Transition(state, Event::capture_ready));
+  assert(!crossdesk::super_screen_policy::Transition(state, Event::virtual_only_frame));
   assert(crossdesk::super_screen_policy::Transition(state, Event::topology_applied));
+  assert(state == State::verifying_virtual_only);
+  assert(!crossdesk::super_screen_policy::Transition(state, Event::capture_ready));
+  auto timed_out = state;
+  assert(crossdesk::super_screen_policy::Transition(timed_out, Event::failure));
+  assert(timed_out == State::restoring);
+  assert(crossdesk::super_screen_policy::Transition(state, Event::virtual_only_frame));
   assert(state == State::active);
   assert(crossdesk::super_screen_policy::Transition(state, Event::failure));
   assert(state == State::restoring);

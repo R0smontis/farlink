@@ -140,24 +140,105 @@ func (s *Store) ListRouters(userID int64) ([]Router, error) {
 	return routers, rows.Err()
 }
 
+// RouterIDs is the lightweight presence lookup for account device sync.
+func (s *Store) RouterIDs(userID int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT id FROM routers WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func lanHostKey(name string) string {
+	name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	name = strings.TrimSuffix(strings.TrimSuffix(name, ".local"), ".lan")
+	return accountHostName(name)
+}
+
+// EnrichWakeMACs uses current account-owned snapshots only. An inferred MAC is
+// never persisted: a DHCP name may move to another machine, or be ambiguous.
+func (s *Store) EnrichWakeMACs(userID int64, devices []AccountDevice) error {
+	wanted := make(map[string]string)
+	for i := range devices {
+		d := &devices[i]
+		if d.WakeMAC == "" {
+			wanted[lanHostKey(d.HostName)] = ""
+			wanted[lanHostKey(d.Alias)] = ""
+		}
+	}
+	delete(wanted, "")
+	if len(wanted) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT h.hostname, h.mac FROM routers r
+		JOIN router_lan_hosts h ON h.router_id = r.id WHERE r.user_id = ? AND h.hostname != ''`, userID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, mac string
+		if err := rows.Scan(&name, &mac); err != nil {
+			return err
+		}
+		key := lanHostKey(name)
+		if previous, ok := wanted[key]; ok {
+			if previous != "" && previous != mac {
+				delete(wanted, key)
+			} else {
+				wanted[key] = mac
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range devices {
+		d := &devices[i]
+		if d.WakeMAC != "" {
+			continue
+		}
+		d.WakeMAC = wanted[lanHostKey(d.HostName)]
+		if d.WakeMAC == "" {
+			d.WakeMAC = wanted[lanHostKey(d.Alias)]
+		}
+		d.WakeMACInferred = d.WakeMAC != ""
+	}
+	return nil
+}
+
+type WakeCandidate struct {
+	Name  string
+	Known bool
+}
+
 // WakeCandidates checks ownership even for explicit requests. The MAC index lookup
 // avoids loading all neighbor snapshots for each wake.
-func (s *Store) WakeCandidates(userID int64, routerID, mac string) (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT r.id, h.mac IS NOT NULL FROM routers r
+func (s *Store) WakeCandidates(userID int64, routerID, mac string) (map[string]WakeCandidate, error) {
+	rows, err := s.db.Query(`SELECT r.id, r.name, h.mac IS NOT NULL FROM routers r
 		LEFT JOIN router_lan_hosts h ON h.router_id=r.id AND h.mac=?
 		WHERE r.user_id=? AND (?='' OR r.id=?)`, mac, userID, routerID, routerID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[string]bool)
+	out := make(map[string]WakeCandidate)
 	for rows.Next() {
 		var id string
-		var known bool
-		if err := rows.Scan(&id, &known); err != nil {
+		var candidate WakeCandidate
+		if err := rows.Scan(&id, &candidate.Name, &candidate.Known); err != nil {
 			return nil, err
 		}
-		out[id] = known
+		out[id] = candidate
 	}
 	return out, rows.Err()
 }

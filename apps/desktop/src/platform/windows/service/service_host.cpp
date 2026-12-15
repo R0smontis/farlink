@@ -19,6 +19,7 @@
 #include <thread>
 
 #include "input_service_security.h"
+#include "../virtual_display/mttvdd_display.h"
 #include "interactive_state.h"
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
@@ -41,6 +42,7 @@ using Json = nlohmann::json;
 
 constexpr char kSecureDesktopKeyboardIpcCommandPrefix[] = "secure-input-key:";
 constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
+constexpr char kProvisionMttVddPrefix[] = "PROVISION_MTTVDD:";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
 constexpr ULONGLONG kSasSecureDesktopGraceMs = 15000;
 constexpr ULONGLONG kUserDesktopInputIdleMs = 5000;
@@ -495,6 +497,63 @@ bool CreateSessionSystemToken(DWORD session_id, HANDLE* token_out,
 
   *token_out = primary_token;
   return true;
+}
+
+DWORD StartSessionSystemProcess(DWORD session_id,
+                                const std::filesystem::path& executable,
+                                std::wstring& command, PROCESS_INFORMATION* process) {
+  pipe_deadline_detail::Handle token(nullptr);
+  DWORD error = 0;
+  if (!CreateSessionSystemToken(session_id, &token.value, &error)) return error;
+  ScopedEnvironmentBlock environment;
+  if (!CreateEnvironmentBlock(&environment.environment, token.value, FALSE))
+    return GetLastError();
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  wchar_t desktop[] = L"winsta0\\default";
+  startup.lpDesktop = desktop;
+  if (!CreateProcessAsUserW(token.value, executable.c_str(), command.data(),
+          nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+          environment.environment, executable.parent_path().c_str(), &startup, process))
+    return GetLastError();
+  CloseHandle(process->hThread);
+  return ERROR_SUCCESS;
+}
+
+// Only the canonical StringFromGUID2 form may be part of a helper command.
+// The app owns the server end of this unique, local-only pipe.
+bool IsMttVddChannel(const std::string& channel) {
+  if (channel.size() != 38 || channel.front() != '{' || channel.back() != '}')
+    return false;
+  for (size_t i = 1; i < 37; ++i) {
+    const bool separator = i == 9 || i == 14 || i == 19 || i == 24;
+    if (separator ? channel[i] != '-' : !std::isxdigit(static_cast<unsigned char>(channel[i])))
+      return false;
+  }
+  return true;
+}
+
+std::string LaunchMttVddHelper(DWORD session_id, DWORD client_pid,
+                               const std::string& channel) {
+  if (!IsMttVddChannel(channel))
+    return BuildErrorJson("invalid_mttvdd_channel", ERROR_INVALID_PARAMETER);
+  if (!session_id || session_id == 0xFFFFFFFF ||
+      session_id != WTSGetActiveConsoleSessionId())
+    return BuildErrorJson("service_session_mismatch", ERROR_ACCESS_DENIED);
+  const std::filesystem::path service(GetCurrentExecutablePathW());
+  if (!IsLocalSystemProcess() || !input_service::ProtectedServicePair(service))
+    return BuildErrorJson("untrusted_mttvdd_installation", ERROR_ACCESS_DENIED);
+  const auto helper = service.parent_path() / input_service::kSessionHelper;
+  std::wstring command = QuoteWindowsArgument(helper.wstring()) + L" " +
+      Utf8ToWide(kMttVddHelperArgument) + L" " + Utf8ToWide(channel) + L" " +
+      std::to_wstring(client_pid);
+  // Run the pinned-package SetupCopyOEMInfW, settings update and SwDeviceCreate
+  // on the helper's connection. PnP must never block input on the service pipe.
+  PROCESS_INFORMATION process{};
+  const DWORD error = StartSessionSystemProcess(session_id, helper, command, &process);
+  if (error) return BuildErrorJson("mttvdd_launch_failed", error);
+  CloseHandle(process.hProcess);
+  return Json{{"ok", true}, {"helper_pid", process.dwProcessId}}.dump();
 }
 
 const char* SessionEventToString(DWORD event_type) {
@@ -1015,6 +1074,10 @@ int CrossDeskServiceHost::InitializeRuntime() {
   started_at_tick_ = GetTickCount64();
   session_state_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (!session_state_event_) return static_cast<int>(GetLastError());
+  if (!console_mode_) {
+    client_process_monitor_event_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    if (!client_process_monitor_event_) return static_cast<int>(GetLastError());
+  }
   last_sas_tick_ = 0;
   active_session_id_ = WTSGetActiveConsoleSessionId();
   // A service started inside an existing RDP login may not receive its earlier
@@ -1111,11 +1174,15 @@ void CrossDeskServiceHost::ShutdownRuntime() {
     client_process_monitor_thread_.join();
   }
   StopUnattendedHost();
-
   if (ipc_thread_.joinable()) {
     ipc_thread_.join();
   }
   if (session_state_thread_.joinable()) session_state_thread_.join();
+  // The authenticated GUI handoff command also signals the monitor event.
+  if (client_process_monitor_event_) {
+    CloseHandle(client_process_monitor_event_);
+    client_process_monitor_event_ = nullptr;
+  }
   StopSecureInputHelper();
   StopSessionHelper();
   if (session_state_event_) {
@@ -1142,17 +1209,14 @@ void CrossDeskServiceHost::RequestStop() {
 
 void CrossDeskServiceHost::ClientProcessMonitorLoop() {
   uint64_t logoff_generation = unattended_logoff_generation_.load();
-
-  while (stop_event_ != nullptr) {
-    DWORD wait_result =
-        WaitForSingleObject(stop_event_, kCrossDeskClientMonitorIntervalMs);
-    if (wait_result == WAIT_OBJECT_0) {
-      return;
-    }
-    if (wait_result != WAIT_TIMEOUT) {
-      continue;
-    }
-
+  // The initial signal covers an already-created sign-in session. WTS wakes
+  // this monitor independently of the capture/helper state thread thereafter.
+  HANDLE events[] = {stop_event_, client_process_monitor_event_};
+  DWORD delay = kCrossDeskClientMonitorIntervalMs;
+  for (;;) {
+    const DWORD wait = WaitForMultipleObjects(2, events, FALSE, delay);
+    if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1) return;
+    delay = kCrossDeskClientMonitorIntervalMs;
     const bool enabled = IsUnattendedEnabled();
     const uint64_t generation = unattended_logoff_generation_.load();
     if (generation != logoff_generation) {
@@ -1167,16 +1231,20 @@ void CrossDeskServiceHost::ClientProcessMonitorLoop() {
       StopUnattendedHost();
     }
     const DWORD console_session = WTSGetActiveConsoleSessionId();
-    const auto action =
-        UnattendedAction((enabled || SharedHostIdentity::GuiPresent()) &&
-                             SharedHostIdentity::Configured(), console_session,
-                         unattended_process_ != nullptr, unattended_session_);
-    if (action == UnattendedProcessAction::stop) StopUnattendedHost();
-    if (action == UnattendedProcessAction::start) {
-      if (!LaunchUnattendedHost(console_session)) {
-        // Boot can precede creation of WinSta0 or network availability.
-        WaitForSingleObject(stop_event_, 4000);
-      }
+    const bool configured = SharedHostIdentity::Configured();
+    bool gui_claims_signaling = false;
+    const bool gui_present = configured && SharedHostIdentity::GuiPresent(&gui_claims_signaling);
+    const auto action = UnattendedAction(configured &&
+        ShouldRunMachineHost(enabled, gui_present, gui_claims_signaling),
+        console_session, unattended_process_ != nullptr, unattended_session_);
+    if (action == UnattendedProcessAction::stop) {
+      StopUnattendedHost();
+      // A replacement console may have arrived while the old host drained.
+      delay = 0;
+    } else if (action == UnattendedProcessAction::start &&
+               !LaunchUnattendedHost(console_session)) {
+      // Boot can precede creation of WinSta0. Session events interrupt backoff.
+      delay = 4000;
     }
     // The SCM owns relay lifetime. An idle relay must survive boot and GUI
     // exits. Only an explicit unattended preference arms the separate host.
@@ -1188,9 +1256,17 @@ bool CrossDeskServiceHost::LaunchUnattendedHost(DWORD session_id) {
     LOG_ERROR("Unattended host requires SYSTEM and a private machine profile");
     return false;
   }
-  const auto executable =
-      std::filesystem::path(GetCurrentExecutablePathW()).parent_path() /
-      L"Farlink.exe";
+  const auto directory = std::filesystem::path(GetCurrentExecutablePathW()).parent_path();
+  auto executable = directory / L"farlink_app.exe";
+  if (GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES &&
+      GetLastError() == ERROR_FILE_NOT_FOUND)
+    executable = directory / L"Farlink.exe";
+  if (!platform::SameWindowsPath(directory, platform::InstalledFarlinkDirectory()) ||
+      !input_service::detail::ProtectedObject(directory, true) ||
+      !input_service::detail::ProtectedObject(executable, false)) {
+    LOG_ERROR("Unattended host requires a protected installed executable");
+    return false;
+  }
   GUID nonce{};
   wchar_t guid[40]{};
   if (FAILED(CoCreateGuid(&nonce)) || !StringFromGUID2(nonce, guid, 40))
@@ -1210,32 +1286,13 @@ bool CrossDeskServiceHost::LaunchUnattendedHost(DWORD session_id) {
     if (event) CloseHandle(event);
     return false;
   }
-  HANDLE token = nullptr;
-  DWORD error = 0;
-  ScopedEnvironmentBlock environment;
   PROCESS_INFORMATION process{};
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  wchar_t desktop[] = L"winsta0\\default";
-  startup.lpDesktop = desktop;
   std::wstring command = QuoteWindowsArgument(executable.wstring()) +
                          L" --unattended-host " +
                          QuoteWindowsArgument(event_name) + L" " +
                          QuoteWindowsArgument(lifetime_mutex_name_);
-  bool created = false;
-  if (CreateSessionSystemToken(session_id, &token, &error)) {
-    if (CreateEnvironmentBlock(&environment.environment, token, FALSE)) {
-      created = CreateProcessAsUserW(
-                    token, executable.c_str(), command.data(), nullptr, nullptr,
-                    FALSE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-                    environment.environment, executable.parent_path().c_str(),
-                    &startup, &process) != FALSE;
-    }
-    error = created ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(token);
-  }
-  if (process.hThread) CloseHandle(process.hThread);
-  if (!created) {
+  const DWORD error = StartSessionSystemProcess(session_id, executable, command, &process);
+  if (error) {
     CloseHandle(event);
     LOG_WARN("Unattended host launch failed: session={}, error={}", session_id,
              error);
@@ -2213,6 +2270,7 @@ void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
   LOG_INFO("Session event: type={}, session_id={}, active_session_id={}",
            SessionEventToString(event_type), session_id, WTSGetActiveConsoleSessionId());
   WakeSessionState();
+  if (client_process_monitor_event_) SetEvent(client_process_monitor_event_);
 }
 
 std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
@@ -2224,9 +2282,19 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
   if (command != "ping" && command != "status" && command != kRdpHandoffCommand) {
     static const auto directory = std::filesystem::path(GetCurrentExecutablePathW()).parent_path();
     ULONG pid = 0;
+    const bool provision = command.rfind(kProvisionMttVddPrefix, 0) == 0;
     if (!GetNamedPipeClientProcessId(client_pipe, &pid) ||
-        !input_service::IsSiblingClient(pid, directory, true))
+        !input_service::IsSiblingClient(pid, directory, !provision))
       return BuildErrorJson("service_client_denied", ERROR_ACCESS_DENIED);
+    if (provision) {
+      if (console_mode_) return BuildErrorJson("service_required", ERROR_ACCESS_DENIED);
+      return LaunchMttVddHelper(client_session_id, pid,
+                               command.substr(sizeof(kProvisionMttVddPrefix) - 1));
+    }
+    if (command == "gui-signaling-changed" && client_process_monitor_event_) {
+      SetEvent(client_process_monitor_event_);
+      return "{\"ok\":true}";
+    }
     if (command == "ping-input") return "{\"ok\":true,\"reply\":\"pong\"}";
   }
   // Password text is case/whitespace sensitive. Parse before normalizing the
@@ -2801,11 +2869,14 @@ bool SetCrossDeskServiceAutoStart(bool enabled) {
   const DWORD open_error = service ? ERROR_SUCCESS : GetLastError();
   CloseServiceHandle(manager);
   if (!service) return !enabled && open_error == ERROR_SERVICE_DOES_NOT_EXIST;
-  const bool changed =
-      ChangeServiceConfigW(service, SERVICE_NO_CHANGE,
-                           enabled ? SERVICE_AUTO_START : SERVICE_DEMAND_START,
-                           SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr) != FALSE;
+  bool changed = ChangeServiceConfigW(service, SERVICE_NO_CHANGE,
+      enabled ? SERVICE_AUTO_START : SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
+  if (enabled && changed) {
+    SERVICE_DELAYED_AUTO_START_INFO delay{FALSE};
+    changed = ChangeServiceConfig2W(service, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                                   &delay) != FALSE;
+  }
   CloseServiceHandle(service);
   return changed;
 }
@@ -3003,6 +3074,70 @@ std::string QueryCrossDeskService(const std::string& command,
   const DWORD pid = input_service::RunningServicePid();
   if (!pid) return BuildErrorJson("pipe_unavailable", ERROR_FILE_NOT_FOUND);
   return QueryNamedPipeMessage(kCrossDeskServicePipeName, command, timeout_ms, pid);
+}
+
+bool IsCrossDeskServiceAvailable() {
+  // Select the service route even during SCM startup. A busy pipe or an
+  // authorization failure must never trigger a second, interactive launch.
+  const auto root = platform::InstalledFarlinkDirectory();
+  if (!platform::SameWindowsPath(
+          std::filesystem::path(GetCurrentExecutablePathW()).parent_path(), root)) return false;
+  return QueryCrossDeskServiceRegistration((root / input_service::kServiceExecutable).wstring()) ==
+         ServiceRegistrationState::current;
+}
+
+namespace {
+struct MttVddLaunch {
+  std::string channel;
+  DWORD pid = 0;
+};
+thread_local MttVddLaunch mttvdd_launch;
+}  // namespace
+
+bool ProvisionMttVddViaService(const std::string& driver_dir,
+                               const std::string& settings_xml,
+                               int width, int height, int refresh_hz,
+                               std::string* error) {
+  mttvdd_launch = {};
+  if (error) error->clear();
+  const auto package = platform::InstalledFarlinkDirectory() / L"usbmmidd_v2" / L"mttvdd";
+  if (driver_dir.find('\0') != std::string::npos ||
+      !platform::SameWindowsPath(Utf8ToWide(driver_dir), package) ||
+      !IsMttVddChannel(settings_xml) || width < 2 || width > 16384 ||
+      height < 2 || height > 16384 || refresh_hz < 1 || refresh_hz > 1000) {
+    if (error) *error = "invalid_mttvdd_request";
+    return false;
+  }
+  DWORD pid = input_service::RunningServicePid();
+  if (!pid) {
+    const auto service = platform::InstalledFarlinkDirectory() / input_service::kServiceExecutable;
+    if (!input_service::ProtectedServicePair(service) ||
+        QueryCrossDeskServiceRegistration(service.wstring()) != ServiceRegistrationState::current ||
+        !StartCrossDeskService()) {
+      if (error) *error = "mttvdd_service_start_failed";
+      return false;
+    }
+    const auto deadline = GetTickCount64() + 5000;
+    while (!(pid = input_service::RunningServicePid()) && GetTickCount64() < deadline)
+      Sleep(50);
+    if (!pid) {
+      if (error) *error = "mttvdd_service_start_timeout";
+      return false;
+    }
+  }
+  const auto reply = Json::parse(QueryNamedPipeMessage(kCrossDeskServicePipeName,
+      kProvisionMttVddPrefix + settings_xml, 10000, pid), nullptr, false);
+  if (!reply.is_object() || !reply.value("ok", false) || !reply.value("helper_pid", 0u)) {
+    if (error) *error = reply.is_object() ? reply.value("error", "mttvdd_launch_failed")
+                                         : "invalid_service_response";
+    return false;
+  }
+  mttvdd_launch = {settings_xml, reply.at("helper_pid").get<DWORD>()};
+  return true;
+}
+
+DWORD ProvisionedMttVddHelperPid(const std::string& channel) {
+  return channel == mttvdd_launch.channel ? mttvdd_launch.pid : 0;
 }
 
 namespace {

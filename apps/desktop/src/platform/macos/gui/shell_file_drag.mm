@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "gui/features/file_transfer/shell_drag_folders.h"
 #include "rd_log.h"
 #include "platform/macos/input/mac_injected_event.h"
 
@@ -343,18 +344,6 @@ PathInfo InspectPath(const std::string& path) {
 
 bool IsDirectory(const PathInfo& info) { return info.exists && info.directory && !info.package; }
 
-bool DesktopDirectory(std::string* path) {
-  NSArray<NSString*>* paths =
-      NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES);
-  if (paths.count == 0) return false;
-  NSString* directory = paths.firstObject;
-  if (!directory.isAbsolutePath) return false;
-  const char* utf8 = directory.UTF8String;
-  if (!utf8) return false;
-  *path = utf8;
-  return IsDirectory(InspectPath(*path));
-}
-
 bool IsContentAccessibilityRole(const std::string& role) {
   return role == "AXScrollArea" || role == "AXOutline" || role == "AXList" ||
          role == "AXTable" || role == "AXBrowser" || role == "AXGroup" ||
@@ -473,8 +462,8 @@ ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_pr
   // to treat the pointer as being on the Desktop folder, but only after the
   // Finder/topmost checks above.
   if (hit.desktop && hit.window_document.empty()) {
-    std::string desktop;
-    if (DesktopDirectory(&desktop)) hit.window_document = std::move(desktop);
+    hit.window_document = crossdesk::shell_drag::UserFolderPath(
+        crossdesk::shell_drag::UserFolder::Desktop);
   }
   if (resolve_directory && hit.window_document.empty() && !hit.blocked && hit.content_reached &&
       !hit.item_path_present && hit.filename.empty()) {
@@ -847,42 +836,26 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
   __strong CrossDeskShellDropTarget* keep_alive = self;
   (void)keep_alive;
-  // A new drag must never inherit the previous gesture's ownership. If this
-  // one is rejected, the delegate forwards every callback to winit's backend.
+  // Ownership follows the pasteboard for the whole gesture. Entry through
+  // window chrome or a letterbox must still get updates inside the video.
   _inbound_handling = NO;
   _inbound_paths.clear();
   _inbound_secondary = NO;
-  if (_invalidated || !_callbacks.accepts) return NSDragOperationNone;
-  NSView* view = _view;
-  if (!view || !view.window) return NSDragOperationNone;
-  float x = 0;
-  float y = 0;
-  if (!LogicalPointForWindowLocation(view, sender.draggingLocation, &x, &y)) {
-    return NSDragOperationNone;
-  }
-  std::vector<std::string> paths = FilePathsFromPasteboard(sender.draggingPasteboard);
-  if (paths.empty()) return NSDragOperationNone;
-
-  bool accepted = false;
-  try {
-    accepted = _callbacks.accepts(x, y);
-  } catch (...) {
-    accepted = false;
-  }
-  if (!accepted) return NSDragOperationNone;
+  if (_invalidated || !_callbacks.accepts || !_view.window) return NSDragOperationNone;
+  _inbound_paths = FilePathsFromPasteboard(sender.draggingPasteboard);
+  if (_inbound_paths.empty()) return NSDragOperationNone;
 
   // Finder uses the right button for a genuine secondary drag. Cache the
   // gesture at entry: performDragOperation may run after the button is up.
   // A drag that starts with the left button may acquire the secondary button
   // while already inside; draggingUpdated also refreshes this flag.
-  _inbound_paths = std::move(paths);
   _inbound_secondary = CurrentDragHasSecondaryButton();
   _inbound_handling = YES;
   // A real Finder drag wins over the best-effort right-button gesture tracker.
   _passive_right_active = NO;
   _passive_lookup_done = NO;
   _passive_paths.clear();
-  return NSDragOperationCopy;
+  return [self draggingUpdated:sender];
 }
 
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
@@ -912,8 +885,7 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
 }
 
 - (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
-  (void)sender;
-  return !_invalidated && _inbound_handling;
+  return [self draggingUpdated:sender] == NSDragOperationCopy;
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
@@ -959,12 +931,11 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
     // Shell drags always advertise copy. The viewer may implement a verified
     // move after the transfer acknowledgement, but Finder must not be told to
     // remove the source item before that acknowledgement.
-    dropped(std::move(drop_paths), x, y, operation);
+    return dropped(std::move(drop_paths), x, y, operation) ? YES : NO;
   } catch (...) {
     LOG_WARN("Shell drop callback failed");
     return NO;
   }
-  return YES;
 }
 
 - (void)draggingExited:(id<NSDraggingInfo>)sender {
@@ -1148,7 +1119,8 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
   }
   auto dropped = _callbacks.dropped;
   try {
-    dropped(std::move(paths), x, y, operation);
+    if (!dropped(std::move(paths), x, y, operation))
+      LOG_WARN("Shell secondary drag was rejected");
   } catch (...) {
     LOG_WARN("Shell secondary drag callback failed");
   }
@@ -1611,6 +1583,15 @@ std::vector<std::string> FilesAt(crossdesk::shell_drag::Point point) {
 std::string DirectoryAt(crossdesk::shell_drag::Point point) {
   @autoreleasepool {
     return DirectoryAtPoint(point, false);
+  }
+}
+
+std::string UserFolderPath(UserFolder folder) {
+  @autoreleasepool {
+    const auto type = folder == UserFolder::Desktop ? NSDesktopDirectory : NSDownloadsDirectory;
+    NSString* path = NSSearchPathForDirectoriesInDomains(type, NSUserDomainMask, YES).firstObject;
+    const char* utf8 = path.isAbsolutePath ? path.UTF8String : nullptr;
+    return utf8 ? utf8 : "";
   }
 }
 

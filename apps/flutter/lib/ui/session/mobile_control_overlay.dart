@@ -1140,11 +1140,78 @@ class _MobileRemoteControlOverlayState
                     ctrl.emitToast('已发送 Ctrl+Alt+Del');
                   },
                 ),
+                if (!session.watchOnly && !session.viewOnlyLocked) ...[
+                  const SizedBox(height: 8),
+                  _DrawerNavRow(
+                    icon: LucideIcons.rotateCw,
+                    title: '重启被控端',
+                    trailing: '',
+                    onTap: () => unawaited(
+                      _confirmMobilePowerAction(
+                        ctrl,
+                        session,
+                        op: 'reboot_remote_bound',
+                        title: '重启被控端？',
+                        description: '远端设备将立即重启，未保存的数据可能会丢失。',
+                        confirmLabel: '重启',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _DrawerNavRow(
+                    icon: LucideIcons.power,
+                    title: '关闭被控端',
+                    trailing: '',
+                    onTap: () => unawaited(
+                      _confirmMobilePowerAction(
+                        ctrl,
+                        session,
+                        op: 'shutdown_remote_bound',
+                        title: '关闭被控端？',
+                        description: '远端设备将立即关机，未保存的数据可能会丢失。',
+                        confirmLabel: '关机',
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
         ),
       ],
+    );
+  }
+
+  Future<void> _confirmMobilePowerAction(
+    FarlinkController ctrl,
+    RemoteSessionState session, {
+    required String op,
+    required String title,
+    required String description,
+    required String confirmLabel,
+  }) async {
+    final confirmed = await showShadDialog<bool>(
+      context: context,
+      builder: (dialog) => ShadDialog.alert(
+        title: Text(title),
+        description: Text(description),
+        actions: [
+          ShadButton.outline(
+            onPressed: () => Navigator.of(dialog).pop(false),
+            child: const Text('取消'),
+          ),
+          ShadButton.destructive(
+            onPressed: () => Navigator.of(dialog).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ctrl.sendPowerAction(
+      remoteId: session.remoteId,
+      op: op,
+      displayBinding: session.displays.binding,
     );
   }
 

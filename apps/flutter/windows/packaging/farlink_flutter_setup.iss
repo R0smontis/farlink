@@ -94,8 +94,20 @@ VersionInfoOriginalFileName={#OutputBaseFilename}.exe
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
+[CustomMessages]
+en.StartupGroup=Windows startup
+zhcn.StartupGroup=Windows 启动
+en.TrayLogin=Start Farlink in the notification area when I sign in
+zhcn.TrayLogin=在我登录 Windows 时启动 Farlink 并最小化到系统托盘
+en.UnattendedBoot=Allow authenticated remote access before Windows sign-in on this PC
+zhcn.UnattendedBoot=允许通过身份验证的远程设备在登录 Windows 前访问此电脑
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "traylogin"; Description: "{cm:TrayLogin}"; GroupDescription: "{cm:StartupGroup}"; Flags: checkedonce
+Name: "unattendedboot"; Description: "{cm:UnattendedBoot}"; GroupDescription: "{cm:StartupGroup}"; Check: IsAdminInstallMode; Flags: unchecked
+
+#define FarlinkFlutterSetup 1
 
 #include "..\..\..\desktop\scripts\windows\input_service.iss"
 
@@ -107,7 +119,10 @@ Name: "{group}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir
 Name: "{autodesktop}\{#FarlinkAppName}"; Filename: "{app}\farlink_app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\farlink_app.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\farlink_app.exe"; Description: "{cm:LaunchProgram,{#StringChange(FarlinkAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; An explicitly selected machine host needs the elevated GUI once to publish
+; its protected identity. Ordinary GUI launches retain the original user token.
+Filename: "{app}\farlink_app.exe"; Description: "{cm:LaunchProgram,{#StringChange(FarlinkAppName, '&', '&&')}}"; Flags: runascurrentuser nowait postinstall skipifsilent; Check: EnableUnattendedBoot
+Filename: "{app}\farlink_app.exe"; Description: "{cm:LaunchProgram,{#StringChange(FarlinkAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent; Check: not EnableUnattendedBoot
 
 [Code]
 procedure StopRunningFarlink();

@@ -121,7 +121,7 @@ Future<void> _mount(
       child: const FarlinkApp(),
     ),
   );
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
 }
 
 Finder _namedIcon(String label) => find.byWidgetPredicate(
@@ -143,7 +143,7 @@ void main() {
       await _mount(tester, session, const Size(440, 276));
       expect(tester.takeException(), isNull);
       await tester.tap(find.byIcon(LucideIcons.maximize2));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(session.smallWindow, isFalse);
       expect(session.requests, [false]);
       expect(session.nativeRestoreStarted.isCompleted, isTrue);
@@ -160,7 +160,7 @@ void main() {
       await tester.tap(_namedIcon('显示屏 1'));
       await tester.tap(_namedIcon('观看模式'));
       await tester.tap(_namedIcon('网络状态：直连'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(session.displayRequests.single, {
         'op': 'select_display_source', 'display_binding': 1, 'display_revision': 1,
         'display_id': 3, 'display_key': 'native-second',
@@ -168,17 +168,17 @@ void main() {
       expect(session.watchRequests, [true]);
       expect(find.text('网络延时'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       await tester.tap(compactMenu);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('窗口'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('窗口'), findsNothing);
 
       tester.view.physicalSize = const Size(920, 680);
       session.restore.complete();
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       final normalMenu = find.text('控制中心').hitTestable();
       expect(normalMenu, findsOneWidget);
       expect(tester.element(_button(normalMenu)), same(menuElement));

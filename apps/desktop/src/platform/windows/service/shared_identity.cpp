@@ -9,6 +9,8 @@
 #include <set>
 
 #include "common/credential_cache.h"
+#include "input_service_security.h"
+#include "named_pipe_deadline.h"
 #include "private_file.h"
 #include "unattended_config.h"
 
@@ -70,11 +72,39 @@ void WriteMachine(const wchar_t* name, const std::string& contents) {
   Require(unattended_detail::WritePrivateMachineFile(root, root / name, contents),
           "Cannot persist machine identity");
 }
-HANDLE Lock(const wchar_t* name) {
+HANDLE Lock(const wchar_t* name, DWORD* error = nullptr) {
   const auto root = UnattendedDataPath();
-  return unattended_detail::OpenPrivateMachineFile(root,
-      root / name, GENERIC_READ | GENERIC_WRITE, 0, OPEN_ALWAYS);
+  const auto path = root / name;
+  const auto lease = unattended_detail::OpenPrivateMachineFile(
+      root, path, GENERIC_READ | GENERIC_WRITE, 0, OPEN_ALWAYS);
+  if (error) *error = lease == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  return lease;
 }
+
+void NotifyGuiHandoff() {
+  const auto pid = input_service::RunningServicePid();
+  if (!pid) return;
+  // The authenticated request only wakes the monitor. The protected owner
+  // file remains authoritative, including when the service is starting up.
+  std::vector<uint8_t> reply;
+  std::string error;
+  DWORD code = 0;
+  QueryNamedPipeWithDeadline(kCrossDeskServicePipeName, "gui-signaling-changed",
+                             250, &reply, &error, &code, pid);
+}
+
+HANDLE ClaimGuiSignalingLease() {
+  // The service allows its host five seconds to drain the active connection
+  // and publish final changes. Never import an older snapshot during shutdown.
+  const auto deadline = GetTickCount64() + 8000;
+  for (;;) {
+    DWORD error = ERROR_SUCCESS;
+    HANDLE lease = Lock(L"identity-owner.lock", &error);
+    if (error != ERROR_SHARING_VIOLATION || GetTickCount64() >= deadline) return lease;
+    Sleep(50);
+  }
+}
+
 std::string Hex(const std::string& bytes) {
   constexpr char digits[] = "0123456789abcdef";
   std::string result;
@@ -227,8 +257,11 @@ SharedHostIdentity::SharedHostIdentity(std::filesystem::path cache,
     : cache_(std::move(cache)), trusted_(std::move(trusted)), lease_(lease), gui_(gui) {}
 
 SharedHostIdentity::~SharedHostIdentity() {
-  if (gui_) RemoveGuiOwner();
   if (lease_ != INVALID_HANDLE_VALUE) CloseHandle(lease_);
+  if (gui_) {
+    RemoveGuiOwner();
+    if (lease_ != INVALID_HANDLE_VALUE) NotifyGuiHandoff();
+  }
 }
 
 bool SharedHostIdentity::Configured() {
@@ -237,24 +270,30 @@ bool SharedHostIdentity::Configured() {
   return attributes != INVALID_FILE_ATTRIBUTES;
 }
 
-bool SharedHostIdentity::GuiPresent() {
+bool SharedHostIdentity::GuiPresent(bool* claims_signaling) {
+  if (claims_signaling) *claims_signaling = false;
   try {
-    if (!PrepareUnattendedDirectory(false)) return false;
-    const auto owner = Document(UnattendedDataPath() / kGuiOwner);
+    const auto marker = UnattendedDataPath() / kGuiOwner;
+    if (GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        !PrepareUnattendedDirectory(false)) return false;
+    const auto owner = Document(marker);
     Handle process{OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                                 FALSE, owner.at("pid").get<DWORD>())};
     if (!process.value || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT ||
         !Created(process.value) || Created(process.value) != owner.at("created")) return false;
     DWORD session = 0;
-    return ProcessIdToSessionId(owner.at("pid").get<DWORD>(), &session) && session != 0 &&
-        session == owner.at("session").get<DWORD>() &&
-        std::filesystem::path(ProcessPath(process.value)).u8string() == owner.at("executable");
+    if (!ProcessIdToSessionId(owner.at("pid").get<DWORD>(), &session) || !session ||
+        session != owner.at("session").get<DWORD>() ||
+        std::filesystem::path(ProcessPath(process.value)).u8string() != owner.at("executable"))
+      return false;
+    if (claims_signaling) *claims_signaling = owner.value("claims_signaling", false);
+    return true;
   } catch (...) { return false; }
 }
 
 std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AttachGui(
     const std::filesystem::path& cache, const std::filesystem::path& trusted,
-    bool import_existing, std::string& error) {
+    bool import_existing, std::string& error, bool claim_signaling) {
   error.clear();
   bool reserved = false;
   try {
@@ -267,12 +306,16 @@ std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AttachGui(
     Require(ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0,
             "A GUI identity requires an interactive session");
     WriteMachine(kGuiOwner, Json{{"pid", GetCurrentProcessId()}, {"created", Created(GetCurrentProcess())},
-        {"session", session}, {"executable", std::filesystem::path(ProcessPath(GetCurrentProcess())).u8string()}}.dump());
+        {"session", session}, {"claims_signaling", claim_signaling},
+        {"executable", std::filesystem::path(ProcessPath(GetCurrentProcess())).u8string()}}.dump());
     reserved = true;
-    // The GUI imports a profile, but never acquires the host's network lease.
-    // Keeping the lease in SYSTEM is what preserves RTC across console login.
     auto result = std::unique_ptr<SharedHostIdentity>(
         new SharedHostIdentity(cache, trusted, INVALID_HANDLE_VALUE, true));
+    if (claim_signaling) {
+      NotifyGuiHandoff();
+      result->lease_ = ClaimGuiSignalingLease();
+      Require(result->lease_ != INVALID_HANDLE_VALUE, "Cannot take over the unattended host identity");
+    }
     if (import_existing) result->Import();
     else result->host_config_ = Snapshot().at("host_config").get<std::string>();
     return result;
@@ -330,7 +373,9 @@ bool SharedHostIdentity::Publish(const std::string& host_config, std::string& er
   std::lock_guard<std::mutex> lock(mutex_);
   error.clear();
   try {
-    Require(!gui_ && lease_ != INVALID_HANDLE_VALUE, "Machine identity lease is unavailable");
+    Require(lease_ != INVALID_HANDLE_VALUE, "Machine identity lease is unavailable");
+    if (gui_) Require(SameOwner(Document(UnattendedDataPath() / kGuiOwner)),
+                      "The GUI no longer owns this machine identity");
     const auto path = cache_ / credential_cache::kCacheName;
     auto cache = ValidateCache(Read(std::filesystem::exists(path) ? path : cache_ / "secure_cache_v3.enc"));
     std::memset(cache.key, 0, sizeof(cache.key));

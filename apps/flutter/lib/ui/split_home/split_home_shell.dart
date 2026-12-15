@@ -17,6 +17,7 @@ import '../dialogs/connect_error_dialog.dart';
 import '../dialogs/device_preferences_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
+import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
 import 'device_home_page.dart';
 import 'favorites_page.dart';
@@ -118,14 +119,21 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           );
       return;
     }
-    final res =
-        await showShadDialog<({String password, bool remember, bool viewOnly})>(
-          context: context,
-          builder: (_) => ConnectPasswordDialog(
+    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
+    final res = isMobile
+        ? await _pushMobilePasswordPage(
             targetLabel: remoteId,
             initialViewOnly: viewOnly,
-          ),
-        );
+          )
+        : await showShadDialog<
+            ({String password, bool remember, bool viewOnly})
+          >(
+            context: context,
+            builder: (_) => ConnectPasswordDialog(
+              targetLabel: remoteId,
+              initialViewOnly: viewOnly,
+            ),
+          );
     if (res == null || !mounted) return;
     await ref
         .read(farlinkControllerProvider.notifier)
@@ -192,18 +200,23 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         );
         return;
       }
-      final res =
-          await showShadDialog<
-            ({String password, bool remember, bool viewOnly})
-          >(
-            context: context,
-            builder: (_) => ConnectPasswordDialog(
-              targetLabel: device.displayName.isNotEmpty
-                  ? device.displayName
-                  : (device.endpoint.isNotEmpty ? device.endpoint : lanAddr),
+      final label = device.displayName.isNotEmpty
+          ? device.displayName
+          : (device.endpoint.isNotEmpty ? device.endpoint : lanAddr);
+      final res = appState.mobileViewer
+          ? await _pushMobilePasswordPage(
+              targetLabel: label,
               initialViewOnly: viewOnly,
-            ),
-          );
+            )
+          : await showShadDialog<
+              ({String password, bool remember, bool viewOnly})
+            >(
+              context: context,
+              builder: (_) => ConnectPasswordDialog(
+                targetLabel: label,
+                initialViewOnly: viewOnly,
+              ),
+            );
       if (res == null || !mounted) return;
       await ctrl.connectLan(
         address: lanAddr,
@@ -228,17 +241,189 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     await _openQuickConnect(device.id, viewOnly: viewOnly);
   }
 
-  Future<void> _openLanConnect() async {
+  Future<({String password, bool remember, bool viewOnly})?>
+  _pushMobilePasswordPage({
+    required String targetLabel,
+    required bool initialViewOnly,
+  }) async {
+    final pwdCtrl = TextEditingController();
+    var remember = true;
+    var viewOnly = initialViewOnly;
     final res =
-        await showShadDialog<
-          ({
-            String address,
-            int port,
-            String password,
-            bool remember,
-            bool viewOnly,
-          })
-        >(context: context, builder: (_) => const LanConnectDialog());
+        await pushMobileSecondaryPage<
+          ({String password, bool remember, bool viewOnly})
+        >(
+          context,
+          title: '连接设备',
+          bodyBuilder: (pageCtx) => StatefulBuilder(
+            builder: (ctx, setPageState) {
+              final tokens = FarlinkTokens.of(ctx);
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '目标设备：$targetLabel',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: tokens.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  ShadInput(
+                    controller: pwdCtrl,
+                    obscureText: true,
+                    autofocus: true,
+                    placeholder: const Text('输入访问密码（免密设备可留空）'),
+                  ),
+                  const SizedBox(height: 14),
+                  ShadCheckbox(
+                    value: remember,
+                    onChanged: (v) => setPageState(() => remember = v),
+                    label: const Text('记住访问密码'),
+                  ),
+                  const SizedBox(height: 8),
+                  ShadCheckbox(
+                    value: viewOnly,
+                    onChanged: (v) => setPageState(() => viewOnly = v),
+                    label: const Text('仅观看模式（不发送控制输入）'),
+                  ),
+                ],
+              );
+            },
+          ),
+          footerBuilder: (pageCtx) => Row(
+            children: [
+              Expanded(
+                child: ShadButton.outline(
+                  onPressed: () => Navigator.of(pageCtx).pop(),
+                  child: const Text('取消'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ShadButton(
+                  onPressed: () => Navigator.of(pageCtx).pop((
+                    password: pwdCtrl.text,
+                    remember: remember,
+                    viewOnly: viewOnly,
+                  )),
+                  child: const Text('立即连接'),
+                ),
+              ),
+            ],
+          ),
+        );
+    pwdCtrl.dispose();
+    return res;
+  }
+
+  Future<void> _openLanConnect() async {
+    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
+    ({
+      String address,
+      int port,
+      String password,
+      bool remember,
+      bool viewOnly,
+    })? res;
+    if (isMobile) {
+      final addrCtrl = TextEditingController();
+      final portCtrl = TextEditingController(text: '52888');
+      final pwdCtrl = TextEditingController();
+      var remember = true;
+      var viewOnly = false;
+      res =
+          await pushMobileSecondaryPage<
+            ({
+              String address,
+              int port,
+              String password,
+              bool remember,
+              bool viewOnly,
+            })
+          >(
+            context,
+            title: '局域网 IP 直连',
+            bodyBuilder: (pageCtx) => StatefulBuilder(
+              builder: (ctx, setPageState) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ShadInput(
+                    controller: addrCtrl,
+                    autofocus: true,
+                    placeholder: const Text('远端 IP 或主机名（如 192.168.1.64）'),
+                  ),
+                  const SizedBox(height: 10),
+                  ShadInput(
+                    controller: portCtrl,
+                    placeholder: const Text('直连端口（默认 52888）'),
+                  ),
+                  const SizedBox(height: 10),
+                  ShadInput(
+                    controller: pwdCtrl,
+                    obscureText: true,
+                    placeholder: const Text('访问密码（同账号免密可留空）'),
+                  ),
+                  const SizedBox(height: 14),
+                  ShadCheckbox(
+                    value: remember,
+                    onChanged: (v) => setPageState(() => remember = v),
+                    label: const Text('记住密码'),
+                  ),
+                  const SizedBox(height: 8),
+                  ShadCheckbox(
+                    value: viewOnly,
+                    onChanged: (v) => setPageState(() => viewOnly = v),
+                    label: const Text('仅观看模式'),
+                  ),
+                ],
+              ),
+            ),
+            footerBuilder: (pageCtx) => Row(
+              children: [
+                Expanded(
+                  child: ShadButton.outline(
+                    onPressed: () => Navigator.of(pageCtx).pop(),
+                    child: const Text('取消'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ShadButton(
+                    onPressed: () {
+                      final addr = addrCtrl.text.trim();
+                      if (addr.isEmpty) return;
+                      final port = int.tryParse(portCtrl.text.trim()) ?? 52888;
+                      Navigator.of(pageCtx).pop((
+                        address: addr,
+                        port: port,
+                        password: pwdCtrl.text,
+                        remember: remember,
+                        viewOnly: viewOnly,
+                      ));
+                    },
+                    child: const Text('开始直连'),
+                  ),
+                ),
+              ],
+            ),
+          );
+      addrCtrl.dispose();
+      portCtrl.dispose();
+      pwdCtrl.dispose();
+    } else {
+      res =
+          await showShadDialog<
+            ({
+              String address,
+              int port,
+              String password,
+              bool remember,
+              bool viewOnly,
+            })
+          >(context: context, builder: (_) => const LanConnectDialog());
+    }
     if (res == null || !mounted) return;
     await ref
         .read(farlinkControllerProvider.notifier)
@@ -252,10 +437,48 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _renameDevice(DeviceEntry device) async {
-    final next = await showShadDialog<String>(
-      context: context,
-      builder: (_) => RenameDeviceDialog(initialName: device.displayName),
-    );
+    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
+    String? next;
+    if (isMobile) {
+      final nameCtrl = TextEditingController(text: device.displayName);
+      next = await pushMobileSecondaryPage<String>(
+        context,
+        title: '修改设备名称',
+        bodyBuilder: (pageCtx) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ShadInput(
+              controller: nameCtrl,
+              autofocus: true,
+              placeholder: const Text('输入新的设备名称（将按账号同步）'),
+            ),
+          ],
+        ),
+        footerBuilder: (pageCtx) => Row(
+          children: [
+            Expanded(
+              child: ShadButton.outline(
+                onPressed: () => Navigator.of(pageCtx).pop(),
+                child: const Text('取消'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ShadButton(
+                onPressed: () => Navigator.of(pageCtx).pop(nameCtrl.text.trim()),
+                child: const Text('保存并同步'),
+              ),
+            ),
+          ],
+        ),
+      );
+      nameCtrl.dispose();
+    } else {
+      next = await showShadDialog<String>(
+        context: context,
+        builder: (_) => RenameDeviceDialog(initialName: device.displayName),
+      );
+    }
     if (next == null || !mounted) return;
     ref.read(farlinkControllerProvider.notifier).renameDevice(device.id, next);
   }
@@ -288,16 +511,115 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   void _openMoreTools(DeviceEntry device) {
+    final state = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final canWake = ctrl.canWakeDevice(device);
+    if (state.mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '更多工具',
+          bodyBuilder: (pageCtx) {
+            final tokens = FarlinkTokens.of(pageCtx);
+            final isDark = ShadTheme.of(pageCtx).brightness == Brightness.dark;
+            final cardBg = isDark ? tokens.cardBg : const Color(0xFFFFFFFF);
+            Widget item({
+              required IconData icon,
+              required String label,
+              required VoidCallback onTap,
+              bool enabled = true,
+            }) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: GestureDetector(
+                  onTap: enabled
+                      ? () {
+                          Navigator.of(pageCtx).pop();
+                          onTap();
+                        }
+                      : null,
+                  child: Opacity(
+                    opacity: enabled ? 1.0 : 0.45,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 14,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cardBg,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: tokens.border),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(icon, size: 18, color: tokens.brandBlue),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                                color: tokens.textPrimary,
+                              ),
+                            ),
+                          ),
+                          Icon(
+                            LucideIcons.chevronRight,
+                            size: 16,
+                            color: tokens.textMuted,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                item(
+                  icon: LucideIcons.monitorPlay,
+                  label: '观看模式',
+                  onTap: () => _connectDevice(device, viewOnly: true),
+                ),
+                item(
+                  icon: LucideIcons.power,
+                  label: canWake ? '远程开机（路由端 / 局域网）' : '远程开机（无在线路由端或 MAC）',
+                  enabled: canWake,
+                  onTap: () => ctrl.wakeDevice(
+                    device.wakeMac,
+                    deviceId: device.id,
+                  ),
+                ),
+                item(
+                  icon: LucideIcons.copy,
+                  label: '复制设备地址',
+                  onTap: () {
+                    final target = device.lan ? device.endpoint : device.id;
+                    Clipboard.setData(ClipboardData(text: target));
+                    ctrl.emitToast('已复制 $target');
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+      );
+      return;
+    }
     showShadDialog<void>(
       context: context,
       builder: (_) => MoreToolsDialog(
         device: device,
+        canWakeOverride: canWake,
         onFileTransfer: () => _connectTool(device, SessionToolIntent.files),
         onPortForward: () => _connectTool(device, SessionToolIntent.ports),
         onPrivacySession: () => _connectTool(device, SessionToolIntent.privacy),
         onWatchMode: () => _connectDevice(device, viewOnly: true),
-        onWake: () => ctrl.wakeDevice(device.wakeMac),
+        onWake: () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
         onCopyEndpoint: () {
           final target = device.lan ? device.endpoint : device.id;
           Clipboard.setData(ClipboardData(text: target));
@@ -308,45 +630,96 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _openAddQuickLaunch(DeviceEntry device) async {
+    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
     final titleCtrl = TextEditingController();
     final cmdCtrl = TextEditingController();
-    final res = await showShadDialog<({String title, String cmd})>(
-      context: context,
-      builder: (ctx) => ShadDialog(
-        title: const Text('添加快速启动项'),
-        actions: [
-          ShadButton.outline(
-            size: ShadButtonSize.sm,
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          ShadButton(
-            size: ShadButtonSize.sm,
-            onPressed: () {
-              final t = titleCtrl.text.trim();
-              if (t.isEmpty) return;
-              Navigator.of(ctx).pop((title: t, cmd: cmdCtrl.text.trim()));
-            },
-            child: const Text('添加'),
-          ),
-        ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ShadInput(
-                controller: titleCtrl,
-                autofocus: true,
-                placeholder: const Text('名称（例如：终端 / VS Code）'),
+    final res = isMobile
+        ? await pushMobileSecondaryPage<({String title, String cmd})>(
+            context,
+            title: '添加快速启动项',
+            bodyBuilder: (_) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ShadInput(
+                  controller: titleCtrl,
+                  autofocus: true,
+                  placeholder: const Text('名称（例如：终端 / VS Code）'),
+                ),
+                const SizedBox(height: 10),
+                ShadInput(
+                  controller: cmdCtrl,
+                  placeholder: const Text('路径或备注'),
+                ),
+              ],
+            ),
+            footerBuilder: (pageCtx) => Row(
+              children: [
+                Expanded(
+                  child: ShadButton.outline(
+                    onPressed: () => Navigator.of(pageCtx).pop(),
+                    child: const Text('取消'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ShadButton(
+                    onPressed: () {
+                      final t = titleCtrl.text.trim();
+                      if (t.isEmpty) return;
+                      Navigator.of(pageCtx).pop((
+                        title: t,
+                        cmd: cmdCtrl.text.trim(),
+                      ));
+                    },
+                    child: const Text('添加'),
+                  ),
+                ),
+              ],
+            ),
+          )
+        : await showShadDialog<({String title, String cmd})>(
+            context: context,
+            builder: (ctx) => ShadDialog(
+              title: const Text('添加快速启动项'),
+              actions: [
+                ShadButton.outline(
+                  size: ShadButtonSize.sm,
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ShadButton(
+                  size: ShadButtonSize.sm,
+                  onPressed: () {
+                    final t = titleCtrl.text.trim();
+                    if (t.isEmpty) return;
+                    Navigator.of(ctx).pop((
+                      title: t,
+                      cmd: cmdCtrl.text.trim(),
+                    ));
+                  },
+                  child: const Text('添加'),
+                ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ShadInput(
+                      controller: titleCtrl,
+                      autofocus: true,
+                      placeholder: const Text('名称（例如：终端 / VS Code）'),
+                    ),
+                    const SizedBox(height: 8),
+                    ShadInput(
+                      controller: cmdCtrl,
+                      placeholder: const Text('路径或备注'),
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(height: 8),
-              ShadInput(controller: cmdCtrl, placeholder: const Text('路径或备注')),
-            ],
-          ),
-        ),
-      ),
-    );
+            ),
+          );
     titleCtrl.dispose();
     cmdCtrl.dispose();
     if (res != null && mounted) {
@@ -360,6 +733,94 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '设备详情',
+          bodyBuilder: (pageCtx) => Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: tokens.border),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 72,
+                        child: Text(
+                          '名称',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: tokens.textMuted,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          name,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: tokens.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (!isLocal)
+                        ShadButton.outline(
+                          size: ShadButtonSize.sm,
+                          height: 28,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onPressed: () {
+                            Navigator.of(pageCtx).pop();
+                            _renameDevice(device);
+                          },
+                          child: const Text(
+                            '修改名称',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Container(height: 1, color: tokens.separator),
+                _InfoLine('标识', device.id, tokens),
+                _InfoLine('平台', device.platform, tokens),
+                if (device.endpoint.isNotEmpty)
+                  _InfoLine('直连端点', device.endpoint, tokens),
+                if (device.wakeMac.isNotEmpty)
+                  _InfoLine('唤醒 MAC', device.wakeMac, tokens),
+                _InfoLine(
+                  '类型',
+                  isLocal ? '本机' : (device.lan ? '局域网' : '远端'),
+                  tokens,
+                ),
+              ],
+            ),
+          ),
+          footerBuilder: !isLocal
+              ? (pageCtx) => ShadButton.outline(
+                    onPressed: () {
+                      Navigator.of(pageCtx).pop();
+                      _confirmDeleteDevice(device);
+                    },
+                    child: Text(
+                      '删除设备',
+                      style: TextStyle(color: tokens.danger),
+                    ),
+                  )
+              : null,
+        ),
+      );
+      return;
+    }
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
@@ -453,6 +914,70 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final state = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final candidates = ref.read(homeDeviceListProvider);
+    if (state.mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '添加收藏设备',
+          bodyBuilder: (pageCtx) {
+            final tokens = FarlinkTokens.of(pageCtx);
+            final isDark = ShadTheme.of(pageCtx).brightness == Brightness.dark;
+            if (candidates.isEmpty) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: Text('暂无可收藏设备')),
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final d in candidates)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: tokens.border),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              d.displayName.isNotEmpty ? d.displayName : d.id,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                color: tokens.textPrimary,
+                              ),
+                            ),
+                          ),
+                          ShadButton.outline(
+                            size: ShadButtonSize.sm,
+                            onPressed: () {
+                              ctrl.toggleFavorite(d.id);
+                              Navigator.of(pageCtx).pop();
+                            },
+                            child: Text(
+                              state.favoriteDeviceIds.contains(d.id)
+                                  ? '取消收藏'
+                                  : '收藏',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      );
+      return;
+    }
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
@@ -508,6 +1033,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   void _openAccountDialog() {
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '账号与同步',
+          bodyBuilder: (_) => const AccountDialog(),
+        ),
+      );
+      return;
+    }
     showShadDialog<void>(
       context: context,
       builder: (_) => const AccountDialog(),
@@ -515,6 +1050,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   void _openTrustedDialog() {
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '受信任设备',
+          bodyBuilder: (_) => const TrustedDevicesDialog(),
+        ),
+      );
+      return;
+    }
     showShadDialog<void>(
       context: context,
       builder: (_) => const TrustedDevicesDialog(),

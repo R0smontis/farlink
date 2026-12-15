@@ -16,25 +16,24 @@
 
 namespace crossdesk {
 
-static std::vector<DisplayInfo> gs_display_list;
-
+namespace {
 BOOL WINAPI EnumMonitorProc(HMONITOR hmonitor, [[maybe_unused]] HDC hdc,
                             [[maybe_unused]] LPRECT lprc, LPARAM data) {
+  auto& displays = *reinterpret_cast<std::vector<DisplayInfo>*>(data);
   MONITORINFOEX monitor_info_;
   monitor_info_.cbSize = sizeof(MONITORINFOEX);
 
   if (GetMonitorInfo(hmonitor, &monitor_info_)) {
     std::string display_name = GetDisplayLabel(monitor_info_.szDevice);
     if (monitor_info_.dwFlags & MONITORINFOF_PRIMARY) {
-      gs_display_list.insert(
-          gs_display_list.begin(),
+      displays.insert(
+          displays.begin(),
           {(void*)hmonitor, display_name,
            (monitor_info_.dwFlags & MONITORINFOF_PRIMARY) ? true : false,
            monitor_info_.rcMonitor.left, monitor_info_.rcMonitor.top,
            monitor_info_.rcMonitor.right, monitor_info_.rcMonitor.bottom});
-      *(HMONITOR*)data = hmonitor;
     } else {
-      gs_display_list.push_back(DisplayInfo(
+      displays.push_back(DisplayInfo(
           (void*)hmonitor, display_name,
           (monitor_info_.dwFlags & MONITORINFOF_PRIMARY) ? true : false,
           monitor_info_.rcMonitor.left, monitor_info_.rcMonitor.top,
@@ -45,16 +44,9 @@ BOOL WINAPI EnumMonitorProc(HMONITOR hmonitor, [[maybe_unused]] HDC hdc,
   return true;
 }
 
-HMONITOR GetPrimaryMonitor() {
-  HMONITOR hmonitor = nullptr;
+}  // namespace
 
-  gs_display_list.clear();
-  ::EnumDisplayMonitors(NULL, NULL, EnumMonitorProc, (LPARAM)&hmonitor);
-
-  return hmonitor;
-}
-
-ScreenCapturerWgc::ScreenCapturerWgc() : monitor_(nullptr) {}
+ScreenCapturerWgc::ScreenCapturerWgc() = default;
 
 int ScreenCapturerWgc::SetCursorCapture(bool enabled) {
   int result = 0;
@@ -121,9 +113,8 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     return 2;
   }
 
-  monitor_ = GetPrimaryMonitor();
-
-  display_info_list_ = gs_display_list;
+  ::EnumDisplayMonitors(nullptr, nullptr, EnumMonitorProc,
+                        reinterpret_cast<LPARAM>(&display_info_list_));
 
   if (display_info_list_.empty()) {
     LOG_ERROR("No display found");
@@ -146,7 +137,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
         display.top, display.right, display.bottom);
 
     sessions_.push_back(
-        {std::make_unique<WgcSessionImpl>(i), false, false, false});
+        {std::make_shared<WgcSessionImpl>(i), false, false, false});
     sessions_.back().session_->RegisterObserver(this);
     sessions_.back().session_->SetMaxFrameRate(fps_);
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
@@ -303,20 +294,19 @@ int ScreenCapturerWgc::SwitchToKeyed(int slot, const std::string& key) {
 }
 
 int ScreenCapturerWgc::SwitchTo(int monitor_index) {
-  if (monitor_index_ == monitor_index) {
-    LOG_INFO("Already on monitor {}:{}", monitor_index_ + 1,
-             display_info_list_[monitor_index_].name);
-    return 0;
-  }
-
-  if (monitor_index < 0 || monitor_index >= static_cast<int>(display_info_list_.size())) {
+  if (monitor_index < 0 || monitor_index >= static_cast<int>(display_info_list_.size()) ||
+      monitor_index >= static_cast<int>(sessions_.size())) {
     LOG_ERROR("Invalid monitor index: {}", monitor_index);
     return -1;
   }
-
   if (!sessions_[monitor_index].inited_) {
     LOG_ERROR("Monitor {} not inited", monitor_index);
     return -1;
+  }
+  if (monitor_index_ == monitor_index) {
+    LOG_INFO("Already on monitor {}:{}", monitor_index + 1,
+             display_info_list_[monitor_index].name);
+    return 0;
   }
 
   Pause(monitor_index_);
@@ -434,8 +424,6 @@ void ScreenCapturerWgc::CleanUp() {
   }
   sessions_.clear();
   display_info_list_.clear();
-  gs_display_list.clear();
-  monitor_ = nullptr;
   inited_ = false;
 }
 }  // namespace crossdesk

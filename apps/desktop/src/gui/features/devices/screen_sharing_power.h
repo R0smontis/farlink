@@ -61,6 +61,18 @@ class ScreenSharingPower {
   }
 
  private:
+#ifdef __APPLE__
+  // The embedded host also needs to receive connections while in the tray,
+  // even when the separate crash watcher is disabled.
+  class MacHostActivity {
+   public:
+    MacHostActivity();
+    ~MacHostActivity();
+
+   private:
+    const void* token_ = nullptr;
+  } host_activity_;
+#endif
   struct Impl;
   std::unique_ptr<Impl> impl_;
   bool sharing_ = false;

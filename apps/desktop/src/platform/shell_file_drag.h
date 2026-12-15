@@ -27,7 +27,7 @@ enum class Operation { Cancel, Copy, Move, ReleasedInside };
 struct DropCallbacks {
   // Logical coordinates in the native client view, including any title bar.
   std::function<bool(float, float)> accepts;
-  std::function<void(std::vector<std::string>, float, float, Operation)> dropped;
+  std::function<bool(std::vector<std::string>, float, float, Operation)> dropped;
   bool chinese;
   std::function<bool()> can_choose_move;
   bool passive_secondary_drags = true;

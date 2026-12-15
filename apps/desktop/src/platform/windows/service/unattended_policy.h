@@ -5,8 +5,14 @@
 namespace crossdesk {
 enum class UnattendedProcessAction { keep, start, stop };
 
-// No logged-in-user condition: a console at the sign-in screen is a valid
-// target. Lock/unlock and GUI presence must not interrupt an existing host.
+// Flutter owns signaling while its GUI holds the machine profile. The legacy
+// managed frontend needs the SYSTEM host even while the frontend is open.
+inline bool ShouldRunMachineHost(bool enabled, bool gui_present, bool gui_claims_signaling) {
+  return gui_present ? !gui_claims_signaling : enabled;
+}
+
+// A console at the sign-in screen is a valid target. A lock/unlock event
+// alone must not interrupt an existing connection.
 inline UnattendedProcessAction UnattendedAction(bool enabled,
                                                 uint32_t console_session,
                                                 bool running,

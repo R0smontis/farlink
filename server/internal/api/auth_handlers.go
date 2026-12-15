@@ -20,6 +20,8 @@ type deviceBindPayload struct {
 	DeviceID         string `json:"device_id"`
 	PublicKey        string `json:"public_key"`
 	HostName         string `json:"host_name"`
+	WakeMAC          string `json:"wake_mac,omitempty"`
+	Alias            string `json:"alias,omitempty"`
 	Platform         string `json:"platform"`
 	Timestamp        int64  `json:"timestamp"`
 	Signature        string `json:"signature"`
@@ -145,11 +147,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		DeviceID:         devID,
 		PublicKey:        pubKey,
 		Fingerprint:      fp,
-		HostName:         strings.TrimSpace(req.Device.HostName),
+		HostName:         req.Device.HostName,
+		WakeMAC:          req.Device.WakeMAC,
+		Alias:            req.Device.Alias,
 		Platform:         strings.TrimSpace(req.Device.Platform),
 		AutoTrustEnabled: autoTrust,
 	}, now)
 	if err != nil {
+		if errors.Is(err, store.ErrInvalidWakeMAC) {
+			writeError(w, http.StatusBadRequest, "invalid_mac", err.Error())
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusUnauthorized, "invalid_device_binding", "Device does not match its signaling identity")
 			return
@@ -182,10 +190,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.hub.NotifyAccountEvent(user.ID, map[string]any{
 			"type": "account_device_joined", "device": bound, "joined_at": now.Unix(),
 		}, "", bound.PublicKey)
-	} else if !bound.AutoTrustEnabled {
-		s.hub.NotifyAccountEvent(user.ID, map[string]any{
-			"type": "account_device_updated", "device": bound,
-		}, "", bound.PublicKey)
+	} else if change.Updated {
+		s.notifyDeviceUpdated(user.ID, bound)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

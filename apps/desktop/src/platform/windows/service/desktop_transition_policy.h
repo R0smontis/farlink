@@ -9,11 +9,10 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <vector>
 
 #include "../input/windows_input_injector.h"
 #include "input_routing.h"
@@ -21,60 +20,68 @@
 
 namespace crossdesk {
 
-inline std::optional<DWORD> ProcessIntegrityLevel(HANDLE process) {
+static_assert(kInputAccessDenied == ERROR_ACCESS_DENIED);
+
+inline InputIntegrity ProcessIntegrityLevel(HANDLE process) {
   HANDLE token = nullptr;
-  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return std::nullopt;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {0, GetLastError()};
+  alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) +
+                                              SECURITY_MAX_SID_SIZE];
   DWORD size = 0;
-  GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
-  if (size == 0) {
-    CloseHandle(token);
-    return std::nullopt;
-  }
-  std::vector<uint8_t> buffer(size);
-  const bool queried = GetTokenInformation(
-      token, TokenIntegrityLevel, buffer.data(), size, &size) != FALSE;
+  const DWORD error = GetTokenInformation(token, TokenIntegrityLevel, buffer,
+                                          sizeof(buffer), &size)
+                          ? ERROR_SUCCESS : GetLastError();
   CloseHandle(token);
-  if (!queried) return std::nullopt;
-  const auto* label =
-      reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
-  if (!IsValidSid(label->Label.Sid)) return std::nullopt;
-  const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
-  if (count == 0) return std::nullopt;
-  return *GetSidSubAuthority(label->Label.Sid, count - 1);
+  if (error) return {0, error};
+  const auto sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+  if (!IsValidSid(sid)) return {0, ERROR_INVALID_SID};
+  const UCHAR count = *GetSidSubAuthorityCount(sid);
+  if (!count) return {0, ERROR_INVALID_SID};
+  return {*GetSidSubAuthority(sid, count - 1), ERROR_SUCCESS};
+}
+
+inline bool WindowNeedsElevatedInput(HWND hwnd) {
+  DWORD pid = 0;
+  if (!hwnd || !GetWindowThreadProcessId(hwnd, &pid) || !pid ||
+      pid == GetCurrentProcessId()) return false;
+
+  // Foreground, child and root often belong to different processes. Keep all
+  // three hot during a drag, and bound staleness when Windows reuses a PID.
+  struct Entry {
+    DWORD pid;
+    ULONGLONG expires;
+    bool elevated;
+  };
+  static thread_local std::array<Entry, 3> cache{};
+  static thread_local size_t next = 0;
+  const auto now = GetTickCount64();
+  for (const auto& entry : cache)
+    if (entry.pid == pid && now < entry.expires) return entry.elevated;
+
+  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  const InputIntegrity target = process ? ProcessIntegrityLevel(process)
+                                        : InputIntegrity{0, GetLastError()};
+  if (process) CloseHandle(process);
+  static const auto host = ProcessIntegrityLevel(GetCurrentProcess());
+  const bool elevated = IntegrityNeedsElevatedInput(target, host);
+  if (!target.error || target.error == ERROR_ACCESS_DENIED) {
+    cache[next] = {pid, now + 1000, elevated};
+    next = (next + 1) % cache.size();
+  }
+  return elevated;
 }
 
 inline bool ForegroundWindowNeedsElevatedInput() {
-  struct Cache {
-    std::mutex mutex;
-    HWND window = nullptr;
-    DWORD pid = 0;
-    bool needs_elevated_input = false;
-  };
-  static Cache cache;
-  const HWND foreground = GetForegroundWindow();
-  if (!foreground) return false;
-  DWORD foreground_pid = 0;
-  GetWindowThreadProcessId(foreground, &foreground_pid);
-  if (foreground_pid == 0 || foreground_pid == GetCurrentProcessId())
-    return false;
-  std::lock_guard lock(cache.mutex);
-  if (cache.window == foreground && cache.pid == foreground_pid)
-    return cache.needs_elevated_input;
-  cache.window = foreground;
-  cache.pid = foreground_pid;
+  return WindowNeedsElevatedInput(GetForegroundWindow());
+}
 
-  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                               foreground_pid);
-  // An inaccessible token does not establish a higher integrity level. Try
-  // the ordinary desktop first and let a zero insertion select the relay.
-  if (!process) return cache.needs_elevated_input = false;
-  const auto foreground_integrity = ProcessIntegrityLevel(process);
-  CloseHandle(process);
-  static const auto host_integrity = ProcessIntegrityLevel(GetCurrentProcess());
-  cache.needs_elevated_input =
-      foreground_integrity && host_integrity &&
-      *foreground_integrity > *host_integrity;
-  return cache.needs_elevated_input;
+// Call with per-monitor DPI awareness so the hit test uses physical pixels.
+inline bool MouseTargetNeedsElevatedInput(std::optional<POINT> screen_pt) {
+  POINT point{};
+  if (screen_pt) point = *screen_pt;
+  else if (!GetCursorPos(&point)) return ForegroundWindowNeedsElevatedInput();
+  return MouseWindowsNeedElevatedInput(GetForegroundWindow(), WindowFromPoint(point),
+      [](HWND window) { return GetAncestor(window, GA_ROOT); }, WindowNeedsElevatedInput);
 }
 
 inline bool PreferUserDesktopInput(bool consent_ui_visible) {

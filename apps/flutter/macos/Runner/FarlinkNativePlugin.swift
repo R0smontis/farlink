@@ -122,6 +122,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
   private var sessionViewController: FlutterViewController?
+  private var sessionDrag: (core: UnsafeMutableRawPointer, invoke: FarlinkShellDragViewC)?
   private var closingSessionProgrammatically = false
   private var savedNormalFrame: NSRect?
   private var savedMinSize: NSSize?
@@ -133,6 +134,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var pointerLocked = false
   private var cursorHiddenForLock = false
   private var pointerLockMonitor: Any?
+  private var pointerEscapeMonitor: Any?
   private var pointerLockObservers: [NSObjectProtocol] = []
   private var remoteCursor: NSCursor?
   private var remoteCursorObserver: CFRunLoopObserver?
@@ -240,7 +242,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     case "shellDragView":
       let forSession = args["forSessionWindow"] as? Bool ?? false
       let currentMainView = view ?? mainViewController?.view ?? window?.contentViewController?.view
-      let targetView = forSession ? (sessionViewController?.view ?? currentMainView) : currentMainView
+      let targetView = forSession ? sessionViewController?.view : currentMainView
       guard let targetView,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,
             let commandAddr = (args["commandAddress"] as? NSNumber)?.int64Value,
@@ -251,7 +253,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         return
       }
       let invoke = unsafeBitCast(command, to: FarlinkShellDragViewC.self)
-      result(request.withCString { invoke(core, Unmanaged.passUnretained(targetView).toOpaque(), $0) == 0 })
+      let accepted = request.withCString { invoke(core, Unmanaged.passUnretained(targetView).toOpaque(), $0) == 0 }
+      if forSession && accepted { sessionDrag = (core, invoke) }
+      result(accepted)
 
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
@@ -435,17 +439,27 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
 
-  private func centerPointer(in win: NSWindow) -> Bool {
-    guard let primary = NSScreen.screens.first else { return false }
-    let frame = win.frame
-    let center = CGPoint(x: frame.midX, y: primary.frame.height - frame.midY)
+  private func centerPointer(in flutterView: NSView) -> Bool {
+    guard let win = flutterView.window, let primary = NSScreen.screens.first else { return false }
+    let visible = flutterView.visibleRect
+    guard !visible.isEmpty else { return false }
+    let point = flutterView.convert(NSPoint(x: visible.midX, y: visible.midY), to: nil)
+    let cocoa = win.convertPoint(toScreen: point)
+    guard NSScreen.screens.contains(where: { $0.frame.contains(cocoa) }) else { return false }
+    // AppKit uses the primary screen's bottom left. Quartz uses its top left,
+    // even for windows on a secondary display. Clicks stay at this position.
+    let center = CGPoint(x: cocoa.x, y: primary.frame.maxY - cocoa.y)
     return CGWarpMouseCursorPosition(center) == .success
   }
 
   private func lockPointer() -> Bool {
-    guard let win = activeSessionTargetWindow, win.isKeyWindow, NSApp.isActive else { return false }
+    guard NSApp.isActive, let win = activeSessionTargetWindow,
+          let flutterView = sessionViewController?.view ?? mainViewController?.view ?? view,
+          flutterView.window === win else { return false }
+    win.makeKey()
+    guard win.isKeyWindow, win.makeFirstResponder(flutterView) else { return false }
     if pointerLocked { return true }
-    guard centerPointer(in: win),
+    guard centerPointer(in: flutterView),
           CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
     let events: NSEvent.EventTypeMask = [
       .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
@@ -466,7 +480,17 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
       return false
     }
+    guard let escape = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: {
+      [weak self] event in
+      if event.modifierFlags.contains([.control, .option]) { self?.unlockPointer() }
+      return event
+    }) else {
+      NSEvent.removeMonitor(monitor)
+      CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+      return false
+    }
     pointerLockMonitor = monitor
+    pointerEscapeMonitor = escape
     pointerLocked = true
     if !cursorHiddenForLock {
       NSCursor.hide()
@@ -474,9 +498,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
     pointerLockObservers = [NSWindow.didMoveNotification, NSWindow.didResizeNotification].map {
       NotificationCenter.default.addObserver(forName: $0, object: win, queue: .main) {
-        [weak self, weak win] _ in
-        guard let self, self.pointerLocked, let win else { return }
-        if !self.centerPointer(in: win) { self.unlockPointer() }
+        [weak self, weak flutterView] _ in
+        guard let self, self.pointerLocked else { return }
+        guard let flutterView, self.centerPointer(in: flutterView) else {
+          self.unlockPointer()
+          return
+        }
       }
     }
     channel.invokeMethod("onPointerLockChanged", arguments: ["locked": true])
@@ -489,6 +516,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     if let monitor = pointerLockMonitor {
       NSEvent.removeMonitor(monitor)
       pointerLockMonitor = nil
+    }
+    if let monitor = pointerEscapeMonitor {
+      NSEvent.removeMonitor(monitor)
+      pointerEscapeMonitor = nil
     }
     for observer in pointerLockObservers { NotificationCenter.default.removeObserver(observer) }
     pointerLockObservers.removeAll()
@@ -847,6 +878,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     unlockPointer()
     guard let win = sessionWindow else { return }
     let vc = sessionViewController
+    if let drag = sessionDrag, let target = vc?.view {
+      _ = drag.invoke(drag.core, Unmanaged.passUnretained(target).toOpaque(), nil)
+    }
+    sessionDrag = nil
     let center = NotificationCenter.default
     for observer in sessionWindowObservers {
       center.removeObserver(observer)

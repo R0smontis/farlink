@@ -55,6 +55,8 @@ struct AccountDevice {
   std::string public_key;
   std::string alias;
   std::string host_name;
+  std::string wake_mac;
+  bool wake_mac_inferred = false;
   std::string platform;
   std::vector<std::string> groups;
   bool auto_trust_enabled = false;
@@ -72,6 +74,7 @@ struct AccountDevice {
   bool operator==(const AccountDevice& other) const {
     return device_id == other.device_id && public_key == other.public_key &&
            alias == other.alias && host_name == other.host_name &&
+           wake_mac == other.wake_mac && wake_mac_inferred == other.wake_mac_inferred &&
            platform == other.platform && groups == other.groups &&
            auto_trust_enabled == other.auto_trust_enabled &&
            online == other.online && last_seen == other.last_seen &&
@@ -93,6 +96,11 @@ struct AccountGroup {
   }
 };
 
+struct AccountSnapshot {
+  bool router_online = false;
+  int online_router_count = 0;
+};
+
 struct AccountSession {
   std::string username;
   std::string role;
@@ -106,6 +114,7 @@ struct AccountSession {
   std::string bound_device_id;
   std::vector<AccountDevice> devices;
   std::vector<AccountGroup> groups;
+  AccountSnapshot router_state;  // Live presence, never restored from disk.
 
   bool IsSignedIn() const {
     return !username.empty() && !access_token.empty();
@@ -183,6 +192,15 @@ inline std::string LowerAscii(std::string_view input) {
   return out;
 }
 
+inline std::string AccountHostName(std::string_view name) {
+  auto trimmed = TrimAscii(name);
+  auto key = LowerAscii(trimmed);
+  if (!key.empty() && key.back() == '.') key.pop_back();
+  if (key == "localhost" || key == "localhost.localdomain" ||
+      key == "android" || key == "unknown") return {};
+  return trimmed;
+}
+
 inline std::string JsonString(const nlohmann::json& j, const char* key,
                               std::string fallback = {}) {
   if (!j.is_object()) return fallback;
@@ -225,6 +243,23 @@ inline int64_t JsonInt64(const nlohmann::json& j, const char* key,
   return it->get<int64_t>();
 }
 
+inline std::optional<AccountSnapshot> ParseAccountRouterStatus(const nlohmann::json& j) {
+  if (!j.is_object()) return std::nullopt;
+  const int count = JsonInt(j, "online_router_count", -1);
+  if (count >= 0) return AccountSnapshot{count > 0, count};
+  if (const auto routers = j.find("routers"); routers != j.end() && routers->is_array()) {
+    int online = 0;
+    for (const auto& router : *routers) {
+      if (JsonBool(router, "online")) ++online;
+    }
+    return AccountSnapshot{online > 0, online};
+  }
+  if (const auto online = j.find("router_online"); online != j.end() && online->is_boolean()) {
+    return AccountSnapshot{online->get<bool>(), online->get<bool>() ? 1 : 0};
+  }
+  return std::nullopt;
+}
+
 // Canonical Ed25519 transcript matching src/server/internal/auth/ed25519.go:
 // ["farlink.account-bind.v1","<lowercase_username>","<device_id>","<public_key>","<timestamp>"]
 inline std::string BuildAccountBindTranscript(std::string_view username,
@@ -247,7 +282,9 @@ inline AccountDevice AccountDeviceFromJson(const nlohmann::json& j) {
   d.device_id = JsonString(j, "device_id");
   d.public_key = LowerAscii(JsonString(j, "public_key"));
   d.alias = JsonString(j, "alias");
-  d.host_name = JsonString(j, "host_name");
+  d.host_name = AccountHostName(JsonString(j, "host_name"));
+  d.wake_mac = JsonString(j, "wake_mac");
+  d.wake_mac_inferred = JsonBool(j, "wake_mac_inferred");
   d.platform = JsonString(j, "platform");
   if (j.contains("groups") && j["groups"].is_array()) {
     for (const auto& g : j["groups"]) {
@@ -270,6 +307,8 @@ inline nlohmann::json AccountDeviceToJson(const AccountDevice& d) {
       {"public_key", d.public_key},
       {"alias", d.alias},
       {"host_name", d.host_name},
+      {"wake_mac", d.wake_mac},
+      {"wake_mac_inferred", d.wake_mac_inferred},
       {"platform", d.platform},
       {"groups", d.groups},
       {"auto_trust_enabled", d.auto_trust_enabled},

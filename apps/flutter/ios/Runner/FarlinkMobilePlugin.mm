@@ -114,6 +114,7 @@ static NSString *Text(NSDictionary *args, NSString *key) {
   return [value isKindOfClass:NSString.class] ? value : @"";
 }
 
+static NSString *const SkipCloseSessionConfirmKey = @"skip_close_session_confirm";
 static NSString *const SavePreviewsKey = @"save_remote_previews";
 static NSString *const PreviewSourceKey = @"remote_preview_source";
 static NSString *const PreviewDevicesKey = @"remote_preview_devices";
@@ -169,8 +170,12 @@ static NSString *CodecLabel(NSString *name) {
 }
 static BOOL HardwareCodec(NSString *name) {
   NSString *value = name.lowercaseString;
-  if ([value containsString:@"software"] || [value containsString:@", sw"]) return NO;
-  return [value containsString:@"videotoolbox"] || [value containsString:@"nvenc"] ||
+  if ([value containsString:@"software"] || [value containsString:@", sw"] ||
+      [value containsString:@"x265"] || [value containsString:@"x264"] ||
+      [value containsString:@"ffmpeg ("] || [value containsString:@"openh264"] ||
+      [value containsString:@"libvpx"]) return NO;
+  return [value containsString:@"ffmpeg hardware"] || [value containsString:@"dxva2"] ||
+      [value containsString:@"cuda"] || [value containsString:@"videotoolbox"] || [value containsString:@"nvenc"] ||
       [value containsString:@"nvdec"] || [value containsString:@"mediacodec"] ||
       [value containsString:@"d3d11va"] || [value containsString:@"vaapi"] ||
       [value containsString:@"va-api"] || [value containsString:@"qsv"] ||
@@ -274,6 +279,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSString *_customCAPath;
   NSString *_trustedCertFingerprint;
   NSString *_target;
+  NSString *_connectionPhase;
+  NSString *_connectionDetail;
+  CrossDeskTraversalMode _traversalMode;
   dispatch_queue_t _previewQueue;
   NSString *_previewDirectory;
   NSMutableArray<NSMutableDictionary *> *_previewDevices;
@@ -368,7 +376,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     device[@"thumbnail_path"] = _savePreviews && path && [NSFileManager.defaultManager fileExistsAtPath:path] ? path : @"";
     [devices addObject:device];
   }
-  return @{@"settings": @{SavePreviewsKey: @(_savePreviews), PreviewSourceKey: _previewSource}, @"devices": devices};
+  return @{@"settings": @{SavePreviewsKey: @(_savePreviews), PreviewSourceKey: _previewSource,
+      SkipCloseSessionConfirmKey: @([NSUserDefaults.standardUserDefaults boolForKey:SkipCloseSessionConfirmKey]),
+      @"device_name": UIDevice.currentDevice.name}, @"devices": devices};
 }
 - (void)publishPreviews {
   [NSUserDefaults.standardUserDefaults setObject:_previewDevices forKey:PreviewDevicesKey];
@@ -378,7 +388,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   for (NSUInteger i = 0; i < _previewDevices.count; ++i) {
     NSDictionary *old = _previewDevices[i];
     if (![old[@"id"] isEqual:_previewDevice[@"id"]] || ![old[@"scope"] isEqual:_previewDevice[@"scope"]]) continue;
-    for (NSString *key in @[@"file", @"host_name", @"platform"]) {
+    for (NSString *key in @[@"file", @"host_name", @"platform", @"wake_mac"]) {
       if (!_previewDevice[key] && old[key]) _previewDevice[key] = old[key];
     }
     if (_previewDevice[@"host_name"]) _previewDevice[@"display_name"] = _previewDevice[@"host_name"];
@@ -447,6 +457,20 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (!_attempt) return;
   NSMutableDictionary *event = [values mutableCopy];
   event[@"attempt"] = _attempt;
+  // Session events are deltas. Keep unrelated FPS and privacy updates small.
+  NSString *status = values[@"status"];
+  if (status || values[@"width"] || values[@"traversal"] || values[@"connection_phase"]) {
+    if ([status isEqualToString:@"failed"] || [status isEqualToString:@"disconnected"] ||
+        [status isEqualToString:@"closed"]) {
+      _connectionPhase = status;
+    } else if (_connected && ![status isEqualToString:@"connecting"]) {
+      _connectionPhase = _width > 0 && _height > 0 ? @"connected" : @"waiting_frame";
+    } else if (values[@"connection_phase"]) {
+      _connectionPhase = values[@"connection_phase"];
+    }
+    event[@"connection_phase"] = _connectionPhase;
+    if (_connectionDetail.length) event[@"connection_detail"] = _connectionDetail;
+  }
   [_channel invokeMethod:@"mobileSession" arguments:event];
 }
 - (NSString *)certificatePathForHost:(NSString *)host port:(NSInteger)port {
@@ -553,6 +577,13 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [initial addEntriesFromDictionary:@{@"host": _signalHost, @"port": @(_signalPort),
         @"trustedCertFingerprint": _trustedCertFingerprint ?: @""}];
     result(initial);
+  } else if ([call.method isEqualToString:@"getDeviceName"]) {
+    result(UIDevice.currentDevice.name);
+  } else if ([call.method isEqualToString:@"setSkipCloseSessionConfirm"]) {
+    NSNumber *enabled = Number(args, @"enabled");
+    if (!enabled || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) { result(@NO); return; }
+    [NSUserDefaults.standardUserDefaults setBool:enabled.boolValue forKey:SkipCloseSessionConfirmKey];
+    result(@YES);
   } else if ([call.method isEqualToString:@"setSaveRemotePreviews"]) {
     NSNumber *enabled = Number(args, @"enabled");
     if (!enabled || CFGetTypeID((__bridge CFTypeRef)enabled) != CFBooleanGetTypeID()) { result(@NO); return; }
@@ -651,6 +682,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [self endSession:YES];
     _attempt = attempt;
     _target = target;
+    _traversalMode = host.length ? CrossDeskTraversalModeLan : CrossDeskTraversalModeUnknown;
+    _connectionPhase = host.length ? @"lan_connecting" : @"signaling";
+    _connectionDetail = host.length ? [@"LAN · " stringByAppendingString:target] : @"";
     _credentialAccount = [NSString stringWithFormat:@"flutter.v1|%@|%ld|%@", host.length ? @"LAN" : _signalHost, host.length ? 0L : (long)_signalPort, target];
     NSString *password = Text(args, @"password");
     _remember = [Number(args, @"rememberPassword") boolValue];
@@ -692,6 +726,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [_bridge setWatchOnly:_watchOnly];
     [self emitSession:@{@"status": @"connecting", @"privacyAvailable": @NO, @"privacyActive": @NO}];
     [_bridge connectToRemoteID:target password:password displayResolutions:NSData.data];
+    if (!host.length && [_signalStatus isEqualToString:@"connected"]) {
+      [self emitSession:@{@"connection_phase": @"authenticating"}];
+    }
     result(@(_textureID));
   } else if ([call.method isEqualToString:@"mobileDisconnect"]) {
     if ([_attempt isEqual:Number(args, @"attempt")]) [self endSession:YES];
@@ -790,6 +827,12 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     default: _signalStatus = @"failed"; break;
   }
   [self emitSignal];
+  if (_attempt && !_connected && ![_previewDevice[@"lan"] boolValue]) {
+    if (state == CrossDeskSignalStateConnected && [_connectionPhase isEqualToString:@"signaling"])
+      [self emitSession:@{@"connection_phase": @"authenticating"}];
+    else if (state == CrossDeskSignalStateReconnecting)
+      [self emitSession:@{@"connection_phase": @"signaling"}];
+  }
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didProvisionIdentity:(NSString *)identity {
   if (bridge != _bridge) return;
@@ -822,7 +865,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [_bridge setAudioEnabled:[self enableAudio]];
     [self emitSession:@{@"status": @"connected"}];
   } else if (state == CrossDeskConnectionStateConnecting || state == CrossDeskConnectionStateGathering) {
-    [self emitSession:@{@"status": @"connecting"}];
+    NSString *phase = state == CrossDeskConnectionStateGathering ? @"gathering" :
+        _traversalMode == CrossDeskTraversalModeRelay ? @"turn_connecting" : @"ice_checking";
+    [self emitSession:@{@"status": @"connecting", @"connection_phase": phase}];
   } else {
     BOOL rejected = state == CrossDeskConnectionStateIncorrectPassword;
     if (rejected && _credentialAccount) SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
@@ -871,6 +916,17 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     _frames = 0; _frameStart = now;
     if (_privacyAvailable && now - _privacyTime > 5) { _privacyAvailable = NO; [self emitSession:@{@"privacyAvailable": @NO}]; }
   }
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveDisplayResolutions:(NSData *)message {
+  if (bridge != _bridge || !_attempt) return;
+  // The bridge delivers the complete host_info envelope here immediately
+  // before didReceiveHostName publishes the updated preview record.
+  NSDictionary *envelope = [NSJSONSerialization JSONObjectWithData:message options:0 error:nil];
+  if (![envelope isKindOfClass:NSDictionary.class]) return;
+  NSDictionary *info = envelope[@"host_info"];
+  if (![info isKindOfClass:NSDictionary.class]) return;
+  NSString *mac = Text(info, @"mac_address");
+  if (mac.length) _previewDevice[@"wake_mac"] = mac;
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion captureMethod:(NSString *)captureMethod platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
   if (bridge != _bridge || !_attempt) return;
@@ -953,6 +1009,13 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   _localDecoder = decoder;
   [self emitCodecStats];
   NSString *traversal = stats.traversalMode == CrossDeskTraversalModeLan ? @"lan" : stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
+  if (stats.traversalMode != CrossDeskTraversalModeUnknown) {
+    _traversalMode = stats.traversalMode;
+    NSString *route = stats.traversalMode == CrossDeskTraversalModeRelay ? @"TURN relay" :
+        stats.traversalMode == CrossDeskTraversalModeLan ? @"LAN" : @"P2P direct";
+    _connectionDetail = remoteEndpoint.length ? [NSString stringWithFormat:@"%@ · %@", route, remoteEndpoint] : route;
+    if (!_connected && stats.traversalMode == CrossDeskTraversalModeRelay) _connectionPhase = @"turn_connecting";
+  }
   [self emitSession:@{@"traversal": traversal, @"rtt_ms": @(stats.rttMilliseconds),
       @"video_bitrate_bps": @(stats.video.inboundBitrate), @"video_loss": @(stats.video.lossRate),
       @"encrypted": @(stats.srtpActive), @"audio_data_encrypted": @(stats.audioDataSrtpActive),

@@ -461,7 +461,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void setSkipCloseSessionConfirm(bool skip) {
     state = state.copyWith(skipCloseSessionConfirm: skip);
-    _saveLocalUiPrefs();
+    if (state.mobileViewer) {
+      unawaited(FarlinkNativeBridge.setMobileSkipCloseSessionConfirm(skip));
+    } else {
+      _saveLocalUiPrefs();
+    }
   }
 
   void setCloseToTray(bool enabled) {
@@ -523,12 +527,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String _mobileDeviceId = '';
   String _mobileTrustedCertFingerprint = '';
   String _mobileTrustedCertPem = '';
+  String _mobileDeviceName = '';
   bool? _mobileSaveRemotePreviews;
   String? _mobileRemotePreviewSource;
   List<DeviceEntry> _mobileDevices = const [];
   MobileAccountSession? _mobileAccountSession;
   AccountState _mobileAccountState = const AccountState();
   int _mobileAccountGeneration = 0;
+  Future<void>? _mobileRefreshFuture;
   final _pressedKeys = <int>{};
   String? _pressedKeyPeer;
   int _microphoneIntent = 0;
@@ -577,6 +583,26 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
       _mobileTrustedCertFingerprint =
           settings['trustedCertFingerprint'] as String? ?? '';
+      final reportedName = (settings['device_name'] as String? ??
+              settings['deviceName'] as String? ??
+              '')
+          .trim();
+      if (!isGenericPlaceholderDeviceName(reportedName)) {
+        _mobileDeviceName = reportedName;
+      } else {
+        final queried = await FarlinkNativeBridge.getMobileDeviceName();
+        if (mounted && !isGenericPlaceholderDeviceName(queried)) {
+          _mobileDeviceName = queried;
+        }
+      }
+      final savedSkip = settings['skip_close_session_confirm'] ??
+          settings['skipCloseSessionConfirm'] ??
+          (settings['settings'] is Map
+              ? (settings['settings'] as Map)['skip_close_session_confirm']
+              : null);
+      if (savedSkip is bool) {
+        state = state.copyWith(skipCloseSessionConfirm: savedSkip);
+      }
       _applyMobilePreviewPayload(settings);
       final savedRaw = await FarlinkNativeBridge.loadMobileAccountSession();
       if (!mounted) return;
@@ -634,6 +660,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       serverHost: _mobileHost,
       serverPort: _mobilePort,
       totpRequired: _mobileAccountState.totpRequired,
+      routerOnline: _mobileAccountSession?.routerOnline ?? false,
+      onlineRouterCount: _mobileAccountSession?.onlineRouterCount ?? 0,
       devices: _mobileAccountSession?.devices ?? const [],
     );
     state = state.copyWith(
@@ -734,8 +762,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       session.remoteId,
       (s) => s.copyWith(
         status: status,
+        connectionPhase: (args['connection_phase'] as String?) ??
+            (args['connectionPhase'] as String?),
+        connectionDetail: (args['connection_detail'] as String?) ??
+            (args['connectionDetail'] as String?),
         displayName: name.isEmpty ? null : name,
         traversal: args['traversal'] as String?,
+        supportsPowerActions: args['supports_power_actions'] as bool? ??
+            args['supportsPowerActions'] as bool?,
         width: (args['width'] as num?)?.toInt(),
         height: (args['height'] as num?)?.toInt(),
         displayCount: (args['displayCount'] as num?)?.toInt(),
@@ -954,6 +988,52 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         }
       } else {
         state = updated;
+      }
+      for (final notice in next.shellDragNotices) {
+        final msg = (notice['message'] as String? ?? '').trim();
+        final fileName = (notice['file_name'] as String? ?? '').trim();
+        final code = (notice['code'] as String? ?? '').trim();
+        final isError = code.isNotEmpty &&
+            code != 'sent' &&
+            code != 'completed' &&
+            code != 'ok' &&
+            code != 'queued';
+        if (msg.isNotEmpty) {
+          emitToast(
+            msg,
+            detail: fileName.isNotEmpty ? fileName : null,
+            isError: isError,
+          );
+        }
+      }
+      for (final res in next.deviceActionResults) {
+        final op = (res['op'] as String? ?? '').trim();
+        final ok = res['ok'] == true;
+        final route = (res['route'] as String? ?? '').trim();
+        final routerName = (res['router_name'] as String? ?? '').trim();
+        final message = (res['message'] as String? ?? '').trim();
+        final error = (res['error'] as String? ?? '').trim();
+        if (op == 'wake_device') {
+          if (ok) {
+            final title = route == 'router'
+                ? '已通过路由端发送远程开机包'
+                : '已发送远程开机包';
+            final detail = routerName.isNotEmpty
+                ? routerName
+                : (message.isNotEmpty ? message : null);
+            emitToast(title, detail: detail);
+          } else {
+            emitToast(
+              '远程开机发送失败',
+              detail: error.isNotEmpty ? error : (message.isNotEmpty ? message : null),
+              isError: true,
+            );
+          }
+        } else if (op == 'rename_device') {
+          if (!ok && error.isNotEmpty) {
+            emitToast('同步设备名称失败', detail: error, isError: true);
+          }
+        }
       }
     } catch (_) {}
   }
@@ -1628,10 +1708,68 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void renameDevice(String remoteId, String alias) {
-    final rc = _ffi?.renameDevice(remoteId, alias.trim()) ?? -1;
+    final trimmed = alias.trim();
+    if (state.mobileViewer) {
+      unawaited(_mobileRenameDevice(remoteId, trimmed));
+      return;
+    }
+    final rc = _ffi?.renameDevice(remoteId, trimmed) ?? -1;
     if (rc == 0) {
-      emitToast('设备备注已更新');
+      emitToast('设备名称已更新并同步');
       _pullSnapshot(force: true);
+    }
+  }
+
+  Future<void> _mobileRenameDevice(String remoteId, String alias) async {
+    var session = _mobileAccountSession;
+    if (session == null || session.accessToken.isEmpty) {
+      emitToast('请先登录账号以同步设备名称', isError: true);
+      return;
+    }
+    var res = await MobileAccountClient.updateDevice(
+      session: session,
+      deviceId: remoteId,
+      alias: alias,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+    if (!mounted) return;
+    if (!res.ok &&
+        (res.errorCode == 'http_401' ||
+            res.errorCode == 'unauthorized' ||
+            res.errorCode == 'invalid_token') &&
+        session.refreshToken.isNotEmpty) {
+      final refreshed = await MobileAccountClient.refreshSession(
+        session: session,
+        trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      );
+      if (!mounted) return;
+      if (refreshed.ok && refreshed.data != null) {
+        session = refreshed.data!;
+        _mobileAccountSession = session;
+        unawaited(
+          FarlinkNativeBridge.saveMobileAccountSession(session.toJsonString()),
+        );
+        res = await MobileAccountClient.updateDevice(
+          session: session,
+          deviceId: remoteId,
+          alias: alias,
+          trustedPem: _mobileTrustedCertPem,
+          trustedFingerprint: _mobileTrustedCertFingerprint,
+        );
+        if (!mounted) return;
+      }
+    }
+    if (res.ok) {
+      emitToast('设备名称已更新并同步');
+      await _mobileAccountSync(silent: true);
+    } else {
+      emitToast(
+        '更新设备名称失败',
+        detail: res.error.isNotEmpty ? res.error : res.errorCode,
+        isError: true,
+      );
     }
   }
 
@@ -1643,42 +1781,119 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
-  void wakeDevice(String wakeMac) {
+  bool canWakeDevice(DeviceEntry device) {
+    if (device.wakeMac.isNotEmpty) return true;
+    final acct = state.snapshot.account;
+    return device.fromAccount &&
+        acct.signedIn &&
+        acct.routerOnline &&
+        device.id.isNotEmpty;
+  }
+
+  void wakeDevice(String wakeMac, {String deviceId = ''}) {
     final mac = wakeMac.trim();
-    if (mac.isEmpty) {
-      emitToast('未记录该设备 MAC 地址，无法远程开机', isError: true);
+    final id = deviceId.trim();
+    final canUseRouterById =
+        id.isNotEmpty &&
+        state.snapshot.account.signedIn &&
+        state.snapshot.account.routerOnline;
+    if (mac.isEmpty && !canUseRouterById) {
+      emitToast('未记录该设备 MAC 地址，且无在线路由端，无法远程开机', isError: true);
       return;
     }
     if (state.mobileViewer) {
-      unawaited(_mobileWakeDeviceViaRouter(mac));
+      unawaited(_mobileWakeDeviceViaRouter(mac: mac, deviceId: id));
       return;
     }
+    if (id.isNotEmpty && _ffi != null) {
+      final result = _ffi!.sessionTool(id, {
+        'op': 'wake_device',
+        if (mac.isNotEmpty) 'wake_mac': mac,
+      });
+      if (result != null) {
+        if (result['ok'] == true) {
+          if (result['pending'] == true) {
+            emitToast('正在通过路由端发送远程开机包…');
+          } else {
+            final route = (result['route'] as String? ?? '').trim();
+            emitToast(
+              route == 'router' ? '已通过路由端发送远程开机包' : '已发送远程开机包',
+              detail: mac.isNotEmpty ? mac : id,
+            );
+          }
+          _pullSnapshot(force: true);
+          return;
+        }
+        final err = (result['error'] as String? ?? '').trim();
+        if (err.isNotEmpty) {
+          emitToast('远程开机发送失败', detail: err, isError: true);
+          return;
+        }
+      }
+    }
     final rc = _ffi?.wakeDevice(mac) ?? -1;
-    if (rc == 0) {
+    if (rc == 1) {
+      emitToast('正在通过路由端发送远程开机包…');
+      _pullSnapshot(force: true);
+    } else if (rc == 0) {
       emitToast('已发送远程开机包', detail: mac);
     } else {
       emitToast('远程开机发送失败', isError: true);
     }
   }
 
-  Future<void> _mobileWakeDeviceViaRouter(String mac) async {
-    final session = _mobileAccountSession;
+  Future<void> _mobileWakeDeviceViaRouter({
+    required String mac,
+    required String deviceId,
+  }) async {
+    var session = _mobileAccountSession;
     if (session == null || session.accessToken.isEmpty) {
       emitToast('请先登录账号并绑定 OpenWrt 路由端后再远程开机', isError: true);
       return;
     }
-    final res = await MobileAccountClient.wakeViaRouter(
+    var res = await MobileAccountClient.wakeViaRouter(
       session: session,
       mac: mac,
+      deviceId: deviceId,
       trustedPem: _mobileTrustedCertPem,
       trustedFingerprint: _mobileTrustedCertFingerprint,
     );
     if (!mounted) return;
+    if (!res.ok &&
+        (res.errorCode == 'http_401' ||
+            res.errorCode == 'unauthorized' ||
+            res.errorCode == 'invalid_token') &&
+        session.refreshToken.isNotEmpty) {
+      final refreshed = await MobileAccountClient.refreshSession(
+        session: session,
+        trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      );
+      if (!mounted) return;
+      if (refreshed.ok && refreshed.data != null) {
+        session = refreshed.data!;
+        _mobileAccountSession = session;
+        unawaited(
+          FarlinkNativeBridge.saveMobileAccountSession(session.toJsonString()),
+        );
+        res = await MobileAccountClient.wakeViaRouter(
+          session: session,
+          mac: mac,
+          deviceId: deviceId,
+          trustedPem: _mobileTrustedCertPem,
+          trustedFingerprint: _mobileTrustedCertFingerprint,
+        );
+        if (!mounted) return;
+      }
+    }
     if (res.ok) {
+      final routerName = (res.data?['router_name'] as String? ?? '').trim();
       final routerId = (res.data?['router_id'] as String? ?? '').trim();
+      final via = routerName.isNotEmpty ? routerName : routerId;
+      final target = mac.isNotEmpty ? mac : deviceId;
       emitToast(
         '已通过路由端发送远程开机包',
-        detail: routerId.isNotEmpty ? '$mac ($routerId)' : mac,
+        detail: via.isNotEmpty ? '$target ($via)' : target,
       );
     } else {
       final detail = res.error.isNotEmpty ? res.error : res.errorCode;
@@ -1688,6 +1903,68 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         isError: true,
       );
     }
+  }
+
+  Future<void> refreshMobileDevices() {
+    if (!state.mobileViewer) return Future.value();
+    final inFlight = _mobileRefreshFuture;
+    if (inFlight != null) return inFlight;
+    final fut = () async {
+      try {
+        if (_mobileAccountSession != null) {
+          await _mobileAccountSync(silent: true);
+        }
+        if (mounted) _publishMobileLocal();
+      } finally {
+        _mobileRefreshFuture = null;
+      }
+    }();
+    _mobileRefreshFuture = fut;
+    return fut;
+  }
+
+  Future<bool> sendPowerAction({
+    required String remoteId,
+    required String op,
+    int? displayBinding,
+  }) async {
+    if (state.mobileViewer) {
+      final attempt = _mobileAttempt;
+      if (attempt == null) return false;
+      final action = switch (op) {
+        'shutdown_remote_bound' => 'shutdownRemote',
+        'reboot_remote_bound' => 'rebootRemote',
+        _ => 'lockRemote',
+      };
+      final ok = await FarlinkNativeBridge.mobileCommand(attempt, action);
+      emitToast(
+        ok
+            ? (op == 'shutdown_remote_bound'
+                ? '已发送远端关机指令'
+                : op == 'reboot_remote_bound'
+                ? '已发送远端重启指令'
+                : '已发送锁屏请求')
+            : '远端电源操作发送失败',
+        isError: !ok,
+      );
+      return ok;
+    }
+    final result = _ffi?.sessionTool(remoteId, {
+      'op': op,
+      if (displayBinding != null) 'display_binding': displayBinding,
+    });
+    final ok = result?['ok'] == true;
+    emitToast(
+      ok
+          ? (op == 'shutdown_remote_bound'
+              ? '已发送远端关机指令'
+              : op == 'reboot_remote_bound'
+              ? '已发送远端重启指令'
+              : '已发送锁屏请求')
+          : '远端电源操作发送失败',
+      isError: !ok,
+    );
+    return ok;
   }
 
   void accountLogin(String username, String password, String totp) {
@@ -1765,13 +2042,23 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _publishMobileLocal();
       return;
     }
+    var hostName = _mobileDeviceName;
+    if (isGenericPlaceholderDeviceName(hostName)) {
+      hostName = await FarlinkNativeBridge.getMobileDeviceName();
+      if (!mounted || gen != _mobileAccountGeneration) return;
+      if (!isGenericPlaceholderDeviceName(hostName)) {
+        _mobileDeviceName = hostName;
+      } else {
+        hostName = Platform.isIOS ? 'iPhone' : 'Android';
+      }
+    }
     final deviceBinding = <String, dynamic>{
       'device_id': signed['device_id'] as String? ?? _mobileDeviceId,
       'public_key': signed['public_key'] as String? ?? '',
       'timestamp': (signed['timestamp'] as num?)?.toInt() ?? timestamp,
       'signature': signed['signature'] as String? ?? '',
       'platform': Platform.isIOS ? 'ios' : 'android',
-      'host_name': Platform.localHostname,
+      'host_name': hostName,
       'auto_trust_enabled': true,
     };
 
@@ -1899,12 +2186,36 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       }
     }
     if (res.ok && res.data != null) {
-      final updated = session.copyWith(devices: res.data);
+      final sync = res.data!;
+      final updated = session.copyWith(
+        devices: sync.devices,
+        routerOnline: sync.routerOnline,
+        onlineRouterCount: sync.onlineRouterCount,
+      );
       _mobileAccountSession = updated;
       _mobileAccountState = const AccountState();
       unawaited(
         FarlinkNativeBridge.saveMobileAccountSession(updated.toJsonString()),
       );
+      // Repair any legacy 'localhost' host_name stored for this mobile device.
+      if (_mobileDeviceId.isNotEmpty &&
+          !isGenericPlaceholderDeviceName(_mobileDeviceName)) {
+        final selfEntry = sync.devices.where(
+          (d) => d.deviceId == _mobileDeviceId,
+        );
+        if (selfEntry.isNotEmpty &&
+            isGenericPlaceholderDeviceName(selfEntry.first.hostName)) {
+          unawaited(
+            MobileAccountClient.updateDevice(
+              session: updated,
+              deviceId: _mobileDeviceId,
+              hostName: _mobileDeviceName,
+              trustedPem: _mobileTrustedCertPem,
+              trustedFingerprint: _mobileTrustedCertFingerprint,
+            ),
+          );
+        }
+      }
     } else if (!silent || res.tlsError) {
       _mobileAccountState = AccountState(
         error: res.error,

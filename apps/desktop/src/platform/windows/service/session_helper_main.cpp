@@ -3,11 +3,13 @@
 #include <TlHelp32.h>
 // clang-format on
 #include <WtsApi32.h>
+#include <SetupAPI.h>
 #include <libyuv.h>
 #include <sddl.h>
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -2200,10 +2202,21 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 3 && std::string_view(argv[1]) == crossdesk::kMttVddHelperArgument) {
+  if ((argc == 3 || argc == 4) &&
+      std::string_view(argv[1]) == crossdesk::kMttVddHelperArgument) {
+    // The service binds this helper to the exact client of its authenticated
+    // request. Standalone, consent-elevated helpers still check the sibling.
+    static DWORD expected_client = 0;
+    if (argc == 4) {
+      const char* end = argv[3] + std::strlen(argv[3]);
+      const auto parsed = std::from_chars(argv[3], end, expected_client);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || !expected_client) return 1;
+      SetupSetNonInteractiveMode(TRUE);
+    }
     return crossdesk::RunMttVddHelper(argv[2], [](DWORD pid) {
-      return crossdesk::input_service::IsSiblingClient(
-          pid, crossdesk::platform::GetExecutableDirectory());
+      return (!expected_client || expected_client == pid) &&
+             crossdesk::input_service::IsSiblingClient(
+                 pid, crossdesk::platform::GetExecutableDirectory());
     });
   }
   const DWORD shutdown_error = crossdesk::ConfigureWindowsShutdownOrder(

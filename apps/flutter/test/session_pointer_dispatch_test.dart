@@ -283,7 +283,7 @@ void main() {
 
       final formerPosition = picture().center;
       controller.hideTexture();
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       controller.pointer.clear();
       await send(mouse.hover(formerPosition));
       await send(mouse.scroll(const Offset(12, 15)));

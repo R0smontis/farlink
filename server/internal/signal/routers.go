@@ -198,12 +198,12 @@ func (c *routerClient) wake(ctx context.Context, mac string) (RouterWakeResult, 
 
 // WakeRouters prefers a current match. If the PC has aged out of every online
 // snapshot, dispatch to all online candidates and accept the first success.
-func (h *Hub) WakeRouters(ctx context.Context, candidates map[string]bool, mac string) (RouterWakeResult, error) {
+func (h *Hub) WakeRouters(ctx context.Context, candidates map[string]store.WakeCandidate, mac string) (RouterWakeResult, error) {
 	h.routerMu.RLock()
 	var clients []*routerClient
-	for id, known := range candidates {
+	for id, candidate := range candidates {
 		if c := h.routers[id]; c != nil {
-			if known {
+			if candidate.Known {
 				clients = []*routerClient{c}
 				break
 			}

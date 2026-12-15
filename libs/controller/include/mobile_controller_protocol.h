@@ -23,7 +23,7 @@ inline std::string PrivacyMessage(int flag, bool block_local_input) {
 inline std::string SecureAttentionMessage() {
   RemoteAction action{};
   action.type = service_command;
-  action.c.flag = send_sas;
+  action.c.flag = ServiceCommandFlag::send_sas;
   return action.to_json();
 }
 inline std::string VideoSettingsMessage(int quality, int frame_rate, int preference,

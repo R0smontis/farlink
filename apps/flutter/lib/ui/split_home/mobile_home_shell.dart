@@ -102,8 +102,11 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
     _exitArmed = false;
   }
 
+  bool _subViewForward = true;
+
   void _pushSubView(_MobileSubView view, {int? settingsTab, int? tabIndex}) {
     setState(() {
+      _subViewForward = true;
       _disarmExit();
       if (settingsTab != null) {
         _settingsInitialTab = settingsTab;
@@ -120,6 +123,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   void _popSubView() {
     if (_subViewStack.isEmpty) return;
     setState(() {
+      _subViewForward = false;
       _disarmExit();
       _subViewStack.removeLast();
     });
@@ -127,6 +131,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
 
   void _selectTab(int index) {
     setState(() {
+      _subViewForward = false;
       _disarmExit();
       _tabIndex = index;
       _subViewStack.clear();
@@ -174,7 +179,11 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
           onMoreTools: () => widget.onOpenMoreTools(selectedDevice),
           onAddQuickLaunch: () => widget.onAddQuickLaunch(selectedDevice),
           onShowInfo: () => widget.onShowDeviceInfo(selectedDevice, false),
-          onWake: () => ctrl.wakeDevice(selectedDevice.wakeMac),
+          canWake: ctrl.canWakeDevice(selectedDevice),
+          onWake: () => ctrl.wakeDevice(
+            selectedDevice.wakeMac,
+            deviceId: selectedDevice.id,
+          ),
           quickItems: state.quickLaunchByDevice[selectedDevice.id] ?? const [],
           onRemoveQuickItem: (itemId) =>
               ctrl.removeQuickLaunch(selectedDevice.id, itemId),
@@ -237,9 +246,25 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
             children: [
               Expanded(
                 child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 110),
+                  duration: const Duration(milliseconds: 240),
+                  reverseDuration: const Duration(milliseconds: 200),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) {
+                    final incoming =
+                        child.key ==
+                        ValueKey((_tabIndex, _subView, selectedDevice?.id));
+                    final beginOffset = incoming
+                        ? Offset(_subViewForward ? 0.14 : -0.10, 0)
+                        : Offset(_subViewForward ? -0.10 : 0.14, 0);
+                    return SlideTransition(
+                      position: Tween<Offset>(
+                        begin: beginOffset,
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: FadeTransition(opacity: animation, child: child),
+                    );
+                  },
                   child: KeyedSubtree(
                     key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
                     child: content,
@@ -345,9 +370,16 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
           ),
         ),
         Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
-            children: [
+          child: _MobilePullToRefresh(
+            accent: tokens.brandBlue,
+            textMuted: tokens.textMuted,
+            onRefresh: ctrl.refreshMobileDevices,
+            child: ListView(
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
+              ),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+              children: [
               if (devices.isEmpty)
                 Container(
                   padding: const EdgeInsets.all(20),
@@ -456,6 +488,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                 ],
               ],
             ],
+            ),
           ),
         ),
       ],
@@ -952,6 +985,152 @@ class _MobileBottomBar extends StatelessWidget {
   }
 }
 
+class _MobilePullToRefresh extends StatefulWidget {
+  const _MobilePullToRefresh({
+    required this.accent,
+    required this.textMuted,
+    required this.onRefresh,
+    required this.child,
+  });
+
+  final Color accent;
+  final Color textMuted;
+  final Future<void> Function() onRefresh;
+  final Widget child;
+
+  @override
+  State<_MobilePullToRefresh> createState() => _MobilePullToRefreshState();
+}
+
+class _MobilePullToRefreshState extends State<_MobilePullToRefresh>
+    with SingleTickerProviderStateMixin {
+  static const double _triggerExtent = 64.0;
+  double _pullExtent = 0.0;
+  bool _refreshing = false;
+  late final AnimationController _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+
+  @override
+  void dispose() {
+    _spin.dispose();
+    super.dispose();
+  }
+
+  Future<void> _triggerRefresh() async {
+    if (_refreshing) return;
+    setState(() {
+      _refreshing = true;
+      _pullExtent = _triggerExtent;
+    });
+    _spin.repeat();
+    try {
+      await widget.onRefresh();
+    } finally {
+      if (mounted) {
+        _spin.stop();
+        _spin.reset();
+        setState(() {
+          _refreshing = false;
+          _pullExtent = 0.0;
+        });
+      }
+    }
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (_refreshing) return false;
+    final pixels = notification.metrics.pixels;
+    if (notification is ScrollUpdateNotification) {
+      if (pixels < 0) {
+        final next = (-pixels).clamp(0.0, 96.0);
+        if ((next - _pullExtent).abs() > 0.5) {
+          setState(() => _pullExtent = next);
+        }
+      } else if (_pullExtent > 0) {
+        setState(() => _pullExtent = 0.0);
+      }
+    } else if (notification is OverscrollNotification) {
+      if (notification.overscroll < 0) {
+        final next = (_pullExtent - notification.overscroll).clamp(0.0, 96.0);
+        if ((next - _pullExtent).abs() > 0.5) {
+          setState(() => _pullExtent = next);
+        }
+      }
+    } else if (notification is ScrollEndNotification) {
+      if (_pullExtent >= _triggerExtent) {
+        unawaited(_triggerRefresh());
+      } else if (_pullExtent > 0) {
+        setState(() => _pullExtent = 0.0);
+      }
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visibleHeight = _refreshing
+        ? 44.0
+        : (_pullExtent * 0.65).clamp(0.0, 52.0);
+    final ready = _pullExtent >= _triggerExtent;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScroll,
+      child: Column(
+        children: [
+          AnimatedContainer(
+            duration: Duration(milliseconds: _refreshing ? 160 : 80),
+            curve: Curves.easeOutCubic,
+            height: visibleHeight,
+            clipBehavior: Clip.hardEdge,
+            decoration: const BoxDecoration(),
+            child: visibleHeight < 12
+                ? const SizedBox.shrink()
+                : Center(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_refreshing)
+                          RotationTransition(
+                            turns: _spin,
+                            child: Icon(
+                              LucideIcons.loaderCircle,
+                              size: 16,
+                              color: widget.accent,
+                            ),
+                          )
+                        else
+                          Icon(
+                            ready
+                                ? LucideIcons.arrowUp
+                                : LucideIcons.arrowDown,
+                            size: 15,
+                            color: ready ? widget.accent : widget.textMuted,
+                          ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _refreshing
+                              ? '正在刷新设备状态…'
+                              : (ready ? '松开立即刷新' : '下拉刷新状态'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: ready || _refreshing
+                                ? widget.accent
+                                : widget.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+          Expanded(child: widget.child),
+        ],
+      ),
+    );
+  }
+}
+
 class _MobileSubPageScaffold extends StatelessWidget {
   const _MobileSubPageScaffold({
     required this.title,
@@ -1274,6 +1453,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
     required this.onMoreTools,
     required this.onAddQuickLaunch,
     required this.onShowInfo,
+    required this.canWake,
     required this.onWake,
     required this.quickItems,
     required this.onRemoveQuickItem,
@@ -1288,6 +1468,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
   final VoidCallback onMoreTools;
   final VoidCallback onAddQuickLaunch;
   final VoidCallback onShowInfo;
+  final bool canWake;
   final VoidCallback onWake;
   final List<QuickLaunchItem> quickItems;
   final ValueChanged<String> onRemoveQuickItem;
@@ -1414,9 +1595,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                         GestureDetector(
                           onTap: isOnline
                               ? onEnterDesktop
-                              : (device.wakeMac.isNotEmpty
-                                    ? onWake
-                                    : onEnterDesktop),
+                              : (canWake ? onWake : onEnterDesktop),
                           child: SizedBox(
                             height: 186,
                             width: double.infinity,
@@ -1508,7 +1687,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                                             color: tokens.brandBlue,
                                           ),
                                         ),
-                                        if (device.wakeMac.isNotEmpty) ...[
+                                        if (canWake) ...[
                                           const SizedBox(height: 8),
                                           const Text(
                                             '远程开机',

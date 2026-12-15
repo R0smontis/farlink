@@ -2,6 +2,8 @@
 
 #include "platform/windows/service/input_routing.h"
 #include "platform/windows/service/input_startup_policy.h"
+#include "platform/windows/service/remote_service_command.h"
+#include "platform/windows/service/unattended_policy.h"
 
 int main() {
   using namespace crossdesk;
@@ -38,6 +40,63 @@ int main() {
   check(!RecentlyPrompted(now, 0) && !RecentlyPrompted(now, now + 1) &&
         !RecentlyPrompted(now, now - 6000000000ULL),
         "expired, absent or future cooldowns must not suppress future launches");
+
+  const auto host_action = [](bool enabled, bool gui, bool direct, bool running) {
+    return UnattendedAction(ShouldRunMachineHost(enabled, gui, direct), 1, running, 1);
+  };
+  check(host_action(true, false, false, false) == UnattendedProcessAction::start &&
+        host_action(true, true, true, true) == UnattendedProcessAction::stop &&
+        host_action(true, true, true, false) == UnattendedProcessAction::keep,
+        "the pre-login host yields its connection while Flutter owns signaling");
+  check(host_action(true, true, false, true) == UnattendedProcessAction::keep &&
+        host_action(false, false, false, false) == UnattendedProcessAction::keep,
+        "managed frontends retain their host and disabled boot stays offline");
+
+  // No foreground switch precedes the first click. The hit-tested child and
+  // its top-level window may each belong to a different process.
+  constexpr InputIntegrity medium{0x2000, 0}, high{0x3000, 0};
+  const auto route = [&](InputIntegrity foreground, InputIntegrity target,
+                         InputIntegrity root) {
+    const InputIntegrity levels[] = {medium, foreground, target, root};
+    int user_clicks = 0;
+    int relayed_clicks = 0;
+    const bool delivered = DispatchDesktopInput([&] {
+      return PreferUserDesktopInput(true, false, MouseWindowsNeedElevatedInput(
+          1, 2, [](int window) { return window == 2 ? 3 : 0; },
+          [&](int window) { return IntegrityNeedsElevatedInput(levels[window], medium); }));
+    }, [&] { ++user_clicks; return DesktopInputResult{true}; },
+       [&] { ++relayed_clicks; return DesktopInputResult{true}; });
+    return delivered && !user_clicks && relayed_clicks == 1;
+  };
+  check(route(medium, high, medium), "first click on an elevated target must use the relay");
+  check(route(medium, medium, high), "an elevated root must protect a lower-integrity child");
+  check(route(high, medium, medium), "an elevated foreground still requires the relay");
+  check(route(medium, {0, 5}, medium), "ERROR_ACCESS_DENIED on target must use the relay");
+  check(!route(medium, {0, 87}, medium), "a vanished target is not evidence of elevation");
+  check(!route(medium, medium, medium), "ordinary clicks must stay on the local route");
+
+  check(AllowServiceCommand(false, true, false) &&
+        !AllowServiceCommand(true, true, false) &&
+        !AllowServiceCommand(false, false, false) &&
+        !AllowServiceCommand(false, true, true),
+        "only incoming reliable control may request a local service action");
+  int shutdowns = 0, reboots = 0;
+  const auto shutdown = [&](std::string*) { ++shutdowns; return true; };
+  const auto reboot = [&](std::string* error) {
+    ++reboots;
+    *error = "permission denied";
+    return false;
+  };
+  std::string reason;
+  check(ApplyPowerCommand(ServiceCommandFlag::shutdown, shutdown, reboot, &reason) == true &&
+        shutdowns == 1 && !reboots, "shutdown dispatches exactly one shutdown");
+  check(ApplyPowerCommand(ServiceCommandFlag::reboot, shutdown, reboot, &reason) == false &&
+        reason == "permission denied" && reboots == 1 && shutdowns == 1,
+        "a rejected reboot reports the platform error and cannot fall back to shutdown");
+  check(!ApplyPowerCommand(ServiceCommandFlag::lock_workstation, shutdown, reboot, &reason) &&
+        !ApplyPowerCommand(ServiceCommandFlag::send_sas, shutdown, reboot, &reason) &&
+        !ApplyPowerCommand(static_cast<ServiceCommandFlag>(255), shutdown, reboot, &reason) &&
+        shutdowns == 1 && reboots == 1, "other service commands never trigger power actions");
 
   int local = 0, service = 0;
   const auto send_local = [&] { ++local; return DesktopInputResult{true}; };

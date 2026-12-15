@@ -9,8 +9,8 @@
 
 namespace crossdesk {
 
-// The regular session helper runs as the logged-in user. This short-lived
-// instance is elevated by Windows and owns only Farlink's software devices.
+// The installed service or a portable user's Windows consent starts a
+// dedicated helper that owns only Farlink's software devices.
 // Closing its parent pipe, including on host crash, releases both devices.
 class MttVddDisplay {
  public:
@@ -25,7 +25,7 @@ class MttVddDisplay {
   void Close();
 
  private:
-  bool Start(std::string* error);
+  bool Start(super_screen_policy::Mode mode, std::string* error);
   bool Command(int slot, super_screen_policy::Mode mode,
                std::wstring* device, std::string* error);
   HANDLE pipe_ = INVALID_HANDLE_VALUE;

@@ -237,6 +237,33 @@ class FarlinkNativeBridge {
     }
   }
 
+  static Future<bool> setMobileSkipCloseSessionConfirm(bool enabled) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'setSkipCloseSessionConfirm',
+            {'enabled': enabled},
+          ) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<String> getMobileDeviceName() async {
+    if (!isMobile) return '';
+    try {
+      return (await _channel.invokeMethod<String>('getDeviceName'))?.trim() ??
+          '';
+    } on MissingPluginException {
+      return '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
   static Future<void> disconnectMobile(int attempt) =>
       _channel.invokeMethod<void>('mobileDisconnect', {'attempt': attempt});
 

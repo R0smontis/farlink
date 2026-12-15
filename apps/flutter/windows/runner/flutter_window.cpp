@@ -18,8 +18,9 @@ const UINT kQuitMessage = RegisterWindowMessageW(L"FarlinkFlutterQuit");
 
 }  // namespace
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool start_hidden)
+    : start_hidden_(start_hidden), project_(project) {}
 
 FlutterWindow::~FlutterWindow() {
   Destroy();
@@ -64,7 +65,9 @@ bool FlutterWindow::OnCreate() {
   AddTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!start_hidden_) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is

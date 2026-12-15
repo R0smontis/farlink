@@ -110,7 +110,7 @@ void main() {
         expect(mobile.current.snapshot.coreLoaded, isFalse);
         expect(mobile.current.snapshot.local.platform, platform);
         mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(mobile.current.snapshot.coreLoaded, isTrue);
         expect(mobile.current.snapshot.local.serverHost, 'signal.example.test');
         expect(mobile.current.snapshot.permissions.requiresGuide, isFalse);
@@ -138,7 +138,7 @@ void main() {
           'displayCount': 2,
           'platform': 'windows',
         });
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(mobile.current.activeSession!.isConnected, isTrue);
         expect(mobile.current.activeSession!.displayName, 'Remote display');
         expect(mobile.current.activeSession!.displayCount, 2);
@@ -147,11 +147,11 @@ void main() {
 
         mobile.textures[attempt]!.complete(12);
         await connect;
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(tester.widget<Texture>(find.byType(Texture)).textureId, 12);
         expect(mobile.current.snapshot, same(localSnapshot));
         await tester.tap(find.text('操作'));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         await tester.tap(find.text('网络状态'));
         await tester.pump();
         await mobile.notice({'privacyAvailable': true, 'privacyActive': true});
@@ -161,7 +161,7 @@ void main() {
           'rtt_ms': 8.0,
           'encrypted': true,
         });
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('60 fps'), findsOneWidget);
         expect(find.text('开启'), findsOneWidget);
 
@@ -186,7 +186,7 @@ void main() {
         await mobile.notice({'fps': 57});
         await mobile.notice({'privacyAvailable': true, 'privacyActive': false});
         await mobile.notice({'rtt_ms': null});
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(mobile.current.activeSession!.network.rttMs, isNull);
         expect(mobile.current.activeSession!.privacyActive, isFalse);
         expect(find.text('关闭'), findsOneWidget);
@@ -196,7 +196,7 @@ void main() {
         await mobile.notice({'status': 'failed', 'credentialRejected': true});
         await mobile.notice({'status': 'failed', 'credentialRejected': true});
         expect(mobile.publications, beforeFailures + 2);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('身份验证失败'), findsOneWidget);
         await mobile.dispose();
       },
@@ -210,7 +210,7 @@ void main() {
         final mobile = _FakeMobile(tester, platform);
         mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
         await mobile.mount();
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         final formerConnect = mobile.controller.connectById(
           remoteId: 'former',
           password: 'demo',
@@ -263,7 +263,7 @@ void main() {
         });
         mobile.textures[second]!.complete(22);
         await currentConnect;
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(tester.widget<Texture>(find.byType(Texture)).textureId, 22);
         await mobile.dispose();
       },
@@ -281,14 +281,14 @@ void main() {
         // Repeatedly clicking the real terminal-view button can return home
         // before the first asynchronous platform close acknowledgement.
         await mobile.notice({'status': 'disconnected'});
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         final back = find.text('返回列表');
         expect(back, findsOneWidget);
         await tester.tap(back);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(back, findsOneWidget);
         await tester.tap(back);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.byType(ControlDeviceView), findsNothing);
         expect(mobile.disconnectAttempts, [old]);
 
@@ -303,11 +303,11 @@ void main() {
         // No reordered platform replies are required: the old close ack can
         // arrive before the second registration result.
         closeAck.complete();
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         final afterOldAck = mobile.current;
         await _finishMobileRegistration(mobile, next, 32);
         await connected;
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
 
         expect(afterOldAck.activeSessionId, 'same-peer');
         expect(afterOldAck.activeTextureId, isNull);
@@ -340,12 +340,12 @@ void main() {
           final next = mobile.latestAttempt;
           await _finishMobileRegistration(mobile, next, 32);
           await replacement;
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(tester.widget<Texture>(find.byType(Texture)).textureId, 32);
 
           closeAck.complete();
           await closing;
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
 
           expect(mobile.current.activeSessionId, nextPeer);
           expect(tester.widget<Texture>(find.byType(Texture)).textureId, 32);
@@ -396,11 +396,11 @@ void main() {
               replacementClose = mobile.controller.disconnectActiveSession();
               await tester.pump();
           }
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
 
           closeAck.complete();
           await closing;
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           final afterOldAck = mobile.current;
           final hadTextureAfterOldAck = find
               .byType(Texture)
@@ -414,7 +414,7 @@ void main() {
             await replacementClose;
             mobile.textures[next]!.complete(32);
             await replacement;
-            await tester.pumpAndSettle();
+            await tester.pump(const Duration(milliseconds: 120));
             expect(mobile.current.activeSessionId, isNull);
             expect(mobile.current.activeTextureId, isNull);
           } else {
@@ -444,7 +444,7 @@ void main() {
         expect(mobile.disconnectAttempts, [current]);
         ack.complete();
         await closing;
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(mobile.current.activeSessionId, isNull);
         expect(mobile.current.activeTextureId, isNull);
         expect(find.byType(Texture), findsNothing);
@@ -462,7 +462,7 @@ Future<_FakeMobile> _connectedMobile(
   final mobile = _FakeMobile(tester, platform);
   mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
   await mobile.mount();
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
   final connecting = mobile.controller.connectById(
     remoteId: 'same-peer',
     password: 'synthetic',
@@ -470,7 +470,7 @@ Future<_FakeMobile> _connectedMobile(
   await tester.pump();
   await _finishMobileRegistration(mobile, mobile.latestAttempt, 12);
   await connecting;
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
   expect(tester.widget<Texture>(find.byType(Texture)).textureId, 12);
   return mobile;
 }

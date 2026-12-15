@@ -23,8 +23,6 @@ class WgcSession {
   };
 
  public:
-  virtual void Release() = 0;
-
   virtual int Initialize(HWND hwnd) = 0;
   virtual int Initialize(HMONITOR hmonitor) = 0;
 

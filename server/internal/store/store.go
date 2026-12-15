@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS account_devices (
 	public_key TEXT NOT NULL UNIQUE,
 	fingerprint TEXT NOT NULL,
 	host_name TEXT NOT NULL DEFAULT '',
+	wake_mac TEXT NOT NULL DEFAULT '',
 	alias TEXT NOT NULL DEFAULT '',
 	groups_json TEXT NOT NULL DEFAULT '[]',
 	platform TEXT NOT NULL DEFAULT '',
@@ -177,6 +178,15 @@ CREATE TABLE IF NOT EXISTS router_lan_hosts (
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	var hasWakeMAC bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_devices') WHERE name = 'wake_mac')`).Scan(&hasWakeMAC); err != nil {
+		return fmt.Errorf("inspect account_devices: %w", err)
+	}
+	if !hasWakeMAC {
+		if _, err := s.db.Exec(`ALTER TABLE account_devices ADD COLUMN wake_mac TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migrate account_devices.wake_mac: %w", err)
+		}
 	}
 	return nil
 }

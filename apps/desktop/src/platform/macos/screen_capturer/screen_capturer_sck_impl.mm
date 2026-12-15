@@ -16,6 +16,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/graphics/IOGraphicsLib.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOSurface/IOSurface.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <chrono>
@@ -31,6 +32,7 @@
 #include "mac_capture_startup_timing.h"
 #include <display_stream_id.h>
 #include "rd_log.h"
+#include "screen_lock_monitor.h"
 #include "sdr_color.h"
 #include "i444_frame.h"
 #include "privacy_controller.h"
@@ -149,6 +151,12 @@ static std::string NSErrorToString(NSError *error) {
   return std::string(domain ? domain : "NSError") + ":" +
       std::to_string(error.code) + " " + (description ? description : "") +
       (reason ? std::string(" reason=") + reason : "");
+}
+
+static bool CaptureWasDeniedOrStopped(NSError* error) {
+  return [error.domain isEqualToString:SCStreamErrorDomain] &&
+         (error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+          error.code == SCStreamErrorMissingEntitlements);
 }
 
 static void RetainCapturedPixelBuffer(void *owner) {
@@ -289,7 +297,7 @@ API_AVAILABLE(macos(14.0))
 - (instancetype)initWithCapturer:(ScreenCapturerSckImpl *)capturer;
 
 - (void)onShareableContentCreated:(SCShareableContent *)content generation:(uint64_t)generation
-                       revision:(uint64_t)revision;
+                       revision:(uint64_t)revision error:(NSError*)error;
 
 // Called just before the capturer is destroyed. This avoids a dangling pointer,
 // and prevents any new calls into a deleted capturer. If any method-call on the
@@ -377,6 +385,9 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
 
   Clock::time_point suspended_since_{};
   Clock::time_point next_recovery_{};
+  ScreenLockMonitor lock_monitor_;
+  bool idle_ = false;
+  IOPMAssertionID activity_id_ = kIOPMNullAssertionID;
   bool invalid_stream_id_logged_ = false;
   bool native_output_logged_ = false;
   PrivacyController* privacy_ = nullptr;
@@ -392,7 +403,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   // Called by SckHelper when shareable content is returned by ScreenCaptureKit. `content` will be
   // nil if an error occurred. May run on an arbitrary thread.
   void OnShareableContentCreated(SCShareableContent *content, uint64_t generation,
-                                uint64_t revision);
+                                uint64_t revision, NSError* error);
   void ConfigurationFinished(SCStream* source, uint64_t generation, uint64_t revision,
                              bool complete, SCStreamConfiguration* configuration,
                              NSError* error);
@@ -412,7 +423,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   // cache; no explicit invalidation is needed here.
   void PrivacyCoversChanged() { StartOrReconfigureCapturer(); }
   void CaptureStopped(SCStream* source, NSError* error);
-  void CaptureSuspended(SCStream* source);
+  void CapturePaused(SCStream* source, bool idle);
   // Called by SckHelper to notify of a newly captured frame. May run on an arbitrary thread.
   void OnNewCVPixelBuffer(SCStream* source, CVPixelBufferRef pixelBuffer);
 
@@ -422,6 +433,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   // shareable content, and the completion-handler will either start a new stream, or reconfigure
   // the existing stream. Runs on the caller's thread.
   void StartOrReconfigureCapturer();
+  void WakeDisplayLocked();
+  void EndCaptureActivityLocked();
   void RecoverCapture(uint64_t generation, const std::string& reason,
                       SCStream* stopped_stream = nil, bool retry = true);
   // Helper object to receive Objective-C callbacks from ScreenCaptureKit and call into this C++
@@ -584,25 +597,26 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
     }
   }
 
-  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-  __block SCShareableContent *content = nil;
-  __block NSError *capture_error = nil;
-
-  [SCShareableContent
-      getShareableContentWithCompletionHandler:^(SCShareableContent *result, NSError *error) {
-        if (error) {
+  // Initialization may precede a connection. Use online display IDs while
+  // locked or asleep so a stalled SCK prefetch cannot delay Start's wake.
+  const auto main_display = CGMainDisplayID();
+  lock_monitor_.Poll();
+  SCShareableContent* content = nil;
+  if (!lock_monitor_.IsLocked() && main_display && !CGDisplayIsAsleep(main_display)) {
+    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+    __block SCShareableContent* result = nil;
+    __block NSError* capture_error = nil;
+    [SCShareableContent getShareableContentWithCompletionHandler:
+        ^(SCShareableContent* value, NSError* error) {
+          result = value;
           capture_error = error;
-          LOG_ERROR("Failed to get shareable content: {}", NSErrorToString(error));
-        } else {
-          content = result;
-        }
-        dispatch_semaphore_signal(sema);
-      }];
-  const bool completed = dispatch_semaphore_wait(
-      sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
-  if (completed && [capture_error.domain isEqualToString:SCStreamErrorDomain] &&
-      capture_error.code == SCStreamErrorUserDeclined) {
-    return -1;
+          dispatch_semaphore_signal(sema);
+        }];
+    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0) {
+      if (CaptureWasDeniedOrStopped(capture_error)) return -1;
+      if (capture_error) LOG_WARN("SCK prefetch failed: {}", NSErrorToString(capture_error));
+      else content = result;
+    }
   }
 
   // Seed the retry cache with the startup enumeration while it is fresh.
@@ -611,7 +625,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   // should never pay for another one. The same revision keying and validity
   // window apply, so privacy cover changes and expiry force re-enumeration
   // exactly as they do for capture-time seeding.
-  if (completed && !capture_error && content) {
+  if (content.displays.count) {
     std::lock_guard<std::mutex> lock(lock_);
     cached_content_ = content;
     cached_content_revision_ = GetMacPrivacyCaptureState().revision;
@@ -619,10 +633,8 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   }
 
   std::vector<CGDirectDisplayID> display_ids;
-  if (completed && !capture_error) {
-    for (SCDisplay *display in content.displays)
-      display_ids.push_back(display.displayID);
-  }
+  display_ids.reserve(content.displays.count);
+  for (SCDisplay *display in content.displays) display_ids.push_back(display.displayID);
 
   if (display_ids.empty()) {
     // Sleeping displays can disappear from ScreenCaptureKit before a peer
@@ -672,6 +684,21 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   return 0;
 }
 
+void ScreenCapturerSckImpl::WakeDisplayLocked() {
+  // Keep the ID across retries. IOKit updates or replaces it as the user's
+  // display sleep timer expires. A sleep inhibitor alone cannot wake a Mac.
+  const auto result = IOPMAssertionDeclareUserActivity(
+      CFSTR("Farlink remote control"), kIOPMUserActiveLocal, &activity_id_);
+  if (result != kIOReturnSuccess) LOG_WARN("Cannot wake the remote display: {}", result);
+}
+
+void ScreenCapturerSckImpl::EndCaptureActivityLocked() {
+  if (activity_id_ != kIOPMNullAssertionID) {
+    IOPMAssertionRelease(activity_id_);
+    activity_id_ = kIOPMNullAssertionID;
+  }
+}
+
 int ScreenCapturerSckImpl::Start(bool show_cursor) {
   SckHelper* helper;
   uint64_t session;
@@ -682,6 +709,12 @@ int ScreenCapturerSckImpl::Start(bool show_cursor) {
       return -1;
     }
     if (capture_requested_) return 0;
+    lock_monitor_.ResetThrottle();
+    lock_monitor_.Poll();
+    if (lock_monitor_.IsLocked() || (current_display_ && CGDisplayIsAsleep(current_display_)))
+      cached_content_ = nil;
+    WakeDisplayLocked();
+    idle_ = false;
     show_cursor_ = show_cursor;
     capture_requested_ = true;
     stream_running_ = received_frame_ = recovery_pending_ = false;
@@ -877,6 +910,7 @@ int ScreenCapturerSckImpl::Destroy() {
 }
 
 int ScreenCapturerSckImpl::Stop() {
+  SCStream* old_stream;
   std::optional<MacCaptureStartupSample> startup;
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -894,37 +928,31 @@ int ScreenCapturerSckImpl::Stop() {
     capture_attempt_started_ = {};
     applied_configuration_ = nil;
     ++configuration_generation_;
-    if (stream_) {
-      LOG_INFO("Stopping stream");
-      [stream_ stopCaptureWithCompletionHandler:nil];
-      stream_ = nil;
-    }
+    old_stream = stream_;
+    stream_ = nil;
+    EndCaptureActivityLocked();
     if (privacy_) privacy_->CaptureChanged(false);
   }
+  [old_stream stopCaptureWithCompletionHandler:nil];
   LogMacCaptureStartup(startup);
   return 0;
 }
 
 void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *content,
-                                                     uint64_t generation, uint64_t revision) {
+                                                     uint64_t generation, uint64_t revision,
+                                                     NSError* error) {
   {
     std::lock_guard<std::mutex> lock(lock_);
-    // Cache even before the generation check: a completion that arrives after
-    // its attempt was abandoned is useless for that generation, but its
-    // content cost seconds to enumerate and remains perfectly valid input for
-    // the retry. The revision key keeps stale-revision entries unusable, and
-    // screen-parameter changes still invalidate explicitly.
-    if (capture_requested_ && content && content != cached_content_) {
+    // Late completions may describe the desktop from before a lock, display
+    // wake or session change. Never seed a replacement stream from them.
+    if (!capture_requested_ || generation != configuration_generation_) return;
+    if (content.displays.count && content != cached_content_) {
       // The timestamp is only refreshed for genuinely new content: reusing
       // the cached object must not extend its validity window, or retries
       // could keep it alive forever.
       cached_content_ = content;
       cached_content_revision_ = revision;
       cached_content_time_ = Clock::now();
-    }
-    if (!capture_requested_ || generation != configuration_generation_) {
-      LOG_INFO("Ignoring stale ScreenCaptureKit display refresh after stop");
-      return;
     }
     configuration_in_flight_ = false;
     enumeration_in_flight_ = false;
@@ -937,8 +965,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     return;
   }
 
-  if (!content) {
-    RecoverCapture(generation, "getShareableContent failed");
+  if (error || !content) {
+    RecoverCapture(generation, "getShareableContent failed: " + NSErrorToString(error),
+                   nil, !CaptureWasDeniedOrStopped(error));
     return;
   }
 
@@ -1244,7 +1273,7 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
   LogMacCaptureStartup(startup);
   if (error) {
     RecoverCapture(generation, "ScreenCaptureKit configuration failed: " +
-                                  NSErrorToString(error));
+                                  NSErrorToString(error), nil, !CaptureWasDeniedOrStopped(error));
     return;
   }
   if (refresh) RetryPrivacyFilter();
@@ -1268,9 +1297,12 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
                 : MacCaptureStartupSample::Result::kStopped,
           Clock::now());
     }
-    old_stream = stream_;
+    // A stopped stream has already completed teardown in ScreenCaptureKit.
+    old_stream = stopped_stream ? nil : stream_;
+    if (stopped_stream || suspended_since_ != Clock::time_point{} || !stream_)
+      cached_content_ = nil;
     stream_ = nil;
-    stream_running_ = received_frame_ = false;
+    stream_running_ = received_frame_ = idle_ = false;
     configuration_in_flight_ = reconfigure_pending_ = false;
     enumeration_in_flight_ = false;
     capture_attempt_started_ = {};
@@ -1288,6 +1320,7 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     } else {
       capture_requested_ = false;
       ++capture_session_;
+      EndCaptureActivityLocked();
       LOG_INFO("ScreenCaptureKit capture ended: {}", reason);
     }
     // A replacement stream must never inherit an acknowledged privacy filter.
@@ -1309,10 +1342,29 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
     if (!capture_requested_ || session != capture_session_) return false;
     generation = configuration_generation_;
     const auto now = Clock::now();
+    // A stream can go idle or stop sending samples entirely as WindowServer
+    // switches to loginwindow. Arm a fresh-frame deadline once per transition.
+    // An unchanged desktop can legitimately send idle samples indefinitely.
+    const auto edge = lock_monitor_.Poll(now);
+    const bool transition = edge.became_locked || edge.became_unlocked;
+    if (transition) cached_content_ = nil;
+    if (edge.became_locked) WakeDisplayLocked();
+    if (stream_running_ && suspended_since_ == Clock::time_point{}) {
+      if (transition) {
+        suspended_since_ = now;
+      } else if (idle_ && current_display_ && CGDisplayIsAsleep(current_display_)) {
+        WakeDisplayLocked();
+        suspended_since_ = now;
+      }
+      // A sleeping display may stop sending even status-only buffers. A new
+      // image clears this flag before the next health check on a live stream.
+      idle_ = true;
+    }
     if (recovery_pending_) {
       if (now >= next_recovery_) {
         recovery_pending_ = false;
         capture_attempt_started_ = {};
+        if (current_display_ && CGDisplayIsAsleep(current_display_)) WakeDisplayLocked();
         retry = true;
       }
     } else if (enumeration_in_flight_) {
@@ -1344,7 +1396,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
       // applies once the stream start has actually completed.
       failure = "ScreenCaptureKit did not deliver its first frame";
     } else if (suspended_since_ != Clock::time_point{} &&
-               now - suspended_since_ >= kCaptureStartTimeout) {
+               now - suspended_since_ >= kFirstFrameTimeout) {
       failure = "ScreenCaptureKit frame updates remained suspended";
     }
   }
@@ -1357,17 +1409,17 @@ void ScreenCapturerSckImpl::CaptureStopped(SCStream* source, NSError* error) {
   if (!source) return;
   // The system's explicit Stop Sharing action cancels capture until the next
   // connection. Only unexpected/system interruptions should restart it.
-  const bool user_stopped = [error.domain isEqualToString:SCStreamErrorDomain] &&
-      error.code == SCStreamErrorUserStopped;
   RecoverCapture(0, "ScreenCaptureKit stream stopped: " + NSErrorToString(error),
-                 source, !user_stopped);
+                 source, !CaptureWasDeniedOrStopped(error));
 }
 
-void ScreenCapturerSckImpl::CaptureSuspended(SCStream* source) {
+void ScreenCapturerSckImpl::CapturePaused(SCStream* source, bool idle) {
   std::lock_guard lock(lock_);
-  if (capture_requested_ && source == stream_ &&
-      suspended_since_ == Clock::time_point{}) {
+  if (!capture_requested_ || source != stream_) return;
+  idle_ = idle;
+  if (!idle && suspended_since_ == Clock::time_point{}) {
     suspended_since_ = Clock::now();
+    if (current_display_ && CGDisplayIsAsleep(current_display_)) WakeDisplayLocked();
   }
 }
 
@@ -1427,6 +1479,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     if (!received_frame_ && startup_timing_.Pending())
       startup = startup_timing_.FirstFrame(Clock::now());
     received_frame_ = true;
+    idle_ = false;
     suspended_since_ = {};
     recovery_attempt_ = 0;
     callback = _on_data;
@@ -1535,7 +1588,7 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   if (cached) {
     // Dispatch through the completion queue like a real enumeration callback
     // so ordering and the capturer-lock deferral pattern stay identical.
-    [local_helper onShareableContentCreated:cached generation:generation revision:revision];
+    [local_helper onShareableContentCreated:cached generation:generation revision:revision error:nil];
     return;
   }
 
@@ -1546,12 +1599,7 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
     if (enumeration_ms >= 1000) {
       LOG_INFO("ScreenCaptureKit content enumeration took {} ms", enumeration_ms);
     }
-    if (error) {
-      LOG_ERROR("getShareableContent failed: {}", NSErrorToString(error));
-      [local_helper onShareableContentCreated:nil generation:generation revision:revision];
-      return;
-    }
-    [local_helper onShareableContentCreated:content generation:generation revision:revision];
+    [local_helper onShareableContentCreated:content generation:generation revision:revision error:error];
   };
   [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                            onScreenWindowsOnly:NO
@@ -1624,11 +1672,11 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   });
 }
 - (void)onShareableContentCreated:(SCShareableContent *)content generation:(uint64_t)generation
-                       revision:(uint64_t)revision {
+                       revision:(uint64_t)revision error:(NSError*)error {
   dispatch_async(_completion_queue, ^{
     std::lock_guard<std::mutex> lock(self->_capturer_lock);
     if (self->_capturer)
-      self->_capturer->OnShareableContentCreated(content, generation, revision);
+      self->_capturer->OnShareableContentCreated(content, generation, revision, error);
   });
 }
 
@@ -1652,16 +1700,16 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
     const bool suspended = frame_status == SCFrameStatusBlank ||
                            frame_status == SCFrameStatusSuspended ||
                            frame_status == SCFrameStatusStopped;
-    // Idle/started/unknown status has no work. Do not contend with capture
-    // configuration, teardown or a previous callback for the lifetime lock.
-    if (!suspended && frame_status != SCFrameStatusComplete) return;
+    const bool idle = frame_status == SCFrameStatusIdle;
+    if (!suspended && !idle && frame_status != SCFrameStatusComplete &&
+        frame_status != SCFrameStatusStarted) return;
 
     std::lock_guard<std::mutex> lock(_capturer_lock);
     if (!_capturer) return;
-    // Suspension status-only buffers may have no image. Report them before
-    // asking for a pixel buffer, as before.
-    if (suspended) {
-      _capturer->CaptureSuspended(stream);
+    // Status-only samples cannot satisfy a first-frame or lock-transition
+    // deadline. Only delivery of a valid new image clears that deadline.
+    if (suspended || idle) {
+      _capturer->CapturePaused(stream, idle);
       return;
     }
     // The sample buffer owns its image for the duration of this callback.

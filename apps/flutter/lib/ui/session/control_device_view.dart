@@ -116,6 +116,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
     if (shouldLock != _pointerLockRequested) {
       _pointerLockRequested = shouldLock;
+      if (shouldLock && !_focusNode.hasPrimaryFocus) {
+        _focusNode.requestFocus();
+      }
       unawaited(
         FarlinkNativeBridge.setPointerLock(shouldLock).then((ok) {
           if (!mounted) return;
@@ -125,6 +128,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           } else if (!shouldLock && _pointerLocked) {
             setState(() => _pointerLocked = false);
           } else if (shouldLock && ok && !_pointerLocked) {
+            if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
+              _focusNode.requestFocus();
+            }
             setState(() => _pointerLocked = true);
           }
         }),
@@ -194,6 +200,25 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     if (!node.hasPrimaryFocus || !_canFocusViewport) {
       return KeyEventResult.ignored;
+    }
+    if (_pointerLocked && event is KeyDownEvent) {
+      final pressed = HardwareKeyboard.instance.physicalKeysPressed;
+      final ctrlDown =
+          pressed.contains(PhysicalKeyboardKey.controlLeft) ||
+          pressed.contains(PhysicalKeyboardKey.controlRight);
+      final altDown =
+          pressed.contains(PhysicalKeyboardKey.altLeft) ||
+          pressed.contains(PhysicalKeyboardKey.altRight);
+      if (ctrlDown && altDown) {
+        _autoLockEscaped = true;
+        _pointerLockRequested = false;
+        if (_pointerLocked) {
+          setState(() => _pointerLocked = false);
+        }
+        unawaited(FarlinkNativeBridge.setPointerLock(false));
+        _syncPointerLockAndCursor();
+        return KeyEventResult.handled;
+      }
     }
     if (event is KeyUpEvent) {
       if (_pendingModifiers[key] case final pending?) {
@@ -523,11 +548,20 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       FarlinkNativeBridge.setPointerLockHandlers(
         onRelativeMouseDelta: (dx, dy) {
           if (!mounted || !_pointerLocked) return;
+          if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
+            _focusNode.requestFocus();
+          }
           _controller.sendRelativeMouse(dx: dx, dy: dy);
         },
         onPointerLockChanged: (locked) {
           if (!mounted) return;
+          if (!locked && (_pointerLocked || _pointerLockRequested)) {
+            _autoLockEscaped = true;
+          }
           if (!locked) _pointerLockRequested = false;
+          if (locked && _canFocusViewport && !_focusNode.hasPrimaryFocus) {
+            _focusNode.requestFocus();
+          }
           if (_pointerLocked != locked) {
             setState(() => _pointerLocked = locked);
           }
@@ -967,6 +1001,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   remoteId: s.remoteId,
                   displayName: s.displayName,
                   status: s.status,
+                  connectionPhase: s.connectionPhase,
+                  connectionDetail: s.connectionDetail,
+                  connectionMode: s.connectionMode,
                   isConnected: s.isConnected,
                   traversal: s.traversal,
                   width: s.width,
@@ -1132,6 +1169,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               child: _VideoViewport(
                 textureId: state.activeTextureId,
                 status: session.status,
+                connectionPhase: session.connectionPhase,
+                connectionDetail: session.connectionDetail,
+                connectionMode: session.connectionMode,
+                traversal: session.traversal,
                 sourceWidth: session.width,
                 sourceHeight: session.height,
                 credentialRejected: session.credentialRejected,
@@ -1227,6 +1268,35 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               onResetZoom: _resetMobileZoom,
               onOpenTextInput: () => _enterRemoteText(ctrl),
               onDisconnect: () => unawaited(_handleMobileBack(ctrl)),
+            ),
+
+          if (_pointerLocked && !state.mobileViewer)
+            Positioned(
+              top: (state.fullscreen ? 14 : barHeight + 10),
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xB8111418),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0x33FFFFFF)),
+                    ),
+                    child: const Text(
+                      '鼠标已吸附锁定 · 按 Ctrl+Alt 释放',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFFE5E7EB),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
 
           // Top HotZone trigger strip for desktop fullscreen mode (`HotZoneOverlay`)
@@ -1514,6 +1584,10 @@ class _VideoViewport extends StatelessWidget {
   const _VideoViewport({
     required this.textureId,
     required this.status,
+    this.connectionPhase = '',
+    this.connectionDetail = '',
+    this.connectionMode = 'auto',
+    this.traversal = 'unknown',
     required this.sourceWidth,
     required this.sourceHeight,
     required this.credentialRejected,
@@ -1549,6 +1623,10 @@ class _VideoViewport extends StatelessWidget {
 
   final int? textureId;
   final String status;
+  final String connectionPhase;
+  final String connectionDetail;
+  final String connectionMode;
+  final String traversal;
   final int sourceWidth;
   final int sourceHeight;
   final bool credentialRejected;
@@ -1650,22 +1728,15 @@ class _VideoViewport extends StatelessWidget {
         status != 'connected' ||
         sourceWidth <= 0 ||
         sourceHeight <= 0) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(
-              LucideIcons.loaderCircle,
-              size: 26,
-              color: Color(0xFF9CA3AF),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              status == 'connected' ? '等待远端视频帧…' : '正在建立连接…',
-              style: const TextStyle(fontSize: 13, color: Color(0xFFD1D5DB)),
-            ),
-          ],
-        ),
+      return _ConnectionProgressOverlay(
+        displayName: displayName,
+        status: status,
+        connectionPhase: connectionPhase,
+        connectionDetail: connectionDetail,
+        connectionMode: connectionMode,
+        traversal: traversal,
+        hasTexture: textureId != null,
+        onCancel: onDisconnect,
       );
     }
 
@@ -2570,7 +2641,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       return;
     }
     final geometry = (remote, picture, visible);
-    if (geometry == _shellGeometry) return;
+    if (_shellBound && geometry == _shellGeometry) return;
     _shellGeometry = geometry;
     List<double> bounds(Rect rect) => [rect.left, rect.top, rect.width, rect.height];
     unawaited(_shellCommand('viewport', {
@@ -2578,7 +2649,11 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       'picture': bounds(picture),
       'visible': bounds(visible),
     }).then((bound) {
-      if (mounted && _shellGeometry == geometry) _shellBound = bound;
+      if (!mounted) return;
+      if (_shellGeometry == geometry) {
+        _shellBound = bound;
+        if (!bound) _shellGeometry = null;
+      }
     }));
   }
 
@@ -3614,6 +3689,331 @@ class _SmallWindowTopBar extends StatelessWidget {
           _ControlCenterButton(onOpen: onOpenMenu),
         ],
       ),
+    );
+  }
+}
+
+class _ConnectionProgressOverlay extends StatefulWidget {
+  const _ConnectionProgressOverlay({
+    required this.displayName,
+    required this.status,
+    required this.connectionPhase,
+    required this.connectionDetail,
+    required this.connectionMode,
+    required this.traversal,
+    required this.hasTexture,
+    required this.onCancel,
+  });
+
+  final String displayName;
+  final String status;
+  final String connectionPhase;
+  final String connectionDetail;
+  final String connectionMode;
+  final String traversal;
+  final bool hasTexture;
+  final VoidCallback onCancel;
+
+  @override
+  State<_ConnectionProgressOverlay> createState() =>
+      _ConnectionProgressOverlayState();
+}
+
+class _ConnectionProgressOverlayState extends State<_ConnectionProgressOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 950),
+  )..repeat();
+  late final DateTime _startedAt = DateTime.now();
+  Timer? _elapsedTimer;
+  int _elapsedTenths = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _elapsedTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      if (!mounted) return;
+      final tenths =
+          DateTime.now().difference(_startedAt).inMilliseconds ~/ 100;
+      if (tenths != _elapsedTenths) {
+        setState(() => _elapsedTenths = tenths);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _elapsedTimer?.cancel();
+    _spin.dispose();
+    super.dispose();
+  }
+
+  int _activeStepIndex() {
+    if (widget.status == 'connected' ||
+        widget.connectionPhase == 'waiting_frame' ||
+        widget.connectionPhase == 'connected') {
+      return 3;
+    }
+    return switch (widget.connectionPhase) {
+      'authenticating' => 2,
+      'gathering' ||
+      'ice_checking' ||
+      'turn_connecting' ||
+      'lan_connecting' => 1,
+      _ => widget.traversal != 'unknown' ? 1 : 0,
+    };
+  }
+
+  String _headline(int step) {
+    if (widget.status == 'connected' || step == 3) {
+      return widget.hasTexture ? '正在接收远端视频首帧…' : '正在初始化视频解码画面…';
+    }
+    return switch (widget.connectionPhase) {
+      'lan_connecting' => '正在建立局域网直连…',
+      'gathering' => '正在收集网络穿透候选地址…',
+      'ice_checking' => '正在协商 P2P 穿透路径…',
+      'turn_connecting' => '正在建立中转安全通道…',
+      'authenticating' => '正在进行设备信任与安全验证…',
+      'signaling' => '正在连接信令服务器…',
+      _ => '正在建立远程连接…',
+    };
+  }
+
+  String _routeBadge() {
+    if (widget.connectionDetail.isNotEmpty) return widget.connectionDetail;
+    if (widget.traversal == 'lan' || widget.connectionMode == 'direct') {
+      return '局域网直连';
+    }
+    if (widget.traversal == 'direct') return 'P2P 直连';
+    if (widget.traversal == 'relay' ||
+        widget.connectionPhase == 'turn_connecting') {
+      return '中转通道';
+    }
+    return '智能选路';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final step = _activeStepIndex();
+    final tokens = FarlinkTokens.of(context);
+    final accent = tokens.brandBlue;
+    const steps = [
+      ('信令通道', '连接节点'),
+      ('路径协商', '直连/打洞/中转'),
+      ('安全认证', '加密握手'),
+      ('视频首帧', '解码渲染'),
+    ];
+    final elapsedText = '${(_elapsedTenths / 10).toStringAsFixed(1)}s';
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 280;
+        return Center(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 10 : 20,
+              vertical: compact ? 8 : 16,
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Container(
+                padding: compact
+                    ? const EdgeInsets.fromLTRB(14, 12, 14, 12)
+                    : const EdgeInsets.fromLTRB(22, 22, 22, 18),
+                decoration: BoxDecoration(
+                  color: const Color(0xCC13161D),
+                  borderRadius: BorderRadius.circular(compact ? 12 : 18),
+                  border: Border.all(color: const Color(0x26FFFFFF)),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x45000000),
+                      blurRadius: 28,
+                      offset: Offset(0, 12),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: accent.withValues(alpha: 0.12),
+                      ),
+                    ),
+                    RotationTransition(
+                      turns: _spin,
+                      child: Icon(
+                        LucideIcons.loaderCircle,
+                        size: 30,
+                        color: accent,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (widget.displayName.isNotEmpty) ...[
+                Text(
+                  widget.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFF9FAFB),
+                  ),
+                ),
+                const SizedBox(height: 4),
+              ],
+              Text(
+                _headline(step),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: Color(0xFFD1D5DB),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: accent.withValues(alpha: 0.35)),
+                    ),
+                    child: Text(
+                      _routeBadge(),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: accent,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    elapsedText,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: Color(0xFF9CA3AF),
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var i = 0; i < steps.length; i++) ...[
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: i < step
+                                  ? const Color(0xFF10B981)
+                                  : i == step
+                                  ? accent
+                                  : const Color(0xFF262B36),
+                              border: Border.all(
+                                color: i <= step
+                                    ? const Color(0x44FFFFFF)
+                                    : const Color(0xFF374151),
+                              ),
+                            ),
+                            child: Center(
+                              child: i < step
+                                  ? const Icon(
+                                      LucideIcons.check,
+                                      size: 12,
+                                      color: Color(0xFFFFFFFF),
+                                    )
+                                  : Text(
+                                      '${i + 1}',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: i == step
+                                            ? const Color(0xFFFFFFFF)
+                                            : const Color(0xFF9CA3AF),
+                                      ),
+                                    ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            steps[i].$1,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: i == step
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: i <= step
+                                  ? const Color(0xFFF3F4F6)
+                                  : const Color(0xFF6B7280),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            steps[i].$2,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 9.5,
+                              color: Color(0xFF6B7280),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (i < steps.length - 1)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Container(
+                          width: 14,
+                          height: 1.5,
+                          color: i < step
+                              ? const Color(0xFF10B981)
+                              : const Color(0xFF374151),
+                        ),
+                      ),
+                  ],
+                ],
+              ),
+              SizedBox(height: compact ? 10 : 16),
+              ShadButton.outline(
+                size: ShadButtonSize.sm,
+                onPressed: widget.onCancel,
+                child: const Text('取消连接'),
+              ),
+            ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

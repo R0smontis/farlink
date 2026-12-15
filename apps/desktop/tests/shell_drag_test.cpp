@@ -112,6 +112,8 @@ struct Harness {
     staging_viewer = state / "stage-viewer";
     staging_host = state / "stage-host";
     trash = state / "trash";
+    desktop = root / "Desktop";
+    downloads = root / "Downloads";
 
     Controller::Callbacks viewer_callbacks;
     viewer_callbacks.events = [this](const std::string&) { return a_handler; };
@@ -198,6 +200,9 @@ struct Harness {
       ++directory_at_calls;
       return host_directory;
     };
+    host_callbacks.user_folder = [this](UserFolder folder) {
+      return PathText(folder == UserFolder::Desktop ? desktop : downloads);
+    };
     host_callbacks.notice = [this](const Notice& notice) {
       host_notices.push_back(notice);
     };
@@ -257,6 +262,8 @@ struct Harness {
   fs::path staging_viewer;
   fs::path staging_host;
   fs::path trash;
+  fs::path desktop;
+  fs::path downloads;
   std::vector<std::string> host_files;
   std::string host_directory;
   std::vector<Notice> viewer_notices;
@@ -529,6 +536,8 @@ void TestDropSameNameMultiFile() {
   WriteFile(source_c, "C");
   Harness harness(temp.path / "state");
   harness.host_directory = PathText(destination);
+  fs::create_directories(harness.desktop);
+  fs::create_directories(harness.downloads);
 
   Expect(harness.viewer->DropLocalFiles(
              "host", {PathText(source_a), PathText(source_b), PathText(source_c)},
@@ -556,6 +565,37 @@ void TestDropSameNameMultiFile() {
          "move drop deletes local source after ACK");
   Expect(FileContents(destination).count("MOVE") == 1,
          "move drop content published");
+  Expect(fs::is_empty(harness.desktop) && fs::is_empty(harness.downloads),
+         "a specific shell folder takes priority over both fallbacks");
+}
+
+void TestDropFallbackFolders() {
+  TempDir temp("drop-fallback");
+  Harness harness(temp.path / "host");
+  const auto source = temp.path / "viewer" / "report.txt";
+  WriteFile(source, "incoming");
+  WriteFile(harness.desktop / "report.txt", "existing");
+  fs::create_directories(harness.downloads);
+
+  Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, .3f, .4f, false),
+         "drop over a non-shell window queued");
+  Expect(harness.PumpUntil([&] { return FileCount(harness.desktop) == 2; }),
+         "an unresolved drop reaches the host Desktop");
+  Expect(ReadFile(harness.desktop / "report.txt") == "existing" &&
+             FileContents(harness.desktop).count("incoming") &&
+             fs::is_empty(harness.downloads) && ReadFile(source) == "incoming",
+         "Desktop fallback preserves existing names and leaves the copy source alone");
+
+  // The shell saw a folder that disappeared before the drop was resolved.
+  harness.host_directory = PathText(temp.path / "stale");
+  harness.desktop = temp.path / "no-desktop";
+  Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, .3f, .4f, true),
+         "drop with a missing Desktop queued");
+  Expect(harness.PumpUntil([&] { return !fs::exists(source); }) &&
+             ReadFile(harness.downloads / "report.txt") == "incoming",
+         "Downloads receives a verified move when both preferred folders are missing");
+  Expect(!harness.HasNotice(harness.viewer_notices, NoticeCode::kNoHostTarget),
+         "successful fallback does not report a missing target");
 }
 
 void TestDropFailureKeepsSource() {
@@ -563,23 +603,26 @@ void TestDropFailureKeepsSource() {
   const auto source = temp.path / "a.txt";
   WriteFile(source, "alpha");
   Harness harness(temp.path / "state");
-  harness.host_directory.clear();
+  WriteFile(harness.desktop, "regular file");
   Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, 0.2f, 0.3f,
                                         true),
          "drop request queued");
   harness.Pump(40);
-  Expect(fs::exists(source), "failed drop keeps source");
-  Expect(harness.HasNotice(harness.viewer_notices,
-                           NoticeCode::kNoHostTarget),
-         "failed drop reports no host target");
+  Expect(ReadFile(source) == "alpha" && ReadFile(harness.desktop) == "regular file",
+         "a failed move preserves the source and refuses an invalid Desktop");
+  Expect(harness.HasNotice(harness.viewer_notices, NoticeCode::kNoHostTarget) &&
+             harness.viewer_notices.back().message == "directory_unavailable",
+         "missing fallback directories report the host target error");
 
+  fs::create_directories(harness.downloads);
   harness.map_ok = false;
   harness.viewer_notices.clear();
   Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, 0.2f, 0.3f,
                                         true),
          "drop is queued before host mapping");
   harness.Pump(40);
-  Expect(fs::exists(source), "host mapping failure keeps source");
+  Expect(fs::exists(source) && fs::is_empty(harness.downloads),
+         "failed host display validation cannot use a fallback");
   Expect(harness.HasNotice(harness.viewer_notices,
                            NoticeCode::kNoHostTarget),
          "host mapping failure reports no host target");
@@ -735,6 +778,7 @@ int main() {
   TestCancel();
   TestWrongSession();
   TestDropSameNameMultiFile();
+  TestDropFallbackFolders();
   TestDropFailureKeepsSource();
   TestNoBytesBeforeFinish();
   TestMoveTargetFailureRetainsSource();

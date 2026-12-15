@@ -53,7 +53,7 @@ void main() {
             child: const FarlinkApp(),
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(
           find.byType(mobile ? MobileHomeShell : RemoteAssistPage),
           findsOneWidget,
@@ -85,7 +85,7 @@ void main() {
           height: 1080,
         );
         controller.sample(session: session);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         if (!mobile) {
           expect(find.byKey(const ValueKey('session-network-toggle')), findsOneWidget);
         } else {
@@ -96,7 +96,7 @@ void main() {
           traversal: 'direct',
         );
         controller.sample(session: connected);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('直连'), findsNothing);
         expect(find.text('网络状态'), findsNothing);
         rootBuilds = sessionBuilds = panelBuilds = 0;
@@ -117,9 +117,9 @@ void main() {
         final hiddenBuilds = (rootBuilds, sessionBuilds, panelBuilds);
         if (mobile) {
           await tester.tap(find.text('操作'));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           await tester.tap(find.text('网络状态'));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(find.text('12.5 ms'), findsWidgets);
           rootBuilds = sessionBuilds = panelBuilds = 0;
           for (var i = 13; i <= 24; i++) {
@@ -129,13 +129,13 @@ void main() {
           expect(find.text('24.5 ms'), findsWidgets);
           expect((rootBuilds, sessionBuilds), (0, 0));
           controller.sample(session: reading(24).copyWith(traversal: 'relay'));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(find.text('安全中转连接'), findsWidgets);
           await tester.tapAt(const Offset(10, 10));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
         } else {
           await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(find.byType(SessionNetworkPanel), findsOneWidget);
           final toggleRect = tester.getRect(
             find.byKey(const ValueKey('session-network-toggle')),
@@ -161,17 +161,18 @@ void main() {
           final duplicatePanelBuilds = panelBuilds - visibleBuilds.$3;
 
           controller.sample(session: reading(24).copyWith(traversal: 'relay'));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(find.text('安全中转连接'), findsWidgets);
           Brightness brightness() => ShadTheme.of(
             tester.element(find.byType(SessionNetworkPanel)),
           ).brightness;
           expect(brightness(), Brightness.light);
           controller.cycleThemeMode();
-          await tester.pumpAndSettle();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
           expect(brightness(), Brightness.dark);
           await tester.tapAt(const Offset(10, 10));
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           expect(find.byType(SessionNetworkPanel), findsNothing);
           expect(
             (visibleBuilds, duplicatePanelBuilds),
@@ -193,17 +194,17 @@ void main() {
         );
 
         controller.sample(session: connected.copyWith(status: 'failed'));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('与 Peer 的连接已中断'), findsOneWidget);
         controller.sample();
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.byType(ControlDeviceView), findsNothing);
         expect(
           find.byType(mobile ? MobileHomeShell : RemoteAssistPage),
           findsOneWidget,
         );
         await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
 
         expect((idleRootBuilds, hiddenBuilds), (0, (0, 0, 0)));
       },

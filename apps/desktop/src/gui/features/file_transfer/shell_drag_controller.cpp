@@ -1225,11 +1225,25 @@ struct Controller::Impl {
       EraseGesture(gesture, true, false);
       return;
     }
+    // Mapping also verifies that this session may address the selected
+    // interactive display. Only a shell hit-test miss may use a fallback.
+    if (!callbacks.host_shell_allowed || !callbacks.host_shell_allowed()) {
+      ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
+                           "unsupported");
+      EraseGesture(gesture, true, false);
+      return;
+    }
     fs::path destination;
-    std::string directory;
-    if (callbacks.directory_at) directory = callbacks.directory_at(point);
-    if (!callbacks.host_shell_allowed || !callbacks.host_shell_allowed() ||
-        !ValidAbsoluteDirectory(directory, &destination)) {
+    if (callbacks.directory_at)
+      ValidAbsoluteDirectory(callbacks.directory_at(point), &destination);
+    if (destination.empty() && callbacks.user_folder) {
+      for (const auto folder : {UserFolder::Desktop, UserFolder::Downloads}) {
+        if (ValidAbsoluteDirectory(callbacks.user_folder(folder), &destination)) break;
+      }
+    }
+    // Finder/UIA can block while the host locks or revokes this session.
+    if (destination.empty() || !callbacks.host_shell_allowed() ||
+        !callbacks.authorized(gesture->handler, gesture->remote)) {
       ReplyDropUnsupported(gesture->handler, gesture->remote, gesture->id,
                            "directory_unavailable");
       EraseGesture(gesture, true, false);

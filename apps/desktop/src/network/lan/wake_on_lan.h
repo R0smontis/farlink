@@ -32,8 +32,9 @@ std::array<uint8_t, 102> BuildMagicPacket(const MacAddress& mac);
 bool SendMagicPacket(const MacAddress& mac, std::string_view broadcast_ip = {},
                      uint16_t port = 9, std::string* error = nullptr);
 
-// Primary station address used when this device advertises itself for wake.
+// Physical Ethernet/Wi-Fi address on the primary active LAN interface.
 std::optional<MacAddress> GetPrimaryLocalMacAddress();
+std::string GetLocalLanWakeMac();
 
 }  // namespace crossdesk::lan
 

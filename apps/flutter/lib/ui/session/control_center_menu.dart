@@ -14,7 +14,6 @@ import '../../core/local_preferences.dart';
 import '../../core/session_displays.dart';
 import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
-import '../../core/farlink_ffi.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/file_transfer_dialog.dart';
@@ -443,21 +442,34 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       );
     }
 
-    Future<void> lockWindows() async {
+    Future<void> runPowerAction({
+      required String op,
+      required String title,
+      required String description,
+      required String confirmLabel,
+      bool destructive = false,
+    }) async {
       widget.onClose();
       final confirmed = await showShadDialog<bool>(
         context: navigatorContext,
         builder: (dialog) => ShadDialog.alert(
-          title: const Text('锁定被控端？'),
+          title: Text(title),
+          description: Text(description),
           actions: [
             ShadButton.outline(
               onPressed: () => Navigator.of(dialog).pop(false),
               child: const Text('取消'),
             ),
-            ShadButton(
-              onPressed: () => Navigator.of(dialog).pop(true),
-              child: const Text('锁定'),
-            ),
+            if (destructive)
+              ShadButton.destructive(
+                onPressed: () => Navigator.of(dialog).pop(true),
+                child: Text(confirmLabel),
+              )
+            else
+              ShadButton(
+                onPressed: () => Navigator.of(dialog).pop(true),
+                child: Text(confirmLabel),
+              ),
           ],
         ),
       );
@@ -467,15 +479,35 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           current.remoteId != session.remoteId || current.displays.binding != session.displays.binding) {
         return;
       }
-      final result = FarlinkCoreFfi.activeInstance?.sessionTool(
-        session.remoteId,
-        {'op': 'lock_windows_bound', 'display_binding': session.displays.binding},
-      );
-      ctrl.emitToast(
-        result?['ok'] == true ? '已发送锁屏请求' : '无法锁定被控端',
-        isError: result?['ok'] != true,
+      await ctrl.sendPowerAction(
+        remoteId: session.remoteId,
+        op: op,
+        displayBinding: session.displays.binding,
       );
     }
+
+    Future<void> lockWindows() => runPowerAction(
+      op: 'lock_windows_bound',
+      title: '锁定被控端？',
+      description: '将立即锁定远端电脑屏幕。',
+      confirmLabel: '锁定',
+    );
+
+    Future<void> rebootRemote() => runPowerAction(
+      op: 'reboot_remote_bound',
+      title: '重启被控端？',
+      description: '远端设备将立即重启，未保存的数据可能会丢失。',
+      confirmLabel: '重启',
+      destructive: true,
+    );
+
+    Future<void> shutdownRemote() => runPowerAction(
+      op: 'shutdown_remote_bound',
+      title: '关闭被控端？',
+      description: '远端设备将立即关机，未保存的数据可能会丢失。',
+      confirmLabel: '关机',
+      destructive: true,
+    );
 
     void fullscreen() {
       widget.onClose();
@@ -1129,14 +1161,34 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             _SubGroup.privacyMode,
             icon: LucideIcons.eyeOff,
           ),
-          if (interactive && session.platform == 'windows' && session.displays.binding != null) ...[
-            divider(),
-            row(
-              '立即锁定被控端',
-              lockWindows,
-              icon: LucideIcons.lock,
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
+          if (interactive && session.displays.binding != null) ...[
+            if (session.platform == 'windows') ...[
+              divider(),
+              row(
+                '立即锁定被控端',
+                lockWindows,
+                icon: LucideIcons.lock,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
+            ],
+            if (session.supportsPowerActions ||
+                session.platform == 'windows' ||
+                session.platform == 'macos' ||
+                session.platform == 'linux') ...[
+              if (session.platform != 'windows') divider(),
+              row(
+                '重启被控端',
+                rebootRemote,
+                icon: LucideIcons.rotateCw,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
+              row(
+                '关闭被控端',
+                shutdownRemote,
+                icon: LucideIcons.power,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
+            ],
           ],
         ],
         _Group.peripherals => [

@@ -87,10 +87,18 @@ func (s *Server) handleListRouters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "db_error", "Failed to list routers")
 		return
 	}
+	online := 0
 	for i := range routers {
 		routers[i].Online = s.hub.IsRouterOnline(routers[i].ID)
+		if routers[i].Online {
+			online++
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"routers": routers})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routers":             routers,
+		"router_online":       online > 0,
+		"online_router_count": online,
+	})
 }
 
 func (s *Server) handleDeleteRouter(w http.ResponseWriter, r *http.Request) {
@@ -117,11 +125,36 @@ func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		MAC string `json:"mac"`
+		MAC      string `json:"mac"`
+		DeviceID string `json:"device_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "Invalid request body")
 		return
+	}
+	if deviceID := strings.TrimSpace(req.DeviceID); strings.TrimSpace(req.MAC) == "" && deviceID != "" {
+		device, err := s.store.GetAccountDevice(user.ID, deviceID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "Device not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "db_error", "Failed to query device")
+			return
+		}
+		req.MAC = device.WakeMAC
+		if req.MAC == "" {
+			devices := []store.AccountDevice{*device}
+			if err := s.store.EnrichWakeMACs(user.ID, devices); err != nil {
+				writeError(w, http.StatusInternalServerError, "db_error", "Failed to query LAN hosts")
+				return
+			}
+			req.MAC = devices[0].WakeMAC
+		}
+		if req.MAC == "" {
+			writeError(w, http.StatusNotFound, "wake_mac_unknown", "No wake MAC is known for this device")
+			return
+		}
 	}
 	mac := store.RouterMAC(req.MAC)
 	if mac == "" {
@@ -143,7 +176,10 @@ func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
 	result, err := s.hub.WakeRouters(ctx, candidates, mac)
 	switch {
 	case err == nil:
-		writeJSON(w, http.StatusOK, result)
+		writeJSON(w, http.StatusOK, struct {
+			signal.RouterWakeResult
+			RouterName string `json:"router_name"`
+		}{result, candidates[result.RouterID].Name})
 	case errors.Is(err, signal.ErrRouterOffline):
 		writeError(w, http.StatusServiceUnavailable, "router_offline", "No bound router is online")
 	case errors.Is(err, context.DeadlineExceeded):

@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "../service/named_pipe_deadline.h"
+#include "../service/service_host.h"
 #include "display_readiness_poll.h"
 #include "usbmmidd_virtual_display.h"
 
@@ -264,7 +265,8 @@ struct DeviceSlots {
 };
 
 bool Failure(std::string* error, DWORD code) {
-  if (error) *error = (code == ERROR_ACCESS_DENIED || code == ERROR_CANCELLED)
+  if (error) *error = (code == ERROR_ACCESS_DENIED || code == ERROR_CANCELLED ||
+                       code == ERROR_ELEVATION_REQUIRED || code == static_cast<DWORD>(E_ACCESSDENIED))
       ? "super_screen_elevation_required" : "super_screen_mttvdd_failed:" + std::to_string(code);
   return false;
 }
@@ -306,7 +308,7 @@ bool MttVddDisplay::Available() {
          std::filesystem::is_regular_file(package / L"MttVDD.inf", ec);
 }
 
-bool MttVddDisplay::Start(std::string* error) {
+bool MttVddDisplay::Start(Mode mode, std::string* error) {
   GUID id{};
   wchar_t token[39]{};
   if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, token, 39))
@@ -316,18 +318,34 @@ bool MttVddDisplay::Start(std::string* error) {
       FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
       PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, nullptr);
   if (pipe_ == INVALID_HANDLE_VALUE) return Failure(error, GetLastError());
-  const auto helper = ExecutableDirectory() / kHelper;
-  const std::wstring args = std::wstring(kMttVddHelperArgument,
-      kMttVddHelperArgument + sizeof(kMttVddHelperArgument) - 1) + L" " + token;
-  SHELLEXECUTEINFOW launch{};
-  launch.cbSize = sizeof(launch);
-  launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-  launch.lpVerb = L"runas";
-  launch.lpFile = helper.c_str();
-  launch.lpParameters = args.c_str();
-  launch.nShow = SW_HIDE;
-  if (!ShellExecuteExW(&launch)) return Failure(error, GetLastError());
-  process_ = launch.hProcess;
+  DWORD expected_pid = 0;
+  if (IsCrossDeskServiceAvailable()) {
+    // The service validates the sibling package and starts the same helper
+    // in this session. Only the pipe GUID crosses IPC; the elevated helper
+    // stages the pinned XML itself. Never retry a service rejection via UAC.
+    const auto package = Package().u8string();
+    const std::string channel(token, token + 38);
+    if (!ProvisionMttVddViaService(std::string(package.begin(), package.end()),
+            channel, mode.width, mode.height, mode.refresh_hz, error)) return false;
+    expected_pid = ProvisionedMttVddHelperPid(channel);
+  } else {
+    // This runs on the provisioning worker, without holding any input or
+    // capture locks. The host continues processing input during consent.
+    const auto helper = ExecutableDirectory() / kHelper;
+    const std::wstring args = std::wstring(kMttVddHelperArgument,
+        kMttVddHelperArgument + sizeof(kMttVddHelperArgument) - 1) + L" " + token;
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L"runas";
+    launch.lpFile = helper.c_str();
+    launch.lpParameters = args.c_str();
+    launch.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&launch)) return Failure(error, GetLastError());
+    process_ = launch.hProcess;
+    expected_pid = GetProcessId(process_);
+  }
+  if (!expected_pid) return Failure(error, ERROR_ACCESS_DENIED);
   Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
   if (!event.value) return Failure(error, GetLastError());
   OVERLAPPED pending{};
@@ -337,7 +355,7 @@ bool MttVddDisplay::Start(std::string* error) {
     if (code == ERROR_IO_PENDING) {
       DWORD bytes = 0;
       HANDLE waits[] = {event.value, process_};
-      if (WaitForMultipleObjects(2, waits, FALSE, 10000) != WAIT_OBJECT_0) {
+      if (WaitForMultipleObjects(process_ ? 2 : 1, waits, FALSE, 10000) != WAIT_OBJECT_0) {
         CancelIoEx(pipe_, &pending);
         GetOverlappedResult(pipe_, &pending, &bytes, TRUE);
         return Failure(error, ERROR_TIMEOUT);
@@ -346,7 +364,7 @@ bool MttVddDisplay::Start(std::string* error) {
     } else if (code != ERROR_PIPE_CONNECTED) return Failure(error, code);
   }
   ULONG pid = 0;
-  if (!GetNamedPipeClientProcessId(pipe_, &pid) || pid != GetProcessId(process_))
+  if (!GetNamedPipeClientProcessId(pipe_, &pid) || pid != expected_pid)
     return Failure(error, ERROR_ACCESS_DENIED);
   return true;
 }
@@ -369,7 +387,7 @@ bool MttVddDisplay::Command(int slot, Mode mode, std::wstring* device, std::stri
 }
 
 bool MttVddDisplay::Add(Mode mode, std::wstring* device, std::string* error) {
-  if (pipe_ == INVALID_HANDLE_VALUE && !Start(error)) {
+  if (pipe_ == INVALID_HANDLE_VALUE && !Start(mode, error)) {
     Close();
     return false;
   }

@@ -10,6 +10,7 @@
 #endif
 
 #include "gui/runtime/account_session_store.h"
+#include "gui/runtime/account_sync_client.h"
 #include "gui/runtime/account_sync_types.h"
 #include "gui/runtime/device_presence_cache.h"
 #include "gui/runtime/trusted_devices.h"
@@ -237,6 +238,16 @@ int main() {
                ev->device.public_key == LowerAscii(peer_c.PublicKey()),
            "account_device_joined event must parse");
 
+    const auto update = ParseAccountServerEvent({
+        {"type", "account_device_updated"},
+        {"device", {{"device_id", "200000001"}, {"alias", "Studio"},
+                    {"host_name", "LOCALHOST.localdomain"},
+                    {"wake_mac", "a0:ad:9f:17:64:85"}}}});
+    Expect(update && update->kind == AccountServerEvent::Kind::DeviceUpdated &&
+               update->device.host_name.empty() && update->device.DisplayName() == "Studio" &&
+               update->device.wake_mac == "a0:ad:9f:17:64:85",
+           "device updates retain the wake target and hide placeholder hostnames");
+
     const nlohmann::json revoked_msg = {
         {"type", "account_device_revoked"},
         {"device_id", "200000001"},
@@ -288,6 +299,8 @@ int main() {
     dev.device_id = "100000002";
     dev.public_key = peer_c.PublicKey();
     dev.alias = "Lab PC";
+    dev.wake_mac = "a0:ad:9f:17:64:85";
+    s.router_state = {true, 2};
     dev.groups = {"grp_1"};
     s.devices.push_back(dev);
     AccountGroup grp;
@@ -300,6 +313,7 @@ int main() {
     const auto loaded = store.Load();
     Expect(loaded.has_value() && loaded->username == "alice" &&
                loaded->devices.size() == 1 && loaded->devices[0].alias == "Lab PC" &&
+               loaded->devices[0].wake_mac == dev.wake_mac && !loaded->router_state.router_online &&
                loaded->groups.size() == 1 && loaded->groups[0].name == "Office",
            "AccountSessionStore::Load must roundtrip session, devices, and groups");
     Expect(store.Clear(), "AccountSessionStore::Clear must succeed");
@@ -363,6 +377,31 @@ int main() {
     Expect(parsed_dev.device_id == "123456789" && parsed_dev.alias.empty() &&
                !parsed_dev.auto_trust_enabled,
            "an omitted or null account opt-in cannot grant trust");
+  }
+
+  // Only changed, locally observed metadata is published back to the account.
+  {
+    auto device = AccountDeviceFromJson({{"host_name", "Lab-PC"},
+                                         {"wake_mac", "a0:ad:9f:17:64:85"}});
+    auto patch = AccountDevicePatch::LocalChanges(device, " LocalHost ", "A0:AD:9F:17:64:85");
+    Expect(!patch.host_name && !patch.wake_mac,
+           "placeholder names and a case-only MAC difference must not trigger a sync loop");
+    patch = AccountDevicePatch::LocalChanges(device, "New-Name", "");
+    Expect(patch.host_name == "New-Name" && !patch.wake_mac && !patch.alias,
+           "a host rename with no usable LAN interface preserves the saved MAC and alias");
+    device.wake_mac_inferred = true;
+    patch = AccountDevicePatch::LocalChanges(device, "Lab-PC", "A0:AD:9F:17:64:85");
+    Expect(!patch.host_name && patch.wake_mac == "A0:AD:9F:17:64:85",
+           "persist the host's MAC even when an ephemeral LAN match agrees");
+    auto status = ParseAccountRouterStatus({{"router_online", true}, {"online_router_count", 2}});
+    Expect(status && status->router_online && status->online_router_count == 2,
+           "the sync response carries the number of usable routers");
+    status = ParseAccountRouterStatus({{"routers", {{{"online", true}}, {{"online", false}}}}});
+    Expect(status && status->router_online && status->online_router_count == 1,
+           "older router lists count only connected routers");
+    status = ParseAccountRouterStatus({{"routers", nlohmann::json::array()}});
+    Expect(status && !status->router_online && status->online_router_count == 0,
+           "an empty router list must clear stale online state");
   }
 
   std::error_code ec;

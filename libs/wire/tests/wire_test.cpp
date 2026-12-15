@@ -128,14 +128,21 @@ int main() {
 
   crossdesk::RemoteAction command{};
   command.type = crossdesk::ControlType::service_command;
-  command.c.flag = crossdesk::ServiceCommandFlag::send_sas;
   crossdesk::RemoteAction parsed_command{};
-  ok &= Expect(parsed_command.from_json(command.to_json()) &&
-                   parsed_command.type ==
-                       crossdesk::ControlType::service_command &&
-                   parsed_command.c.flag ==
-                       crossdesk::ServiceCommandFlag::send_sas,
-               "service command JSON round trip failed");
+  using crossdesk::ServiceCommandFlag;
+  for (auto flag : {ServiceCommandFlag::send_sas, ServiceCommandFlag::lock_workstation,
+                    ServiceCommandFlag::shutdown, ServiceCommandFlag::reboot}) {
+    command.c.flag = flag;
+    ok &= Expect(parsed_command.from_json(command.to_json()) &&
+                     parsed_command.type == crossdesk::ControlType::service_command &&
+                     parsed_command.c.flag == flag,
+                 "service command JSON round trip failed");
+  }
+  for (const char* flag : {"-1", "4", "258", "4294967299", "2.5", "true", "\"3\""}) {
+    ok &= Expect(!parsed_command.from_json(std::string(R"({"type":6,"service_command":{"flag":)") +
+                                           flag + "}}"),
+                 "invalid flag must not narrow to an authorized service command");
+  }
 
   char display_name[] = "Built-in Display";
   char* display_names[] = {display_name};
@@ -323,6 +330,7 @@ int main() {
     crossdesk::RemoteAction capable = crossdesk::MakeHostInformation(
         "Host", {}, true, "1.5.3-20260928");
     capable.i.supports_relative_mouse = true;
+    capable.i.supports_power_actions = true;
     capable.i.supports_shell_file_drag = true;
     capable.i.accepts_host_mute_status = true;
     const auto capable_json = capable.to_json();
@@ -330,6 +338,8 @@ int main() {
     ok &= Expect(parsed_capable.from_json(capable_json) &&
                      parsed_capable.i.supports_relative_mouse,
                  "supports_relative_mouse must survive a JSON round trip");
+    ok &= Expect(parsed_capable.i.supports_power_actions,
+                 "host power actions must survive negotiation");
     ok &= Expect(parsed_capable.i.supports_shell_file_drag,
                  "compatible peers must negotiate shell drag independently of the file browser");
     ok &= Expect(parsed_capable.i.accepts_host_mute_status,
@@ -345,6 +355,8 @@ int main() {
                      "\"display_num\":0,\"displays\":[]}}") &&
                      !legacy_host.i.supports_relative_mouse,
                  "host info without the capability must default to unsupported");
+    ok &= Expect(!legacy_host.i.supports_power_actions,
+                 "legacy hosts must not receive power actions");
     ok &= Expect(!legacy_host.i.supports_shell_file_drag,
                  "legacy peers must not start a native shell drag");
     ok &= Expect(!legacy_host.i.accepts_host_mute_status, "legacy peer must not receive mute status");

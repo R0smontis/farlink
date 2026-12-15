@@ -43,6 +43,7 @@ constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
 
 using VideoCallbackSetter =
     void(__cdecl*)(FarlinkCore*, FarlinkVideoFrameCallback, void*);
+using ShellDragCommand = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
 
 using farlink::windows_runner::FindWritablePixelFrameSlot;
 using farlink::windows_runner::NativePixelFrame;
@@ -491,7 +492,10 @@ class FarlinkNativePlugin::PointerState final {
       return true;
     }
     if (!hwnd || GetForegroundWindow() != hwnd || !Attach(hwnd, view)) return false;
+    SetFocus(view);
+    if (GetFocus() != view) return false;
     if (pointer_locked_) return true;
+    // Preserve legacy mouse buttons/wheel for Flutter while collecting raw motion.
     RAWINPUTDEVICE device{0x01, 0x02, 0, hwnd};
     if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return false;
     raw_input_registered_ = true;
@@ -563,9 +567,9 @@ class FarlinkNativePlugin::PointerState final {
 
   bool CenterPointer() {
     RECT client{};
-    if (!GetClientRect(locked_hwnd_, &client) || IsRectEmpty(&client)) return false;
+    if (!GetClientRect(view_, &client) || IsRectEmpty(&client)) return false;
     center_ = {(client.left + client.right) / 2, (client.top + client.bottom) / 2};
-    if (!ClientToScreen(locked_hwnd_, &center_)) return false;
+    if (!ClientToScreen(view_, &center_)) return false;
     RECT clip{center_.x, center_.y, center_.x + 1, center_.y + 1};
     return ClipCursor(&clip) && SetCursorPos(center_.x, center_.y);
   }
@@ -606,11 +610,13 @@ class FarlinkNativePlugin::PointerState final {
       return;
     }
     const auto& mouse = input.data.mouse;
-    if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) || (!mouse.lLastX && !mouse.lLastY)) return;
     POINT pos{};
-    if (GetCursorPos(&pos) && (pos.x != center_.x || pos.y != center_.y)) {
-      SetCursorPos(center_.x, center_.y);
+    if (GetCursorPos(&pos) && (pos.x != center_.x || pos.y != center_.y) &&
+        !SetCursorPos(center_.x, center_.y)) {
+      Unlock();
+      return;
     }
+    if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) || (!mouse.lLastX && !mouse.lLastY)) return;
     flutter::EncodableMap args;
     args.emplace(flutter::EncodableValue("dx"), flutter::EncodableValue(static_cast<double>(mouse.lLastX)));
     args.emplace(flutter::EncodableValue("dy"), flutter::EncodableValue(static_cast<double>(mouse.lLastY)));
@@ -656,9 +662,16 @@ class FarlinkNativePlugin::PointerState final {
           self->OnRawInput(reinterpret_cast<HRAWINPUT>(lparam));
         }
         break;  // Foreground raw input still needs DefWindowProc cleanup.
+      case WM_KEYDOWN:
+      case WM_SYSKEYDOWN:
+        if (self->pointer_locked_ && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            (GetKeyState(VK_MENU) & 0x8000)) {
+          self->Unlock();
+        }
+        break;  // Forward both key edges to Flutter through DefSubclassProc.
       case WM_SIZE:
       case WM_MOVE:
-        if (self->pointer_locked_ && hwnd == self->locked_hwnd_ &&
+        if (self->pointer_locked_ &&
             ((message == WM_SIZE && wparam == SIZE_MINIMIZED) || !self->CenterPointer())) {
           self->Unlock();
         }
@@ -806,9 +819,15 @@ class FarlinkNativePlugin::SessionWindow final {
     return true;
   }
 
+  void BindShellDrag(FarlinkCore* core, ShellDragCommand command) {
+    drag_core_ = core;
+    drag_command_ = command;
+  }
+
   void Close() {
     if (!hwnd_ && !controller_) return;
     programmatic_close_ = true;
+    DetachShellDrag();
     if (controller_) {
       auto* controller = controller_;
       controller_ = nullptr;
@@ -1130,6 +1149,7 @@ class FarlinkNativePlugin::SessionWindow final {
       }
 
       case WM_DESTROY: {
+        DetachShellDrag();
         if (controller_) {
           auto* controller = controller_;
           controller_ = nullptr;
@@ -1146,6 +1166,15 @@ class FarlinkNativePlugin::SessionWindow final {
       }
     }
     return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
+  FarlinkCore* drag_core_ = nullptr;
+  ShellDragCommand drag_command_ = nullptr;
+
+  void DetachShellDrag() {
+    if (drag_command_ && child_hwnd_) drag_command_(drag_core_, child_hwnd_, nullptr);
+    drag_command_ = nullptr;
+    drag_core_ = nullptr;
   }
 
   void EmitCloseRequested() {
@@ -1457,17 +1486,15 @@ void FarlinkNativePlugin::HandleMethodCall(
     return;
   }
   if (call.method_name() == "shellDragView") {
-    using Command = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
     int64_t core_address = 0, command_address = 0;
     bool for_session = false;
     std::string request;
     if (map) {
       ReadBool(*map, "forSessionWindow", &for_session);
     }
-    void* target_view =
-        (for_session && session_window_ && session_window_->child_hwnd())
-            ? static_cast<void*>(session_window_->child_hwnd())
-            : view_;
+    void* target_view = for_session
+        ? (session_window_ ? static_cast<void*>(session_window_->child_hwnd()) : nullptr)
+        : view_;
     if (!map || !target_view || !ReadInt64(*map, "coreHandleAddress", &core_address) ||
         !ReadInt64(*map, "commandAddress", &command_address) ||
         !ReadString(*map, "request", &request) || core_address <= 0 || command_address <= 0) {
@@ -1475,8 +1502,10 @@ void FarlinkNativePlugin::HandleMethodCall(
       return;
     }
     auto* core = reinterpret_cast<FarlinkCore*>(static_cast<uintptr_t>(core_address));
-    auto command = reinterpret_cast<Command>(static_cast<uintptr_t>(command_address));
-    result->Success(flutter::EncodableValue(command(core, target_view, request.c_str()) == 0));
+    auto command = reinterpret_cast<ShellDragCommand>(static_cast<uintptr_t>(command_address));
+    const bool accepted = command(core, target_view, request.c_str()) == 0;
+    if (for_session && accepted) session_window_->BindShellDrag(core, command);
+    result->Success(flutter::EncodableValue(accepted));
     return;
   }
   if (call.method_name() == "openSessionWindow") {

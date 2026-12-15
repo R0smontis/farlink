@@ -7,11 +7,16 @@
 #ifndef _SCREEN_LOCK_H_
 #define _SCREEN_LOCK_H_
 
+#include <string>
+
 namespace crossdesk {
 
 // Called on the application thread. True means the OS accepted the request,
-// not that the asynchronous transition to the lock screen has finished.
+// not that the asynchronous transition has finished.
 bool LockScreen();
+bool ShutdownSystem(std::string* error = nullptr);
+bool RebootSystem(std::string* error = nullptr);
+
 enum class ScreenLockState { unknown, unlocked, locked };
 ScreenLockState QueryScreenLock();
 

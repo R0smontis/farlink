@@ -111,6 +111,7 @@ class CrossDeskServiceHost {
   std::thread session_state_thread_;
   HANDLE session_state_event_ = nullptr;
   std::thread client_process_monitor_thread_;
+  HANDLE client_process_monitor_event_ = nullptr;
   // Owned exclusively by the monitor, then drained after it joins.
   HANDLE unattended_process_ = nullptr;
   HANDLE unattended_stop_event_ = nullptr;
@@ -191,6 +192,16 @@ class CrossDeskServiceHost {
 };
 
 bool IsCrossDeskServiceInstalled();
+bool IsCrossDeskServiceAvailable();
+// The settings channel is the GUID of the app's existing device-lifetime
+// pipe. The helper generates the XML from the pinned package and requested
+// mode. No caller-provided XML or filesystem path is written as SYSTEM.
+bool ProvisionMttVddViaService(const std::string& driver_dir,
+                               const std::string& settings_xml,
+                               int width, int height, int refresh_hz,
+                               std::string* error = nullptr);
+// Match the connected helper to the last launch on this thread and channel.
+DWORD ProvisionedMttVddHelperPid(const std::string& channel);
 enum class ServiceRegistrationState {
   not_installed,
   current,

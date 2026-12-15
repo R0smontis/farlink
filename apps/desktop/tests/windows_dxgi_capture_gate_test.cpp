@@ -1,11 +1,10 @@
-// c++ -std=c++20 -pthread -I apps/desktop/src/platform/windows/screen_capturer \
+// c++ -std=c++17 -pthread -I apps/desktop/src/platform/windows/screen_capturer \
 //   apps/desktop/tests/windows_dxgi_capture_gate_test.cpp -o /tmp/dxgi-gate
 
 #include <chrono>
 #include <cstdlib>
 #include <future>
 #include <iostream>
-#include <latch>
 #include <thread>
 
 #include "dxgi_capture_gate.h"
@@ -16,12 +15,13 @@ bool FirstFrameOnStartup(bool success) {
   crossdesk::CaptureStartupGate gate;
   if (gate.CanDeliver(false)) return false;
   int selected = -1;
-  std::latch arrived{1};
+  std::promise<void> arrived;
+  auto arrival = arrived.get_future();
   auto frame = std::async(std::launch::async, [&] {
-    arrived.count_down();
+    arrived.set_value();
     return gate.CanDeliver(true) ? selected : -1;
   });
-  arrived.wait();
+  arrival.wait();
   // The first callback must neither publish nor discard its borrowed frame
   // until the backend's startup result and display mapping are available.
   const bool held = frame.wait_for(std::chrono::milliseconds(10)) ==
@@ -30,6 +30,24 @@ bool FirstFrameOnStartup(bool success) {
   gate.Complete(success);
   return held && frame.get() == (success ? 3 : -1) &&
          gate.CanDeliver(false) == success;
+}
+
+bool OnlyFreshTopologyFramesCount() {
+  crossdesk::CaptureFrameGeneration frames;
+  const auto extended = frames.Begin();
+  frames.Publish(extended);
+  if (!frames.Ready()) return false;
+  const auto virtual_only = frames.Begin();
+  frames.Publish(extended);  // Late callback at the very same raster size.
+  if (frames.Ready()) return false;
+  frames.Publish(virtual_only);
+  frames.Publish(extended);
+  if (!frames.Ready()) return false;
+  const auto physical = frames.Begin();
+  frames.Publish(virtual_only);
+  if (frames.Ready()) return false;
+  frames.Publish(physical);
+  return frames.Ready();
 }
 
 bool SwitchBeforeNextFrame() {
@@ -59,7 +77,7 @@ bool SwitchBeforeNextFrame() {
 int main() {
   auto result = std::async(std::launch::async, [] {
     return FirstFrameOnStartup(true) && FirstFrameOnStartup(false) &&
-           SwitchBeforeNextFrame();
+           OnlyFreshTopologyFramesCount() && SwitchBeforeNextFrame();
   });
   if (result.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
     std::cerr << "DXGI control/capture handoff deadlocked\n";

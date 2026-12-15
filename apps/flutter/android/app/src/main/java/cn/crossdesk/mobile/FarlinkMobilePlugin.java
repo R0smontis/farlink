@@ -6,10 +6,12 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.util.AtomicFile;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.AtomicFile;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
@@ -33,6 +35,7 @@ import org.json.JSONObject;
 public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
     private static final int DEFAULT_SIGNAL_PORT = 9092;
     private static final String ACCOUNT_SESSION_KEY = "mobile_account_session";
+    private static final String SKIP_CLOSE_SESSION_CONFIRM = "skip_close_session_confirm";
     private static final String SAVE_PREVIEWS = "save_remote_previews";
     private static final String PREVIEW_SOURCE = "remote_preview_source";
     private static final String PREVIEW_DEVICES = "remote_preview_devices";
@@ -40,6 +43,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private File previewDirectory;
     private boolean savePreviews;
     private String previewSource;
+    private String deviceName;
     private long previewGeneration;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService credentials = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink credentials"));
@@ -89,6 +93,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         refreshTrustedFingerprint();
                         started = true;
                     }
+                    deviceName = getDeviceName();
                     Map<String, Object> initial = previewState();
                     initial.put("host", host);
                     initial.put("port", port);
@@ -96,6 +101,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     result.success(initial);
                     ensureSignaling();
                     break;
+                case "getDeviceName":
+                    deviceName = getDeviceName();
+                    result.success(deviceName);
+                    break;
+                case "setSkipCloseSessionConfirm": {
+                    boolean enabled = bool(arguments(call), "enabled");
+                    result.success(preferences.edit().putBoolean(SKIP_CLOSE_SESSION_CONFIRM, enabled).commit());
+                    break;
+                }
                 case "setSaveRemotePreviews": {
                     boolean enabled = bool(arguments(call), "enabled");
                     if (!preferences.edit().putBoolean(SAVE_PREVIEWS, enabled).commit()) {
@@ -306,6 +320,32 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
     }
 
+    private static String cleanName(String raw) {
+        String name = raw == null ? "" : raw.trim();
+        return "localhost".equalsIgnoreCase(name) || Build.UNKNOWN.equalsIgnoreCase(name) ? "" : name;
+    }
+
+    private String getDeviceName() {
+        var resolver = context.getContentResolver();
+        try {
+            String global = cleanName(Settings.Global.getString(resolver, Settings.Global.DEVICE_NAME));
+            if (!global.isEmpty()) return global;
+        } catch (SecurityException restricted) {
+            // Some device policies restrict access to global settings.
+        }
+        try {
+            String bluetooth = cleanName(Settings.Secure.getString(resolver, "bluetooth_name"));
+            if (!bluetooth.isEmpty()) return bluetooth;
+        } catch (SecurityException restricted) {
+            // The Bluetooth name is private on some Android versions.
+        }
+        String manufacturer = cleanName(Build.MANUFACTURER);
+        String model = cleanName(Build.MODEL);
+        if (model.isEmpty()) return manufacturer.isEmpty() ? "Android" : manufacturer;
+        if (model.regionMatches(true, 0, manufacturer, 0, manufacturer.length())) return model;
+        return manufacturer + " " + model;
+    }
+
     private void loadPreviews() {
         savePreviews = preferences.getBoolean(SAVE_PREVIEWS, true);
         previewSource = "screenshot".equals(preferences.getString(PREVIEW_SOURCE, "wallpaper"))
@@ -357,7 +397,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             entry.put("thumbnail_path", savePreviews && file != null && file.isFile() ? file.getAbsolutePath() : "");
             devices.add(entry);
         }
-        return mapOf("settings", mapOf(SAVE_PREVIEWS, savePreviews, PREVIEW_SOURCE, previewSource), "devices", devices);
+        return mapOf("settings", mapOf(SAVE_PREVIEWS, savePreviews, PREVIEW_SOURCE, previewSource,
+                SKIP_CLOSE_SESSION_CONFIRM, preferences.getBoolean(SKIP_CLOSE_SESSION_CONFIRM, false),
+                "device_name", deviceName), "devices", devices);
     }
 
     private void persistDevices() {
@@ -474,7 +516,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 };
                 publishSignal(status, id);
                 if (state == 1 && viewer != null && !viewer.direct && viewer.session != null)
-                    viewer.session.connectAs(deviceId);
+                    viewer.join();
             }
             @Override public void signalingEnded(String reason) {
                 if (generation != signalGeneration || !started) return;
@@ -537,6 +579,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         boolean initialSettingsPending, initialSettingsResolved;
         int initialSettingsRetries;
         String password;
+        String connectionPhase, connectionDetail;
+        boolean joining;
+        boolean relayConnecting;
         JSONArray displays = new JSONArray();
         int selectedDisplay, buttons;
         float pointerX = .5f, pointerY = .5f;
@@ -564,6 +609,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             this.attempt = attempt;
             this.direct = direct;
             this.remote = remote;
+            connectionPhase = direct ? "lan_connecting" : "signaling";
+            connectionDetail = direct ? "LAN · " + remote : "";
             String id = direct ? "lan:" + (savedDeviceId.isEmpty() ? remote : savedDeviceId) : remote;
             record = mapOf("id", id, "scope", direct ? "" : previewScope(), "display_name", remote,
                     "lan", direct, "has_saved_password", remember);
@@ -663,7 +710,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             for (int i = 0; i < recentDevices.size(); ++i) {
                 Map<String, Object> previous = recentDevices.get(i);
                 if (!record.get("id").equals(previous.get("id")) || !record.get("scope").equals(previous.get("scope"))) continue;
-                for (String key : new String[]{"file", "host_name", "platform"})
+                for (String key : new String[]{"file", "host_name", "platform", "wake_mac"})
                     if (previous.containsKey(key)) record.putIfAbsent(key, previous.get(key));
                 if (record.containsKey("host_name")) record.put("display_name", record.get("host_name"));
                 recentDevices.remove(i);
@@ -770,6 +817,17 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         void event(Map<String, Object> args) {
             java.util.HashMap<String, Object> value = new java.util.HashMap<>(args);
             value.put("attempt", attempt);
+            // These are deltas. Keep the frequent privacy-only events unchanged.
+            if (value.containsKey("status") || value.containsKey("width") ||
+                    value.containsKey("traversal") || value.containsKey("connection_phase")) {
+                Object status = value.get("status");
+                if ("failed".equals(status) || "disconnected".equals(status) || "closed".equals(status))
+                    connectionPhase = (String)status;
+                else if (ready) connectionPhase = videoWidth > 0 && videoHeight > 0 ? "connected" : "waiting_frame";
+                else if (value.get("connection_phase") instanceof String phase) connectionPhase = phase;
+                value.put("connection_phase", connectionPhase);
+                if (!connectionDetail.isEmpty()) value.put("connection_detail", connectionDetail);
+            }
             emit("mobileSession", value);
         }
 
@@ -797,13 +855,20 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         attachSurface();
                         if (!direct) {
                             ensureSignaling();
-                            if (signalStatus.equals("connected") && !deviceId.isEmpty()) session.connectAs(deviceId);
+                            if (signalStatus.equals("connected")) join();
                         }
                     } catch (RuntimeException | LinkageError error) {
                         finish("failed", "native_unavailable", false);
                     }
                 });
             });
+        }
+
+        void join() {
+            if (joining || deviceId.isEmpty()) return;
+            joining = true;
+            event(mapOf("connection_phase", "authenticating"));
+            session.connectAs(deviceId);
         }
 
         void attachSurface() {
@@ -816,7 +881,17 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             if (session != null) session.detachSurfaceSync();
         }
         @Override public void status(String message) {
-            if (current() && !ready) event(mapOf("status", "connecting"));
+            if (current() && !ready) event(mapOf("status", "connecting",
+                    "connection_phase", direct ? "lan_connecting" : "signaling"));
+        }
+        @Override public void signaling(int state, String id) {
+            if (current() && !ready && !direct && state == 1 && connectionPhase.equals("signaling"))
+                event(mapOf("connection_phase", "authenticating"));
+        }
+        @Override public void connectionState(int state) {
+            if (!current() || ready) return;
+            String phase = state == 2 ? "gathering" : relayConnecting ? "turn_connecting" : "ice_checking";
+            event(mapOf("status", "connecting", "connection_phase", phase));
         }
         @Override public void connected() {
             if (!current() || ready) return;
@@ -865,7 +940,20 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             event(mapOf("width", width, "height", height));
         }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) {
-            if (!current() || !ready) return;
+            if (!current()) return;
+            if (value.report != null) {
+                String route = switch (value.report.mode) {
+                    case 0 -> "P2P direct";
+                    case 1 -> "TURN relay";
+                    case 3 -> "LAN";
+                    default -> "";
+                };
+                if (!route.isEmpty()) connectionDetail = value.report.remoteEndpoint.isEmpty() ? route :
+                        route + " · " + value.report.remoteEndpoint;
+                relayConnecting = !ready && value.report.mode == 1;
+                if (relayConnecting) event(mapOf("connection_phase", "turn_connecting"));
+            }
+            if (!ready) return;
             if (value.width > 0 && value.height > 0 && !screenshotSaved && !copyPending &&
                     !previewScheduled && fallbackFrame == null && savePreviews && !useWallpaper()) capturePreview();
             Map<String, Object> stats = new java.util.HashMap<>();
@@ -913,6 +1001,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     record.put("display_name", name);
                 }
                 record.put("platform", info.optString("platform", "unknown"));
+                if (info.opt("mac_address") instanceof String mac && !mac.isEmpty()) record.put("wake_mac", mac);
                 if (ready) { persistDevices(); publishPreviews(); }
                 JSONArray list = info.optJSONArray("displays");
                 if (list != null) displays = list;
@@ -1240,8 +1329,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
     private static boolean hardwareCodec(String name) {
         String value = name.toLowerCase(java.util.Locale.ROOT);
-        if (value.contains("software") || value.contains(", sw")) return false;
-        return value.contains("videotoolbox") || value.contains("nvenc") || value.contains("nvdec") ||
+        if (value.contains("software") || value.contains(", sw") || value.contains("x265") ||
+                value.contains("x264") || value.contains("ffmpeg (") || value.contains("openh264") ||
+                value.contains("libvpx")) return false;
+        return value.contains("ffmpeg hardware") || value.contains("dxva2") || value.contains("cuda") ||
+                value.contains("videotoolbox") || value.contains("nvenc") || value.contains("nvdec") ||
                 value.contains("mediacodec") || value.contains("d3d11va") || value.contains("vaapi") ||
                 value.contains("va-api") || value.contains("qsv") || value.contains("amf") ||
                 value.contains("ohcodec") || (value.contains("media foundation") && value.contains(", hw"));

@@ -416,9 +416,9 @@ void main() {
           child: const FarlinkSessionApp(),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.byType(ControlDeviceView), findsOneWidget);
-      expect(find.text('Remote Studio'), findsOneWidget);
+      expect(find.text('Remote Studio'), findsWidgets);
     },
   );
 

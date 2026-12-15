@@ -84,13 +84,13 @@ Future<void> _mount(WidgetTester tester, _Fixture fixture, double width) async {
           : const FarlinkApp(),
     ),
   );
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
   if (!compact) {
     await tester.tap(find.text('控制中心'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
   }
   await tester.tap(find.text('外设'));
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
 }
 
 void main() {
@@ -113,7 +113,7 @@ void main() {
         expect(_check(swap), findsNothing);
         await tester.ensureVisible(find.text(swap));
         await tester.tap(find.text(swap));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(fixture.swapRequests, [true]);
         expect(_check(swap), findsOneWidget);
       }

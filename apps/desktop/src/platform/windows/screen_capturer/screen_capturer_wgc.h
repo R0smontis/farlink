@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -48,8 +49,6 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int StartSessions(bool show_cursor);
 
  private:
-  HMONITOR monitor_;
-  MONITORINFOEX monitor_info_;
   std::vector<DisplayInfo> display_info_list_;
   int monitor_index_ = 0;
   int initial_monitor_index_ = 0;
@@ -57,7 +56,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
  private:
   class WgcSessionInfo {
    public:
-    std::unique_ptr<WgcSession> session_;
+    std::shared_ptr<WgcSession> session_;
     bool inited_ = false;
     bool running_ = false;
     bool paused_ = false;

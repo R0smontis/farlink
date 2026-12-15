@@ -76,7 +76,7 @@ void main() {
           child: const FarlinkApp(),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
 
       // Public widget actions: leaving the normal menu closes it. The fake
       // updates only its state; logical size is supplied by the test view.
@@ -85,20 +85,20 @@ void main() {
           find.descendant(of: menu, matching: find.text(text));
       Future<void> openWindowMenu() async {
         await tester.tap(find.text('控制中心'));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         await tester.tap(menuText('窗口'));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
       }
 
       await openWindowMenu();
       expect(menuText('窗口'), findsOneWidget); // Side-by-side parent.
       await tester.tap(menuText('小窗模式'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(ctrl.small, isTrue);
       expect(menu, findsNothing);
 
       tester.view.physicalSize = const Size(440, 276);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       await openWindowMenu();
       final back = menuText('返回');
       final neighboringAction = menuText('实际大小 1:1');
@@ -119,7 +119,7 @@ void main() {
         var reachable = _backHasPrimaryFocus(back, neighbor);
         for (var i = 0; !reachable && i < 12; i++) {
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 120));
           reachable = _backHasPrimaryFocus(back, neighbor);
         }
         expect(
@@ -129,16 +129,16 @@ void main() {
         );
         expect(tester.getSize(back), unfocusedSize);
         await tester.sendKeyDownEvent(key);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         await tester.sendKeyRepeatEvent(key);
         await tester.sendKeyUpEvent(key);
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(FocusManager.instance.primaryFocus, same(menuScope));
       }
 
       // Nested page Back and first-level Back both use the same drill path.
       await tester.tap(menuText('不透明度'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(menuText('小窗不透明度'), findsOneWidget);
       await activateBack(menuText('小窗不透明度'), LogicalKeyboardKey.space);
       expect(neighboringAction, findsOneWidget);
@@ -150,12 +150,12 @@ void main() {
       expect(ctrl.small, isTrue);
 
       await tester.tap(menuText('窗口'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       await tester.tap(back);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(menuText('窗口'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(menu, findsNothing);
       expect(ctrl.small, isTrue);
       expect(tester.takeException(), isNull);

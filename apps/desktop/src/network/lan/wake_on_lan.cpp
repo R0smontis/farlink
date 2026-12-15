@@ -31,6 +31,7 @@
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
     defined(__NetBSD__)
 #include <net/if_dl.h>
+#include <net/if_types.h>
 #elif defined(__linux__)
 #include <netpacket/packet.h>
 #endif
@@ -237,96 +238,118 @@ std::vector<in_addr> InterfaceBroadcastAddresses() {
   return result;
 }
 
+// Ask the kernel which local IPv4 address owns the default path. A connected
+// UDP socket selects a route without sending any packets.
+uint32_t PrimaryIPv4() {
+#ifdef _WIN32
+  if (!Winsock().owned) return 0;
+#endif
+  const SocketHandle fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd == kInvalidSocket) return 0;
+  sockaddr_in endpoint{};
+  endpoint.sin_family = AF_INET;
+  endpoint.sin_port = htons(9);
+  endpoint.sin_addr.s_addr = htonl(0xc0000201);  // TEST-NET-1, RFC 5737.
+  sockaddr_in local{};
+#ifdef _WIN32
+  int size = sizeof(local);
+#else
+  socklen_t size = sizeof(local);
+#endif
+  if (connect(fd, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == 0) {
+    getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size);
+  }
+  CloseSocket(fd);
+  return local.sin_addr.s_addr;
+}
+
+bool UsableIPv4(uint32_t address) {
+  const auto host = ntohl(address);
+  return host != 0 && (host >> 24) != 127 && (host >> 16) != 0xa9fe;
+}
+
 #ifdef _WIN32
 std::optional<MacAddress> PrimaryMacWindows() {
   ULONG bytes = 16384;
   std::vector<unsigned char> buffer(bytes);
   auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-  ULONG code = GetAdaptersAddresses(
-      AF_INET, GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
-      adapters, &bytes);
+  constexpr ULONG flags = GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+                          GAA_FLAG_SKIP_ANYCAST;
+  ULONG code = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bytes);
   if (code == ERROR_BUFFER_OVERFLOW) {
     buffer.resize(bytes);
     adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    code = GetAdaptersAddresses(AF_INET,
-                                GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                nullptr, adapters, &bytes);
+    code = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bytes);
   }
   if (code != NO_ERROR) return std::nullopt;
+  const auto primary = PrimaryIPv4();
+  std::optional<MacAddress> fallback;
   for (auto* adapter = adapters; adapter; adapter = adapter->Next) {
     if (adapter->OperStatus != IfOperStatusUp ||
-        adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+        (adapter->IfType != IF_TYPE_ETHERNET_CSMACD &&
+         adapter->IfType != IF_TYPE_IEEE80211) ||
         adapter->PhysicalAddressLength != 6)
       continue;
-    bool has_ipv4 = false;
-    for (auto* unicast = adapter->FirstUnicastAddress; unicast;
-         unicast = unicast->Next) {
-      if (unicast->Address.lpSockaddr &&
-          unicast->Address.lpSockaddr->sa_family == AF_INET) {
-        has_ipv4 = true;
-        break;
-      }
-    }
-    if (!has_ipv4) continue;
+    MIB_IF_ROW2 row{};
+    row.InterfaceLuid = adapter->Luid;
+    if (GetIfEntry2(&row) != NO_ERROR || !row.InterfaceAndOperStatusFlags.HardwareInterface)
+      continue;
     MacAddress mac{};
-    std::memcpy(mac.data(), adapter->PhysicalAddress, 6);
-    if (!ReservedMac(mac)) return mac;
+    std::memcpy(mac.data(), adapter->PhysicalAddress, mac.size());
+    if (ReservedMac(mac) || (mac[0] & 1)) continue;
+    for (auto* unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
+      if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET ||
+          (unicast->DadState != IpDadStatePreferred && unicast->DadState != IpDadStateDeprecated))
+        continue;
+      const auto ip = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr)->sin_addr.s_addr;
+      if (!UsableIPv4(ip)) continue;
+      if (ip == primary) return mac;
+      if (!fallback) fallback = mac;
+    }
   }
-  return std::nullopt;
+  return fallback;
 }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
-    defined(__NetBSD__)
+    defined(__NetBSD__) || defined(__linux__)
 std::optional<MacAddress> PrimaryMacIfaddrs() {
   ifaddrs* list = nullptr;
   if (getifaddrs(&list) != 0) return std::nullopt;
+  const auto primary = PrimaryIPv4();
   std::optional<MacAddress> result;
-  for (auto* adapter = list; adapter && !result; adapter = adapter->ifa_next) {
-    if (!adapter->ifa_name || !adapter->ifa_addr) continue;
-    const std::string_view name(adapter->ifa_name);
-    if (name.rfind("lo", 0) == 0 || name.rfind("utun", 0) == 0 ||
-        name.rfind("awdl", 0) == 0)
+  for (auto* adapter = list; adapter; adapter = adapter->ifa_next) {
+    if (!adapter->ifa_name || !adapter->ifa_addr || !(adapter->ifa_flags & IFF_UP) ||
+        (adapter->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
       continue;
+    MacAddress mac{};
+#if defined(__linux__)
+    if (adapter->ifa_addr->sa_family != AF_PACKET) continue;
+    const auto* link = reinterpret_cast<const sockaddr_ll*>(adapter->ifa_addr);
+    if (link->sll_halen != mac.size()) continue;
+    char path[sizeof("/sys/class/net//device") + IFNAMSIZ];
+    std::snprintf(path, sizeof(path), "/sys/class/net/%s/device", adapter->ifa_name);
+    if (::access(path, F_OK) != 0) continue;
+    std::memcpy(mac.data(), link->sll_addr, mac.size());
+#else
+    if (adapter->ifa_addr->sa_family != AF_LINK) continue;
+    const auto* link = reinterpret_cast<const sockaddr_dl*>(adapter->ifa_addr);
+    if (link->sdl_type != IFT_ETHER || link->sdl_alen != mac.size()) continue;
+#ifdef __APPLE__
+    if (std::strncmp(adapter->ifa_name, "en", 2) != 0) continue;
+#endif
+    std::memcpy(mac.data(), LLADDR(link), mac.size());
+#endif
+    if (ReservedMac(mac) || (mac[0] & 1)) continue;
     for (auto* ipv4 = list; ipv4; ipv4 = ipv4->ifa_next) {
-      if (!ipv4->ifa_name || name != ipv4->ifa_name || !ipv4->ifa_addr ||
-          ipv4->ifa_addr->sa_family != AF_INET ||
-          !(ipv4->ifa_flags & IFF_UP) || (ipv4->ifa_flags & IFF_LOOPBACK))
+      if (!ipv4->ifa_addr || ipv4->ifa_addr->sa_family != AF_INET || !ipv4->ifa_name ||
+          std::strcmp(adapter->ifa_name, ipv4->ifa_name) != 0)
         continue;
-      if (adapter->ifa_addr->sa_family != AF_LINK) continue;
-      const auto* link =
-          reinterpret_cast<const sockaddr_dl*>(adapter->ifa_addr);
-      if (link->sdl_alen != 6) continue;
-      MacAddress mac{};
-      std::memcpy(mac.data(), LLADDR(link), 6);
-      if (!ReservedMac(mac)) result = mac;
-      break;
-    }
-  }
-  freeifaddrs(list);
-  return result;
-}
-#elif defined(__linux__)
-std::optional<MacAddress> PrimaryMacIfaddrs() {
-  ifaddrs* list = nullptr;
-  if (getifaddrs(&list) != 0) return std::nullopt;
-  std::optional<MacAddress> result;
-  for (auto* adapter = list; adapter && !result; adapter = adapter->ifa_next) {
-    if (!adapter->ifa_name || !adapter->ifa_addr ||
-        adapter->ifa_addr->sa_family != AF_PACKET)
-      continue;
-    const std::string_view name(adapter->ifa_name);
-    if (name.rfind("lo", 0) == 0) continue;
-    for (auto* ipv4 = list; ipv4; ipv4 = ipv4->ifa_next) {
-      if (!ipv4->ifa_name || name != ipv4->ifa_name || !ipv4->ifa_addr ||
-          ipv4->ifa_addr->sa_family != AF_INET ||
-          !(ipv4->ifa_flags & IFF_UP) || (ipv4->ifa_flags & IFF_LOOPBACK))
-        continue;
-      const auto* link =
-          reinterpret_cast<const sockaddr_ll*>(adapter->ifa_addr);
-      if (link->sll_halen != 6) continue;
-      MacAddress mac{};
-      std::memcpy(mac.data(), link->sll_addr, 6);
-      if (!ReservedMac(mac)) result = mac;
-      break;
+      const auto ip = reinterpret_cast<const sockaddr_in*>(ipv4->ifa_addr)->sin_addr.s_addr;
+      if (!UsableIPv4(ip)) continue;
+      if (ip == primary) {
+        freeifaddrs(list);
+        return mac;
+      }
+      if (!result) result = mac;
     }
   }
   freeifaddrs(list);
@@ -437,6 +460,11 @@ std::optional<MacAddress> GetPrimaryLocalMacAddress() {
 #else
   return std::nullopt;
 #endif
+}
+
+std::string GetLocalLanWakeMac() {
+  const auto mac = GetPrimaryLocalMacAddress();
+  return mac ? FormatMacAddress(*mac) : std::string{};
 }
 
 }  // namespace crossdesk::lan

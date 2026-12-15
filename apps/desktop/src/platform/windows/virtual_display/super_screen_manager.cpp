@@ -228,6 +228,7 @@ SuperScreenManager::Status SuperScreenManager::GetStatus() const {
   Status status;
   status.supported = supported_;
   status.enabled = phase_ == Phase::active;
+  status.recovery_pending = phase_ == Phase::failed && !original_topology_.paths.empty();
   status.pending = !requests_.empty() ||
       (phase_ != Phase::idle && phase_ != Phase::active && phase_ != Phase::failed);
   // The provisioning worker exclusively owns the device and mode until joined.
@@ -449,6 +450,7 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
   owner_.keep_on_disconnect = request.command.keep_on_disconnect;
   requested_mode_ = {request.command.width, request.command.height, request.command.fps};
   cancel_requested_ = physical_capture_selected_ = false;
+  fallback_needs_elevation_ = false;
   rollback_error_.clear();
   usbmmidd_.PrepareAcquire();
   LaunchWorker([this, reconfigure] {
@@ -496,6 +498,7 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
           driver_id_ = Ascii(display_device_);
         } else {
           if (!error.empty()) LOG_WARN("Super Screen: MttVDD unavailable: {}", error);
+          fallback_needs_elevation_ = super_screen_policy::RequiresElevation(error);
           // Prefer an existing usable fallback to installing another adapter.
           if (existing && (existing_driver == kUsbmmidd || existing_driver == "parsec")) {
             driver_ = existing_driver;
@@ -785,7 +788,8 @@ void SuperScreenManager::Update(
   }
   const bool enabling = phase_ == Phase::provisioning ||
       phase_ == Phase::capture_virtual_pending || phase_ == Phase::verify_virtual_capture ||
-      phase_ == Phase::switching_virtual_only || phase_ == Phase::active;
+      phase_ == Phase::switching_virtual_only || phase_ == Phase::verify_virtual_only ||
+      phase_ == Phase::active;
   if (enabling && !online) {
     if (phase_ == Phase::active) owner_.Detach(owner_id);
     if (phase_ != Phase::active || !owner_.id.empty()) cancel_requested_ = true;
@@ -816,16 +820,23 @@ void SuperScreenManager::Update(
     case Phase::provisioning:
       if (!worker_error_.empty()) {
         LOG_WARN("Super Screen provisioning failed: {}", worker_error_);
-        const bool elevation = worker_error_ == "super_screen_elevation_required" ||
-                               worker_error_ == "usbmmidd_installer_launch_failed:740";
-        StartRollback(elevation ? "super_screen_elevation_required" :
-            (worker_error_ == kDriverMissing ? kDriverMissing : kVirtualFailed),
-            virtual_capture_selected_);
+        StartRollback(super_screen_policy::ProvisioningFailure(
+            worker_error_, fallback_needs_elevation_), virtual_capture_selected_);
         return;
       }
       phase_ = Phase::capture_virtual_pending;
       [[fallthrough]];
-    case Phase::capture_virtual_pending: {
+    case Phase::capture_virtual_pending:
+    case Phase::switching_virtual_only: {
+      const bool final_topology = phase_ == Phase::switching_virtual_only;
+      if (final_topology && !worker_error_.empty()) {
+        LOG_WARN("Super Screen topology switch failed: {}", worker_error_);
+        StartRollback(kTopologyFailed, true);
+        return;
+      }
+      // Rebind after CCD and retirement of the prior target. This creates a
+      // fresh backend generation, so cached or late frames from the extended
+      // desktop cannot acknowledge a virtual-only switch at the same size.
       // Start may have stopped the previous source even when it returns false.
       virtual_capture_selected_ = true;
       lock.unlock();
@@ -836,13 +847,14 @@ void SuperScreenManager::Update(
         StartRollback(kVirtualFailed, true);
         return;
       }
-      phase_ = Phase::verify_virtual_capture;
+      phase_ = final_topology ? Phase::verify_virtual_only : Phase::verify_virtual_capture;
       phase_started_tick_ = GetTickCount64();
       return;
     }
-    case Phase::verify_virtual_capture: {
+    case Phase::verify_virtual_capture:
+    case Phase::verify_virtual_only: {
       lock.unlock();
-      const bool captured = capture.captured_virtual && capture.captured_virtual(applied_mode_);
+      const bool captured = capture.captured_current_output && capture.captured_current_output();
       lock.lock();
       if (!captured) {
         if (GetTickCount64() - phase_started_tick_ >= kCaptureTimeoutMs)
@@ -851,6 +863,10 @@ void SuperScreenManager::Update(
       }
       if (!connected(owner_id)) {
         StartRollback(kCancelled, true);
+        return;
+      }
+      if (phase_ == Phase::verify_virtual_only) {
+        FinishEnable();
         return;
       }
       phase_ = Phase::switching_virtual_only;
@@ -875,14 +891,6 @@ void SuperScreenManager::Update(
       });
       return;
     }
-    case Phase::switching_virtual_only:
-      if (!worker_error_.empty()) {
-        LOG_WARN("Super Screen topology switch failed: {}", worker_error_);
-        StartRollback(kTopologyFailed, true);
-      } else {
-        FinishEnable();
-      }
-      return;
     case Phase::active:
       if (GetTickCount64() - phase_started_tick_ >= 1000) {
         phase_started_tick_ = GetTickCount64();
@@ -919,7 +927,7 @@ void SuperScreenManager::Update(
       virtual_capture_selected_ = false;
       // With no remaining viewer the session manager stops capture on this
       // same tick, so there will be no physical frame to wait for.
-      if (rollback || !online || !capture.captured_physical) {
+      if (rollback || !online || !capture.captured_current_output) {
         release(rollback);
         return;
       }
@@ -929,7 +937,7 @@ void SuperScreenManager::Update(
     }
     case Phase::verify_physical_capture: {
       lock.unlock();
-      const bool captured = !online || !capture.captured_physical || capture.captured_physical();
+      const bool captured = !online || capture.captured_current_output();
       lock.lock();
       if (captured) release(false);
       else if (GetTickCount64() - phase_started_tick_ >= kCaptureTimeoutMs)

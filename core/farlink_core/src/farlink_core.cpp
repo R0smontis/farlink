@@ -16,6 +16,8 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <set>
 #include <memory>
 #include <mutex>
@@ -44,6 +46,12 @@
 #include "platform.h"
 #include "platform/machine_identity.h"
 #include "platform/video_renderer.h"
+#ifdef _WIN32
+#include "platform/windows/service/input_service_security.h"
+#include "platform/windows/service/service_host.h"
+#include "platform/windows/service/shared_identity.h"
+#include "platform/windows/service/unattended_config.h"
+#endif
 #include "privacy_report_snapshot.h"
 #ifdef __APPLE__
 #include "platform/macos/virtual_display/mac_headless_display_options.h"
@@ -51,6 +59,7 @@
 #include "rd_log.h"
 #include "local_preferences_patch.h"
 #include "host_file_drop.h"
+#include "runtime/account_runtime.h"
 #include "runtime/cursor_state_provider.h"
 #include "runtime/gui_runtime.h"
 
@@ -85,9 +94,10 @@ const char* CodecLabel(std::string_view name) {
 }
 
 bool HardwareCodec(std::string_view name) {
-  if (ContainsCodecName(name, "software") || ContainsCodecName(name, ", SW")) return false;
-  for (const auto token : {"VideoToolbox", "NVENC", "NVDEC", "MediaCodec", "D3D11VA",
-                           "VAAPI", "VA-API", "QSV", "AMF", "OHCodec"})
+  for (const auto token : {"software", ", SW", "x265", "x264", "FFmpeg (", "OpenH264", "libvpx"})
+    if (ContainsCodecName(name, token)) return false;
+  for (const auto token : {"FFmpeg hardware", "VideoToolbox", "NVENC", "NVDEC", "MediaCodec",
+                           "D3D11VA", "DXVA2", "CUDA", "VAAPI", "VA-API", "QSV", "AMF", "OHCodec"})
     if (ContainsCodecName(name, token)) return true;
   return ContainsCodecName(name, "Media Foundation") && ContainsCodecName(name, ", HW");
 }
@@ -212,6 +222,32 @@ const char* TraversalModeName(MiniRtcTraversalMode mode) {
   }
 }
 
+const char* ConnectionPhase(const gui_detail::RemoteSession& session,
+                            MiniRtcConnectionStatus status, bool relay, bool has_frame) {
+  if (status == MiniRtcConnectionConnected) return has_frame ? "connected" : "waiting_frame";
+  if (status == MiniRtcConnectionGathering) return "gathering";
+  if (status == MiniRtcConnectionClosed) return "closed";
+  if (status == MiniRtcConnectionDisconnected) return "disconnected";
+  if (status != MiniRtcConnectionConnecting) return "failed";
+  if (const auto& direct = session.lan_session_) {
+    switch (direct->phase) {
+      case lan::Session::AwaitAuth:
+      case lan::Session::AwaitTrustProof:
+      case lan::Session::Authenticating:
+      case lan::Session::AwaitAuthResult: return "authenticating";
+      case lan::Session::Negotiating: return "ice_checking";
+      default: return "lan_connecting";
+    }
+  }
+  using Phase = gui_detail::RemoteSession::NegotiationPhase;
+  switch (session.negotiation_phase_.load()) {
+    case Phase::authenticating: return "authenticating";
+    case Phase::ice_checking: return relay ? "turn_connecting" : "ice_checking";
+    case Phase::failed: return "failed";
+    default: return "signaling";
+  }
+}
+
 std::optional<std::string> GenerateRandomHostPassword(std::string_view current) {
   constexpr std::string_view alphabet =
       "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -244,6 +280,8 @@ std::string CreateHostPasswordRequestId(uint64_t sequence) {
 }  // namespace
 
 class FarlinkCoreEngine : public GuiRuntime {
+  using AppLock = core_detail::AppAccessLock;
+
  public:
   explicit FarlinkCoreEngine(std::string version)
       : app_version_(std::move(version)) {}
@@ -251,6 +289,66 @@ class FarlinkCoreEngine : public GuiRuntime {
   ~FarlinkCoreEngine() {
     Shutdown();
   }
+
+#ifdef _WIN32
+  // Flutter runs its own signaling peer while the GUI holds the machine lease.
+  // AttachGui marks GUI presence and waits for the unattended peer to release it.
+  bool AttachSharedGui(bool import_existing) {
+    if (!input_service::ProtectedInstallDirectory(false)) {
+      LOG_ERROR("Shared GUI identity requires the protected installation");
+      return false;
+    }
+    const auto cache = path_manager_->GetCachePath();
+    const auto trusted = path_manager_->GetConfigPath() / "trusted-devices";
+    std::string error;
+    if (!import_existing && (settings_.Save() != 0 || !SharedHostIdentity::Prepare(
+            cache, trusted, config_center_->ExportSharedHostConfig(), error))) {
+      LOG_ERROR("Cannot prepare the shared host identity: {}", error);
+      return false;
+    }
+    auto identity = SharedHostIdentity::AttachGui(cache, trusted, import_existing, error,
+                                                   /*claim_signaling=*/true);
+    if (!identity) {
+      LOG_ERROR("Cannot acquire the shared GUI identity: {}", error);
+      return false;
+    }
+    if (import_existing && config_center_->ApplySharedHostConfig(identity->HostConfig()) != 0) {
+      LOG_ERROR("Cannot apply the shared GUI host configuration");
+      return false;
+    }
+    shared_identity_ = std::move(identity);
+    if (!StartCrossDeskService()) LOG_WARN("Could not start the Windows service");
+    return true;
+  }
+
+  void TickSharedGui(AppLock::Clock::time_point now) {
+    if (!shared_gui_eligible_ || connection_peer_cleanup_.valid()) return;
+    if (!shared_gui_change_pending_) {
+      if (now < next_shared_gui_poll_) return;
+      next_shared_gui_poll_ = now + std::chrono::seconds(2);
+      bool enabled = false;
+      if (!QueryUnattendedEnabled(enabled) || enabled == static_cast<bool>(shared_identity_) ||
+          HasActiveSession() || IsAccountBusy() || signal_rebuild_pending_) return;
+      // A new installation must first obtain its device ID from signaling.
+      if (enabled && !settings_.HasSignalingCredentials()) return;
+      // Let the normal tick drain signaling before exchanging the lease, so
+      // an in-flight credential update cannot race with the profile handoff.
+      shared_gui_change_pending_ = true;
+      CloseConnectionPeer();
+      return;
+    }
+    shared_gui_change_pending_ = false;
+    bool enabled = false;
+    if (QueryUnattendedEnabled(enabled)) {
+      if (enabled && !shared_identity_) {
+        if (!AttachSharedGui(false)) shared_gui_eligible_ = false;
+      } else if (!enabled) {
+        shared_identity_.reset();
+      }
+    }
+    signal_rebuild_pending_ = true;
+  }
+#endif
 
   int Start() {
     if (started_) return 0;
@@ -262,19 +360,46 @@ class FarlinkCoreEngine : public GuiRuntime {
     dll_log_path_ = exec_log_path_;
     InitLogger(exec_log_path_);
 
-    const auto cache_dir = path_manager_->GetCachePath();
+    auto cache_dir = path_manager_->GetCachePath();
+    auto trusted_dir = path_manager_->GetConfigPath() / "trusted-devices";
+#ifdef _WIN32
+    wchar_t host_mode[2]{};
+    unattended_host_ = GetEnvironmentVariableW(L"FARLINK_UNATTENDED_HOST", host_mode, 2) == 1 &&
+        host_mode[0] == L'1';
+    if (unattended_host_) {
+      std::string error;
+      shared_identity_ = SharedHostIdentity::AcquireHost(error);
+      if (!shared_identity_) {
+        LOG_ERROR("Cannot acquire the unattended host identity: {}", error);
+        return -1;
+      }
+      cache_dir = shared_identity_->CachePath();
+      trusted_dir = shared_identity_->TrustedDevicesPath();
+    }
+#endif
     if (!path_manager_->CreateDirectories(cache_dir)) return -1;
     cache_path_ = cache_dir.string();
     config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
 #ifdef _WIN32
-    devices_.SetSuperScreenRecoveryPath(
-        cache_dir / "super_screen_topology_backup.json");
+    devices_.SetSuperScreenRecoveryPath(cache_dir / "super_screen_topology_backup.json");
+    if (unattended_host_ && config_center_->ApplySharedHostConfig(shared_identity_->HostConfig()) != 0) {
+      LOG_ERROR("Invalid unattended host configuration");
+      return -1;
+    }
+    // Import an existing machine profile before opening the user's cache and
+    // trust store. The first attachment must instead seed them from disk first.
+    shared_gui_eligible_ = !unattended_host_ && !IsLocalSystemProcess() && IsAdministratorProcess() &&
+        input_service::IsSiblingClient(GetCurrentProcessId(), platform::InstalledFarlinkDirectory());
+    const bool attach_gui = shared_gui_eligible_ && IsUnattendedEnabled();
+    const bool import_existing = attach_gui && SharedHostIdentity::Configured();
+    if (import_existing && !AttachSharedGui(true)) return -1;
 #endif
 
     if (!unattended_host_)
       app_lock_.Load(path_manager_->GetConfigPath(), AppLock::Clock::now());
-    InitializeTrustedDevices(path_manager_->GetConfigPath() / "trusted-devices");
-    InitializePairedContacts(path_manager_->GetConfigPath() / "paired-contacts");
+    InitializeTrustedDevices(trusted_dir);
+    if (!unattended_host_)
+      InitializePairedContacts(path_manager_->GetConfigPath() / "paired-contacts");
 
     std::strncpy(signal_server_ip_self_,
                  config_center_->GetSignalServerHost().c_str(),
@@ -285,7 +410,14 @@ class FarlinkCoreEngine : public GuiRuntime {
                     "%d", signal_port);
     }
 
-    settings_.Load();
+    if (settings_.Load() != 0 && unattended_host_) {
+      LOG_ERROR("Cannot load the unattended host cache");
+      return -1;
+    }
+#ifdef _WIN32
+    if (attach_gui && !import_existing && settings_.HasSignalingCredentials() && !AttachSharedGui(false))
+      return -1;
+#endif
     enable_self_hosted_ = config_center_->IsSelfHosted();
     enable_self_hosted_last_ = enable_self_hosted_;
     if (thumbnail_) {
@@ -304,15 +436,21 @@ class FarlinkCoreEngine : public GuiRuntime {
     } else {
       sdl_inited_ = true;
     }
-    clipboard_.Initialize();
-
+    if (!unattended_host_) {
+      clipboard_.Initialize();
 #if defined(__APPLE__) || defined(_WIN32)
-    clipboard_.ArmForSessionSharing();
-    clipboard_available_ = true;
+      clipboard_.ArmForSessionSharing();
+      clipboard_available_ = true;
 #endif
+    }
     devices_.Initialize();
-    CreateConnectionPeer();
-    LoadAccountSession();
+    if (CreateConnectionPeer() != 0 && unattended_host_) {
+      LOG_ERROR("Cannot start the unattended host signaling peer");
+      started_ = true;
+      Shutdown();
+      return -1;
+    }
+    if (!unattended_host_) LoadAccountSession();
     modules_inited_ = true;
     InitializeLan();
 #ifdef __APPLE__
@@ -328,12 +466,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!started_) return;
     SetIncomingConfirmationUi(false);
 #if defined(_WIN32) || defined(__APPLE__)
-    if (shell_viewport_) {
-      std::lock_guard lock(shell_viewport_->mutex);
-      shell_viewport_->Clear();
-      shell_viewport_->owner = nullptr;
-      shell_viewport_->target.reset();
-    }
+    ClearShellViewports();
 #endif
     RetireInputTarget();
     started_ = false;
@@ -341,6 +474,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     while (!ShutdownDrained()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    // Device actions publish into derived-class storage. Join before it is destroyed.
+    DrainAccountTasks();
     remote_input_.Stop();
     privacy_.Disable();
     clipboard_.Shutdown();
@@ -360,6 +495,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto now = AppLock::Clock::now();
     RefreshAppLock(now);
     TickLan(lan_visible && !app_lock_.locked());
+#ifdef _WIN32
+    TickSharedGui(now);
+#endif
     if (!unattended_host_ && local_preferences_.Tick(*config_center_)) BumpVersion();
     HandleRejectedCredentials();
     HandlePasswordChangeResult();
@@ -601,13 +739,64 @@ class FarlinkCoreEngine : public GuiRuntime {
     return result;
   }
 
+  // LAN recents are keyed by a local hash. Only the advertised device ID can
+  // identify the corresponding entry in the signed-in account's roster.
+  const std::string& DeviceIdForRecord(const std::string& remote_id) const {
+    if (remote_id.empty()) return remote_id;
+    for (const auto& [_, recent] : recent_connections_) {
+      if (recent.remote_id == remote_id && !recent.lan.device_id.empty()) return recent.lan.device_id;
+    }
+    return remote_id;
+  }
+
+  // The account client performs blocking HTTPS. Keep UI commands ordered (in
+  // particular consecutive renames) with a single worker per nonempty queue.
+  void QueueDeviceAction(std::function<nlohmann::json()> action) {
+    {
+      std::lock_guard lock(account_state_mutex_);
+      device_actions_.emplace_back(account_session_generation_, std::move(action));
+      if (device_actions_.size() != 1) return;
+    }
+    PushAccountTask(std::async(std::launch::async, [this] {
+      std::unique_lock lock(account_state_mutex_);
+      while (!device_actions_.empty()) {
+        auto [generation, run] = std::move(device_actions_.front());
+        if (generation == account_session_generation_) {
+          lock.unlock();
+          auto result = run();
+          lock.lock();
+          if (generation == account_session_generation_) {
+            device_action_results_.push_back(std::move(result));
+            BumpVersion();
+          }
+        }
+        device_actions_.pop_front();
+      }
+    }));
+  }
+
   int RenameDevice(const std::string& remote_id, const std::string& alias) {
     if (LocalClientLocked()) return -3;
     if (!config_center_ || remote_id.empty()) return -1;
     const int rc = config_center_->SetRecentConnectionAlias(remote_id, alias);
+    if (rc != 0) return rc;
     reload_recent_connections_ = true;
     BumpVersion();
-    return rc;
+    const auto& device_id = DeviceIdForRecord(remote_id);
+    {
+      std::lock_guard lock(account_state_mutex_);
+      if (!account_session_ || !account_session_->IsSignedIn() ||
+          std::none_of(account_session_->devices.begin(), account_session_->devices.end(),
+                       [&](const auto& device) { return device.device_id == device_id; })) return 0;
+    }
+    QueueDeviceAction([this, device_id, alias] {
+      std::string error;
+      const bool ok = AccountRuntime(*this).RenameDevice(device_id, alias, &error);
+      return nlohmann::json{{"op", "rename_device"}, {"device_id", device_id}, {"ok", ok},
+          {"route", ""}, {"router_name", ""}, {"error", std::move(error)},
+          {"message", ok ? "Device name synced to the account." : "Device name saved locally. Account sync failed."}};
+    });
+    return 0;
   }
 
   int DeleteDevice(const std::string& remote_id) {
@@ -620,12 +809,41 @@ class FarlinkCoreEngine : public GuiRuntime {
     return rc;
   }
 
-  int WakeDevice(const std::string& wake_mac) {
+  int WakeDevice(const std::string& wake_mac, const std::string& remote_id = {},
+                 std::string* error = nullptr) {
     if (LocalClientLocked()) return -3;
-    const auto parsed = lan::ParseMacAddress(wake_mac);
-    if (!parsed) return -1;
-    std::string err;
-    return lan::SendMagicPacket(*parsed, {}, 9, &err) ? 0 : -2;
+    const auto& device_id = DeviceIdForRecord(remote_id);
+    auto mac = lan::ParseMacAddress(wake_mac);
+    if (wake_mac.empty() && !device_id.empty()) {
+      std::lock_guard lock(account_state_mutex_);
+      if (account_session_ && account_session_->IsSignedIn()) {
+        for (const auto& device : account_session_->devices) {
+          if (device.device_id == device_id) {
+            mac = lan::ParseMacAddress(device.wake_mac);
+            break;
+          }
+        }
+      }
+    }
+    if ((!mac && (!wake_mac.empty() || device_id.empty())) || (mac && ((*mac)[0] & 1))) return -1;
+    if (!AccountRuntime(*this).HasOnlineRouter()) {
+      if (!mac) return -1;
+      return lan::SendMagicPacket(*mac, {}, 9, error) ? 0 : -2;
+    }
+    QueueDeviceAction([this, mac, device_id] {
+      std::string router_name, error;
+      const bool routed = AccountRuntime(*this).WakeDeviceViaRouter(
+          mac ? lan::FormatMacAddress(*mac) : std::string{}, device_id, &router_name, &error);
+      const bool fallback = !routed && mac.has_value();
+      const bool ok = routed || (fallback && lan::SendMagicPacket(*mac, {}, 9, &error));
+      const char* message = routed ? "Wake packet sent via the account router." :
+          ok ? "Router wake failed. Wake packet sent over the local LAN." :
+          fallback ? "Router and local LAN wake both failed." : "Router wake failed. No local MAC address is available.";
+      return nlohmann::json{{"op", "wake_device"}, {"device_id", device_id}, {"ok", ok},
+          {"route", fallback ? "lan" : "router"}, {"router_name", std::move(router_name)},
+          {"message", message}, {"error", std::move(error)}};
+    });
+    return 1;
   }
 
   void AccountLogin(const std::string& u, const std::string& p,
@@ -996,6 +1214,19 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (LocalClientLocked() && op != "disconnect_incoming" &&
         !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
       return reply(false, "app_locked");
+    if (op == "wake_device") {
+      const auto mac = command.find("wake_mac");
+      if (mac != command.end() && !mac->is_string()) return reply(false, "invalid_request");
+      std::string error;
+      const int rc = WakeDevice(mac == command.end() ? std::string{} : mac->get<std::string>(),
+                                remote_id, &error);
+      if (rc == -3) return reply(false, "app_locked");
+      if (rc == -1) return reply(false, "invalid_mac");
+      return Json{{"ok", rc >= 0}, {"pending", rc == 1}, {"route", rc == 1 ? "router" : "lan"},
+          {"message", rc == 1 ? "Router wake requested." :
+                      rc == 0 ? "Wake packet sent over the local LAN." : "Local LAN wake failed."},
+          {"error", std::move(error)}}.dump();
+    }
     if (op == "incoming_confirmation_ui") {
       const auto enabled = command.find("enabled");
       if (enabled == command.end() || !enabled->is_boolean()) return reply(false, "invalid_request");
@@ -1312,17 +1543,20 @@ class FarlinkCoreEngine : public GuiRuntime {
       std::string error;
       return reply(AddPortForwardRule(remote_id, local, remote, true, &error), error);
     }
-    if (op == "lock_windows" || op == "lock_windows_bound") {
-      if (op == "lock_windows_bound") {
+    const bool power_action = op == "shutdown_remote_bound" || op == "reboot_remote_bound";
+    if (op == "lock_windows" || op == "lock_windows_bound" || power_action) {
+      if (op != "lock_windows") {
         std::lock_guard lock(session->display_resolution_mutex_);
         if (!command.contains("display_binding") || command["display_binding"] != session->display_resolution_.binding)
           return reply(false, "session_replaced");
       }
-      if (session->remote_platform_atomic_.load() != HostPlatform::Windows)
+      if (power_action ? !session->supports_power_actions_.load()
+                       : session->remote_platform_atomic_.load() != HostPlatform::Windows)
         return reply(false, "unsupported");
       RemoteAction action{};
       action.type = ControlType::service_command;
-      action.c.flag = ServiceCommandFlag::lock_workstation;
+      action.c.flag = op == "shutdown_remote_bound" ? ServiceCommandFlag::shutdown :
+          op == "reboot_remote_bound" ? ServiceCommandFlag::reboot : ServiceCommandFlag::lock_workstation;
       return SendSessionAction(*session, action) == 0 ? reply(true) : reply(false, "send_failed");
     }
     const bool sync_follow = op == "sync_display_mode";
@@ -1481,19 +1715,22 @@ class FarlinkCoreEngine : public GuiRuntime {
       CancelExport();
       session.reset();
       target.reset();
-      view = nullptr;
       if (host) {
         owner->host_file_drop_.Bind(0);
         host = false;
         owner->BumpVersion();
       }
     }
+    void Detach() {
+      std::lock_guard lock(mutex);
+      Clear();
+      owner = nullptr;
+    }
     // Native import and export callbacks run on the platform window thread.
     // Shutdown invalidates ownership before destroying the window target.
     std::recursive_mutex mutex;
     FarlinkCoreEngine* owner;
     std::unique_ptr<shell_drag::DropTarget> target;
-    void* view = nullptr;
     std::weak_ptr<RemoteSession> session;
     Rect picture{}, visible{};
     int display = -1;
@@ -1501,12 +1738,39 @@ class FarlinkCoreEngine : public GuiRuntime {
     uint32_t gesture = 0;
     bool host = false;
   };
+
+  void ClearShellViewports() {
+    std::lock_guard registrations(shell_viewports_mutex_);
+    for (auto& [_, state] : shell_viewports_) state->Detach();
+    shell_viewports_.clear();
+  }
+
+  static const char* ShellNoticeName(shell_drag::NoticeCode code) {
+    using Code = shell_drag::NoticeCode;
+    switch (code) {
+      case Code::kNoHostTarget: return "no_host_target";
+      case Code::kHostSourceRetained: return "host_source_retained";
+      case Code::kLocalSourceRetained: return "local_source_retained";
+      case Code::kBusy: return "busy";
+      case Code::kTimeout: return "timeout";
+      case Code::kStatusUnknown: return "status_unknown";
+      case Code::kTransferFailed: return "transfer_failed";
+    }
+    return "transfer_failed";
+  }
 #endif
 
   int ShellDragView(void* view, const char* command) {
 #if defined(_WIN32) || defined(__APPLE__)
     using Json = nlohmann::json;
-    if (!started_ || !view || !command) return -1;
+    if (!started_ || !view) return -1;
+    if (!command) {
+      // Native destruction can precede Flutter's asynchronous clear command.
+      std::lock_guard registrations(shell_viewports_mutex_);
+      auto registration = shell_viewports_.extract(view);
+      if (!registration.empty()) registration.mapped()->Detach();
+      return 0;
+    }
     const auto request = Json::parse(command, nullptr, false);
     if (!request.is_object() || !request.contains("token") ||
         !request.at("token").is_number_unsigned()) return -2;
@@ -1515,27 +1779,37 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (op != "clear" && LocalClientLocked()) return -1;
     const auto token = request.at("token").get<uint64_t>();
     if (!token) return -2;
-    if (!shell_viewport_) shell_viewport_ = std::make_shared<ShellViewport>(this);
-    const auto state = shell_viewport_;
+    // Home and session windows own independent targets, tokens and gestures.
+    std::lock_guard registrations(shell_viewports_mutex_);
+    auto entry = shell_viewports_.find(view);
+    if (entry == shell_viewports_.end()) {
+      if (op == "clear") return 0;
+      if (op != "viewport" && op != "host_drop_target") return -1;
+      entry = shell_viewports_.emplace(view, std::make_shared<ShellViewport>(this)).first;
+      entry->second->token = token;
+    }
+    const auto state = entry->second;
     const std::weak_ptr<ShellViewport> weak = state;
     std::lock_guard lock(state->mutex);
     if (token < state->token) return -1;
     if (op == "clear") {
-      state->token = token;
+      if (token != state->token) return -1;
       state->Clear();
+      state->owner = nullptr;
+      shell_viewports_.erase(entry);
       return 0;
     }
     if (op == "host_drop_target") {
+      // An inline session also takes precedence when it shares the main view.
+      if (state->target && !state->host && !state->session.expired()) return -1;
       if (!CanSetHostFileTransfer() || !config_center_->HostFileTransferAllowed() ||
           !config_center_->GetFrontendPreferences().drag_drop_prompt) return -1;
-      if (state->host && token == state->token && state->view == view) {
+      if (state->host && token == state->token) {
         host_file_drop_.Bind(token);
         return 0;
       }
       state->Clear();
-      state->target.reset();
       state->token = token;
-      state->view = view;
       host_file_drop_.Bind(token);
       state->target = shell_drag::InstallDropTarget(view, {
           [weak, token](float, float) {
@@ -1545,14 +1819,16 @@ class FarlinkCoreEngine : public GuiRuntime {
             return state->owner && state->host && state->owner->host_file_drop_.Accepts(token);
           }, [weak, token](std::vector<std::string> paths, float, float, shell_drag::Operation operation) {
             const auto state = weak.lock();
-            if (!state || operation != shell_drag::Operation::Copy) return;
+            if (!state || operation != shell_drag::Operation::Copy) return false;
             std::lock_guard lock(state->mutex);
-            if (!state->owner || !state->host) return;
+            if (!state->owner || !state->host) return false;
             auto& owner = *state->owner;
             std::shared_lock admission(owner.connection_status_mutex_);
-            if (owner.config_center_->HostFileTransferAllowed() &&
-                owner.host_file_drop_.Offer(token, std::move(paths), owner.incoming_sessions_.LastIssuedTicket()))
-              owner.BumpVersion();
+            if (!owner.config_center_->HostFileTransferAllowed() ||
+                !owner.host_file_drop_.Offer(token, std::move(paths), owner.incoming_sessions_.LastIssuedTicket()))
+              return false;
+            owner.BumpVersion();
+            return true;
           }, true, [] { return false; }, false});
       state->host = static_cast<bool>(state->target);
       if (!state->host) host_file_drop_.Bind(0);
@@ -1583,29 +1859,31 @@ class FarlinkCoreEngine : public GuiRuntime {
       const auto current = FindRemoteSession(request.at("remote").get_ref<const std::string&>());
       if (!InteractiveSessionReady(current) || !transfers_.ShellDragSupported(current->remote_id_)) return -1;
       const int display = current->selected_display_;
-      if (state->token != token || state->view != view || state->session.lock() != current ||
+      if (state->token != token || state->session.lock() != current ||
           state->display != display) state->Clear();
-      if (!state->target || state->view != view) {
-        state->target.reset();
-        state->view = view;
+      state->token = token;
+      if (!state->target) {
         state->target = shell_drag::InstallDropTarget(view, {
             [weak](float x, float y) {
               const auto state = weak.lock();
               if (!state) return false;
               std::lock_guard lock(state->mutex);
               return state->visible.Contains(x, y) && state->picture.Contains(x, y) && state->Session();
-            }, [weak](std::vector<std::string> paths, float x, float y, shell_drag::Operation op) {
+            }, [weak, token](std::vector<std::string> paths, float x, float y, shell_drag::Operation op) {
               const auto state = weak.lock();
-              if (!state) return;
+              if (!state) return false;
               std::lock_guard lock(state->mutex);
-              if (op == shell_drag::Operation::Cancel || !state->visible.Contains(x, y) ||
-                  !state->picture.Contains(x, y)) return;
-              if (const auto session = state->Session()) {
-                const auto& rect = state->picture;
-                state->owner->transfers_.DropLocalFiles(session->remote_id_, paths, state->display,
-                    (x - rect.x) / rect.width, (y - rect.y) / rect.height,
-                    op == shell_drag::Operation::Move);
-              }
+              if (state->token != token || !state->visible.Contains(x, y) ||
+                  !state->picture.Contains(x, y) ||
+                  (op != shell_drag::Operation::Copy && op != shell_drag::Operation::Move)) return false;
+              const auto session = state->Session();
+              if (!session) return false;
+              const auto& rect = state->picture;
+              const bool accepted = state->owner->transfers_.DropLocalFiles(
+                  session->remote_id_, paths, state->display, (x - rect.x) / rect.width,
+                  (y - rect.y) / rect.height, op == shell_drag::Operation::Move);
+              state->owner->BumpVersion();
+              return accepted;
             }, true, [weak] {
               const auto state = weak.lock();
               if (!state) return false;
@@ -1614,7 +1892,6 @@ class FarlinkCoreEngine : public GuiRuntime {
             }});
         if (!state->target) return -1;
       }
-      state->token = token;
       state->picture = *picture;
       state->visible = *visible;
       state->display = display;
@@ -1863,7 +2140,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto session = PrepareInputTarget(remote_id, /*relative=*/true);
     if (!session) return;
     const auto extent = RelativeMouseExtent(*session);
-    if (extent.width <= 0 || extent.height <= 0) return;
     BeginRelativeInput(*session);
     constexpr double kMaxDelta = 32767.0;  // Same bound as both injectors.
     RemoteAction action{};
@@ -2375,6 +2651,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     acct["server_host"] = account_endpoint.host;
     acct["server_port"] = account_endpoint.port;
     acct["totp_required"] = AccountTotpRequired();
+    const auto router = AccountRuntime(*this).Snapshot();
+    acct["router_online"] = router.router_online;
+    acct["online_router_count"] = router.online_router_count;
     nlohmann::json acct_devices = nlohmann::json::array();
     const bool signal_up = signal_connected_.load(std::memory_order_relaxed);
     for (const auto& d : AccountSyncedDevices()) {
@@ -2383,6 +2662,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       acct_devices.push_back({
           {"device_id", d.device_id},
           {"name", d.DisplayName()},
+          {"alias", d.alias},
+          {"wake_mac", d.wake_mac},
           {"platform", d.platform},
           {"public_key", d.public_key},
           {"online", live.has_value() ? *live : (signal_up ? d.online : false)},
@@ -2407,6 +2688,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     acct["groups"] = std::move(acct_groups);
     root["account"] = std::move(acct);
+    {
+      std::lock_guard lock(account_state_mutex_);
+      if (!device_action_results_.empty()) root["device_action_results"].swap(device_action_results_);
+    }
 
     // Trusted devices
     nlohmann::json trusted_arr = nlohmann::json::array();
@@ -2497,14 +2782,15 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (!s || dismissed_sessions_.contains(id) || (s->closing_ && cloud_watch_requests_.contains(id))) continue;
         nlohmann::json sj;
         sj["remote_id"] = id;
-        AppendSessionDisplays(sj, *s);
+        const bool has_frame = AppendSessionDisplays(sj, *s);
         if (s->lan_session_) {
           sj["lan_address"] = s->lan_endpoint_address_;
           sj["lan_port"] = s->lan_endpoint_port_;
           sj["lan_device_id"] = s->lan_device_id_;
           sj["lan_error"] = s->lan_session_->error;
         }
-        sj["traversal"] = TraversalModeName(s->traversal_mode_.load());
+        const auto traversal = s->traversal_mode_.load();
+        sj["traversal"] = TraversalModeName(traversal);
         sj["connection_mode"] = s->requested_connection_mode_;
         if (s->net_traffic_stats_.HasRecentReport()) {
           const auto stats = s->net_traffic_stats_.Load();
@@ -2554,6 +2840,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         const bool relative = s->supports_relative_mouse_.load();
         sj["game_mouse_available"] = relative;
         sj["supports_relative_mouse"] = relative;
+        sj["supports_power_actions"] = s->supports_power_actions_.load();
         sj["game_mouse_active"] = ManualGameMouse(*s);
         if (!s->closing_ && s->connection_status_ == MiniRtcConnectionConnected) {
           sj["cursor"] = SessionCursorFor(*s).ToJson();
@@ -2607,10 +2894,26 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["privacy_available"] =
               s->privacy_desktop_available_ && s->privacy_status_.supported;
         }
-        if (!sj.contains("status")) sj["status"] = ConnectionStatusName(connection_status);
+        const bool rejected = s->credential_rejected_.load() || s->password_prompt_reset_pending_.load();
+        if (!sj.contains("status")) {
+          sj["status"] = ConnectionStatusName(connection_status);
+          const bool relay = traversal == MiniRtcTraversalRelay ||
+              (!s->lan_session_ && traversal == MiniRtcTraversalUnknown &&
+               (s->params_.turn_mode == MiniRtcTurnForceUdp || s->params_.turn_mode == MiniRtcTurnForceTcp));
+          sj["connection_phase"] = rejected || (s->lan_session_ && s->lan_session_->failed) ? "failed" :
+              ConnectionPhase(*s, connection_status, relay, has_frame);
+          if (s->lan_session_) {
+            sj["connection_detail"] = "LAN · " + s->lan_endpoint_address_ + ":" +
+                std::to_string(s->lan_endpoint_port_);
+          } else if (relay) {
+            sj["connection_detail"] = s->params_.turn_mode == MiniRtcTurnForceTcp ? "TURN / TCP" :
+                s->params_.turn_mode == MiniRtcTurnForceUdp ? "TURN / UDP" : "TURN relay";
+          } else if (traversal == MiniRtcTraversalP2P || traversal == MiniRtcTraversalLan) {
+            sj["connection_detail"] = traversal == MiniRtcTraversalLan ? "LAN" : "P2P direct";
+          }
+        }
         core_snapshot::AppendPrivacyReport(sj, privacy_report);
-        sj["credential_rejected"] = s->credential_rejected_.load() ||
-            s->password_prompt_reset_pending_.load();
+        sj["credential_rejected"] = rejected;
         const auto remote_platform = s->remote_platform_atomic_.load();
         sj["platform"] = PlatformName(remote_platform);
         if (!s->device_preference_key_.empty() &&
@@ -2623,13 +2926,19 @@ class FarlinkCoreEngine : public GuiRuntime {
     root["sessions"] = std::move(sessions_arr);
     root["incoming_confirmation_requests"] = IncomingConfirmationSnapshot();
     root["lan_error"] = lan_error_;
+#if defined(_WIN32) || defined(__APPLE__)
+    for (auto& notice : transfers_.TakeShellDragNotices()) {
+      root["shell_drag_notices"].push_back({
+          {"code", ShellNoticeName(notice.code)}, {"remote_id", std::move(notice.remote)},
+          {"file_name", std::move(notice.file_name)}, {"message", std::move(notice.message)},
+          {"source_retained", notice.source_retained}});
+    }
+#endif
 
     return root.dump();
   }
 
  private:
-  using AppLock = core_detail::AppAccessLock;
-
   void RefreshAppLock(AppLock::Clock::time_point now) {
     if (!app_lock_.Expire(now)) return;
     RetireLocalClientSessions();
@@ -2641,10 +2950,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     RetireInputTarget();
     if (const auto viewer = clipboard_focus_.lock()) SetClipboardFocus(viewer, false);
 #if defined(_WIN32) || defined(__APPLE__)
-    if (shell_viewport_) {
-      std::lock_guard lock(shell_viewport_->mutex);
-      shell_viewport_->Clear();
-    }
+    ClearShellViewports();
 #endif
     ClearGameMouse();
     session_cursors_.clear();
@@ -2867,6 +3173,12 @@ class FarlinkCoreEngine : public GuiRuntime {
           media["turn_state"] = "restoring";
         }
         out["status"] = "connecting";
+        if (it->second.media.turn_once) {
+          out["connection_phase"] = "turn_connecting";
+          out["connection_detail"] = *it->second.media.turn_once == MiniRtcTurnForceTcp ? "TURN / TCP" : "TURN / UDP";
+        } else {
+          out["connection_phase"] = session.lan_session_ ? "lan_connecting" : "signaling";
+        }
       }
     }
     if (const auto* code = RelayBlock(session)) media["turn_unavailable"] = code;
@@ -2877,7 +3189,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     out["media"] = std::move(media);
   }
 
-  void AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
+  bool AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
     std::scoped_lock lock(s.remote_version_mutex_, s.display_resolution_mutex_);
     s.display_resolution_.Expire(SDL_GetTicks());
     s.display_resolution_.ExpireVirtual(DisplayResolutionState::Clock::now());
@@ -2889,6 +3201,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     out["fps"] = decoded.fps.value_or(0);
     core_snapshot::AppendDisplaySources(out, s.remote_host_info_received_ && !s.closing_ &&
         s.connection_status_ == MiniRtcConnectionConnected, s.display_info_list_, s.display_resolution_, decoded);
+    return decoded.width > 0 && decoded.height > 0;
   }
 
   void ConfirmDisplaySources() {
@@ -3216,17 +3529,26 @@ class FarlinkCoreEngine : public GuiRuntime {
       std::lock_guard lock(session.super_screen_mutex_);
       const auto& screen = session.super_screen_state_;
       if (screen.enabled && screen.accepted) {
-        return {screen.applied_width > 0 ? screen.applied_width : screen.width,
-                screen.applied_height > 0 ? screen.applied_height : screen.height};
+        const int width = screen.applied_width > 0 ? screen.applied_width : screen.width;
+        const int height = screen.applied_height > 0 ? screen.applied_height : screen.height;
+        if (width > 0 && height > 0) return {width, height};
       }
     }
-    std::lock_guard lock(session.remote_version_mutex_);
-    const int index = session.selected_display_;
-    if (index < 0 || index >= static_cast<int>(session.display_info_list_.size())) return {};
-    const auto& display = session.display_info_list_[index];
-    // Windows injects pixels. Core Graphics uses the inclusive point extent.
-    const int inset = session.remote_platform_ == HostPlatform::MacOS ? 1 : 0;
-    return {display.width - inset, display.height - inset};
+    {
+      std::lock_guard lock(session.remote_version_mutex_);
+      const int index = session.selected_display_;
+      if (index >= 0 && index < static_cast<int>(session.display_info_list_.size())) {
+        const auto& display = session.display_info_list_[index];
+        // Windows injects pixels. Core Graphics uses the inclusive point extent.
+        const int inset = session.remote_platform_ == HostPlatform::MacOS ? 1 : 0;
+        if (display.width > inset && display.height > inset)
+          return {display.width - inset, display.height - inset};
+      }
+    }
+    // The display list can lag behind the first frame or a topology change.
+    const auto source = session.received_video_stats_.Get();
+    if (source.width > 0 && source.height > 0) return {source.width, source.height};
+    return {1920, 1080};
   }
 
   bool ManualGameMouse(const RemoteSession& session) const {
@@ -3711,8 +4033,17 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::string app_version_;
   bool started_ = false;
   AppLock app_lock_;
+#ifdef _WIN32
+  bool shared_gui_eligible_ = false;
+  bool shared_gui_change_pending_ = false;
+  AppLock::Clock::time_point next_shared_gui_poll_{};
+#endif
+  // Guarded by account_state_mutex_, including account generation changes.
+  std::deque<std::pair<uint64_t, std::function<nlohmann::json()>>> device_actions_;
+  nlohmann::json device_action_results_;
 #if defined(_WIN32) || defined(__APPLE__)
-  std::shared_ptr<ShellViewport> shell_viewport_;
+  std::mutex shell_viewports_mutex_;
+  std::unordered_map<void*, std::shared_ptr<ShellViewport>> shell_viewports_;
   core_detail::HostFileDrop host_file_drop_;
 #endif
   bool clipboard_available_ = false;

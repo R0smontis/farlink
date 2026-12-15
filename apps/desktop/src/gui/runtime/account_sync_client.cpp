@@ -281,12 +281,13 @@ AccountSessionResult AccountSyncClient::Login(const AccountEndpoint& endpoint,
     body["device"] = {
         {"device_id", params.device_id},
         {"public_key", LowerAscii(params.public_key)},
-        {"host_name", params.host_name},
+        {"host_name", AccountHostName(params.host_name)},
         {"platform", params.platform},
         {"timestamp", ts},
         {"signature", sig},
         {"auto_trust_enabled", params.auto_trust_enabled},
     };
+    if (!params.wake_mac.empty()) body["device"]["wake_mac"] = params.wake_mac;
   }
 
   nlohmann::json parsed;
@@ -362,10 +363,50 @@ AccountDevicesResult AccountSyncClient::ListDevices(
     out.error.code = "invalid_account_device_list";
     return out;
   }
+  out.devices.reserve(parsed["devices"].size());
   for (const auto& item : parsed["devices"]) {
+    // An older server may echo an update event but silently ignore wake_mac.
+    // Do not cause an endless resync by PUTting an unsupported field.
+    if (!out.supports_wake_mac) out.supports_wake_mac = item.contains("wake_mac");
     auto d = AccountDeviceFromJson(item);
     if (!d.device_id.empty()) out.devices.push_back(std::move(d));
   }
+  if (const auto status = ParseAccountRouterStatus(parsed)) {
+    out.router_state = *status;
+  } else if (!out.devices.empty()) {
+    // Earlier servers report presence only in the router list. A failure of
+    // this optional request must not discard a verified device roster.
+    const auto routers = PerformHttpRequest(endpoint, "GET", "/api/v1/routers", access_token, "");
+    nlohmann::json list;
+    if (ParseApiResponse(routers, &list).Ok()) {
+      out.router_state = ParseAccountRouterStatus(list).value_or(AccountSnapshot{});
+    }
+  }
+  return out;
+}
+
+AccountRouterWakeResult AccountSyncClient::WakeDeviceViaRouter(
+    const AccountEndpoint& endpoint, const std::string& access_token,
+    const std::string& mac, const std::string& device_id) {
+  AccountRouterWakeResult out;
+  nlohmann::json body = nlohmann::json::object();
+  if (!mac.empty()) body["mac"] = mac;
+  if (!device_id.empty()) body["device_id"] = device_id;
+  if (body.empty()) {
+    out.error.code = "missing_wake_target";
+    return out;
+  }
+  nlohmann::json parsed;
+  const auto raw = PerformHttpRequest(endpoint, "POST", "/api/v1/routers/wake",
+                                      access_token, body.dump());
+  out.error = ParseApiResponse(raw, &parsed);
+  if (!out.error.Ok()) return out;
+  if (JsonString(parsed, "status") != "sent" || JsonInt(parsed, "packets_sent") < 1) {
+    out.error.http_status = 0;
+    out.error.code = "invalid_wake_acknowledgement";
+    return out;
+  }
+  out.router_name = JsonString(parsed, "router_name");
   return out;
 }
 
@@ -396,6 +437,7 @@ AccountSingleDeviceResult AccountSyncClient::UpdateDevice(
   if (patch.alias.has_value()) body["alias"] = *patch.alias;
   if (patch.groups.has_value()) body["groups"] = *patch.groups;
   if (patch.host_name.has_value()) body["host_name"] = *patch.host_name;
+  if (patch.wake_mac && !patch.wake_mac->empty()) body["wake_mac"] = *patch.wake_mac;
   if (patch.platform.has_value()) body["platform"] = *patch.platform;
   if (patch.auto_trust_enabled.has_value()) {
     body["auto_trust_enabled"] = *patch.auto_trust_enabled;
@@ -405,9 +447,11 @@ AccountSingleDeviceResult AccountSyncClient::UpdateDevice(
       endpoint, "PUT", "/api/v1/devices/" + UrlEncodeSegment(device_id),
       access_token, body.dump());
   out.error = ParseApiResponse(raw, &parsed);
-  if (!out.error.Ok() || !parsed.is_object()) return out;
-  if (parsed.contains("device") && parsed["device"].is_object()) {
-    out.device = AccountDeviceFromJson(parsed["device"]);
+  if (!out.error.Ok()) return out;
+  if (parsed.contains("device")) out.device = AccountDeviceFromJson(parsed["device"]);
+  if (out.device.device_id.empty() || out.device.device_id != device_id) {
+    out.error.http_status = 0;
+    out.error.code = "invalid_account_device";
   }
   return out;
 }

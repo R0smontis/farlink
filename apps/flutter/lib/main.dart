@@ -354,6 +354,27 @@ class _FarlinkRootHost extends ConsumerStatefulWidget {
 
 class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
   int _lastToastId = 0;
+  ToastMessage? _mobileActiveToast;
+  Timer? _mobileToastTimer;
+
+  @override
+  void dispose() {
+    _mobileToastTimer?.cancel();
+    super.dispose();
+  }
+
+  void _showReactiveMobileToast(ToastMessage toast) {
+    _mobileToastTimer?.cancel();
+    setState(() => _mobileActiveToast = toast);
+    final duration = toast.isError
+        ? const Duration(seconds: 5)
+        : const Duration(milliseconds: 1000);
+    _mobileToastTimer = Timer(duration, () {
+      if (mounted && _mobileActiveToast?.id == toast.id) {
+        setState(() => _mobileActiveToast = null);
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -368,6 +389,7 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     );
     final renderInlineSession =
         hasSession && (!widget.popOutSessions || sessionViewId == null);
+    final isMobile = Platform.isAndroid || Platform.isIOS;
 
     ref.listen(
       farlinkControllerProvider.select((value) {
@@ -407,13 +429,162 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     }
     if (toast != null && toast.id != _lastToastId) {
       _lastToastId = toast.id;
-      _scheduleToastDisplay(context, toast);
+      if (isMobile) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _showReactiveMobileToast(toast);
+        });
+      } else {
+        _scheduleToastDisplay(context, toast);
+      }
     }
 
-    return IncomingConfirmationPrompt(
+    final body = IncomingConfirmationPrompt(
       child: renderInlineSession
           ? const ControlDeviceView()
           : const SplitHomeShell(),
+    );
+
+    if (!isMobile) return body;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        body,
+        if (_mobileActiveToast case final activeToast?)
+          _ReactiveMobileToastBanner(
+            key: ValueKey(activeToast.id),
+            toast: activeToast,
+            inRemoteSession: renderInlineSession,
+            onDismiss: () {
+              _mobileToastTimer?.cancel();
+              if (mounted) setState(() => _mobileActiveToast = null);
+            },
+          ),
+      ],
+    );
+  }
+}
+
+/// Mobile toast banner that reactively follows `MediaQuery.viewPadding` and
+/// orientation transitions (e.g. exiting landscape immersive remote control
+/// back into portrait edge-to-edge home) so it NEVER overlaps the status bar.
+class _ReactiveMobileToastBanner extends StatelessWidget {
+  const _ReactiveMobileToastBanner({
+    super.key,
+    required this.toast,
+    required this.inRemoteSession,
+    required this.onDismiss,
+  });
+
+  final ToastMessage toast;
+  final bool inRemoteSession;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final viewTop = math.max(
+      MediaQuery.viewPaddingOf(context).top,
+      MediaQuery.paddingOf(context).top,
+    );
+    final view = View.maybeOf(context);
+    final rawTop = view != null && view.devicePixelRatio > 0
+        ? view.viewPadding.top / view.devicePixelRatio
+        : 0.0;
+    final topInset = math.max(viewTop, rawTop);
+    final isPortrait =
+        MediaQuery.orientationOf(context) == Orientation.portrait;
+    // In portrait or once returning home from landscape remote control, enforce
+    // a safe minimum top inset even during the intermediate rotation frames
+    // before Android delivers the restored portrait viewPadding.
+    final safeTop = topInset > 0
+        ? topInset
+        : (isPortrait || !inRemoteSession ? 34.0 : 12.0);
+    final theme = ShadTheme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final bgColor = toast.isError
+        ? const Color(0xFFDC2626)
+        : (isDark ? const Color(0xFF1F242D) : const Color(0xFFFFFFFF));
+    final borderColor = toast.isError
+        ? const Color(0xFFEF4444)
+        : (isDark ? const Color(0xFF333B48) : const Color(0xFFE4E7EC));
+    final titleColor = toast.isError
+        ? const Color(0xFFFFFFFF)
+        : (isDark ? const Color(0xFFF3F4F6) : const Color(0xFF111827));
+    final detailColor = toast.isError
+        ? const Color(0xFFFEE2E2)
+        : (isDark ? const Color(0xFF9CA3AF) : const Color(0xFF4B5563));
+
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: IgnorePointer(
+        ignoring: false,
+        child: AnimatedPadding(
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.fromLTRB(14, safeTop + 10, 14, 0),
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: GestureDetector(
+                onTap: onDismiss,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: bgColor,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x24000000),
+                        blurRadius: 18,
+                        offset: Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          toast.title,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: titleColor,
+                            decoration: TextDecoration.none,
+                          ),
+                        ),
+                        if (toast.detail != null &&
+                            toast.detail!.trim().isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            toast.detail!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w400,
+                              color: detailColor,
+                              decoration: TextDecoration.none,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

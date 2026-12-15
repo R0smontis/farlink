@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 
 namespace crossdesk {
@@ -37,6 +38,31 @@ class CaptureStartupGate {
   std::atomic<State> state_{State::Pending};
   mutable std::mutex mutex_;
   mutable std::condition_variable ready_;
+};
+
+// A topology change can leave callbacks queued from the previous output,
+// even when the two modes have identical dimensions. Each backend gets a
+// fresh even token. Only its first delivered frame may set the ready bit.
+class CaptureFrameGeneration {
+ public:
+  uint64_t Begin() {
+    // Backend starts are serialized. Concurrent callbacks only set bit 0.
+    const auto next = (state_.load(std::memory_order_relaxed) | 1u) + 1u;
+    state_.store(next, std::memory_order_release);
+    return next;
+  }
+
+  void Publish(uint64_t generation) {
+    if (state_.load(std::memory_order_relaxed) == generation)
+      state_.compare_exchange_strong(generation, generation | 1u,
+                                     std::memory_order_release,
+                                     std::memory_order_relaxed);
+  }
+
+  bool Ready() const { return (state_.load(std::memory_order_acquire) & 1u) != 0; }
+
+ private:
+  std::atomic<uint64_t> state_{0};
 };
 
 // One capture thread shares the duplication and immediate D3D context with

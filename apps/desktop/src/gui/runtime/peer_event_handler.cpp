@@ -322,9 +322,28 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       return;
     }
 
-    std::string remote_id(client_id.begin() + 2, client_id.end());
-    auto props = runtime->FindRemoteSession(remote_id);
-    if (!props) return;
+    // C- identifies the local controller login, not the remote session ID.
+    // Multiple outgoing peers use that same login but have distinct handlers.
+    gui_detail::RemoteSessionPtr props;
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      for (const auto& [_, session] : runtime->remote_sessions_) {
+        if (session && session->peer_events_.get() == handler) {
+          props = session;
+          break;
+        }
+      }
+    }
+    if (!props || props->closing_) return;
+    using Phase = gui_detail::RemoteSession::NegotiationPhase;
+    if (status == MiniRtcSignalConnected) {
+      auto previous = Phase::signaling;
+      props->negotiation_phase_.compare_exchange_strong(previous, Phase::authenticating);
+    } else if (status == MiniRtcSignalConnecting || status == MiniRtcSignalReconnecting) {
+      props->negotiation_phase_ = Phase::signaling;
+    } else {
+      props->negotiation_phase_ = Phase::failed;
+    }
     props->signal_status_ = status;
     if (MiniRtcSignalStatus::MiniRtcSignalConnecting == status) {
       props->signal_connected_ = false;
@@ -461,6 +480,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 
   if (props) {
     runtime->is_client_mode_ = true;
+    if (status == MiniRtcConnectionConnecting || status == MiniRtcConnectionGathering)
+      props->negotiation_phase_ = gui_detail::RemoteSession::NegotiationPhase::ice_checking;
     props->connection_status_.store(status);
     if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnecting && status != MiniRtcConnectionStatus::MiniRtcConnectionGathering)
       props->connection_auth_.Complete();
@@ -563,6 +584,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // (which does not advertise it) would inherit the previous peer's
         // relative-mouse capability and be offered a mode it cannot serve.
         props->supports_relative_mouse_ = false;
+        props->supports_power_actions_ = false;
         props->supports_cursor_modes_ = false;
         props->cursor_mode_ack_ = kCursorModeAckNone;
         props->supports_binary_input_ = false;
@@ -886,6 +908,9 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
       microphone_playback_allowed_.load();
   action.i.true_color_444_ready = owns_capture && HostTrueColorReady();
   action.preferred_display_resolutions = preferences;
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+  action.i.supports_power_actions = true;
+#endif
   action.i.supports_video_settings = true;
   action.i.supports_video_codec_status = true;
   action.i.supports_text_input = devices_.SupportsTextInput();

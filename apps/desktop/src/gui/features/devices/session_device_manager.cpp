@@ -237,19 +237,41 @@ bool SessionDeviceManager::SuperScreenSupported() const {
   return !owner_.unattended_host_ && super_screen_manager_.Supported();
 }
 
-void SessionDeviceManager::RequestSuperScreen(
+void SessionDeviceManager::SetSuperScreenTopologyOwned(bool owned) {
+  if (super_screen_owns_topology_.exchange(owned) == owned) return;
+  if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
+    windows->SetSuperScreenTopologyOwned(owned);
+}
+
+bool SessionDeviceManager::RequestSuperScreen(
     std::string remote_id, const SuperScreenCommand& command) {
-  std::shared_lock lock(owner_.connection_status_mutex_);
-  if (!owner_.incoming_sessions_.rows().contains(remote_id) ||
-      owner_.incoming_sessions_.WatchOnly(remote_id)) return;
+  {
+    std::shared_lock lock(owner_.connection_status_mutex_);
+    const auto& rows = owner_.incoming_sessions_.rows();
+    if (rows.find(remote_id) == rows.end() ||
+        owner_.incoming_sessions_.WatchOnly(remote_id)) return false;
+  }
+  // Keep the current stream and input devices live throughout authorization.
+  // An early request can arrive before the first ordinary capture tick.
+  if (command.enabled && !SuperScreenOwnsTopology()) {
+    SetSuperScreenTopologyOwned(true);
+    if (!owner_.screen_capturer_is_started_) {
+      if (StartScreenCapturer() != 0) {
+        SetSuperScreenTopologyOwned(false);
+        return false;
+      }
+      owner_.screen_capturer_is_started_ = true;
+    }
+  }
   super_screen_manager_.Request(std::move(remote_id), command);
+  return true;
 }
 
 bool SessionDeviceManager::SetSuperScreenKeepOnDisconnect(
     const std::string& remote_id, bool keep) {
   std::shared_lock lock(owner_.connection_status_mutex_);
-  return owner_.incoming_sessions_.rows().contains(remote_id) &&
-         !owner_.incoming_sessions_.WatchOnly(remote_id) &&
+  const auto& rows = owner_.incoming_sessions_.rows();
+  return rows.find(remote_id) != rows.end() && !owner_.incoming_sessions_.WatchOnly(remote_id) &&
          super_screen_manager_.SetKeepOnDisconnect(remote_id, keep);
 }
 
@@ -266,25 +288,16 @@ bool SessionDeviceManager::RouteSuperScreenCapture(
   if (owner_.screen_capturer_is_started_ && StopScreenCapturer() != 0)
     return false;
   windows->SetSuperScreenDisplay(device, mode);
+  // No physical frame is needed after the final controller disconnects.
+  if (device.empty() && owner_.ConnectedControllers().empty()) return true;
+  next_frame_deadline_ = {};
+  force_keyframe_on_next_frame_.store(true, std::memory_order_release);
   if (StartScreenCapturer() != 0) return false;
   owner_.screen_capturer_is_started_ = true;
-  return true;
-}
-
-bool SessionDeviceManager::RoutePhysicalScreenCapture() {
-  if (GetLaunchOptions().no_local_capture) return false;
-  if (EnsureCaptureReady() != 0) return false;
-  auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
-  if (!windows) return false;
-  if (owner_.screen_capturer_is_started_ && StopScreenCapturer() != 0)
-    return false;
-  windows->SetSuperScreenDisplay({}, {});
-  // No viewer remains on ordinary disconnect. Keep the backend ready for the
-  // next capture without making physical restoration depend on a new frame.
-  if (owner_.ConnectedControllers().empty()) return true;
-  if (StartScreenCapturer() != 0) return false;
-  owner_.screen_capturer_is_started_ = true;
-  return true;
+  // Capture has published its new aliases. Replace the mouse geometry now,
+  // before the first input event after the switch or any acknowledgement.
+  owner_.selected_display_ = windows->GetCurrentMonitorIndex();
+  return SyncDisplayInfo();
 }
 
 SuperScreenManager::CaptureHooks
@@ -294,14 +307,10 @@ SessionDeviceManager::SuperScreenCaptureHooks() {
                                  super_screen_policy::Mode mode) {
     return RouteSuperScreenCapture(device, mode);
   };
-  hooks.captured_virtual = [this](super_screen_policy::Mode) {
+  hooks.capture_physical = [this] { return RouteSuperScreenCapture({}, {}); };
+  hooks.captured_current_output = [this] {
     auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
-    return windows && windows->HasCapturedSuperScreenMode();
-  };
-  hooks.capture_physical = [this] { return RoutePhysicalScreenCapture(); };
-  hooks.captured_physical = [this] {
-    auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
-    return windows && windows->HasCapturedAnyFrame();
+    return windows && windows->HasCapturedCurrentOutput() && SyncDisplayInfo();
   };
   return hooks;
 }
@@ -309,12 +318,16 @@ SessionDeviceManager::SuperScreenCaptureHooks() {
 void SessionDeviceManager::UpdateSuperScreen(
     const std::function<bool(const std::string&)>& owner_active) {
   super_screen_manager_.Update(owner_active, SuperScreenCaptureHooks());
+  const auto status = super_screen_manager_.GetStatus();
+  super_screen_transitioning_ = status.pending;
+  SetSuperScreenTopologyOwned(status.pending || status.enabled || status.recovery_pending);
   if (super_screen_manager_.NeedsOwner()) {
     for (const auto& id : owner_.ConnectedControllers()) {
       if (!owner_active(id)) continue;
       std::shared_lock lock(owner_.connection_status_mutex_);
-      if (owner_.incoming_sessions_.rows().contains(id) &&
-          !owner_.incoming_sessions_.WatchOnly(id) && super_screen_manager_.Adopt(id)) break;
+      const auto& rows = owner_.incoming_sessions_.rows();
+      if (rows.find(id) != rows.end() && !owner_.incoming_sessions_.WatchOnly(id) &&
+          super_screen_manager_.Adopt(id)) break;
     }
   }
 }
@@ -325,9 +338,16 @@ SessionDeviceManager::TakeSuperScreenCompletions() {
 }
 
 void SessionDeviceManager::ShutdownSuperScreen() {
-  // DestroyDevices tears down capture immediately after the topology restore.
-  // A disconnect-only keep choice must not restart capture during shutdown.
+  // Drain the live duplication and WinRT callbacks before CCD detaches their
+  // source. Shutdown must never route capture back onto a disappearing target.
+  if (owner_.screen_capturer_is_started_) StopScreenCapturer();
   super_screen_manager_.Shutdown({});
+  super_screen_transitioning_ = false;
+  if (SuperScreenOwnsTopology()) {
+    SetSuperScreenTopologyOwned(false);
+    // BeginShutdown's normal mode restore was deferred while CCD was owned.
+    owner_.RestoreHostDisplayResolutions(true);
+  }
 }
 #endif
 
@@ -363,6 +383,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #ifdef _WIN32
   if (auto windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_)) {
     windows->SetUnattendedHost(owner_.unattended_host_);
+    windows->SetSuperScreenTopologyOwned(SuperScreenOwnsTopology());
     windows->SetNativeCursorPolicy(owner_.host_cursor_default_, owner_.host_cursor_preference_);
   }
 #endif
@@ -400,13 +421,11 @@ int SessionDeviceManager::InitializeScreenCapturer() {
           capture_generation =
               RecordCaptureCadence(now_time, fps, from_secure_desktop);
         }
-        // Host screen locked: keep the capture stream alive (tearing down
-        // and re-enumerating ScreenCaptureKit costs seconds and can disturb
-        // replayd) but forward nothing — encode and send both skip. The
-        // frame-clock anchors are deliberately NOT advanced while locked:
-        // for a long lock the natural resume-gap detector fires, and for a
-        // short one the explicit one-shot IDR flag below covers the resume.
+#if !defined(_WIN32) && !defined(__APPLE__)
+        // Windows selects its secure helper in the capture backend. macOS
+        // supplies the lock UI through the existing screen capture stream.
         if (host_screen_locked_.load(std::memory_order_relaxed)) return;
+#endif
         if (!ShouldSendCapturedFrame(now_time, fps)) {
           if constexpr (kLogCaptureCadence) {
             std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
@@ -455,8 +474,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
             has_previous_frame && duration_ms >= kCaptureResumeKeyFrameGapMs;
         const bool stream_changed = !last_video_frame_stream_id_.empty() &&
                                     last_video_frame_stream_id_ != stream_id;
-        // One-shot IDR after unlock: exchange(false) so exactly the first
-        // post-unlock frame carries the request to every connected peer.
+        // Request one IDR per desktop transition for every connected peer.
         const bool force_keyframe =
             force_keyframe_on_next_frame_.exchange(false, std::memory_order_acq_rel);
         MiniRtcVideoFrame frame{};
@@ -553,8 +571,29 @@ const char* SessionDeviceManager::CaptureBackendLabel() const {
 }
 
 void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
+#ifdef _WIN32
+  // A local viewer preference is independent of the format accepted by
+  // incoming viewers. Resolve the latter on the device thread.
+  (void)enabled;
+  capture_chroma_dirty_.store(true, std::memory_order_release);
+#else
   if (screen_capturer_) screen_capturer_->SetTrueColorEnabled(enabled);
+#endif
 }
+
+#ifdef _WIN32
+void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& controllers) {
+  // Recheck after codec fallback even if the connection list stays unchanged.
+  next_capture_chroma_probe_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  const bool planar = std::any_of(controllers.begin(), controllers.end(), [&](const auto& id) {
+    if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) return false;
+    return owner_.WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
+      return MiniRtcIsVideo444Enabled(peer, wire.c_str()) ? 1 : 0;
+    }) == 1;
+  });
+  screen_capturer_->SetTrueColorEnabled(planar);
+}
+#endif
 
 void SessionDeviceManager::ApplyCaptureSleepPreference(bool enabled) {
   screen_sharing_power_.SetSharing(enabled && owner_.screen_capturer_is_started_);
@@ -583,7 +622,12 @@ int SessionDeviceManager::StartScreenCapturer() {
   // Start may reuse the initialized backend after a disconnected interval.
   // Begin a new measurement window before it can deliver its first callback.
   if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
+#ifdef _WIN32
+  capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
+  RefreshCaptureChroma(owner_.ConnectedControllers());
+#else
   SetTrueColorEnabled(owner_.config_center_->IsVideoTrueColor444());
+#endif
 #ifdef __APPLE__
   // Provision only on a later headless capture start. An active display
   // stays untouched when the local preference changes.
@@ -1057,19 +1101,11 @@ void SessionDeviceManager::UpdateInteractions() {
   // Restore the previous session's modes and apply the new controller's saved
   // selections before starting capture or allowing an early input return.
   owner_.HandleDisplayResolutionChanges();
-  // Poll host lock state on the UI tick. The monitor throttles the platform
-  // query itself; edges flip the atomic level the capture callback reads and
-  // arm the one-shot IDR trigger consumed by the first frame after unlock.
-  {
-    const auto lock_transition = screen_lock_monitor_.Poll();
-    if (lock_transition.became_locked) {
-      host_screen_locked_.store(true, std::memory_order_relaxed);
-      LOG_INFO("host screen locked; pausing video encode/send");
-    } else if (lock_transition.became_unlocked) {
-      host_screen_locked_.store(false, std::memory_order_relaxed);
-      force_keyframe_on_next_frame_.store(true, std::memory_order_relaxed);
-      LOG_INFO("host screen unlocked; resuming video and forcing IDR");
-    }
+  const auto lock_transition = screen_lock_monitor_.Poll();
+  if (lock_transition.became_locked || lock_transition.became_unlocked) {
+    host_screen_locked_.store(lock_transition.became_locked, std::memory_order_relaxed);
+    force_keyframe_on_next_frame_.store(true, std::memory_order_release);
+    LOG_INFO("Host screen {}", lock_transition.became_locked ? "locked" : "unlocked");
   }
   if (owner_.screen_capturer_is_started_ && screen_capturer_ &&
       cursor_capture_dirty_.exchange(false, std::memory_order_relaxed)) {
@@ -1080,17 +1116,30 @@ void SessionDeviceManager::UpdateInteractions() {
   }
   // Decide on the device thread from the current controllers. Never hold
   // the connection lock across Stop(): the last frame callback also takes it.
+#ifdef _WIN32
+  // Consume before sampling so a concurrent connection change stays pending.
+  const bool chroma_changed = capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
+#endif
   auto controllers = owner_.ConnectedControllers();
   if (owner_.managed_host_frontend_) {
     // The Windows service owns capture for mirrored (non-LAN) controllers.
-    std::erase_if(controllers, [](const auto& id) { return id.rfind("lan/", 0) != 0; });
+    controllers.erase(std::remove_if(controllers.begin(), controllers.end(),
+        [](const auto& id) { return id.rfind("lan/", 0) != 0; }), controllers.end());
   }
   bool capture_needed = !controllers.empty();
+#ifdef _WIN32
+  if (owner_.screen_capturer_is_started_ && capture_needed &&
+      (chroma_changed || std::chrono::steady_clock::now() >= next_capture_chroma_probe_))
+    RefreshCaptureChroma(controllers);
+  const bool allow_auto_start = !super_screen_transitioning_;
+#else
+  constexpr bool allow_auto_start = true;
+#endif
 #if defined(__linux__) && !defined(__OHOS__)
   // Preserve a running Wayland portal across reconnects.
   capture_needed = capture_needed || (owner_.screen_capturer_is_started_ && IsWaylandSession());
 #endif
-  if (capture_needed && !owner_.screen_capturer_is_started_) {
+  if (capture_needed && !owner_.screen_capturer_is_started_ && allow_auto_start) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= next_capture_start_retry_ &&
         owner_.DisplayResolutionsReadyForCapture()) {

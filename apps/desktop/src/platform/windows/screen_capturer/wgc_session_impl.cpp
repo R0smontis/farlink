@@ -17,12 +17,7 @@ HRESULT __stdcall CreateDirect3D11DeviceFromDXGIDevice(
 
 WgcSessionImpl::WgcSessionImpl(int id) : id_(id) {}
 
-WgcSessionImpl::~WgcSessionImpl() {
-  Stop();
-  CleanUp();
-}
-
-void WgcSessionImpl::Release() { delete this; }
+WgcSessionImpl::~WgcSessionImpl() { Stop(); }
 
 int WgcSessionImpl::Initialize(HWND hwnd) {
   std::lock_guard locker(lock_);
@@ -249,10 +244,17 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
       }
       capture_session_ = capture_framepool_.CreateCaptureSession(capture_item_);
       capture_frame_size_ = current_size;
+      // Revocation cannot retract an event already queued on a WinRT worker.
+      // Keep the session alive only for the duration of each callback.
+      const auto weak = weak_from_this();
       capture_framepool_trigger_ = capture_framepool_.FrameArrived(
-          winrt::auto_revoke, {this, &WgcSessionImpl::OnFrame});
+          winrt::auto_revoke, [weak](const auto& sender, const auto& args) {
+            if (auto session = weak.lock()) session->OnFrame(sender, args);
+          });
       capture_close_trigger_ = capture_item_.Closed(
-          winrt::auto_revoke, {this, &WgcSessionImpl::OnClosed});
+          winrt::auto_revoke, [weak](const auto& sender, const auto& args) {
+            if (auto session = weak.lock()) session->OnClosed(sender, args);
+          });
     }
 
     if (!capture_framepool_ || !capture_session_) {
@@ -510,17 +512,17 @@ void WgcSessionImpl::ReportFrameFailure(HRESULT error) {
 }
 
 void WgcSessionImpl::OnClosed(
-    winrt::Windows::Graphics::Capture::GraphicsCaptureItem const&,
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem const& sender,
     winrt::Windows::Foundation::IInspectable const&) {
   std::lock_guard locker(lock_);
+  if (!is_running_ || sender != capture_item_) return;
   if (observer_) observer_->OnFrame({}, id_);
-  const bool was_running = is_running_;
   const bool was_paused = is_paused_;
   try {
     CleanUpLocked();
     is_paused_ = was_paused;
     if (InitializeLocked() == 0) {
-      int ret = was_running ? StartCaptureLocked(last_show_cursor_) : 0;
+      int ret = StartCaptureLocked(last_show_cursor_);
       if (ret == 0) {
         OutputDebugStringW(L"WgcSessionImpl::OnClosed: auto recovered");
       } else {
@@ -574,12 +576,6 @@ int WgcSessionImpl::InitializeLocked() {
   is_initialized_ = true;
 
   return 0;
-}
-
-void WgcSessionImpl::CleanUp() {
-  std::lock_guard locker(lock_);
-
-  CleanUpLocked();
 }
 
 void WgcSessionImpl::CleanUpLocked() {

@@ -27,6 +27,7 @@
 #include "../virtual_display/super_screen_policy.h"
 #include "../service/shared_capture_configuration.h"
 #include "headless_recovery.h"
+#include "dxgi_capture_gate.h"
 
 namespace crossdesk {
 
@@ -85,12 +86,8 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Pins the existing video stream slot 0 to a confirmed virtual output.
   void SetSuperScreenDisplay(const std::wstring& device_name,
                              super_screen_policy::Mode mode);
-  bool HasCapturedSuperScreenMode() const {
-    return super_screen_frame_ready_.load(std::memory_order_acquire);
-  }
-  bool HasCapturedAnyFrame() const {
-    return backend_frame_received_.load(std::memory_order_acquire);
-  }
+  void SetSuperScreenTopologyOwned(bool owned);
+  bool HasCapturedCurrentOutput() const { return frame_generation_.Ready(); }
   // Query synchronously inside the frame callback, on the delivering thread.
   // This describes the actual frame, independently of service status polling.
   static bool CurrentFrameIsFromSecureDesktop();
@@ -114,8 +111,10 @@ class ScreenCapturerWin : public ScreenCapturer {
   PrivacyController* privacy_ = nullptr;
   void NotifyPrivacyCapture(bool running);
   int fps_ = 60;
-  cb_desktop_data cb_;
+  cb_desktop_data MakeBackendCallback(std::shared_ptr<CaptureStartupGate> startup = {});
   cb_desktop_data cb_orig_;
+  CaptureFrameGeneration frame_generation_;
+  int RetireBackend();
 
   // Prepare a complete mapping before starting a candidate. Only a successful
   // start replaces the published display identities and wire slots.
@@ -134,7 +133,14 @@ class ScreenCapturerWin : public ScreenCapturer {
   std::atomic<bool> native_output_error_logged_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> super_screen_requested_{false};
-  std::atomic<bool> super_screen_frame_ready_{false};
+  // Starts before driver provisioning; ends only after restoration and unplug.
+  std::atomic<bool> super_screen_topology_owned_{false};
+  // Serialize a new owner with any headless operation already past its probe.
+  std::mutex headless_transition_mutex_;
+  bool SuperScreenOwnsTopology() const {
+    return super_screen_topology_owned_.load(std::memory_order_acquire) ||
+           super_screen_requested_.load(std::memory_order_acquire);
+  }
   std::atomic<int> super_screen_width_{0}, super_screen_height_{0};
   std::wstring super_screen_device_name_;  // updated before Start, under alias_mutex_
   std::atomic<ULONGLONG> last_capture_progress_tick_{0};
@@ -184,7 +190,7 @@ class ScreenCapturerWin : public ScreenCapturer {
 
   DisplayAliases PrepareAliasesLocked(const std::vector<DisplayInfo>& current,
                                       bool stable_slots) const;
-  void RebuildAliasesFromImpl();
+  void RebuildAliasesFromImpl();  // Requires impl_mutex_.
   bool TryStartBackend(std::unique_ptr<ScreenCapturer> candidate,
                        int monitor_index);
   bool StartPreferredBackend(int monitor_index,
@@ -197,6 +203,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   void StopSecureCaptureThread();
   bool RestartCaptureBackendAfterSecureDesktop();
   void CheckCaptureProgress(ULONGLONG now);
+  void UpdateHeadlessDisplay(ULONGLONG now);
   void CheckDisplayPresence(ULONGLONG now);
   int SwitchToImpl(int monitor_index, const std::string* expected);
   void RestorePhysicalDisplay();

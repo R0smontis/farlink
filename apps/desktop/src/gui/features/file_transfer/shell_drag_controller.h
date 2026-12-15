@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "shell_drag_folders.h"
 #include "shell_drag_notice.h"
 #include "platform/shell_file_drag.h"
 
@@ -55,6 +56,7 @@ class Controller {
         send_file;
     std::function<std::vector<std::string>(Point point)> files_at;
     std::function<std::string(Point point)> directory_at;
+    std::function<std::string(UserFolder)> user_folder;
     std::function<void(const Notice& notice)> notice;
   };
 

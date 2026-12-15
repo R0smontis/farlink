@@ -85,8 +85,11 @@ class DeviceHomePage extends ConsumerWidget {
                         onWake:
                             device.presenceKnown &&
                                 !isOnline &&
-                                device.wakeMac.isNotEmpty
-                            ? () => ctrl.wakeDevice(device.wakeMac)
+                                ctrl.canWakeDevice(device)
+                            ? () => ctrl.wakeDevice(
+                                  device.wakeMac,
+                                  deviceId: device.id,
+                                )
                             : null,
                       ),
                       // Seamless integrated horizontal toolbar
@@ -130,8 +133,11 @@ class DeviceHomePage extends ConsumerWidget {
                               child: _ToolbarSegmentButton(
                                 icon: LucideIcons.power,
                                 label: '远程开机',
-                                enabled: device.wakeMac.isNotEmpty,
-                                onTap: () => ctrl.wakeDevice(device.wakeMac),
+                                enabled: ctrl.canWakeDevice(device),
+                                onTap: () => ctrl.wakeDevice(
+                                  device.wakeMac,
+                                  deviceId: device.id,
+                                ),
                               ),
                             ),
                             _VerticalHairline(color: tokens.separator),

@@ -27,6 +27,8 @@
 #include "filesystem_utf8.h"
 #include "platform.h"
 #include "platform/common/desktop_wallpaper_preview.h"
+#include "platform/windows/service/remote_service_command.h"
+#include "screen_lock.h"
 #include "rd_log.h"
 #include "features/update/update_session_recovery.h"
 #include "runtime/gui_runtime.h"
@@ -661,6 +663,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (RemoteInputDispatcher::Accepts(remote_action)) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
+    if (remote_action.type == ControlType::service_command &&
+        !AllowServiceCommand(bool(viewer), source_id == runtime->control_data_label_,
+                             runtime->managed_host_frontend_ && !handler->IsDirect()))
+      return;
     if (remote_action.type == ControlType::select_display_source &&
         (source_id != runtime->control_data_label_ ||
          (runtime->managed_host_frontend_ && !handler->IsDirect()))) return;
@@ -937,6 +943,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->display_resolution_.virtual_supported = remote_action.i.supports_session_virtual_display;
           props->display_resolution_.mode_restore_supported = remote_action.i.supports_display_mode_restore;
           props->supports_super_screen_ = remote_action.i.supports_super_screen;
+          props->supports_power_actions_ = remote_action.i.supports_power_actions;
           props->remote_host_info_received_ = true;
         }
         if (props->remote_host_name_.empty()) {
@@ -1042,18 +1049,25 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
       privacy_.Fail(
           "Security shortcut requested; privacy screen will turn off");
     }
-#if _WIN32
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+    std::string error;
+    if (const auto result = ApplyPowerCommand(remote_action.c.flag, ShutdownSystem,
+                                               RebootSystem, &error)) {
+      if (!*result) LOG_WARN("Remote power request failed, command={}, error={}",
+                             static_cast<int>(remote_action.c.flag), error);
+      return *result ? InputOutcome::applied : InputOutcome::failed;
+    }
+    if (remote_action.c.flag == ServiceCommandFlag::lock_workstation) {
+      if (LockScreen()) return InputOutcome::applied;
+      LOG_WARN("Remote lock workstation request failed");
+      return InputOutcome::failed;
+    }
+#ifdef _WIN32
     if (remote_action.c.flag == ServiceCommandFlag::send_sas) {
       pending_windows_service_sas_.store(true, std::memory_order_relaxed);
       return InputOutcome::applied;
-    } else if (remote_action.c.flag == ServiceCommandFlag::lock_workstation) {
-      if (!LockWorkStation()) {
-        LOG_WARN("Remote lock workstation request failed, error={}",
-                 GetLastError());
-        return InputOutcome::failed;
-      }
-      return InputOutcome::applied;
     }
+#endif
 #elif defined(__OHOS__)
     if (!SendHarmonySystemShortcut(remote_action.c.flag)) {
       LOG_WARN(
@@ -1113,63 +1127,64 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
                                           int display) {
 #if _WIN32
   {
+    // The foreground can still be the previous window when the first button
+    // edge arrives. Hit-test the physical destination before choosing a route.
+    ScopedWindowsPhysicalCoordinates physical_coordinates;
+    std::optional<POINT> target_pt;
+    const auto& mouse = remote_action.m;
+    if (mouse.flag != MouseFlag::move_relative && mouse.position != MousePosition::current) {
+      const auto bounds = devices_.DisplayBoundsAt(display);
+      int x = 0, y = 0;
+      if (!std::isfinite(mouse.x) || !std::isfinite(mouse.y) ||
+          !BuildAbsoluteMousePosition(bounds.left, bounds.top, bounds.right - bounds.left,
+                                      bounds.bottom - bounds.top, mouse.x, mouse.y, &x, &y))
+        return InputOutcome::failed;
+      target_pt = POINT{x, y};
+    } else if (mouse.flag != MouseFlag::move_relative) {
+      POINT cursor{};
+      if (GetCursorPos(&cursor)) target_pt = cursor;
+    }
     std::string response;
     const bool delivered = DispatchDesktopInput(
-        [&] { return PreferUserDesktopInput(windows_consent_ui_.load()); },
+        [&] {
+          const bool active = IsCurrentSessionUserDesktopActive();
+          const bool consent = windows_consent_ui_.load();
+          return PreferUserDesktopInput(active, consent,
+              active && !consent && MouseTargetNeedsElevatedInput(target_pt));
+        },
         [&] {
           return SendUserDesktopEvent([&] {
             return devices_.SendMouseCommand(remote_action, display);
           });
         },
         [&]() -> DesktopInputResult {
-          // The service accepts physical points (or physical pixel deltas for
-          // move_relative). An anchored button or wheel uses the secure-desktop
-          // cursor sample when active, falling back to physical GetCursorPos on
-          // the ordinary Default desktop (e.g. elevated WeGame/game windows).
-          int service_x = 0;
-          int service_y = 0;
+          int service_x = target_pt ? target_pt->x : 0;
+          int service_y = target_pt ? target_pt->y : 0;
           if (remote_action.m.flag == MouseFlag::move_relative) {
             if (!std::isfinite(remote_action.m.dx) ||
                 !std::isfinite(remote_action.m.dy)) {
               return {};
             }
-            const auto displays = devices_.display_info_list();
-            if (display < 0 ||
-                display >= static_cast<int>(displays.size()) ||
-                displays[display].width <= 0 ||
-                displays[display].height <= 0) {
-              return {};
-            }
+            const auto bounds = devices_.DisplayBoundsAt(display);
+            const int width = bounds.right - bounds.left;
+            const int height = bounds.bottom - bounds.top;
+            if (width <= 0 || height <= 0) return {};
             constexpr double kMaxDeltaPerEvent = 32767.0;
             service_x = static_cast<int>(std::lround(std::clamp(
-                static_cast<double>(remote_action.m.dx) * displays[display].width,
+                static_cast<double>(mouse.dx) * width,
                 -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
             service_y = static_cast<int>(std::lround(std::clamp(
-                static_cast<double>(remote_action.m.dy) * displays[display].height,
+                static_cast<double>(mouse.dy) * height,
                 -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
             if (service_x == 0 && service_y == 0) return {true, false, false};
-          } else if (remote_action.m.position == MousePosition::current) {
+          } else if (mouse.position == MousePosition::current &&
+                     (!target_pt || !IsCurrentSessionUserDesktopActive())) {
+            // A Default-desktop point cannot anchor a click after a switch.
             SecureDesktopCursorSnapshot cursor{};
-            if (SharedSecureDesktopCursorState().Get(&cursor) && cursor.valid) {
-              service_x = cursor.x;
-              service_y = cursor.y;
-            } else if (IsCurrentSessionUserDesktopActive()) {
-              ScopedWindowsPhysicalCoordinates physical_coordinates;
-              POINT pt{};
-              if (!GetCursorPos(&pt)) return {};
-              service_x = pt.x;
-              service_y = pt.y;
-            } else {
+            if (!SharedSecureDesktopCursorState().Get(&cursor) || !cursor.valid)
               return {};
-            }
-          } else if (!BuildAbsoluteMousePosition(devices_.display_info_list(), display,
-                                                 remote_action.m.x, remote_action.m.y,
-                                                 &service_x, &service_y)) {
-            LOG_WARN(
-                "Secure desktop mouse injection skipped, invalid display "
-                "mapping: display_index={}, x={}, y={}",
-                display, remote_action.m.x, remote_action.m.y);
-            return {};
+            service_x = cursor.x;
+            service_y = cursor.y;
           }
 
           response = devices_.SendServiceMouseCommand(

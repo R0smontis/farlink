@@ -24,15 +24,17 @@ class WgcPluginCapturer final : public ScreenCapturer {
   using FrameCursorFn = decltype(&CrossDeskWgcFrameCapturesCursor);
 
   static std::unique_ptr<ScreenCapturer> Create() {
-    wchar_t module_path[MAX_PATH] = {0};
-    const DWORD len = GetModuleFileNameW(nullptr, module_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-      return nullptr;
-    }
-    const auto plugin_path =
-        std::filesystem::path(module_path).parent_path() / L"wgc_plugin.dll";
-
-    HMODULE module = LoadLibraryW(plugin_path.c_str());
+    // MiniRTC can retain native frames after the last capturer is destroyed.
+    // Their conversion and release callbacks live in the plugin. Keep exactly
+    // one loader reference for the process, including across backend swaps.
+    static const HMODULE module = []() -> HMODULE {
+      wchar_t module_path[MAX_PATH] = {};
+      const DWORD len = GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+      if (!len || len >= MAX_PATH) return nullptr;
+      const auto path = std::filesystem::path(module_path).parent_path() /
+                        L"wgc_plugin.dll";
+      return LoadLibraryW(path.c_str());
+    }();
     if (!module) {
       return nullptr;
     }
@@ -41,25 +43,16 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskCreateWgcCapturer"));
     auto destroy_fn = reinterpret_cast<DestroyFn>(
         GetProcAddress(module, "CrossDeskDestroyWgcCapturer"));
-    if (!create_fn || !destroy_fn) {
-      FreeLibrary(module);
-      return nullptr;
-    }
+    if (!create_fn || !destroy_fn) return nullptr;
 
     ScreenCapturer* impl = create_fn();
-    if (!impl) {
-      FreeLibrary(module);
-      return nullptr;
-    }
+    if (!impl) return nullptr;
 
     return std::unique_ptr<ScreenCapturer>(
         new WgcPluginCapturer(module, impl, destroy_fn));
   }
 
-  ~WgcPluginCapturer() override {
-    destroy_fn_(impl_);
-    FreeLibrary(module_);
-  }
+  ~WgcPluginCapturer() override { destroy_fn_(impl_); }
 
   int Init(const int fps, cb_desktop_data cb) override {
     return impl_->Init(fps, [this, cb = std::move(cb)](
@@ -117,7 +110,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
 
  private:
   WgcPluginCapturer(HMODULE module, ScreenCapturer* impl, DestroyFn destroy_fn)
-      : module_(module), impl_(impl), destroy_fn_(destroy_fn) {
+      : impl_(impl), destroy_fn_(destroy_fn) {
     switch_keyed_ = reinterpret_cast<decltype(switch_keyed_)>(
         GetProcAddress(module, "CrossDeskSwitchWgcKeyed"));
     set_color_fn_ = reinterpret_cast<decltype(set_color_fn_)>(
@@ -131,7 +124,6 @@ class WgcPluginCapturer final : public ScreenCapturer {
   }
 
   // Create() validates these before constructing the wrapper.
-  HMODULE module_;
   ScreenCapturer* impl_;
   DestroyFn destroy_fn_;
   decltype(&CrossDeskSwitchWgcKeyed) switch_keyed_ = nullptr;

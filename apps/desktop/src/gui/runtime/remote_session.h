@@ -136,6 +136,7 @@ struct RemoteSession {
   // UI-thread intent: whether this controller asked the host to mute. The
   // wire command is re-sent on capability advertisement reconnect.
   std::atomic<bool> host_mute_requested_{false};
+  std::atomic<bool> supports_power_actions_{false};
   std::atomic<bool> supports_super_screen_{false};
   std::atomic<bool> super_screen_pending_{false};
   std::mutex super_screen_mutex_;
@@ -398,6 +399,9 @@ struct RemoteSession {
   std::unordered_map<uint64_t, DecodedCursorImage> remote_cursor_images_;
   std::deque<uint64_t> remote_cursor_image_order_;
   // Shared by minirtc callbacks, Slint rendering and SDL audio callbacks.
+  // Separate the UI's initial Connecting state from an actual ICE callback.
+  enum class NegotiationPhase { signaling, authenticating, ice_checking, failed };
+  std::atomic<NegotiationPhase> negotiation_phase_{NegotiationPhase::signaling};
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
   std::string requested_connection_mode_ = "auto";

@@ -77,7 +77,7 @@ class _MobileTouch {
           null,
         );
     if (bytes != null) codec.decodeEnvelope(bytes);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
   }
 
   Future<void> send(PointerEvent event) => tester.sendEventToBinding(event);
@@ -117,7 +117,7 @@ void main() {
         await mobile.session({'status': 'connected'});
         mobile.texture.complete(42);
         await connecting;
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 120));
         expect(find.byType(Texture), findsNothing);
         await tester.tapAt(const Offset(240, 400));
         expect(mobile.commands, isEmpty);

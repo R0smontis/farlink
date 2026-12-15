@@ -11,6 +11,7 @@ import (
 
 type updateDeviceRequest struct {
 	HostName         *string   `json:"host_name,omitempty"`
+	WakeMAC          *string   `json:"wake_mac,omitempty"`
 	Alias            *string   `json:"alias,omitempty"`
 	Platform         *string   `json:"platform,omitempty"`
 	Groups           *[]string `json:"groups,omitempty"`
@@ -35,8 +36,25 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	for i := range devices {
 		devices[i].Online = s.hub.IsOnline(devices[i].DeviceID)
 	}
+	ids, err := s.store.RouterIDs(user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query routers")
+		return
+	}
+	online := 0
+	for _, id := range ids {
+		if s.hub.IsRouterOnline(id) {
+			online++
+		}
+	}
+	if len(ids) > 0 {
+		// The authenticated roster remains usable if a LAN snapshot is unavailable.
+		_ = s.store.EnrichWakeMACs(user.ID, devices)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"devices": devices,
+		"devices":             devices,
+		"router_online":       online > 0,
+		"online_router_count": online,
 	})
 }
 
@@ -84,12 +102,17 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.store.UpdateAccountDevice(user.ID, deviceID, store.AccountDevicePatch{
 		HostName:         req.HostName,
+		WakeMAC:          req.WakeMAC,
 		Alias:            req.Alias,
 		Platform:         req.Platform,
 		Groups:           req.Groups,
 		AutoTrustEnabled: req.AutoTrustEnabled,
 	}, time.Now())
 	if err != nil {
+		if errors.Is(err, store.ErrInvalidWakeMAC) {
+			writeError(w, http.StatusBadRequest, "invalid_mac", err.Error())
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "Device not found")
 			return
@@ -99,15 +122,17 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.Online = s.hub.IsOnline(updated.DeviceID)
 
-	// Push real-time update to all online account devices (e.g. host toggled auto_trust_enabled)
-	s.hub.NotifyAccountEvent(user.ID, map[string]any{
-		"type":   "account_device_updated",
-		"device": updated,
-	}, "", "")
-
+	s.notifyDeviceUpdated(user.ID, updated)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device": updated,
 	})
+}
+
+func (s *Server) notifyDeviceUpdated(userID int64, device *store.AccountDevice) {
+	s.hub.NotifyAccountEvent(userID, map[string]any{
+		"type":   "account_device_updated",
+		"device": device,
+	}, "", "")
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {

@@ -62,6 +62,9 @@ public:
   // notification on the UI thread before reading the map under its mutex.
   void OnControllerConnectionsChanged() {
     cursor_capture_dirty_.store(true, std::memory_order_relaxed);
+#ifdef _WIN32
+    capture_chroma_dirty_.store(true, std::memory_order_release);
+#endif
   }
   void DestroyDevices();
   void DestroyFactories();
@@ -92,10 +95,14 @@ public:
                                  Send send) {
     return remote_mouse_buttons_.Apply(remote_id, flag, std::move(send));
   }
+  void ExpireSuperScreenRequests();
 #ifdef _WIN32
   void SetSuperScreenRecoveryPath(const std::filesystem::path& path);
   bool SuperScreenSupported() const;
-  void RequestSuperScreen(std::string remote_id,
+  bool SuperScreenOwnsTopology() const {
+    return super_screen_owns_topology_.load(std::memory_order_acquire);
+  }
+  bool RequestSuperScreen(std::string remote_id,
                           const SuperScreenCommand& command);
   bool SetSuperScreenKeepOnDisconnect(const std::string& remote_id, bool keep);
   void SuperScreenOwnerDisconnected(const std::string& remote_id);
@@ -176,8 +183,7 @@ public:
   // The same snapshot in the wire's host information form.
   std::vector<HostDisplay> host_display_list() const;
 
-  // Host lock-screen level as of the latest monitor poll. Host status and
-  // automation report this; capture forwarding uses the same atomic.
+  // Host lock-screen level for status, automation and protected operations.
   bool IsHostScreenLocked() const {
     return host_screen_locked_.load(std::memory_order_relaxed);
   }
@@ -242,11 +248,25 @@ private:
 #if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};
 #endif
+  // Viewer-side timers live on the device tick. A reconnect or replacement
+  // request gets its own deadline even when the remote ID is reused.
+  struct SuperScreenDeadline {
+    uint64_t binding = 0;
+    uint32_t request = 0;
+    std::chrono::steady_clock::time_point expires{};
+  };
+  std::unordered_map<std::string, SuperScreenDeadline> super_screen_deadlines_;
+  std::chrono::steady_clock::time_point next_super_screen_timeout_poll_{};
 #ifdef _WIN32
+  void RefreshCaptureChroma(const std::vector<std::string>& controllers);
+  std::atomic<bool> capture_chroma_dirty_{true};
+  std::chrono::steady_clock::time_point next_capture_chroma_probe_{};
   SuperScreenManager super_screen_manager_;
+  std::atomic<bool> super_screen_owns_topology_{false};
+  bool super_screen_transitioning_ = false;
+  void SetSuperScreenTopologyOwned(bool owned);
   bool RouteSuperScreenCapture(const std::wstring& device,
                                super_screen_policy::Mode mode);
-  bool RoutePhysicalScreenCapture();
   SuperScreenManager::CaptureHooks SuperScreenCaptureHooks();
   std::mutex service_mouse_mutex_;
   WindowsPixelWheelAccumulator service_wheel_accumulator_;
@@ -268,10 +288,7 @@ private:
   int64_t capture_send_us_ = 0, capture_max_send_us_ = 0;
   std::string last_video_frame_stream_id_;
   bool invalid_video_stream_id_logged_ = false;
-  // Host screen-lock awareness: polled on the UI tick inside
-  // UpdateInteractions; the capture callback reads the atomic level to skip
-  // forwarding while locked and consumes the one-shot keyframe flag on the
-  // first frame after unlock.
+  // Request an IDR on both lock and unlock so viewers see each desktop promptly.
   ScreenLockMonitor screen_lock_monitor_;
   std::atomic<bool> host_screen_locked_{false};
   std::atomic<bool> force_keyframe_on_next_frame_{false};

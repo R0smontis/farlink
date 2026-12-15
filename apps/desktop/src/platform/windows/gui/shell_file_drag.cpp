@@ -62,6 +62,7 @@
 #include <utility>
 #include <vector>
 
+#include "gui/features/file_transfer/shell_drag_folders.h"
 #include "rd_log.h"
 
 namespace crossdesk::shell_drag {
@@ -470,31 +471,19 @@ bool CurrentFolderPath(const ShellHit& hit, std::string* path) {
   }
 
   if (hit.desktop) {
-    PWSTR desktop_path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr,
-                                       &desktop_path)) &&
-        desktop_path) {
-      const bool is_directory = IsRealDirectory(desktop_path);
-      std::string utf8 = is_directory ? Utf8FromWide(desktop_path) : std::string();
-      CoTaskMemFree(desktop_path);
-      if (!utf8.empty()) {
-        *path = std::move(utf8);
-        return true;
-      }
-    }
+    *path = UserFolderPath(UserFolder::Desktop);
+    return !path->empty();
   }
   return false;
 }
 
 bool PointHitsAnyItem(const ShellHit& hit, POINT point) {
   ComPtr<IFolderView2> folder_view;
-  if (!hit.view || FAILED(hit.view.As(&folder_view)) || !folder_view) {
-    // A shell view we cannot inspect must not be treated as background.
-    return true;
-  }
+  // UIA already identified a background hit. Only a positive item hit can
+  // override it: virtualized Explorer views may provide no positions at all.
+  if (!hit.view || FAILED(hit.view.As(&folder_view)) || !folder_view) return false;
   int count = 0;
-  if (FAILED(folder_view->ItemCount(SVGIO_ALLVIEW, &count))) return true;
-  if (count <= 0) return false;
+  if (FAILED(folder_view->ItemCount(SVGIO_ALLVIEW, &count)) || count <= 0) return false;
 
   FOLDERVIEWMODE mode = FVM_AUTO;
   int icon_size = 0;
@@ -508,16 +497,13 @@ bool PointHitsAnyItem(const ShellHit& hit, POINT point) {
   const int cell_height = (std::max)(icon_size, static_cast<int>(spacing.y));
   const int row_height = (std::max)(cell_height, icon_size + 8);
   RECT view_bounds{};
-  if (!GetWindowRect(hit.view_window, &view_bounds)) return true;
+  if (!GetWindowRect(hit.view_window, &view_bounds)) return false;
 
   const auto deadline =
       std::chrono::steady_clock::now() +
       std::chrono::milliseconds(kMaxItemScanMilliseconds);
-  bool saw_position = false;
   for (int index = 0; index < count; ++index) {
-    if ((index & 31) == 0 && std::chrono::steady_clock::now() > deadline) {
-      return true;
-    }
+    if ((index & 31) == 0 && std::chrono::steady_clock::now() > deadline) break;
     PITEMID_CHILD item = nullptr;
     if (FAILED(folder_view->Item(index, &item)) || !item) continue;
     POINT position{-1, -1};
@@ -526,7 +512,6 @@ bool PointHitsAnyItem(const ShellHit& hit, POINT point) {
     if (FAILED(result) || position.x < 0 || position.y < 0) continue;
     POINT screen = position;
     if (!ClientToScreen(hit.view_window, &screen)) continue;
-    saw_position = true;
 
     RECT cell{};
     if (mode == FVM_DETAILS || mode == FVM_CONTENT) {
@@ -544,9 +529,7 @@ bool PointHitsAnyItem(const ShellHit& hit, POINT point) {
     }
     if (PtInRect(&cell, point)) return true;
   }
-  // If the view has items but never reports positions, the point cannot be
-  // classified as empty background without risking the wrong destination.
-  return count > 0 && !saw_position;
+  return false;
 }
 
 // ------------------------------------------------------------------- UIA hit
@@ -624,37 +607,33 @@ PointTarget ClassifyPoint(IUIAutomation* automation, POINT point, int shell_proc
     return PointTarget::None;
   }
 
-  bool saw_list = IsListContainerType(first.type);
+  const auto hit_type = first.type;
+  bool saw_list = false;
   ComPtr<IUIAutomationTreeWalker> walker;
-  automation->get_ControlViewWalker(walker.GetAddressOf());
-  ComPtr<IUIAutomationElement> current = element;
-  for (int depth = 0; current && depth < kMaxElementWalk; ++depth) {
-    ElementInfo info;
-    if (!ReadElement(current.Get(), &info) || info.process_id != shell_process) {
-      return PointTarget::None;
-    }
-    if (IsItemType(info.type)) {
-      *item = std::move(info);
+  for (int depth = 0; depth < kMaxElementWalk; ++depth) {
+    if (IsItemType(first.type)) {
+      *item = std::move(first);
       return PointTarget::Item;
     }
-    if (info.type == UIA_TreeItemControlTypeId) {
-      // Navigation-pane folders do not expose a trustworthy filesystem path
-      // through this route; fail closed rather than writing to the wrong one.
-      return PointTarget::None;
-    }
-    if (IsListContainerType(info.type)) saw_list = true;
-    ComPtr<IUIAutomationElement> parent;
-    if (!walker ||
-        FAILED(walker->GetParentElement(current.Get(), parent.GetAddressOf())) ||
-        !parent) {
+    // A tree item in the navigation pane has no trustworthy filesystem path.
+    if (first.type == UIA_TreeItemControlTypeId) return PointTarget::None;
+    if (IsListContainerType(first.type)) {
+      saw_list = true;
       break;
     }
-    current = std::move(parent);
+    if (!walker) automation->get_ControlViewWalker(walker.GetAddressOf());
+    ComPtr<IUIAutomationElement> parent;
+    if (!walker || FAILED(walker->GetParentElement(element.Get(), parent.GetAddressOf())) ||
+        !parent) break;
+    // UIA's desktop root may belong to a different process. Stop at that
+    // boundary without discarding the verified Explorer hit below it.
+    if (!ReadElement(parent.Get(), &first) || first.process_id != shell_process) break;
+    element = std::move(parent);
   }
 
-  if (IsBackgroundType(first.type)) return PointTarget::Background;
-  if (saw_list && (first.type == UIA_TextControlTypeId ||
-                   first.type == UIA_ImageControlTypeId)) {
+  if (IsBackgroundType(hit_type)) return PointTarget::Background;
+  if (saw_list && (hit_type == UIA_TextControlTypeId ||
+                   hit_type == UIA_ImageControlTypeId)) {
     // Empty-folder text and decorative images are part of the list background.
     return PointTarget::Background;
   }
@@ -758,8 +737,6 @@ std::string ItemPathAt(const ShellHit& hit, const ElementInfo& target,
                             target.bounds.bottom > target.bounds.top;
     RECT expanded = target.bounds;
     if (has_bounds) InflateRect(&expanded, 6, 6);
-    const POINT bounds_center{(target.bounds.left + target.bounds.right) / 2,
-                              (target.bounds.top + target.bounds.bottom) / 2};
     double best_distance = 1.0e18;
     const auto deadline =
         std::chrono::steady_clock::now() +
@@ -781,12 +758,7 @@ std::string ItemPathAt(const ShellHit& hit, const ElementInfo& target,
         continue;
       }
 
-      bool near_target = false;
-      if (has_bounds) {
-        near_target = PtInRect(&expanded, screen) ||
-                      PtInRect(&expanded, bounds_center);
-      }
-      if (!near_target) {
+      if (!has_bounds || !PtInRect(&expanded, screen)) {
         CoTaskMemFree(item);
         continue;
       }
@@ -1095,27 +1067,22 @@ class DropState : public std::enable_shared_from_this<DropState> {
     return S_OK;
   }
 
-  HRESULT Drop(IDataObject* data, DWORD keys, POINTL point, DWORD* effect) {
-    if (!effect) return E_POINTER;
-    *effect = DROPEFFECT_NONE;
+  bool Drop(IDataObject* data, DWORD keys, POINTL point, DWORD* effect) {
     if (GetCurrentThreadId() != ui_thread_) {
       drop_active_ = false;
       drag_has_files_ = false;
-      return S_OK;
+      return false;
     }
     const bool active = drop_active_ || drag_has_files_;
     drop_active_ = false;
     drag_has_files_ = false;
-    if (shutdown_ || !active || !IsWindow(view_)) return S_OK;
+    if (shutdown_ || !active || !IsWindow(view_)) return false;
 
     auto callbacks = callbacks_;
-    if (!callbacks || !callbacks->dropped) return S_OK;
-    std::vector<std::string> paths;
-    if (!ReadHDropPaths(data, &paths) || paths.empty()) return S_OK;
-
+    if (!callbacks || !callbacks->dropped) return false;
     float x = 0.0f;
     float y = 0.0f;
-    if (!ToViewLogical(view_, point, &x, &y)) return S_OK;
+    if (!ToViewLogical(view_, point, &x, &y)) return false;
     bool accepted = false;
     if (callbacks->accepts) {
       try {
@@ -1124,28 +1091,31 @@ class DropState : public std::enable_shared_from_this<DropState> {
         accepted = false;
       }
     }
-    if (!accepted || shutdown_) return S_OK;
+    if (!accepted || shutdown_) return false;
 
+    // This viewport owns the drop even when the user cancels or the queue
+    // rejects it. Never let the underlying target report success instead.
+    std::vector<std::string> paths;
+    if (!ReadHDropPaths(data, &paths) || paths.empty()) return true;
     const bool secondary =
         drag_secondary_ || (keys & MK_RBUTTON) != 0 ||
         (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    const bool can_move = CanChooseMove();
-    if (shutdown_) return S_OK;
+    const bool can_move = secondary && CanChooseMove();
+    if (shutdown_) return true;
     Operation operation = Operation::Copy;
-    if (secondary && can_move) {
+    if (can_move) {
       const MenuChoice choice = ShowOperationMenu(view_, POINT{point.x, point.y}, callbacks->chinese);
-      if (choice == MenuChoice::Cancel) return S_OK;
+      if (choice == MenuChoice::Cancel || shutdown_) return true;
       operation = choice == MenuChoice::Move ? Operation::Move : Operation::Copy;
     }
     // The shell must never delete the source before the remote side confirms
     // the final write, even when the user chose Move.
-    *effect = DROPEFFECT_COPY;
     try {
-      callbacks->dropped(std::move(paths), x, y, operation);
+      if (callbacks->dropped(std::move(paths), x, y, operation)) *effect = DROPEFFECT_COPY;
     } catch (...) {
       LOG_WARN("Windows shell file drag: drop callback failed");
     }
-    return S_OK;
+    return true;
   }
 
   void DragLeave() {
@@ -1374,16 +1344,10 @@ class OleDropTarget final : public IDropTarget {
                                  DWORD* effect) override {
     if (!effect) return E_POINTER;
     *effect = DROPEFFECT_NONE;
-    if (state_) {
-      const HRESULT result = state_->Drop(data, keys, point, effect);
-      if (FAILED(result)) return result;
-      if (*effect != DROPEFFECT_NONE) {
-        // The previous target saw Enter/Over for hover compatibility, but it
-        // must not consume a file drop already accepted by this bridge.
-        if (previous_active_ && previous_) previous_->DragLeave();
-        previous_active_ = false;
-        return result;
-      }
+    if (state_ && state_->Drop(data, keys, point, effect)) {
+      if (previous_active_ && previous_) previous_->DragLeave();
+      previous_active_ = false;
+      return S_OK;
     }
     if (previous_active_ && previous_) {
       DWORD previous_effect = DROPEFFECT_NONE;
@@ -1620,6 +1584,18 @@ std::string DirectoryAt(Point point) {
   ScopedCom com;
   if (!com.ready()) return {};
   return DirectoryAtPoint(screen);
+}
+
+std::string UserFolderPath(UserFolder folder) {
+  ScopedCom com;
+  if (!com.ready()) return {};
+  const auto& id = folder == UserFolder::Desktop ? FOLDERID_Desktop : FOLDERID_Downloads;
+  PWSTR path = nullptr;
+  const HRESULT status = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &path);
+  std::string result;
+  if (SUCCEEDED(status) && path && IsRealDirectory(path)) result = Utf8FromWide(path);
+  CoTaskMemFree(path);
+  return result;
 }
 
 }  // namespace crossdesk::shell_drag

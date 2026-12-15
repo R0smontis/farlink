@@ -70,7 +70,7 @@ func TestRouterCodeExpiryRotationAndNeighborRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	matched, err := s.WakeCandidates(user.ID, id, mac)
-	if err != nil || len(matched) != 1 || matched[id] {
+	if err != nil || len(matched) != 1 || matched[id].Known || matched[id].Name != "new name" {
 		t.Fatalf("empty snapshot did not clear MAC match: %v %v", matched, err)
 	}
 }

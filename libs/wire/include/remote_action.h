@@ -106,7 +106,12 @@ enum MouseFlag {
 };
 
 enum KeyFlag { key_down = 0, key_up };
-enum ServiceCommandFlag { send_sas = 0, lock_workstation };
+enum class ServiceCommandFlag : uint8_t {
+  send_sas = 0,
+  lock_workstation = 1,
+  shutdown = 2,
+  reboot = 3,
+};
 
 // Decoded binary buttons either name an absolute point or use the host cursor.
 // Older JSON buttons follow the preceding movement mode.
@@ -281,6 +286,8 @@ struct HostInfo {
   bool true_color_444_ready;
   // Only a native Windows host that can keep physical displays recoverable.
   bool supports_super_screen;
+  // Shutdown and reboot are opt-in, independently of Windows service status.
+  bool supports_power_actions = false;
 };
 
 struct ServiceStatus {
@@ -379,7 +386,7 @@ struct RemoteAction {
     Key k;
     KeyboardState ks;
     CursorState cs;
-    HostInfo i;
+    HostInfo i{};
     bool a;
     HostMuteState host_mute_state;
     int d;

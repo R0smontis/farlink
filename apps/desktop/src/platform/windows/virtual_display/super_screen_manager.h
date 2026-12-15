@@ -30,14 +30,14 @@ class SuperScreenManager {
   struct CaptureHooks {
     std::function<bool(const std::wstring&, super_screen_policy::Mode)>
         capture_virtual;
-    std::function<bool(super_screen_policy::Mode)> captured_virtual;
     std::function<bool()> capture_physical;
-    std::function<bool()> captured_physical;
+    std::function<bool()> captured_current_output;
   };
   struct Status {
     bool supported = false;
     bool enabled = false;
     bool pending = false;
+    bool recovery_pending = false;
     std::string driver;
     int width = 0;
     int height = 0;
@@ -71,6 +71,7 @@ class SuperScreenManager {
     capture_virtual_pending,
     verify_virtual_capture,
     switching_virtual_only,
+    verify_virtual_only,
     active,
     restoring_topology,
     capture_physical_pending,
@@ -126,6 +127,7 @@ class SuperScreenManager {
   bool cancel_requested_ = false;
   bool supported_ = false;
   bool virtual_device_owned_ = false;
+  bool fallback_needs_elevation_ = false;
   std::string driver_;
   std::string driver_id_;
   std::wstring display_device_;

@@ -94,11 +94,16 @@ FARLINK_CORE_API char* farlink_core_inspect_server_cert_json(
 FARLINK_CORE_API char* farlink_core_trust_server_cert_json(
     FarlinkCore* core, const char* request_json);
 FARLINK_CORE_API int32_t farlink_core_clear_trusted_server_cert(FarlinkCore* core);
+// A successful local rename also queues account sync for a roster device.
+// The result is delivered once in the snapshot's device_action_results.
 FARLINK_CORE_API int32_t farlink_core_rename_device(FarlinkCore* core,
                                                     const char* remote_id,
                                                     const char* alias);
 FARLINK_CORE_API int32_t farlink_core_delete_device(FarlinkCore* core,
                                                     const char* remote_id);
+// 0: sent over LAN, 1: queued router wake (with LAN fallback), negative: error.
+// Queued results include route, router_name, message and error in device_action_results.
+// The session tool wake_device also accepts the device ID and an optional wake_mac.
 FARLINK_CORE_API int32_t farlink_core_wake_device(FarlinkCore* core,
                                                   const char* wake_mac);
 
@@ -163,6 +168,7 @@ FARLINK_CORE_API char* farlink_core_files_command_json(
 // Optional desktop bridge, called by the runner on its native window thread.
 // The view is the runner-owned NSView/HWND. The JSON command binds or clears
 // its remote picture, or arms an explicit export from the bound picture.
+// A null command detaches the native target before the runner destroys the view.
 FARLINK_CORE_API int32_t farlink_core_shell_drag_view(
     FarlinkCore* core, void* view, const char* command_json);
 

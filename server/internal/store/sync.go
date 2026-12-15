@@ -14,6 +14,8 @@ type AccountDevice struct {
 	PublicKey        string   `json:"public_key"`
 	Fingerprint      string   `json:"fingerprint"`
 	HostName         string   `json:"host_name"`
+	WakeMAC          string   `json:"wake_mac"`
+	WakeMACInferred  bool     `json:"wake_mac_inferred,omitempty"`
 	Alias            string   `json:"alias"`
 	Groups           []string `json:"groups"`
 	Platform         string   `json:"platform"`
@@ -34,13 +36,39 @@ type AccountGroup struct {
 }
 
 const boundDevices = `SELECT a.user_id, a.device_id, a.public_key, a.fingerprint, a.host_name,
-	a.alias, a.groups_json, a.platform, a.auto_trust_enabled, a.last_seen, a.created_at, a.updated_at
+	a.wake_mac, a.alias, a.groups_json, a.platform, a.auto_trust_enabled, a.last_seen, a.created_at, a.updated_at
 	FROM account_devices a JOIN signal_devices d USING (device_id, public_key)`
+
+const returningDevice = ` RETURNING user_id, device_id, public_key, fingerprint, host_name, wake_mac,
+	alias, groups_json, platform, auto_trust_enabled, last_seen, created_at, updated_at`
 
 type AccountBindingChange struct {
 	Device  *AccountDevice
 	Joined  bool
+	Updated bool
 	Revoked []AccountDevice
+}
+
+func accountHostName(value string) string {
+	value = strings.TrimSpace(value)
+	switch strings.ToLower(strings.TrimSuffix(value, ".")) {
+	case "localhost", "localhost.localdomain", "android", "unknown":
+		return ""
+	}
+	return value
+}
+
+var ErrInvalidWakeMAC = errors.New("an individual Ethernet MAC address is required")
+
+func accountWakeMAC(value string) (string, error) {
+	if strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	mac := RouterMAC(value)
+	if mac == "" {
+		return "", ErrInvalidWakeMAC
+	}
+	return mac, nil
 }
 
 // Remove the bindings and revoke their credentials in the caller's transaction.
@@ -71,6 +99,10 @@ func removeAccountBindings(tx *sql.Tx, condition string, args ...any) ([]Account
 
 // Account login proves key possession. Signaling establishes which host ID owns that key.
 func (s *Store) UpsertAccountDevice(d AccountDevice, now time.Time) (*AccountBindingChange, error) {
+	wakeMAC, err := accountWakeMAC(d.WakeMAC)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -87,35 +119,37 @@ func (s *Store) UpsertAccountDevice(d AccountDevice, now time.Time) (*AccountBin
 	if err != nil {
 		return nil, err
 	}
+	var previous AccountDevice
+	err = tx.QueryRow(`SELECT host_name, wake_mac, alias, platform, auto_trust_enabled FROM account_devices
+		WHERE user_id = ? AND device_id = ?`, d.UserID, d.DeviceID).Scan(
+		&previous.HostName, &previous.WakeMAC, &previous.Alias, &previous.Platform, &previous.AutoTrustEnabled)
+	joined := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !joined {
+		return nil, err
+	}
+	// Honor a local opt-out at login. Re-enabling an existing opt-out uses the device setting.
 	ts := now.Unix()
-	insert, err := tx.Exec(`INSERT INTO account_devices (user_id, device_id, public_key, fingerprint, host_name, platform, auto_trust_enabled, last_seen, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, device_id) DO NOTHING`,
-		d.UserID, d.DeviceID, d.PublicKey, d.Fingerprint, d.HostName, d.Platform, d.AutoTrustEnabled, ts, ts, ts)
-	if err != nil {
-		return nil, err
-	}
-	added, err := insert.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if added == 0 {
-		// Honor a local opt-out at login. Re-enabling an existing opt-out uses the device setting.
-		_, err = tx.Exec(`UPDATE account_devices SET host_name = COALESCE(NULLIF(?, ''), host_name),
-			platform = COALESCE(NULLIF(?, ''), platform), auto_trust_enabled = auto_trust_enabled AND ?,
-			last_seen = ?, updated_at = ? WHERE user_id = ? AND device_id = ?`,
-			d.HostName, d.Platform, d.AutoTrustEnabled, ts, ts, d.UserID, d.DeviceID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	device, err := scanAccountDevice(tx.QueryRow(boundDevices+` WHERE a.user_id = ? AND a.device_id = ?`, d.UserID, d.DeviceID))
+	device, err := scanAccountDevice(tx.QueryRow(`INSERT INTO account_devices
+		(user_id, device_id, public_key, fingerprint, host_name, wake_mac, alias, platform, auto_trust_enabled, last_seen, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, device_id) DO UPDATE SET
+			host_name = COALESCE(NULLIF(excluded.host_name, ''), host_name),
+			wake_mac = COALESCE(NULLIF(excluded.wake_mac, ''), wake_mac),
+			alias = COALESCE(NULLIF(excluded.alias, ''), alias),
+			platform = COALESCE(NULLIF(excluded.platform, ''), platform),
+			auto_trust_enabled = auto_trust_enabled AND excluded.auto_trust_enabled,
+			last_seen = excluded.last_seen, updated_at = excluded.updated_at`+returningDevice,
+		d.UserID, d.DeviceID, d.PublicKey, d.Fingerprint, accountHostName(d.HostName), wakeMAC,
+		strings.TrimSpace(d.Alias), d.Platform, d.AutoTrustEnabled, ts, ts, ts))
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &AccountBindingChange{Device: device, Joined: added != 0, Revoked: removed}, nil
+	updated := !joined && (previous.HostName != device.HostName || previous.WakeMAC != device.WakeMAC ||
+		previous.Alias != device.Alias || previous.Platform != device.Platform || previous.AutoTrustEnabled != device.AutoTrustEnabled)
+	return &AccountBindingChange{Device: device, Joined: joined, Updated: updated, Revoked: removed}, nil
 }
 
 func (s *Store) GetAccountDevice(userID int64, deviceID string) (*AccountDevice, error) {
@@ -150,13 +184,14 @@ func scanAccountDevice(scanner interface{ Scan(dest ...any) error }) (*AccountDe
 	var groupsRaw string
 	var autoInt int
 	if err := scanner.Scan(&d.UserID, &d.DeviceID, &d.PublicKey, &d.Fingerprint,
-		&d.HostName, &d.Alias, &groupsRaw, &d.Platform, &autoInt,
+		&d.HostName, &d.WakeMAC, &d.Alias, &groupsRaw, &d.Platform, &autoInt,
 		&d.LastSeen, &d.CreatedAt, &d.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	d.HostName = accountHostName(d.HostName) // Older databases may still contain placeholders.
 	d.AutoTrustEnabled = autoInt != 0
 	if err := json.Unmarshal([]byte(groupsRaw), &d.Groups); err != nil || d.Groups == nil {
 		d.Groups = []string{}
@@ -185,9 +220,9 @@ func (s *Store) accountDevices(query string, args ...any) ([]AccountDevice, erro
 	return out, rows.Err()
 }
 
-// UpdateAccountDevice patches alias, host_name, platform, groups, and/or auto_trust_enabled.
 type AccountDevicePatch struct {
 	HostName         *string
+	WakeMAC          *string
 	Alias            *string
 	Platform         *string
 	Groups           *[]string
@@ -195,18 +230,25 @@ type AccountDevicePatch struct {
 }
 
 func (s *Store) UpdateAccountDevice(userID int64, deviceID string, patch AccountDevicePatch, now time.Time) (*AccountDevice, error) {
-	cur, err := s.GetAccountDevice(userID, deviceID)
-	if err != nil {
-		return nil, err
-	}
+	var hostName, wakeMAC string
 	if patch.HostName != nil {
-		cur.HostName = strings.TrimSpace(*patch.HostName)
+		hostName = accountHostName(*patch.HostName)
 	}
+	if patch.WakeMAC != nil {
+		var err error
+		wakeMAC, err = accountWakeMAC(*patch.WakeMAC)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var alias, platform, groups *string
 	if patch.Alias != nil {
-		cur.Alias = strings.TrimSpace(*patch.Alias)
+		value := strings.TrimSpace(*patch.Alias)
+		alias = &value
 	}
 	if patch.Platform != nil {
-		cur.Platform = strings.TrimSpace(*patch.Platform)
+		value := strings.TrimSpace(*patch.Platform)
+		platform = &value
 	}
 	if patch.Groups != nil {
 		clean := make([]string, 0, len(*patch.Groups))
@@ -221,15 +263,21 @@ func (s *Store) UpdateAccountDevice(userID int64, deviceID string, patch Account
 				clean = append(clean, g)
 			}
 		}
-		cur.Groups = clean
+		raw, err := json.Marshal(clean)
+		if err != nil {
+			return nil, err
+		}
+		value := string(raw)
+		groups = &value
 	}
-	groupsRaw, _ := json.Marshal(cur.Groups)
-	ts := now.Unix()
-	row := s.db.QueryRow(`UPDATE account_devices SET host_name = ?, alias = ?, groups_json = ?, platform = ?,
+	// Apply only supplied fields so a concurrent self-sync cannot undo an alias edit.
+	row := s.db.QueryRow(`UPDATE account_devices SET
+		host_name = COALESCE(NULLIF(?, ''), host_name), wake_mac = COALESCE(NULLIF(?, ''), wake_mac),
+		alias = COALESCE(?, alias), groups_json = COALESCE(?, groups_json), platform = COALESCE(?, platform),
 		auto_trust_enabled = COALESCE(?, auto_trust_enabled), updated_at = ?
-		WHERE user_id = ? AND device_id = ? AND public_key = ?
-		RETURNING user_id, device_id, public_key, fingerprint, host_name, alias, groups_json, platform, auto_trust_enabled, last_seen, created_at, updated_at`,
-		cur.HostName, cur.Alias, string(groupsRaw), cur.Platform, patch.AutoTrustEnabled, ts, userID, deviceID, cur.PublicKey)
+		WHERE user_id = ? AND device_id = ? AND EXISTS (SELECT 1 FROM signal_devices d
+			WHERE d.device_id = account_devices.device_id AND d.public_key = account_devices.public_key)`+returningDevice,
+		hostName, wakeMAC, alias, groups, platform, patch.AutoTrustEnabled, now.Unix(), userID, deviceID)
 	return scanAccountDevice(row)
 }
 

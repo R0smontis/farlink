@@ -50,7 +50,7 @@ Future<void> _mount(WidgetTester tester, _Controller controller) async {
       child: const FarlinkApp(),
     ),
   );
-  await tester.pumpAndSettle();
+  await tester.pump(const Duration(milliseconds: 120));
 }
 
 void main() {
@@ -100,7 +100,7 @@ void main() {
     final controller = _Controller()..publish(_session(requested: true));
     await _mount(tester, controller);
     await tester.tap(find.byIcon(LucideIcons.shieldAlert));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
 
     expect(find.text('已请求静音，实际状态未确认'), findsOneWidget);
     expect(find.text('被控端已静音'), findsNothing);
@@ -109,15 +109,15 @@ void main() {
     expect(find.text('防窥未确认'), findsOneWidget);
 
     controller.publish(_session(requested: true, outputMuted: false));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('被控端未静音'), findsOneWidget);
     controller.publish(_session(outputMuted: true));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('被控端已静音'), findsOneWidget);
     expect(tester.widget<ShadSwitch>(find.byType(ShadSwitch).first).value, isFalse);
 
     controller.publish(_session(requested: true, privacy: true, locked: true));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('已报告防窥'), findsOneWidget);
     expect(find.text('已防护'), findsNothing);
     final muteSwitch = tester.widget<ShadSwitch>(find.byType(ShadSwitch).first);
@@ -126,7 +126,7 @@ void main() {
     controller.publish(
       _session(supported: false, requested: true, privacy: true),
     );
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('防窥未确认'), findsOneWidget);
     expect(find.text('不可用'), findsOneWidget);
     final legacySwitch = tester.widget<ShadSwitch>(
@@ -142,9 +142,9 @@ void main() {
     final controller = _Controller()..publish(_session(requested: true));
     await _mount(tester, controller);
     await tester.tap(find.text('控制中心'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     await tester.tap(find.text('安全'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('自动解锁被控端'), findsNothing);
     expect(find.text('双重验证'), findsNothing);
     expect(find.text('远程结束后，被控端自动锁屏'), findsNothing);

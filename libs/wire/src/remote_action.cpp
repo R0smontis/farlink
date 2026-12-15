@@ -161,6 +161,7 @@ void ResetHostInfo(HostInfo& info) {
   info.microphone_playback_allowed = false;
   info.true_color_444_ready = false;
   info.supports_super_screen = false;
+  info.supports_power_actions = false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -555,6 +556,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_session_virtual_display", action.i.supports_session_virtual_display},
           {"supports_display_mode_restore", action.i.supports_display_mode_restore},
           {"supports_super_screen", action.i.supports_super_screen},
+          {"supports_power_actions", action.i.supports_power_actions},
           {"supports_microphone_playback", action.i.supports_microphone_playback},
           {"microphone_playback_allowed", action.i.microphone_playback_allowed},
           {"true_color_444_ready", action.i.true_color_444_ready},
@@ -985,10 +987,14 @@ bool RemoteAction::FromJson(const std::string& json_string,
             '\0';
         break;
       }
-      case ControlType::service_command:
-        output.c.flag = static_cast<ServiceCommandFlag>(
-            object.at("service_command").at("flag").get<int>());
+      case ControlType::service_command: {
+        int64_t flag = 0;
+        if (!ReadInteger(object.at("service_command"), "flag", 0,
+                         static_cast<int>(ServiceCommandFlag::reboot), flag))
+          return false;
+        output.c.flag = static_cast<ServiceCommandFlag>(flag);
         break;
+      }
       case ControlType::privacy_command: {
         const auto& command = object.at("privacy_command");
         const int flag = command.at("flag").get<int>();
@@ -1066,6 +1072,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_display_mode_restore", json{}) == true;
         output.i.supports_super_screen =
             host_info_object.value("supports_super_screen", false);
+        output.i.supports_power_actions =
+            host_info_object.value("supports_power_actions", json{}) == true;
         output.i.supports_microphone_playback = host_info_object.value("supports_microphone_playback", json{}) == true;
         output.i.microphone_playback_allowed = host_info_object.value("microphone_playback_allowed", json{}) == true;
         output.i.true_color_444_ready = host_info_object.value("true_color_444_ready", json{}) == true;

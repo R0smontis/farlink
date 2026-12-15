@@ -103,21 +103,10 @@ struct ScreenSharingPower::Impl {
   bool system_acknowledged = false;
 
   void Start() {
-    const auto reason = CFSTR("Farlink is sharing the desktop");
-    // A connecting controller is user activity: if the display has already
-    // gone to sleep, wake it. Prevention-only assertions cannot do that — a
-    // capture stream started against a sleeping display dies immediately
-    // (SCStreamErrorDomain -3805) or delivers nothing, leaving the controller
-    // with a black picture until the next local input event.
-    IOPMAssertionID activity = kIOPMNullAssertionID;
-    auto result = IOPMAssertionDeclareUserActivity(reason, kIOPMUserActiveLocal,
-                                                   &activity);
-    if (result == kIOReturnSuccess) {
-      // UserActivity assertions are one-shot wake requests; the object is
-      // released immediately, the wake itself is not tied to its lifetime.
-      IOPMAssertionRelease(activity);
-    }
-    result = IOPMAssertionCreateWithName(
+    // The capturer wakes the display on connection, independently of the
+    // user's preference for these longer-lived sleep inhibitors.
+    const auto reason = CFSTR("Farlink remote control");
+    auto result = IOPMAssertionCreateWithName(
         kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
         reason, &system);
     system_acknowledged = result == kIOReturnSuccess &&

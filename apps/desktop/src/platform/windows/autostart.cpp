@@ -13,6 +13,7 @@
 #include "autostart_task.h"
 #include "executable_path.h"
 #include "rd_log.h"
+#include "service/input_service_security.h"
 
 namespace crossdesk::platform {
 namespace {
@@ -25,6 +26,7 @@ constexpr wchar_t kRunKey[] =
 // Login launches are marked so the GUI can tell them from a manual start and
 // decide whether to stay in the tray. The scheduled task already passes it.
 constexpr wchar_t kAutostartArgument[] = L"--autostart";
+constexpr wchar_t kNonElevatedTrayArguments[] = L"--autostart --no-auto-elevate";
 
 Bstr MakeBstr(const std::wstring& value) {
   return Bstr(SysAllocString(value.c_str()), SysFreeString);
@@ -147,8 +149,7 @@ bool ParseRunCommand(const std::wstring& command, std::wstring* executable,
   return true;
 }
 
-bool EnableRunEntry(const std::wstring& app_name, const std::wstring& executable,
-                    bool mark_autostart = true) {
+bool EnableRunEntry(const std::wstring& app_name, const std::wstring& executable) {
   HKEY key = nullptr;
   const LONG opened = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0,
                                       KEY_SET_VALUE, nullptr, &key, nullptr);
@@ -156,8 +157,7 @@ bool EnableRunEntry(const std::wstring& app_name, const std::wstring& executable
     LOG_ERROR("Windows autostart open Run key failed: error={}", opened);
     return false;
   }
-  std::wstring command = L"\"" + executable + L"\"";
-  if (mark_autostart) command += std::wstring(L" ") + kAutostartArgument;
+  const std::wstring command = L"\"" + executable + L"\" " + kAutostartArgument;
   const LONG result = RegSetValueExW(
       key, app_name.c_str(), 0, REG_SZ,
       reinterpret_cast<const BYTE*>(command.c_str()),
@@ -169,7 +169,8 @@ bool EnableRunEntry(const std::wstring& app_name, const std::wstring& executable
 }
 
 bool RegisterLogonTask(const std::wstring& app_name,
-                       const std::filesystem::path& executable) {
+                       const std::filesystem::path& executable,
+                       bool elevated = true, bool enabled = true) {
   const auto sid = CurrentUserSid();
   if (sid.empty()) return false;
   TaskScheduler scheduler;
@@ -177,7 +178,7 @@ bool RegisterLogonTask(const std::wstring& app_name,
   auto name = MakeBstr(AutostartTaskName(app_name, sid));
   auto xml = MakeBstr(BuildAutostartTaskXml(
       sid, executable.wstring(), executable.parent_path().wstring(),
-      kAutostartArgument));
+      elevated ? kAutostartArgument : kNonElevatedTrayArguments, elevated));
   auto user = MakeBstr(sid);
   if (!name || !xml || !user) return false;
   VARIANT user_id{};
@@ -185,10 +186,11 @@ bool RegisterLogonTask(const std::wstring& app_name,
   user_id.bstrVal = user.get();  // Borrowed for this synchronous call.
   const VARIANT empty{};
   ComPtr<IRegisteredTask> task;
+  const LONG flags = TASK_CREATE_OR_UPDATE | (enabled ? 0 : TASK_DISABLE);
   return Check(scheduler.folder->RegisterTask(
-                   name.get(), xml.get(), TASK_CREATE_OR_UPDATE, user_id, empty,
+                   name.get(), xml.get(), flags, user_id, empty,
                    TASK_LOGON_INTERACTIVE_TOKEN, empty, task.GetAddressOf()),
-               "register elevated logon task");
+               "register logon task");
 }
 
 bool RemoveLogonTask(const std::wstring& app_name) {
@@ -283,20 +285,31 @@ namespace {
 constexpr wchar_t kFlutterRunEntry[] = L"Farlink Flutter";
 
 std::wstring FlutterExecutable() {
+  // The service-owned host loads the same core before any user has signed in.
+  wchar_t host_mode[2]{};
+  if (GetEnvironmentVariableW(L"FARLINK_UNATTENDED_HOST", host_mode, 2) == 1 &&
+      host_mode[0] == L'1') return {};
   const auto executable = CurrentExecutablePath();
   return _wcsicmp(std::filesystem::path(executable).filename().c_str(), L"farlink_app.exe") == 0
       ? executable : std::wstring{};
 }
 
-VisibleLoginItem ReadFlutterLoginItem(const std::wstring& executable) {
-  if (executable.empty()) return VisibleLoginItem::unsupported;
+// Only a protected installation may supersede the old per-user install. A
+// portable Flutter copy must never claim another copy's login registration.
+VisibleLoginItem LegacyFlutterLogin(const std::wstring& executable) {
   std::wstring command;
   const LONG entry = ReadRunEntry(kFlutterRunEntry, &command);
   if (entry == ERROR_FILE_NOT_FOUND || entry == ERROR_PATH_NOT_FOUND)
     return VisibleLoginItem::absent;
+  if (entry != ERROR_SUCCESS) return VisibleLoginItem::unavailable;
   bool marked = false;
-  if (entry != ERROR_SUCCESS || !IsOwnRunCommand(command, executable, &marked) || marked)
-    return VisibleLoginItem::unavailable;
+  if (!IsOwnRunCommand(command, executable, &marked)) {
+    const auto previous = FarlinkKnownFolder(FOLDERID_LocalAppData) / L"Programs" /
+                          kMachineAppNameWide / L"farlink_app.exe";
+    if (!SameWindowsPath(executable, InstalledFarlinkDirectory() / L"farlink_app.exe") ||
+        !IsOwnRunCommand(command, previous.wstring(), &marked))
+      return VisibleLoginItem::unavailable;
+  }
 
   // Windows keeps the user's Startup Apps decision separate from the Run value.
   constexpr wchar_t kApproved[] =
@@ -312,20 +325,82 @@ VisibleLoginItem ReadFlutterLoginItem(const std::wstring& executable) {
   if (approval[0] == 2 || approval[0] == 6) return VisibleLoginItem::enabled;
   return VisibleLoginItem::needs_approval;
 }
+
+VisibleLoginItem FlutterTaskState(const std::wstring& executable) {
+  TaskScheduler scheduler;
+  const auto sid = CurrentUserSid();
+  if (sid.empty() || !scheduler.Open()) return VisibleLoginItem::unavailable;
+  auto name = MakeBstr(AutostartTaskName(kFlutterRunEntry, sid));
+  if (!name) return VisibleLoginItem::unavailable;
+  ComPtr<IRegisteredTask> task;
+  const HRESULT result = scheduler.folder->GetTask(name.get(), task.GetAddressOf());
+  if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+      result == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) return VisibleLoginItem::absent;
+  ComPtr<ITaskDefinition> definition;
+  ComPtr<IExecAction> exec;
+  if (!Check(result, "read Flutter logon task") ||
+      !ReadInstalledAction(task.Get(), executable, definition, exec) || !exec)
+    return VisibleLoginItem::unavailable;
+  BSTR raw_arguments = nullptr;
+  if (FAILED(exec->get_Arguments(&raw_arguments))) return VisibleLoginItem::unavailable;
+  Bstr arguments(raw_arguments, SysFreeString);
+  VARIANT_BOOL enabled = VARIANT_FALSE;
+  if (!arguments || (wcscmp(arguments.get(), kAutostartArgument) &&
+                     wcscmp(arguments.get(), kNonElevatedTrayArguments)) ||
+      FAILED(task->get_Enabled(&enabled))) return VisibleLoginItem::unavailable;
+  return enabled == VARIANT_TRUE ? VisibleLoginItem::enabled : VisibleLoginItem::needs_approval;
+}
+
+VisibleLoginItem ConfigureFlutterLogin(const std::wstring& executable, bool enable) {
+  if (executable.empty()) return VisibleLoginItem::unsupported;
+  const auto task = FlutterTaskState(executable);
+  if (task == VisibleLoginItem::unavailable) return task;
+  const auto legacy = LegacyFlutterLogin(executable);
+  if (legacy == VisibleLoginItem::unavailable) return legacy;
+  if (!enable && legacy == VisibleLoginItem::absent) return task;
+
+  // Preserve a disabled Startup Apps entry as a disabled task. Do not
+  // delete the previous registration until Task Scheduler accepts its replacement.
+  const bool active = legacy == VisibleLoginItem::enabled ||
+                      (enable && legacy == VisibleLoginItem::absent);
+  if (task == VisibleLoginItem::absent || (enable && task != VisibleLoginItem::enabled)) {
+    const bool elevated = input_service::AdministratorProcess() &&
+        SameWindowsPath(executable, InstalledFarlinkDirectory() / L"farlink_app.exe") &&
+        input_service::ProtectedInstallDirectory(false);
+    if (!RegisterLogonTask(kFlutterRunEntry, executable, elevated, active))
+      return VisibleLoginItem::unavailable;
+  }
+  if (legacy != VisibleLoginItem::absent && !RemoveRunEntry(kFlutterRunEntry))
+    return VisibleLoginItem::unavailable;
+  if (task == VisibleLoginItem::enabled || (task != VisibleLoginItem::absent && !enable))
+    return task;
+  return active ? VisibleLoginItem::enabled : VisibleLoginItem::needs_approval;
+}
 }  // namespace
 
 VisibleLoginItem GetVisibleLoginItem() {
-  return ReadFlutterLoginItem(FlutterExecutable());
+  return ConfigureFlutterLogin(FlutterExecutable(), false);
 }
 
 bool SetVisibleLoginItem(bool enabled) {
   const auto executable = FlutterExecutable();
-  const auto state = ReadFlutterLoginItem(executable);
-  if (state == VisibleLoginItem::unsupported || state == VisibleLoginItem::unavailable)
+  if (enabled) return ConfigureFlutterLogin(executable, true) == VisibleLoginItem::enabled;
+  if (executable.empty()) return false;
+  const auto task = FlutterTaskState(executable);
+  const auto legacy = LegacyFlutterLogin(executable);
+  if (task == VisibleLoginItem::unavailable || legacy == VisibleLoginItem::unavailable)
     return false;
-  if (enabled) return state != VisibleLoginItem::absent ||
-                      EnableRunEntry(kFlutterRunEntry, executable, false);
-  return state == VisibleLoginItem::absent || RemoveRunEntry(kFlutterRunEntry);
+  return (legacy == VisibleLoginItem::absent || RemoveRunEntry(kFlutterRunEntry)) &&
+         (task == VisibleLoginItem::absent || RemoveLogonTask(kFlutterRunEntry));
+}
+
+bool ConfigureInstalledFlutterLogin(bool enable) {
+  const auto executable = SiblingExecutablePath(L"farlink_app.exe");
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(executable, error)) return false;
+  const auto state = ConfigureFlutterLogin(executable.wstring(), enable);
+  return state == VisibleLoginItem::enabled || state == VisibleLoginItem::needs_approval ||
+         (!enable && state == VisibleLoginItem::absent);
 }
 
 bool EnableAutostart(const std::string& app_name,
@@ -403,14 +478,13 @@ bool MigrateLegacyAutostart(const std::string& app_name) {
 
 namespace {
 
-bool CollectInstalledAutostart(const std::string& app_name,
+bool CollectInstalledAutostart(const std::wstring& name,
+                              const std::wstring& executable,
                               TaskScheduler& scheduler,
                               std::vector<std::wstring>& matching_tasks,
                               bool& matching_run_entry) {
   matching_tasks.clear();
   matching_run_entry = false;
-  const auto name = FromUtf8(app_name);
-  const auto executable = FromUtf8(GetAutostartExecutablePath());
   if (name.empty() || executable.empty()) return false;
   if (!scheduler.Open()) return false;
   ComPtr<IRegisteredTaskCollection> tasks;
@@ -453,15 +527,16 @@ bool IsInstalledAutostartAbsent(const std::string& app_name) {
   TaskScheduler scheduler;
   std::vector<std::wstring> tasks;
   bool run_entry = false;
-  return CollectInstalledAutostart(app_name, scheduler, tasks, run_entry) &&
-         tasks.empty() && !run_entry;
+  return CollectInstalledAutostart(FromUtf8(app_name), CurrentExecutablePath(),
+                                   scheduler, tasks, run_entry) && tasks.empty() && !run_entry;
 }
 
-bool RemoveInstalledAutostart(const std::string& app_name) {
+namespace {
+bool RemoveInstalledTasks(const std::wstring& name, const std::wstring& executable) {
   TaskScheduler scheduler;
   std::vector<std::wstring> tasks;
   bool run_entry = false;
-  if (!CollectInstalledAutostart(app_name, scheduler, tasks, run_entry)) return false;
+  if (!CollectInstalledAutostart(name, executable, scheduler, tasks, run_entry)) return false;
   // Collect names first; deleting during enumeration can change its indices.
   for (const auto& task : tasks) {
     auto task_name = MakeBstr(task);
@@ -469,7 +544,16 @@ bool RemoveInstalledAutostart(const std::string& app_name) {
                              "remove installed logon task"))
       return false;
   }
-  return !run_entry || RemoveRunEntry(FromUtf8(app_name));
+  return !run_entry || RemoveRunEntry(name);
+}
+}  // namespace
+
+bool RemoveInstalledAutostart(const std::string& app_name) {
+  return RemoveInstalledTasks(FromUtf8(app_name), CurrentExecutablePath());
+}
+
+bool RemoveInstalledFlutterLogin() {
+  return RemoveInstalledTasks(kFlutterRunEntry, SiblingExecutablePath(L"farlink_app.exe").wstring());
 }
 
 }  // namespace crossdesk::platform

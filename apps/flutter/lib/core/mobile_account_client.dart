@@ -23,6 +23,18 @@ class MobileAccountResult<T> {
   bool get ok => error.isEmpty && errorCode.isEmpty && !tlsError;
 }
 
+class MobileAccountDeviceSync {
+  const MobileAccountDeviceSync({
+    required this.devices,
+    this.routerOnline = false,
+    this.onlineRouterCount = 0,
+  });
+
+  final List<AccountDeviceEntry> devices;
+  final bool routerOnline;
+  final int onlineRouterCount;
+}
+
 class MobileAccountSession {
   const MobileAccountSession({
     required this.host,
@@ -30,6 +42,8 @@ class MobileAccountSession {
     required this.username,
     required this.accessToken,
     required this.refreshToken,
+    this.routerOnline = false,
+    this.onlineRouterCount = 0,
     this.devices = const [],
   });
 
@@ -38,11 +52,15 @@ class MobileAccountSession {
   final String username;
   final String accessToken;
   final String refreshToken;
+  final bool routerOnline;
+  final int onlineRouterCount;
   final List<AccountDeviceEntry> devices;
 
   MobileAccountSession copyWith({
     String? accessToken,
     String? refreshToken,
+    bool? routerOnline,
+    int? onlineRouterCount,
     List<AccountDeviceEntry>? devices,
   }) => MobileAccountSession(
     host: host,
@@ -50,21 +68,28 @@ class MobileAccountSession {
     username: username,
     accessToken: accessToken ?? this.accessToken,
     refreshToken: refreshToken ?? this.refreshToken,
+    routerOnline: routerOnline ?? this.routerOnline,
+    onlineRouterCount: onlineRouterCount ?? this.onlineRouterCount,
     devices: devices ?? this.devices,
   );
 
   String toJsonString() => jsonEncode({
-    'version': 1,
+    'version': 2,
     'host': host,
     'port': port,
     'username': username,
     'access_token': accessToken,
     'refresh_token': refreshToken,
+    'router_online': routerOnline,
+    'online_router_count': onlineRouterCount,
     'devices': [
       for (final d in devices)
         {
           'device_id': d.deviceId,
           'name': d.name,
+          'alias': d.alias,
+          'host_name': d.hostName,
+          'wake_mac': d.wakeMac,
           'platform': d.platform,
           'public_key': d.publicKey,
           'online': d.online,
@@ -105,12 +130,16 @@ class MobileAccountSession {
           }
         }
       }
+      final onlineRouterCount =
+          (map['online_router_count'] as num?)?.toInt() ?? 0;
       return MobileAccountSession(
         host: host,
         port: port,
         username: username,
         accessToken: accessToken,
         refreshToken: refreshToken,
+        routerOnline: map['router_online'] == true || onlineRouterCount > 0,
+        onlineRouterCount: onlineRouterCount,
         devices: devices,
       );
     } catch (_) {
@@ -310,7 +339,11 @@ class MobileAccountClient {
       trustedFingerprint: trustedFingerprint,
     );
     return MobileAccountResult(
-      data: session.copyWith(devices: devicesRes.data ?? const []),
+      data: session.copyWith(
+        devices: devicesRes.data?.devices ?? const [],
+        routerOnline: devicesRes.data?.routerOnline ?? false,
+        onlineRouterCount: devicesRes.data?.onlineRouterCount ?? 0,
+      ),
     );
   }
 
@@ -357,7 +390,7 @@ class MobileAccountClient {
     );
   }
 
-  static Future<MobileAccountResult<List<AccountDeviceEntry>>> listDevices({
+  static Future<MobileAccountResult<MobileAccountDeviceSync>> listDevices({
     required MobileAccountSession session,
     String trustedPem = '',
     String trustedFingerprint = '',
@@ -388,7 +421,49 @@ class MobileAccountClient {
         }
       }
     }
-    return MobileAccountResult(data: devices);
+    final onlineRouterCount =
+        (res.data!['online_router_count'] as num?)?.toInt() ?? 0;
+    final routerOnline =
+        res.data!['router_online'] == true || onlineRouterCount > 0;
+    return MobileAccountResult(
+      data: MobileAccountDeviceSync(
+        devices: devices,
+        routerOnline: routerOnline,
+        onlineRouterCount: onlineRouterCount,
+      ),
+    );
+  }
+
+  static Future<MobileAccountResult<void>> updateDevice({
+    required MobileAccountSession session,
+    required String deviceId,
+    String? alias,
+    String? hostName,
+    String trustedPem = '',
+    String trustedFingerprint = '',
+  }) async {
+    final body = <String, dynamic>{};
+    if (alias != null) body['alias'] = alias.trim();
+    if (hostName != null && !isGenericPlaceholderDeviceName(hostName)) {
+      body['host_name'] = hostName.trim();
+    }
+    if (body.isEmpty) return const MobileAccountResult();
+    final encoded = Uri.encodeComponent(deviceId);
+    final res = await _request(
+      host: session.host,
+      port: session.port,
+      method: 'PUT',
+      path: '/api/v1/devices/$encoded',
+      bearerToken: session.accessToken,
+      body: body,
+      trustedPem: trustedPem,
+      trustedFingerprint: trustedFingerprint,
+    );
+    return MobileAccountResult(
+      error: res.error,
+      errorCode: res.errorCode,
+      tlsError: res.tlsError,
+    );
   }
 
   static Future<MobileAccountResult<void>> logout({
@@ -438,17 +513,21 @@ class MobileAccountClient {
 
   static Future<MobileAccountResult<Map<String, dynamic>>> wakeViaRouter({
     required MobileAccountSession session,
-    required String mac,
+    String mac = '',
+    String deviceId = '',
     String trustedPem = '',
     String trustedFingerprint = '',
   }) async {
+    final body = <String, dynamic>{};
+    if (mac.trim().isNotEmpty) body['mac'] = mac.trim();
+    if (deviceId.trim().isNotEmpty) body['device_id'] = deviceId.trim();
     final res = await _request(
       host: session.host,
       port: session.port,
       method: 'POST',
       path: '/api/v1/routers/wake',
       bearerToken: session.accessToken,
-      body: {'mac': mac.trim()},
+      body: body,
       trustedPem: trustedPem,
       trustedFingerprint: trustedFingerprint,
       timeout: const Duration(seconds: 12),

@@ -230,6 +230,9 @@ void GuiRuntime::ReceiveDisplayResolutionStartup(
 }
 
 bool GuiRuntime::DisplayResolutionsReadyForCapture(const std::string &id) {
+#ifdef _WIN32
+  if (devices_.SuperScreenOwnsTopology()) return true;
+#endif
   std::lock_guard lock(display_resolution_commands_mutex_);
   if (!id.empty()) {
     const auto found = initial_display_resolutions_.find(id);
@@ -244,6 +247,9 @@ bool GuiRuntime::DisplayResolutionsReadyForCapture(const std::string &id) {
 }
 
 bool GuiRuntime::ApplyHostDisplayResolution(const DisplayResolutionChange &change) {
+#ifdef _WIN32
+  if (devices_.SuperScreenOwnsTopology()) return false;
+#endif
   const auto available = QueryHostDisplayResolutions();
   const auto selected = std::find_if(available.begin(), available.end(),
       [&](const auto& info) {
@@ -278,6 +284,10 @@ bool GuiRuntime::ApplyHostDisplayResolution(const DisplayResolutionChange &chang
 }
 
 void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
+#ifdef _WIN32
+  // Keep the restore epoch pending until Super Screen has restored CCD.
+  if (devices_.SuperScreenOwnsTopology()) return;
+#endif
   const auto epoch = display_resolution_epoch_.load();
   const bool disconnected = epoch != handled_display_resolution_epoch_;
   handled_display_resolution_epoch_ = epoch;
@@ -312,6 +322,15 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     std::lock_guard lock(display_resolution_commands_mutex_);
     for (auto &[id, startup] : initial_display_resolutions_) {
       if (!startup.state.NeedsApply()) continue;
+#ifdef _WIN32
+      if (devices_.SuperScreenOwnsTopology()) {
+        // Consume the startup preference once. Replaying it after restoration
+        // would resize an unrelated physical display in the same session.
+        startup.state.applied = true;
+        startup.state.preferences.clear();
+        continue;
+      }
+#endif
       initial.emplace_back(id, startup);
     }
   }

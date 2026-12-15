@@ -180,11 +180,11 @@ void main() {
           child: const FarlinkApp(),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.byType(ControlDeviceView), findsOneWidget);
 
       expect(await tester.binding.handlePopRoute(), isTrue);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(connectingCtrl.disconnectCalls, 1);
       expect(find.byType(MobileHomeShell), findsOneWidget);
       expect(exitCalls, 0);
@@ -213,23 +213,23 @@ void main() {
           child: const FarlinkApp(),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.byType(ControlDeviceView), findsOneWidget);
 
       expect(await tester.binding.handlePopRoute(), isTrue);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('断开远程连接？'), findsOneWidget);
       expect(connectedCtrl.disconnectCalls, 0);
 
       await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('断开远程连接？'), findsNothing);
       expect(connectedCtrl.disconnectCalls, 0);
 
       expect(await tester.binding.handlePopRoute(), isTrue);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('断开'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(connectedCtrl.disconnectCalls, 1);
       expect(exitCalls, 0);
     },

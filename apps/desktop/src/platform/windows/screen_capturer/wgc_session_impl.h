@@ -20,7 +20,8 @@ namespace crossdesk {
 
 class ScRgbNormalizer;
 
-class WgcSessionImpl : public WgcSession {
+class WgcSessionImpl : public WgcSession,
+                       public std::enable_shared_from_this<WgcSessionImpl> {
   struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"))
   IDirect3DDxgiInterfaceAccess : ::IUnknown {
     virtual HRESULT __stdcall GetInterface(GUID const& id, void** object) = 0;
@@ -49,8 +50,6 @@ class WgcSessionImpl : public WgcSession {
   ~WgcSessionImpl() override;
 
  public:
-  void Release() override;
-
   int Initialize(HWND hwnd) override;
   int Initialize(HMONITOR hmonitor) override;
 
@@ -101,7 +100,6 @@ class WgcSessionImpl : public WgcSession {
   int StartLocked(bool show_cursor);
   int StartCaptureLocked(bool show_cursor);
   void StopLocked();
-  void CleanUp();
   void CleanUpLocked();
 
   // void message_func();

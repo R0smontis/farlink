@@ -260,16 +260,16 @@ void main() {
         child: const FarlinkApp(),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.byIcon(LucideIcons.shieldCheck), findsNothing);
     await tester.tap(find.byIcon(LucideIcons.shield));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.byType(SessionSafetyPopover), findsOneWidget);
     expect(find.text('最近一次主机报告：开启'), findsOneWidget);
     expect(find.text('最近一次主机报告'), findsOneWidget);
 
     controller.publish(_sessionJson(report: _staleOn));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.byIcon(LucideIcons.shieldCheck), findsNothing);
     expect(find.byIcon(LucideIcons.shieldAlert), findsNWidgets(2));
     expect(find.text('当前未确认'), findsOneWidget);
@@ -278,40 +278,42 @@ void main() {
     // Status and action eligibility are separate: this fake only records
     // the action and deliberately never talks to the native core.
     await tester.tap(find.text('未确认'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('请求关闭'), findsOneWidget);
     expect(find.text('请求开启'), findsOneWidget);
     await tester.tap(find.text('请求关闭'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(controller.writes, [false]);
     expect(find.text('当前未确认'), findsOneWidget);
 
     controller.publish(_sessionJson(report: _absent));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('未收到主机防窥报告'), findsOneWidget);
     expect(find.text('当前未确认'), findsOneWidget);
     expect(find.text('不可用'), findsNothing);
 
     controller.publish(_sessionJson(report: _recentOn));
     controller.setCursorMode(2);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('最近一次主机报告：开启'), findsOneWidget);
 
     controller.publish(null);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('最近一次主机报告：开启'), findsNothing);
     expect(find.text('未收到主机防窥报告'), findsOneWidget);
 
     controller.publish(_sessionJson(status: 'connecting', report: _recentOn));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('最近一次主机报告：开启'), findsNothing);
 
     controller.publish(_sessionJson(report: _absent));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('未收到主机防窥报告'), findsOneWidget);
 
     controller.publish(_sessionJson(report: {'freshness': 'new_format'}));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 120));
     expect(find.text('已报告防窥'), findsOneWidget);
     expect(find.text('当前未确认'), findsNothing);
   });

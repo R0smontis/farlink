@@ -186,6 +186,12 @@ void ScreenCapturerSck::MaybeProvisionVirtualDisplay() {
                "(CGError {}), skipping creation", static_cast<int>(status));
       return std::nullopt;
     }
+    // WindowServer can briefly report no active displays before the wake
+    // request lands. Avoid provisioning a persistent virtual display then.
+    if (count == 0) {
+      const auto main = CGMainDisplayID();
+      if (main && CGDisplayIsAsleep(main)) return std::nullopt;
+    }
     return count;
   };
   if (!mac_virtual_display_policy::ShouldAcquireOnCaptureStart(

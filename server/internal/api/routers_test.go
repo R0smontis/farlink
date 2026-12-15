@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -64,9 +65,13 @@ func (e *testEnv) rejectRouterToken(token string) {
 
 // Start a real HTTP request and leave the test goroutine free to act as the
 // router. Read errors and assertions stay on the test goroutine.
-func (e *testEnv) startWake(access, path, mac string) func(int) map[string]any {
+func (e *testEnv) startWake(access, path string, target map[string]string) func(int) map[string]any {
 	e.t.Helper()
-	req, err := http.NewRequest("POST", e.server.URL+path, strings.NewReader(`{"mac":"`+mac+`"}`))
+	data, err := json.Marshal(target)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req, err := http.NewRequest("POST", e.server.URL+path, bytes.NewReader(data))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -135,7 +140,7 @@ func TestRouterBindLANSyncAndRemoteWake(t *testing.T) {
 	}
 	status, listed := e.httpJSON("GET", routersPath, access, nil)
 	routers := listed["routers"].([]any)
-	if status != 200 || len(routers) != 1 {
+	if status != 200 || len(routers) != 1 || listed["router_online"] != true || listed["online_router_count"] != float64(1) {
 		t.Fatalf("list routers status %d, router count %d", status, len(routers))
 	}
 	router := routers[0].(map[string]any)
@@ -148,7 +153,7 @@ func TestRouterBindLANSyncAndRemoteWake(t *testing.T) {
 		t.Fatalf("direct bind failed: %d", status)
 	}
 	other := e.connectRouter(second)
-	complete := e.startWake(access, routersPath+"/wake", "AA-BB-CC-DD-EE-FF")
+	complete := e.startWake(access, routersPath+"/wake", map[string]string{"mac": "AA-BB-CC-DD-EE-FF"})
 	request := readJSON(t, ws)
 	if request["type"] != "wol_request" || request["mac"] != target {
 		t.Fatalf("wrong wake target %v", request)
@@ -160,13 +165,13 @@ func TestRouterBindLANSyncAndRemoteWake(t *testing.T) {
 		t.Fatalf("router without matching MAC received %v", msg)
 	}
 	sendJSON(t, ws, map[string]any{"type": "wol_result", "request_id": request["request_id"], "status": "sent", "packets_sent": 5})
-	if result := complete(200); result["router_id"] != id || result["request_id"] != request["request_id"] || result["mac"] != target || result["status"] != "sent" || result["packets_sent"] != float64(5) {
+	if result := complete(200); result["router_id"] != id || result["router_name"] != "Home" || result["request_id"] != request["request_id"] || result["mac"] != target || result["status"] != "sent" || result["packets_sent"] != float64(5) {
 		t.Fatalf("wrong remote wake response %v", result)
 	}
 
 	// A missing MAC fans out, and a send failure on one router cannot mask success.
 	const missing = "02:02:03:04:05:06"
-	complete = e.startWake(access, routersPath+"/wake", missing)
+	complete = e.startWake(access, routersPath+"/wake", map[string]string{"mac": missing})
 	a, b := readJSON(t, ws), readJSON(t, other)
 	if a["mac"] != missing || b["mac"] != missing || a["request_id"] == b["request_id"] {
 		t.Fatalf("incorrect fallback fanout: %v %v", a, b)
@@ -176,7 +181,7 @@ func TestRouterBindLANSyncAndRemoteWake(t *testing.T) {
 	if result := complete(200); result["router_id"] != second["router_id"] {
 		t.Fatalf("unexpected fallback acknowledgement %v", result)
 	}
-	complete = e.startWake(access, devicePath+"/wake", target)
+	complete = e.startWake(access, devicePath+"/wake", wake)
 	request = readJSON(t, ws)
 	sendJSON(t, ws, map[string]any{"type": "wol_result", "request_id": request["request_id"], "status": "failed"})
 	if result := complete(502); result["error"] != "wake_failed" {
@@ -218,7 +223,7 @@ func TestRouterOwnerIsolationAndRevocation(t *testing.T) {
 	}
 	e.rejectRouterToken(binding["token"].(string))
 	ws = e.connectRouter(replacement)
-	complete := e.startWake(owner, path+"/wake", "aa:11:22:33:44:55")
+	complete := e.startWake(owner, path+"/wake", map[string]string{"mac": "aa:11:22:33:44:55"})
 	if msg := readJSON(t, ws); msg["type"] != "wol_request" {
 		t.Fatalf("unexpected explicit wake message %v", msg)
 	}

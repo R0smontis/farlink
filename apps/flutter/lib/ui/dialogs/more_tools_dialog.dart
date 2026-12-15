@@ -11,6 +11,7 @@ class MoreToolsDialog extends StatelessWidget {
   const MoreToolsDialog({
     super.key,
     required this.device,
+    this.canWakeOverride,
     required this.onFileTransfer,
     required this.onPortForward,
     required this.onPrivacySession,
@@ -20,6 +21,7 @@ class MoreToolsDialog extends StatelessWidget {
   });
 
   final DeviceEntry device;
+  final bool? canWakeOverride;
   final VoidCallback onFileTransfer;
   final VoidCallback onPortForward;
   final VoidCallback onPrivacySession;
@@ -29,7 +31,7 @@ class MoreToolsDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final canWake = device.wakeMac.isNotEmpty;
+    final canWake = canWakeOverride ?? device.wakeMac.isNotEmpty;
 
     return ShadDialog(
       title: const Text('更多工具'),

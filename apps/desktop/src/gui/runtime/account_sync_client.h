@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "runtime/account_sync_types.h"
@@ -40,6 +41,7 @@ struct AccountLoginParams {
   std::string device_id;
   std::string public_key;
   std::string host_name;
+  std::string wake_mac;
   std::string platform;
   bool auto_trust_enabled = false;
   // Signer returning lowercase hex Ed25519 signature over canonical transcript.
@@ -50,8 +52,20 @@ struct AccountDevicePatch {
   std::optional<std::string> alias;
   std::optional<std::vector<std::string>> groups;
   std::optional<std::string> host_name;
+  std::optional<std::string> wake_mac;
   std::optional<std::string> platform;
   std::optional<bool> auto_trust_enabled;
+
+  static AccountDevicePatch LocalChanges(const AccountDevice& current,
+                                         std::string_view host, std::string_view mac) {
+    AccountDevicePatch patch;
+    auto name = AccountHostName(host);
+    if (!name.empty() && name != current.host_name) patch.host_name = std::move(name);
+    if (!mac.empty() && (current.wake_mac_inferred || LowerAscii(current.wake_mac) != LowerAscii(mac))) {
+      patch.wake_mac = mac;
+    }
+    return patch;
+  }
 };
 
 struct AccountTotpSetup {
@@ -62,6 +76,13 @@ struct AccountTotpSetup {
 struct AccountDevicesResult {
   AccountApiError error;
   std::vector<AccountDevice> devices;
+  AccountSnapshot router_state;
+  bool supports_wake_mac = false;
+};
+
+struct AccountRouterWakeResult {
+  AccountApiError error;
+  std::string router_name;
 };
 
 struct AccountGroupsResult {
@@ -109,6 +130,10 @@ class AccountSyncClient {
 
   static AccountDevicesResult ListDevices(const AccountEndpoint& endpoint,
                                           const std::string& access_token);
+
+  static AccountRouterWakeResult WakeDeviceViaRouter(
+      const AccountEndpoint& endpoint, const std::string& access_token,
+      const std::string& mac, const std::string& device_id);
 
   static AccountDevicesResult GetTrustMesh(const AccountEndpoint& endpoint,
                                            const std::string& access_token);

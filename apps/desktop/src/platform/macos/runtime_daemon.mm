@@ -1,4 +1,5 @@
 #include "platform/macos/runtime_daemon.h"
+#include "gui/features/devices/screen_sharing_power.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -22,6 +23,25 @@
 #include <thread>
 
 extern char** environ;
+
+namespace crossdesk {
+
+ScreenSharingPower::MacHostActivity::MacHostActivity() {
+  @autoreleasepool {
+    token_ = CFBridgingRetain([NSProcessInfo.processInfo
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep |
+                                 NSActivityLatencyCritical
+                          reason:@"Farlink remote control host"]);
+  }
+}
+
+ScreenSharingPower::MacHostActivity::~MacHostActivity() {
+  @autoreleasepool {
+    if (token_) [NSProcessInfo.processInfo endActivity:CFBridgingRelease(token_)];
+  }
+}
+
+}  // namespace crossdesk
 
 namespace crossdesk::platform {
 namespace {

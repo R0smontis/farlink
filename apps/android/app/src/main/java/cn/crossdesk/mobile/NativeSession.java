@@ -55,6 +55,7 @@ final class NativeSession implements AutoCloseable {
         default void signalingEnded(String reason) { ended(reason); }
         default void presence(JSONObject message) { }
         default void passwordRejected(String reason) { ended(reason); }
+        default void connectionState(int state) { status(L10n.tr("正在建立安全连接…")); }
     }
     // Serializes all peer creation/API calls/destruction, including across activities.
     private static final ExecutorService RTC = Executors.newSingleThreadExecutor(r -> new Thread(r, "CrossDesk RTC"));
@@ -361,6 +362,9 @@ final class NativeSession implements AutoCloseable {
                         if (signalReady && remote.isEmpty()) main.removeCallbacks(timeout);
                         publishSignaling();
                     }
+                    if (event.getBoolean("controller") && status == 1) {
+                        ui(() -> listener.signaling(1, ""));
+                    }
                     if (status == 6) fail(L10n.tr("服务器 TLS 证书校验失败"));
                     else if (status == 2) fail(L10n.tr("服务器登录失败，请检查服务器地址和网络"));
                     else if (status >= 3 && connected) fail(L10n.tr("信令连接中断，请重新连接"));
@@ -392,7 +396,7 @@ final class NativeSession implements AutoCloseable {
                         audio = new AudioPlayer();
                         nControl(handle, 2, 1);
                         ui(() -> { listener.connected(); if(!closed){statisticsTick.run();fileTick.run();} });
-                    } else if (status == 0 || status == 2) ui(() -> listener.status(L10n.tr("正在建立安全连接…")));
+                    } else if (status == 0 || status == 2) ui(() -> listener.connectionState(status));
                     else if (status == 6) ui(() -> { listener.passwordRejected(L10n.tr("远端密码错误")); close(); });
                     else {
                         String[] reasons = {"", "", "", L10n.tr("连接已断开"), L10n.tr("连接失败"), L10n.tr("远端已关闭连接"),
@@ -436,7 +440,14 @@ final class NativeSession implements AutoCloseable {
                 else if (type == 5) {
                     int width = event.getInt("width"), height = event.getInt("height");
                     ui(() -> listener.videoSize(width, height));
-                } else if (type == 7) networkStatistics.receive(new RemoteNetworkStatistics.Report(event),RemoteNetworkStatistics.now());
+                } else if (type == 7) {
+                    RemoteNetworkStatistics.Report report = new RemoteNetworkStatistics.Report(event);
+                    long now = RemoteNetworkStatistics.now();
+                    networkStatistics.receive(report, now);
+                    if (!connected && report.mode == 1) {
+                        ui(() -> listener.statistics(networkStatistics.snapshot(now)));
+                    }
+                }
                 else if (type == 9 && signalReady && presenceRequested) {
                     long generation=event.optLong("generation");
                     if(generation==signalGeneration)ui(()->{if(generation==signalGeneration)listener.presence(event);});

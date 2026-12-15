@@ -1,10 +1,14 @@
 #include <Windows.h>
+#include <SetupAPI.h>
 
+#include <filesystem>
 #include <iostream>
 #include <string>
 
+#include "../autostart_task.h"
 #include "input_service_security.h"
 #include "service_host.h"
+#include "unattended_config.h"
 
 namespace {
 
@@ -17,6 +21,24 @@ std::wstring GetExecutablePath() {
   return std::wstring(path, length);
 }
 
+// Called only after RepairCrossDeskService checked the protected installation
+// tree. Never accept an INF path from a bootstrap command or from IPC.
+bool StageBundledMttVdd(const std::filesystem::path& executable) {
+  const auto inf = executable.parent_path() / L"usbmmidd_v2" / L"mttvdd" / L"MttVDD.inf";
+  if (GetFileAttributesW(inf.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+  }
+  const BOOL previous = SetupSetNonInteractiveMode(TRUE);
+  const BOOL copied = SetupCopyOEMInfW(inf.c_str(), nullptr, SPOST_PATH,
+      SP_COPY_NOOVERWRITE, nullptr, 0, nullptr, nullptr);
+  const DWORD error = copied ? ERROR_SUCCESS : GetLastError();
+  SetupSetNonInteractiveMode(previous);
+  if (error == ERROR_SUCCESS || error == ERROR_FILE_EXISTS) return true;
+  std::cerr << "MttVDD staging failed, Windows error " << error << '\n';
+  return false;
+}
+
 void PrintUsage() {
   std::cout
       << "Farlink Windows input service\n"
@@ -24,7 +46,10 @@ void PrintUsage() {
       << "  --console    Run the service loop in console mode\n"
       << "  --install    Install the service for the current executable\n"
       << "  --install-autostart Install and configure automatic startup\n"
-      << "  --bootstrap-service Install, start and verify the input service\n"
+      << "  --bootstrap-service [--unattended] Repair the service and stage the display driver\n"
+      << "  --migrate-flutter-login Upgrade an existing Flutter login registration\n"
+      << "  --enable-flutter-login Register the Flutter tray at sign-in\n"
+      << "  --remove-flutter-login Remove this installation's Flutter login task\n"
       << "  --prepare-install Check the installation directory and stop the previous service\n"
       << "  --uninstall  Remove the installed service\n"
       << "  --start      Start the installed service\n"
@@ -48,12 +73,21 @@ int main(int argc, char* argv[]) {
            crossdesk::input_service::ProtectedInstallDirectory(true) &&
            crossdesk::StopCrossDeskService() ? 0 : 1;
   }
+  if (command == "--migrate-flutter-login" || command == "--enable-flutter-login")
+    return crossdesk::platform::ConfigureInstalledFlutterLogin(
+        command == "--enable-flutter-login") ? 0 : 1;
+  if (command == "--remove-flutter-login")
+    return crossdesk::platform::RemoveInstalledFlutterLogin() ? 0 : 1;
   crossdesk::CrossDeskServiceHost host;
   if (command == "--bootstrap-service") {
+    const bool unattended = argc == 3 && std::string(argv[2]) == "--unattended";
     const auto executable_path = GetExecutablePath();
-    return crossdesk::input_service::AdministratorProcess() &&
-           crossdesk::RepairCrossDeskService(executable_path) &&
-           crossdesk::SetCrossDeskServiceAutoStart(true) ? 0 : 1;
+    if ((argc != 2 && !unattended) || !crossdesk::input_service::AdministratorProcess() ||
+        !crossdesk::RepairCrossDeskService(executable_path) ||
+        !crossdesk::SetCrossDeskServiceAutoStart(true)) return 1;
+    // Repair itself must preserve a previous machine-level opt-out.
+    if (unattended && !crossdesk::SetUnattendedEnabled(true)) return 1;
+    return StageBundledMttVdd(executable_path) ? 0 : 2;
   }
   if (command == "--service") {
     return host.RunAsService();

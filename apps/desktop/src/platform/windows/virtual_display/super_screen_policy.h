@@ -120,6 +120,7 @@ enum class State {
   configuring,
   capturing,
   topology_switching,
+  verifying_virtual_only,
   active,
   restoring,
   physical_restored,
@@ -132,6 +133,7 @@ enum class Event {
   virtual_configured,
   capture_ready,
   topology_applied,
+  virtual_only_frame,
   topology_restored,
   release_complete,
   failure,
@@ -161,6 +163,10 @@ inline bool Transition(State& state, Event event) {
       return true;
     case Event::topology_applied:
       if (state != State::topology_switching) return false;
+      state = State::verifying_virtual_only;
+      return true;
+    case Event::virtual_only_frame:
+      if (state != State::verifying_virtual_only) return false;
       state = State::active;
       return true;
     case Event::failure:
@@ -177,6 +183,21 @@ inline bool Transition(State& state, Event event) {
       return true;
   }
   return false;
+}
+
+// A rejected driver authorization is actionable. A later USB fallback
+// failure must not turn it into a generic device installation error.
+inline bool RequiresElevation(const std::string& error) {
+  return error == "super_screen_elevation_required" ||
+         error == "usbmmidd_installer_launch_failed:740";
+}
+
+inline const char* ProvisioningFailure(const std::string& error,
+                                       bool earlier_elevation_required) {
+  if (earlier_elevation_required || RequiresElevation(error))
+    return "super_screen_elevation_required";
+  return error == "super_screen_driver_missing" ? "super_screen_driver_missing"
+                                                 : "super_screen_virtual_display_failed";
 }
 
 // The recovery sidecar uses the same bounded tagged representation in tests

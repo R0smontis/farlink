@@ -30,5 +30,7 @@
 	<string>NSApplication</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>When you enable the microphone in a remote session, Farlink sends your voice to the other device’s speakers.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Farlink uses System Events to execute authorized remote shutdown and restart actions.</string>
 </dict>
 </plist>

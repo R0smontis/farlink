@@ -421,9 +421,10 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   // shared handles at runtime and fall back cleanly to CPU composition if
   // unsupported by the driver.
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || USE_CUDA)
-  if (!fp16_desktop &&
-      (rotation_ == DXGI_MODE_ROTATION_IDENTITY ||
-       rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED)) {
+  // FP16 presents are tone-mapped to the same BGRA8 input on this device.
+  // A 4:2:0 session can keep that texture on the GPU even on HDR desktops.
+  if (rotation_ == DXGI_MODE_ROTATION_IDENTITY ||
+      rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED) {
     DXGI_ADAPTER_DESC adapter{};
     if (SUCCEEDED(output_adapter->GetDesc(&adapter)) &&
         adapter.VendorId != 0x1414 &&
@@ -484,6 +485,9 @@ bool ScreenCapturerDxgi::StageTexture(ID3D11Texture2D* texture) {
 
 bool ScreenCapturerDxgi::StageTexture(
     ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& source_desc) {
+  // Both the planar and NV12 CPU converters consume four bytes per pixel.
+  // Never issue a raw FP16 readback, including for pointer-only replays.
+  if (source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return false;
   if (!staging_ || staging_desc_.Width != source_desc.Width ||
       staging_desc_.Height != source_desc.Height ||
       staging_desc_.Format != source_desc.Format ||
@@ -892,7 +896,9 @@ void ScreenCapturerDxgi::CaptureLoop() {
       continue;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> desktop_bgra = acquired_tex;
+    // The acquisition and the normalizer each own their texture throughout
+    // conversion. Both paths below consume only the GPU's BGRA8 result.
+    auto* desktop_bgra = acquired_tex.Get();
     D3D11_TEXTURE2D_DESC desktop_bgra_desc{};
     acquired_tex->GetDesc(&desktop_bgra_desc);
     if (desktop_bgra_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -946,7 +952,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
         const auto& display = display_info_list_[frame_monitor];
         bool drawn = false;
         cached_gpu = gpu_frames_->ConvertWithCursor(
-            desktop_bgra.Get(), desktop_bgra_desc, cursor.info, display.left,
+            desktop_bgra, desktop_bgra_desc, cursor.info, display.left,
             display.top, &drawn);
         if (cached_gpu) {
           cached_gpu_has_cursor = drawn;
@@ -955,7 +961,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
           staging_current = false;
         }
       } else {
-        cached_gpu = gpu_frames_->Convert(desktop_bgra.Get(), desktop_bgra_desc);
+        cached_gpu = gpu_frames_->Convert(desktop_bgra, desktop_bgra_desc);
         if (cached_gpu) {
           cursor_embedded = cursor.already_embedded;
           converted = true;
@@ -964,7 +970,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       }
     }
     if (!converted) {
-      if (StageTexture(desktop_bgra.Get(), desktop_bgra_desc))
+      if (StageTexture(desktop_bgra, desktop_bgra_desc))
         cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
                                   cursor_compositor, true_color, cached_planar);
       converted = cached_cpu || cached_planar;

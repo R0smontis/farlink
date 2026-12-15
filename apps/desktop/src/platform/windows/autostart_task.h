@@ -49,7 +49,8 @@ inline std::wstring EscapeTaskXml(const std::wstring& value) {
 inline std::wstring BuildAutostartTaskXml(const std::wstring& user_sid,
                                           const std::wstring& executable,
                                           const std::wstring& directory,
-                                          const std::wstring& arguments = {}) {
+                                          const std::wstring& arguments = {},
+                                          bool elevated = true) {
   const auto sid = EscapeTaskXml(user_sid);
   // InteractiveToken keeps the GUI in this user's logged-in desktop and does
   // not store a password. A remote desktop client must also survive battery
@@ -59,11 +60,12 @@ inline std::wstring BuildAutostartTaskXml(const std::wstring& user_sid,
          L"<Triggers><LogonTrigger><Enabled>true</Enabled>"
          L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><UserId>" +
          sid +
-         L"</UserId></LogonTrigger></Triggers>"
+         L"</UserId><Delay>PT0S</Delay></LogonTrigger></Triggers>"
          L"<Principals><Principal id=\"CurrentUser\"><UserId>" +
          sid +
-         L"</UserId><LogonType>InteractiveToken</LogonType>"
-         L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+         L"</UserId><LogonType>InteractiveToken</LogonType><RunLevel>" +
+         (elevated ? L"HighestAvailable" : L"LeastPrivilege") +
+         L"</RunLevel></Principal></Principals>"
          L"<Settings><MultipleInstancesPolicy>IgnoreNew</"
          L"MultipleInstancesPolicy>"
          L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
@@ -77,6 +79,11 @@ inline std::wstring BuildAutostartTaskXml(const std::wstring& user_sid,
          EscapeTaskXml(directory) +
          L"</WorkingDirectory></Exec></Actions></Task>";
 }
+
+// Invoked by setup's sibling service executable, in the installing user's
+// context. Migration alone never enables a new login item.
+bool ConfigureInstalledFlutterLogin(bool enable);
+bool RemoveInstalledFlutterLogin();
 
 // Installer cleanup: remove tasks for this executable across users, preserving
 // registrations belonging to other installation/portable directories.

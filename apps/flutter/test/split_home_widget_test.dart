@@ -297,13 +297,13 @@ void main() {
       expect(find.text('控制中心'), findsOneWidget);
       expect(tester.getRect(find.text('控制中心')).right, greaterThan(860));
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('原画'), findsNothing);
       expect(find.text('连接方式'), findsOneWidget);
       expect(find.text('退出远控'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       await tester.tap(find.text('画质'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('原画'), findsOneWidget);
       expect(find.text('真彩'), findsOneWidget);
       expect(find.text('HDR'), findsOneWidget);
@@ -320,51 +320,52 @@ void main() {
 
       // Level 3 custom bitrate flyout: single 1-500 Mbps slider, no chip grid
       await tester.tap(find.text('自定义码率'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('启用自定义码率'), findsOneWidget);
       expect(find.byType(ShadSlider), findsOneWidget);
       expect(find.text('输入码率上限'), findsNothing);
       expect(find.text('200M'), findsNothing);
 
       await tester.tap(find.text('超清'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(ctrl.qualityRequests.last, (preset: 1, fps: -1, bps: 30000000));
 
       await tester.tap(find.text('更多'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('显示网络状态'), findsOneWidget);
       expect(find.text('常驻显示网络状态'), findsOneWidget);
       // HUD is visible by default; toggling hides then shows it.
       await tester.tap(find.text('显示网络状态'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.byKey(const ValueKey('session-network-hud')), findsNothing);
       await tester.tap(find.text('显示网络状态'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       expect(find.byKey(const ValueKey('session-network-hud')), findsOneWidget);
 
       // Dismiss Control Center before opening top-bar network popover.
       await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
 
       // Top-bar network icon opens the white anchored detailed popover.
       await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('网络延时'), findsOneWidget);
       expect(find.text('平均延时'), findsOneWidget);
       expect(find.text('最高延时'), findsOneWidget);
       expect(find.text('复制全部信息'), findsOneWidget);
       await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
 
       // Reopen the flyout after checking the network overlay.
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('工具'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('游戏排队提醒工具'), findsNothing);
       expect(find.text('文件传输'), findsOneWidget);
       expect(find.text('端口映射'), findsOneWidget);
@@ -372,49 +373,53 @@ void main() {
       expect(find.text('显示工具栏'), findsOneWidget);
 
       await tester.tap(find.text('文件传输'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('文件传输不可用'), findsOneWidget);
       expect(find.textContaining('当前核心或移动端未提供该接口'), findsOneWidget);
       expect(find.text('打开文件传输'), findsNothing);
       await tester.tap(find.text('关闭'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.text('工具'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
 
       await tester.tap(find.text('端口映射'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('当前客户端不支持此功能'), findsOneWidget);
       expect(find.text('显示分辨率'), findsNothing);
       await tester.tap(find.text('关闭'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
 
       await tester.tap(find.text('显示画面 (2560×1440)'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('超级屏'), findsOneWidget);
       expect(find.text('创建虚拟屏幕'), findsOneWidget);
       expect(find.text('暂不支持'), findsNWidgets(2));
       final beforeVirtualClick = ctrl.state;
       await tester.tap(find.text('创建虚拟屏幕'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('缩放 100%（推荐）'), findsNothing);
       expect(find.text('不可用'), findsNWidgets(2));
       await tester.tap(find.text('主机显示缩放'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('当前画面：2560 × 1440'), findsOneWidget);
       expect(find.text('其他分辨率'), findsNothing);
       expect(find.text('1920×1080'), findsNothing);
       await tester.tap(find.text('系统分辨率管理…'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('显示分辨率'), findsNothing);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.byType(ControlCenterMenu), findsNothing);
 
       // Video dimensions and a legacy count do not identify the displayed screen.
@@ -424,7 +429,8 @@ void main() {
 
       // Top bar security shield opens Safety Status popover
       await tester.tap(find.byIcon(LucideIcons.shieldAlert));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.byType(SessionSafetyPopover), findsOneWidget);
       expect(find.text('安全状态'), findsOneWidget);
       expect(find.text('防窥模式'), findsOneWidget);
@@ -669,27 +675,27 @@ void main() {
           child: const FarlinkApp(),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
 
       await tester.tap(find.text('控制中心'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
 
       await tester.tap(find.text('画质'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       final qualityParent = tester.getRect(find.text('画质'));
       final qualityFirstChild = tester.getRect(find.text('原画'));
       expect((qualityFirstChild.top - qualityParent.top).abs(), lessThan(3.0));
       expect(qualityFirstChild.right, lessThan(qualityParent.left));
 
       await tester.tap(find.text('自定义码率'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       final customParent = tester.getRect(find.text('自定义码率'));
       final customFirstChild = tester.getRect(find.text('启用自定义码率'));
       expect((customFirstChild.top - customParent.top).abs(), lessThan(3.0));
       expect(customFirstChild.right, lessThan(customParent.left));
 
       await tester.tap(find.text('更多'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 120));
       final moreParent = tester.getRect(find.text('更多'));
       final moreFirstChild = tester.getRect(find.text('显示网络状态'));
       expect((moreFirstChild.top - moreParent.top).abs(), lessThan(3.0));
