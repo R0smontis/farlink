@@ -95,6 +95,11 @@ struct DownloadResult {
   std::string actual_sha256;
 };
 
+// Setup and portable packages contain the same executable. An uninstaller
+// also identifies a custom installation outside the two default locations.
+bool IsWindowsSetupInstall(const std::filesystem::path& directory,
+                           const std::filesystem::path& program_files,
+                           const std::filesystem::path& local_app_data);
 ReleasePlatform CurrentReleasePlatform();
 
 // Validates that a download or redirect URL uses HTTPS on an allowed GitHub

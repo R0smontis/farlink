@@ -17,8 +17,18 @@ class FarlinkNativeBridge {
   static ValueChanged<bool>? _onSessionFullscreenChanged;
   static ValueChanged<bool>? _onSessionMaximizedChanged;
   static ValueChanged<bool>? _onSessionWindowFocusChanged;
+  static VoidCallback? _onFileTransferWindowCloseRequested;
   static void Function(double dx, double dy)? _onRelativeMouseDelta;
   static ValueChanged<bool>? _onPointerLockChanged;
+  static VoidCallback? _onPointerLockAltReleased;
+  static void Function(
+    int vk,
+    bool down,
+    bool alt,
+    bool ctrl,
+    bool shift,
+    bool win,
+  )? _onInterceptedKey;
 
   static void _syncMethodCallHandler() {
     if (_mobileHandler == null &&
@@ -26,8 +36,11 @@ class FarlinkNativeBridge {
         _onSessionFullscreenChanged == null &&
         _onSessionMaximizedChanged == null &&
         _onSessionWindowFocusChanged == null &&
+        _onFileTransferWindowCloseRequested == null &&
         _onRelativeMouseDelta == null &&
-        _onPointerLockChanged == null) {
+        _onPointerLockChanged == null &&
+        _onPointerLockAltReleased == null &&
+        _onInterceptedKey == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -35,6 +48,8 @@ class FarlinkNativeBridge {
       switch (call.method) {
         case 'onSessionWindowCloseRequested':
           _onSessionWindowCloseRequested?.call();
+        case 'onFileTransferWindowCloseRequested':
+          _onFileTransferWindowCloseRequested?.call();
         case 'onSessionFullscreenChanged':
           if (call.arguments case final Map args) {
             _onSessionFullscreenChanged?.call(args['fullscreen'] == true);
@@ -54,6 +69,22 @@ class FarlinkNativeBridge {
         case 'onPointerLockChanged':
           if (call.arguments case {'locked': final bool locked}) {
             _onPointerLockChanged?.call(locked);
+          }
+        case 'onPointerLockAltReleased':
+          _onPointerLockAltReleased?.call();
+        case 'onInterceptedKey':
+          if (call.arguments case final Map args) {
+            final vk = (args['vk'] as num?)?.toInt();
+            if (vk != null) {
+              _onInterceptedKey?.call(
+                vk,
+                args['down'] == true,
+                args['alt'] == true,
+                args['ctrl'] == true,
+                args['shift'] == true,
+                args['win'] == true,
+              );
+            }
           }
         default:
           if (_mobileHandler != null && call.arguments is Map) {
@@ -92,12 +123,33 @@ class FarlinkNativeBridge {
     _syncMethodCallHandler();
   }
 
+  static void setFileTransferWindowCloseHandler(VoidCallback? handler) {
+    _onFileTransferWindowCloseRequested = handler;
+    _syncMethodCallHandler();
+  }
+
   static void setPointerLockHandlers({
     void Function(double dx, double dy)? onRelativeMouseDelta,
     ValueChanged<bool>? onPointerLockChanged,
+    VoidCallback? onPointerLockAltReleased,
   }) {
     _onRelativeMouseDelta = onRelativeMouseDelta;
     _onPointerLockChanged = onPointerLockChanged;
+    _onPointerLockAltReleased = onPointerLockAltReleased;
+    _syncMethodCallHandler();
+  }
+
+  static void setSystemKeyCaptureHandler(
+    void Function(
+      int vk,
+      bool down,
+      bool alt,
+      bool ctrl,
+      bool shift,
+      bool win,
+    )? handler,
+  ) {
+    _onInterceptedKey = handler;
     _syncMethodCallHandler();
   }
 
@@ -383,12 +435,169 @@ class FarlinkNativeBridge {
     }
   }
 
-  static Future<bool> setPointerLock(bool enabled) async {
+  static Future<bool> setPointerLock(
+    bool enabled, {
+    bool temporary = false,
+  }) async {
     if (!Platform.isMacOS && !Platform.isWindows) return false;
     try {
       return await _channel.invokeMethod<bool>('setPointerLock', {
             'enabled': enabled,
+            if (!enabled && temporary) 'temporary': true,
           }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Result of the most recent attempt to enable system key capture; null
+  /// until the first attempt. False on macOS means Accessibility is not granted.
+  static bool? lastSystemKeyCaptureGranted;
+
+  static Future<bool> setSystemKeyCapture(bool enabled) async {
+    if (!Platform.isMacOS && !Platform.isWindows) {
+      if (enabled) lastSystemKeyCaptureGranted = false;
+      return false;
+    }
+    var ok = false;
+    try {
+      ok =
+          await _channel.invokeMethod<bool>('setSystemKeyCapture', {
+            'enabled': enabled,
+          }) ==
+          true;
+    } on MissingPluginException {
+      ok = false;
+    } on PlatformException {
+      ok = false;
+    }
+    if (enabled) lastSystemKeyCaptureGranted = ok;
+    return ok;
+  }
+
+  static Future<void> quitApplication() async {
+    if (!Platform.isMacOS && !Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('quitApplication');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    } on PlatformException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<int?> openFileTransferWindow({
+    required String title,
+    double width = 1040,
+    double height = 680,
+  }) async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    final engineId = PlatformDispatcher.instance.engineId;
+    if (Platform.isWindows && engineId == null) return null;
+    try {
+      return await _channel.invokeMethod<int>('openFileTransferWindow', {
+        if (engineId != null) 'engineId': engineId,
+        'title': title,
+        'width': width,
+        'height': height,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<void> closeFileTransferWindow() async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    try {
+      await _channel.invokeMethod<void>('closeFileTransferWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    } on PlatformException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> focusFileTransferWindow() async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    try {
+      await _channel.invokeMethod<void>('focusFileTransferWindow');
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    } on PlatformException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<Map<String, dynamic>> mobileCheckUpdate({
+    String? currentVersion,
+    String? channel,
+  }) async {
+    if (!Platform.isAndroid) return const {'status': 'failed'};
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(
+            'mobileCheckUpdate',
+            {
+              if (currentVersion != null && currentVersion.isNotEmpty)
+                'currentVersion': currentVersion,
+              if (channel != null && channel.isNotEmpty) 'channel': channel,
+            },
+          ) ??
+          const {'status': 'failed'};
+    } on MissingPluginException {
+      return const {'status': 'failed'};
+    } on PlatformException {
+      return const {'status': 'failed'};
+    }
+  }
+
+  static Future<bool> mobileDownloadAndInstallUpdate({
+    required String downloadUrl,
+    String? checksumUrl,
+    required String fileName,
+    String? expectedSha256,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>(
+            'mobileDownloadAndInstallUpdate',
+            {
+              'downloadUrl': downloadUrl,
+              if (checksumUrl != null && checksumUrl.isNotEmpty)
+                'checksumUrl': checksumUrl,
+              'fileName': fileName,
+              if (expectedSha256 != null && expectedSha256.isNotEmpty)
+                'expectedSha256': expectedSha256,
+            },
+          ) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<bool> mobileCancelUpdateDownload() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileCancelUpdateDownload') ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<bool> mobileInstallPendingUpdate() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileInstallPendingUpdate') ==
           true;
     } on MissingPluginException {
       return false;

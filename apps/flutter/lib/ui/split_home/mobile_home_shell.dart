@@ -11,6 +11,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../session/floating_ball.dart';
+import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
 import 'favorites_page.dart';
 import 'home_devices_provider.dart';
@@ -62,6 +63,9 @@ class MobileHomeShell extends ConsumerStatefulWidget {
 
 class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   int _tabIndex = 0;
+  late final PageController _pageController = PageController(
+    initialPage: _tabIndex,
+  );
   final List<_MobileSubView> _subViewStack = [];
   int _settingsInitialTab = 0;
   bool _onlineExpanded = true;
@@ -92,6 +96,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   @override
   void dispose() {
     _exitResetTimer?.cancel();
+    _pageController.dispose();
     _partnerCtrl.dispose();
     super.dispose();
   }
@@ -130,12 +135,32 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
   }
 
   void _selectTab(int index) {
+    final hadSubView = _subViewStack.isNotEmpty;
     setState(() {
       _subViewForward = false;
       _disarmExit();
       _tabIndex = index;
       _subViewStack.clear();
     });
+    if (_pageController.hasClients) {
+      if (hadSubView) {
+        _pageController.jumpToPage(index);
+      } else {
+        unawaited(
+          _pageController.animateToPage(
+            index,
+            duration: kMobileSecondaryForwardDuration,
+            curve: kMobileSecondaryForwardCurve,
+          ),
+        );
+      }
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _pageController.hasClients) {
+          _pageController.jumpToPage(index);
+        }
+      });
+    }
   }
 
   String _formatId(String id) {
@@ -205,11 +230,25 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         onBack: _popSubView,
         child: SettingsPage(initialTab: _settingsInitialTab),
       ),
-      _ => switch (_tabIndex) {
-        0 => _buildMyDevicesTab(tokens, isDark, devices, ctrl),
-        1 => _buildRemoteAssistTab(tokens, isDark, state, devices, ctrl),
-        _ => _buildMineTab(tokens, isDark, state, ctrl),
-      },
+      _ => PageView(
+        controller: _pageController,
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        onPageChanged: (index) {
+          if (_tabIndex != index) {
+            setState(() {
+              _disarmExit();
+              _tabIndex = index;
+            });
+          }
+        },
+        children: [
+          _buildMyDevicesTab(tokens, isDark, devices, ctrl),
+          _buildRemoteAssistTab(tokens, isDark, state, devices, ctrl),
+          _buildMineTab(tokens, isDark, state, ctrl),
+        ],
+      ),
     };
 
     final canPopRoot = _subViewStack.isEmpty && _tabIndex == 0 && _exitArmed;
@@ -246,27 +285,63 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
             children: [
               Expanded(
                 child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 240),
-                  reverseDuration: const Duration(milliseconds: 200),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, animation) {
-                    final incoming =
-                        child.key ==
-                        ValueKey((_tabIndex, _subView, selectedDevice?.id));
-                    final beginOffset = incoming
-                        ? Offset(_subViewForward ? 0.14 : -0.10, 0)
-                        : Offset(_subViewForward ? -0.10 : 0.14, 0);
-                    return SlideTransition(
-                      position: Tween<Offset>(
-                        begin: beginOffset,
-                        end: Offset.zero,
-                      ).animate(animation),
-                      child: FadeTransition(opacity: animation, child: child),
+                  duration: kMobileSecondaryForwardDuration,
+                  reverseDuration: kMobileSecondaryReverseDuration,
+                  switchInCurve: kMobileSecondaryForwardCurve,
+                  switchOutCurve: kMobileSecondaryReverseCurve,
+                  layoutBuilder: (currentChild, previousChildren) {
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (_subViewForward) ...previousChildren,
+                        if (currentChild != null) currentChild,
+                        if (!_subViewForward) ...previousChildren,
+                      ],
                     );
                   },
+                  transitionBuilder: (child, animation) {
+                    final activeKey = _subView == null
+                        ? const ValueKey<String>('root_tabs')
+                        : ValueKey((_subView, selectedDevice?.id));
+                    final isIncoming = child.key == activeKey;
+                    if (_subViewForward) {
+                      // Pushing a secondary page: incoming slides in full-width from right,
+                      // outgoing parallaxes left & scales down (matching MobileSecondaryPageRoute).
+                      if (isIncoming) {
+                        return buildMobileSecondaryTransition(
+                          animation: animation,
+                          secondaryAnimation: kAlwaysDismissedAnimation,
+                          child: child,
+                        );
+                      }
+                      final outgoingAnim = ReverseAnimation(animation);
+                      return buildMobileSecondaryTransition(
+                        animation: kAlwaysCompleteAnimation,
+                        secondaryAnimation: outgoingAnim,
+                        child: child,
+                      );
+                    } else {
+                      // Popping back: outgoing secondary page slides out full-width to right,
+                      // incoming previous page un-parallaxes back from left.
+                      if (isIncoming) {
+                        final incomingParallax = ReverseAnimation(animation);
+                        return buildMobileSecondaryTransition(
+                          animation: kAlwaysCompleteAnimation,
+                          secondaryAnimation: incomingParallax,
+                          child: child,
+                        );
+                      }
+                      return buildMobileSecondaryTransition(
+                        animation: animation,
+                        secondaryAnimation: kAlwaysDismissedAnimation,
+                        child: child,
+                      );
+                    }
+                  },
                   child: KeyedSubtree(
-                    key: ValueKey((_tabIndex, _subView, selectedDevice?.id)),
+                    key: _subView == null
+                        ? const ValueKey<String>('root_tabs')
+                        : ValueKey((_subView, selectedDevice?.id)),
                     child: content,
                   ),
                 ),

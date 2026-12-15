@@ -162,6 +162,52 @@ func (e *testEnv) httpJSON(method, path, bearer string, body any) (int, map[stri
 	return res.StatusCode, out
 }
 
+func TestDirectOnlyICEIsScopedToJoinAndOffer(t *testing.T) {
+	env := newTestEnv(t)
+	host, viewer := env.dialWS(), env.dialWS()
+	pub, priv := genEd25519(t)
+	hostID, password, _ := deviceKeyLogin(t, host, "", pub, priv)
+	pub, priv = genEd25519(t)
+	viewerID, _, _ := deviceKeyLogin(t, viewer, "C-555666777", pub, priv)
+
+	checkICE := func(message map[string]any, kind string, direct bool) {
+		t.Helper()
+		if message["type"] != kind || (message["direct_only"] == true) != direct || message["turn"] != nil {
+			t.Fatalf("wrong %s routing policy for direct_only=%t", kind, direct)
+		}
+		ice := message["ice"].(map[string]any)
+		var stun, turn bool
+		for _, raw := range ice["servers"].([]any) {
+			entry := raw.(map[string]any)
+			if direct && (entry["credential"] != nil || entry["username"] != nil) {
+				t.Fatalf("%s issued credentials for a direct-only connection", kind)
+			}
+			for _, url := range entry["urls"].([]any) {
+				stun = stun || strings.HasPrefix(url.(string), "stun:")
+				turn = turn || strings.HasPrefix(url.(string), "turn:")
+			}
+		}
+		if !stun || turn == direct {
+			t.Fatalf("unexpected %s ICE servers for direct_only=%t", kind, direct)
+		}
+	}
+	for _, direct := range []bool{true, false} {
+		sendJSON(t, viewer, map[string]any{
+			"type": "join_transmission", "transmission_id": hostID + "@" + password, "direct_only": direct,
+		})
+		if readJSON(t, viewer)["type"] != "session_ticket" || readJSON(t, host)["type"] != "session_ticket" {
+			t.Fatal("missing session ticket")
+		}
+		checkICE(readJSON(t, host), "user_join_transmission", direct)
+		// A legacy host does not echo direct_only. Rejoining in smart mode
+		// must also restore credentials on the same two signaling sockets.
+		sendJSON(t, host, map[string]any{
+			"type": "offer", "transmission_id": hostID, "remote_user_id": viewerID, "sdp": "v=0\r\n",
+		})
+		checkICE(readJSON(t, viewer), "offer", direct)
+	}
+}
+
 func TestSignalingFullFlowAndPresenceV2(t *testing.T) {
 	env := newTestEnv(t)
 

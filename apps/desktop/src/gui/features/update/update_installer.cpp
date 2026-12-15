@@ -139,11 +139,11 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
                                         UpdateAssetKind kind,
                                         std::string_view target_tag) {
   if (!CanAutoInstall(kind)) {
-    return {.launched = false, .error = "当前安装方式不支持自动更新"};
+    return {false, "当前安装方式不支持自动更新"};
   }
   std::error_code ec;
   if (!std::filesystem::is_regular_file(asset_path, ec)) {
-    return {.launched = false, .error = "更新文件不存在"};
+    return {false, "更新文件不存在"};
   }
   std::string target_version(target_tag);
   if (!target_version.empty() &&
@@ -151,7 +151,7 @@ InstallLaunchResult LaunchStagedInstall(const std::filesystem::path& asset_path,
     target_version.erase(0, 1);
   }
   if (target_version.empty()) {
-    return {.launched = false, .error = "更新目标版本无效"};
+    return {false, "更新目标版本无效"};
   }
 
 #if defined(__APPLE__)
@@ -185,35 +185,61 @@ case "$APP_EXEC" in
 esac
 validate_bundle() {
   bundle_info="$1/Contents/Info.plist"
-  bundle_release=$(/usr/libexec/PlistBuddy -c 'Print :FarlinkReleaseVersion' "$bundle_info") || return 1
+  # Flutter uses an independent integer build number. Accept either version field.
+  bundle_release=$(/usr/libexec/PlistBuddy -c 'Print :FarlinkReleaseVersion' "$bundle_info" 2>/dev/null || :)
   case "$bundle_release" in v*|V*) bundle_release="${bundle_release#?}" ;; esac
-  [ "$bundle_release" = "$EXPECTED_RELEASE" ] || return 1
-  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
-  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
+  [ "$bundle_release" = "$EXPECTED_RELEASE" ] ||
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle_info")" = "$EXPECTED_ID" ] || return 1
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle_info")" = "$APP_EXEC" ] || return 1
   [ -f "$1/Contents/MacOS/$APP_EXEC" ] && [ -x "$1/Contents/MacOS/$APP_EXEC" ]
 }
-MOUNT_DIR="$STAGING/mount"
+# Keep Developer ID updates on the same Apple team, including certificate
+# renewals. Ad-hoc builds have no team and use the verified release digest.
+SIGNATURE=$(/usr/bin/codesign -dv --verbose=4 "$TARGET" 2>&1 || :)
+TEAM=''
+case "$SIGNATURE" in
+  *'Authority=Developer ID Application:'*)
+    TEAM=$(printf '%s\n' "$SIGNATURE" | /usr/bin/sed -n 's/^TeamIdentifier=//p')
+    case "$TEAM" in ''|*[!A-Z0-9]*) fail 'Missing installed Developer ID team' ;; esac ;;
+esac
+swap_bundles() {
+  # Darwin RENAME_SWAP atomically exchanges two directories on one volume.
+  # Pass both names as arguments, including quotes and non-ASCII characters.
+  /usr/bin/osascript -l JavaScript - "$TARGET" "$NEW_APP" <<'JXA'
+ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']]);
+function run(paths) {
+  if ($.renamex_np(paths[0], paths[1], 2) !== 0) throw Error('Cannot exchange application bundles');
+}
+JXA
+}
+MOUNT_DIR=$(/usr/bin/mktemp -d "$STAGING/mount.XXXXXX")
 MOUNTED=0
-NEW_APP=''
+WORK=''
+SWAPPED=0
 cleanup() {
   if [ "$MOUNTED" -eq 1 ]; then
     /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
   fi
-  if [ -n "$NEW_APP" ]; then /bin/rm -rf "$NEW_APP"; fi
+  /bin/rmdir "$MOUNT_DIR" 2>/dev/null || true
+  if [ "$SWAPPED" -eq 1 ] && ! swap_bundles; then
+    printf 'Rollback failed. Original bundle retained at %s\n' "$NEW_APP" >&2
+    return
+  fi
+  if [ -n "$WORK" ]; then /bin/rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
-/bin/mkdir -p "$MOUNT_DIR"
-/usr/bin/hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet
+/usr/bin/hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT_DIR" -quiet || fail 'Failed to mount update image'
 MOUNTED=1
-SRC_APP=''
 SRC_APP=$(/usr/bin/find "$MOUNT_DIR" -maxdepth 1 -type d -name '*.app' -print -quit)
 [ -n "$SRC_APP" ] || fail 'No application bundle in update package'
 validate_bundle "$SRC_APP" || fail 'Staged bundle version does not match target release'
-NEW_APP=$(/usr/bin/mktemp -d "${TARGET}.update.XXXXXX")
-BAK_APP="${NEW_APP}.bak"
+WORK=$(/usr/bin/mktemp -d "${TARGET}.update.XXXXXX")
+NEW_APP="$WORK/${TARGET##*/}"
 /usr/bin/ditto "$SRC_APP" "$NEW_APP"
+if [ -n "$TEAM" ]; then
+  /usr/bin/codesign --verify --strict --deep -R="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM\"" "$NEW_APP" || fail 'Developer ID signature mismatch'
+fi
 /usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
 validate_bundle "$NEW_APP" || fail 'Copied bundle version does not match target release'
 /usr/bin/cmp -s "$SRC_APP/Contents/MacOS/$APP_EXEC" "$NEW_APP/Contents/MacOS/$APP_EXEC" || fail 'Staged executable copy is incomplete'
@@ -224,36 +250,31 @@ while kill -0 "$PID" 2>/dev/null; do
   /bin/sleep 0.1
   i=$((i + 1))
 done
-/bin/mv "$TARGET" "$BAK_APP"
-if ! /bin/mv "$NEW_APP" "$TARGET"; then
-  /bin/mv "$BAK_APP" "$TARGET" 2>/dev/null || true
-  fail 'Failed to replace installed bundle'
-fi
-if ! validate_bundle "$TARGET" ||
-   [ "$(/usr/bin/stat -f '%d:%i' "$TARGET")" != "$NEW_ID" ] ||
-   ! /usr/bin/cmp -s "$SRC_APP/Contents/MacOS/$APP_EXEC" "$TARGET/Contents/MacOS/$APP_EXEC"; then
-  /bin/mv "$TARGET" "$NEW_APP" && /bin/mv "$BAK_APP" "$TARGET" || true
-  fail 'Installed bundle verification failed; application was not relaunched'
-fi
-/bin/rm -rf "$BAK_APP"
+swap_bundles || fail 'Failed to replace installed bundle'
+SWAPPED=1
+validate_bundle "$TARGET" && [ "$(/usr/bin/stat -f '%d:%i' "$TARGET")" = "$NEW_ID" ] ||
+  fail 'Installed bundle verification failed'
+/usr/bin/hdiutil detach "$MOUNT_DIR" -quiet
+MOUNTED=0
+/usr/bin/open -n "$TARGET" || fail 'Could not launch installed application'
+SWAPPED=0
 cleanup
 trap - EXIT
-/usr/bin/open -g -n "$TARGET"
 /bin/rm -rf "$STAGING"
 )SH";
 
   try {
     private_file::Write(script_path, script.str());
   } catch (...) {
-    return {.launched = false, .error = "无法写入更新脚本"};
+    return {false, "无法写入更新脚本"};
   }
   if (::chmod(script_path.c_str(), 0700) != 0) {
-    return {.launched = false, .error = "无法设置更新脚本权限"};
+    return {false, "无法设置更新脚本权限"};
   }
 
   const pid_t child = ::fork();
   if (child < 0) {
-    return {.launched = false, .error = "无法启动更新进程"};
+    return {false, "无法启动更新进程"};
   }
   if (child == 0) {
     ::setsid();
@@ -264,11 +285,10 @@ trap - EXIT
       ::dup2(devnull, STDERR_FILENO);
       if (devnull > STDERR_FILENO) ::close(devnull);
     }
-    const std::string sp = script_path.string();
-    ::execl("/bin/sh", "/bin/sh", sp.c_str(), static_cast<char*>(nullptr));
+    ::execl("/bin/sh", "/bin/sh", script_path.c_str(), static_cast<char*>(nullptr));
     ::_exit(127);
   }
-  return {.launched = true};
+  return {true, {}};
 
 #elif defined(_WIN32)
   const auto exe = CurrentExecutablePath();
@@ -284,8 +304,8 @@ trap - EXIT
      << "$ErrorActionPreference = 'Stop'\n"
      << "$logPath = " << PowerShellSingleQuote(PathToUtf8(log_path)) << "\n"
      << "$staging = " << PowerShellSingleQuote(PathToUtf8(staging)) << "\n"
-     << "$exe = " << PowerShellSingleQuote(PathToUtf8(exe)) << "\n"
      << "$dest = " << PowerShellSingleQuote(PathToUtf8(install_dir)) << "\n"
+     << "$exe = Join-Path $dest 'farlink_app.exe'\n"
      << "$targetTag = " << PowerShellSingleQuote(target_version) << "\n"
      << "$pidToWait = " << pid << "\n"
      << R"PS(function ConvertTo-ReleaseVersion([string]$value) {
@@ -297,36 +317,31 @@ trap - EXIT
     Suffix = $match.Groups['suffix'].Value
   }
 }
-function Assert-TargetVersion([string]$path) {
-  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected executable is missing: $path" }
+function Assert-TargetVersion([string]$path, [bool]$installer = $false) {
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected binary is missing: $path" }
   $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
   $actual = ConvertTo-ReleaseVersion $info.ProductVersion
-  if ($actual.Numeric -ne $targetVersion.Numeric -or $actual.Suffix -cne $targetVersion.Suffix) {
-    throw "Product version '$($info.ProductVersion)' does not match target '$targetTag': $path"
+  # Flutter stamps the numeric base, optionally followed by its build number.
+  # Inno can instead expose the full release tag or a numeric revision.
+  if ($actual.Numeric -eq $targetVersion.Numeric -and
+      ($actual.Suffix -ceq $targetVersion.Suffix -or !$actual.Suffix -or
+       (!$installer -and $actual.Suffix -match '^\+[0-9]+$'))) { return }
+  if ($installer -and !$actual.Suffix -and $targetVersion.Suffix -match '(?:^|[.-])([0-9]+)$') {
+    $expected = [version]::new($targetVersion.Numeric.Major, $targetVersion.Numeric.Minor,
+                               $targetVersion.Numeric.Build, [int]$Matches[1])
+    if ($actual.Numeric -eq $expected) { return }
   }
-}
-function Assert-InstallerVersion([string]$path) {
-  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected installer is missing: $path" }
-  $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
-  $expectedRevision = $targetVersion.Numeric.Revision
-  if ($targetVersion.Suffix -match '(?:^|[.-])([0-9]+)$') {
-    $expectedRevision = [int]$Matches[1]
-  }
-  $expected = [version]::new($targetVersion.Numeric.Major, $targetVersion.Numeric.Minor,
-                              $targetVersion.Numeric.Build, $expectedRevision)
-  $actual = ConvertTo-ReleaseVersion $info.ProductVersion
-  if ($actual.Numeric -ne $expected) {
-    throw "Installer numeric version '$($info.ProductVersion)' does not match target '$targetTag': $path"
-  }
+  throw "Product version '$($info.ProductVersion)' does not match target '$targetTag': $path"
 }
 try {
   $targetVersion = ConvertTo-ReleaseVersion $targetTag
   $expectedExeHash = $null
+  $expectedAppHash = $null
 )PS";
 
   if (kind == UpdateAssetKind::windows_setup_exe) {
     ps << "  $setup = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
-       << "  Assert-InstallerVersion $setup\n";
+       << "  Assert-TargetVersion $setup $true\n";
   } else {
     const auto extract_dir = staging / "extracted";
     ps << "  $zip = " << PowerShellSingleQuote(PathToUtf8(asset_path)) << "\n"
@@ -336,13 +351,13 @@ try {
   $source = $extract
   $children = @(Get-ChildItem -LiteralPath $extract -Force)
   if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }
-  $sourceExe = Join-Path $source 'farlink.exe'
+  $sourceExe = Join-Path $source 'farlink_app.exe'
   Assert-TargetVersion $sourceExe
   $expectedExeHash = (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash
+  $expectedAppHash = (Get-FileHash -LiteralPath (Join-Path $source 'data\app.so') -Algorithm SHA256).Hash
 )PS";
   }
-  ps << R"PS(  $oldExeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-  $parent = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+  ps << R"PS(  $parent = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
   if ($null -ne $parent -and -not $parent.WaitForExit(30000)) {
     throw 'Timed out waiting for Farlink to exit; application was not relaunched'
   }
@@ -351,7 +366,7 @@ try {
     ps << R"PS(  $machineDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Farlink'
   $scope = if ($dest -eq $machineDir) { '/ALLUSERS' } else { '/CURRENTUSER' }
   $arguments = @($scope, '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
-                  '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', ('/DIR="' + $dest + '"'))
+                  '/CLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS', ('/DIR="' + $dest + '"'))
   $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -WindowStyle Hidden
   $null = $proc.Handle
   if (-not $proc.WaitForExit(300000)) { throw 'Timed out waiting for setup; application was not relaunched' }
@@ -360,7 +375,7 @@ try {
 )PS";
   } else {
     ps << R"PS(  Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
-    if ($_.Name -ieq 'config.ini' -or $_.Name -ieq 'data' -or $_.Name -ieq 'logs') { return }
+    if ($_.Name -in @('config.ini', 'logs', 'flutter_ui_prefs.json') -or $_.Name -like '*.db') { return }
     $item = $_.FullName
     for ($attempt = 1; $attempt -le 10; $attempt++) {
       try {
@@ -375,12 +390,14 @@ try {
 )PS";
   }
   ps << R"PS(  Assert-TargetVersion $exe
-  $installedExeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-  if ($installedExeHash -eq $oldExeHash) { throw 'Installed executable was not replaced; application was not relaunched' }
-  if ($null -ne $expectedExeHash -and $installedExeHash -ne $expectedExeHash) {
-    throw 'Installed executable does not match staged executable; application was not relaunched'
+  if ($null -ne $expectedExeHash) {
+    $installedExeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    $installedAppHash = (Get-FileHash -LiteralPath (Join-Path $dest 'data\app.so') -Algorithm SHA256).Hash
+    if ($installedExeHash -ne $expectedExeHash -or $installedAppHash -ne $expectedAppHash) {
+      throw 'Installed Flutter binaries do not match the staged update'
+    }
   }
-  Start-Process -FilePath $exe -WorkingDirectory $dest -WindowStyle Hidden
+  Start-Process -FilePath $exe -WorkingDirectory $dest
   Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
 } catch {
   $_ | Out-String | Set-Content -LiteralPath $logPath -Encoding UTF8
@@ -390,7 +407,7 @@ try {
   try {
     private_file::Write(script_path, ps.str());
   } catch (...) {
-    return {.launched = false, .error = "无法写入更新脚本"};
+    return {false, "无法写入更新脚本"};
   }
 
   std::wstring powershell = L"powershell.exe";
@@ -409,7 +426,7 @@ try {
                      L"-ExecutionPolicy Bypass -File \"" +
                      script_path.wstring() + L"\"";
   STARTUPINFOW si{};
-  si.cb = sizeof(si);
+  si.cb = static_cast<DWORD>(sizeof(si));
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
   PROCESS_INFORMATION pi{};
@@ -417,14 +434,14 @@ try {
   // powershell.exe exits immediately without running -File when both are set.
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-    return {.launched = false, .error = "无法启动更新进程"};
+    return {false, "无法启动更新进程"};
   }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
-  return {.launched = true};
+  return {true, {}};
 #else
   (void)asset_path;
-  return {.launched = false, .error = "当前平台不支持自动更新"};
+  return {false, "当前平台不支持自动更新"};
 #endif
 }
 

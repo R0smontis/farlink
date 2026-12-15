@@ -95,21 +95,16 @@ Future<void> _mount(WidgetTester tester, _Fixture fixture, double width) async {
 
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
-  const send = '发送 Alt+Tab 到被控端';
   const swap = '交换 Ctrl 与 Command';
   for (final width in [1000.0, 480.0]) {
-    testWidgets('keyboard fallback sends only Alt+Tab and honors watch mode at $width', variant: mac, (tester) async {
+    testWidgets('system shortcuts are captured natively, not sent from a menu row, at $width', variant: mac, (tester) async {
       final fixture = _Fixture(supported: true, watchOnly: width < 500);
       await _mount(tester, fixture, width);
-      expect(find.textContaining('本机占用时请点此发送'), findsOneWidget);
+      expect(find.textContaining('发送 Alt+Tab'), findsNothing);
       expect(tester.widget<GestureDetector>(_row('系统快捷键')).onTap, isNull);
       if (width < 500) {
-        expect(tester.widget<GestureDetector>(_row(send)).onTap, isNull);
         expect(tester.widget<GestureDetector>(_row(swap)).onTap, isNull);
       } else {
-        await tester.ensureVisible(find.text(send));
-        await tester.tap(find.text(send));
-        expect(fixture.keys, [(0xa4, true), (9, true), (9, false), (0xa4, false)]);
         expect(_check(swap), findsNothing);
         await tester.ensureVisible(find.text(swap));
         await tester.tap(find.text(swap));

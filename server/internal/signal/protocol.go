@@ -630,6 +630,24 @@ func (h *Hub) handlePresenceUnsubscribe(c *Client, msg map[string]any) {
 	h.removeSubscriptions(c, devices)
 }
 
+// Keep STUN discovery (including the Coturn host as the default STUN server)
+// available to direct-only peers without issuing either form of relay credentials.
+func (h *Hub) attachSessionICE(msg map[string]any, id string, version int, directOnly bool, now time.Time) {
+	cfg := h.cfg
+	delete(msg, "turn")
+	delete(msg, "ice")
+	if directOnly {
+		msg["direct_only"] = true
+		cfg.TurnSecret = ""
+	}
+	ice, legacy := auth.BuildIceConfig(cfg, id, now)
+	if version == 1 {
+		msg["ice"] = ice
+	} else if legacy != nil {
+		msg["turn"] = legacy
+	}
+}
+
 func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	now := time.Now()
 	guestID, guestPubKey, _, _, _, guestResumeVer, _ := c.identity()
@@ -709,6 +727,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 		return
 	}
 	sKey := sessionKey(hostID, guestID)
+	directOnly := asBool(msg["direct_only"])
 
 	h.mu.Lock()
 	h.routeGen[sKey] = routeGen
@@ -718,6 +737,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 		GuestID:         guestID,
 		Token:           ticketToken,
 		RouteGeneration: routeGen,
+		DirectOnly:      directOnly,
 		Alive:           false,
 		UpdatedAt:       now,
 	}
@@ -739,7 +759,6 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 		_ = c.sendJSON(ticket)
 	}
 
-	hostIce, hostLegacyTurn := auth.BuildIceConfig(h.cfg, hostID, now)
 	if passwordless {
 		_ = hostClient.sendJSON(map[string]any{
 			"type":            "trust_auth_required",
@@ -757,11 +776,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	if passwordless {
 		joinNotice["trust_auth_required"] = true
 	}
-	if hostIceVer == 1 {
-		joinNotice["ice"] = hostIce
-	} else if hostLegacyTurn != nil {
-		joinNotice["turn"] = hostLegacyTurn
-	}
+	h.attachSessionICE(joinNotice, hostID, hostIceVer, directOnly, now)
 	_ = hostClient.sendJSON(joinNotice)
 }
 
@@ -775,10 +790,13 @@ func (h *Hub) handleRelay(c *Client, typeName string, msg map[string]any) {
 
 	h.mu.RLock()
 	target, ok := h.clientsByID[targetID]
-	routeGen := h.routeGen[sessionKey(transmissionID, targetID)]
-	if routeGen == "" {
-		routeGen = h.routeGen[sessionKey(senderID, targetID)]
+	key := sessionKey(transmissionID, targetID)
+	if h.routeGen[key] == "" {
+		key = sessionKey(senderID, targetID)
 	}
+	routeGen := h.routeGen[key]
+	session := h.sessions[key]
+	directOnly := session != nil && session.DirectOnly
 	h.mu.RUnlock()
 	if !ok || target == nil {
 		return
@@ -797,12 +815,8 @@ func (h *Hub) handleRelay(c *Client, typeName string, msg map[string]any) {
 		if routeGen != "" {
 			out["route_generation"] = routeGen
 		}
-		targetIce, targetLegacyTurn := auth.BuildIceConfig(h.cfg, targetID, time.Now())
-		if targetIceVer == 1 {
-			out["ice"] = targetIce
-		} else if targetLegacyTurn != nil {
-			out["turn"] = targetLegacyTurn
-		}
+		// Older hosts may omit the flag. A viewer's join still governs this offer.
+		h.attachSessionICE(out, targetID, targetIceVer, directOnly || asBool(msg["direct_only"]), time.Now())
 	}
 	_ = target.sendJSON(out)
 }

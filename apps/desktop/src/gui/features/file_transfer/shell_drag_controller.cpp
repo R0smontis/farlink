@@ -93,6 +93,12 @@ bool ValidAbsoluteFilePath(const std::string& text, fs::path* path) {
   return true;
 }
 
+std::string DestinationLabel(const fs::path& path) {
+  auto name = Utf8(path.has_filename() ? path.filename() : path.parent_path().filename());
+  if (!ValidDestinationName(name)) name.clear();
+  return name;
+}
+
 bool ReadFileId(const char* data, std::size_t size, uint32_t* id) {
   if (!data || !id || size < sizeof(FileChunkHeader)) return false;
   FileChunkHeader header{};
@@ -110,6 +116,56 @@ struct SourceFile {
   uint64_t size = 0;
   bool completed = false;
 };
+
+// The file stream transports basenames only. Expand each selected directory
+// as one bounded batch, retaining the receiver's collision-safe naming. Refuse
+// the whole batch on an unsafe entry or limit rather than moving a subset.
+const char* SnapshotSources(const std::vector<std::string>& paths,
+                            std::vector<SourceFile>& sources) {
+  constexpr int kMaxDepth = 16;
+  constexpr std::size_t kMaxEntries = 512;
+  if (paths.empty()) return "empty";
+  if (paths.size() > kMaxFiles) return "too_many_files";
+  std::set<fs::path> seen;
+  std::size_t visited = 0;
+  sources.reserve(paths.size());
+  const auto collect = [&](const auto& self, const fs::path& path, int depth) -> const char* {
+    if (++visited > kMaxEntries || depth > kMaxDepth) return "folder_too_large";
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (ec) return "source_unavailable";
+    if (fs::is_directory(status)) {
+      fs::directory_iterator it(path, ec), end;
+      while (!ec && it != end) {
+        if (const auto* error = self(self, it->path(), depth + 1)) return error;
+        it.increment(ec);
+      }
+      return ec ? "folder_unreadable" : nullptr;
+    }
+    if (!fs::is_regular_file(status)) return "unsupported_source";
+    if (sources.size() == kMaxFiles) return "too_many_files";
+    if (!seen.insert(path.lexically_normal()).second) return "duplicate_source";
+    SourceFile source;
+    source.name = Utf8(path.filename());
+    if (!ValidFileName(source.name)) return "invalid_file_name";
+    if (!CaptureFingerprint(path, &source.fingerprint) || !std::ifstream(path, std::ios::binary))
+      return "source_unavailable";
+    source.path = path;
+    source.size = source.fingerprint.size;
+    sources.push_back(std::move(source));
+    return nullptr;
+  };
+  for (const auto& text : paths) {
+    fs::path path;
+    if (!ValidAbsoluteFilePath(text, &path)) return "invalid_source";
+    // A trailing separator makes symlink_status follow a directory symlink.
+    if (!path.has_filename()) path = path.parent_path();
+    const auto before = sources.size();
+    if (const auto* error = collect(collect, path, 0)) return error;
+    if (sources.size() == before) return "empty_folder";
+  }
+  return nullptr;
+}
 
 struct Gesture {
   enum class Kind { kViewerExport, kHostExport, kViewerImport, kHostImport };
@@ -149,11 +205,13 @@ struct Gesture {
   std::map<uint32_t, fs::path> published;
   std::atomic<bool> prepare_pending{false};
   std::atomic<bool> reply_ok{false};
+  bool finish_sent = false;
   std::atomic<bool> reply_sent{false};
   std::atomic<bool> ready_sent{false};
   std::atomic<bool> finalize_pending{false};
   std::atomic<bool> finalize_running{false};
   std::atomic<bool> commit_sent{false};
+  std::string remote_destination_name;
   std::atomic<bool> destination_confirmed{false};
   std::atomic<bool> result_pending{false};
   std::atomic<bool> result_sent{false};
@@ -179,8 +237,8 @@ struct Support {
 struct ResolveJob {
   Gesture::Kind kind = Gesture::Kind::kHostExport;
   HostKey key;
-  double normalized_x = 0.0;
-  double normalized_y = 0.0;
+  float normalized_x = 0.0f;
+  float normalized_y = 0.0f;
   int display = 0;
   bool secondary = false;
   bool move = false;
@@ -212,6 +270,18 @@ std::vector<uint32_t> GestureFileIds(const Gesture& gesture) {
 }
 
 }  // namespace
+
+fs::path ResolveDropDirectory(
+    const std::string& shell_directory,
+    const std::function<std::string(UserFolder)>& user_folder) {
+  fs::path destination;
+  if (!ValidAbsoluteDirectory(shell_directory, &destination) && user_folder) {
+    for (const auto folder : {UserFolder::Desktop, UserFolder::Downloads}) {
+      if (ValidAbsoluteDirectory(user_folder(folder), &destination)) break;
+    }
+  }
+  return destination;
+}
 
 struct Controller::Impl {
   explicit Impl(Callbacks callbacks, bool start_worker)
@@ -286,6 +356,7 @@ struct Controller::Impl {
       entry.supported = supported;
     }
     for (const auto& gesture : cancelled) {
+      NotifyInterrupted(gesture, NoticeCode::kTransferDenied);
       CancelSessions(gesture);
       RemoveStaging(gesture);
     }
@@ -364,11 +435,17 @@ struct Controller::Impl {
         return false;
       }
       gesture = found->second;
-      if (gesture->commit_sent) return false;
+      if (gesture->commit_sent || gesture->finished) return false;
     }
     if (local_directory.empty()) {
       CancelViewerExport(gesture, "cancelled");
       return true;
+    }
+    if (!callbacks.authorized(handler, remote) || !SupportedBy(handler, remote) ||
+        (callbacks.watch_only && callbacks.watch_only(remote))) {
+      Notify(gesture, "", "denied", NoticeCode::kTransferDenied, false);
+      CancelViewerExport(gesture, "denied");
+      return false;
     }
     fs::path destination;
     if (!ValidAbsoluteDirectory(local_directory, &destination)) {
@@ -410,6 +487,11 @@ struct Controller::Impl {
       EraseGesture(gesture, true, true);
       return false;
     }
+    {
+      std::lock_guard lock(mutex);
+      gesture->finish_sent = true;
+      if (gesture->reply_ok) gesture->prepare_pending = true;
+    }
     Wake();
     return true;
   }
@@ -432,15 +514,12 @@ struct Controller::Impl {
   bool DropLocalFiles(const std::string& remote,
                       const std::vector<std::string>& paths, int display,
                       float x, float y, bool move) {
-    if (stopping_.load() || paths.empty() || paths.size() > kMaxFiles ||
-        !callbacks.events || !callbacks.authorized) {
-      return false;
-    }
+    if (stopping_.load() || !callbacks.events || !callbacks.authorized) return false;
     auto handler = callbacks.events(remote);
     if (!handler || !SupportedBy(handler, remote) ||
         !callbacks.authorized(handler, remote) ||
         (callbacks.watch_only && callbacks.watch_only(remote))) {
-      StandaloneNotice(remote, NoticeCode::kNoHostTarget, "unsupported");
+      StandaloneNotice(remote, NoticeCode::kTransferDenied, "denied");
       return false;
     }
     if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0f || y < 0.0f ||
@@ -450,33 +529,12 @@ struct Controller::Impl {
     }
 
     std::vector<SourceFile> sources;
-    std::vector<FileEntry> files;
-    std::set<std::string> seen;
-    sources.reserve(paths.size());
-    files.reserve(paths.size());
-    for (const auto& text : paths) {
-      fs::path path;
-      if (!ValidAbsoluteFilePath(text, &path)) return false;
-      std::error_code error;
-      const auto status = fs::symlink_status(path, error);
-      if (error || !fs::is_regular_file(status)) return false;
-      FileFingerprint fingerprint;
-      if (!CaptureFingerprint(path, &fingerprint)) return false;
-      std::ifstream input(path, std::ios::binary);
-      if (!input) return false;
-      const auto normalized = Utf8(path.lexically_normal());
-      if (!seen.insert(normalized).second) return false;
-      const auto name = Utf8(path.filename());
-      if (!ValidFileName(name)) return false;
-      SourceFile source;
-      source.path = path;
-      source.fingerprint = fingerprint;
-      source.name = name;
-      source.size = fingerprint.size;
-      sources.push_back(std::move(source));
-      files.push_back({0, name, fingerprint.size});
+    if (const auto* error = SnapshotSources(paths, sources)) {
+      StandaloneNotice(remote, NoticeCodeFor(error), error);
+      return false;
     }
-    if (sources.empty()) return false;
+    std::vector<FileEntry> files;
+    files.reserve(sources.size());
 
     auto gesture = std::make_shared<Gesture>();
     gesture->kind = Gesture::Kind::kViewerImport;
@@ -489,9 +547,11 @@ struct Controller::Impl {
     uint32_t id = 0;
     bool aborted = false;
     {
-      std::lock_guard lock(mutex);
+      std::unique_lock lock(mutex);
       if (viewer_exports.size() + viewer_imports.size() + host_exports.size() +
               host_imports.size() >= kMaxGestures) {
+        lock.unlock();
+        StandaloneNotice(remote, NoticeCode::kBusy, "busy");
         return false;
       }
       id = AllocateGestureIdLocked();
@@ -502,8 +562,9 @@ struct Controller::Impl {
           aborted = true;
           break;
         }
-        gesture->sources[index].id = file_id;
-        files[index].id = file_id;
+        auto& source = gesture->sources[index];
+        source.id = file_id;
+        files.push_back({file_id, source.name, source.size});
       }
       if (!aborted) {
         for (const auto& source : gesture->sources)
@@ -513,6 +574,7 @@ struct Controller::Impl {
       }
     }
     if (aborted) {
+      Notify(gesture, "", "busy", NoticeCode::kBusy, false);
       EraseGesture(gesture, false, false);
       return false;
     }
@@ -525,6 +587,7 @@ struct Controller::Impl {
     message.move = move;
     message.files = gesture->files;
     if (!SendControl(handler, remote, message)) {
+      Notify(gesture, "", "send_failed", NoticeCode::kTransferFailed, false);
       EraseGesture(gesture, true, false);
       return false;
     }
@@ -632,10 +695,11 @@ struct Controller::Impl {
     {
       std::lock_guard lock(mutex);
       EraseMatchingLocked(handler, remote, &cancelled);
-      std::erase_if(resolve_jobs, [&](const ResolveJob& job) {
-        return job.key.handler == handler &&
-               (remote.empty() || job.key.remote == remote);
-      });
+      resolve_jobs.erase(std::remove_if(resolve_jobs.begin(), resolve_jobs.end(),
+          [&](const ResolveJob& job) {
+            return job.key.handler == handler &&
+                   (remote.empty() || job.key.remote == remote);
+          }), resolve_jobs.end());
       for (auto it = support.begin(); it != support.end();) {
         if (it->second.handler == handler &&
             (remote.empty() || it->first == remote)) {
@@ -646,6 +710,7 @@ struct Controller::Impl {
       }
     }
     for (const auto& gesture : cancelled) {
+      NotifyInterrupted(gesture, NoticeCode::kTransferFailed);
       CancelSessions(gesture);
       RemoveStaging(gesture);
     }
@@ -762,6 +827,7 @@ struct Controller::Impl {
     if (has_job) Resolve(job);
     for (const auto& gesture : gestures) {
       if (!callbacks.authorized || !callbacks.authorized(gesture->handler, gesture->remote)) {
+        if (Active(gesture)) NotifyInterrupted(gesture, NoticeCode::kTransferDenied);
         EraseGesture(gesture, true, true);
         continue;
       }
@@ -794,11 +860,10 @@ struct Controller::Impl {
 
   void OnBegin(PeerEventHandler* handler, const std::string& remote,
                const Message& message) {
-    if ((callbacks.is_viewer_session && callbacks.is_viewer_session(remote)) ||
-        !callbacks.authorized || !callbacks.host_shell_allowed ||
-        !callbacks.authorized(handler, remote) ||
-        !callbacks.host_shell_allowed() ||
+    if (callbacks.is_viewer_session && callbacks.is_viewer_session(remote)) return;
+    if (!callbacks.host_shell_allowed || !callbacks.host_shell_allowed() ||
         !SupportedBy(handler, remote)) {
+      ReplyUnsupported(handler, remote, message.id, "denied");
       return;
     }
     HostKey key{handler, remote, message.id};
@@ -823,8 +888,8 @@ struct Controller::Impl {
         ResolveJob job;
         job.kind = Gesture::Kind::kHostExport;
         job.key = key;
-        job.normalized_x = message.x;
-        job.normalized_y = message.y;
+        job.normalized_x = static_cast<float>(message.x);
+        job.normalized_y = static_cast<float>(message.y);
         job.display = message.display;
         job.secondary = message.secondary;
         resolve_jobs.push_back(std::move(job));
@@ -948,16 +1013,18 @@ struct Controller::Impl {
       }
     }
     if (host_gesture) CancelHostExport(host_gesture, "cancelled");
-    if (viewer_gesture) EraseGesture(viewer_gesture, true, true);
+    if (viewer_gesture) {
+      NotifyInterrupted(viewer_gesture, NoticeCode::kTransferFailed);
+      EraseGesture(viewer_gesture, true, true);
+    }
   }
 
   void OnDropBegin(PeerEventHandler* handler, const std::string& remote,
                    const Message& message) {
-    if ((callbacks.is_viewer_session && callbacks.is_viewer_session(remote)) ||
-        !callbacks.authorized || !callbacks.host_shell_allowed ||
-        !callbacks.authorized(handler, remote) ||
-        !callbacks.host_shell_allowed() ||
+    if (callbacks.is_viewer_session && callbacks.is_viewer_session(remote)) return;
+    if (!callbacks.host_shell_allowed || !callbacks.host_shell_allowed() ||
         !SupportedBy(handler, remote)) {
+      ReplyDropUnsupported(handler, remote, message.id, "denied");
       return;
     }
     HostKey key{handler, remote, message.id};
@@ -995,8 +1062,8 @@ struct Controller::Impl {
         ResolveJob job;
         job.kind = Gesture::Kind::kHostImport;
         job.key = key;
-        job.normalized_x = message.x;
-        job.normalized_y = message.y;
+        job.normalized_x = static_cast<float>(message.x);
+        job.normalized_y = static_cast<float>(message.y);
         job.display = message.display;
         job.move = message.move;
         job.files = message.files;
@@ -1056,6 +1123,8 @@ struct Controller::Impl {
         return;
       }
       gesture = found->second;
+      if (gesture->destination_confirmed || !gesture->reply_ok) return;
+      if (message.ok) gesture->remote_destination_name = message.destination_name;
       gesture->destination_confirmed = message.ok;
       if (!message.ok) {
         gesture->failed = true;
@@ -1092,8 +1161,11 @@ struct Controller::Impl {
         viewer_gesture = viewer->second;
       }
     }
-    if (host_gesture) EraseGesture(host_gesture, true, false);
-    if (viewer_gesture) EraseGesture(viewer_gesture, true, false);
+    if (host_gesture) EraseGesture(host_gesture, true, true);
+    if (viewer_gesture) {
+      NotifyInterrupted(viewer_gesture, NoticeCode::kTransferFailed);
+      EraseGesture(viewer_gesture, true, false);
+    }
   }
 
   // ---- resolve worker -----------------------------------------------------
@@ -1137,39 +1209,9 @@ struct Controller::Impl {
       EraseGesture(gesture, true, false);
       return;
     }
-    auto paths = callbacks.files_at(point);
-    if (paths.size() > kMaxFiles) {
-      ReplyUnsupported(gesture->handler, gesture->remote, gesture->id,
-                       "too_many_files");
-      EraseGesture(gesture, true, false);
-      return;
-    }
     std::vector<SourceFile> sources;
-    std::set<std::string> seen;
-    for (const auto& text : paths) {
-      fs::path path;
-      if (!ValidAbsoluteFilePath(text, &path)) continue;
-      std::error_code error;
-      const auto status = fs::symlink_status(path, error);
-      if (error || !fs::is_regular_file(status)) continue;
-      FileFingerprint fingerprint;
-      if (!CaptureFingerprint(path, &fingerprint)) continue;
-      if (!seen.insert(Utf8(path.lexically_normal())).second) continue;
-      const auto name = Utf8(path.filename());
-      if (!ValidFileName(name)) continue;
-      SourceFile source;
-      source.path = path;
-      source.fingerprint = fingerprint;
-      source.name = name;
-      source.size = fingerprint.size;
-      sources.push_back(std::move(source));
-      if (sources.size() == kMaxFiles) break;
-    }
-    if (sources.empty()) {
-      // No file under the pointer: report an empty snapshot. The viewer keeps
-      // this gesture silent until an explicit outside drop is finished.
-      ReplyUnsupported(gesture->handler, gesture->remote, gesture->id,
-                       "empty");
+    if (const auto* error = SnapshotSources(callbacks.files_at(point), sources)) {
+      ReplyUnsupported(gesture->handler, gesture->remote, gesture->id, error);
       EraseGesture(gesture, true, false);
       return;
     }
@@ -1181,24 +1223,17 @@ struct Controller::Impl {
     {
       std::lock_guard lock(mutex);
       if (!ActiveLocked(gesture) || gesture->cancelled) return;
-      std::vector<uint32_t> ids;
-      ids.reserve(sources.size());
+      reply.files.reserve(sources.size());
       for (auto& source : sources) {
-        const auto id =
-            AllocateFileIdLocked(gesture->handler, gesture->remote, false);
-        if (!id) {
+        source.id = AllocateFileIdLocked(gesture->handler, gesture->remote, false);
+        if (!source.id) {
           aborted = true;
           break;
         }
-        ids.push_back(id);
+        reply.files.push_back({source.id, source.name, source.size});
       }
       if (!aborted) {
-        for (std::size_t index = 0; index < sources.size(); ++index) {
-          sources[index].id = ids[index];
-          reply.files.push_back({ids[index], sources[index].name,
-                                 sources[index].size});
-          RegisterRouteLocked(gesture, false, ids[index]);
-        }
+        for (const auto& source : sources) RegisterRouteLocked(gesture, false, source.id);
         gesture->sources = std::move(sources);
         gesture->files = reply.files;
         gesture->reply_sent = true;
@@ -1233,14 +1268,9 @@ struct Controller::Impl {
       EraseGesture(gesture, true, false);
       return;
     }
-    fs::path destination;
-    if (callbacks.directory_at)
-      ValidAbsoluteDirectory(callbacks.directory_at(point), &destination);
-    if (destination.empty() && callbacks.user_folder) {
-      for (const auto folder : {UserFolder::Desktop, UserFolder::Downloads}) {
-        if (ValidAbsoluteDirectory(callbacks.user_folder(folder), &destination)) break;
-      }
-    }
+    const auto destination = ResolveDropDirectory(
+        callbacks.directory_at ? callbacks.directory_at(point) : std::string{},
+        callbacks.user_folder);
     // Finder/UIA can block while the host locks or revokes this session.
     if (destination.empty() || !callbacks.host_shell_allowed() ||
         !callbacks.authorized(gesture->handler, gesture->remote)) {
@@ -1324,7 +1354,10 @@ struct Controller::Impl {
     reply.id = gesture->id;
     reply.ok = true;
     if (!SendControl(gesture->handler, gesture->remote, reply)) {
+      Notify(gesture, "", "send_failed", NoticeCode::kTransferFailed, false);
       EraseGesture(gesture, true, true);
+    } else {
+      NotifyTransfer(gesture, NoticeCode::kTransferStarted, DestinationLabel(destination));
     }
   }
 
@@ -1342,7 +1375,7 @@ struct Controller::Impl {
         return;
       }
       gesture = found->second;
-      if (gesture->reply_ok || gesture->cancelled || gesture->commit_sent)
+      if (gesture->reply_ok || gesture->failed || gesture->cancelled || gesture->commit_sent)
         return;
       if (!message.ok) {
         gesture->failed = true;
@@ -1361,7 +1394,7 @@ struct Controller::Impl {
         if (!gesture->failed) {
           gesture->files = message.files;
           gesture->reply_ok = true;
-          gesture->prepare_pending = true;
+          gesture->prepare_pending = gesture->finish_sent;
         }
       }
     }
@@ -1386,11 +1419,6 @@ struct Controller::Impl {
         // Only an explicit outside drop turns an empty/failed snapshot into a
         // user-visible no-target notice. Ordinary intra-view gestures stay
         // silent until the pointer is released.
-        Notify(gesture, "", failure, NoticeCodeFor(failure), false);
-        EraseGesture(gesture, true, true);
-      } else if (failure != "empty") {
-        // A rejected snapshot cannot become usable later. Release its routes
-        // and host gesture now rather than waiting for expiry.
         Notify(gesture, "", failure, NoticeCodeFor(failure), false);
         EraseGesture(gesture, true, true);
       }
@@ -1432,7 +1460,7 @@ struct Controller::Impl {
     {
       std::lock_guard lock(mutex);
       if (!ActiveLocked(gesture) || gesture->cancelled ||
-          gesture->finished && !gesture->accepted) {
+          (gesture->finished && !gesture->accepted)) {
         aborted = true;
       } else {
         gesture->staging = staging;
@@ -1477,12 +1505,14 @@ struct Controller::Impl {
       }
     }
     if (!send) return;
+    NotifyTransfer(gesture, NoticeCode::kTransferStarted, DestinationLabel(gesture->destination));
     Message ready;
     ready.kind = MessageKind::kReady;
     ready.id = gesture->id;
     if (!SendControl(gesture->handler, gesture->remote, ready)) {
       // No file bytes have been sent yet. A failed handshake cannot be
       // finalized by the receiver, so cancel instead of waiting for expiry.
+      Notify(gesture, "", "send_failed", NoticeCode::kTransferFailed, false);
       CancelViewerExport(gesture, "send_failed");
     }
   }
@@ -1572,6 +1602,7 @@ struct Controller::Impl {
       gesture->sender = std::move(session);
       gesture->start_pending = false;
     }
+    NotifyTransfer(gesture, NoticeCode::kTransferStarted, {});
     StartNext(gesture);
   }
 
@@ -1698,6 +1729,7 @@ struct Controller::Impl {
         }
       }
     }
+    NotifyTransfer(gesture, NoticeCode::kTransferCompleted, gesture->remote_destination_name);
     for (const auto& path : retained)
       Notify(gesture, Utf8(path.filename()), reason,
              NoticeCode::kLocalSourceRetained, true);
@@ -1743,6 +1775,7 @@ struct Controller::Impl {
     reply.retained = retained_any;
     if (retained_any) reply.error = reason;
     SendControl(gesture->handler, gesture->remote, reply);
+    NotifyTransfer(gesture, NoticeCode::kTransferCompleted, {});
     if (retained_any)
       Notify(gesture, "", "Source retained after move",
              NoticeCode::kHostSourceRetained, true);
@@ -1814,6 +1847,8 @@ struct Controller::Impl {
         active = true;
       }
     }
+    if (active && !failed)
+      NotifyTransfer(gesture, NoticeCode::kTransferCompleted, DestinationLabel(destination));
     if (active) SendControl(gesture->handler, gesture->remote, commit);
     if (failed)
       Notify(gesture, "", error, NoticeCode::kTransferFailed, false);
@@ -1824,28 +1859,12 @@ struct Controller::Impl {
 
   void FailViewerExport(const std::shared_ptr<Gesture>& gesture,
                         const std::string& error) {
-    bool accepted = false;
-    {
-      std::lock_guard lock(mutex);
-      if (gesture->cancelled || gesture->commit_sent) return;
-      gesture->failed = true;
-      gesture->error = error;
-      accepted = gesture->finished && gesture->accepted;
-      if (accepted) gesture->finalize_pending = true;
-    }
+    // Preparation runs only after release. No bytes have been requested yet.
+    if (!Active(gesture)) return;
     Notify(gesture, "", error, NoticeCode::kTransferFailed, false);
-    if (!accepted) {
-      // Preparation failed before the user accepted an outside drop. Release
-      // the host gesture and routes immediately.
-      Message cancel;
-      cancel.kind = MessageKind::kCancel;
-      cancel.id = gesture->id;
-      SendControl(gesture->handler, gesture->remote, cancel);
-      EraseGesture(gesture, true, true);
-      return;
-    }
-    Wake();
+    CancelViewerExport(gesture, error);
   }
+
   void CancelViewerExport(const std::shared_ptr<Gesture>& gesture,
                           const std::string& error) {
     {
@@ -1915,7 +1934,13 @@ struct Controller::Impl {
     result.kind = MessageKind::kDropResult;
     result.id = gesture->id;
     result.ok = ok;
-    if (!ok) result.error = error.empty() ? "receive_failed" : error;
+    if (ok) {
+      result.destination_name = DestinationLabel(destination);
+      NotifyTransfer(gesture, NoticeCode::kTransferCompleted, result.destination_name);
+    } else {
+      result.error = error.empty() ? "receive_failed" : error;
+      Notify(gesture, "", result.error, NoticeCode::kTransferFailed, false);
+    }
     SendControl(gesture->handler, gesture->remote, result);
     CancelReceiver(gesture);
     EraseGesture(gesture, true, true);
@@ -2257,15 +2282,60 @@ struct Controller::Impl {
   }
 
   NoticeCode NoticeCodeFor(const std::string& error) {
+    if (error == "denied" || error == "drop_rejected" || error == "unsupported" ||
+        error == "begin_rejected") return NoticeCode::kTransferDenied;
     if (error == "empty" || error == "no_files" ||
         error == "directory_unavailable" || error == "point_unavailable" ||
-        error == "unsupported" || error == "begin_rejected" ||
         error == "invalid_destination") {
       return NoticeCode::kNoHostTarget;
     }
     if (error == "busy" || error == "duplicate_file_id")
       return NoticeCode::kBusy;
     return NoticeCode::kTransferFailed;
+  }
+
+  void NotifyInterrupted(const std::shared_ptr<Gesture>& gesture, NoticeCode code) {
+    // A press is only a probe until the user commits an outside drop.
+    if (gesture->kind == Gesture::Kind::kViewerImport ||
+        (gesture->kind == Gesture::Kind::kViewerExport && gesture->accepted && !gesture->commit_sent))
+      Notify(gesture, "", "interrupted", code, false);
+  }
+
+  void NotifyTransfer(const std::shared_ptr<Gesture>& gesture, NoticeCode code,
+                      const std::string& folder) {
+    if (!callbacks.notice) return;
+    const auto count = gesture->files.size();
+    const bool receiving = IsReceiver(gesture->kind);
+    const bool starting = code == NoticeCode::kTransferStarted;
+    std::string text = starting ? (receiving ? "Receiving " : "Sending ")
+                                : (receiving ? "Saved " : "Sent ");
+    text += std::to_string(count) + (count == 1 ? " file" : " files");
+    if (!folder.empty()) text += " to " + folder;
+    Notify(gesture, count == 1 ? gesture->files.front().name : "", text, code, false);
+  }
+
+  static std::string NoticeText(NoticeCode code, const std::string& reason) {
+    if (code == NoticeCode::kTransferStarted || code == NoticeCode::kTransferCompleted ||
+        code == NoticeCode::kTimeout || code == NoticeCode::kStatusUnknown) return reason;
+    if (code == NoticeCode::kTransferDenied) return "File transfers are disabled for this session.";
+    if (reason == "interrupted") return "File transfer interrupted. Check the connection and try again.";
+    if (code == NoticeCode::kBusy) return "Too many transfers are in progress. Try again shortly.";
+    if (code == NoticeCode::kHostSourceRetained || code == NoticeCode::kLocalSourceRetained)
+      return "The original file was kept because the move could not be verified.";
+    if (reason == "empty" || reason == "no_files") return "No file was found at the drag position.";
+    if (reason == "empty_folder") return "The selected folder contains no files to transfer.";
+    if (reason == "too_many_files")
+      return "Select at most " + std::to_string(kMaxFiles) + " files, including folder contents.";
+    if (reason == "folder_too_large") return "This folder has too many entries or nested folders.";
+    if (reason == "unsupported_source") return "The selection contains a link or special file.";
+    if (reason == "source_unavailable" || reason == "folder_unreadable" || reason == "open_failed")
+      return "A selected file or folder could not be read.";
+    if (reason == "source_changed") return "A selected file changed before it could be transferred.";
+    if (reason == "point_unavailable") return "The selected remote display is unavailable.";
+    if (reason == "directory_unavailable" || reason == "invalid_destination" ||
+        reason == "destination_unavailable") return "The destination folder is unavailable.";
+    if (reason == "send_failed") return "Could not contact the other device to transfer files.";
+    return "File transfer failed. Check the connection and folder permissions.";
   }
 
   void Notify(const std::shared_ptr<Gesture>& gesture,
@@ -2276,7 +2346,7 @@ struct Controller::Impl {
     notice.code = code;
     notice.remote = gesture->remote;
     notice.file_name = file_name;
-    notice.message = message;
+    notice.message = NoticeText(code, message);
     notice.source_retained = source_retained;
     callbacks.notice(notice);
   }
@@ -2287,7 +2357,7 @@ struct Controller::Impl {
     Notice notice;
     notice.code = code;
     notice.remote = remote;
-    notice.message = message;
+    notice.message = NoticeText(code, message);
     callbacks.notice(notice);
   }
 
@@ -2375,6 +2445,8 @@ struct Controller::Impl {
         SendControl(gesture->handler, gesture->remote, result);
       } else if (gesture->kind == Gesture::Kind::kViewerExport) {
         if (!gesture->commit_sent) {
+          if (gesture->accepted)
+            Notify(gesture, "", "File download timed out", NoticeCode::kTimeout, false);
           Message cancel;
           cancel.kind = MessageKind::kCancel;
           cancel.id = gesture->id;

@@ -18,7 +18,8 @@ inline std::optional<int> UpdateLocalPreferences(
   static constexpr const char* keys[] = {
       "show_network_overlay", "bitrate_tiers", "theme_mode", "accent_color",
       "open_at_login", "capture_prevent_sleep", "automatic_update_checks", "drag_drop_prompt",
-      "clipboard_assist_detect", "network_proxy", "check_for_update", "open_update_release"};
+      "clipboard_assist_detect", "network_proxy", "check_for_update", "open_update_release",
+      "download_update", "cancel_update_download", "install_update"};
   const auto match = std::find_if(std::begin(keys), std::end(keys),
       [&](const char* key) { return patch.contains(key); });
   if (match == std::end(keys)) return std::nullopt;
@@ -64,6 +65,9 @@ inline std::optional<int> UpdateLocalPreferences(
   if (key == "open_at_login") return runtime.ChangeLoginItem(config, enabled) ? 0 : -1;
   if (key == "automatic_update_checks") return config.SetAutomaticUpdateChecks(enabled);
   if (key == "check_for_update") return enabled && runtime.StartUpdateCheck(config, true) ? 0 : -1;
+  if (key == "download_update") return enabled && runtime.StartUpdateDownload(config) ? 0 : -1;
+  if (key == "cancel_update_download") return enabled && runtime.CancelUpdateDownload() ? 0 : -1;
+  if (key == "install_update") return enabled && runtime.InstallDownloadedUpdate() ? 0 : -1;
   if (key == "open_update_release") {
     const auto& url = runtime.ReleaseUrl();
     return enabled && !url.empty() && SDL_OpenURL(url.c_str()) ? 0 : -1;

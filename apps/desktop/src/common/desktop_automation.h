@@ -25,9 +25,16 @@ struct DesktopSnapshot {
   std::vector<DesktopItem> items;
   bool truncated = false;
 };
+struct DesktopApplication {
+  std::string name, path;
+  std::string icon;  // Optional platform icon lookup key.
+};
 // Platform functions execute on the desktop UI thread. References remain owned
 // by a bounded, connection-scoped snapshot until expiry or a mutating action.
 nlohmann::json DesktopCapabilities();
+std::vector<DesktopApplication> DesktopInstalledApps();
+std::string DesktopApplicationIcon(const DesktopApplication& app);
+bool DesktopUninstaller(const std::string& name);
 DesktopSnapshot DesktopWindows();
 DesktopSnapshot DesktopTree(int pid, int limit, int depth);
 nlohmann::json DesktopLaunch(const std::string& application);
@@ -42,6 +49,9 @@ class DesktopAutomation {
     std::chrono::steady_clock::time_point expires;
     DesktopSnapshot content;
   };
+  nlohmann::json ListInstalledApps(const nlohmann::json& request);
+  std::vector<DesktopApplication> applications_;
+  std::chrono::steady_clock::time_point applications_expire_{};
   std::deque<Snapshot> snapshots_;
   uint64_t sequence_ = 0;
 };

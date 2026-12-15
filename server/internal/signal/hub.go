@@ -77,6 +77,7 @@ type activeSession struct {
 	Token           string
 	RouteGeneration string
 	Route           string
+	DirectOnly      bool
 	Alive           bool
 	Recovering      bool
 	UpdatedAt       time.Time

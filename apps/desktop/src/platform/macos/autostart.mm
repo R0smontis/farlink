@@ -12,6 +12,8 @@
 namespace crossdesk::platform {
 namespace {
 
+constexpr char kLoginAgent[] = "cn.farlink.farlinkApp";
+
 std::filesystem::path AutostartPath(const std::string& app_name) {
   const char* home = std::getenv("HOME");
   if (!home || !home[0]) return {};
@@ -32,13 +34,18 @@ bool ConfigureLaunchAgent(const std::string& app_name,
     NSMutableDictionary* agent = [NSMutableDictionary dictionary];
     NSDictionary* existing = nil;
     NSArray* arguments = @[executable];
+    const bool login_only = app_name == kLoginAgent;
     if (std::filesystem::exists(path, error)) {
       // Migrate our existing job without losing unrelated launchd overrides.
       existing = [NSDictionary dictionaryWithContentsOfURL:url error:nullptr];
       if (!existing) return false;
       arguments = existing[@"ProgramArguments"];
-      if (![existing[@"Label"] isEqual:label] || ![arguments isKindOfClass:NSArray.class] ||
-          ![arguments.firstObject isEqual:executable]) return !create;
+      if (![existing[@"Label"] isEqual:label] || ![arguments isKindOfClass:NSArray.class]) return !create;
+      if (![arguments.firstObject isEqual:executable]) {
+        // An explicit request can repair our own agent after the .app moved.
+        if (!create || !login_only) return !create;
+        arguments = @[executable];
+      }
       if (!create && arguments.count != 1 && ![arguments containsObject:@"--autostart"])
         return true;
       [agent addEntriesFromDictionary:existing];
@@ -54,7 +61,8 @@ bool ConfigureLaunchAgent(const std::string& app_name,
     agent[@"ProgramArguments"] = arguments;
     agent[@"LimitLoadToSessionType"] = @"Aqua";
     agent[@"RunAtLoad"] = @YES;
-    agent[@"KeepAlive"] = @YES;
+    // Flutter's visible login preference must still let the user quit.
+    agent[@"KeepAlive"] = login_only ? @NO : @YES;
     agent[@"ProcessType"] = @"Interactive";
     agent[@"AbandonProcessGroup"] = @NO;
     if ([agent isEqualToDictionary:existing]) return true;
@@ -94,33 +102,41 @@ bool DisableAutostart(const std::string& app_name) {
 
 bool IsAutostartEnabled(const std::string& app_name) {
   const std::filesystem::path path = AutostartPath(app_name);
-  return !path.empty() && std::filesystem::is_regular_file(path);
+  std::error_code error;
+  return !path.empty() && std::filesystem::is_regular_file(path, error);
 }
 
 VisibleLoginItem GetVisibleLoginItem() {
   if (@available(macOS 13.0, *)) {
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"cn.farlink.farlinkApp"])
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@(kLoginAgent)])
       return VisibleLoginItem::unsupported;
-    switch (SMAppService.mainAppService.status) {
-      case SMAppServiceStatusNotRegistered: return VisibleLoginItem::absent;
-      case SMAppServiceStatusEnabled: return VisibleLoginItem::enabled;
-      case SMAppServiceStatusRequiresApproval: return VisibleLoginItem::needs_approval;
-      case SMAppServiceStatusNotFound: return VisibleLoginItem::unavailable;
-    }
+    const auto status = SMAppService.mainAppService.status;
+    if (status == SMAppServiceStatusEnabled) return VisibleLoginItem::enabled;
+    if (status == SMAppServiceStatusRequiresApproval) return VisibleLoginItem::needs_approval;
+    // A moved or ad-hoc signed bundle may be unknown to ServiceManagement.
+    return IsAutostartEnabled(kLoginAgent) ? VisibleLoginItem::enabled : VisibleLoginItem::absent;
   }
   return VisibleLoginItem::unsupported;
 }
 
 bool SetVisibleLoginItem(bool enabled) {
   if (@available(macOS 13.0, *)) {
-    const auto state = GetVisibleLoginItem();
-    if (state == VisibleLoginItem::unsupported || state == VisibleLoginItem::unavailable)
-      return false;
-    if (enabled && (state == VisibleLoginItem::enabled || state == VisibleLoginItem::needs_approval))
-      return true;
-    if (!enabled && state == VisibleLoginItem::absent) return true;
-    return enabled ? [SMAppService.mainAppService registerAndReturnError:nullptr]
-                   : [SMAppService.mainAppService unregisterAndReturnError:nullptr];
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@(kLoginAgent)]) return false;
+    SMAppService* service = SMAppService.mainAppService;
+    const auto status = service.status;
+    const bool registered = status == SMAppServiceStatusEnabled ||
+                            status == SMAppServiceStatusRequiresApproval;
+    if (enabled) {
+      if (registered || (status != SMAppServiceStatusNotFound && [service registerAndReturnError:nullptr])) {
+        if (IsAutostartEnabled(kLoginAgent)) DisableAutostart(kLoginAgent);
+        return true;
+      }
+      const auto executable = GetAutostartExecutablePath();
+      return !executable.empty() && EnableAutostart(kLoginAgent, executable);
+    }
+    if (registered) [service unregisterAndReturnError:nullptr];
+    if (IsAutostartEnabled(kLoginAgent)) DisableAutostart(kLoginAgent);
+    return GetVisibleLoginItem() == VisibleLoginItem::absent;
   }
   return false;
 }

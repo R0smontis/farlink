@@ -55,6 +55,10 @@ class FileTransferManager {
   bool BrowserConnected(const std::string& remote);
   bool HandleBrowser(const char* data, size_t size, PeerEventHandler* handler,
                      const std::string& remote);
+  // One browser event carries every thumbnail in request order, misses
+  // included. Returns its event ID.
+  uint32_t RequestThumbnails(const std::string& remote, const std::vector<std::string>& paths,
+                             int size, bool local);
   // Shell drag. Both directions are gesture-scoped and use the existing
   // reliable control/file streams; wire messages never carry paths.
   void SetShellDragSupport(PeerEventHandler* handler, const std::string& remote,

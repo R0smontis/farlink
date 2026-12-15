@@ -360,6 +360,112 @@ def _write_github_output(output_path: Path, data: dict[str, str]) -> None:
             stream.write(f"{key}={value}\n")
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def _badge_for_asset(platform: str, filename: str, download_url: str) -> str:
+    if platform == "android":
+        label = "APK ARM64"
+        badge = "https://img.shields.io/badge/APK-ARM64-168039?logo=android&logoColor=3DDC84"
+    elif platform == "windows":
+        if filename.endswith("-setup.exe"):
+            label = "Setup x64"
+            badge = "https://img.shields.io/badge/Setup-x64-327995?logo=windows&logoColor=white"
+        else:
+            label = "Portable x64"
+            badge = "https://img.shields.io/badge/Portable-x64-59A8C5?logo=windows&logoColor=white"
+    elif platform == "macos":
+        label = "DMG Apple Silicon"
+        badge = "https://img.shields.io/badge/DMG-Apple%20Silicon-000000?logo=apple&logoColor=white"
+    elif platform == "linux":
+        label = "Tarball amd64"
+        badge = "https://img.shields.io/badge/Tarball-amd64-E44D31?logo=linux&logoColor=F8C700"
+    elif platform == "ios":
+        label = "IPA ARM64 Unsigned"
+        badge = "https://img.shields.io/badge/IPA-ARM64%20Unsigned-0D96F6?logo=apple&logoColor=white"
+    else:
+        label = filename
+        badge = "https://img.shields.io/badge/Download-Asset-4B5563"
+    return f"[![{label}]({badge})]({download_url})"
+
+
+def format_release_draft_notes(
+    manifest: dict,
+    *,
+    repository: str = "R0smontis/farlink",
+    extra_notes: str = "",
+) -> str:
+    """Format the GitHub Release draft Markdown body with a visual download table."""
+    tag = str(manifest["tag"])
+    base_url = f"https://github.com/{repository}/releases/download/{tag}"
+
+    by_platform: dict[str, list[dict[str, object]]] = {}
+    for item in manifest["assets"]:
+        by_platform.setdefault(str(item["platform"]), []).append(item)
+
+    platform_rows = [
+        ("android", "Android"),
+        ("windows", "Windows"),
+        ("macos", "macOS"),
+        ("linux", "Linux"),
+        ("ios", "iOS"),
+    ]
+
+    lines = [
+        f"# Farlink {tag}",
+        "",
+        "## 下载",
+        "",
+        "| 操作系统 | GitHub Releases |",
+        "|:---|:---|",
+    ]
+    for key, display_name in platform_rows:
+        assets = by_platform.get(key)
+        if not assets:
+            continue
+        # Ensure Windows installer appears above portable zip.
+        ordered = sorted(
+            assets,
+            key=lambda a: (
+                0 if str(a["name"]).endswith("-setup.exe") else 1,
+                str(a["name"]),
+            ),
+        )
+        badges = "<br>".join(
+            _badge_for_asset(key, str(a["name"]), f"{base_url}/{a['name']}")
+            for a in ordered
+        )
+        lines.append(f"| {display_name} | {badges} |")
+
+    lines.extend(
+        [
+            "",
+            "<details>",
+            "<summary>安装包校验信息（SHA-256）</summary>",
+            "",
+            "| 文件 | 平台 | 大小 | SHA-256 |",
+            "| :--- | :--- | ---: | :--- |",
+        ]
+    )
+    for item in manifest["assets"]:
+        lines.append(
+            f"| `{item['name']}` | `{item['platform']}` | {_format_size(int(item['size']))} | `{item['sha256']}` |"
+        )
+    lines.extend(["", "</details>"])
+
+    cleaned_extra = extra_notes.strip()
+    if cleaned_extra:
+        lines.extend(["", "---", "", cleaned_extra])
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _format_assemble_summary(manifest: dict) -> str:
     lines = [
         f"## Farlink Release Draft `{manifest['tag']}`",
@@ -434,6 +540,20 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         prerelease=prerelease,
         timestamp=args.timestamp,
     )
+    if args.notes_file:
+        notes_path = Path(args.notes_file)
+        notes_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_notes = ""
+        if args.append_notes_file and Path(args.append_notes_file).is_file():
+            extra_notes = Path(args.append_notes_file).read_text(encoding="utf-8")
+        notes_path.write_text(
+            format_release_draft_notes(
+                manifest,
+                repository=args.repository,
+                extra_notes=extra_notes,
+            ),
+            encoding="utf-8",
+        )
     if args.summary_file:
         summary_path = Path(args.summary_file)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
@@ -481,6 +601,9 @@ def _build_parser() -> argparse.ArgumentParser:
     asm.add_argument("--prerelease", default=os.environ.get("PRERELEASE", "true"))
     asm.add_argument("--timestamp", default=os.environ.get("BUILD_TIMESTAMP", ""))
     asm.add_argument("--summary-file", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
+    asm.add_argument("--notes-file", default="")
+    asm.add_argument("--append-notes-file", default="")
+    asm.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", "R0smontis/farlink"))
     asm.add_argument("--skip-tag-check", action="store_true")
 
     return parser

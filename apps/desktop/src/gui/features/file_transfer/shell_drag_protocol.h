@@ -58,6 +58,8 @@ struct Message {
   double y = 0.0;
   std::vector<FileEntry> files;
   std::string error;
+  // Optional display label on a successful drop_result. Never used for IO.
+  std::string destination_name;
 };
 
 // Cheap pre-filter for the shared control stream. It only reports whether the
@@ -74,6 +76,7 @@ std::string EncodeMessage(const Message& message);
 // A wire name is a base name only. It must be valid UTF-8, contain no
 // separators or NUL, and must not be "." or "..".
 bool ValidFileName(const std::string& name);
+bool ValidDestinationName(const std::string& name);
 
 }  // namespace crossdesk::shell_drag
 

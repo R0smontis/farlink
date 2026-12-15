@@ -703,9 +703,9 @@ int ConfigCenter::Load() {
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
       ini_->GetBoolValue(section_, "trusted_devices_only", true));
-  // Keep the existing on-disk key now that all desktop hosts enforce it.
-  remote_assist_allowed_.store(std::string_view(
-      ini_->GetValue(section_, "flutter_remote_assist_allowed", "false")) == "true");
+  // Only a missing key inherits the default. Fail closed on malformed values.
+  const std::string_view assistance = ini_->GetValue(section_, "flutter_remote_assist_allowed", "true");
+  remote_assist_allowed_.store(assistance == "true" || assistance == "1");
   const char* confirmation = ini_->GetValue(section_, "confirm_incoming_connections", nullptr);
   confirm_incoming_connections_.store(confirmation && std::string_view(confirmation) != "false");
   // Active interactive remote sessions and same-account devices allow file

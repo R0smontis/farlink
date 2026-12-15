@@ -102,7 +102,61 @@ DesktopSnapshot Tree(Element root, int limit, int depth) {
 } // namespace
 nlohmann::json DesktopCapabilities() {
   return {{"available", true}, {"backend", "macos-ax"}, {"accessibility_permission", bool(AXIsProcessTrusted())},
-    {"windows", bool(AXIsProcessTrusted())}, {"tree", bool(AXIsProcessTrusted())}, {"launch", true}, {"open_url", true}};
+    {"windows", bool(AXIsProcessTrusted())}, {"tree", bool(AXIsProcessTrusted())}, {"launch", true},
+    {"list_installed_apps", true}, {"open_url", true}};
+}
+std::vector<DesktopApplication> DesktopInstalledApps() {
+  @autoreleasepool {
+    std::vector<DesktopApplication> apps;
+    NSFileManager* manager = NSFileManager.defaultManager;
+    NSMutableSet<NSString*>* seen = [NSMutableSet set];
+    for (NSString* root in @[@"/Applications", [@"~/Applications" stringByExpandingTildeInPath], @"/System/Applications"]) {
+      NSDirectoryEnumerator<NSURL*>* contents = [manager enumeratorAtURL:[NSURL fileURLWithPath:root]
+          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+          options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
+          errorHandler:nil];
+      for (NSURL* url in contents) {
+        @autoreleasepool {
+          if (contents.level >= 3) [contents skipDescendants];
+          if (![url.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+          [contents skipDescendants];
+          NSBundle* bundle = [NSBundle bundleWithURL:url];
+          if (!bundle.executableURL) continue;
+          NSString* path = url.path;
+          NSString* display = [manager displayNameAtPath:path];
+          if ([display.pathExtension.lowercaseString isEqualToString:@"app"]) display = display.stringByDeletingPathExtension;
+          NSString* key = bundle.bundleIdentifier ?: url.URLByResolvingSymlinksInPath.path;
+          if (!display.length || !key.length || [seen containsObject:key]) continue;
+          std::string name = display.UTF8String ?: "";
+          if (DesktopUninstaller(name)) continue;
+          [seen addObject:key];
+          apps.push_back({std::move(name), path.UTF8String, {}});
+        }
+      }
+    }
+    return apps;
+  }
+}
+std::string DesktopApplicationIcon(const DesktopApplication& app) {
+  @autoreleasepool {
+    NSImage* image = [NSWorkspace.sharedWorkspace iconForFile:@(app.path.c_str())];
+    if (!image) return {};
+    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:32
+        pixelsHigh:32 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+#if !__has_feature(objc_arc)
+    [rep autorelease];
+#endif
+    NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (!context) return {};
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = context;
+    context.imageInterpolation = NSImageInterpolationHigh;
+    [image drawInRect:NSMakeRect(0, 0, 32, 32) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
+    [NSGraphicsContext restoreGraphicsState];
+    NSData* data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return [data base64EncodedStringWithOptions:0].UTF8String ?: "";
+  }
 }
 DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
   @autoreleasepool {
@@ -152,7 +206,8 @@ nlohmann::json DesktopLaunch(const std::string& application) {
     NSString* value = [NSString stringWithUTF8String:application.c_str()];
     NSURL* url = [value hasPrefix:@"/"] ? [NSURL fileURLWithPath:value] :
         [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:value];
-    if (!url || ![url.path.pathExtension.lowercaseString isEqualToString:@"app"])
+    if (!url || ![url.path.pathExtension.lowercaseString isEqualToString:@"app"] ||
+        ![NSBundle bundleWithURL:url].executableURL)
       throw std::runtime_error("APPLICATION_UNAVAILABLE");
     [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
     return {{"accepted", true}, {"state", "requested"}};

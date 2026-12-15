@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "gui/features/file_transfer/shell_drag_folders.h"
+#include "gui/features/file_transfer/shell_drag_controller.h"
 #include "rd_log.h"
 #include "platform/macos/input/mac_injected_event.h"
 
@@ -28,12 +28,8 @@ using crossdesk::shell_drag::DropCallbacks;
 using crossdesk::shell_drag::Operation;
 using ShellPoint = crossdesk::shell_drag::Point;
 
-// The native stream surface is winit's NSView and the window delegate is
-// winit's WinitWindowDelegate, which already acts as an NSDraggingDestination.
-// This file therefore installs a forwarding window-delegate proxy (the same
-// pattern as window_drag_mac.mm) and keeps winit's delegate at the end of the
-// chain. Inbound drops are accepted only for real file URLs; outbound Finder
-// destinations are resolved from Finder's own Accessibility tree.
+// AppKit can choose either the Flutter view or its window as a drag destination.
+// Both use the same target, preserving the native backend for unrelated drags.
 namespace {
 
 constexpr CFIndex kPathBufferSize = 4096;
@@ -537,26 +533,9 @@ std::string DirectoryAtPoint(ShellPoint point, bool allow_prompt) {
 }
 
 ShellPoint DesktopPointFromScreenPoint(NSPoint screen_point) {
-  NSScreen* screen_for_point = nil;
-  NSScreen* primary = nil;
-  const CGDirectDisplayID main_id = CGMainDisplayID();
-  for (NSScreen* screen in NSScreen.screens) {
-    NSNumber* screen_number = screen.deviceDescription[@"NSScreenNumber"];
-    const CGDirectDisplayID display = screen_number ? screen_number.unsignedIntValue : 0;
-    if (display == main_id) primary = screen;
-    if (NSPointInRect(screen_point, screen.frame)) screen_for_point = screen;
-  }
-  if (!screen_for_point) screen_for_point = primary ? primary : NSScreen.screens.firstObject;
-  if (!screen_for_point) return {NAN, NAN};
-  NSNumber* screen_number = screen_for_point.deviceDescription[@"NSScreenNumber"];
-  const CGDirectDisplayID display = screen_number ? screen_number.unsignedIntValue : main_id;
-  const CGRect bounds = CGDisplayBounds(display);
-  const CGFloat scale = screen_for_point.backingScaleFactor > 0
-      ? screen_for_point.backingScaleFactor : 1.0;
-  const NSRect frame = screen_for_point.frame;
-  return {bounds.origin.x + (screen_point.x - frame.origin.x) * scale,
-          bounds.origin.y + bounds.size.height -
-              (screen_point.y - frame.origin.y) * scale};
+  const CGRect primary_frame = CGDisplayBounds(CGMainDisplayID());
+  return crossdesk::shell_drag::DesktopPointFromAppKit(
+      screen_point.x, screen_point.y, primary_frame.size.height);
 }
 
 bool IsRemoteInjectedEvent(NSEvent* event) {
@@ -663,6 +642,7 @@ void InvokeFinished(const std::function<void(std::string, Operation)>& callback,
 // Associated-object key. Declared before the interfaces because invalidation
 // runs from an Objective-C method implementation.
 static char kDropDelegateKey;
+static char kViewDropTargetKey;
 
 @class CrossDeskShellDropTarget;
 @class CrossDeskShellDropDelegate;
@@ -728,6 +708,8 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
  @private
   __weak NSView* _view;
   __weak NSWindow* _window;
+  Class _drag_view_class;
+  BOOL _added_file_type;
   crossdesk::shell_drag::DropCallbacks _callbacks;
   BOOL _invalidated;
   BOOL _inbound_handling;
@@ -756,6 +738,7 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
 }
 @property(nonatomic, weak) CrossDeskShellDropDelegate* delegate;
 - (instancetype)initWithView:(NSView*)view callbacks:(DropCallbacks)callbacks;
+- (BOOL)installViewReceiver;
 - (void)invalidate;
 - (BOOL)isHandlingDrag;
 - (void)installPassiveMonitors;
@@ -794,6 +777,50 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
 @property(nonatomic, weak) CrossDeskShellDropTarget* target;
 @end
 
+// Install only the dragging selectors on this view instance. A hit-test overlay
+// can steal mouse, focus and accessibility events from Flutter. Forward other
+// pasteboard types to the original view implementation, including on teardown.
+template <class Result>
+static void AddViewDragMethod(Class subclass, SEL selector) {
+  using MethodFn = Result (*)(id, SEL, id<NSDraggingInfo>);
+  Method method = class_getInstanceMethod(CrossDeskShellDropTarget.class, selector);
+  const auto invoke = reinterpret_cast<MethodFn>(method_getImplementation(method));
+  Method original = class_getInstanceMethod(class_getSuperclass(subclass), selector);
+  IMP receiver = imp_implementationWithBlock(^(NSView* view, id<NSDraggingInfo> sender) {
+    CrossDeskShellDropTarget* target = objc_getAssociatedObject(view, &kViewDropTargetKey);
+    if (target && target.isHandlingDrag && selector != @selector(draggingEntered:))
+      return invoke(target, selector, sender);
+    if constexpr (std::is_same_v<Result, NSDragOperation>) {
+      if (target && selector == @selector(draggingEntered:)) {
+        const auto operation = [target draggingEntered:sender];
+        if (target.isHandlingDrag) return operation;
+      }
+    }
+    if (original)
+      return reinterpret_cast<MethodFn>(method_getImplementation(original))(view, selector, sender);
+    return Result();
+  });
+  class_addMethod(subclass, selector, receiver, method_getTypeEncoding(method));
+}
+
+static Class DragViewClass(Class base) {
+  // Installation and teardown run on AppKit's main thread. Reuse one subclass
+  // per backend class across windows and viewport rebindings.
+  const std::string name = std::string("FarlinkDrag_") + class_getName(base);
+  if (Class existing = objc_lookUpClass(name.c_str())) return existing;
+  Class subclass = objc_allocateClassPair(base, name.c_str(), 0);
+  if (!subclass) return Nil;
+  AddViewDragMethod<NSDragOperation>(subclass, @selector(draggingEntered:));
+  AddViewDragMethod<NSDragOperation>(subclass, @selector(draggingUpdated:));
+  AddViewDragMethod<BOOL>(subclass, @selector(prepareForDragOperation:));
+  AddViewDragMethod<BOOL>(subclass, @selector(performDragOperation:));
+  AddViewDragMethod<void>(subclass, @selector(draggingExited:));
+  AddViewDragMethod<void>(subclass, @selector(concludeDragOperation:));
+  AddViewDragMethod<void>(subclass, @selector(draggingEnded:));
+  objc_registerClassPair(subclass);
+  return subclass;
+}
+
 @implementation CrossDeskShellDropTarget
 
 - (instancetype)initWithView:(NSView*)view callbacks:(DropCallbacks)callbacks {
@@ -827,6 +854,17 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
     if (_callbacks.passive_secondary_drags) [self installPassiveMonitors];
   }
   return self;
+}
+
+- (BOOL)installViewReceiver {
+  NSView* view = _view;
+  _drag_view_class = DragViewClass(object_getClass(view));
+  if (!_drag_view_class) return NO;
+  objc_setAssociatedObject(view, &kViewDropTargetKey, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  object_setClass(view, _drag_view_class);
+  _added_file_type = ![view.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL];
+  if (_added_file_type) [view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+  return YES;
 }
 
 - (BOOL)isHandlingDrag {
@@ -982,6 +1020,18 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
   [self cancelExport];
   _callbacks = {};
 
+  NSView* view = _view;
+  if (view && objc_getAssociatedObject(view, &kViewDropTargetKey) == self) {
+    if (_added_file_type) {
+      NSMutableArray* types = [view.registeredDraggedTypes mutableCopy];
+      [types removeObject:NSPasteboardTypeFileURL];
+      [view unregisterDraggedTypes];
+      if (types.count) [view registerForDraggedTypes:types];
+    }
+    if (object_getClass(view) == _drag_view_class)
+      object_setClass(view, class_getSuperclass(_drag_view_class));
+    objc_setAssociatedObject(view, &kViewDropTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
   CrossDeskShellDropDelegate* delegate = self.delegate;
   NSWindow* window = _window;
   if (window) {
@@ -1357,7 +1407,8 @@ static Operation ShowOperationMenu(bool chinese, ShellPoint point) {
     if (generation != _export_generation) return;
   }
   const ShellPoint desktop_point = DesktopPointFromScreenPoint(mouse);
-  const std::string directory = DirectoryAtPoint(desktop_point, true);
+  const auto directory = crossdesk::shell_drag::ResolveDropDirectory(
+      DirectoryAtPoint(desktop_point, true), crossdesk::shell_drag::UserFolderPath).string();
 
   if (directory.empty()) {
     [self finishExportWithGeneration:generation directory:std::string() operation:Operation::Cancel];
@@ -1552,6 +1603,11 @@ std::unique_ptr<DropTarget> InstallDropTarget(void* native_view, DropCallbacks c
     }
     CrossDeskShellDropTarget* target =
         [[CrossDeskShellDropTarget alloc] initWithView:view callbacks:std::move(callbacks)];
+    if (![target installViewReceiver]) {
+      LOG_WARN("Cannot install native file drop receiver on the Flutter view");
+      [target invalidate];
+      return nullptr;
+    }
     if (delegate) {
       // A prior target was invalidated while another window-delegate proxy had
       // wrapped ours. Reuse the retained proxy so that chain still reaches
@@ -1567,8 +1623,7 @@ std::unique_ptr<DropTarget> InstallDropTarget(void* native_view, DropCallbacks c
     }
     target.delegate = delegate;
 
-    // Winit already registers its own types and handles DraggedFile events for
-    // this window. Add file URLs as well, without unregistering anything.
+    // Also accept drags entering through the window chrome.
     [window registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
     return std::make_unique<DropTargetImpl>(target);
   }

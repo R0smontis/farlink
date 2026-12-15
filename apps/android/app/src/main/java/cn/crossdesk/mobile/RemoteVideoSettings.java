@@ -1,9 +1,20 @@
 package cn.crossdesk.mobile;
 
+import android.content.SharedPreferences;
 import org.json.JSONObject;
 
 /** Same request/acknowledgement and rollback rules as the iOS controller. */
 final class RemoteVideoSettings {
+    static final String PRESET_KEY = "video_quality_preset";
+    static final String FPS_KEY = "video_target_fps";
+    static int savedPreset(SharedPreferences settings) {
+        int preset = settings.getInt(PRESET_KEY, 2);
+        return preset >= 0 && preset <= 4 ? preset : 2;
+    }
+    static int savedFps(SharedPreferences settings) {
+        int fps = settings.getInt(FPS_KEY, 60);
+        return validFrameRate(fps) ? fps : 60;
+    }
     static boolean validFrameRate(int frameRate){return frameRate==30||frameRate==60||frameRate==90||frameRate==120||frameRate==144;}
     static int wireQualityForPreset(int preset){return preset<=2?2:preset==3?1:0;}
     static int presetForWireQuality(int quality){return quality>=2?0:quality==1?3:4;}
@@ -21,28 +32,60 @@ final class RemoteVideoSettings {
             catch(org.json.JSONException impossible){throw new IllegalStateException(impossible);}
         }
     }
-    boolean supported,supportsHighFps,pending,failed;
+    boolean supported,supportsHighFps,pending,failed,observed;
     Values selection,applied;
     long requestId,appliedRequestId;
+
+    // Flutter presets 0, 1 and 2 share a wire value. Keep the original choice
+    // and desired cadence independent of the host's acknowledged values.
+    private final SharedPreferences settings;
+    int requestedPreset, requestedFps;
+    private int pendingPreset = -1, pendingFps;
+
+    RemoteVideoSettings(SharedPreferences settings) { this(1, 1920, settings); }
+    Values requestedTarget() {
+        return new Values(wireQualityForPreset(requestedPreset), Math.min(requestedFps, maxFps()), 1);
+    }
+    int reportedPreset() {
+        return !observed || applied.quality == wireQualityForPreset(requestedPreset)
+                ? requestedPreset : presetForWireQuality(applied.quality);
+    }
+    long beginSelection(Integer preset, Integer fps) {
+        // A second tap may update the other field before the first reply arrives.
+        boolean editing = pending && pendingPreset >= 0;
+        int nextPreset = preset != null ? preset : editing ? pendingPreset : requestedPreset;
+        int nextFps = fps != null ? fps : editing ? pendingFps : requestedFps;
+        if (nextPreset < 0 || nextPreset > 4 || !validFrameRate(nextFps)) return -1;
+        long id = begin(new Values(wireQualityForPreset(nextPreset), Math.min(nextFps, maxFps()), selection.preference));
+        if (id >= 0) {
+            pendingPreset = nextPreset;
+            pendingFps = nextFps;
+        }
+        return id;
+    }
     RemoteVideoSettings(int preference){this(preference,1920);}
-    RemoteVideoSettings(int preference,int displayLongEdge){
+    RemoteVideoSettings(int preference,int displayLongEdge){this(preference,displayLongEdge,null);}
+    private RemoteVideoSettings(int preference, int displayLongEdge, SharedPreferences settings) {
+        this.settings = settings;
         // Start within common mobile decoder limits. Hardware availability and
         // maximum resolution vary, and AV1 may still need software fallback.
         // Small screens need no more than 720p; larger screens start at 1080p.
         // Report the conservative applied cadence until the host confirms the
-        // desired 60 fps default after advertising video-settings support.
+        // desired cadence after advertising video-settings support.
         int quality=displayLongEdge>0&&displayLongEdge<=1280?0:1;
         int validPreference=preference>=0&&preference<=2?preference:1;
         applied=new Values(quality,30,validPreference);
-        selection=new Values(quality,60,validPreference);
+        requestedPreset = settings == null ? presetForWireQuality(quality) : savedPreset(settings);
+        requestedFps = settings == null ? 60 : savedFps(settings);
+        selection = new Values(wireQualityForPreset(requestedPreset), requestedFps, validPreference);
     }
     void setSupported(boolean value){setSupported(value,false);}
     void setSupported(boolean value,boolean highFps){
         supported=value;supportsHighFps=value&&highFps;
-        if(!value){selection=applied;pending=false;failed=false;}
+        if(!value){selection=applied;pending=false;failed=false;pendingPreset=-1;}
         else if(!supportsHighFps&&selection.frameRate>60){
             selection=new Values(selection.quality,60,selection.preference);
-            if(pending){pending=false;failed=false;selection=applied;}
+            if(pending){pending=false;failed=false;selection=applied;pendingPreset=-1;}
         }
     }
     int maxFps(){return supportsHighFps?144:60;}
@@ -50,16 +93,24 @@ final class RemoteVideoSettings {
     void observe(Values value){
         if(!value.valid()||(value.frameRate>60&&!supportsHighFps))return;
         applied=value;
+        observed=true;
         if(!pending)selection=value;
     }
     long begin(Values value){
         if(!supportsFrameRate(value.frameRate)||!value.valid())return -1;
+        pendingPreset=-1;
         requestId=(requestId+1)&0xffffffffL;selection=value;pending=true;failed=false;return requestId;
     }
     void receive(Values value,long responseId,boolean accepted){
         if(!supportsFrameRate(value.frameRate)||!value.valid()||responseId<0||responseId>0xffffffffL||(int)(requestId-responseId)<0)return;
-        if(accepted&&(int)(responseId-appliedRequestId)>=0){applied=value;appliedRequestId=responseId;}
+        if(accepted&&(int)(responseId-appliedRequestId)>=0){applied=value;appliedRequestId=responseId;observed=true;}
         if(responseId!=requestId)return;
+        if (accepted && pendingPreset >= 0) {
+            requestedPreset = pendingPreset;
+            requestedFps = pendingFps;
+            if (settings != null) settings.edit().putInt(PRESET_KEY, requestedPreset).putInt(FPS_KEY, requestedFps).apply();
+        }
+        pendingPreset=-1;
         pending=false;failed=!accepted;selection=applied;
     }
     void receive(JSONObject message){

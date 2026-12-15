@@ -37,8 +37,12 @@ class FileBrowser {
   FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel = {},
               Allow allow = {});
   ~FileBrowser();
+  // @quick_access lists platform shortcuts with an absolute path and kind.
   uint32_t List(const std::string& peer, const std::string& path, bool local);
   void CancelList(const std::string& peer, uint32_t id);
+  // A single event contains all thumbnails in request order, including misses.
+  uint32_t Thumbnails(const std::string& peer, const std::vector<std::string>& paths,
+                      int size, bool local);
   uint32_t MakeDirectory(const std::string& peer, const std::string& path,
                          const std::string& name, bool local);
   void Copy(const std::string& peer, const std::vector<std::string>& paths,
@@ -68,6 +72,12 @@ class FileBrowser {
     Json result;
     std::atomic<bool> cancelled{false};
   };
+  struct ThumbnailBatch {
+    uint32_t id;
+    std::string peer;
+    Json request;
+    Json items = Json::array();
+  };
   struct DirectorySnapshot {
     Json listing;
     uint64_t generation;
@@ -91,6 +101,8 @@ class FileBrowser {
   void FinishList(const std::shared_ptr<Listing>& listing, Json result);
   void ReleaseList(const std::string& peer, const std::string& cursor);
   Json DirectoryPage(const std::string& peer, const Json& message);
+  void RequestThumbnails(const std::shared_ptr<ThumbnailBatch>& batch);
+  Json RenderThumbnails(const std::string& peer, const Json& message, bool local);
   void Upload(const std::string& peer, const std::vector<std::string>& paths,
               const std::string& destination, bool notify_peer = false,
               const std::string& transfer_id = {});
@@ -98,7 +110,7 @@ class FileBrowser {
   bool Current(const std::string& peer, uint64_t generation);
   void Report(const std::string& peer, Json result, bool notify_peer,
               const std::string& transfer_id = {});
-  bool SendMessage(const std::string& peer, Json message);
+  bool SendFrame(const std::string& peer, Json message);
   Send send_;
   Enqueue enqueue_;
   Reserve reserve_;

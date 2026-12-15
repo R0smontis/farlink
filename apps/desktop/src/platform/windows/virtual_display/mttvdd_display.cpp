@@ -7,14 +7,19 @@
 #include <shlobj.h>
 #include <swdevice.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <system_error>
 #include <utility>
+#include <vector>
 
+#include "../screen_capturer/windows_display_key.h"
 #include "../service/named_pipe_deadline.h"
 #include "../service/service_host.h"
 #include "display_readiness_poll.h"
@@ -30,6 +35,9 @@ constexpr wchar_t kXml[] = L"vdd_settings.xml";
 constexpr wchar_t kHelper[] = L"farlink_session_helper.exe";
 constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\Farlink-SuperScreen-";
 constexpr DWORD kCommandTimeout = 120000;
+constexpr int kSessionSlot = 2;
+constexpr const wchar_t* kInstanceIds[] = {
+    L"SuperScreen0", L"SuperScreen1", L"SessionDisplay0"};
 
 struct CommandData {
   int slot;
@@ -96,8 +104,8 @@ bool StagePackage(const std::filesystem::path& package,
 }
 
 // The UMDF host reads VDDPATH on driver entry, then vdd_settings.xml on
-// each device arrival. Keep one private directory for the lifetime of both
-// slots, but point VDDPATH there only while PnP brings up a device. Never
+// each device arrival. Keep one private directory for the helper's lifetime,
+// but point VDDPATH there only while PnP brings up a device. Never
 // write through another application's path or edit its XML.
 class SettingsPath {
  public:
@@ -191,7 +199,7 @@ bool ResolveSource(PCWSTR instance, Mode mode, CommandResult* result) {
 struct DeviceSlots {
   std::filesystem::path directory;
   std::string settings;
-  HSWDEVICE devices[2]{};
+  HSWDEVICE devices[std::size(kInstanceIds)]{};
 
   ~DeviceSlots() {
     for (auto device : devices) if (device) SwDeviceClose(device);
@@ -218,7 +226,8 @@ struct DeviceSlots {
   }
 
   DWORD Apply(const CommandData& command, CommandResult* result) {
-    if (command.slot < 0 || command.slot > 1) return ERROR_INVALID_PARAMETER;
+    if (command.slot < 0 || command.slot >= static_cast<int>(std::size(devices)))
+      return ERROR_INVALID_PARAMETER;
     auto& device = devices[command.slot];
     if (command.mode == Mode{}) {
       if (device) SwDeviceClose(device);
@@ -238,9 +247,10 @@ struct DeviceSlots {
     if (!arrival.event.value) return GetLastError();
     SW_DEVICE_CREATE_INFO info{};
     info.cbSize = sizeof(info);
-    info.pszInstanceId = command.slot ? L"SuperScreen1" : L"SuperScreen0";
+    info.pszInstanceId = kInstanceIds[command.slot];
     info.pszzHardwareIds = L"MttVDD\0";  // The INF's software-device hardware ID.
-    info.pszDeviceDescription = L"Farlink Super Screen";
+    info.pszDeviceDescription = command.slot == kSessionSlot
+        ? L"Farlink Session Display" : L"Farlink Super Screen";
     info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesDriverRequired;
     const HRESULT hr = SwDeviceCreate(L"FarlinkMttVDD", L"HTREE\\ROOT\\0", &info,
                                       0, nullptr, DeviceCreated, &arrival, &device);
@@ -263,6 +273,122 @@ struct DeviceSlots {
     return ERROR_SUCCESS;
   }
 };
+
+struct DesktopSource {
+  std::wstring name;
+  POINTL position;
+  DWORD width;
+  DWORD height;
+  bool primary;
+};
+
+// Capture the pre-plug layout in physical pixels. Align with the top of the
+// rightmost screen, even if that screen is entirely above/below the primary.
+bool ReadDesktopLayout(std::vector<DesktopSource>* sources, POINTL* origin) {
+  int64_t right = 0;
+  bool have_primary = false;
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+    if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+        (adapter.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER)) continue;
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplaySettingsExW(adapter.DeviceName, ENUM_CURRENT_SETTINGS, &mode, 0))
+      return false;
+    const bool primary = (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+    have_primary = have_primary || primary;
+    sources->push_back({adapter.DeviceName, mode.dmPosition, mode.dmPelsWidth,
+                        mode.dmPelsHeight, primary});
+    const int64_t edge = static_cast<int64_t>(mode.dmPosition.x) + mode.dmPelsWidth;
+    if (edge > right) {
+      right = edge;
+      origin->y = mode.dmPosition.y;
+    }
+  }
+  if (!have_primary || right <= 0 || right > (std::numeric_limits<LONG>::max)())
+    return false;
+  origin->x = static_cast<LONG>(right);
+  return true;
+}
+
+bool MatchesDesktopSource(const DesktopSource& source, DWORD refresh = 0) {
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  if (!EnumDisplaySettingsExW(source.name.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) ||
+      current.dmPosition.x != source.position.x || current.dmPosition.y != source.position.y ||
+      current.dmPelsWidth != source.width || current.dmPelsHeight != source.height ||
+      (refresh && current.dmDisplayFrequency != refresh)) return false;
+  return true;
+}
+
+bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
+                        const DesktopSource& session, DWORD refresh) {
+  // Check active attachments as well as modes. A detached adapter can still
+  // advertise its last settings while Windows is processing the hotplug.
+  size_t matched = 0;
+  bool extended = false;
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+    if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+    const bool primary = (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+    if (_wcsicmp(adapter.DeviceName, session.name.c_str()) == 0) {
+      if (primary || !MatchesDesktopSource(session, refresh)) return false;
+      extended = true;
+      continue;
+    }
+    const auto original = std::find_if(desktop.begin(), desktop.end(), [&](const auto& source) {
+      return _wcsicmp(source.name.c_str(), adapter.DeviceName) == 0;
+    });
+    if (original == desktop.end()) continue;
+    if (primary != original->primary || !MatchesDesktopSource(*original)) return false;
+    ++matched;
+  }
+  return extended && matched == desktop.size();
+}
+
+bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
+                          const DesktopSource& session, DWORD refresh,
+                          std::string* key, std::string* error) {
+  // An occupied source may be driving an existing monitor in clone mode.
+  // Only the new software device may be the subject of a mode change.
+  if (std::any_of(desktop.begin(), desktop.end(), [&](const auto& source) {
+        return _wcsicmp(source.name.c_str(), session.name.c_str()) == 0;
+      })) {
+    if (error) *error = "session_virtual_source_in_use";
+    return false;
+  }
+  if (!SessionLayoutReady(desktop, session, refresh)) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT |
+                    DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    mode.dmPosition = session.position;
+    mode.dmPelsWidth = session.width;
+    mode.dmPelsHeight = session.height;
+    mode.dmBitsPerPel = 32;
+    mode.dmDisplayFrequency = refresh;
+    // Temporary, device-specific change. Never save a topology or set primary.
+    LONG result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
+    if (result == DISP_CHANGE_SUCCESSFUL)
+      result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, 0, nullptr);
+    if (result != DISP_CHANGE_SUCCESSFUL) {
+      if (error) *error = "session_virtual_extend_failed:" + std::to_string(result);
+      return false;
+    }
+  }
+  const auto ready = [&] {
+    return SessionLayoutReady(desktop, session, refresh) &&
+           WindowsResolutionDeviceKey(session.name, *key);
+  };
+  if (WaitForDisplayReadiness(5000, ready, [] { return false; },
+          [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); })) return true;
+  if (error) *error = "session_virtual_layout_unavailable";
+  return false;
+}
 
 bool Failure(std::string* error, DWORD code) {
   if (error) *error = (code == ERROR_ACCESS_DENIED || code == ERROR_CANCELLED ||
@@ -391,11 +517,14 @@ bool MttVddDisplay::Command(int slot, Mode mode, std::wstring* device, std::stri
 }
 
 bool MttVddDisplay::Add(Mode mode, std::wstring* device, std::string* error) {
+  return AddSlot(active_slot_ == 0 ? 1 : 0, mode, device, error);
+}
+
+bool MttVddDisplay::AddSlot(int slot, Mode mode, std::wstring* device, std::string* error) {
   if (pipe_ == INVALID_HANDLE_VALUE && !Start(mode, error)) {
     Close();
     return false;
   }
-  const int slot = active_slot_ == 0 ? 1 : 0;
   if (!Command(slot, mode, device, error)) {
     if (active_slot_ < 0) Close();
     return false;
@@ -423,6 +552,65 @@ void MttVddDisplay::Close() {
     process_ = nullptr;
   }
   active_slot_ = previous_slot_ = -1;
+}
+
+bool SessionVirtualDisplayWin::IsSupported() {
+  return MttVddDisplay::Available();
+}
+
+bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
+                                      std::string* out_display_key,
+                                      std::string* out_error) {
+  if (out_error) out_error->clear();
+  if (!device_.empty()) {
+    if (out_error) *out_error = "session_virtual_already_created";
+    return false;
+  }
+  if (!IsSupported()) {
+    if (out_error) *out_error = "session_virtual_driver_unavailable";
+    return false;
+  }
+  std::vector<DesktopSource> desktop;
+  POINTL origin{};
+  if (!ReadDesktopLayout(&desktop, &origin)) {
+    if (out_error) *out_error = "session_virtual_desktop_unavailable";
+    return false;
+  }
+  constexpr Mode mode{1920, 1080, 60};
+  DesktopSource session{{}, origin, static_cast<DWORD>(mode.width),
+                        static_cast<DWORD>(mode.height), false};
+  if (!display_.AddSlot(kSessionSlot, mode, &session.name, out_error)) return false;
+  if (!ExtendSessionDisplay(desktop, session, static_cast<DWORD>(mode.refresh_hz),
+                            &key_, out_error)) {
+    display_.Close();
+    key_.clear();
+    return false;
+  }
+  device_ = std::move(session.name);
+  if (out_display_device) *out_display_device = WideToUtf8(device_);
+  if (out_display_key) *out_display_key = key_;
+  return true;
+}
+
+bool SessionVirtualDisplayWin::Release(std::string* out_error) {
+  if (out_error) out_error->clear();
+  if (device_.empty()) return true;
+  // Dropping our private helper pipe closes only this helper's HSWDEVICE.
+  // A service-launched helper may still be processing EOF when Close returns.
+  display_.Close();
+  const auto removed = [&] {
+    if (!IsAnyVirtualDisplayDevice(device_)) return true;
+    std::string current;
+    return WindowsResolutionDeviceKey(device_, current) && current != key_;
+  };
+  if (!WaitForDisplayReadiness(5000, removed, [] { return false; },
+          [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); })) {
+    if (out_error) *out_error = "session_virtual_removal_pending";
+    return false;
+  }
+  device_.clear();
+  key_.clear();
+  return true;
 }
 
 }  // namespace crossdesk

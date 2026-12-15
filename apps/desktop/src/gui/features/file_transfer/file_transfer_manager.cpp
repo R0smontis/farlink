@@ -656,6 +656,11 @@ bool FileTransferManager::OpenBrowser(const std::string& remote) {
   return true;
 }
 
+uint32_t FileTransferManager::RequestThumbnails(const std::string& remote,
+    const std::vector<std::string>& paths, int size, bool local) {
+  return browser_.Thumbnails(remote, paths, size, local);
+}
+
 void FileTransferManager::CancelBrowserTransfer(const std::string& remote, uint32_t file_id) {
   for (const auto& info : BrowserTransfers(remote)) {
     if (info.file_id != file_id) continue;

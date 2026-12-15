@@ -1,4 +1,6 @@
 import AVFoundation
+import ApplicationServices
+import Carbon.HIToolbox
 import Cocoa
 import CoreGraphics
 import CoreVideo
@@ -122,16 +124,22 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
   private var sessionViewController: FlutterViewController?
+  private var fileTransferWindow: NSWindow?
   private var sessionDrag: (core: UnsafeMutableRawPointer, invoke: FarlinkShellDragViewC)?
-  private var closingSessionProgrammatically = false
   private var savedNormalFrame: NSRect?
   private var savedMinSize: NSSize?
   private var savedPreSessionFrame: NSRect?
   private var savedPreSessionMinSize: NSSize?
   private var mainWindowObservers: [NSObjectProtocol] = []
-  private var sessionWindowObservers: [NSObjectProtocol] = []
   private var preFullscreenFrame: NSRect?
+  private var captureSystemKeys = false
+  private var captureOptionTab = true
+  private var captureFunctionKeys = false
+  private var systemKeyTap: CFMachPort?
+  private var systemKeySource: CFRunLoopSource?
+  private var interceptedKeys: [Int: Int] = [:]
   private var pointerLocked = false
+  private var pointerSuspended = false
   private var cursorHiddenForLock = false
   private var pointerLockMonitor: Any?
   private var pointerEscapeMonitor: Any?
@@ -166,17 +174,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   deinit {
+    stopSystemKeyTap()
     clearRemoteCursor()
     unlockPointer()
     let center = NotificationCenter.default
     for observer in mainWindowObservers {
       center.removeObserver(observer)
     }
-    for observer in sessionWindowObservers {
-      center.removeObserver(observer)
-    }
-    mainWindowObservers.removeAll()
-    sessionWindowObservers.removeAll()
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -281,6 +285,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       }
       result(nil)
 
+    case "quitApplication":
+      result(nil)
+      // Let Flutter finish replying before termination tears down the engine.
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+
     case "getSessionWindowFrame":
       result(sessionWindow.map { framePayload(savedNormalFrame ?? preFullscreenFrame ?? $0.frame) })
 
@@ -338,9 +347,14 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       if args["enabled"] as? Bool == true {
         result(lockPointer())
       } else {
-        unlockPointer()
+        unlockPointer(temporary: args["temporary"] as? Bool == true)
         result(true)
       }
+
+    case "setSystemKeyCapture":
+      captureOptionTab = args["captureOptionTab"] as? Bool ?? true
+      captureFunctionKeys = args["captureFunctionKeys"] as? Bool ?? false
+      result(setSystemKeyCapture(args["enabled"] as? Bool == true))
 
     case "setRemoteCursor":
       setRemoteCursor(args)
@@ -366,6 +380,26 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       let height = (args["height"] as? NSNumber)?.doubleValue ?? 700.0
       let viewId = openSessionWindow(title: title, width: width, height: height)
       result(viewId.map { NSNumber(value: $0) })
+
+    case "openFileTransferWindow":
+      let title = args["title"] as? String ?? "Farlink"
+      let width = (args["width"] as? NSNumber)?.doubleValue ?? 960
+      let height = (args["height"] as? NSNumber)?.doubleValue ?? 640
+      var origin: NSPoint?
+      if let x = (args["x"] as? NSNumber)?.doubleValue,
+         let y = (args["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite {
+        origin = NSPoint(x: x, y: y)
+      }
+      let viewId = openFileTransferWindow(title: title, width: width, height: height, origin: origin)
+      result(viewId.map { NSNumber(value: $0) })
+
+    case "closeFileTransferWindow":
+      closeFileTransferWindow()
+      result(nil)
+
+    case "focusFileTransferWindow":
+      if let win = fileTransferWindow { focusWindow(win) }
+      result(nil)
 
     case "closeSessionWindow":
       closeSessionWindow()
@@ -439,6 +473,121 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
 
+  // MARK: - Foreground session keyboard capture
+
+  private var sessionHasFocus: Bool {
+    NSApp.isActive && activeSessionTargetWindow?.isKeyWindow == true
+  }
+
+  @discardableResult
+  private func setSystemKeyCapture(_ enabled: Bool) -> Bool {
+    captureSystemKeys = enabled
+    guard enabled else {
+      stopSystemKeyTap()
+      return true
+    }
+    return startSystemKeyTap()
+  }
+
+  @discardableResult
+  private func startSystemKeyTap() -> Bool {
+    guard captureSystemKeys else { return false }
+    guard AXIsProcessTrusted() else {
+      setSystemKeyCapture(false)
+      return false
+    }
+    guard sessionHasFocus, systemKeyTap == nil else { return true }
+    let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+      | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+    guard let tap = CGEvent.tapCreate(
+      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+      eventsOfInterest: mask, callback: { _, type, event, context in
+        guard let context else { return Unmanaged.passUnretained(event) }
+        let plugin = Unmanaged<FarlinkNativePlugin>.fromOpaque(context).takeUnretainedValue()
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+          plugin.releaseInterceptedKeys()
+          if let tap = plugin.systemKeyTap, plugin.captureSystemKeys, plugin.sessionHasFocus {
+            CGEvent.tapEnable(tap: tap, enable: true)
+          }
+        } else if plugin.interceptSystemKey(type, event: event) {
+          return nil
+        }
+        return Unmanaged.passUnretained(event)
+      }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+    ), let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+      captureSystemKeys = false
+      return false
+    }
+    systemKeyTap = tap
+    systemKeySource = source
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+    return true
+  }
+
+  private func stopSystemKeyTap() {
+    if let tap = systemKeyTap {
+      CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
+      systemKeyTap = nil
+    }
+    if let source = systemKeySource {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+      systemKeySource = nil
+    }
+    releaseInterceptedKeys()
+  }
+
+  private static let functionKeyCodes = [
+    kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+    kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+  ]
+
+  private func interceptSystemKey(_ type: CGEventType, event: CGEvent) -> Bool {
+    guard captureSystemKeys, sessionHasFocus, type == .keyDown || type == .keyUp else {
+      return false
+    }
+    let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+    let flags = event.flags
+    // Match the up to its original down even when Option has already gone up.
+    if type == .keyUp {
+      guard let vk = interceptedKeys.removeValue(forKey: key) else { return false }
+      sendInterceptedKey(vk, down: false, flags: flags)
+      return true
+    }
+    guard !flags.contains(.maskCommand), !flags.contains([.maskControl, .maskAlternate]) else {
+      return false
+    }
+    let vk: Int
+    if let existing = interceptedKeys[key] {
+      vk = existing
+    } else if captureOptionTab, key == kVK_Tab, flags.contains(.maskAlternate) {
+      vk = 0x09
+    } else if captureFunctionKeys, let index = Self.functionKeyCodes.firstIndex(of: key) {
+      vk = 0x70 + index // VK_F1 ... VK_F20
+    } else {
+      return false
+    }
+    interceptedKeys[key] = vk
+    sendInterceptedKey(vk, down: true, flags: flags)
+    return true
+  }
+
+  private func sendInterceptedKey(_ vk: Int, down: Bool, flags: CGEventFlags) {
+    channel.invokeMethod("onInterceptedKey", arguments: [
+      "vk": vk, "down": down, "alt": flags.contains(.maskAlternate),
+      "ctrl": flags.contains(.maskControl), "shift": flags.contains(.maskShift),
+      "win": flags.contains(.maskCommand),
+    ])
+  }
+
+  private func releaseInterceptedKeys() {
+    for vk in interceptedKeys.values { sendInterceptedKey(vk, down: false, flags: []) }
+    interceptedKeys.removeAll(keepingCapacity: true)
+  }
+
+  // MARK: - Pointer lock
+
   private func centerPointer(in flutterView: NSView) -> Bool {
     guard let win = flutterView.window, let primary = NSScreen.screens.first else { return false }
     let visible = flutterView.visibleRect
@@ -453,12 +602,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func lockPointer() -> Bool {
-    guard NSApp.isActive, let win = activeSessionTargetWindow,
+    guard sessionHasFocus, let win = activeSessionTargetWindow,
           let flutterView = sessionViewController?.view ?? mainViewController?.view ?? view,
-          flutterView.window === win else { return false }
-    win.makeKey()
-    guard win.isKeyWindow, win.makeFirstResponder(flutterView) else { return false }
+          flutterView.window === win, win.makeFirstResponder(flutterView) else { return false }
     if pointerLocked { return true }
+    if pointerSuspended { unlockPointer() }
     guard centerPointer(in: flutterView),
           CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
     let events: NSEvent.EventTypeMask = [
@@ -482,7 +630,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
     guard let escape = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: {
       [weak self] event in
-      if event.modifierFlags.contains([.control, .option]) { self?.unlockPointer() }
+      self?.handlePointerModifiers(event.modifierFlags)
       return event
     }) else {
       NSEvent.removeMonitor(monitor)
@@ -510,27 +658,41 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     return true
   }
 
-  private func unlockPointer() {
-    guard pointerLocked else { return }
+  private func handlePointerModifiers(_ flags: NSEvent.ModifierFlags) {
+    if !sessionHasFocus || flags.contains([.control, .option]) {
+      unlockPointer()
+    } else if pointerSuspended && !flags.contains(.option) {
+      unlockPointer()
+      channel.invokeMethod("onPointerLockAltReleased", arguments: nil)
+    }
+  }
+
+  private func unlockPointer(temporary: Bool = false) {
+    guard pointerLocked || pointerSuspended else { return }
+    let wasLocked = pointerLocked
     pointerLocked = false
+    pointerSuspended = temporary && sessionHasFocus
     if let monitor = pointerLockMonitor {
       NSEvent.removeMonitor(monitor)
       pointerLockMonitor = nil
     }
-    if let monitor = pointerEscapeMonitor {
+    if !pointerSuspended, let monitor = pointerEscapeMonitor {
       NSEvent.removeMonitor(monitor)
       pointerEscapeMonitor = nil
     }
     for observer in pointerLockObservers { NotificationCenter.default.removeObserver(observer) }
     pointerLockObservers.removeAll()
-    CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    if wasLocked { CGAssociateMouseAndMouseCursorPosition(boolean_t(1)) }
     if cursorHiddenForLock {
       NSCursor.arrow.set()
       NSCursor.unhide()
       cursorHiddenForLock = false
     }
+    updateCursorObserver()
     applyRemoteCursor()
-    channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false])
+    if wasLocked { channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false]) }
+    // Option may have gone up before Dart's request reached the platform thread.
+    if pointerSuspended { handlePointerModifiers(NSEvent.modifierFlags) }
   }
 
   private func suspendPointer() {
@@ -628,7 +790,17 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     } else {
       remoteCursor = bitmapCursor(args) ?? Self.systemCursor(args["shape"] as? String ?? "default")
     }
-    if remoteCursorObserver == nil {
+    updateCursorObserver()
+    applyRemoteCursor()
+  }
+
+  private func updateCursorObserver() {
+    if !pointerSuspended && remoteCursor == nil {
+      if let observer = remoteCursorObserver {
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        remoteCursorObserver = nil
+      }
+    } else if remoteCursorObserver == nil {
       // FlutterView restores its MouseRegion cursor on the next run-loop turn.
       // Reassert only when changed, after AppKit and Flutter dispatch their events.
       let observer = CFRunLoopObserverCreateWithHandler(
@@ -637,11 +809,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       remoteCursorObserver = observer
       CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
-    applyRemoteCursor()
   }
 
   private func applyRemoteCursor() {
-    guard !pointerLocked, let cursor = remoteCursor, NSCursor.current !== cursor,
+    guard !pointerLocked, let cursor = pointerSuspended ? NSCursor.arrow : remoteCursor,
+          NSCursor.current !== cursor,
           let win = activeSessionTargetWindow, win.isKeyWindow, NSApp.isActive,
           let content = win.contentView,
           content.bounds.contains(content.convert(win.mouseLocationOutsideOfEventStream, from: nil)),
@@ -651,13 +823,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func clearRemoteCursor() {
-    if let observer = remoteCursorObserver {
-      CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
-      remoteCursorObserver = nil
-    }
     if let cursor = remoteCursor, NSCursor.current === cursor { NSCursor.arrow.set() }
     remoteCursor = nil
     cachedCursor = nil
+    updateCursorObserver()
   }
 
   private func registerTexture(remoteId: String, core: UnsafeMutableRawPointer,
@@ -731,14 +900,25 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         queue: .main
       ) { [weak self] _ in
         self?.closeSessionWindow()
+        self?.closeFileTransferWindow()
       }
+    )
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSApplication.didBecomeActiveNotification,
+        object: NSApplication.shared,
+        queue: .main
+      ) { [weak self] _ in self?.startSystemKeyTap() }
     )
     mainWindowObservers.append(
       center.addObserver(
         forName: NSApplication.didResignActiveNotification,
         object: NSApplication.shared,
         queue: .main
-      ) { [weak self] _ in self?.suspendPointer() }
+      ) { [weak self] _ in
+        self?.stopSystemKeyTap()
+        self?.suspendPointer()
+      }
     )
     guard let win = window else { return }
     mainWindowObservers.append(
@@ -747,6 +927,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         object: win,
         queue: .main
       ) { [weak self] _ in
+        self?.startSystemKeyTap()
         guard let self, let controller = self.mainViewController, controller.attached() else { return }
         self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
       }
@@ -757,7 +938,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         object: win,
         queue: .main
       ) { [weak self] _ in
-        self?.suspendPointer()
+        if self?.sessionWindow == nil {
+          self?.stopSystemKeyTap()
+          self?.suspendPointer()
+        }
         guard let self, let controller = self.mainViewController, controller.attached() else { return }
         self.notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: false)
       }
@@ -773,22 +957,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     )
   }
 
-  private func openSessionWindow(title: String, width: Double, height: Double) -> Int64? {
-    if let existingWin = sessionWindow, let existingVc = sessionViewController {
-      existingWin.title = title
-      if existingWin.isMiniaturized {
-        existingWin.deminiaturize(nil)
-      }
-      existingWin.makeKeyAndOrderFront(nil)
-      NSApp.activate(ignoringOtherApps: true)
-      if existingVc.attached() {
-        notifyEngineWindowKey(viewIdentifier: existingVc.viewIdentifier, becameKey: true)
-        channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
-      }
-      return existingVc.viewIdentifier
-    }
-
-    guard let engine = self.engine
+  private func makeAuxiliaryWindow(
+    title: String, width: Double, height: Double, origin: NSPoint?, forSession: Bool
+  ) -> (NSWindow, FlutterViewController)? {
+    guard width.isFinite, height.isFinite, let engine = self.engine
       ?? mainViewController?.engine
       ?? (window?.contentViewController as? FlutterViewController)?.engine else {
       return nil
@@ -800,30 +972,31 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       return nil
     }
 
-    clearRemoteCursor()
-    unlockPointer()
     let vc = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
     let darkBg = NSColor(srgbRed: 0.039, green: 0.043, blue: 0.055, alpha: 1.0)
     vc.backgroundColor = darkBg
 
-    let visible = ((window ?? NSApp.keyWindow)?.screen ?? NSScreen.main)?.visibleFrame
-      ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let screen = origin.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }
+      ?? (window ?? NSApp.keyWindow)?.screen ?? NSScreen.main
+    let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let targetW = max(480, min(CGFloat(width), floor(visible.width * 0.85)))
     let targetH = max(320, min(CGFloat(height), floor(visible.height * 0.85)))
-    let originX = round(visible.midX - targetW / 2.0)
-    let originY = round(visible.midY - targetH / 2.0)
-    let initialRect = NSRect(x: originX, y: originY, width: targetW, height: targetH)
-
-    let win = NSWindow(
-      contentRect: initialRect,
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-      backing: .buffered,
-      defer: false
+    let x = origin?.x ?? round(visible.midX - targetW / 2.0)
+    let y = origin?.y ?? round(visible.midY - targetH / 2.0)
+    let initialRect = NSRect(
+      x: max(visible.minX, min(x, visible.maxX - targetW)),
+      y: max(visible.minY, min(y, visible.maxY - targetH)), width: targetW, height: targetH
     )
+    var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+    if forSession { style.insert(.fullSizeContentView) }
+    let win = NSWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
+    win.tabbingMode = .disallowed
     win.title = title
-    win.titlebarAppearsTransparent = true
-    win.titleVisibility = .hidden
+    if forSession {
+      win.titlebarAppearsTransparent = true
+      win.titleVisibility = .hidden
+    }
     win.isMovableByWindowBackground = false
     win.backgroundColor = darkBg
     win.minSize = NSSize(width: 480, height: 320)
@@ -831,49 +1004,54 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     win.delegate = self
     win.contentViewController = vc
     win.setFrame(initialRect, display: true)
+    return (win, vc)
+  }
 
+  private func openSessionWindow(title: String, width: Double, height: Double) -> Int64? {
+    if let win = sessionWindow, let vc = sessionViewController {
+      win.title = title
+      focusWindow(win)
+      return vc.viewIdentifier
+    }
+    guard let (win, vc) = makeAuxiliaryWindow(
+      title: title, width: width, height: height, origin: nil, forSession: true
+    ) else { return nil }
+    setSystemKeyCapture(false)
+    clearRemoteCursor()
+    unlockPointer()
     savedNormalFrame = nil
     savedMinSize = nil
-    closingSessionProgrammatically = false
     sessionViewController = vc
     sessionWindow = win
-
-    let center = NotificationCenter.default
-    sessionWindowObservers = [
-      center.addObserver(
-        forName: NSWindow.didBecomeKeyNotification,
-        object: win,
-        queue: .main
-      ) { [weak self, weak vc] _ in
-        guard let self else { return }
-        if let vc, vc.attached() {
-          self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
-        }
-        self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
-      },
-      center.addObserver(
-        forName: NSWindow.didResignKeyNotification,
-        object: win,
-        queue: .main
-      ) { [weak self, weak vc] _ in
-        guard let self else { return }
-        self.suspendPointer()
-        if let vc, vc.attached() {
-          self.notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
-        }
-        self.channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": false])
-      },
-    ]
-
-    win.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
-    if vc.attached() {
-      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
-    }
+    focusWindow(win)
     return vc.viewIdentifier
   }
 
+  private func openFileTransferWindow(
+    title: String, width: Double, height: Double, origin: NSPoint?
+  ) -> Int64? {
+    if let win = fileTransferWindow, let vc = win.contentViewController as? FlutterViewController {
+      win.title = title
+      focusWindow(win)
+      return vc.viewIdentifier
+    }
+    guard let (win, vc) = makeAuxiliaryWindow(
+      title: title, width: width, height: height, origin: origin, forSession: false
+    ) else { return nil }
+    fileTransferWindow = win
+    focusWindow(win)
+    return vc.viewIdentifier
+  }
+
+  private func closeFileTransferWindow() {
+    guard let win = fileTransferWindow else { return }
+    fileTransferWindow = nil
+    detachViewController(from: win)
+    win.close()
+  }
+
   private func closeSessionWindow() {
+    setSystemKeyCapture(false)
     clearRemoteCursor()
     unlockPointer()
     guard let win = sessionWindow else { return }
@@ -882,14 +1060,22 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       _ = drag.invoke(drag.core, Unmanaged.passUnretained(target).toOpaque(), nil)
     }
     sessionDrag = nil
-    let center = NotificationCenter.default
-    for observer in sessionWindowObservers {
-      center.removeObserver(observer)
+    detachViewController(from: win)
+    win.close()
+    sessionWindow = nil
+    sessionViewController = nil
+    preFullscreenFrame = nil
+    savedNormalFrame = nil
+    savedMinSize = nil
+    if let mainWin = window, mainWin.isKeyWindow,
+       let controller = mainViewController, controller.attached() {
+      notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
     }
-    sessionWindowObservers.removeAll()
+  }
 
-    closingSessionProgrammatically = true
-    if let vc {
+  private func detachViewController(from win: NSWindow) {
+    win.delegate = nil
+    if let vc = win.contentViewController as? FlutterViewController {
       let disposeSel = NSSelectorFromString("dispose")
       if vc.responds(to: disposeSel) {
         vc.perform(disposeSel)
@@ -901,32 +1087,50 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         }
       }
     }
-    win.delegate = nil
     win.contentViewController = nil
-    win.orderOut(nil)
-    win.close()
-    sessionWindow = nil
-    sessionViewController = nil
-    preFullscreenFrame = nil
-    savedNormalFrame = nil
-    savedMinSize = nil
-    closingSessionProgrammatically = false
-    if let mainWin = window, mainWin.isKeyWindow,
-       let controller = mainViewController, controller.attached() {
-      notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
-    }
   }
 
   private func focusSessionWindow() {
-    guard let win = sessionWindow else { return }
-    if win.isMiniaturized {
-      win.deminiaturize(nil)
-    }
+    if let win = sessionWindow { focusWindow(win) }
+  }
+
+  private func focusWindow(_ win: NSWindow) {
+    if win.isMiniaturized { win.deminiaturize(nil) }
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    if let vc = sessionViewController, vc.attached() {
+    if win.isKeyWindow, let vc = win.contentViewController as? FlutterViewController, vc.attached() {
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    guard let win = notification.object as? NSWindow else { return }
+    if let vc = win.contentViewController as? FlutterViewController, vc.attached() {
+      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+    }
+    if win === sessionWindow {
+      startSystemKeyTap()
+      channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
+    }
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    guard let win = notification.object as? NSWindow else { return }
+    if let vc = win.contentViewController as? FlutterViewController, vc.attached() {
+      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
+    }
+    if win === sessionWindow {
+      stopSystemKeyTap()
+      suspendPointer()
+      channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": false])
+    }
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    guard let win = notification.object as? NSWindow, win === fileTransferWindow else { return }
+    fileTransferWindow = nil
+    detachViewController(from: win)
+    channel.invokeMethod("onFileTransferWindowCloseRequested", arguments: nil)
   }
 
   private func setSessionFullscreen(enabled: Bool) {
@@ -938,7 +1142,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if sender === sessionWindow && !closingSessionProgrammatically {
+    if sender === sessionWindow {
+      setSystemKeyCapture(false)
       unlockPointer()
       DispatchQueue.main.async { [weak self] in
         self?.channel.invokeMethod("onSessionWindowCloseRequested", arguments: nil)

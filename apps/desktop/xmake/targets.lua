@@ -1291,12 +1291,15 @@ function setup_targets()
     target("shell_drag_test")
         set_kind("binary")
         set_default(false)
-        set_languages("c++20")
+        set_languages("c++17")
         add_deps("crossdesk_wire")
         add_packages("nlohmann_json")
-        add_includedirs("apps/desktop/src", "libs/controller/include")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/common",
+            "apps/desktop/src/tools", "libs/controller/include")
         add_files("apps/desktop/tests/shell_drag_test.cpp",
-            "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp")
+            "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp",
+            "apps/desktop/src/gui/features/clipboard/clipboard_file_transfer.cpp",
+            "apps/desktop/src/tools/clipboard_file_promise.cpp")
         if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid") end
 
     if is_os("linux") then

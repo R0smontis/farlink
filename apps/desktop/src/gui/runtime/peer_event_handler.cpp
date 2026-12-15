@@ -828,6 +828,9 @@ void PeerEventHandler::OnNetStatusReport(
   if (props->traversal_mode_ != mode) {
     props->net_traffic_stats_.ResetLatency();
     props->traversal_mode_ = mode;
+    // Smart mode demands an economical stream on a relay and the saved
+    // quality on a direct path.
+    props->preview_needs_sync_ = true;
     LOG_INFO("Net mode: [{}]", int(props->traversal_mode_.load()));
   }
 

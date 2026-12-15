@@ -6,6 +6,11 @@
 #include <cstdlib>
 #include <cerrno>
 #include <deque>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <openssl/evp.h>
+#include <set>
 #include <condition_variable>
 #include <mutex>
 #include <memory>
@@ -16,7 +21,6 @@
 #include <unistd.h>
 #ifdef CROSSDESK_HAS_ATSPI
 #include <atspi/atspi.h>
-#include <dlfcn.h>
 #endif
 extern char** environ;
 
@@ -43,10 +47,12 @@ class LaunchedProcesses {
     wake_.notify_all();
     worker_.join();
   }
-  pid_t Spawn(const std::string& executable, const std::string& argument) {
+  pid_t Spawn(const std::string& executable, const std::string& argument, const std::string& second) {
     std::lock_guard lock(mutex_);
     if (children_.size() >= 128) throw std::runtime_error("BUSY");
-    char* args[] = {const_cast<char*>(executable.c_str()), argument.empty() ? nullptr : const_cast<char*>(argument.c_str()), nullptr};
+    char* args[] = {const_cast<char*>(executable.c_str()),
+                    argument.empty() ? nullptr : const_cast<char*>(argument.c_str()),
+                    second.empty() ? nullptr : const_cast<char*>(second.c_str()), nullptr};
     pid_t pid = 0;
     if (posix_spawn(&pid, executable.c_str(), nullptr, nullptr, args, environ) != 0)
       throw std::runtime_error("APPLICATION_UNAVAILABLE");
@@ -60,10 +66,56 @@ class LaunchedProcesses {
   std::vector<pid_t> children_;
   std::thread worker_;
 };
-json Spawn(const std::string& executable, const std::string& argument = {}) {
+json Spawn(const std::string& executable, const std::string& argument = {}, const std::string& second = {}) {
   static LaunchedProcesses processes;
-  return {{"accepted", true}, {"pid", processes.Spawn(executable, argument)}};
+  return {{"accepted", true}, {"pid", processes.Spawn(executable, argument, second)}};
 }
+namespace fs = std::filesystem;
+std::vector<fs::path> ApplicationFolders() {
+  std::vector<fs::path> roots;
+  if (const auto* home = std::getenv("HOME"); home && *home == '/')
+    roots.emplace_back(fs::path(home) / ".local/share/applications");
+  roots.emplace_back("/usr/share/applications");
+  return roots;
+}
+bool ReadApplication(const fs::path& path, DesktopApplication& app) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec) || fs::file_size(path, ec) > 256 * 1024) return false;
+  std::ifstream file(path);
+  bool section = false, application = false, executable = false;
+  std::string line;
+  while (std::getline(file, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line.front() == '#') continue;
+    if (line.front() == '[') {
+      if (section) break;
+      section = line == "[Desktop Entry]";
+      continue;
+    }
+    if (!section) continue;
+    if (line == "Hidden=true" || line == "NoDisplay=true") return false;
+    if (line == "Type=Application") application = true;
+    if (line.rfind("Exec=", 0) == 0 && line.size() > 5) executable = true;
+    if (line.rfind("Name=", 0) == 0) app.name = DesktopText(line.substr(5));
+    if (line.rfind("Icon=", 0) == 0) app.icon = line.substr(5);
+  }
+  if (!application || !executable || app.name.empty() || DesktopUninstaller(app.name) ||
+      DesktopUninstaller(path.stem().string())) return false;
+  app.path = path.string();
+  return app.path.size() <= 4096 && DesktopText(app.path, 4096) == app.path;
+}
+// The desktop's GdkPixbuf is optional on minimal X11 installations. Load its
+// own GLib symbols with it, as for the system AT-SPI library below.
+struct PixbufApi {
+  void* library = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+  using Load = void* (*)(const char*, int, int, int, void**);
+  using Save = int (*)(void*, char**, size_t*, const char*, void**, ...);
+  using Release = void (*)(void*);
+  Load load = library ? reinterpret_cast<Load>(dlsym(library, "gdk_pixbuf_new_from_file_at_scale")) : nullptr;
+  Save save = library ? reinterpret_cast<Save>(dlsym(library, "gdk_pixbuf_save_to_buffer")) : nullptr;
+  Release unref = library ? reinterpret_cast<Release>(dlsym(library, "g_object_unref")) : nullptr;
+  Release free = library ? reinterpret_cast<Release>(dlsym(library, "g_free")) : nullptr;
+};
 struct XConnection {
   std::shared_ptr<xcb_connection_t> connection;
   xcb_window_t root = 0;
@@ -235,7 +287,52 @@ nlohmann::json DesktopCapabilities() {
 #endif
   return {{"available", true}, {"backend", accessibility ? "linux-atspi" : "linux-x11"},
     {"tree", accessibility}, {"windows", accessibility || std::getenv("DISPLAY") != nullptr},
-    {"launch", true}, {"open_url", access("/usr/bin/xdg-open", X_OK) == 0}};
+    {"launch", true}, {"list_installed_apps", true}, {"open_url", access("/usr/bin/xdg-open", X_OK) == 0}};
+}
+std::vector<DesktopApplication> DesktopInstalledApps() {
+  std::vector<DesktopApplication> apps;
+  std::set<fs::path> seen;
+  for (const auto& root : ApplicationFolders()) {
+    std::error_code ec;
+    fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+    for (; it != end; it.increment(ec)) {
+      const auto& path = it->path();
+      // Per-user Hidden entries also mask their system counterpart.
+      if (path.extension() != ".desktop" || !seen.insert(path.filename()).second) continue;
+      DesktopApplication app;
+      if (ReadApplication(path, app)) apps.push_back(std::move(app));
+    }
+  }
+  return apps;
+}
+std::string DesktopApplicationIcon(const DesktopApplication& app) {
+  static const PixbufApi api;
+  if (!api.load || !api.save || !api.unref || !api.free || app.icon.empty()) return {};
+  fs::path icon = app.icon;
+  if (!icon.is_absolute()) {
+    if (icon.has_parent_path()) return {};
+    for (const auto* location : {"/usr/share/icons/hicolor/32x32/apps", "/usr/share/icons/hicolor/48x48/apps",
+                                 "/usr/share/icons/hicolor/scalable/apps", "/usr/share/pixmaps"}) {
+      const auto candidate = fs::path(location) / (app.icon + (std::strstr(location, "scalable") ? ".svg" : ".png"));
+      if (access(candidate.c_str(), R_OK) == 0) { icon = candidate; break; }
+    }
+    if (!icon.is_absolute()) return {};
+  }
+  std::error_code ec;
+  if (!fs::is_regular_file(icon, ec)) return {};
+  auto* bitmap = api.load(icon.c_str(), 32, 32, 0, nullptr);
+  if (!bitmap) return {};
+  char* buffer = nullptr;
+  size_t size = 0;
+  std::string encoded;
+  if (api.save(bitmap, &buffer, &size, "png", nullptr, static_cast<char*>(nullptr)) && size <= 8192) {
+    encoded.resize(4 * ((size + 2) / 3));
+    EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),
+                    reinterpret_cast<const unsigned char*>(buffer), static_cast<int>(size));
+  }
+  api.free(buffer);
+  api.unref(bitmap);
+  return encoded;
 }
 DesktopSnapshot DesktopWindows() {
 #ifdef CROSSDESK_HAS_ATSPI
@@ -292,6 +389,15 @@ DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
 #endif
 }
 nlohmann::json DesktopLaunch(const std::string& application) {
+  const fs::path path(application);
+  if (path.extension() == ".desktop") {
+    DesktopApplication app;
+    for (const auto& root : ApplicationFolders()) {
+      if (path.parent_path() == root && ReadApplication(path, app))
+        return Spawn("/usr/bin/gio", "launch", application);
+    }
+    throw std::invalid_argument("APPLICATION_UNAVAILABLE");
+  }
   if (application.empty() || application.front() != '/' || access(application.c_str(), X_OK) != 0)
     throw std::invalid_argument("APPLICATION_UNAVAILABLE");
   return Spawn(application);

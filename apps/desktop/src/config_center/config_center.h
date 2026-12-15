@@ -506,7 +506,7 @@ class ConfigCenter {
   std::atomic<std::uint32_t> privacy_cover_color_rgb_{0};
   std::string privacy_cover_image_path_;
   std::atomic<bool> trusted_devices_only_{false};
-  std::atomic<bool> remote_assist_allowed_{false};
+  std::atomic<bool> remote_assist_allowed_{true};
   std::atomic<bool> confirm_incoming_connections_{false};
   std::atomic<bool> host_file_transfer_allowed_{true};
   std::atomic<bool> share_lan_wake_mac_{true};

@@ -65,6 +65,8 @@ struct DisplayResolutionState {
   std::optional<VirtualRequest> virtual_request;
   const char* virtual_error = "";
   static constexpr auto kSourceTimeout = std::chrono::seconds(10);
+  // A Windows host may wait 30 s for its driver helper before it replies.
+  static constexpr auto kVirtualCreateTimeout = std::chrono::seconds(35);
   const char* source_error = "";
 
   // A decoded frame from before a slot rebind cannot identify the new screen.
@@ -80,7 +82,9 @@ struct DisplayResolutionState {
     displays = std::move(actual);
     if (follow && !HasModeTarget(*follow)) follow.reset();
     for (auto it = restored_modes.begin(); it != restored_modes.end();) {
-      const auto& [slot, restored] = *it;
+      // A lambda cannot capture a structured binding before C++20.
+      const auto& slot = it->first;
+      const auto& restored = it->second;
       const bool unchanged = std::any_of(displays.begin(), displays.end(), [&](const auto& d) {
         return d.display_id == slot && d.display_key == restored.key &&
                d.current == restored.mode && d.scale_percent == restored.scale_percent;
@@ -213,10 +217,12 @@ struct DisplayResolutionState {
     return true;
   }
   void ExpireVirtual(Clock::time_point now) {
-    if (virtual_request && now - virtual_request->sent >= kSourceTimeout) {
-      virtual_request.reset();
-      virtual_error = "virtual_unconfirmed";
-    }
+    if (!virtual_request) return;
+    const std::chrono::seconds timeout =
+        virtual_request->create ? kVirtualCreateTimeout : kSourceTimeout;
+    if (now - virtual_request->sent < timeout) return;
+    virtual_request.reset();
+    virtual_error = "virtual_unconfirmed";
   }
 
   void CompleteVirtual(uint32_t id, bool create, bool accepted, const std::string& key,

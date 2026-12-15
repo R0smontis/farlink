@@ -174,8 +174,26 @@ struct RemoteSession {
   PreviewSubscription preview_requested_;
   gallery::PreviewResolutionDebouncer preview_resolution_;
   std::chrono::steady_clock::time_point preview_request_at_{};
+  // A standalone file transfer keeps its data channels but subscribes to no
+  // video or audio. Applied by the next preview subscription.
+  std::atomic<bool> media_paused_for_file_only_{false};
+  // Host replies to this controller's automation requests, oldest first,
+  // until the UI drains them. Each entry is one JSON object with the
+  // request_id, ok, and the host's result fields or its error code.
+  static constexpr std::size_t kMaxAutomationResults = 64;
+  std::mutex automation_results_mutex_;
+  std::deque<std::string> automation_results_;
   std::atomic<bool> clipboard_allowed_{false};
   std::atomic<bool> clipboard_requested_{true};
+  // Focus may move to Finder/Explorer for a paste. Only consent changes
+  // invalidate already published offers, including a rapid off/on toggle.
+  std::atomic<uint64_t> clipboard_file_generation_{0};
+  void SetClipboardStreamFocused(bool focused) { last_focused_stream_.store(focused); }
+  void RevokeClipboardFileOffer() { ++clipboard_file_generation_; }
+  bool ClipboardFileSharingEnabled() const {
+    return !closing_ && connection_status_ == MiniRtcConnectionConnected && stream_window_open_ &&
+           control_mouse_ && !watch_only_ && !view_only_locked_ && clipboard_requested_;
+  }
   std::atomic<uint64_t> input_generation_{0};
   std::atomic<int> gallery_preview_width_{0};
   std::mutex gallery_frame_mutex_;
@@ -241,7 +259,7 @@ struct RemoteSession {
   bool mouse_controller_is_started_ = false;
   // One playback preference for both subscription requests and audio delivery.
   std::atomic<bool> audio_capture_button_pressed_{true};
-  bool control_mouse_ = true;
+  std::atomic<bool> control_mouse_{true};
   // Explicit view-only intent also excludes this session from gallery group input.
   // A background gallery preview alone does not impose that restriction.
   std::atomic<bool> watch_only_{false};

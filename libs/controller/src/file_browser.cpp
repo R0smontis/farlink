@@ -11,36 +11,300 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+#include <wincodec.h>
+#include <wincrypt.h>
+#include <wrl/client.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "uuid.lib")
+#endif
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+#endif
+
 namespace crossdesk {
 namespace {
 using Json = FileBrowser::Json;
 namespace fs = std::filesystem;
 constexpr size_t kPageEntries = 512;
 constexpr size_t kPageBytes = 45000;
+constexpr size_t kThumbnailBatch = 16;
+constexpr size_t kThumbnailBytes = 24 * 1024;  // 32 KiB after base64.
+
+template <typename Map, typename Pred>
+void EraseMatching(Map& map, Pred predicate) {
+  for (auto it = map.begin(); it != map.end();) {
+    if (predicate(*it)) it = map.erase(it);
+    else ++it;
+  }
+}
 fs::path PathFromUtf8(std::string_view value) {
+#if defined(__cpp_char8_t)
   return fs::path(std::u8string(value.begin(), value.end()));
+#else
+  return fs::u8path(value.begin(), value.end());
+#endif
 }
 std::string Utf8(const fs::path& path) {
   const auto value = path.u8string();
   return {value.begin(), value.end()};
 }
+#ifdef _WIN32
+using Microsoft::WRL::ComPtr;
+struct ShellApartment {
+  HRESULT status = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  ~ShellApartment() { if (SUCCEEDED(status)) CoUninitialize(); }
+};
+fs::path KnownFolder(REFKNOWNFOLDERID id) {
+  PWSTR raw = nullptr;
+  if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &raw))) return {};
+  fs::path path(raw);
+  CoTaskMemFree(raw);
+  return path;
+}
+#endif
 fs::path Home() {
 #ifdef _WIN32
-  const auto* home = std::getenv("USERPROFILE");
+  auto home = KnownFolder(FOLDERID_Profile);
+  if (!home.empty()) return home;
 #else
-  const auto* home = std::getenv("HOME");
+  if (const auto* home = std::getenv("HOME"); home && *home) return PathFromUtf8(home);
 #endif
-  return home ? PathFromUtf8(home) : fs::current_path();
+  return fs::current_path();
 }
 Json Failure(const std::string& reason) { return {{"ok", false}, {"error", reason}}; }
 template <typename FileTime>
 auto SystemTime(FileTime time, FileTime file_now, std::chrono::system_clock::time_point system_now) {
-  using Clock = typename FileTime::clock;
-  if constexpr (requires { Clock::to_sys(time); })
-    return std::chrono::time_point_cast<std::chrono::system_clock::duration>(Clock::to_sys(time));
-  else
-    return std::chrono::time_point_cast<std::chrono::system_clock::duration>(time - file_now + system_now);
+  return std::chrono::time_point_cast<std::chrono::system_clock::duration>(time - file_now + system_now);
 }
+Json QuickAccess(const std::function<bool()>& cancelled) {
+  Json entries = Json::array();
+  std::set<fs::path::string_type> seen;
+  const auto add = [&](const fs::path& path, const char* kind) {
+    if (!path.is_absolute()) return;
+    auto key = path.lexically_normal().native();
+#ifdef _WIN32
+    CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+#endif
+    if (!seen.insert(std::move(key)).second) return;
+    const auto text = Utf8(path);
+    if (text.size() > 4096) return;
+    entries.push_back({{"name", path.has_filename() ? Utf8(path.filename()) : text}, {"path", text},
+                       {"kind", kind}, {"directory", true}, {"size", 0}, {"modified", ""}, {"link", false}});
+  };
+#ifdef _WIN32
+  ShellApartment apartment;
+  add(Home(), "home");
+  add(KnownFolder(FOLDERID_Desktop), "desktop");
+  add(KnownFolder(FOLDERID_Downloads), "downloads");
+  add(KnownFolder(FOLDERID_Documents), "documents");
+  add(KnownFolder(FOLDERID_Pictures), "pictures");
+  add(KnownFolder(FOLDERID_Videos), "videos");
+  add(KnownFolder(FOLDERID_Music), "music");
+  ComPtr<IShellItem> quick;
+  ComPtr<IEnumShellItems> items;
+  if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}",
+                                             nullptr, IID_PPV_ARGS(&quick))) &&
+      SUCCEEDED(quick->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&items)))) {
+    ComPtr<IShellItem> item;
+    while (items->Next(1, item.ReleaseAndGetAddressOf(), nullptr) == S_OK) {
+      if (cancelled && cancelled()) return Failure("cancelled");
+      SFGAOF attributes = 0;
+      PWSTR raw = nullptr;
+      if (item->GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM, &attributes) == S_OK &&
+          SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
+        add(fs::path(raw), "pinned");
+        CoTaskMemFree(raw);
+      }
+    }
+  }
+  const DWORD drives = GetLogicalDrives();
+  for (unsigned int index = 0; index < 26; ++index) {
+    if (drives & (1UL << index)) add(std::wstring(1, static_cast<wchar_t>(L'A' + index)) + L":\\", "drive");
+  }
+#else
+  const auto home = Home();
+  add(home, "home");
+  add(home / "Desktop", "desktop");
+  add(home / "Downloads", "downloads");
+  add(home / "Documents", "documents");
+  add(home / "Pictures", "pictures");
+#if defined(__APPLE__) && TARGET_OS_OSX
+  add(home / "Movies", "videos");
+  add(home / "Music", "music");
+  add("/Applications", "applications");
+  std::error_code ec;
+  fs::directory_iterator it("/Volumes", fs::directory_options::skip_permission_denied, ec), end;
+  for (; it != end; it.increment(ec)) {
+    if (cancelled && cancelled()) return Failure("cancelled");
+    if (it->path().filename().native().front() != '.' && it->is_directory(ec)) add(it->path(), "drive");
+  }
+#else
+  add(home / "Videos", "videos");
+  add(home / "Music", "music");
+  add("/", "drive");
+#endif
+#endif
+  if (cancelled && cancelled()) return Failure("cancelled");
+  Json result{{"ok", true}, {"path", "@quick_access"}, {"parent", ""}, {"truncated", false}};
+  result["entries"] = std::move(entries);
+  return result;
+}
+#ifdef _WIN32
+std::string Thumbnail(const fs::path& path, int size) {
+  ComPtr<IShellItemImageFactory> images;
+  if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images)))) return {};
+  HBITMAP handle = nullptr;
+  if (FAILED(images->GetImage({size, size}, SIIGBF_RESIZETOFIT, &handle)) || !handle) return {};
+  ComPtr<IWICImagingFactory> factory;
+  ComPtr<IWICBitmap> bitmap;
+  if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&factory))))
+    factory->CreateBitmapFromHBITMAP(handle, nullptr, WICBitmapIgnoreAlpha, &bitmap);
+  DeleteObject(handle);
+  if (!bitmap) return {};
+  UINT width = 0, height = 0;
+  BYTE jpeg[kThumbnailBytes];
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapEncoder> encoder;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  ComPtr<IWICBitmapSource> rgb;
+  auto format = GUID_WICPixelFormat24bppBGR;
+  if (FAILED(bitmap->GetSize(&width, &height)) ||
+      FAILED(WICConvertBitmapSource(format, bitmap.Get(), &rgb)) ||
+      FAILED(factory->CreateStream(&stream)) ||
+      FAILED(stream->InitializeFromMemory(jpeg, static_cast<DWORD>(sizeof(jpeg)))) ||
+      FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+      FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+      FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+      FAILED(frame->SetSize(width, height)) || FAILED(frame->SetPixelFormat(&format)) ||
+      FAILED(frame->WriteSource(rgb.Get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
+  ULARGE_INTEGER written{};
+  if (FAILED(stream->Seek({}, STREAM_SEEK_CUR, &written)) || written.QuadPart > sizeof(jpeg)) return {};
+  DWORD length = ((written.LowPart + 2) / 3) * 4 + 1;
+  std::string result(length, '\0');
+  if (!CryptBinaryToStringA(jpeg, written.LowPart, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                            result.data(), &length)) return {};
+  result.resize(length);
+  return result;
+}
+#elif defined(__APPLE__) && TARGET_OS_OSX
+// This library is compiled as C++. Invoke the thread-safe NSWorkspace icon
+// lookup through the runtime when Quick Look has no preview (e.g. an .app).
+CGImageRef WorkspaceIcon(CFURLRef url, int size) {
+  using Message = id (*)(id, SEL);
+  auto send = reinterpret_cast<Message>(objc_msgSend);
+  id pool = send(reinterpret_cast<id>(objc_getClass("NSAutoreleasePool")), sel_registerName("new"));
+  id workspace = send(reinterpret_cast<id>(objc_getClass("NSWorkspace")), sel_registerName("sharedWorkspace"));
+  CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+  const auto icon = reinterpret_cast<id (*)(id, SEL, CFStringRef)>(objc_msgSend)(
+      workspace, sel_registerName("iconForFile:"), path);
+  CFRelease(path);
+  CGRect rect = CGRectMake(0, 0, size, size);
+  const auto image = reinterpret_cast<CGImageRef (*)(id, SEL, CGRect*, id, id)>(objc_msgSend)(
+      icon, sel_registerName("CGImageForProposedRect:context:hints:"), &rect, nullptr, nullptr);
+  if (image) CGImageRetain(image);
+  reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(pool, sel_registerName("drain"));
+  return image;
+}
+CGImageRef PreviewImage(CFURLRef url, int size, bool directory) {
+  if (!directory) {
+    auto source = CGImageSourceCreateWithURL(url, nullptr);
+    if (source) {
+      auto pixels = CFNumberCreate(nullptr, kCFNumberIntType, &size);
+      const void* keys[] = {kCGImageSourceCreateThumbnailFromImageIfAbsent,
+                            kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize};
+      const void* values[] = {kCFBooleanTrue, kCFBooleanTrue, pixels};
+      auto options = CFDictionaryCreate(nullptr, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+      auto image = CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+      CFRelease(options);
+      CFRelease(pixels);
+      CFRelease(source);
+      if (image) return image;
+    }
+    using CreatePreview = CGImageRef (*)(CFAllocatorRef, CFURLRef, CGSize, CFDictionaryRef);
+    static const auto create = [] {
+      auto framework = dlopen("/System/Library/Frameworks/QuickLook.framework/QuickLook", RTLD_LAZY | RTLD_LOCAL);
+      return framework ? reinterpret_cast<CreatePreview>(dlsym(framework, "QLThumbnailImageCreate")) : nullptr;
+    }();
+    if (create) {
+      if (auto image = create(nullptr, url, CGSizeMake(size, size), nullptr)) return image;
+    }
+  }
+  return WorkspaceIcon(url, size);
+}
+std::string Thumbnail(const fs::path& path, int size) {
+  std::error_code ec;
+  const bool directory = fs::is_directory(path, ec);
+  const auto& bytes = path.native();
+  auto url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(bytes.data()),
+                                                     static_cast<CFIndex>(bytes.size()), directory);
+  if (!url) return {};
+  auto image = PreviewImage(url, size, directory);
+  CFRelease(url);
+  if (!image) return {};
+  // Icons can be Retina representations. Constrain every source to the same
+  // pixel budget and composite transparent pixels before encoding JPEG.
+  const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+  auto space = CGColorSpaceCreateDeviceRGB();
+  auto context = CGBitmapContextCreate(nullptr, size, size, 8, 0, space, kCGImageAlphaNoneSkipLast);
+  CGColorSpaceRelease(space);
+  if (!context || !width || !height) {
+    if (context) CGContextRelease(context);
+    CGImageRelease(image);
+    return {};
+  }
+  const auto scale = static_cast<CGFloat>(size) / static_cast<CGFloat>(std::max(width, height));
+  const auto w = static_cast<CGFloat>(width) * scale, h = static_cast<CGFloat>(height) * scale;
+  CGContextSetRGBFillColor(context, 1, 1, 1, 1);
+  CGContextFillRect(context, CGRectMake(0, 0, size, size));
+  CGContextDrawImage(context, CGRectMake((size - w) / 2, (size - h) / 2, w, h), image);
+  CGImageRelease(image);
+  auto preview = CGBitmapContextCreateImage(context);
+  CGContextRelease(context);
+  if (!preview) return {};
+  auto data = CFDataCreateMutable(nullptr, 0);
+  auto dest = CGImageDestinationCreateWithData(data, CFSTR("public.jpeg"), 1, nullptr);
+  std::string result;
+  if (dest) {
+    CGImageDestinationAddImage(dest, preview, nullptr);
+    if (CGImageDestinationFinalize(dest) && CFDataGetLength(data) <= static_cast<CFIndex>(kThumbnailBytes)) {
+      // CFData is toll-free bridged to NSData. Copy the base64 string before
+      // draining this worker thread's temporary Cocoa objects.
+      using Message = id (*)(id, SEL);
+      auto send = reinterpret_cast<Message>(objc_msgSend);
+      id pool = send(reinterpret_cast<id>(objc_getClass("NSAutoreleasePool")), sel_registerName("new"));
+      auto encoded = reinterpret_cast<id (*)(id, SEL, unsigned long)>(objc_msgSend)(
+          reinterpret_cast<id>(data), sel_registerName("base64EncodedStringWithOptions:"), 0);
+      if (encoded) result = reinterpret_cast<const char* (*)(id, SEL)>(objc_msgSend)(encoded, sel_registerName("UTF8String"));
+      reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(pool, sel_registerName("drain"));
+    }
+    CFRelease(dest);
+  }
+  CFRelease(data);
+  CGImageRelease(preview);
+  return result;
+}
+#else
+std::string Thumbnail(const fs::path&, int) { return {}; }
+#endif
+
 std::pair<std::string, size_t> ParseCursor(const std::string& cursor) {
   const auto split = cursor.find(':');
   if (cursor.size() > 64 || split == std::string::npos || !split)
@@ -168,7 +432,7 @@ void FileBrowser::Run() {
       if (!jobs_.empty()) { work = std::move(jobs_.front()); jobs_.pop_front(); }
     }
     try { if (work) work(); } catch (...) { /* Invalid peer data cannot kill the worker. */ }
-    std::erase_if(directory_snapshots_, [](const auto& entry) {
+    EraseMatching(directory_snapshots_, [](const auto& entry) {
       return Clock::now() >= entry.second.expires;
     });
     for (auto it = pending_.begin(); it != pending_.end();) {
@@ -192,10 +456,10 @@ void FileBrowser::Report(const std::string& peer, Json result, bool notify_peer,
   Publish(peer, 0, result);
   if (notify_peer) {
     result["op"] = "notice"; result["id"] = next_id_++;
-    SendMessage(peer, std::move(result));
+    SendFrame(peer, std::move(result));
   }
 }
-bool FileBrowser::SendMessage(const std::string& peer, Json message) {
+bool FileBrowser::SendFrame(const std::string& peer, Json message) {
   { std::lock_guard lock(mutex_);
     if (stopping_ || (peer == active_peer_ && generations_[peer] != active_generation_)) return false;
   }
@@ -229,15 +493,15 @@ void FileBrowser::Disconnect(const std::string& peer) {
   {
     std::lock_guard lock(mutex_);
     ++generations_[peer]; events_.erase(peer);
-    std::erase_if(listings_, [&](auto& entry) {
+    EraseMatching(listings_, [&](auto& entry) {
       if (entry.second->peer != peer) return false;
       entry.second->cancelled = true;
       return true;
     });
   }
   Post(peer, [this, peer] {
-    std::erase_if(pending_, [&](const auto& entry) { return entry.second.peer == peer; });
-    std::erase_if(directory_snapshots_, [&](const auto& entry) { return entry.first.first == peer; });
+    EraseMatching(pending_, [&](const auto& entry) { return entry.second.peer == peer; });
+    EraseMatching(directory_snapshots_, [&](const auto& entry) { return entry.first.first == peer; });
     Publish(peer, 0, Failure("disconnected"));
   });
 }
@@ -247,7 +511,7 @@ void FileBrowser::Request(const std::string& peer, Json message,
   const auto id = next_id_++;
   message["id"] = id;
   pending_.emplace(id, Pending{peer, active_generation_, Clock::now() + std::chrono::seconds(12), std::move(complete)});
-  if (!SendMessage(peer, std::move(message))) {
+  if (!SendFrame(peer, std::move(message))) {
     auto done = std::move(pending_.at(id).complete); pending_.erase(id);
     done(Failure("disconnected"));
   }
@@ -275,8 +539,115 @@ void FileBrowser::CancelList(const std::string& peer, uint32_t id) {
     found->second->cancelled = true;
     listings_.erase(found);
   }
-  if (const auto events = events_.find(peer); events != events_.end())
-    std::erase_if(events->second, [id](const auto& event) { return event.id == id; });
+  if (const auto events = events_.find(peer); events != events_.end()) {
+    auto& queue = events->second;
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+        [id](const auto& event) { return event.id == id; }), queue.end());
+  }
+}
+uint32_t FileBrowser::Thumbnails(const std::string& peer, const std::vector<std::string>& paths,
+                                 int size, bool local) {
+  const auto id = next_id_++;
+  if (paths.empty() || paths.size() > kThumbnailBatch || size < 16 || size > 128 ||
+      std::any_of(paths.begin(), paths.end(), [](const auto& path) {
+        return path.empty() || path.size() > 4096 || path.find('\0') != std::string::npos;
+      })) {
+    Post(peer, [this, peer, id] { Publish(peer, id, Failure("invalid_request")); });
+    return id;
+  }
+  Post(peer, [this, peer, id, paths, size, local] {
+    Json request{{"op", "thumbnail"}, {"paths", paths}, {"size", size}};
+    if (local) {
+      auto result = RenderThumbnails(peer, request, true);
+      result["op"] = "thumbnail";
+      Publish(peer, id, std::move(result));
+    } else {
+      auto batch = std::make_shared<ThumbnailBatch>();
+      batch->id = id;
+      batch->peer = peer;
+      batch->request = std::move(request);
+      RequestThumbnails(batch);
+    }
+  });
+  return id;
+}
+void FileBrowser::RequestThumbnails(const std::shared_ptr<ThumbnailBatch>& batch) {
+  // The two filesystems may have different path syntax. Only the serving
+  // side interprets absolute paths. Each round trip uses its own wire ID.
+  if (batch->request.dump().size() > kPageBytes) {
+    Publish(batch->peer, batch->id, Failure("invalid_request"));
+    return;
+  }
+  Request(batch->peer, batch->request, [this, batch](const Json& reply) {
+    if (!reply.value("ok", false)) {
+      Publish(batch->peer, batch->id, reply);
+      return;
+    }
+    auto& paths = batch->request.at("paths").get_ref<Json::array_t&>();
+    const auto it = reply.find("items");
+    if (it == reply.end() || !it->is_array() || it->empty() || it->size() > paths.size()) {
+      Publish(batch->peer, batch->id, Failure("invalid_thumbnail"));
+      return;
+    }
+    size_t index = 0;
+    for (const auto& row : *it) {
+      if (!row.is_object() || !row.contains("path") || row["path"] != paths[index++] ||
+          !row.contains("data_b64") || !row["data_b64"].is_string() ||
+          row["data_b64"].get_ref<const std::string&>().size() > kThumbnailBytes * 4 / 3 ||
+          !row.contains("mime") || (row["mime"] != "image/jpeg" && row["mime"] != "image/png" && row["mime"] != "")) {
+        Publish(batch->peer, batch->id, Failure("invalid_thumbnail"));
+        return;
+      }
+      batch->items.push_back(row);
+    }
+    if (index == paths.size()) {
+      Json result{{"ok", true}, {"op", "thumbnail"}, {"truncated", false}};
+      result["items"] = std::move(batch->items);
+      Publish(batch->peer, batch->id, std::move(result));
+      return;
+    }
+    paths.erase(paths.begin(), paths.begin() + static_cast<Json::array_t::difference_type>(index));
+    RequestThumbnails(batch);
+  });
+}
+FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const Json& message, bool local) {
+  const auto& paths = message.at("paths");
+  const auto requested_size = message.value("size", Json(96));
+  if (!paths.is_array() || paths.empty() || paths.size() > kThumbnailBatch ||
+      !requested_size.is_number_integer() || requested_size < 16 || requested_size > 128)
+    return Failure("invalid_request");
+  const int size = requested_size.get<int>();
+#ifdef _WIN32
+  ShellApartment apartment;
+#endif
+  Json items = Json::array();
+  size_t bytes = 0;
+  for (const auto& value : paths) {
+    if (!Current(peer, active_generation_) || (!local && allow_ && !allow_(peer))) return Failure("disconnected");
+    if (!value.is_string()) return Failure("invalid_path");
+    const auto& text = value.get_ref<const std::string&>();
+    if (text.empty() || text.size() > 4096 || text.find('\0') != std::string::npos) return Failure("invalid_path");
+    const auto path = PathFromUtf8(text);
+    if (!path.is_absolute()) return Failure("invalid_path");
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    std::string data;
+    if (fs::is_regular_file(status) || fs::is_directory(status)) data = Thumbnail(path, size);
+    Json row{{"path", text}, {"data_b64", ""}, {"mime", data.empty() ? "" : "image/jpeg"}};
+    if (!local) {
+      const auto encoded = row.dump().size() + 1 + data.size();
+      if (bytes + encoded > kPageBytes) {
+        if (items.empty()) return Failure("invalid_path");
+        break;
+      }
+      bytes += encoded;
+    }
+    row["data_b64"] = std::move(data);
+    items.push_back(std::move(row));
+  }
+  Json result{{"ok", true}, {"truncated", items.size() < paths.size()}};
+  result["items"] = std::move(items);
+  return result;
 }
 uint32_t FileBrowser::MakeDirectory(const std::string& peer, const std::string& path,
                                     const std::string& name, bool local) {
@@ -299,7 +670,8 @@ void FileBrowser::FinishList(const std::shared_ptr<Listing>& listing, Json resul
   if (listing->cancelled || stopping_ || generations_[listing->peer] != listing->generation) return;
   listings_.erase(listing->id);
   auto& events = events_[listing->peer];
-  std::erase_if(events, [&](const auto& event) { return event.id == listing->id; });
+  events.erase(std::remove_if(events.begin(), events.end(),
+      [&](const auto& event) { return event.id == listing->id; }), events.end());
   if (events.size() < 512) events.push_back({listing->id, std::move(result)});
 }
 void FileBrowser::ReleaseList(const std::string& peer, const std::string& cursor) {
@@ -401,6 +773,7 @@ void FileBrowser::Handle(const std::string& peer, Json message) {
 
 FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::function<bool()>& cancelled) {
   try {
+    if (value == "@quick_access") return QuickAccess(cancelled);
     Json entries = Json::array();
     if (value == "@roots") {
 #ifdef _WIN32
@@ -506,6 +879,7 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
   try {
     const auto op = Text(message, "op");
     if (op == "list") result = DirectoryPage(peer, message);
+    else if (op == "thumbnail") result = RenderThumbnails(peer, message, false);
     else if (op == "mkdir") result = CreateFolder(Text(message, "path"), Text(message, "name"));
     else if (op == "list_cancel") {
       const auto [token, _] = ParseCursor(Text(message, "cursor"));
@@ -544,9 +918,10 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
       result = {{"ok", true}, {"message", "queued"}};
     } else throw std::runtime_error("unsupported");
   } catch (const std::exception& error) { result = Failure(error.what()); }
-  if (message.contains("transfer_id")) result["transfer_id"] = Text(message, "transfer_id");
+  if (message.contains("transfer_id") && message.value("op", "") != "thumbnail")
+    result["transfer_id"] = Text(message, "transfer_id");
   result["op"] = "reply"; result["id"] = message.at("id");
-  SendMessage(peer, std::move(result));
+  SendFrame(peer, std::move(result));
 }
 
 void FileBrowser::Upload(const std::string& peer, const std::vector<std::string>& paths,

@@ -15,11 +15,10 @@ class DxgiCursorState {
  public:
   void BeginOutput(void* monitor, bool software_cursor) {
     std::lock_guard<std::mutex> lock(mutex_);
-    // usbmmidd can composite the cursor into the desktop without ever sending
-    // a separate pointer update. Preserve this output-specific default across
-    // privacy restoration; an explicit DXGI update can still override it.
+    // Only use the legacy usbmmidd hint to avoid drawing a second host cursor.
+    // It is never evidence that a controller should hide its local cursor.
     software_cursor_monitor_ = software_cursor ? monitor : nullptr;
-    embedded_monitor_ = HiddenLocked() ? nullptr : software_cursor_monitor_;
+    ClearPointerStateLocked();
   }
 
   void Update(int64_t last_mouse_update_time, bool separate_pointer_visible,
@@ -29,12 +28,23 @@ class DxgiCursorState {
     if (last_mouse_update_time == 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (HiddenLocked()) return;
-    embedded_monitor_ = separate_pointer_visible ? nullptr : monitor;
+    if (separate_pointer_visible || !monitor) {
+      if (separate_pointer_visible) software_cursor_monitor_ = nullptr;
+      ClearPointerStateLocked();
+      return;
+    }
+    // Clicks and drag transitions can briefly hide the pointer plane without
+    // drawing a cursor into the desktop. Count only real updates on this output.
+    if (pending_monitor_ != monitor) {
+      ClearPointerStateLocked();
+      pending_monitor_ = monitor;
+    }
+    if (!embedded_monitor_ && ++hidden_updates_ >= 3) embedded_monitor_ = monitor;
   }
 
   void Reset() {
     std::lock_guard<std::mutex> lock(mutex_);
-    embedded_monitor_ = nullptr;
+    ClearPointerStateLocked();
     software_cursor_monitor_ = nullptr;
   }
 
@@ -80,12 +90,15 @@ class DxgiCursorState {
 
  private:
   bool HiddenLocked() const { return privacy_cursor_hidden_ || external_cursor_hidden_; }
+  void ClearPointerStateLocked() {
+    embedded_monitor_ = nullptr;
+    pending_monitor_ = nullptr;
+    hidden_updates_ = 0;
+  }
   void RefreshHiddenState(bool previous) {
     if (previous == HiddenLocked()) return;
     ++visibility_revision_;
-    // Discard stale pointer-plane updates, then restore the output's default.
-    // A software-cursor IDD may never send a fresh pointer-plane update.
-    embedded_monitor_ = HiddenLocked() ? nullptr : software_cursor_monitor_;
+    ClearPointerStateLocked();
   }
 
  public:
@@ -94,7 +107,8 @@ class DxgiCursorState {
     return HiddenLocked();
   }
 
-  bool ShouldDrawCursor(bool system_cursor_visible, void* cursor_monitor) const {
+  bool ShouldDrawCursor(bool system_cursor_visible, void* cursor_monitor,
+                        bool requested_embedded = false) const {
     std::lock_guard<std::mutex> lock(mutex_);
     // MagShowSystemCursor(FALSE) hides the local pointer plane without changing
     // CURSOR_SHOWING. DXGI Visible=false then means hidden, not embedded in the
@@ -104,12 +118,15 @@ class DxgiCursorState {
     // A hidden cursor or a pointer on another monitor also makes DXGI report
     // Visible=false. Only suppress a visible cursor on the captured monitor.
     return system_cursor_visible &&
-           (!cursor_monitor || embedded_monitor_ != cursor_monitor);
+           (!cursor_monitor || (embedded_monitor_ != cursor_monitor &&
+            (!requested_embedded || software_cursor_monitor_ != cursor_monitor)));
   }
 
  private:
   mutable std::mutex mutex_;
   void* embedded_monitor_ = nullptr;
+  void* pending_monitor_ = nullptr;
+  unsigned hidden_updates_ = 0;
   void* software_cursor_monitor_ = nullptr;
   bool privacy_cursor_hidden_ = false;
   bool external_cursor_hidden_ = false;

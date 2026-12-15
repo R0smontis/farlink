@@ -64,6 +64,13 @@ void TestLocalDesktopPreferences(const fs::path& dir) {
   auto frontend = writer.GetFrontendPreferences();
   Expect(!frontend.open_at_login && !frontend.clipboard_assist_detect,
          "new profiles must require a choice for login registration and clipboard recognition");
+  std::string portable, error;
+  Expect(writer.IsRemoteAssistAllowed() && writer.IsVideoTrueColor444() &&
+         writer.ExportPortablePreferences(portable, error) &&
+         !Json::parse(portable).at("preferences").contains("flutter_remote_assist_allowed") &&
+         writer.SetRemoteAssistAllowed(false) == 0 && writer.ImportPortablePreferences(portable, error) &&
+         !writer.IsRemoteAssistAllowed() && !ConfigCenter(path).IsRemoteAssistAllowed(),
+         "portable preferences must not reopen assistance on a host that opted out");
   frontend.theme_mode = "dark";
   frontend.accent_color = "glacierBlue";
   frontend.capture_prevent_sleep = false;
@@ -205,7 +212,8 @@ void TestLanWakeMacSharing(const fs::path& dir) {
   Write(invalid_path, "[WrongSection]\nshare_lan_wake_mac=false\n");
   ConfigCenter invalid(invalid_path.string());
   const auto invalid_bytes = Read(invalid_path);
-  Expect(!invalid.ShareLanWakeMac() && invalid.SetShareLanWakeMac(true) != 0 &&
+  Expect(!invalid.IsRemoteAssistAllowed() && invalid.SetRemoteAssistAllowed(true) != 0 &&
+         !invalid.ShareLanWakeMac() && invalid.SetShareLanWakeMac(true) != 0 &&
          !invalid.ShareLanWakeMac() && Read(invalid_path) == invalid_bytes,
          "unreadable profile must not disclose or be overwritten");
 
@@ -395,6 +403,8 @@ void TestInvalidAndAtomic(const fs::path& dir) {
   const auto prior = dir / "original.ini";
   fs::rename(path, prior);
   fs::create_directory(path);
+  Expect(!ConfigCenter(path.string()).IsRemoteAssistAllowed(),
+         "an unreadable existing profile must keep assistance disabled");
   Write(file, valid.dump());
   Expect(!config.ImportPortablePreferencesFile(file, error) && !error.empty() &&
          config.GetLanguage() == ConfigCenter::LANGUAGE::JAPANESE &&

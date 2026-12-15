@@ -17,6 +17,7 @@
 #include <deque>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "windows_cursor_shape.h"
@@ -57,8 +58,8 @@ class WindowsCursorState {
                                  ? CursorHiddenReason::no_pointing_device
                                  : CursorHiddenReason::system_hidden;
     }
-    // The semantic mapper uses default_cursor for both IDC_ARROW and artwork
-    // owned by an application. Only the latter needs a bitmap on the wire.
+    // Keep the semantic fallback even when sending the host's system artwork.
+    // In custom-only mode, distinguish IDC_ARROW from unmapped application art.
     if (state->visible && info.hCursor && encoded_image_b64 &&
         (!custom_images_only || (!arrow && state->shape == RemoteCursorShape::default_cursor))) {
       PopulateCursorBitmap(info.hCursor, state, encoded_image_b64);
@@ -236,8 +237,8 @@ class WindowsCursorState {
     const float scale = QuerySystemDpiScale();
     const uint16_t w16 = static_cast<uint16_t>(raw_w);
     const uint16_t h16 = static_cast<uint16_t>(raw_h);
-    const int16_t hot_x = static_cast<int16_t>(std::clamp<int>(ii.xHotspot, 0, raw_w));
-    const int16_t hot_y = static_cast<int16_t>(std::clamp<int>(ii.yHotspot, 0, raw_h));
+    const int16_t hot_x = static_cast<int16_t>((std::min)(ii.xHotspot, static_cast<DWORD>(raw_w)));
+    const int16_t hot_y = static_cast<int16_t>((std::min)(ii.yHotspot, static_cast<DWORD>(raw_h)));
     const uint64_t hash = HashCursorImage(w16, h16, hot_x, hot_y, scale,
                                           rgba.data(), rgba.size());
     if (hash == 0) return false;

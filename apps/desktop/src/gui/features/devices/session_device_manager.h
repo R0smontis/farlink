@@ -26,6 +26,7 @@
 #include "display_info.h"
 #include "platform/shell_file_drag.h"
 #ifdef _WIN32
+#include "platform/windows/virtual_display/mttvdd_display.h"
 #include "platform/windows/virtual_display/super_screen_manager.h"
 #endif
 #include "features/input/captured_keyboard_queue.h"
@@ -41,6 +42,10 @@ namespace crossdesk {
 
 #ifdef __APPLE__
 class PlatformMouseCapturer;
+#endif
+
+#ifdef _WIN32
+class ScreenCapturerWin;
 #endif
 
 class GuiRuntime;
@@ -169,10 +174,20 @@ public:
   InputOutcome ResetToInitialDisplay();
   size_t HostVideoStreamCount() const;
   bool SessionVirtualSupported() const { return session_virtual_slot_reserved_.load(); }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
+  // One additional output for the session that asked for it. The identity is
+  // the macOS display ID or the Windows provisioning ticket, and zero when no
+  // output can be created now.
   uint32_t CreateSessionVirtualDisplay();
+  // True once the output is published on the reserved stream slot.
   bool BindSessionVirtualDisplay(uint32_t id, std::string& key);
   void ReleaseSessionVirtualDisplay(uint32_t id);
+  // True once the system has removed the output.
+  bool SessionVirtualDisplayGone(uint32_t id);
+#endif
+#ifdef _WIN32
+  // Windows provisions on a worker, which can fail after creation began.
+  bool SessionVirtualDisplayFailed(uint32_t id);
 #endif
 
   // Snapshot of the capture displays. The UI thread refreshes the list every
@@ -258,6 +273,23 @@ private:
   std::unordered_map<std::string, SuperScreenDeadline> super_screen_deadlines_;
   std::chrono::steady_clock::time_point next_super_screen_timeout_poll_{};
 #ifdef _WIN32
+  // The driver helper and the topology change block for seconds, so a single
+  // worker provisions and unplugs the session output. The mutex guards the
+  // phase, the key and the release request; the ticket and the thread belong
+  // to the application thread.
+  enum class SessionVirtualPhase { idle, creating, ready, failed, releasing, stalled };
+  void RunSessionVirtualCreate(ScreenCapturerWin* capturer);
+  void RunSessionVirtualRelease(ScreenCapturerWin* capturer);
+  void ShutdownSessionVirtualDisplay();
+  SessionVirtualDisplayWin session_virtual_display_;
+  std::thread session_virtual_thread_;
+  std::mutex session_virtual_mutex_;
+  SessionVirtualPhase session_virtual_phase_ = SessionVirtualPhase::idle;
+  bool session_virtual_release_requested_ = false;
+  std::string session_virtual_key_;
+  uint32_t session_virtual_id_ = 0;
+  // Set by the worker when it withdrew the stream that was being captured.
+  std::atomic<bool> session_virtual_capture_reset_{false};
   void RefreshCaptureChroma(const std::vector<std::string>& controllers);
   std::atomic<bool> capture_chroma_dirty_{true};
   std::chrono::steady_clock::time_point next_capture_chroma_probe_{};

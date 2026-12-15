@@ -29,7 +29,7 @@ class LocalDeviceState {
     this.passwordChangePending = false,
     this.passwordChangeError = '',
     this.platform = 'unknown',
-    this.version = '1.8.0-beta.8',
+    this.version = '1.8.1',
     this.signalConnected = false,
     this.signalStatus = 'closed',
     this.signalStatusText = '',
@@ -133,7 +133,7 @@ class LocalDeviceState {
       passwordChangePending: j['password_change_pending'] as bool? ?? false,
       passwordChangeError: j['password_change_error'] as String? ?? '',
       platform: j['platform'] as String? ?? 'unknown',
-      version: j['version'] as String? ?? '1.8.0-beta.8',
+      version: j['version'] as String? ?? '1.8.1',
       signalConnected: j['signal_connected'] as bool? ?? false,
       signalStatus: j['signal_status'] as String? ?? 'closed',
       signalStatusText: j['signal_status_text'] as String? ?? '',
@@ -683,6 +683,12 @@ class RemoteSessionState {
     this.trustRejectReason,
     this.platform = 'unknown',
     this.cursorMode = 0,
+    this.relayQualityThrottled = false,
+    this.effectiveQualityPreset,
+    this.effectiveTargetFps,
+    this.clipboardFileState = 'idle',
+    this.clipboardFileCount = 0,
+    this.clipboardFileError = '',
     this.volumePercent = 100,
     this.smallWindowOpacity = 1.0,
     this.ctrlCommandSwap,
@@ -747,6 +753,12 @@ class RemoteSessionState {
     _ => null,
   };
   final int cursorMode;
+  final bool relayQualityThrottled;
+  final int? effectiveQualityPreset;
+  final int? effectiveTargetFps;
+  final String clipboardFileState;
+  final int clipboardFileCount;
+  final String clipboardFileError;
   final int volumePercent;
   final double smallWindowOpacity;
   // Null means the core or current platform pair does not offer the swap.
@@ -795,6 +807,12 @@ class RemoteSessionState {
     bool retireDisplays = false,
     bool? gameMouseActive,
     int? cursorMode,
+    bool? relayQualityThrottled,
+    int? effectiveQualityPreset,
+    int? effectiveTargetFps,
+    String? clipboardFileState,
+    int? clipboardFileCount,
+    String? clipboardFileError,
     int? volumePercent,
     double? smallWindowOpacity,
     bool? ctrlCommandSwap,
@@ -862,6 +880,14 @@ class RemoteSessionState {
       trustRejectReason: trustRejectReason ?? this.trustRejectReason,
       platform: platform ?? this.platform,
       cursorMode: cursorMode ?? this.cursorMode,
+      relayQualityThrottled:
+          relayQualityThrottled ?? this.relayQualityThrottled,
+      effectiveQualityPreset:
+          effectiveQualityPreset ?? this.effectiveQualityPreset,
+      effectiveTargetFps: effectiveTargetFps ?? this.effectiveTargetFps,
+      clipboardFileState: clipboardFileState ?? this.clipboardFileState,
+      clipboardFileCount: clipboardFileCount ?? this.clipboardFileCount,
+      clipboardFileError: clipboardFileError ?? this.clipboardFileError,
       volumePercent: volumePercent ?? this.volumePercent,
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       ctrlCommandSwap: ctrlCommandSwap ?? this.ctrlCommandSwap,
@@ -929,6 +955,22 @@ class RemoteSessionState {
         _ => null,
       },
       platform: j['platform'] as String? ?? 'unknown',
+      cursorMode: (j['cursor_mode'] as num?)?.toInt() ?? 0,
+      relayQualityThrottled: j['relay_quality_throttled'] == true,
+      effectiveQualityPreset: (j['effective_quality_preset'] as num?)?.toInt(),
+      effectiveTargetFps: (j['effective_target_fps'] as num?)?.toInt(),
+      clipboardFileState: switch (j['clipboard_file_transfer']) {
+        final Map m => m['state'] as String? ?? 'idle',
+        _ => 'idle',
+      },
+      clipboardFileCount: switch (j['clipboard_file_transfer']) {
+        final Map m => (m['file_count'] as num?)?.toInt() ?? 0,
+        _ => 0,
+      },
+      clipboardFileError: switch (j['clipboard_file_transfer']) {
+        final Map m => m['error'] as String? ?? '',
+        _ => '',
+      },
       ctrlCommandSwap: switch (j['ctrl_command_swap']) {
         final bool value => value,
         _ => null,

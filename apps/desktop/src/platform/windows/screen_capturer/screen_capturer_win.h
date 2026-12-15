@@ -10,6 +10,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -56,10 +57,8 @@ class ScreenCapturerWin : public ScreenCapturer {
     cursor_capture_dirty_.store(true, std::memory_order_relaxed);
     return 0;
   }
-  // The last successfully applied backend policy. Includes force-embedded
-  // backends (GDI software-cursor composition on the virtual display), so
-  // cursor-mode acknowledgements never claim separate frames when the frames
-  // actually carry a cursor.
+  // The last successfully applied composition policy. Backends report any
+  // cursor already present in the desktop through per-frame metadata.
   bool CaptureCursorEmbedded() override {
     return running_.load(std::memory_order_relaxed) &&
            applied_show_cursor_.load(std::memory_order_relaxed);
@@ -87,6 +86,11 @@ class ScreenCapturerWin : public ScreenCapturer {
   void SetSuperScreenDisplay(const std::wstring& device_name,
                              super_screen_policy::Mode mode);
   void SetSuperScreenTopologyOwned(bool owned);
+  // The runtime registers one extra stream at Init. Publish that final slot
+  // only while the session's exact GDI source and target are available.
+  bool BindSessionVirtualDisplay(const std::string& display_device);
+  // Returns true if removing the selected session output reset capture to 0.
+  bool UnbindSessionVirtualDisplay();
   bool HasCapturedCurrentOutput() const { return frame_generation_.Ready(); }
   // Query synchronously inside the frame callback, on the delivering thread.
   // This describes the actual frame, independently of service status polling.
@@ -128,6 +132,12 @@ class ScreenCapturerWin : public ScreenCapturer {
   };
   std::mutex alias_mutex_;
   DisplayAliases aliases_;
+  int session_virtual_slot_index_ = -1;
+  std::string session_virtual_name_;
+  std::string session_virtual_key_;
+  void ClearSessionDisplayLocked();
+  std::atomic<bool> session_refresh_pending_{false};
+  std::condition_variable session_refresh_complete_;
   std::atomic<bool> invalid_stream_id_logged_{false};
   std::atomic<bool> native_output_logged_{false};
   std::atomic<bool> native_output_error_logged_{false};

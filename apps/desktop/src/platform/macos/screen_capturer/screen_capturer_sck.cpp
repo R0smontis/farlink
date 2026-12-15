@@ -126,12 +126,12 @@ void ScreenCapturerSck::CleanUp() {}
 // ── Virtual display lifecycle ───────────────────────────────────────────
 
 bool ScreenCapturerSck::SessionVirtualSupported() {
-  // The headless option authorizes a different operation. An extra desktop
-  // output requires its own opt-in from the host, never an imported setting.
   static const bool supported = [] {
-    const char* allow = std::getenv("FARLINK_SESSION_VIRTUAL_DISPLAY");
-    return allow && std::string_view(allow) == "1" &&
-           MacVirtualDisplay::TeardownReliable() && MacVirtualDisplay::IsRuntimeSupported();
+    const char* setting = std::getenv("FARLINK_SESSION_VIRTUAL_DISPLAY");
+    const std::string_view override_value = setting ? setting : "";
+    // Explicit opt-in permits testing releases with unreliable teardown.
+    return override_value != "0" && MacVirtualDisplay::IsRuntimeSupported() &&
+           (override_value == "1" || MacVirtualDisplay::TeardownReliable());
   }();
   return supported;
 }

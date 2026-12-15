@@ -194,6 +194,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   void UpdateLanPresenceTargets();
   void HandleConnectionStatusChange();
   void HandlePendingRejoins();
+  // Strict P2P never falls back to a relay. A failed direct traversal keeps
+  // the logical session and retries with a fresh peer until it connects or
+  // the user cancels.
+  void HandleP2pRetries();
+  bool P2pRetrying(const std::string& remote_id) const {
+    return p2p_retries_.count(remote_id) != 0;
+  }
   void CancelPendingConnection(const std::string& remote_id);
   void HandlePendingPresenceProbe();
   void HandlePresenceProbeTimeout();
@@ -412,6 +419,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::atomic<bool> account_mesh_current_{false};
   std::unordered_set<std::string> passwordless_controllers_;
   std::unordered_map<std::string, std::string> pending_connection_mode_overrides_;
+  struct P2pRetry {
+    unsigned attempts = 0;
+    std::chrono::steady_clock::time_point next{};
+    bool waiting = false;
+  };
+  // UI thread. An entry lives from the first traversal failure to connection.
+  std::unordered_map<std::string, P2pRetry> p2p_retries_;
   // Account Sync & Auto-Mesh runtime (Phase 3).
   void SetServerCapabilities(const ServerCapabilities& caps);
   ServerCapabilities GetServerCapabilities() const;
@@ -721,9 +735,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex display_resolution_commands_mutex_;
   std::deque<PendingDisplayResolution> display_resolution_commands_;
   std::vector<PendingSessionVirtualDisplay> session_virtual_commands_;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   // Application-thread ownership, independent of capture slot reuse.
   struct SessionVirtualLease {
+    // The macOS display ID, or the Windows provisioning ticket.
     uint32_t native_id;
     PendingSessionVirtualDisplay owner;
     std::string key;
@@ -734,6 +749,12 @@ class GuiRuntime : protected gui_detail::GuiState {
   };
   std::optional<SessionVirtualLease> session_virtual_lease_;
   std::optional<PendingSessionVirtualDisplay> last_session_virtual_release_;
+  void BeginSessionVirtualRelease(SessionVirtualLease& lease);
+#endif
+#ifdef _WIN32
+  // Super Screen and the session output never share one desktop topology.
+  // Returns false once the removal of the session output has stalled.
+  bool RetireSessionVirtualForSuperScreen();
 #endif
   struct InitialDisplayResolutions {
     std::weak_ptr<PeerEventHandler> source;

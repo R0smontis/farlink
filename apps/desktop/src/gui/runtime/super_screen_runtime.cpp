@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <shared_mutex>
 #include <utility>
 
@@ -124,15 +125,28 @@ void GuiRuntime::HandleSuperScreenChanges() {
     std::lock_guard lock(super_screen_commands_mutex_);
     commands.swap(super_screen_commands_);
   }
-  for (const auto& request : commands) {
+  std::deque<PendingSuperScreenCommand> deferred;
+  for (auto& request : commands) {
     const auto source = request.source.lock();
     if (stopping_ || !source || !source->IsActive() || !source->DataAllowed() ||
         source != ControllerEvents(request.remote_id) ||
         !IsAuthorizedController(request.remote_id) ||
         (managed_host_frontend_ && !source->IsDirect()) || unattended_host_)
       continue;
+    // Both features rewrite the desktop topology. Retire the session output
+    // first and apply this request once Windows has removed it.
+    if (request.command.enabled && session_virtual_lease_) {
+      if (RetireSessionVirtualForSuperScreen()) deferred.push_back(std::move(request));
+      else send_status(request.remote_id, request.command, "super_screen_busy");
+      continue;
+    }
     if (!devices_.RequestSuperScreen(request.remote_id, request.command))
       send_status(request.remote_id, request.command, "super_screen_cancelled");
+  }
+  if (!deferred.empty()) {
+    std::lock_guard lock(super_screen_commands_mutex_);
+    super_screen_commands_.insert(super_screen_commands_.begin(),
+        std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
   }
 
   const auto owner_active = [this](const std::string& remote_id) {

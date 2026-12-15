@@ -2,17 +2,19 @@
  * Deterministic shell-drag tests: wire validation, safe source commit,
  * conflict-safe placement and a two-controller gesture simulation covering
  * copy, move, source replacement, cancellation, wrong-session messages and
- * multi-file drops with duplicate base names. No threads, sockets, GUI or
- * native shell access: the controller runs in manual Poll mode.
+ * multi-file drops with duplicate base names. Drag uses manual Poll mode and
+ * deferred clipboard paste uses two local workers with no GUI or native shell.
  *
  * Copyright (c) 2026 Farlink contributors
  * SPDX-License-Identifier: GPL-3.0-only
  */
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -23,6 +25,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "gui/features/clipboard/clipboard_file_transfer.h"
 #include "gui/features/file_transfer/shell_drag_commit.h"
 #include "gui/features/file_transfer/shell_drag_controller.h"
 #include "gui/features/file_transfer/shell_drag_notice.h"
@@ -121,7 +124,7 @@ struct Harness {
       return true;
     };
     viewer_callbacks.host_shell_allowed = [this] { return host_allowed; };
-    viewer_callbacks.watch_only = [](const std::string&) { return false; };
+    viewer_callbacks.watch_only = [this](const std::string&) { return watch_only; };
     viewer_callbacks.staging_root = [this] { return staging_viewer; };
     viewer_callbacks.trash_root = [this] { return trash; };
     viewer_callbacks.map_point =
@@ -192,7 +195,7 @@ struct Harness {
           if (handler != b_handler || remote != "viewer" || !viewer) return -1;
           return SendTo(*viewer, a_handler, "host", label, data, size);
         };
-    host_callbacks.files_at = [this](Point point) {
+    host_callbacks.files_at = [this](Point) {
       ++files_at_calls;
       return host_files;
     };
@@ -250,6 +253,7 @@ struct Harness {
   PeerEventHandler* a_handler = reinterpret_cast<PeerEventHandler*>(0x11);
   PeerEventHandler* b_handler = reinterpret_cast<PeerEventHandler*>(0x22);
   bool map_ok = true;
+  bool watch_only = false;
   bool host_allowed = true;
   bool host_is_viewer_session = false;
   bool hold_drop_result = false;
@@ -350,6 +354,25 @@ void TestProtocol() {
   Expect(ParseMessage(wire.data(), wire.size(), &parsed, &error), "reply parses");
   Expect(parsed.retained && !parsed.ok && parsed.error == "source_changed",
          "reply round trip");
+
+  Message result;
+  result.kind = MessageKind::kDropResult;
+  result.id = 18;
+  wire = EncodeMessage(result);
+  Expect(ParseMessage(wire.data(), wire.size(), &parsed) && parsed.destination_name.empty(),
+         "a previous-version result needs no folder label");
+  result.destination_name = "Downloads";
+  wire = EncodeMessage(result);
+  Expect(ParseMessage(wire.data(), wire.size(), &parsed) && parsed.destination_name == "Downloads",
+         "the receiving endpoint can confirm a destination basename");
+  for (const auto* invalid : {"../folder", "C:\\folder", "..", "bad\nfolder"}) {
+    auto forged = nlohmann::json::parse(wire);
+    forged["destination_name"] = invalid;
+    const auto data = forged.dump();
+    result.destination_name = invalid;
+    Expect(EncodeMessage(result).empty() && !ParseMessage(data.data(), data.size(), &parsed),
+           "destination label rejects paths and control characters in both directions");
+  }
 }
 
 void TestCommitAndPlacement() {
@@ -494,6 +517,8 @@ void TestCancel() {
   harness.Pump(50);
   Expect(fs::exists(source), "cancel keeps source");
   Expect(FileCount(destination) == 0, "cancel publishes nothing");
+  Expect(harness.viewer_notices.empty() && !fs::exists(harness.staging_viewer),
+         "a normal release inside leaves no download notice or staging artifacts");
 }
 
 void TestWrongSession() {
@@ -569,6 +594,180 @@ void TestDropSameNameMultiFile() {
          "a specific shell folder takes priority over both fallbacks");
 }
 
+void TestClipboardPasteAfterBlur(bool revoke) {
+  using Transfer = crossdesk::ClipboardFileTransfer;
+  using Promise = std::shared_ptr<crossdesk::ClipboardFilePromise>;
+  using namespace std::chrono_literals;
+  TempDir temp("deferred-paste");
+  const auto source = temp.path / "report.txt";
+  const std::string contents(crossdesk::kFileChunkSize * 2 + 17, 'a');
+  WriteFile(source, contents);
+
+  std::atomic<bool> focused{true};
+  std::atomic<bool> allowed{true};
+  std::atomic<uint32_t> published{0};
+  std::atomic<unsigned> chunks{0};
+  std::promise<Promise> received_offer;
+  auto offer = received_offer.get_future();
+  std::promise<std::string> ready_message;
+  auto ready = ready_message.get_future();
+  std::promise<bool> completed;
+  auto done = completed.get_future();
+  Transfer* sender = nullptr;
+  Transfer* receiver = nullptr;
+  Transfer destination([&](const std::string& frame) {
+    // Hold the paste request until the test checks the blurred admission gate.
+    if (frame[0] == 2) ready_message.set_value(frame);
+    else sender->Receive(frame.data(), frame.size());
+    return true;
+  }, [&]() -> std::optional<uint64_t> {
+    if (!focused) return {};
+    return 1;
+  }, [&](Promise pending, uint64_t, uint32_t token) {
+    pending->SetRequest([&, token] { receiver->Paste(token); });
+    published = token;
+    received_offer.set_value(std::move(pending));
+  }, {}, [&](const Transfer::ReceiveProgress& progress) {
+    if (progress.status == crossdesk::file_transfer::ReceiveStatus::Completed)
+      completed.set_value(!revoke && progress.received == contents.size() && progress.completed_files == 1);
+    else if (progress.status == crossdesk::file_transfer::ReceiveStatus::Cancelled)
+      completed.set_value(revoke && progress.received == 0);
+  }, [&] { return allowed.load(); });
+  receiver = &destination;
+  Transfer origin([&](const std::string& frame) {
+    if (!focused) {
+      if (!destination.CanContinuePaste(frame.data(), frame.size(), published)) return false;
+      ++chunks;
+    }
+    destination.Receive(frame.data(), frame.size());
+    return true;
+  }, [] { return std::optional<uint64_t>{}; }, [](Promise pending, uint64_t, uint32_t) {
+    pending->Cancel();
+  });
+  sender = &origin;
+  origin.Copy({PathText(source)});
+  if (Expect(offer.wait_for(2s) == std::future_status::ready, "remote clipboard offer received")) {
+    const auto pending = offer.get();
+    focused = false;
+    std::string cancel(5, '\0');
+    cancel[0] = 5;
+    for (int i = 0; i < 4; ++i) cancel[i + 1] = static_cast<char>(published.load() >> (8 * i));
+    const auto admitted = [&](const std::string& packet) {
+      return destination.CanContinuePaste(packet.data(), packet.size(), published);
+    };
+    Expect(!admitted(cancel) && chunks == 0, "metadata alone does not authorize blurred traffic");
+    if (Expect(pending->Request() && ready.wait_for(2s) == std::future_status::ready,
+               "native paste starts after focus leaves the viewport")) {
+      const auto request = ready.get();
+      auto stale = cancel;
+      stale[1] ^= 1;
+      auto unsolicited = cancel;
+      unsolicited[0] = 8;
+      Expect(admitted(cancel) && !admitted(stale) && !admitted(unsolicited) && !admitted(request),
+             "only the requested paste may receive terminal control while blurred");
+      if (revoke) {
+        allowed = false;
+        Expect(done.wait_for(2s) == std::future_status::ready && done.get() &&
+                   !pending->valid() && !admitted(cancel) && chunks == 0,
+               "permission revocation wakes a waiting paste and closes the grant before any bytes");
+      } else {
+        origin.Receive(request.data(), request.size());
+      }
+      if (!revoke && Expect(done.wait_for(2s) == std::future_status::ready && done.get(),
+                            "blurred paste completes with the exact byte count")) {
+        const auto files = pending->Wait();
+        Expect(chunks >= 3 && files && files->paths.size() == 1 &&
+                   ReadFile(fs::u8path(files->paths.front())) == contents,
+               "multi-chunk paste delivers the actual copied bytes");
+        Expect(!admitted(cancel), "completion ends blurred authorization");
+      }
+    }
+    destination.CancelReceive(published);
+    Expect(!destination.Paste(published) && !admitted(cancel), "a cancelled token cannot restart");
+  }
+  origin.Stop();
+  destination.Stop();
+}
+
+void TestAppKitPoints() {
+  const auto retina = DesktopPointFromAppKit(300.5, 450.25, 900);
+  Expect(retina.x == 300.5 && retina.y == 449.75, "Retina coordinates stay in points");
+  const auto above_left = DesktopPointFromAppKit(-1210, 1010, 900);
+  Expect(above_left.x == -1210 && above_left.y == -110,
+         "mixed-DPI displays preserve global offsets above and left of the main screen");
+  const auto below = DesktopPointFromAppKit(2050, -310, 900);
+  Expect(below.x == 2050 && below.y == 1210, "display below the primary uses its global offset");
+}
+
+void TestFolderDrops() {
+  TempDir temp("folders");
+  const auto source = temp.path / "source";
+  WriteFile(source / "one" / "same.txt", "alpha");
+  WriteFile(source / "two" / "same.txt", "beta");
+  WriteFile(source / "three.txt", "gamma");
+  const std::set<std::string> expected{"alpha", "beta", "gamma"};
+  Harness harness(temp.path / "state");
+  fs::create_directories(harness.desktop);
+  fs::create_directories(harness.downloads);
+  harness.host_directory = PathText(harness.downloads);
+  Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, .4f, .6f, false),
+         "folder import accepted");
+  Expect(harness.PumpUntil([&] {
+    return harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferCompleted);
+  }) && FileContents(harness.downloads) == expected,
+         "a recursive import retains every file despite duplicate basenames");
+  Expect(harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferStarted) &&
+             harness.viewer_notices.back().message.find("Downloads") != std::string::npos,
+         "sender sees the confirmed folder on completion");
+
+  harness.viewer_notices.clear();
+  harness.host_files = {PathText(source)};
+  const auto gesture = harness.viewer->BeginExport("host", 0, .1f, .2f, false);
+  harness.host_controller->Poll();
+  Expect(harness.viewer->ExportSource("host", gesture) == SourceHit::Files,
+         "ordinary primary-button press on a folder can be exported");
+  const auto folder = ResolveDropDirectory({}, [&](UserFolder which) {
+    return PathText(which == UserFolder::Desktop ? harness.desktop : harness.downloads);
+  });
+  Expect(folder == harness.desktop && harness.viewer->FinishExport(
+             "host", gesture, PathText(folder), false), "outside drop falls back to Desktop");
+  Expect(harness.PumpUntil([&] { return FileCount(harness.desktop) == 3; }) &&
+             FileContents(harness.desktop) == expected, "folder export preserves file contents");
+  Expect(harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferCompleted) &&
+             harness.viewer_notices.back().message.find("Desktop") != std::string::npos,
+         "fallback download confirms the actual folder");
+}
+
+void TestFolderLimitsAndDenial() {
+  TempDir temp("folder-limits");
+  Harness harness(temp.path / "state");
+  fs::create_directories(harness.desktop);
+  const auto folder = temp.path / "source";
+  fs::create_directories(folder);
+  const auto drop = [&] {
+    return harness.viewer->DropLocalFiles("host", {PathText(folder)}, 0, .4f, .6f, true);
+  };
+  Expect(!drop() && harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferFailed),
+         "empty folders report why they cannot be transferred");
+  for (std::size_t i = 0; i <= kMaxFiles; ++i) WriteFile(folder / std::to_string(i), "data");
+  harness.viewer_notices.clear();
+  Expect(!drop() && harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferFailed),
+         "an over-limit folder rejects the whole move");
+  harness.Pump(3);
+  Expect(FileCount(folder) == kMaxFiles + 1 && fs::is_empty(harness.desktop),
+         "rejected folder cannot cause a partial move");
+#ifndef _WIN32
+  const auto unsafe = temp.path / "unsafe";
+  WriteFile(unsafe / "ordinary", "copy");
+  fs::create_directory_symlink(folder, unsafe / "external");
+  Expect(!harness.viewer->DropLocalFiles("host", {PathText(unsafe)}, 0, .2f, .2f, true) &&
+             fs::exists(unsafe / "ordinary"), "folder links cannot bring in other trees");
+#endif
+  harness.watch_only = true;
+  Expect(!drop() && harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferDenied),
+         "view-only drops surface a permission denial");
+}
+
 void TestDropFallbackFolders() {
   TempDir temp("drop-fallback");
   Harness harness(temp.path / "host");
@@ -596,6 +795,9 @@ void TestDropFallbackFolders() {
          "Downloads receives a verified move when both preferred folders are missing");
   Expect(!harness.HasNotice(harness.viewer_notices, NoticeCode::kNoHostTarget),
          "successful fallback does not report a missing target");
+  Expect(harness.HasNotice(harness.viewer_notices, NoticeCode::kTransferCompleted) &&
+             harness.viewer_notices.back().message.find("Downloads") != std::string::npos,
+         "the fallback directory is visible to the sender");
 }
 
 void TestDropFailureKeepsSource() {
@@ -611,7 +813,7 @@ void TestDropFailureKeepsSource() {
   Expect(ReadFile(source) == "alpha" && ReadFile(harness.desktop) == "regular file",
          "a failed move preserves the source and refuses an invalid Desktop");
   Expect(harness.HasNotice(harness.viewer_notices, NoticeCode::kNoHostTarget) &&
-             harness.viewer_notices.back().message == "directory_unavailable",
+             harness.viewer_notices.back().message.find("folder") != std::string::npos,
          "missing fallback directories report the host target error");
 
   fs::create_directories(harness.downloads);
@@ -778,6 +980,11 @@ int main() {
   TestCancel();
   TestWrongSession();
   TestDropSameNameMultiFile();
+  TestClipboardPasteAfterBlur(false);
+  TestClipboardPasteAfterBlur(true);
+  TestAppKitPoints();
+  TestFolderDrops();
+  TestFolderLimitsAndDenial();
   TestDropFallbackFolders();
   TestDropFailureKeepsSource();
   TestNoBytesBeforeFinish();

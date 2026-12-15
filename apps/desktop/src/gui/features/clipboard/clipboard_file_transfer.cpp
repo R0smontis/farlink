@@ -15,6 +15,12 @@ constexpr uint8_t kApplied = 7, kFailed = 9;
 constexpr size_t kHeader = 5, kMaxFiles = 128, kMaxOffer = 60000;
 constexpr auto kTimeout = std::chrono::seconds(60);
 
+uint32_t PacketToken(const char* packet) {
+  uint32_t token = 0;
+  for (int i = 0; i < 4; ++i) token |= uint32_t(uint8_t(packet[i + 1])) << (i * 8);
+  return token;
+}
+
 std::string Utf8(const std::filesystem::path& path) {
   const auto value = path.u8string();
   return {value.begin(), value.end()};
@@ -51,7 +57,12 @@ ClipboardFileTransfer::~ClipboardFileTransfer() { Stop(); }
 
 void ClipboardFileTransfer::Stop() {
   std::lock_guard stop_lock(stop_mutex_);
-  { std::lock_guard lock(mutex_); stopping_ = true; }
+  {
+    std::lock_guard lock(mutex_);
+    stopping_ = true;
+    requested_receive_token_ = 0;
+    current_receive_token_ = 0;
+  }
   wake_.notify_all();
   if (worker_.joinable()) worker_.join();
 }
@@ -72,17 +83,31 @@ void ClipboardFileTransfer::Receive(const char* data, size_t size) {
   wake_.notify_all();
 }
 
-void ClipboardFileTransfer::Paste(uint32_t token) {
+bool ClipboardFileTransfer::Paste(uint32_t token) {
   std::lock_guard lock(mutex_);
-  if (stopping_ || !Current(token)) return;
+  if (!token || stopping_ || !Current(token)) return false;
+  requested_receive_token_ = token;
   paste_ = token;
   wake_.notify_all();
+  return true;
+}
+
+bool ClipboardFileTransfer::CanContinuePaste(const char* data, size_t size,
+                                             uint32_t published_token) const {
+  if (!published_token || !data || size < kHeader || size > kFileChunkSize + 1024 ||
+      requested_receive_token_.load() != published_token || !Current(published_token) ||
+      PacketToken(data) != published_token) return false;
+  const auto type = static_cast<uint8_t>(data[0]);
+  return (type == kChunk && size >= kHeader + sizeof(FileChunkHeader)) ||
+         ((type == kCancel || type == kFailed) && size == kHeader);
 }
 
 void ClipboardFileTransfer::CancelReceive(uint32_t token) {
   // Invalidate immediately so a cancelled offer cannot start a queued paste.
   auto expected = token;
   current_receive_token_.compare_exchange_strong(expected, 0);
+  expected = token;
+  requested_receive_token_.compare_exchange_strong(expected, 0);
   std::lock_guard lock(mutex_);
   if (stopping_ || cancellations_.size() >= 128) return;
   cancellations_.push_back(token);
@@ -115,6 +140,7 @@ void ClipboardFileTransfer::FinishReceive(file_transfer::ReceiveStatus status) {
   if (status != file_transfer::ReceiveStatus::Completed && offered_) offered_->Cancel();
   if (!receiving_) return;
   receiving_->status = status;
+  requested_receive_token_ = 0;
   if (status != file_transfer::ReceiveStatus::Completed) {
     auto expected = receiving_->token;
     current_receive_token_.compare_exchange_strong(expected, 0);
@@ -193,7 +219,10 @@ void ClipboardFileTransfer::StartReceive(uint32_t token) {
   if (!Current(token) || token != receive_token_ || incoming_ || !offered_ || !offered_->valid()) return;
   uint64_t total = 0;
   for (const auto& entry : offered_->entries()) total += entry.size;
-  receiving_ = ReceiveProgress{token, expected_.size(), 0, total};
+  receiving_.emplace();
+  receiving_->token = token;
+  receiving_->files = expected_.size();
+  receiving_->total = total;
   if (receive_progress_) receive_progress_(*receiving_);
   files_ = std::make_shared<Files>();
   files_->directory = MakeCache();
@@ -204,18 +233,16 @@ void ClipboardFileTransfer::StartReceive(uint32_t token) {
   incoming_ = std::make_unique<file_transfer::Session>(
       [this](const char*, const char* bytes, size_t length) {
         return SendPacket(kAck, receive_token_, bytes, length) ? 0 : -1;
-      }, [this](const auto& name, double fraction, bool sending, const std::string& path) {
-        if (!sending && fraction == 1 && !path.empty()) received_[completed_id_] = path;
-      }, file_transfer::Options{false, true, 1},
+      }, file_transfer::Session::Progress{}, file_transfer::Options{false, true, 1},
       [this](const file_transfer::ReceiveState& state) {
-        completed_id_ = state.id;
         if (!receiving_) return;
         received_bytes_[state.id] = state.received;
         receiving_->received = 0;
         for (const auto& [_, bytes] : received_bytes_) receiving_->received += bytes;
         receiving_->name = state.name;
-        receiving_->completed_files = received_.size() +
-            (state.status == file_transfer::ReceiveStatus::Completed ? 1 : 0);
+        if (state.status == file_transfer::ReceiveStatus::Completed)
+          received_[state.id] = state.path;
+        receiving_->completed_files = received_.size();
         if (state.status == file_transfer::ReceiveStatus::Failed ||
             state.status == file_transfer::ReceiveStatus::Cancelled) FinishReceive(state.status);
         else if (receive_progress_) receive_progress_(*receiving_);
@@ -229,21 +256,23 @@ void ClipboardFileTransfer::StartReceive(uint32_t token) {
 
 void ClipboardFileTransfer::Handle(const std::string& packet) {
   const auto type = static_cast<uint8_t>(packet[0]);
-  uint32_t token = 0;
-  for (int i = 0; i < 4; ++i) token |= uint32_t(uint8_t(packet[i + 1])) << (i * 8);
+  const uint32_t token = PacketToken(packet.data());
   if (!token) return;
   const auto* data = packet.data() + kHeader;
   const auto size = packet.size() - kHeader;
   if (type == kOffer) {
     if (latest_receive_token_ && static_cast<int32_t>(token - latest_receive_token_) <= 0) return;
+    // Focus can change between transport admission and this worker tick.
+    // Never let a now-blocked offer displace a paste already in progress.
+    const auto revision = begin_();
+    if (!revision) return;
     latest_receive_token_ = token;
     FinishReceive(file_transfer::ReceiveStatus::Cancelled);
     current_receive_token_ = token;
     ResetIncoming();
     const auto reject = [&] { current_receive_token_ = 0; SendPacket(kReject, token); };
-    const auto revision = begin_();
     const auto list = size <= kMaxOffer ? Json::parse(data, data + size, nullptr, false) : Json{};
-    if (!revision || !list.is_array() || list.empty() || list.size() > kMaxFiles) {
+    if (!list.is_array() || list.empty() || list.size() > kMaxFiles) {
       reject(); return;
     }
     std::map<uint32_t, uint64_t> expected;
@@ -275,7 +304,7 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
     offer_(offered_, *revision, token);
   } else if (type == kReady && !size && token == send_token_ && !ready_) {
     ready_ = true; send_activity_ = Clock::now(); StartNext();
-  } else if (type == kChunk && incoming_ && token == receive_token_) {
+  } else if (type == kChunk && incoming_ && token == receive_token_ && Current(token)) {
     FileChunkView chunk;
     if (!DecodeFileChunk(data, size, &chunk)) return;
     const auto found = expected_.find(chunk.header.file_id);
@@ -296,7 +325,7 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
       SendPacket(kReject, token); ResetIncoming(); return;
     }
     if (received_.size() == expected_.size()) {
-      if (!Current(token) || !offered_->valid()) {
+      if (!Current(token) || !offered_->valid() || (allowed_ && !allowed_())) {
         FinishReceive(file_transfer::ReceiveStatus::Cancelled);
         SendPacket(kReject, token); ResetIncoming(); return;
       }
@@ -348,6 +377,7 @@ void ClipboardFileTransfer::Run() {
         paste = std::exchange(paste_, 0);
       }
       if (allowed_ && !allowed_()) {
+        requested_receive_token_ = 0;
         FinishReceive(file_transfer::ReceiveStatus::Cancelled);
         ResetIncoming();
         ResetOutgoing();

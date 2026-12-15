@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,9 +11,11 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 
-/// Device Home page faithfully matching `01-home.png` & `12-win-home.png`:
+/// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
-/// 2. Flush integrated horizontal toolbar (`文件传输 | 观看模式 | 端口映射 | 远程开机 | ⊞`)
+/// 2. Flush integrated horizontal toolbar adapting to Online vs Offline state:
+///    - Online: `关机 | 重启 | 观看模式 | 文件传输 | ⊞`
+///    - Offline: `远程开机 | 文件传输(禁用) | 观看模式(禁用) | 端口映射(禁用) | ⊞`
 /// 3. `快速启动` section with dashed rounded `+ 添加` tile
 class DeviceHomePage extends ConsumerWidget {
   const DeviceHomePage({
@@ -23,6 +27,9 @@ class DeviceHomePage extends ConsumerWidget {
     required this.onPortForward,
     required this.onOpenMoreTools,
     required this.onAddQuickLaunch,
+    this.onShutdown,
+    this.onReboot,
+    this.onLaunchQuickItem,
   });
 
   final DeviceEntry device;
@@ -32,6 +39,9 @@ class DeviceHomePage extends ConsumerWidget {
   final VoidCallback onPortForward;
   final VoidCallback onOpenMoreTools;
   final VoidCallback onAddQuickLaunch;
+  final VoidCallback? onShutdown;
+  final VoidCallback? onReboot;
+  final void Function(QuickLaunchItem item)? onLaunchQuickItem;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -104,51 +114,98 @@ class DeviceHomePage extends ConsumerWidget {
                           ),
                         ),
                         child: Row(
-                          children: [
-                            Expanded(
-                              child: _ToolbarSegmentButton(
-                                icon: LucideIcons.folderSync,
-                                label: '文件传输',
-                                onTap: onFileTransfer,
-                              ),
-                            ),
-                            _VerticalHairline(color: tokens.separator),
-                            Expanded(
-                              child: _ToolbarSegmentButton(
-                                icon: LucideIcons.monitorPlay,
-                                label: '观看模式',
-                                onTap: onWatchMode,
-                              ),
-                            ),
-                            _VerticalHairline(color: tokens.separator),
-                            Expanded(
-                              child: _ToolbarSegmentButton(
-                                icon: LucideIcons.cable,
-                                label: '端口映射',
-                                onTap: onPortForward,
-                              ),
-                            ),
-                            _VerticalHairline(color: tokens.separator),
-                            Expanded(
-                              child: _ToolbarSegmentButton(
-                                icon: LucideIcons.power,
-                                label: '远程开机',
-                                enabled: ctrl.canWakeDevice(device),
-                                onTap: () => ctrl.wakeDevice(
-                                  device.wakeMac,
-                                  deviceId: device.id,
-                                ),
-                              ),
-                            ),
-                            _VerticalHairline(color: tokens.separator),
-                            SizedBox(
-                              width: 52,
-                              child: _ToolbarSegmentButton(
-                                icon: LucideIcons.layoutGrid,
-                                onTap: onOpenMoreTools,
-                              ),
-                            ),
-                          ],
+                          children: isOnline
+                              ? [
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.powerOff,
+                                      label: '关机',
+                                      enabled: onShutdown != null,
+                                      onTap: onShutdown ?? () {},
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.rotateCw,
+                                      label: '重启',
+                                      enabled: onReboot != null,
+                                      onTap: onReboot ?? () {},
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.monitorPlay,
+                                      label: '观看模式',
+                                      onTap: onWatchMode,
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.folderSync,
+                                      label: '文件传输',
+                                      onTap: onFileTransfer,
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  SizedBox(
+                                    width: 52,
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.layoutGrid,
+                                      onTap: onOpenMoreTools,
+                                    ),
+                                  ),
+                                ]
+                              : [
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.power,
+                                      label: '远程开机',
+                                      enabled: ctrl.canWakeDevice(device),
+                                      onTap: () => ctrl.wakeDevice(
+                                        device.wakeMac,
+                                        deviceId: device.id,
+                                      ),
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.folderSync,
+                                      label: '文件传输',
+                                      enabled: false,
+                                      onTap: onFileTransfer,
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.monitorPlay,
+                                      label: '观看模式',
+                                      enabled: false,
+                                      onTap: onWatchMode,
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  Expanded(
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.cable,
+                                      label: '端口映射',
+                                      enabled: false,
+                                      onTap: onPortForward,
+                                    ),
+                                  ),
+                                  _VerticalHairline(color: tokens.separator),
+                                  SizedBox(
+                                    width: 52,
+                                    child: _ToolbarSegmentButton(
+                                      icon: LucideIcons.layoutGrid,
+                                      onTap: onOpenMoreTools,
+                                    ),
+                                  ),
+                                ],
                         ),
                       ),
                     ],
@@ -178,7 +235,9 @@ class DeviceHomePage extends ConsumerWidget {
                     for (final item in quickItems)
                       _QuickLaunchTile(
                         item: item,
-                        onLaunch: onEnterDesktop,
+                        onLaunch: onLaunchQuickItem != null
+                            ? () => onLaunchQuickItem!(item)
+                            : onEnterDesktop,
                         onRemove: () =>
                             ctrl.removeQuickLaunch(device.id, item.id),
                       ),
@@ -569,7 +628,10 @@ class _QuickLaunchTile extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  Icon(LucideIcons.appWindow, size: 16, color: tokens.tileBlue),
+                  _QuickLaunchIcon(
+                    iconBase64: item.iconBase64,
+                    fallbackColor: tokens.tileBlue,
+                  ),
                   const Spacer(),
                   GestureDetector(
                     onTap: onRemove,
@@ -601,6 +663,37 @@ class _QuickLaunchTile extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _QuickLaunchIcon extends StatelessWidget {
+  const _QuickLaunchIcon({
+    required this.iconBase64,
+    required this.fallbackColor,
+  });
+
+  final String iconBase64;
+  final Color fallbackColor;
+
+  @override
+  Widget build(BuildContext context) {
+    if (iconBase64.isNotEmpty) {
+      try {
+        final Uint8List bytes = base64Decode(iconBase64);
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(5),
+          child: Image.memory(
+            bytes,
+            width: 22,
+            height: 22,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) =>
+                Icon(LucideIcons.appWindow, size: 18, color: fallbackColor),
+          ),
+        );
+      } catch (_) {}
+    }
+    return Icon(LucideIcons.appWindow, size: 18, color: fallbackColor);
   }
 }
 

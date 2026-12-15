@@ -4,9 +4,14 @@
 
 #include <nlohmann/json.hpp>
 
-#if defined(_WIN32) && defined(CROSSDESK_PORTABLE)
+#if defined(_WIN32)
 #include "platform/windows/executable_path.h"
 #include "platform/windows/service/installation_directory.h"
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "uuid.lib")
+#endif
 #endif
 
 namespace crossdesk::updates {
@@ -47,7 +52,7 @@ bool ValidIdentifiers(std::string_view ids, bool prerelease) {
 
 bool ParseVersion(std::string_view text, Version& version) {
   if (text.size() > 255) return false;
-  if (text.starts_with('v')) text.remove_prefix(1);
+  if (!text.empty() && text.front() == 'v') text.remove_prefix(1);
   const auto build = text.find('+');
   if (build != text.npos) {
     if (!ValidIdentifiers(text.substr(build + 1), false)) return false;
@@ -102,7 +107,7 @@ constexpr std::string_view kDownloadPrefix =
     "https://github.com/R0smontis/farlink/releases/download/";
 
 bool IsReleasePage(std::string_view url, std::string_view tag) {
-  if (!url.starts_with(kReleasePage)) return false;
+  if (url.substr(0, kReleasePage.size()) != kReleasePage) return false;
   url.remove_prefix(kReleasePage.size());
   if (url == tag) return true;
   // GitHub can percent-encode the build metadata separator in the path.
@@ -133,7 +138,7 @@ bool MatchesTagSegment(std::string_view segment, std::string_view tag) {
 bool IsReleaseDownloadUrl(std::string_view url, std::string_view tag,
                           std::string_view asset_name) {
   if (!IsSafeAssetName(asset_name)) return false;
-  if (!url.starts_with(kDownloadPrefix)) return false;
+  if (url.substr(0, kDownloadPrefix.size()) != kDownloadPrefix) return false;
   url.remove_prefix(kDownloadPrefix.size());
   const auto slash = url.find('/');
   if (slash == url.npos) return false;
@@ -245,6 +250,23 @@ void ExtractPlatformAssets(const nlohmann::json& release, std::string_view tag,
 
 }  // namespace
 
+bool IsWindowsSetupInstall(const std::filesystem::path& directory,
+                           const std::filesystem::path& program_files,
+                           const std::filesystem::path& local_app_data) {
+  if (directory.empty()) return false;
+  const auto matches = [&directory](const std::filesystem::path& path) {
+#ifdef _WIN32
+    return platform::SameWindowsPath(directory, path);
+#else
+    return directory == path;
+#endif
+  };
+  if ((!program_files.empty() && matches(program_files / "Farlink")) ||
+      (!local_app_data.empty() && matches(local_app_data / "Programs" / "Farlink"))) return true;
+  std::error_code ec;
+  return std::filesystem::is_regular_file(directory / "unins000.exe", ec);
+}
+
 ReleasePlatform CurrentReleasePlatform() {
   ReleasePlatform p;
 #if defined(__APPLE__)
@@ -261,13 +283,10 @@ ReleasePlatform CurrentReleasePlatform() {
 #else
   p.arch = "x64";
 #endif
-#if defined(CROSSDESK_PORTABLE)
-  // The installer and the ZIP share a build. Program Files upgrades must
-  // stop the relay and replace its protected binaries through Setup.
   const std::filesystem::path executable(platform::CurrentExecutablePath());
-  p.portable = !platform::SameWindowsPath(executable.parent_path(),
-                                          platform::InstalledFarlinkDirectory());
-#endif
+  p.portable = !IsWindowsSetupInstall(executable.parent_path(),
+      platform::FarlinkKnownFolder(FOLDERID_ProgramFiles),
+      platform::FarlinkKnownFolder(FOLDERID_LocalAppData));
 #else
   p.os = ReleasePlatform::Os::linux_other;
 #endif
@@ -276,7 +295,7 @@ ReleasePlatform CurrentReleasePlatform() {
 
 bool IsTrustedDownloadUrl(std::string_view url) {
   constexpr std::string_view kHttps = "https://";
-  if (!url.starts_with(kHttps)) return false;
+  if (url.substr(0, kHttps.size()) != kHttps) return false;
   url.remove_prefix(kHttps.size());
   const auto path_pos = url.find('/');
   if (path_pos == url.npos || path_pos == 0) return false;
@@ -328,7 +347,7 @@ std::optional<std::string> ParseSha256Sums(std::string_view text,
     }
     if (name_start < line.size() && line[name_start] == '*') ++name_start;
     std::string_view file = line.substr(name_start);
-    if (file.starts_with("./")) file.remove_prefix(2);
+    if (file.substr(0, 2) == "./") file.remove_prefix(2);
     if (file == asset_name) return digest;
   }
   return std::nullopt;
@@ -359,11 +378,17 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
 CheckResult SelectRelease(std::string_view current_version, std::string_view json,
                           UpdateChannel channel, const ReleasePlatform& platform) {
   Version current;
-  if (!ParseVersion(current_version, current))
-    return {.error = CheckError::invalid_version};
+  CheckResult result;
+  if (!ParseVersion(current_version, current)) {
+    result.error = CheckError::invalid_version;
+    return result;
+  }
 
   const auto releases = nlohmann::json::parse(json, nullptr, false);
-  if (!releases.is_array()) return {.error = CheckError::invalid_response};
+  if (!releases.is_array()) {
+    result.error = CheckError::invalid_response;
+    return result;
+  }
 
   const bool accepts_prereleases = channel == UpdateChannel::beta;
   Version highest = current;
@@ -392,8 +417,9 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
     tag = candidate;
     url = page;
   }
-  CheckResult result{.tag = std::string(tag), .release_url = std::string(url)};
   if (best_release) {
+    result.tag = tag;
+    result.release_url = url;
     ExtractPlatformAssets(*best_release, tag, platform, result);
   }
   return result;

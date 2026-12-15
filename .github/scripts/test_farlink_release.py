@@ -246,6 +246,18 @@ class FarlinkReleaseTests(unittest.TestCase):
             for item in manifest["assets"]:
                 actual = hashlib.sha256((output / item["name"]).read_bytes()).hexdigest()
                 self.assertEqual(item["sha256"], actual)
+            notes = FR.format_release_draft_notes(
+                manifest,
+                repository="R0smontis/farlink",
+                extra_notes="## What's Changed\n- Sample change",
+            )
+            self.assertIn("| 操作系统 | GitHub Releases |", notes)
+            self.assertIn(f"| Android | [![APK ARM64](https://img.shields.io/badge/APK-ARM64-168039?logo=android&logoColor=3DDC84)](https://github.com/R0smontis/farlink/releases/download/v{ver}/farlink-android-arm64-{ver}.apk) |", notes)
+            self.assertIn(f"farlink-windows-x64-{ver}-setup.exe)<br>[![Portable x64]", notes)
+            self.assertIn(f"farlink-macos-arm64-{ver}.dmg)", notes)
+            self.assertIn(f"farlink-linux-amd64-{ver}.tar.gz)", notes)
+            self.assertIn(f"farlink-ios-arm64-unsigned-{ver}.ipa)", notes)
+            self.assertIn("## What's Changed", notes)
 
     def test_verify_existing_tag_conflict(self) -> None:
         with mock.patch.object(

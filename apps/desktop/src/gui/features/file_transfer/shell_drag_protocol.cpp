@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -199,6 +200,13 @@ bool ValidFileName(const std::string& name) {
   return ValidUtf8(name);
 }
 
+bool ValidDestinationName(const std::string& name) {
+  return ValidFileName(name) && name.find(':') == std::string::npos &&
+         std::none_of(name.begin(), name.end(), [](unsigned char c) {
+           return c < 0x20 || c == 0x7f;
+         });
+}
+
 bool LooksLikeShellDrag(const char* data, std::size_t size) {
   if (!data || size == 0) return false;
   return std::string_view(data, size).find("\"shell_drag\"") !=
@@ -290,6 +298,12 @@ bool ParseMessage(const char* data, std::size_t size, Message* output,
       if (!ReadBool(json, "ok", &message.ok) ||
           !ReadError(json, &message.error)) {
         return Fail(error, "invalid_result");
+      }
+      if (const auto name = json.find("destination_name"); name != json.end()) {
+        if (!message.ok || !name->is_string() ||
+            !ValidDestinationName(name->get_ref<const std::string&>()))
+          return Fail(error, "invalid_destination_name");
+        message.destination_name = name->get<std::string>();
       }
       break;
     case MessageKind::kInvalid:
@@ -397,6 +411,10 @@ std::string EncodeMessage(const Message& message) {
     case MessageKind::kDropReply:
     case MessageKind::kDropResult:
       if (!ValidError(message.error)) return {};
+      if (message.kind == MessageKind::kDropResult && !message.destination_name.empty()) {
+        if (!message.ok || !ValidDestinationName(message.destination_name)) return {};
+        json["destination_name"] = message.destination_name;
+      }
       json["ok"] = message.ok;
       if (!message.error.empty()) json["error"] = message.error;
       break;

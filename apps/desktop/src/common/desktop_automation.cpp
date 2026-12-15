@@ -1,6 +1,7 @@
 #include "desktop_automation.h"
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 namespace crossdesk {
@@ -13,11 +14,54 @@ std::string DesktopText(std::string text, size_t limit) {
   for (auto& character : text) if (static_cast<unsigned char>(character) < 32 && character != '\n') character = ' ';
   return json::parse(json(text).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
 }
+bool DesktopUninstaller(const std::string& name) {
+  auto lower = name;
+  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return lower.find("uninstall") != std::string::npos || lower.find("unins0") != std::string::npos ||
+         lower.find("卸载") != std::string::npos || lower.find("解除安裝") != std::string::npos ||
+         lower.find("アンインストール") != std::string::npos;
+}
+json DesktopAutomation::ListInstalledApps(const json& request) {
+  constexpr size_t kMaxApps = 200;
+  const auto offset = request.value("offset", size_t{0});
+  const auto limit = request.value("limit", kMaxApps);
+  const bool icons = request.value("include_icons", true);
+  if (offset > kMaxApps || !limit || limit > kMaxApps) throw std::invalid_argument("INVALID_ARGUMENT");
+  if (applications_expire_ <= std::chrono::steady_clock::now()) {
+    applications_ = DesktopInstalledApps();
+    const auto less = [](unsigned char a, unsigned char b) { return std::tolower(a) < std::tolower(b); };
+    std::sort(applications_.begin(), applications_.end(), [less](const auto& a, const auto& b) {
+      return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(), less);
+    });
+    if (applications_.size() > kMaxApps) applications_.resize(kMaxApps);
+    applications_expire_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  }
+  json apps = json::array();
+  size_t bytes = 0, next = offset;
+  // Encode only this page of icons. A complete list can exceed one control frame.
+  while (next < applications_.size() && apps.size() < limit) {
+    const auto& app = applications_[next];
+    json row{{"name", app.name}, {"path", app.path}, {"icon_b64", ""}};
+    auto icon = icons ? DesktopApplicationIcon(app) : std::string{};
+    const auto encoded = row.dump().size() + 1 + icon.size();
+    if (bytes + encoded > 48000) break;
+    bytes += encoded;
+    row["icon_b64"] = std::move(icon);
+    apps.push_back(std::move(row));
+    ++next;
+  }
+  const bool more = next < applications_.size();
+  json result{{"ok", true}, {"total", applications_.size()},
+              {"truncated", more}, {"next_offset", more ? next : 0}};
+  result["apps"] = std::move(apps);
+  return result;
+}
 json DesktopAutomation::Execute(const std::string& owner, const json& request) {
   const auto now = std::chrono::steady_clock::now();
   while (!snapshots_.empty() && snapshots_.front().expires <= now) snapshots_.pop_front();
   const auto operation = request.at("operation").get<std::string>();
   if (operation == "capabilities") return DesktopCapabilities();
+  if (operation == "list_installed_apps") return ListInstalledApps(request);
   if (operation == "launch" || operation == "open_url") {
     const auto value = request.at(operation == "launch" ? "application" : "url").get<std::string>();
     if (value.empty() || value.size() > 4096 || value.find_first_of("\r\n") != std::string::npos ||
@@ -79,6 +123,8 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
 }
 #if defined(__OHOS__)
 json DesktopCapabilities() { return {{"available", false}}; }
+std::vector<DesktopApplication> DesktopInstalledApps() { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
+std::string DesktopApplicationIcon(const DesktopApplication&) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 DesktopSnapshot DesktopWindows() { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 DesktopSnapshot DesktopTree(int, int, int) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 json DesktopLaunch(const std::string&) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }

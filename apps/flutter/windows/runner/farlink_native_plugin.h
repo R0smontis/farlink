@@ -26,7 +26,8 @@ class FarlinkNativePlugin final {
   FarlinkNativePlugin& operator=(const FarlinkNativePlugin&) = delete;
 
  private:
-  class SessionWindow;
+  enum class WindowKind { kSession, kFileTransfer };
+  class AuxiliaryWindow;
   class PointerState;
   struct VideoRegistration;
 
@@ -40,10 +41,9 @@ class FarlinkNativePlugin final {
 
   HWND MainRootWindow() const;
   HWND ActiveTargetWindow() const;
-  std::optional<int64_t> OpenSessionWindow(int64_t engine_id,
-                                           const std::string& title,
-                                           double width,
-                                           double height);
+  std::optional<int64_t> OpenAuxiliaryWindow(
+      WindowKind kind, int64_t engine_id, const std::string& title,
+      double width, double height, std::optional<POINT> origin);
   void CloseSessionWindow();
   void FitWindowToRemoteAspect(int video_width,
                                int video_height,
@@ -56,7 +56,8 @@ class FarlinkNativePlugin final {
   void* view_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
-  std::unique_ptr<SessionWindow> session_window_;
+  std::unique_ptr<AuxiliaryWindow> session_window_;
+  std::unique_ptr<AuxiliaryWindow> file_transfer_window_;
   std::unique_ptr<PointerState> pointer_;
   std::optional<RECT> saved_pre_session_rect_;
   std::optional<RECT> saved_inline_small_rect_;

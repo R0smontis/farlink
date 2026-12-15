@@ -35,7 +35,7 @@ enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites, settings }
 
 enum FarlinkThemeMode { system, light, dark }
 
-enum SessionToolIntent { files, ports, privacy }
+enum SessionToolIntent { files, ports, privacy, shutdown, reboot, launchApp }
 
 enum ReceiveDirectoryResult {
   saved,
@@ -65,11 +65,105 @@ class QuickLaunchItem {
     required this.id,
     required this.title,
     required this.command,
+    this.iconBase64 = '',
   });
 
   final String id;
   final String title;
   final String command;
+  final String iconBase64;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'title': title,
+    'command': command,
+    if (iconBase64.isNotEmpty) 'icon_b64': iconBase64,
+  };
+
+  static QuickLaunchItem? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = (raw['id'] as String? ?? '').trim();
+    final title = (raw['title'] as String? ?? '').trim();
+    final command = (raw['command'] as String? ?? '').trim();
+    final iconBase64 = (raw['icon_b64'] as String? ?? '').trim();
+    if (id.isEmpty || title.isEmpty) return null;
+    return QuickLaunchItem(
+      id: id,
+      title: title,
+      command: command,
+      iconBase64: iconBase64,
+    );
+  }
+}
+
+class RemoteInstalledApp {
+  const RemoteInstalledApp({
+    required this.name,
+    required this.path,
+    this.iconBase64 = '',
+  });
+
+  final String name;
+  final String path;
+  final String iconBase64;
+}
+
+class MobileUpdateState {
+  const MobileUpdateState({
+    this.checkStatus = 'idle',
+    this.tag = '',
+    this.version = '',
+    this.releaseUrl = '',
+    this.downloadUrl = '',
+    this.checksumUrl = '',
+    this.fileName = '',
+    this.sizeBytes = 0,
+    this.downloadStatus = 'idle',
+    this.downloadedBytes = 0,
+    this.totalBytes = 0,
+    this.error = '',
+  });
+
+  final String checkStatus;
+  final String tag;
+  final String version;
+  final String releaseUrl;
+  final String downloadUrl;
+  final String checksumUrl;
+  final String fileName;
+  final int sizeBytes;
+  final String downloadStatus;
+  final int downloadedBytes;
+  final int totalBytes;
+  final String error;
+
+  MobileUpdateState copyWith({
+    String? checkStatus,
+    String? tag,
+    String? version,
+    String? releaseUrl,
+    String? downloadUrl,
+    String? checksumUrl,
+    String? fileName,
+    int? sizeBytes,
+    String? downloadStatus,
+    int? downloadedBytes,
+    int? totalBytes,
+    String? error,
+  }) => MobileUpdateState(
+    checkStatus: checkStatus ?? this.checkStatus,
+    tag: tag ?? this.tag,
+    version: version ?? this.version,
+    releaseUrl: releaseUrl ?? this.releaseUrl,
+    downloadUrl: downloadUrl ?? this.downloadUrl,
+    checksumUrl: checksumUrl ?? this.checksumUrl,
+    fileName: fileName ?? this.fileName,
+    sizeBytes: sizeBytes ?? this.sizeBytes,
+    downloadStatus: downloadStatus ?? this.downloadStatus,
+    downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+    totalBytes: totalBytes ?? this.totalBytes,
+    error: error ?? this.error,
+  );
 }
 
 class ToastMessage {
@@ -102,6 +196,14 @@ class FarlinkAppState {
     this.accentColor = FarlinkAccent.glacierBlue,
     this.activeSessionId,
     this.sessionViewId,
+    this.fileTransferViewId,
+    this.fileTransferRemoteId,
+    this.fileTransferDeviceName,
+    this.fileTransferViewMode = 'list',
+    this.fileTransferDefaultDir = '',
+    this.fileTransferLastLocalPath = '',
+    this.fileTransferLastRemotePathByDevice = const {},
+    this.mobileUpdate = const MobileUpdateState(),
     this.smallWindowMode = false,
     this.smallWindowOpacity = 0.92,
     this.fullscreen = false,
@@ -155,6 +257,14 @@ class FarlinkAppState {
   List<BitrateTier> get bitrateTiers => snapshot.local.preferences.bitrateTiers ?? defaultBitrateTiers;
   final String? activeSessionId;
   final int? sessionViewId;
+  final int? fileTransferViewId;
+  final String? fileTransferRemoteId;
+  final String? fileTransferDeviceName;
+  final String fileTransferViewMode;
+  final String fileTransferDefaultDir;
+  final String fileTransferLastLocalPath;
+  final Map<String, String> fileTransferLastRemotePathByDevice;
+  final MobileUpdateState mobileUpdate;
   final bool smallWindowMode;
   final double smallWindowOpacity;
   final bool fullscreen;
@@ -263,6 +373,17 @@ class FarlinkAppState {
     bool clearActiveSession = false,
     int? sessionViewId,
     bool clearSessionViewId = false,
+    int? fileTransferViewId,
+    bool clearFileTransferViewId = false,
+    String? fileTransferRemoteId,
+    bool clearFileTransferRemoteId = false,
+    String? fileTransferDeviceName,
+    bool clearFileTransferDeviceName = false,
+    String? fileTransferViewMode,
+    String? fileTransferDefaultDir,
+    String? fileTransferLastLocalPath,
+    Map<String, String>? fileTransferLastRemotePathByDevice,
+    MobileUpdateState? mobileUpdate,
     bool? smallWindowMode,
     double? smallWindowOpacity,
     bool? fullscreen,
@@ -300,6 +421,24 @@ class FarlinkAppState {
       sessionViewId: clearSessionViewId
           ? null
           : (sessionViewId ?? this.sessionViewId),
+      fileTransferViewId: clearFileTransferViewId
+          ? null
+          : (fileTransferViewId ?? this.fileTransferViewId),
+      fileTransferRemoteId: clearFileTransferRemoteId
+          ? null
+          : (fileTransferRemoteId ?? this.fileTransferRemoteId),
+      fileTransferDeviceName: clearFileTransferDeviceName
+          ? null
+          : (fileTransferDeviceName ?? this.fileTransferDeviceName),
+      fileTransferViewMode: fileTransferViewMode ?? this.fileTransferViewMode,
+      fileTransferDefaultDir:
+          fileTransferDefaultDir ?? this.fileTransferDefaultDir,
+      fileTransferLastLocalPath:
+          fileTransferLastLocalPath ?? this.fileTransferLastLocalPath,
+      fileTransferLastRemotePathByDevice:
+          fileTransferLastRemotePathByDevice ??
+          this.fileTransferLastRemotePathByDevice,
+      mobileUpdate: mobileUpdate ?? this.mobileUpdate,
       smallWindowMode: smallWindowMode ?? this.smallWindowMode,
       smallWindowOpacity: smallWindowOpacity ?? this.smallWindowOpacity,
       fullscreen: fullscreen ?? this.fullscreen,
@@ -407,6 +546,35 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           : true;
       final showLabels = raw['hud_show_labels'] == true;
       final opacity = (raw['hud_opacity'] as num?)?.toDouble();
+      final ftViewMode = switch (raw['file_transfer_view_mode']) {
+        final String m when m == 'list' || m == 'grid' || m == 'large' => m,
+        _ => 'list',
+      };
+      final ftDefaultDir = (raw['file_transfer_default_dir'] as String? ?? '').trim();
+      final ftLastLocal = (raw['file_transfer_last_local_path'] as String? ?? '').trim();
+      final ftLastRemote = <String, String>{};
+      final rawRemotePaths = raw['file_transfer_last_remote_paths'];
+      if (rawRemotePaths is Map) {
+        for (final e in rawRemotePaths.entries) {
+          if (e.key is String && e.value is String && (e.value as String).isNotEmpty) {
+            ftLastRemote[e.key as String] = e.value as String;
+          }
+        }
+      }
+      final quickByDevice = <String, List<QuickLaunchItem>>{};
+      final rawQuick = raw['quick_launch_by_device'];
+      if (rawQuick is Map) {
+        for (final e in rawQuick.entries) {
+          if (e.key is String && e.value is List) {
+            final parsed = <QuickLaunchItem>[];
+            for (final item in e.value as List) {
+              final q = QuickLaunchItem.fromJson(item);
+              if (q != null) parsed.add(q);
+            }
+            if (parsed.isNotEmpty) quickByDevice[e.key as String] = parsed;
+          }
+        }
+      }
       final frames = raw['window_frames'];
       if (frames is Map) {
         for (final entry in frames.entries) {
@@ -429,6 +597,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         closeToTray: closeToTray,
         statsOverlayShowLabels: showLabels,
         statsOverlayOpacity: opacity?.clamp(0.35, 1.0),
+        quickLaunchByDevice: quickByDevice,
+        fileTransferViewMode: ftViewMode,
+        fileTransferDefaultDir: ftDefaultDir,
+        fileTransferLastLocalPath: ftLastLocal,
+        fileTransferLastRemotePathByDevice: ftLastRemote,
       );
     } catch (_) {}
   }
@@ -447,6 +620,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'height': entry.value.height,
         };
       }
+      final quick = <String, List<Map<String, dynamic>>>{};
+      for (final entry in state.quickLaunchByDevice.entries) {
+        if (entry.value.isNotEmpty) {
+          quick[entry.key] = entry.value.map((e) => e.toJson()).toList();
+        }
+      }
       file.writeAsStringSync(
         jsonEncode({
           'skip_close_session_confirm': state.skipCloseSessionConfirm,
@@ -454,6 +633,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'hud_show_labels': state.statsOverlayShowLabels,
           'hud_opacity': state.statsOverlayOpacity,
           'window_frames': frames,
+          'quick_launch_by_device': quick,
+          'file_transfer_view_mode': state.fileTransferViewMode,
+          'file_transfer_default_dir': state.fileTransferDefaultDir,
+          'file_transfer_last_local_path': state.fileTransferLastLocalPath,
+          'file_transfer_last_remote_paths': state.fileTransferLastRemotePathByDevice,
         }),
       );
     } catch (_) {}
@@ -634,6 +818,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           when src == 'wallpaper' || src == 'screenshot') {
         _mobileRemotePreviewSource = src;
       }
+      if (map['video_quality_preset'] case final num preset) {
+        _mobileSavedQualityPreset = preset.toInt().clamp(0, 4);
+      } else if (payload['qualityPreset'] case final num preset) {
+        _mobileSavedQualityPreset = preset.toInt().clamp(0, 4);
+      }
+      if (map['video_target_fps'] case final num fps when fps >= 30 && fps <= 144) {
+        _mobileSavedTargetFps = fps.toInt();
+      } else if (payload['targetFps'] case final num fps when fps >= 30 && fps <= 144) {
+        _mobileSavedTargetFps = fps.toInt();
+      }
     }
     final rawDevices = payload['devices'];
     if (rawDevices is List) {
@@ -703,6 +897,26 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (method == 'mobilePreviewState') {
       _applyMobilePreviewPayload(args);
       _publishMobileLocal();
+      return;
+    }
+    if (method == 'mobileUpdateProgress') {
+      final dlStatus = (args['status'] as String? ?? 'idle').trim();
+      final downloaded = (args['downloadedBytes'] as num?)?.toInt() ?? 0;
+      final total = (args['totalBytes'] as num?)?.toInt() ?? 0;
+      final err = (args['error'] as String? ?? '').trim();
+      state = state.copyWith(
+        mobileUpdate: state.mobileUpdate.copyWith(
+          downloadStatus: dlStatus,
+          downloadedBytes: downloaded,
+          totalBytes: total > 0 ? total : state.mobileUpdate.totalBytes,
+          error: err,
+        ),
+      );
+      if (dlStatus == 'failed' && err.isNotEmpty) {
+        emitToast('下载更新失败', detail: err, isError: true);
+      } else if (dlStatus == 'needs_permission') {
+        emitToast('请允许「安装未知应用」权限后返回继续安装');
+      }
       return;
     }
     final attempt = _mobileAttempt;
@@ -823,7 +1037,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       lanPort: port,
       watchOnly: viewOnly,
       viewOnlyLocked: viewOnly,
-      qualityPreset: 2,
+      qualityPreset: _mobileSavedQualityPreset,
+      targetFps: _mobileSavedTargetFps,
       audioMuted: false,
     );
     state = state.copyWith(
@@ -988,6 +1203,36 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         }
       } else {
         state = updated;
+      }
+      final activeNext = updated.activeSession;
+      if (activeNext != null) {
+        final clipState = activeNext.clipboardFileState;
+        if (clipState != _lastClipboardFileState) {
+          _lastClipboardFileState = clipState;
+          if (clipState == 'receiving') {
+            emitToast(
+              '正在同步剪贴板文件…',
+              detail: activeNext.clipboardFileCount > 0
+                  ? '${activeNext.clipboardFileCount} 个文件'
+                  : null,
+            );
+          } else if (clipState == 'completed') {
+            emitToast(
+              '剪贴板文件已就绪',
+              detail: activeNext.clipboardFileCount > 0
+                  ? '已同步 ${activeNext.clipboardFileCount} 个文件'
+                  : null,
+            );
+          } else if (clipState == 'failed') {
+            emitToast(
+              '剪贴板文件同步失败',
+              detail: activeNext.clipboardFileError.isNotEmpty
+                  ? activeNext.clipboardFileError
+                  : null,
+              isError: true,
+            );
+          }
+        }
       }
       for (final notice in next.shellDragNotices) {
         final msg = (notice['message'] as String? ?? '').trim();
@@ -1279,7 +1524,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     emitToast(added ? '已添加到收藏设备' : '已取消收藏');
   }
 
-  void addQuickLaunch(String deviceId, String title, String command) {
+  int _mobileSavedQualityPreset = 2;
+  int _mobileSavedTargetFps = 60;
+  String _lastClipboardFileState = 'idle';
+  String? pendingQuickLaunchCommand;
+
+  void addQuickLaunch(
+    String deviceId,
+    String title,
+    String command, {
+    String iconBase64 = '',
+  }) {
     final map = Map<String, List<QuickLaunchItem>>.from(
       state.quickLaunchByDevice,
     );
@@ -1289,11 +1544,55 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         id: '${DateTime.now().microsecondsSinceEpoch}',
         title: title,
         command: command,
+        iconBase64: iconBase64,
       ),
     );
     map[deviceId] = existing;
     state = state.copyWith(quickLaunchByDevice: map);
+    _saveLocalUiPrefs();
     emitToast('已添加快速启动项「$title」');
+  }
+
+  void addQuickLaunchItems(
+    String deviceId,
+    List<({String title, String command, String iconBase64})> items,
+  ) {
+    if (items.isEmpty) return;
+    final map = Map<String, List<QuickLaunchItem>>.from(
+      state.quickLaunchByDevice,
+    );
+    final existing = List<QuickLaunchItem>.from(map[deviceId] ?? const []);
+    final existingPaths = existing
+        .map((e) => e.command.toLowerCase())
+        .where((c) => c.isNotEmpty)
+        .toSet();
+    var added = 0;
+    final baseTs = DateTime.now().microsecondsSinceEpoch;
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      if (item.command.isNotEmpty &&
+          existingPaths.contains(item.command.toLowerCase())) {
+        continue;
+      }
+      existing.add(
+        QuickLaunchItem(
+          id: '${baseTs + i}',
+          title: item.title,
+          command: item.command,
+          iconBase64: item.iconBase64,
+        ),
+      );
+      if (item.command.isNotEmpty) {
+        existingPaths.add(item.command.toLowerCase());
+      }
+      added++;
+    }
+    map[deviceId] = existing;
+    state = state.copyWith(quickLaunchByDevice: map);
+    _saveLocalUiPrefs();
+    if (added > 0) {
+      emitToast('已添加 $added 个快速启动应用');
+    }
   }
 
   void removeQuickLaunch(String deviceId, String itemId) {
@@ -1304,6 +1603,273 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       ..removeWhere((e) => e.id == itemId);
     map[deviceId] = existing;
     state = state.copyWith(quickLaunchByDevice: map);
+    _saveLocalUiPrefs();
+  }
+
+  Future<List<RemoteInstalledApp>> fetchRemoteInstalledApps(
+    String remoteId,
+  ) async {
+    final ffi = _ffi;
+    if (ffi == null) return const [];
+    final apps = <RemoteInstalledApp>[];
+    var offset = 0;
+    for (var page = 0; page < 20; page++) {
+      final sendRes = ffi.sessionTool(remoteId, {
+        'op': 'list_installed_apps',
+        'offset': offset,
+        'limit': 200,
+        'include_icons': true,
+      });
+      if (sendRes == null || sendRes['ok'] != true) break;
+      final reqId = (sendRes['request_id'] as num?)?.toInt();
+      if (reqId == null) break;
+      Map<String, dynamic>? reply;
+      final deadline = DateTime.now().add(const Duration(seconds: 10));
+      while (DateTime.now().isBefore(deadline) && mounted) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        final poll = ffi.sessionTool(remoteId, {
+          'op': 'poll_automation_results',
+        });
+        final results = poll?['results'];
+        if (results is List) {
+          for (final item in results) {
+            if (item is Map && (item['request_id'] as num?)?.toInt() == reqId) {
+              reply = Map<String, dynamic>.from(item);
+              break;
+            }
+          }
+        }
+        if (reply != null) break;
+      }
+      if (reply == null || reply['ok'] != true) break;
+      final rawApps = reply['apps'];
+      if (rawApps is List) {
+        for (final raw in rawApps) {
+          if (raw is Map) {
+            final name = (raw['name'] as String? ?? '').trim();
+            final path = (raw['path'] as String? ?? '').trim();
+            if (name.isEmpty || path.isEmpty) continue;
+            apps.add(
+              RemoteInstalledApp(
+                name: name,
+                path: path,
+                iconBase64: (raw['icon_b64'] as String? ?? '').trim(),
+              ),
+            );
+          }
+        }
+      }
+      final truncated = reply['truncated'] == true;
+      final nextOffset = (reply['next_offset'] as num?)?.toInt();
+      if (!truncated || nextOffset == null || nextOffset <= offset) break;
+      offset = nextOffset;
+    }
+    return apps;
+  }
+
+  bool launchRemoteApp(String remoteId, String application) {
+    final trimmed = application.trim();
+    if (trimmed.isEmpty) return false;
+    final res = _ffi?.sessionTool(remoteId, {
+      'op': 'launch_app',
+      'application': trimmed,
+    });
+    final ok = res?['ok'] == true;
+    if (ok) {
+      emitToast('已请求启动应用', detail: trimmed);
+    } else {
+      emitToast('启动应用失败', detail: trimmed, isError: true);
+    }
+    return ok;
+  }
+
+  void setFileTransferViewMode(String mode) {
+    if (mode != 'list' && mode != 'grid' && mode != 'large') return;
+    if (state.fileTransferViewMode == mode) return;
+    state = state.copyWith(fileTransferViewMode: mode);
+    _saveLocalUiPrefs();
+  }
+
+  void setFileTransferDefaultDir(String dir) {
+    final trimmed = dir.trim();
+    if (state.fileTransferDefaultDir == trimmed) return;
+    state = state.copyWith(fileTransferDefaultDir: trimmed);
+    _saveLocalUiPrefs();
+  }
+
+  void rememberFileTransferPaths({
+    String? localPath,
+    String? remoteId,
+    String? remotePath,
+  }) {
+    var changed = false;
+    var nextLocal = state.fileTransferLastLocalPath;
+    if (localPath != null &&
+        localPath.isNotEmpty &&
+        localPath != '@roots' &&
+        localPath != '@quick_access' &&
+        localPath != nextLocal) {
+      nextLocal = localPath;
+      changed = true;
+    }
+    var nextRemoteMap = state.fileTransferLastRemotePathByDevice;
+    if (remoteId != null &&
+        remoteId.isNotEmpty &&
+        remotePath != null &&
+        remotePath.isNotEmpty &&
+        remotePath != '@roots' &&
+        remotePath != '@quick_access' &&
+        nextRemoteMap[remoteId] != remotePath) {
+      nextRemoteMap = Map<String, String>.from(nextRemoteMap)
+        ..[remoteId] = remotePath;
+      changed = true;
+    }
+    if (changed) {
+      state = state.copyWith(
+        fileTransferLastLocalPath: nextLocal,
+        fileTransferLastRemotePathByDevice: nextRemoteMap,
+      );
+      _saveLocalUiPrefs();
+    }
+  }
+
+  void setSessionMediaPaused(String remoteId, bool paused) {
+    _ffi?.sessionTool(remoteId, {
+      'op': 'set_media_paused',
+      'paused': paused,
+    });
+  }
+
+  /// The independent native window exists only in the macOS/Windows runners.
+  bool get standaloneFileTransferSupported =>
+      !state.mobileViewer &&
+      hasLiveCore &&
+      (Platform.isMacOS || Platform.isWindows);
+
+  bool canOpenStandaloneFileTransfer(RemoteSessionState session) =>
+      standaloneFileTransferSupported &&
+      session.isConnected &&
+      !session.watchOnly &&
+      !session.viewOnlyLocked &&
+      _ffi?.fileTransfers(session.remoteId) != null;
+
+  Future<bool> openStandaloneFileTransferWindow({
+    required String remoteId,
+    required String displayName,
+  }) async {
+    if (!standaloneFileTransferSupported) return false;
+    if (state.fileTransferViewId != null &&
+        state.fileTransferRemoteId == remoteId) {
+      unawaited(FarlinkNativeBridge.focusFileTransferWindow());
+      return true;
+    }
+    FarlinkNativeBridge.setFileTransferWindowCloseHandler(
+      () => unawaited(closeFileTransferWindow()),
+    );
+    final viewId = await FarlinkNativeBridge.openFileTransferWindow(
+      title: '文件传输 · $displayName',
+    );
+    if (!mounted || viewId == null) return false;
+    state = state.copyWith(
+      fileTransferViewId: viewId,
+      fileTransferRemoteId: remoteId,
+      fileTransferDeviceName: displayName,
+    );
+    return true;
+  }
+
+  Future<void> openFileTransferForDevice({
+    required DeviceEntry device,
+    String password = '',
+    bool rememberPassword = false,
+  }) async {
+    if (state.mobileViewer) {
+      emitToast('文件传输仅支持桌面端', isError: true);
+      return;
+    }
+    final ffi = _ffi;
+    if (ffi == null) return;
+    final existingRemoteId = state.activeSessionId == device.id
+        ? device.id
+        : state.snapshot.sessions
+              .where((s) => s.remoteId == device.id && s.isConnected)
+              .map((s) => s.remoteId)
+              .firstOrNull;
+    String targetId = existingRemoteId ?? '';
+    if (targetId.isEmpty) {
+      final preferDirect = device.preferredConnectionMode == 'direct';
+      final lanAddr = device.preferredLanAddress.isNotEmpty
+          ? device.preferredLanAddress
+          : device.lanAddress;
+      final lanPort = device.preferredLanAddress.isNotEmpty
+          ? device.preferredLanPort
+          : device.lanPort;
+      if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
+        final effectivePort = lanPort > 0 ? lanPort : 9095;
+        final sessionId = ffi.connectLan(
+          address: lanAddr,
+          port: effectivePort,
+          password: password,
+          rememberPassword: rememberPassword,
+          savedDeviceId: device.lanDeviceId,
+          viewOnly: false,
+        );
+        if (sessionId == null) {
+          emitToast('无法建立文件传输连接', isError: true);
+          return;
+        }
+        targetId = sessionId;
+      } else {
+        final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
+        final rc = ffi.connect(
+          remoteId: cleaned,
+          password: password,
+          rememberPassword: rememberPassword,
+          viewOnly: false,
+        );
+        if (rc != 0) {
+          emitToast('无法建立文件传输连接', isError: true);
+          return;
+        }
+        targetId = cleaned;
+      }
+      // Pause media capture/video on file-only standalone connections.
+      setSessionMediaPaused(targetId, true);
+    }
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final opened = await openStandaloneFileTransferWindow(
+      remoteId: targetId,
+      displayName: name,
+    );
+    if (!opened && existingRemoteId == null) {
+      // Never leave a windowless, media-paused connection behind.
+      ffi.disconnect(targetId);
+      emitToast('无法打开文件传输窗口', isError: true);
+    }
+    _pullSnapshot(force: true);
+  }
+
+  Future<void> closeFileTransferWindow() async {
+    final ftRemoteId = state.fileTransferRemoteId;
+    final hadView = state.fileTransferViewId != null;
+    if (!hadView && ftRemoteId == null) return;
+    state = state.copyWith(
+      clearFileTransferViewId: true,
+      clearFileTransferRemoteId: true,
+      clearFileTransferDeviceName: true,
+    );
+    if (hadView) {
+      await Future.any([
+        WidgetsBinding.instance.endOfFrame,
+        Future<void>.delayed(const Duration(milliseconds: 50)),
+      ]);
+      await FarlinkNativeBridge.closeFileTransferWindow();
+    }
+    // If no remote control session is open for this peer, disconnect cleanly.
+    if (ftRemoteId != null && state.activeSessionId != ftRemoteId) {
+      _ffi?.disconnect(ftRemoteId);
+      _pullSnapshot(force: true);
+    }
   }
 
   void cycleThemeMode() {
@@ -1387,13 +1953,112 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   bool setNetworkProxy(NetworkProxy proxy) => _savePreference(
       'network_proxy', proxy, (p) => p.proxy, wire: proxy.toJson());
 
-  void checkForUpdate() => _runUpdateCommand('check_for_update');
+  void checkForUpdate() {
+    if (state.mobileViewer && Platform.isAndroid) {
+      unawaited(checkMobileUpdate());
+      return;
+    }
+    _runUpdateCommand('check_for_update');
+  }
+
   void openUpdateRelease() => _runUpdateCommand('open_update_release');
+
+  void downloadUpdate() => _runUpdateCommand('download_update');
+
+  void cancelUpdateDownload() => _runUpdateCommand('cancel_update_download');
+
+  Future<void> installDownloadedUpdate() async {
+    if (!state.snapshot.coreLoaded) return;
+    if (sendLocalPreference({'install_update': true}) != 0) {
+      emitToast('无法启动自动更新安装程序，请尝试手动下载', isError: true);
+      return;
+    }
+    _pullSnapshot(force: true);
+    emitToast('正在自动更新并重启 FarLink…');
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await FarlinkNativeBridge.quitApplication();
+  }
+
+  Future<void> checkMobileUpdate() async {
+    if (!Platform.isAndroid) return;
+    state = state.copyWith(
+      mobileUpdate: state.mobileUpdate.copyWith(
+        checkStatus: 'checking',
+        error: '',
+      ),
+    );
+    final res = await FarlinkNativeBridge.mobileCheckUpdate(
+      currentVersion: state.snapshot.local.version,
+    );
+    if (!mounted) return;
+    final status = (res['status'] as String? ?? 'failed').trim();
+    final downloadUrl = (res['downloadUrl'] as String? ?? '').trim();
+    final fileName = downloadUrl.isNotEmpty
+        ? Uri.tryParse(downloadUrl)?.pathSegments.lastOrNull ?? 'farlink-update.apk'
+        : 'farlink-update.apk';
+    state = state.copyWith(
+      mobileUpdate: state.mobileUpdate.copyWith(
+        checkStatus: status,
+        tag: (res['tag'] as String? ?? '').trim(),
+        version: (res['version'] as String? ?? '').trim(),
+        releaseUrl: (res['releaseUrl'] as String? ?? '').trim(),
+        downloadUrl: downloadUrl,
+        checksumUrl: (res['checksumUrl'] as String? ?? '').trim(),
+        fileName: fileName,
+        sizeBytes: (res['sizeBytes'] as num?)?.toInt() ?? 0,
+        error: (res['error'] as String? ?? '').trim(),
+      ),
+    );
+  }
+
+  Future<void> downloadAndInstallMobileUpdate() async {
+    final info = state.mobileUpdate;
+    if (info.downloadUrl.isEmpty) return;
+    state = state.copyWith(
+      mobileUpdate: info.copyWith(
+        downloadStatus: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: info.sizeBytes,
+        error: '',
+      ),
+    );
+    final accepted = await FarlinkNativeBridge.mobileDownloadAndInstallUpdate(
+      downloadUrl: info.downloadUrl,
+      checksumUrl: info.checksumUrl,
+      fileName: info.fileName,
+    );
+    if (!mounted) return;
+    if (!accepted) {
+      state = state.copyWith(
+        mobileUpdate: state.mobileUpdate.copyWith(
+          downloadStatus: 'failed',
+          error: '无法启动更新下载',
+        ),
+      );
+      emitToast('无法启动更新下载', isError: true);
+    }
+  }
+
+  Future<void> cancelMobileUpdateDownload() async {
+    await FarlinkNativeBridge.mobileCancelUpdateDownload();
+  }
+
+  Future<void> installPendingMobileUpdate() async {
+    await FarlinkNativeBridge.mobileInstallPendingUpdate();
+  }
 
   void _runUpdateCommand(String key) {
     if (!state.snapshot.coreLoaded || state.snapshot.local.preferences.updateCheckStatus == null) return;
     if (sendLocalPreference({key: true}) != 0) {
-      emitToast(key == 'check_for_update' ? '无法开始检查更新' : '无法打开发布页', isError: true);
+      emitToast(
+        switch (key) {
+          'check_for_update' => '无法开始检查更新',
+          'download_update' => '无法开始下载更新包',
+          'cancel_update_download' => '无法取消下载',
+          _ => '无法打开发布页',
+        },
+        isError: true,
+      );
       return;
     }
     _pullSnapshot(force: true);
@@ -1491,10 +2156,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     releaseSessionInput();
     final previousId = state.activeSessionId;
     if (disconnectPrevious && previousId != null && previousId != sessionId) {
-      _ffi?.disconnect(previousId);
+      if (state.fileTransferRemoteId == previousId) {
+        setSessionMediaPaused(previousId, true);
+      } else {
+        _ffi?.disconnect(previousId);
+      }
       await FarlinkNativeBridge.unregisterVideoTexture(previousId);
       if (!mounted) return;
     }
+    // Unpause media if this peer was previously running in file-only mode.
+    setSessionMediaPaused(sessionId, false);
     int? sessionViewId = state.sessionViewId;
     if ((Platform.isMacOS || Platform.isWindows) && !state.mobileViewer) {
       final savedFrame = _sessionWindowFrames[sessionId];
@@ -1655,7 +2326,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         if (mounted) emitToast('无法关闭远控会话', isError: true);
       }
     } else if (!state.mobileViewer) {
-      _ffi?.disconnect(id);
+      // Keep the transport alive (with media paused) if a standalone File
+      // Transfer window is open for this same peer.
+      if (state.fileTransferRemoteId == id && state.fileTransferViewId != null) {
+        setSessionMediaPaused(id, true);
+      } else {
+        _ffi?.disconnect(id);
+      }
       await FarlinkNativeBridge.unregisterVideoTexture(id);
     }
     // The same peer ID can belong to another mobile attempt by the time
@@ -2900,20 +3577,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
-  void sendWindowsAppSwitch(String remoteId) {
-    final session = state._activeInputSession;
-    if (session == null || session.remoteId != remoteId ||
-        session.platform != 'windows' || !session.isConnected ||
-        session.watchOnly || session.viewOnlyLocked) {
-      return;
-    }
-    releaseSessionInput();
-    sendKey(keyCode: 0xa4, isDown: true);
-    sendKey(keyCode: 0x09, isDown: true);
-    sendKey(keyCode: 0x09, isDown: false);
-    sendKey(keyCode: 0xa4, isDown: false);
-  }
-
   // --- Session Control Center operations ---
 
   void setSessionQuality({
@@ -2925,6 +3588,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final s = state.activeSession;
     if (s == null) return;
     if (state.mobileViewer) {
+      if (qualityPreset != null) {
+        _mobileSavedQualityPreset = qualityPreset.clamp(0, 4);
+      }
+      if (targetFps != null && targetFps >= 30 && targetFps <= 144) {
+        _mobileSavedTargetFps = targetFps;
+      }
       unawaited(
         _mobileSetting(
           s,

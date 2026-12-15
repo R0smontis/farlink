@@ -83,8 +83,41 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _pointerLocked = false;
   bool _pointerLockRequested = false;
   bool _autoLockEscaped = false;
+  bool _altTemporarilyReleased = false;
+  bool _pointerLockBannerVisible = false;
+  Timer? _pointerLockBannerTimer;
+  DateTime? _lastPointerLockBannerAt;
+  bool _systemKeyCaptureActive = false;
+  final Set<int> _interceptedRemoteKeys = <int>{};
   bool _nativeCursorActive = false;
   (bool, String, bool, int, int, int, double, int, int)? _lastRemoteCursorSync;
+
+  void _maybeShowPointerLockBanner() {
+    final now = DateTime.now();
+    if (_lastPointerLockBannerAt != null &&
+        now.difference(_lastPointerLockBannerAt!) <
+            const Duration(seconds: 60)) {
+      return;
+    }
+    _lastPointerLockBannerAt = now;
+    _pointerLockBannerTimer?.cancel();
+    if (!_pointerLockBannerVisible && mounted) {
+      setState(() => _pointerLockBannerVisible = true);
+    }
+    _pointerLockBannerTimer = Timer(const Duration(milliseconds: 2400), () {
+      if (mounted && _pointerLockBannerVisible) {
+        setState(() => _pointerLockBannerVisible = false);
+      }
+    });
+  }
+
+  void _hidePointerLockBanner() {
+    _pointerLockBannerTimer?.cancel();
+    _pointerLockBannerTimer = null;
+    if (_pointerLockBannerVisible && mounted) {
+      setState(() => _pointerLockBannerVisible = false);
+    }
+  }
 
   bool get _canFocusViewport =>
       _windowFocused && _appActive && !_localDialogOpen &&
@@ -106,39 +139,55 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!cursor.hiddenByHost && _autoLockEscaped) {
       _autoLockEscaped = false;
     }
+    if (!interactive || !_canFocusViewport) {
+      _altTemporarilyReleased = false;
+    }
 
-    final shouldLock =
+    final wantsLock =
         interactive &&
         _canFocusViewport &&
         session.supportsRelativeMouse &&
         (session.gameMouseActive ||
             (cursor.hiddenByHost && _pointerInsideSurface && !_autoLockEscaped));
+    final shouldLock = wantsLock && !_altTemporarilyReleased;
 
     if (shouldLock != _pointerLockRequested) {
       _pointerLockRequested = shouldLock;
+      final temporaryUnlock = !shouldLock && _altTemporarilyReleased;
       if (shouldLock && !_focusNode.hasPrimaryFocus) {
         _focusNode.requestFocus();
       }
       unawaited(
-        FarlinkNativeBridge.setPointerLock(shouldLock).then((ok) {
+        FarlinkNativeBridge.setPointerLock(
+          shouldLock,
+          temporary: temporaryUnlock,
+        ).then((ok) {
           if (!mounted) return;
           if (shouldLock && !ok) {
             _pointerLockRequested = false;
-            if (_pointerLocked) setState(() => _pointerLocked = false);
+            if (_pointerLocked) {
+              setState(() => _pointerLocked = false);
+              _hidePointerLockBanner();
+            }
           } else if (!shouldLock && _pointerLocked) {
             setState(() => _pointerLocked = false);
+            _hidePointerLockBanner();
           } else if (shouldLock && ok && !_pointerLocked) {
             if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
               _focusNode.requestFocus();
             }
             setState(() => _pointerLocked = true);
+            _maybeShowPointerLockBanner();
           }
         }),
       );
     }
 
     final cursorActive =
-        interactive && _canFocusViewport && (_pointerInsideSurface || _pointerLocked);
+        interactive &&
+        _canFocusViewport &&
+        !_altTemporarilyReleased &&
+        (_pointerInsideSurface || _pointerLocked);
     final cursorVisible =
         cursorActive && !_pointerLocked && !cursor.embedded && cursor.visible;
     final shape = cursorActive
@@ -201,7 +250,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!node.hasPrimaryFocus || !_canFocusViewport) {
       return KeyEventResult.ignored;
     }
-    if (_pointerLocked && event is KeyDownEvent) {
+    final isAltPhysicalKey =
+        key == PhysicalKeyboardKey.altLeft ||
+        key == PhysicalKeyboardKey.altRight;
+    if ((_pointerLocked || _pointerLockRequested || _altTemporarilyReleased) &&
+        event is KeyDownEvent) {
       final pressed = HardwareKeyboard.instance.physicalKeysPressed;
       final ctrlDown =
           pressed.contains(PhysicalKeyboardKey.controlLeft) ||
@@ -211,13 +264,32 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           pressed.contains(PhysicalKeyboardKey.altRight);
       if (ctrlDown && altDown) {
         _autoLockEscaped = true;
+        _altTemporarilyReleased = false;
         _pointerLockRequested = false;
         if (_pointerLocked) {
           setState(() => _pointerLocked = false);
         }
+        _hidePointerLockBanner();
         unawaited(FarlinkNativeBridge.setPointerLock(false));
         _syncPointerLockAndCursor();
         return KeyEventResult.handled;
+      }
+      // Hold Alt/Option alone in pointer-locked games: temporarily free cursor
+      // while still forwarding Alt to the remote game so in-game Alt-cursor
+      // overlays (inventory/map/free-mouse) work smoothly.
+      if (isAltPhysicalKey && !ctrlDown && !_altTemporarilyReleased) {
+        _altTemporarilyReleased = true;
+        _syncPointerLockAndCursor();
+      }
+    }
+    if (event is KeyUpEvent && isAltPhysicalKey && _altTemporarilyReleased) {
+      final pressed = HardwareKeyboard.instance.physicalKeysPressed;
+      final anyAltStillHeld =
+          pressed.contains(PhysicalKeyboardKey.altLeft) ||
+          pressed.contains(PhysicalKeyboardKey.altRight);
+      if (!anyAltStillHeld) {
+        _altTemporarilyReleased = false;
+        _syncPointerLockAndCursor();
       }
     }
     if (event is KeyUpEvent) {
@@ -362,9 +434,20 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (next == previous) return;
     _focusedViewportId = next;
     if (previous != null && _controller.mounted) {
+      // Release natively intercepted keys while the session can still take
+      // input; after the blur below sendKey has no active input session.
+      for (final vk in _interceptedRemoteKeys) {
+        _controller.sendKey(keyCode: vk, isDown: false);
+      }
+      _interceptedRemoteKeys.clear();
       _controller.setSessionViewportFocused(previous, false);
     }
     if (next != null) _controller.setSessionViewportFocused(next, true);
+    final wantSystemCapture = next != null;
+    if (wantSystemCapture != _systemKeyCaptureActive) {
+      _systemKeyCaptureActive = wantSystemCapture;
+      unawaited(FarlinkNativeBridge.setSystemKeyCapture(wantSystemCapture));
+    }
   }
 
   void _onPrimaryFocusChanged() {
@@ -547,7 +630,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!ref.read(farlinkControllerProvider).mobileViewer) {
       FarlinkNativeBridge.setPointerLockHandlers(
         onRelativeMouseDelta: (dx, dy) {
-          if (!mounted || !_pointerLocked) return;
+          if (!mounted || !_pointerLocked || _altTemporarilyReleased) return;
           if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
             _focusNode.requestFocus();
           }
@@ -555,19 +638,48 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         },
         onPointerLockChanged: (locked) {
           if (!mounted) return;
-          if (!locked && (_pointerLocked || _pointerLockRequested)) {
+          if (!locked &&
+              !_altTemporarilyReleased &&
+              (_pointerLocked || _pointerLockRequested)) {
             _autoLockEscaped = true;
           }
-          if (!locked) _pointerLockRequested = false;
+          if (!locked) {
+            _pointerLockRequested = false;
+            _hidePointerLockBanner();
+          }
           if (locked && _canFocusViewport && !_focusNode.hasPrimaryFocus) {
             _focusNode.requestFocus();
           }
           if (_pointerLocked != locked) {
             setState(() => _pointerLocked = locked);
+            if (locked) _maybeShowPointerLockBanner();
           }
           _syncPointerLockAndCursor();
         },
+        onPointerLockAltReleased: () {
+          if (!mounted || !_altTemporarilyReleased) return;
+          _altTemporarilyReleased = false;
+          _syncPointerLockAndCursor();
+        },
       );
+      FarlinkNativeBridge.setSystemKeyCaptureHandler((
+        vk,
+        down,
+        alt,
+        ctrl,
+        shift,
+        win,
+      ) {
+        if (!mounted) return;
+        if (down) {
+          if (!_canFocusViewport || _focusedViewportId == null) return;
+          _interceptedRemoteKeys.add(vk);
+        } else if (!_interceptedRemoteKeys.remove(vk)) {
+          // Never forward an up whose down was not forwarded.
+          return;
+        }
+        _controller.sendKey(keyCode: vk, isDown: down);
+      });
     }
     _setClockRunning(
       ref.read(farlinkControllerProvider).activeSession?.isConnected == true,
@@ -821,10 +933,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_controller.mounted) {
       _controller.setSessionClosePromptHandler(null);
     }
+    _pointerLockBannerTimer?.cancel();
     FarlinkNativeBridge.setPointerLockHandlers();
-    if (_pointerLockRequested || _pointerLocked) {
+    FarlinkNativeBridge.setSystemKeyCaptureHandler(null);
+    if (_systemKeyCaptureActive) {
+      _systemKeyCaptureActive = false;
+      unawaited(FarlinkNativeBridge.setSystemKeyCapture(false));
+    }
+    if (_pointerLockRequested || _pointerLocked || _altTemporarilyReleased) {
       _pointerLockRequested = false;
       _pointerLocked = false;
+      _altTemporarilyReleased = false;
       unawaited(FarlinkNativeBridge.setPointerLock(false));
     }
     if (_nativeCursorActive) {
@@ -1024,9 +1143,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       !s.watchOnly && !s.viewOnlyLocked && !s.displays.busy &&
                       (s.displays.canCreateVirtual || s.displays.ownedVirtualKey != null),
                   watchOnly: s.watchOnly,
-                  shellFileDrag: s.shellFileDragSupported &&
-                      !s.gameMouseActive &&
-                      !s.cursor.hiddenByHost,
+                  shellFileDrag: s.shellFileDragSupported && !s.gameMouseActive,
                   viewOnlyLocked: s.viewOnlyLocked,
                   gameMouseActive: s.gameMouseActive,
                   supportsRelativeMouse: s.supportsRelativeMouse,
@@ -1211,6 +1328,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 shellForSessionWindow: state.sessionViewId != null,
                 remoteCursor: session.cursor,
                 pointerLocked: _pointerLocked,
+                altTemporarilyReleased: _altTemporarilyReleased,
                 onDesktopHoverChanged: (inside) {
                   if (_pointerInsideSurface == inside) return;
                   _pointerInsideSurface = inside;
@@ -1270,28 +1388,34 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               onDisconnect: () => unawaited(_handleMobileBack(ctrl)),
             ),
 
-          if (_pointerLocked && !state.mobileViewer)
+          if (_pointerLocked && _pointerLockBannerVisible && !state.mobileViewer)
             Positioned(
               top: (state.fullscreen ? 14 : barHeight + 10),
               left: 0,
               right: 0,
               child: IgnorePointer(
                 child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xB8111418),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0x33FFFFFF)),
-                    ),
-                    child: const Text(
-                      '鼠标已吸附锁定 · 按 Ctrl+Alt 释放',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: Color(0xFFE5E7EB),
+                  child: AnimatedOpacity(
+                    opacity: _pointerLockBannerVisible ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 200),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB8111418),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: const Color(0x33FFFFFF)),
+                      ),
+                      child: Text(
+                        defaultTargetPlatform == TargetPlatform.macOS
+                            ? '鼠标已吸附锁定 · 按 Control+Option 释放 · 按住 Option 临时解锁'
+                            : '鼠标已吸附锁定 · 按 Ctrl+Alt 释放 · 按住 Alt 临时解锁',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Color(0xFFE5E7EB),
+                        ),
                       ),
                     ),
                   ),
@@ -1613,6 +1737,7 @@ class _VideoViewport extends StatelessWidget {
     this.shellForSessionWindow = false,
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
+    this.altTemporarilyReleased = false,
     this.onDesktopHoverChanged,
     required this.transformController,
     required this.onScaleChanged,
@@ -1652,6 +1777,7 @@ class _VideoViewport extends StatelessWidget {
   final bool shellForSessionWindow;
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
+  final bool altTemporarilyReleased;
   final ValueChanged<bool>? onDesktopHoverChanged;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
@@ -1800,6 +1926,7 @@ class _VideoViewport extends StatelessWidget {
                     shellForSessionWindow: shellForSessionWindow,
                     remoteCursor: remoteCursor,
                     pointerLocked: pointerLocked,
+                    altTemporarilyReleased: altTemporarilyReleased,
                     onHoverChanged: onDesktopHoverChanged,
                     mobileLayout: null,
                     send: onPointerEvent,
@@ -2551,6 +2678,7 @@ class _RemotePointerSurface extends StatefulWidget {
     this.shellForSessionWindow = false,
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
+    this.altTemporarilyReleased = false,
     this.onHoverChanged,
   });
   final int textureId;
@@ -2564,6 +2692,7 @@ class _RemotePointerSurface extends StatefulWidget {
   final bool shellForSessionWindow;
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
+  final bool altTemporarilyReleased;
   final ValueChanged<bool>? onHoverChanged;
 
   @override
@@ -2664,6 +2793,9 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   }
 
   MouseCursor _resolveMouseCursor() {
+    if (widget.altTemporarilyReleased) {
+      return SystemMouseCursors.basic;
+    }
     if (widget.pointerLocked ||
         widget.remoteCursor.embedded ||
         !widget.remoteCursor.visible) {
@@ -2880,18 +3012,24 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         if (_pointer != null) return;
         _pointer = event.pointer;
         if (_shellBound &&
+            !widget.pointerLocked &&
             event.kind == PointerDeviceKind.mouse &&
-            HardwareKeyboard.instance.isAltPressed &&
             (event.buttons == kPrimaryMouseButton ||
                 event.buttons == kSecondaryMouseButton)) {
-          // Reserve the explicit local export before forwarding any press.
-          _shellExportPointer = true;
+          // Arm native out-of-window shell export monitoring on ordinary
+          // mouse drags too: if the pointer stays inside the viewport, normal
+          // remote mouse events proceed unaffected; if dragged past the edge
+          // from a remote file/folder, native export seamlessly transfers it.
+          final explicitAlt = HardwareKeyboard.instance.isAltPressed;
+          if (explicitAlt) {
+            _shellExportPointer = true;
+          }
           unawaited(_shellCommand('arm', {
             'x': (location.dx / widget.size.width).clamp(0, 1),
             'y': (location.dy / widget.size.height).clamp(0, 1),
             'secondary': event.buttons == kSecondaryMouseButton,
           }));
-          return;
+          if (explicitAlt) return;
         }
         if (event.kind == PointerDeviceKind.touch) {
           final touchButtons =
@@ -3759,6 +3897,7 @@ class _ConnectionProgressOverlayState extends State<_ConnectionProgressOverlay>
       'authenticating' => 2,
       'gathering' ||
       'ice_checking' ||
+      'p2p_retrying' ||
       'turn_connecting' ||
       'lan_connecting' => 1,
       _ => widget.traversal != 'unknown' ? 1 : 0,
@@ -3773,6 +3912,7 @@ class _ConnectionProgressOverlayState extends State<_ConnectionProgressOverlay>
       'lan_connecting' => '正在建立局域网直连…',
       'gathering' => '正在收集网络穿透候选地址…',
       'ice_checking' => '正在协商 P2P 穿透路径…',
+      'p2p_retrying' => 'P2P 尚未打通，正在持续重试（不回退中继）…',
       'turn_connecting' => '正在建立中转安全通道…',
       'authenticating' => '正在进行设备信任与安全验证…',
       'signaling' => '正在连接信令服务器…',

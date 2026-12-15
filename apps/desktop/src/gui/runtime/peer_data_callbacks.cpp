@@ -32,6 +32,7 @@
 #include "rd_log.h"
 #include "features/update/update_session_recovery.h"
 #include "runtime/gui_runtime.h"
+#include "runtime/relay_quality.h"
 #include "absolute_mouse_position.h"
 
 #include "web_clipboard_protocol.h"
@@ -289,6 +290,37 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
     }
     return;
+  }
+  if (json_str.find("\"automation_result\"") != std::string::npos) {
+    auto result = nlohmann::json::parse(json_str, nullptr, false);
+    if (result.is_object() && result.value("type", nlohmann::json{}) == "automation_result") {
+      // Only the live host of this viewer answers its requests. The UI drains
+      // them; an unread backlog gives up its oldest reply first.
+      if (viewer && source_id == viewer->control_data_label_ && !viewer->closing_ &&
+          viewer->connection_status_ == MiniRtcConnectionConnected &&
+          result.value("version", nlohmann::json{}) == 1 &&
+          result.value("id", nlohmann::json{}).is_number_unsigned()) {
+        // The UI reads one flat object per request: the host's result fields
+        // on success, its error code otherwise.
+        const bool ok = result.value("ok", nlohmann::json{}) == true;
+        const auto body = result.find("result");
+        nlohmann::json entry = ok && body != result.end() && body->is_object()
+            ? std::move(*body) : nlohmann::json::object();
+        entry["request_id"] = std::move(result["id"]);
+        if (!ok) {
+          entry["ok"] = false;
+          entry["error"] = result.value("error", nlohmann::json{});
+        } else if (!entry.contains("ok")) {
+          entry["ok"] = true;
+        }
+        auto text = entry.dump();
+        std::lock_guard lock(viewer->automation_results_mutex_);
+        auto& results = viewer->automation_results_;
+        if (results.size() >= gui_detail::RemoteSession::kMaxAutomationResults) results.pop_front();
+        results.push_back(std::move(text));
+      }
+      return;
+    }
   }
   if (json_str.find("\"automation\"") != std::string::npos) {
     const auto request = nlohmann::json::parse(json_str, nullptr, false);
@@ -927,6 +959,14 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->video_settings_pending_ = true;
           props->video_settings_request_tick_ = SDL_GetTicks();
           settings.vs = props->video_settings_;
+          if (RelayQuality::Throttled(*props)) {
+            // Only this request is economical. The saved choice stays intact
+            // for the subscription that follows a direct path.
+            settings.vs.quality = VideoQualityPresetWireQuality(RelayQuality::kPreset);
+            settings.vs.frame_rate = std::min(settings.vs.frame_rate, RelayQuality::kFrameRate);
+            settings.vs.preference =
+                EffectiveDegradationPreference(settings.vs.frame_rate, adaptive_wire);
+          }
           const std::string message = settings.to_json();
           MiniRtcSendReliableDataFrame(
               handler->IsDirect() ? handler->DirectPeer() : props->peer_,

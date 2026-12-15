@@ -62,7 +62,7 @@
 #include <utility>
 #include <vector>
 
-#include "gui/features/file_transfer/shell_drag_folders.h"
+#include "gui/features/file_transfer/shell_drag_controller.h"
 #include "rd_log.h"
 
 namespace crossdesk::shell_drag {
@@ -1141,7 +1141,8 @@ class DropState : public std::enable_shared_from_this<DropState> {
       CancelSilently();
       return;
     }
-    if (!IsWindowVisible(view_) || IsIconic(view_)) {
+    const HWND root = GetAncestor(view_, GA_ROOT);
+    if (!root || !IsWindowVisible(view_) || IsIconic(root)) {
       FinishEmpty();
       return;
     }
@@ -1150,13 +1151,31 @@ class DropState : public std::enable_shared_from_this<DropState> {
     if (!GetCursorPos(&cursor)) return;
 
     const SHORT escape = GetAsyncKeyState(VK_ESCAPE);
-    if ((escape & 0x8001) != 0) {
+    if ((escape & 0x8000) != 0) {
       FinishEmpty();
       return;
     }
 
     const bool down = (GetAsyncKeyState(button_vk_) & 0x8000) != 0;
-    if (!exported_ && !IsPointInsideWindow(view_, cursor)) {
+    // The Flutter view is a child HWND. A letterbox or toolbar can end the
+    // video gesture, but only a release outside Farlink may save a file.
+    const bool inside_window = IsPointInsideWindow(root, cursor);
+    bool inside_stream = inside_window && IsPointInsideWindow(view_, cursor);
+    if (inside_stream && !exported_) {
+      auto callbacks = callbacks_;
+      float x = 0, y = 0;
+      if (callbacks && callbacks->accepts &&
+          ToViewLogical(view_, POINTL{cursor.x, cursor.y}, &x, &y)) {
+        try {
+          inside_stream = callbacks->accepts(x, y);
+        } catch (...) {
+          FinishEmpty();
+          return;
+        }
+        if (shutdown_ || generation_ != generation || !armed_) return;
+      }
+    }
+    if (!exported_ && !inside_stream) {
       exported_ = true;
       auto release_remote = left_;
       if (release_remote && *release_remote) {
@@ -1166,8 +1185,8 @@ class DropState : public std::enable_shared_from_this<DropState> {
     }
 
     if (down) return;
-    if (!exported_ || IsPointInsideWindow(view_, cursor)) {
-      FinishEmpty(exported_ ? Operation::Cancel : Operation::ReleasedInside);
+    if (inside_window) {
+      FinishEmpty(Operation::ReleasedInside);
       return;
     }
     FinishOverFolder(cursor);
@@ -1209,8 +1228,10 @@ class DropState : public std::enable_shared_from_this<DropState> {
     }
     if (shutdown_ || generation_ != generation) return;
 
-    std::string directory = DirectoryAt(
-        Point{static_cast<double>(release.x), static_cast<double>(release.y)});
+    const auto target = ResolveDropDirectory(
+        DirectoryAt(Point{static_cast<double>(release.x), static_cast<double>(release.y)}),
+        UserFolderPath);
+    std::string directory = Utf8FromWide(target.native());
     if (shutdown_ || generation_ != generation) return;
     if (directory.empty()) {
       (*completion)(std::string(), Operation::Cancel);
@@ -1447,8 +1468,8 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
   }
   state->AttachHelper(helper);
 
-  // Preserve whatever OLE target already belongs to this exact window. Slint's
-  // winit backend and the Skia/D3D platform keep their own registration; ours
+  // Preserve whatever OLE target already belongs to this exact window. Flutter
+  // and winit can both have their own registration. Our target
   // forwards to it and restores it on teardown instead of revoking it for good.
   ComPtr<IDropTarget> previous = ExistingDropTarget(view);
   if (previous) {
@@ -1468,7 +1489,17 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
   auto* raw_target = new OleDropTarget(state, previous);
   ComPtr<OleDropTarget> target;
   target.Attach(raw_target);
-  const HRESULT registered = RegisterDragDrop(view, raw_target);
+  HRESULT registered = RegisterDragDrop(view, raw_target);
+  if (registered == DRAGDROP_E_ALREADYREGISTERED) {
+    // Some OLE versions do not expose the previous target through GetPropW.
+    const HRESULT revoked = RevokeDragDrop(view);
+    if (SUCCEEDED(revoked)) {
+      registered = RegisterDragDrop(view, raw_target);
+    } else {
+      LOG_WARN("Windows shell file drag: RevokeDragDrop failed (0x{:08x})",
+               static_cast<unsigned>(revoked));
+    }
+  }
   if (FAILED(registered)) {
     if (previous) {
       const HRESULT restored = RegisterDragDrop(view, previous.Get());
@@ -1486,6 +1517,17 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
     state.reset();
     if (ole_initialized) OleUninitialize();
     return nullptr;
+  }
+
+  // Explorer can run at a lower integrity level than this window. Limit the
+  // exception to the three shell-transfer messages on the registered HWND.
+  constexpr UINT kCopyGlobalData = 0x0049;  // WM_COPYGLOBALDATA
+  for (const UINT message : {UINT(WM_DROPFILES), UINT(WM_COPYDATA), kCopyGlobalData}) {
+    if (!ChangeWindowMessageFilterEx(view, message, MSGFLT_ALLOW, nullptr)) {
+      const DWORD error = GetLastError();
+      LOG_WARN("Windows shell file drag: ChangeWindowMessageFilterEx(0x{:04x}) failed ({})",
+               message, error);
+    }
   }
 
   auto result = std::unique_ptr<WinDropTarget>(new WinDropTarget());
@@ -1539,6 +1581,14 @@ std::vector<std::string> FilesAtPoint(POINT point) {
   ShellHit hit;
   if (!ShellWindowAt(point, &hit)) return {};
 
+  // A previous Explorer selection can still exist during a marquee drag or
+  // a click on another item. Only use it if it includes the actual press.
+  auto automation = CreateAutomation();
+  ElementInfo item;
+  if (!automation || ClassifyPoint(automation.Get(), point, static_cast<int>(hit.process_id),
+                                   &item) != PointTarget::Item) return {};
+  auto path = ItemPathAt(hit, item, false);
+  if (path.empty()) return {};
   std::vector<std::string> paths;
   ComPtr<IDataObject> selection;
   if (SUCCEEDED(hit.view->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&selection))) &&
@@ -1546,19 +1596,10 @@ std::vector<std::string> FilesAtPoint(POINT point) {
     // A selection that advertises CF_HDROP must parse completely; silently
     // falling back to one item would drop part of the user's selection.
     if (!ReadHDropPaths(selection.Get(), &paths)) return {};
-    return paths;
+    if (std::find(paths.begin(), paths.end(), path) != paths.end()) return paths;
+    paths.clear();
   }
-
-  // A drag can begin on an item before Explorer publishes the new selection.
-  // Fall back to the item under the pointer so the source side still sees it.
-  auto automation = CreateAutomation();
-  if (!automation) return paths;
-  ElementInfo item;
-  if (ClassifyPoint(automation.Get(), point, static_cast<int>(hit.process_id),
-                    &item) == PointTarget::Item) {
-    std::string path = ItemPathAt(hit, item, false);
-    if (!path.empty()) paths.push_back(std::move(path));
-  }
+  paths.push_back(std::move(path));
   return paths;
 }
 

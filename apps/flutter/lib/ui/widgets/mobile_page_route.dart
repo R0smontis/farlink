@@ -3,7 +3,72 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
 
-/// FlClash-inspired smooth predictive slide + parallax + fade secondary page route
+const Duration kMobileSecondaryForwardDuration = Duration(milliseconds: 280);
+const Duration kMobileSecondaryReverseDuration = Duration(milliseconds: 240);
+const Curve kMobileSecondaryForwardCurve = Curves.easeOutCubic;
+const Curve kMobileSecondaryReverseCurve = Curves.easeInCubic;
+
+/// Shared FlClash-inspired secondary page show/hide transition used identically
+/// by pushed [MobileSecondaryPageRoute] screens and nested mobile shell subviews.
+Widget buildMobileSecondaryTransition({
+  required Animation<double> animation,
+  required Animation<double> secondaryAnimation,
+  required Widget child,
+}) {
+  final primaryCurve = CurvedAnimation(
+    parent: animation,
+    curve: kMobileSecondaryForwardCurve,
+    reverseCurve: kMobileSecondaryReverseCurve,
+  );
+  final secondaryCurve = CurvedAnimation(
+    parent: secondaryAnimation,
+    curve: kMobileSecondaryForwardCurve,
+    reverseCurve: kMobileSecondaryReverseCurve,
+  );
+  final incomingSlide = Tween<Offset>(
+    begin: const Offset(1.0, 0.0),
+    end: Offset.zero,
+  ).animate(primaryCurve);
+  final incomingFade = Tween<double>(
+    begin: 0.94,
+    end: 1.0,
+  ).animate(primaryCurve);
+  final outgoingParallax = Tween<Offset>(
+    begin: Offset.zero,
+    end: const Offset(-0.22, 0.0),
+  ).animate(secondaryCurve);
+  final outgoingScale = Tween<double>(
+    begin: 1.0,
+    end: 0.97,
+  ).animate(secondaryCurve);
+
+  return SlideTransition(
+    position: outgoingParallax,
+    child: ScaleTransition(
+      scale: outgoingScale,
+      child: SlideTransition(
+        position: incomingSlide,
+        child: FadeTransition(
+          opacity: incomingFade,
+          child: DecoratedBox(
+            decoration: const BoxDecoration(
+              boxShadow: [
+                BoxShadow(
+                  color: Color(0x22000000),
+                  blurRadius: 18,
+                  offset: Offset(-4, 0),
+                ),
+              ],
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// FlClash-inspired smooth slide + parallax + fade secondary page route
 /// for Android/mobile flows instead of cramped center modal dialogs.
 class MobileSecondaryPageRoute<T> extends PageRoute<T> {
   MobileSecondaryPageRoute({
@@ -29,10 +94,10 @@ class MobileSecondaryPageRoute<T> extends PageRoute<T> {
   bool get maintainState => true;
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 280);
+  Duration get transitionDuration => kMobileSecondaryForwardDuration;
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 240);
+  Duration get reverseTransitionDuration => kMobileSecondaryReverseDuration;
 
   @override
   Widget buildPage(
@@ -50,45 +115,10 @@ class MobileSecondaryPageRoute<T> extends PageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    final primaryCurve = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    final secondaryCurve = CurvedAnimation(
-      parent: secondaryAnimation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    final incomingSlide = Tween<Offset>(
-      begin: const Offset(1.0, 0.0),
-      end: Offset.zero,
-    ).animate(primaryCurve);
-    final incomingFade = Tween<double>(
-      begin: 0.92,
-      end: 1.0,
-    ).animate(primaryCurve);
-    final outgoingParallax = Tween<Offset>(
-      begin: Offset.zero,
-      end: const Offset(-0.22, 0.0),
-    ).animate(secondaryCurve);
-    final outgoingScale = Tween<double>(
-      begin: 1.0,
-      end: 0.97,
-    ).animate(secondaryCurve);
-
-    return SlideTransition(
-      position: outgoingParallax,
-      child: ScaleTransition(
-        scale: outgoingScale,
-        child: SlideTransition(
-          position: incomingSlide,
-          child: FadeTransition(
-            opacity: incomingFade,
-            child: child,
-          ),
-        ),
-      ),
+    return buildMobileSecondaryTransition(
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: child,
     );
   }
 }

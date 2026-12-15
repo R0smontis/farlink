@@ -210,9 +210,9 @@ void HostReconnectScheduler::Schedule(RecoverableSession session,
 }
 
 void HostReconnectScheduler::Cancel(const std::string& remote_id) {
-  std::erase_if(entries_, [&remote_id](const Entry& e) {
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&remote_id](const Entry& e) {
     return e.session.remote_id == remote_id;
-  });
+  }), entries_.end());
 }
 
 void HostReconnectScheduler::Clear() { entries_.clear(); }
@@ -226,7 +226,8 @@ bool HostReconnectScheduler::Contains(const std::string& remote_id) const {
 
 std::vector<HostReconnectScheduler::Entry> HostReconnectScheduler::PollDue(
     Clock::time_point now) {
-  std::erase_if(entries_, [now](const Entry& e) { return now >= e.deadline; });
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+      [now](const Entry& e) { return now >= e.deadline; }), entries_.end());
   std::vector<Entry> due;
   for (auto& e : entries_) {
     if (now >= e.next_attempt) {

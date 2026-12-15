@@ -30,6 +30,26 @@ constexpr auto kPresenceRetryInterval = std::chrono::seconds(1);
 // same slot immediately would let a delayed response from the cancelled probe
 // complete the replacement probe for the same device.
 constexpr char kCancelledPresenceProbe[] = "\1cancelled";
+
+// Strict P2P waits 2 s, 3 s and then 5 s between direct attempts.
+std::chrono::seconds P2pRetryDelay(unsigned attempt) {
+  return std::chrono::seconds(attempt <= 1 ? 2 : attempt == 2 ? 3 : 5);
+}
+
+// ICE reached its checks and found no direct path. A rejection, a credential
+// prompt or a server cooldown is the user's to resolve and is never retried.
+// The caller holds remote_sessions_mutex_.
+bool DirectTraversalFailed(gui_detail::RemoteSession& session) {
+  using Phase = gui_detail::RemoteSession::NegotiationPhase;
+  if (session.connection_status_ != MiniRtcConnectionStatus::MiniRtcConnectionFailed ||
+      session.negotiation_phase_ != Phase::ice_checking || !session.peer_ ||
+      session.credential_rejected_ || session.password_prompt_reset_pending_ ||
+      session.host_restarting_) return false;
+  const auto auth = session.connection_auth_.Get();
+  if (auth.password_required || auth.incorrect_password || auth.retry_after > 0) return false;
+  std::lock_guard lock(session.remote_version_mutex_);
+  return session.trust_reject_reason_.empty();
+}
 }  // namespace
 
 bool GuiRuntime::HasActiveSession() {
@@ -209,8 +229,62 @@ void GuiRuntime::HandlePendingRejoins() {
   }
 }
 
+void GuiRuntime::HandleP2pRetries() {
+  using Status = MiniRtcConnectionStatus;
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<std::shared_ptr<RemoteSession>> due;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    for (const auto& [id, session] : remote_sessions_) {
+      const auto retry = p2p_retries_.find(id);
+      if (session->closing_) {
+        // An attempt in flight replaces this peer once it has been destroyed.
+        if (retry != p2p_retries_.end() && !pending_reconnects_.count(id)) p2p_retries_.erase(retry);
+        continue;
+      }
+      const bool strict = session->requested_connection_mode_ == "p2p" && !session->lan_session_;
+      if (strict && DirectTraversalFailed(*session)) {
+        auto& state = retry != p2p_retries_.end() ? retry->second : p2p_retries_[id];
+        if (!state.waiting) {
+          state.waiting = true;
+          const auto delay = P2pRetryDelay(++state.attempts);
+          state.next = now + delay;
+          LOG_INFO("P2P traversal failed; direct attempt {} starts in {} s", state.attempts + 1,
+                   delay.count());
+        } else if (now >= state.next) {
+          state.waiting = false;
+          due.push_back(session);
+        }
+        continue;
+      }
+      if (retry == p2p_retries_.end()) continue;
+      const auto status = session->connection_status_.load();
+      // A negotiating attempt keeps its place in the backoff. Anything else
+      // connected, was rejected or was closed by the host.
+      if (strict && (status == Status::MiniRtcConnectionConnecting ||
+                     status == Status::MiniRtcConnectionGathering ||
+                     status == Status::MiniRtcConnectionDisconnected)) continue;
+      p2p_retries_.erase(retry);
+    }
+    for (auto it = p2p_retries_.begin(); it != p2p_retries_.end();) {
+      if (remote_sessions_.count(it->first) || pending_reconnects_.count(it->first)) ++it;
+      else it = p2p_retries_.erase(it);
+    }
+  }
+  for (const auto& session : due) {
+    // The replacement peer stays direct-only even when this mode was chosen
+    // for one connection and never saved. It never gathers relay candidates.
+    pending_connection_mode_overrides_[session->remote_id_] = "p2p";
+    ConnectTo(session->remote_id_, "", session->remember_password_, true,
+              session->wall_managed_.load(),
+              {session->true_color_444_, std::nullopt, session->watch_only_.load(),
+               session->view_only_locked_.load(), session->media_paused_for_file_only_.load()});
+  }
+}
+
 void GuiRuntime::CancelPendingConnection(const std::string& remote_id) {
   pending_reconnects_.erase(remote_id);
+  p2p_retries_.erase(remote_id);
   if (auto props = FindRemoteSession(remote_id)) props->rejoin_ = false;
   std::lock_guard lock(pending_presence_probe_mutex_);
   if (pending_presence_remote_id_ != remote_id) return;
@@ -705,6 +779,7 @@ void GuiRuntime::CloseAllRemoteSessions() {
   CloseConnectionPeer();
   is_client_mode_ = false;
   pending_reconnects_.clear();
+  p2p_retries_.clear();
   std::vector<std::shared_ptr<RemoteSession>> sessions;
   {
     std::shared_lock lock(remote_sessions_mutex_);
@@ -997,6 +1072,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                 static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
           }
         }
+        props->media_paused_for_file_only_ = media.media_paused;
         if (media.watch_only || media.view_only_locked) {
           props->watch_only_ = true;
           props->view_only_locked_ = media.view_only_locked;

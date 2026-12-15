@@ -716,7 +716,6 @@ jobs:
       - name: Build Android native MiniRTC libraries
         run: |
           set -euo pipefail
-          python3 apps/android/scripts/build_native.py --configure-only
           python3 apps/android/scripts/build_native.py
 
       - name: Build Flutter Android APK
@@ -946,7 +945,6 @@ jobs:
           CROSSDESK_NATIVE_VERBOSE: '1'
         run: |
           set -euo pipefail
-          apps/ios/scripts/build_minirtc_ios.sh --configure-only
           apps/ios/scripts/build_minirtc_ios.sh
 
       - name: Build Flutter iOS application (unsigned)
@@ -1020,10 +1018,11 @@ jobs:
         with:
           path: downloaded-artifacts
 
-      - name: Assemble release files and generate checksums
+      - name: Assemble release files, checksums, and draft notes
         env:
+          GH_TOKEN: ${{ github.token }}
           PLATFORMS: ${{ needs.prepare.outputs.platforms }}
-          CLIENT_STACK: flutter
+          CLIENT_STACK: ${{ needs.prepare.outputs.client_stack }}
           APP_VERSION: ${{ needs.prepare.outputs.version }}
           ASSET_VERSION: ${{ needs.prepare.outputs.asset_version }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -1033,9 +1032,16 @@ jobs:
           BUILD_TIMESTAMP: ${{ needs.prepare.outputs.timestamp }}
         run: |
           set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$TARGET_COMMIT" \
+            --jq '.body' > generated-notes.md || true
           python3 .github/scripts/farlink-release.py assemble \
             --artifacts-dir downloaded-artifacts \
             --output-dir release-files \
+            --notes-file release-notes.md \
+            --append-notes-file generated-notes.md \
+            --repository "$GITHUB_REPOSITORY" \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release draft
@@ -1050,7 +1056,7 @@ jobs:
             echo "Release $TAG already exists; refusing to overwrite an existing release or draft" >&2
             exit 1
           fi
-          flags=(--draft --generate-notes --target "$TARGET_COMMIT" --title "Farlink $TAG")
+          flags=(--draft --notes-file release-notes.md --target "$TARGET_COMMIT" --title "Farlink $TAG")
           if [[ "$PRERELEASE" == 'true' ]]; then
             flags+=(--prerelease --latest=false)
           fi

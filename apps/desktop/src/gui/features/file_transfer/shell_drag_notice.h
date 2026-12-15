@@ -5,7 +5,7 @@
 
 namespace crossdesk::shell_drag {
 
-// Typed user-facing failure surface. The UI drains notices per tick and maps
+// Typed user-facing transfer status. The UI drains notices per tick and maps
 // codes to localized text; file_name may be empty for gesture-level failures.
 enum class NoticeCode {
   kNoHostTarget,
@@ -15,6 +15,9 @@ enum class NoticeCode {
   kBusy,
   kTimeout,
   kStatusUnknown,
+  kTransferStarted,
+  kTransferCompleted,
+  kTransferDenied,
 };
 
 struct Notice {

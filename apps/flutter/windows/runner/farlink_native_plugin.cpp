@@ -466,6 +466,8 @@ HCURSOR BitmapCursor(const flutter::EncodableMap& args,
 }
 
 constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
+constexpr wchar_t kFileTransferWindowClassName[] = L"FARLINK_FILE_TRANSFER_WINDOW";
+constexpr UINT kInterceptedKeyMessage = WM_APP + 102;
 }  // namespace
 
 class FarlinkNativePlugin::PointerState final {
@@ -476,6 +478,8 @@ class FarlinkNativePlugin::PointerState final {
   ~PointerState() { Reset(); }
 
   void Reset() {
+    capture_system_keys_ = false;
+    StopKeyHook();
     ClearRemoteCursor();
     Unlock();
     const UINT_PTR id = reinterpret_cast<UINT_PTR>(this);
@@ -485,16 +489,32 @@ class FarlinkNativePlugin::PointerState final {
     view_ = nullptr;
   }
 
-  bool SetLock(bool enabled, HWND hwnd, HWND view) {
+  bool SetSystemKeyCapture(bool enabled, HWND hwnd, HWND view) {
     if (!enabled) {
-      Unlock();
+      capture_system_keys_ = false;
+      StopKeyHook();
+      return true;
+    }
+    if (!Attach(hwnd, view)) return false;
+    capture_system_keys_ = true;
+    if (StartKeyHook()) return true;
+    capture_system_keys_ = false;
+    return false;
+  }
+
+  bool SetLock(bool enabled, bool temporary, HWND hwnd, HWND view) {
+    if (!enabled) {
+      Unlock(temporary);
       ApplyCursor();
+      // Dart may have requested the suspension after the Alt up was dispatched.
+      if (pointer_suspended_ && !(GetKeyState(VK_MENU) & 0x8000)) AltReleased();
       return true;
     }
     if (!hwnd || GetForegroundWindow() != hwnd || !Attach(hwnd, view)) return false;
     SetFocus(view);
     if (GetFocus() != view) return false;
     if (pointer_locked_) return true;
+    pointer_suspended_ = false;
     // Preserve legacy mouse buttons/wheel for Flutter while collecting raw motion.
     RAWINPUTDEVICE device{0x01, 0x02, 0, hwnd};
     if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return false;
@@ -565,6 +585,109 @@ class FarlinkNativePlugin::PointerState final {
     return true;
   }
 
+  bool HasFocus() const {
+    if (!root_ || GetForegroundWindow() != root_) return false;
+    const HWND focus = GetFocus();
+    return focus == root_ || focus == view_;
+  }
+
+  // WH_KEYBOARD_LL must use thread ID zero. Windows delivers callbacks on the
+  // installing thread. Keep the owner local to that thread and gate every edge
+  // on the foreground Flutter window, including during activation transitions.
+  bool StartKeyHook() {
+    if (!capture_system_keys_ || key_hook_ || !HasFocus()) return true;
+    if (hook_owner_) return false;
+    key_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
+    if (!key_hook_) return false;
+    hook_owner_ = this;
+    ++capture_generation_;
+    return true;
+  }
+
+  void StopKeyHook() {
+    if (!key_hook_) return;
+    hook_owner_ = nullptr;
+    UnhookWindowsHookEx(key_hook_);
+    key_hook_ = nullptr;
+    captured_keys_.fill(false);
+    // A pending down can be discarded. A down already sent to Dart needs an up
+    // even if the physical release now goes to a different window.
+    for (size_t key = 0; key < delivered_keys_.size(); ++key) {
+      if (delivered_keys_[key]) SendInterceptedKey(static_cast<LPARAM>(key));
+    }
+  }
+
+  static LRESULT CALLBACK KeyboardProc(int code, WPARAM message, LPARAM data) {
+    if (code == HC_ACTION && hook_owner_ && hook_owner_->capture_system_keys_ &&
+        hook_owner_->HasFocus() &&
+        hook_owner_->InterceptKey(message, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data))) {
+      return 1;
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+  }
+
+  // Pack each edge into a posted message so the low-level hook never calls the
+  // Flutter engine or waits for a platform-channel reply.
+  static constexpr LPARAM kKeyDown = 1 << 8;
+  static constexpr LPARAM kAltDown = 1 << 9;
+  static constexpr LPARAM kCtrlDown = 1 << 10;
+  static constexpr LPARAM kShiftDown = 1 << 11;
+  static constexpr LPARAM kWinDown = 1 << 12;
+
+  bool InterceptKey(WPARAM message, const KBDLLHOOKSTRUCT& key) {
+    const DWORD vk = key.vkCode;
+    if (vk >= captured_keys_.size()) return false;
+    const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    const bool win_key = vk == VK_LWIN || vk == VK_RWIN;
+    const bool win_held = captured_keys_[VK_LWIN] || captured_keys_[VK_RWIN];
+    if (!captured_keys_[vk] && (!down || (!win_key && !win_held &&
+        vk != VK_TAB && vk != VK_ESCAPE && vk != VK_SNAPSHOT))) return false;
+
+    // Flutter owns both edges of the ordinary modifiers. In particular, let
+    // Ctrl+Alt through even during a Win chord so it can escape pointer lock.
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+        vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return false;
+    const bool alt = (key.flags & LLKHF_ALTDOWN) || (GetAsyncKeyState(VK_MENU) & 0x8000);
+    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!captured_keys_[vk]) {
+      if (ctrl && alt && (pointer_locked_ || pointer_suspended_ || vk == VK_DELETE)) {
+        return false;
+      }
+      if (!win_key && !win_held && vk != VK_SNAPSHOT &&
+          !(vk == VK_TAB && alt) && !(vk == VK_ESCAPE && (alt || ctrl))) return false;
+      // Do not swallow a repeat/up whose initial down went to the local app.
+      if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) return false;
+    }
+    const bool win = (vk == VK_LWIN ? down : captured_keys_[VK_LWIN]) ||
+                     (vk == VK_RWIN ? down : captured_keys_[VK_RWIN]);
+    LPARAM edge = static_cast<LPARAM>(vk);
+    if (down) edge |= kKeyDown;
+    if (alt) edge |= kAltDown;
+    if (ctrl) edge |= kCtrlDown;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) edge |= kShiftDown;
+    if (win) edge |= kWinDown;
+    if (!PostMessageW(root_, kInterceptedKeyMessage, capture_generation_, edge)) return false;
+    captured_keys_[vk] = down;
+    return true;
+  }
+
+  void SendInterceptedKey(LPARAM edge) {
+    const auto vk = static_cast<int32_t>(edge & 0xff);
+    const bool down = (edge & kKeyDown) != 0;
+    delivered_keys_[static_cast<size_t>(vk)] = down;
+    using flutter::EncodableValue;
+    flutter::EncodableMap args{
+        {EncodableValue("vk"), EncodableValue(vk)},
+        {EncodableValue("down"), EncodableValue(down)},
+        {EncodableValue("alt"), EncodableValue((edge & kAltDown) != 0)},
+        {EncodableValue("ctrl"), EncodableValue((edge & kCtrlDown) != 0)},
+        {EncodableValue("shift"), EncodableValue((edge & kShiftDown) != 0)},
+        {EncodableValue("win"), EncodableValue((edge & kWinDown) != 0)},
+    };
+    channel_->InvokeMethod("onInterceptedKey", std::make_unique<EncodableValue>(std::move(args)));
+  }
+
   bool CenterPointer() {
     RECT client{};
     if (!GetClientRect(view_, &client) || IsRectEmpty(&client)) return false;
@@ -574,7 +697,8 @@ class FarlinkNativePlugin::PointerState final {
     return ClipCursor(&clip) && SetCursorPos(center_.x, center_.y);
   }
 
-  void Unlock() {
+  void Unlock(bool temporary = false) {
+    pointer_suspended_ = temporary && (pointer_locked_ || pointer_suspended_) && HasFocus();
     if (locked_hwnd_) {
       ClipCursor(nullptr);
       locked_hwnd_ = nullptr;
@@ -593,6 +717,11 @@ class FarlinkNativePlugin::PointerState final {
       SetCursor(LoadCursorW(nullptr, IDC_ARROW));
       NotifyLock();
     }
+  }
+
+  void AltReleased() {
+    pointer_suspended_ = false;
+    if (HasFocus()) channel_->InvokeMethod("onPointerLockAltReleased", nullptr);
   }
 
   void NotifyLock() {
@@ -624,10 +753,16 @@ class FarlinkNativePlugin::PointerState final {
                            std::make_unique<flutter::EncodableValue>(std::move(args)));
   }
 
+  HCURSOR ActiveCursor() const {
+    if (pointer_locked_) return nullptr;
+    return pointer_suspended_ ? LoadCursorW(nullptr, IDC_ARROW) : remote_cursor_;
+  }
+
   void ApplyCursor() const {
-    if (!remote_active_ || pointer_locked_ || GetForegroundWindow() != root_) return;
+    if ((!remote_active_ && !pointer_suspended_) || pointer_locked_ ||
+        GetForegroundWindow() != root_) return;
     POINT pos{};
-    if (GetCursorPos(&pos) && WindowFromPoint(pos) == view_) SetCursor(remote_cursor_);
+    if (GetCursorPos(&pos) && WindowFromPoint(pos) == view_) SetCursor(ActiveCursor());
   }
 
   void ReleaseBitmap() {
@@ -650,10 +785,14 @@ class FarlinkNativePlugin::PointerState final {
                                       LPARAM lparam, UINT_PTR id, DWORD_PTR) {
     auto* self = reinterpret_cast<PointerState*>(id);
     switch (message) {
+      case kInterceptedKeyMessage:
+        if (hwnd == self->root_ && self->key_hook_ && wparam == self->capture_generation_ &&
+            self->HasFocus()) self->SendInterceptedKey(lparam);
+        return 0;
       case WM_SETCURSOR:
-        if (LOWORD(lparam) == HTCLIENT && (self->pointer_locked_ ||
+        if (LOWORD(lparam) == HTCLIENT && (self->pointer_locked_ || self->pointer_suspended_ ||
             (self->remote_active_ && GetForegroundWindow() == self->root_))) {
-          SetCursor(self->pointer_locked_ ? nullptr : self->remote_cursor_);
+          SetCursor(self->ActiveCursor());
           return TRUE;
         }
         break;
@@ -664,11 +803,19 @@ class FarlinkNativePlugin::PointerState final {
         break;  // Foreground raw input still needs DefWindowProc cleanup.
       case WM_KEYDOWN:
       case WM_SYSKEYDOWN:
-        if (self->pointer_locked_ && (GetKeyState(VK_CONTROL) & 0x8000) &&
-            (GetKeyState(VK_MENU) & 0x8000)) {
+        if ((self->pointer_locked_ || self->pointer_suspended_) &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
           self->Unlock();
         }
         break;  // Forward both key edges to Flutter through DefSubclassProc.
+      case WM_KEYUP:
+      case WM_SYSKEYUP:
+        if (self->pointer_suspended_ &&
+            (wparam == VK_MENU || wparam == VK_LMENU || wparam == VK_RMENU) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+          self->AltReleased();
+        }
+        break;
       case WM_SIZE:
       case WM_MOVE:
         if (self->pointer_locked_ &&
@@ -676,11 +823,21 @@ class FarlinkNativePlugin::PointerState final {
           self->Unlock();
         }
         break;
+      case WM_SETFOCUS:
+        self->StartKeyHook();
+        break;
       case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE) break;
+        if (LOWORD(wparam) != WA_INACTIVE) {
+          self->StartKeyHook();
+          break;
+        }
         [[fallthrough]];
       case WM_KILLFOCUS:
+        if (message == WM_KILLFOCUS && (reinterpret_cast<HWND>(wparam) == self->view_ ||
+            reinterpret_cast<HWND>(wparam) == self->root_)) break;
+        [[fallthrough]];
       case WM_CLOSE:
+        self->StopKeyHook();
         self->Unlock();
         if (self->remote_active_ && GetCursor() == self->remote_cursor_) {
           SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -697,8 +854,15 @@ class FarlinkNativePlugin::PointerState final {
   HWND root_ = nullptr;
   HWND view_ = nullptr;
   HWND locked_hwnd_ = nullptr;
+  inline static thread_local PointerState* hook_owner_ = nullptr;
+  HHOOK key_hook_ = nullptr;
+  bool capture_system_keys_ = false;
+  WPARAM capture_generation_ = 0;
+  std::array<bool, 256> captured_keys_{};
+  std::array<bool, 256> delivered_keys_{};
   POINT center_{};
   bool pointer_locked_ = false;
+  bool pointer_suspended_ = false;
   int cursor_hidden_for_lock_ = 0;
   bool raw_input_registered_ = false;
   bool remote_active_ = false;
@@ -708,19 +872,18 @@ class FarlinkNativePlugin::PointerState final {
   UINT image_dpi_ = 0;
 };
 
-class FarlinkNativePlugin::SessionWindow final {
+class FarlinkNativePlugin::AuxiliaryWindow final {
  public:
-  explicit SessionWindow(
-      flutter::MethodChannel<flutter::EncodableValue>* channel)
-      : channel_(channel) {}
+  AuxiliaryWindow(WindowKind kind, flutter::MethodChannel<flutter::EncodableValue>* channel)
+      : kind_(kind), channel_(channel) {}
 
-  ~SessionWindow() { Close(); }
+  ~AuxiliaryWindow() { Close(); }
 
-  SessionWindow(const SessionWindow&) = delete;
-  SessionWindow& operator=(const SessionWindow&) = delete;
+  AuxiliaryWindow(const AuxiliaryWindow&) = delete;
+  AuxiliaryWindow& operator=(const AuxiliaryWindow&) = delete;
 
   bool Open(int64_t engine_id, HWND main_hwnd, const std::string& title,
-            double width_dips, double height_dips) {
+            double width_dips, double height_dips, std::optional<POINT> origin) {
     if (hwnd_ && controller_) {
       UpdateTitle(title);
       Focus();
@@ -736,11 +899,14 @@ class FarlinkNativePlugin::SessionWindow final {
     FlutterDesktopEngineRef engine_ref = engine_for_id(engine_id);
     if (!engine_ref) return false;
 
-    if (!RegisterSessionClass()) return false;
+    const wchar_t* class_name = kind_ == WindowKind::kSession
+                                    ? kSessionWindowClassName
+                                    : kFileTransferWindowClassName;
+    if (!RegisterAuxiliaryClass(class_name)) return false;
 
-    HMONITOR monitor =
-        main_hwnd ? MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST)
-                  : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    const HMONITOR monitor = origin
+        ? MonitorFromPoint(*origin, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     RECT work{0, 0, 1440, 900};
@@ -757,14 +923,16 @@ class FarlinkNativePlugin::SessionWindow final {
     const int min_h_px = static_cast<int>(std::lround(320.0 * scale));
     const int max_w_px = std::max(min_w_px, static_cast<int>(std::floor(work_w * 0.85)));
     const int max_h_px = std::max(min_h_px, static_cast<int>(std::floor(work_h * 0.85)));
-    const int desired_w_px =
-        static_cast<int>(std::lround(std::max(480.0, width_dips) * scale));
-    const int desired_h_px =
-        static_cast<int>(std::lround(std::max(320.0, height_dips) * scale));
-    const int target_w = std::clamp(desired_w_px, min_w_px, max_w_px);
-    const int target_h = std::clamp(desired_h_px, min_h_px, max_h_px);
-    const int origin_x = work.left + (work_w - target_w) / 2;
-    const int origin_y = work.top + (work_h - target_h) / 2;
+    const int target_w = static_cast<int>(std::lround(
+        std::clamp<double>(width_dips * scale, min_w_px, max_w_px)));
+    const int target_h = static_cast<int>(std::lround(
+        std::clamp<double>(height_dips * scale, min_h_px, max_h_px)));
+    const LONG origin_x = origin
+        ? std::clamp(origin->x, work.left, std::max(work.left, work.right - target_w))
+        : work.left + (work_w - target_w) / 2;
+    const LONG origin_y = origin
+        ? std::clamp(origin->y, work.top, std::max(work.top, work.bottom - target_h))
+        : work.top + (work_h - target_h) / 2;
 
     const std::wstring wide_title = Utf8ToWide(title);
     programmatic_close_ = false;
@@ -777,12 +945,12 @@ class FarlinkNativePlugin::SessionWindow final {
     pre_fullscreen_rect_.reset();
 
     HWND created = CreateWindowExW(
-        0, kSessionWindowClassName, wide_title.c_str(),
+        0, class_name, wide_title.c_str(),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, origin_x, origin_y, target_w,
         target_h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!created) return false;
 
-    ApplyDarkFrameAndExtendTop(hwnd_);
+    if (kind_ == WindowKind::kSession) ApplyDarkFrameAndExtendTop(hwnd_);
 
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -806,6 +974,10 @@ class FarlinkNativePlugin::SessionWindow final {
     }
 
     SetParent(child_hwnd_, hwnd_);
+    if (GetParent(child_hwnd_) != hwnd_) {
+      Close();
+      return false;
+    }
     MoveWindow(child_hwnd_, client.left, client.top, client_w, client_h, TRUE);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -995,37 +1167,34 @@ class FarlinkNativePlugin::SessionWindow final {
   bool small_window_mode() const { return small_window_mode_; }
 
  private:
-  static bool RegisterSessionClass() {
-    static bool registered = false;
-    if (registered) return true;
+  static bool RegisterAuxiliaryClass(const wchar_t* class_name) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (GetClassInfoExW(instance, class_name, &wc)) return true;
     wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = &SessionWindow::WndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = &AuxiliaryWindow::WndProc;
+    wc.hInstance = instance;
     wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = CreateSolidBrush(RGB(10, 11, 14));
-    wc.lpszClassName = kSessionWindowClassName;
-    if (!RegisterClassExW(&wc)) {
-      if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        return false;
-      }
-    }
-    registered = true;
-    return true;
+    wc.lpszClassName = class_name;
+    if (RegisterClassExW(&wc)) return true;
+    const DWORD error = GetLastError();
+    DeleteObject(wc.hbrBackground);
+    return error == ERROR_CLASS_ALREADY_EXISTS;
   }
 
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam,
                                   LPARAM lparam) noexcept {
     if (message == WM_NCCREATE) {
       auto* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
-      auto* self = static_cast<SessionWindow*>(cs->lpCreateParams);
+      auto* self = static_cast<AuxiliaryWindow*>(cs->lpCreateParams);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
       if (self) self->hwnd_ = hwnd;
       return TRUE;
     }
-    auto* self = reinterpret_cast<SessionWindow*>(
+    auto* self = reinterpret_cast<AuxiliaryWindow*>(
         GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self) {
       return self->MessageHandler(hwnd, message, wparam, lparam);
@@ -1035,6 +1204,12 @@ class FarlinkNativePlugin::SessionWindow final {
 
   LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept {
+    // The session draws its own title bar. File transfer uses native caption
+    // buttons and hit testing, independent of the session's custom controls.
+    if (kind_ == WindowKind::kFileTransfer &&
+        (message == WM_NCCALCSIZE || message == WM_NCACTIVATE || message == WM_NCHITTEST)) {
+      return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
     switch (message) {
       case WM_NCCALCSIZE: {
         if (wparam == TRUE) {
@@ -1121,7 +1296,7 @@ class FarlinkNativePlugin::SessionWindow final {
           MoveWindow(child_hwnd_, client.left, client.top,
                      client.right - client.left, client.bottom - client.top, TRUE);
         }
-        if (!fullscreen_ && wparam != SIZE_MINIMIZED) {
+        if (kind_ == WindowKind::kSession && !fullscreen_ && wparam != SIZE_MINIMIZED) {
           const bool maximized = (IsZoomed(hwnd) != FALSE);
           if (maximized != last_maximized_) {
             last_maximized_ = maximized;
@@ -1142,7 +1317,12 @@ class FarlinkNativePlugin::SessionWindow final {
 
       case WM_CLOSE: {
         if (!programmatic_close_) {
-          EmitCloseRequested();
+          if (kind_ == WindowKind::kFileTransfer) {
+            Close();
+            channel_->InvokeMethod("onFileTransferWindowCloseRequested", nullptr);
+          } else {
+            channel_->InvokeMethod("onSessionWindowCloseRequested", nullptr);
+          }
           return 0;
         }
         break;
@@ -1177,12 +1357,6 @@ class FarlinkNativePlugin::SessionWindow final {
     drag_core_ = nullptr;
   }
 
-  void EmitCloseRequested() {
-    if (channel_ && !programmatic_close_) {
-      channel_->InvokeMethod("onSessionWindowCloseRequested", nullptr);
-    }
-  }
-
   void EmitFullscreenChanged(bool enabled) {
     if (channel_ && !programmatic_close_) {
       flutter::EncodableMap args;
@@ -1205,7 +1379,7 @@ class FarlinkNativePlugin::SessionWindow final {
   }
 
   void EmitFocusChanged(bool focused) {
-    if (channel_ && !programmatic_close_) {
+    if (kind_ == WindowKind::kSession && channel_ && !programmatic_close_) {
       flutter::EncodableMap args;
       args[flutter::EncodableValue("focused")] = flutter::EncodableValue(focused);
       channel_->InvokeMethod(
@@ -1214,6 +1388,7 @@ class FarlinkNativePlugin::SessionWindow final {
     }
   }
 
+  const WindowKind kind_;
   flutter::MethodChannel<flutter::EncodableValue>* channel_ = nullptr;
   HWND hwnd_ = nullptr;
   HWND child_hwnd_ = nullptr;
@@ -1259,6 +1434,7 @@ FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
   CloseSessionWindow();
+  file_transfer_window_.reset();
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   while (!registrations_.empty()) {
     UnregisterVideoTexture(registrations_.begin()->first, false);
@@ -1279,17 +1455,19 @@ HWND FarlinkNativePlugin::ActiveTargetWindow() const {
   return MainRootWindow();
 }
 
-std::optional<int64_t> FarlinkNativePlugin::OpenSessionWindow(
-    int64_t engine_id, const std::string& title, double width, double height) {
-  if (!session_window_) {
-    pointer_->Reset();
-    session_window_ = std::make_unique<SessionWindow>(channel_.get());
+std::optional<int64_t> FarlinkNativePlugin::OpenAuxiliaryWindow(
+    WindowKind kind, int64_t engine_id, const std::string& title,
+    double width, double height, std::optional<POINT> origin) {
+  auto& window = kind == WindowKind::kSession ? session_window_ : file_transfer_window_;
+  if (!window) {
+    if (kind == WindowKind::kSession) pointer_->Reset();
+    window = std::make_unique<AuxiliaryWindow>(kind, channel_.get());
   }
-  if (!session_window_->Open(engine_id, MainRootWindow(), title, width, height)) {
-    session_window_.reset();
+  if (!window->Open(engine_id, MainRootWindow(), title, width, height, origin)) {
+    window.reset();
     return std::nullopt;
   }
-  return session_window_->view_id();
+  return window->view_id();
 }
 
 void FarlinkNativePlugin::CloseSessionWindow() {
@@ -1444,6 +1622,18 @@ void FarlinkNativePlugin::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto* args = call.arguments();
   const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+  if (call.method_name() == "quitApplication") {
+    // Use the same path as the tray Quit command. Post so the engine remains
+    // alive until the platform-channel result has been sent.
+    const UINT quit_message = RegisterWindowMessageW(L"FarlinkFlutterQuit");
+    const HWND main = MainRootWindow();
+    if (!quit_message || !main || !PostMessageW(main, quit_message, 0, 0)) {
+      result->Error("quit_failed", "Unable to post the application quit request");
+    } else {
+      result->Success();
+    }
+    return;
+  }
   if (call.method_name() == "windowDisplayPixels") {
     HWND target = ActiveTargetWindow();
     const HMONITOR monitor =
@@ -1470,18 +1660,25 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success(flutter::EncodableValue(std::move(metrics)));
     return;
   }
-  if (call.method_name() == "setPointerLock" || call.method_name() == "setRemoteCursor") {
+  if (call.method_name() == "setPointerLock" || call.method_name() == "setRemoteCursor" ||
+      call.method_name() == "setSystemKeyCapture") {
     const HWND root = ActiveTargetWindow();
     const HWND view = session_window_ && session_window_->child_hwnd()
                           ? session_window_->child_hwnd()
                           : static_cast<HWND>(view_);
-    if (call.method_name() == "setPointerLock") {
-      bool enabled = false;
-      if (map) ReadBool(*map, "enabled", &enabled);
-      result->Success(flutter::EncodableValue(pointer_->SetLock(enabled, root, view)));
-    } else {
+    if (call.method_name() == "setRemoteCursor") {
       if (map) pointer_->SetRemoteCursor(*map, root, view);
       result->Success();
+    } else {
+      bool enabled = false;
+      if (map) ReadBool(*map, "enabled", &enabled);
+      if (call.method_name() == "setSystemKeyCapture") {
+        result->Success(flutter::EncodableValue(pointer_->SetSystemKeyCapture(enabled, root, view)));
+      } else {
+        bool temporary = false;
+        if (map) ReadBool(*map, "temporary", &temporary);
+        result->Success(flutter::EncodableValue(pointer_->SetLock(enabled, temporary, root, view)));
+      }
     }
     return;
   }
@@ -1508,11 +1705,12 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success(flutter::EncodableValue(accepted));
     return;
   }
-  if (call.method_name() == "openSessionWindow") {
+  if (call.method_name() == "openSessionWindow" || call.method_name() == "openFileTransferWindow") {
+    const bool session = call.method_name() == "openSessionWindow";
     int64_t engine_id = 0;
     std::string title = "Farlink";
-    double width = 1120.0;
-    double height = 700.0;
+    double width = session ? 1120.0 : 960.0;
+    double height = session ? 700.0 : 640.0;
     if (!map || !ReadInt64(*map, "engineId", &engine_id)) {
       result->Success();
       return;
@@ -1520,12 +1718,35 @@ void FarlinkNativePlugin::HandleMethodCall(
     ReadString(*map, "title", &title);
     ReadDouble(*map, "width", &width);
     ReadDouble(*map, "height", &height);
-    const auto view_id = OpenSessionWindow(engine_id, title, width, height);
+    if (!std::isfinite(width) || !std::isfinite(height)) {
+      result->Success();
+      return;
+    }
+    std::optional<POINT> origin;
+    double x = 0, y = 0;
+    if (!session && ReadDouble(*map, "x", &x) && ReadDouble(*map, "y", &y) &&
+        x >= std::numeric_limits<LONG>::min() && x <= std::numeric_limits<LONG>::max() &&
+        y >= std::numeric_limits<LONG>::min() && y <= std::numeric_limits<LONG>::max()) {
+      origin = POINT{std::lround(x), std::lround(y)};
+    }
+    const auto view_id = OpenAuxiliaryWindow(
+        session ? WindowKind::kSession : WindowKind::kFileTransfer,
+        engine_id, title, width, height, origin);
     if (view_id.has_value()) {
       result->Success(flutter::EncodableValue(*view_id));
     } else {
       result->Success();
     }
+    return;
+  }
+  if (call.method_name() == "closeFileTransferWindow") {
+    file_transfer_window_.reset();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "focusFileTransferWindow") {
+    if (file_transfer_window_) file_transfer_window_->Focus();
+    result->Success();
     return;
   }
   if (call.method_name() == "closeSessionWindow") {
@@ -1594,7 +1815,8 @@ void FarlinkNativePlugin::HandleMethodCall(
     }
     RECT target{static_cast<LONG>(x), static_cast<LONG>(y),
                 static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
-    MONITORINFO mi{sizeof(mi)};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
     HMONITOR mon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
     if (mon && GetMonitorInfoW(mon, &mi)) {
       const LONG w = (std::min)(static_cast<LONG>(width),

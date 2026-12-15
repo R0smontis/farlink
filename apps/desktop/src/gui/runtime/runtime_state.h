@@ -212,6 +212,8 @@ struct ConnectionState {
     std::optional<MiniRtcTurnMode> turn_once;
     bool watch_only = false;
     bool view_only_locked = false;
+    // A standalone file transfer stays media-free on the replacement peer.
+    bool media_paused = false;
   };
   struct PendingReconnect {
     std::string password;

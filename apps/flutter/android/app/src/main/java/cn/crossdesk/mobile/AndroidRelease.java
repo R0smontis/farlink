@@ -1,0 +1,160 @@
+package cn.crossdesk.mobile;
+
+import static cn.crossdesk.mobile.FarlinkMobilePlugin.mapOf;
+
+import java.io.IOException;
+import java.net.URI;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Selects matching APK and checksum assets from the same Farlink release. */
+final class AndroidRelease {
+    static final String API = "https://api.github.com/repos/R0smontis/farlink/releases?per_page=20";
+    private static final String RELEASES = "/R0smontis/farlink/releases/";
+    private static final String DOWNLOADS = RELEASES + "download/";
+    private static final String PREFIX = "farlink-android-arm64-";
+    private static final String SUMS = "SHA256SUMS";
+    private static final Pattern VERSION = Pattern.compile("v?((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"
+            + "(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)");
+    private static final Pattern NUMERIC = Pattern.compile("[0-9]+");
+    static final Pattern SHA256 = Pattern.compile("[a-fA-F0-9]{64}");
+    private static final Pattern CHECKSUM_LINE = Pattern.compile("(?m)^([a-fA-F0-9]{64})[ \\t]+\\*?(?:\\./)?([^\\r\\n]+)$");
+
+    private AndroidRelease() {}
+
+    private static final class Version implements Comparable<Version> {
+        final String name;
+        final String[] core, pre;
+
+        Version(Matcher match) {
+            name = match.group(1);
+            core = new String[]{match.group(2), match.group(3), match.group(4)};
+            pre = match.group(5) == null ? new String[0] : match.group(5).split("\\.");
+        }
+
+        static Version parse(String tag) {
+            Matcher match = VERSION.matcher(tag);
+            if (!match.matches()) return null;
+            Version version = new Version(match);
+            for (String part : version.pre) {
+                if (part.length() > 1 && part.charAt(0) == '0' && NUMERIC.matcher(part).matches()) return null;
+            }
+            return version;
+        }
+
+        // SemVer numeric identifiers have no size limit and cannot have leading zeros.
+        private static int compareNumber(String a, String b) {
+            return a.length() == b.length() ? a.compareTo(b) : Integer.compare(a.length(), b.length());
+        }
+
+        @Override public int compareTo(Version other) {
+            for (int i = 0; i < core.length; i++) {
+                int order = compareNumber(core[i], other.core[i]);
+                if (order != 0) return order;
+            }
+            if (pre.length == 0 || other.pre.length == 0) return Integer.compare(other.pre.length, pre.length);
+            for (int i = 0; i < Math.min(pre.length, other.pre.length); i++) {
+                String a = pre[i], b = other.pre[i];
+                if (a.equals(b)) continue;
+                boolean numeric = NUMERIC.matcher(a).matches();
+                if (numeric != NUMERIC.matcher(b).matches()) return numeric ? -1 : 1;
+                return numeric ? compareNumber(a, b) : a.compareTo(b);
+            }
+            return Integer.compare(pre.length, other.pre.length);
+        }
+    }
+
+    static Map<String, Object> select(JSONArray releases, String current, String channel) {
+        Version installed = Version.parse(current);
+        if (installed == null) return failed("Invalid current version");
+        if (channel.isEmpty()) channel = installed.pre.length > 0 ? "beta" : "stable";
+        if (!channel.equals("stable") && !channel.equals("beta")) return failed("Invalid update channel");
+        Version highest = installed;
+        Map<String, Object> chosen = null;
+        boolean missingChecksums = false;
+        for (int i = 0; i < releases.length(); i++) {
+            JSONObject release = releases.optJSONObject(i);
+            if (release == null || release.optBoolean("draft", true)) continue;
+            String tag = release.optString("tag_name", "");
+            Version version = Version.parse(tag);
+            if (version == null || version.compareTo(highest) <= 0) continue;
+            if (channel.equals("stable") && (version.pre.length > 0 || release.optBoolean("prerelease"))) continue;
+            JSONArray assets = release.optJSONArray("assets");
+            if (assets == null) continue;
+            String apk = PREFIX + version.name + ".apk";
+            String download = "", checksums = "";
+            long size = 0;
+            for (int j = 0; j < assets.length(); j++) {
+                JSONObject asset = assets.optJSONObject(j);
+                if (asset == null) continue;
+                String name = asset.optString("name");
+                if (!apk.equals(name) && !SUMS.equals(name)) continue;
+                String url = asset.optString("browser_download_url");
+                if (!(DOWNLOADS + tag + "/" + name).equals(releasePath(url))) continue;
+                if (apk.equals(name)) {
+                    download = url;
+                    size = Math.max(0L, asset.optLong("size"));
+                } else checksums = url;
+            }
+            if (download.isEmpty()) continue;
+            if (checksums.isEmpty()) {
+                missingChecksums = true;
+                continue;
+            }
+            String page = release.optString("html_url");
+            if (!(RELEASES + "tag/" + tag).equals(releasePath(page))) continue;
+            highest = version;
+            chosen = mapOf("status", "available", "tag", tag, "version", version.name, "releaseUrl", page,
+                    "downloadUrl", download, "checksumUrl", checksums, "sizeBytes", size,
+                    "notes", release.isNull("body") ? "" : release.optString("body"), "error", "");
+        }
+        if (chosen != null) return chosen;
+        if (missingChecksums) return failed("Release is missing SHA256SUMS");
+        return result("current", installed.name, "");
+    }
+
+    static Map<String, Object> failed(String error) {
+        return result("failed", "", error == null ? "Update check failed" : error);
+    }
+
+    private static Map<String, Object> result(String status, String version, String error) {
+        return mapOf("status", status, "tag", "", "version", version, "releaseUrl", "", "downloadUrl", "",
+                "checksumUrl", "", "sizeBytes", 0L, "notes", "", "error", error);
+    }
+
+    private static String releasePath(String url) {
+        try {
+            URI uri = URI.create(url);
+            if ("https".equalsIgnoreCase(uri.getScheme()) && "github.com".equalsIgnoreCase(uri.getRawAuthority()) &&
+                    uri.getRawQuery() == null && uri.getRawFragment() == null) return uri.getPath();
+        } catch (IllegalArgumentException invalid) {
+            // A malformed asset URL cannot identify a release.
+        }
+        return "";
+    }
+
+    static boolean validName(String name) {
+        if (!name.startsWith(PREFIX) || !name.endsWith(".apk") || name.length() > 250) return false;
+        String suffix = name.substring(PREFIX.length(), name.length() - 4);
+        return !suffix.startsWith("v") && Version.parse(suffix) != null;
+    }
+
+    static boolean validDownload(String download, String checksums, String name, String digest) {
+        if (!validName(name)) return false;
+        String path = releasePath(download);
+        String version = name.substring(PREFIX.length(), name.length() - 4);
+        String directory = DOWNLOADS + "v" + version + "/";
+        if (!path.equals(directory + name)) directory = DOWNLOADS + version + "/";
+        if (!path.equals(directory + name)) return false;
+        return digest.isEmpty() ? (directory + SUMS).equals(releasePath(checksums)) : SHA256.matcher(digest).matches();
+    }
+
+    static String checksum(String text, String name) throws IOException {
+        Matcher lines = CHECKSUM_LINE.matcher(text);
+        while (lines.find()) if (name.equals(lines.group(2))) return lines.group(1);
+        throw new IOException("SHA256SUMS does not contain the selected APK");
+    }
+}

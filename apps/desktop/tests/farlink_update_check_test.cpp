@@ -168,16 +168,31 @@ void CheckAssetSelectionAndSecurity() {
               !mac.checksums_url.empty(),
           "macOS arm64 must pick the .dmg asset and SHA256SUMS.macos.txt");
 
-  const auto win_setup = SelectRelease(
-      "1.7.7", payload, ReleasePlatform{ReleasePlatform::Os::windows, "x64", false});
+  namespace fs = std::filesystem;
+  const auto temp = fs::temp_directory_path() / ("farlink-install-" +
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto machine = temp / "Program Files";
+  const auto user = temp / "LocalAppData";
+  const auto portable = temp / "Portable";
+  fs::create_directories(portable);
+  const auto windows_release = [&](const fs::path& folder) {
+    const bool installed = crossdesk::updates::IsWindowsSetupInstall(folder, machine, user);
+    return SelectRelease("1.7.7", payload, ReleasePlatform{ReleasePlatform::Os::windows, "x64", !installed});
+  };
+  Require(windows_release(machine / "Farlink").asset.kind == UpdateAssetKind::windows_setup_exe,
+          "A machine installation must be updated through Setup");
+  const auto win_setup = windows_release(user / "Programs" / "Farlink");
   Require(win_setup.HasVerifiedAsset() &&
               win_setup.asset.kind == UpdateAssetKind::windows_setup_exe &&
               win_setup.asset.name == "farlink-windows-x64-v1.8.0-setup.exe" &&
               win_setup.checksums_name == "SHA256SUMS.windows.txt",
           "Windows setup build must pick setup.exe and SHA256SUMS.windows.txt");
 
-  const auto win_portable = SelectRelease(
-      "1.7.7", payload, ReleasePlatform{ReleasePlatform::Os::windows, "x64", true});
+  const auto win_portable = windows_release(portable);
+  std::ofstream(portable / "unins000.exe").put('x');
+  Require(windows_release(portable).asset.kind == UpdateAssetKind::windows_setup_exe,
+          "An Inno uninstaller marks a custom install location even in a portable build");
+  fs::remove_all(temp);
   Require(win_portable.HasVerifiedAsset() &&
               win_portable.asset.kind == UpdateAssetKind::windows_portable_zip &&
               win_portable.asset.name == "farlink-windows-x64-v1.8.0-portable.zip" &&
@@ -317,16 +332,9 @@ void CheckSessionRecoveryAndHostReconnect() {
   RecoveryManifest manifest;
   manifest.created_epoch_sec = 1'700'000'000;
   manifest.target_version = "v1.8.0";
-  manifest.sessions.push_back(RecoverableSession{
-      .is_lan = false, .remote_id = "123456789", .remember_password = true});
-  manifest.sessions.push_back(RecoverableSession{
-      .is_lan = true,
-      .remote_id = "lan/192.168.1.10:21118",
-      .lan_address = "192.168.1.10",
-      .lan_port = 21118,
-      .lan_device_id = "dev-abc",
-      .remember_password = false,
-      .watch_only = true});
+  manifest.sessions.push_back({false, "123456789", {}, 0, {}, true, false});
+  manifest.sessions.push_back({true, "lan/192.168.1.10:21118", "192.168.1.10",
+                               21118, "dev-abc", false, true});
   Require(SaveRecoveryManifest(manifest_path, manifest),
           "SaveRecoveryManifest must succeed");
 

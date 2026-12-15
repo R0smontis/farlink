@@ -158,8 +158,11 @@ FARLINK_CORE_API int32_t farlink_core_session_set_super_screen(
 // authenticated, non-watch-only session. Closing a dialog does not revoke the
 // connection's browser grant; disconnecting does.
 // Commands: open, poll, list(path, local), cancel_list(id),
-// send(path; legacy regular files), copy(paths, destination, download), cancel(id).
+// thumbnails(paths, local, size = 96), send(path; legacy regular files),
+// copy(paths, destination, download), cancel(id).
+// The path "@quick_access" lists the shortcuts of that side; each entry has a kind.
 // poll returns capabilities, transfer progress and drained browser events.
+// One event with the returned id carries all thumbnails of a request.
 // Returns JSON {ok:bool, ...}, or NULL for an invalid core. Free the result with
 // farlink_core_free_string. Additive/optional symbol within ABI 2.
 FARLINK_CORE_API char* farlink_core_files_command_json(
@@ -168,6 +171,9 @@ FARLINK_CORE_API char* farlink_core_files_command_json(
 // Optional desktop bridge, called by the runner on its native window thread.
 // The view is the runner-owned NSView/HWND. The JSON command binds or clears
 // its remote picture, or arms an explicit export from the bound picture.
+// export_source reports the host's hit test of the armed press once it has
+// left the picture: 0 files, 1 pending, 2 none. The session snapshot carries
+// the same answer as shell_export_source. Every other command returns 0 on success.
 // A null command detaches the native target before the runner destroys the view.
 FARLINK_CORE_API int32_t farlink_core_shell_drag_view(
     FarlinkCore* core, void* view, const char* command_json);
@@ -183,6 +189,13 @@ FARLINK_CORE_API int32_t farlink_core_shell_drag_view(
 // set_microphone and set_true_color take enabled. turn_once takes transport
 // (udp, tcp or default). Reconnect responses return the replacement remote_id.
 // Read microphone_active, chroma, texture and turn_state after negotiation.
+// set_media_paused takes paused. The session then receives no video or audio,
+// while file transfer and the file browser keep working.
+// list_installed_apps (offset, limit, include_icons) and launch_app
+// (application) return a request_id. poll_automation_results drains the
+// host's replies as results: {request_id, ok, ...result fields} on success
+// (list: apps[{name, path, icon_b64}], total, truncated, next_offset), or
+// {request_id, ok:false, error}.
 FARLINK_CORE_API char* farlink_core_session_tool_json(
     FarlinkCore* core, const char* remote_id, const char* command_json);
 
@@ -210,6 +223,9 @@ FARLINK_CORE_API void farlink_core_send_key(FarlinkCore* core,
 // Permissions & settings
 // On macOS, {"headless_virtual_display":bool} is a local-only opt-in for the
 // next headless capture start, not an instruction to modify a live desktop.
+// {"download_update":true}, {"cancel_update_download":true} and
+// {"install_update":true} drive the verified update named by
+// local.preferences.update_release_tag. Quit after install_update succeeds.
 FARLINK_CORE_API void farlink_core_open_permission_settings(FarlinkCore* core,
                                                             int32_t kind);
 FARLINK_CORE_API int32_t farlink_core_update_settings_json(

@@ -77,6 +77,8 @@ public:
     Clipboard::FileOfferError offer_error = Clipboard::FileOfferError::NoError;
   };
   std::optional<FileReceiveProgress> FileReceiveSnapshot();
+  // Only the connection that owns the current receive reports it.
+  std::optional<FileReceiveProgress> FileReceiveSnapshot(const std::string& remote_id);
   void CancelFileReceive(uint64_t id);
   void DismissFileReceive(uint64_t id);
 

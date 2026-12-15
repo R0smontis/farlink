@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <display_resolution.h>
 #include <display_stream_id.h>
 #include "captured_nv12_frame.h"
 #include "captured_cursor_state.h"
@@ -41,6 +42,7 @@
 #include "../virtual_display/usbmmidd_virtual_display.h"
 #include "wgc_plugin_capturer.h"
 #include "../winrt_apartment.h"
+#include "../windows_thread_dpi.h"
 #include "../privacy/privacy_cursor_guard.h"
 
 namespace crossdesk {
@@ -96,15 +98,6 @@ bool CapturesUsbmmiddOutput(ScreenCapturer* capturer) {
   return displays[selected].handle &&
          GetMonitorInfoW(static_cast<HMONITOR>(displays[selected].handle), &info) &&
          IsAnyVirtualDisplayDevice(info.szDevice);
-}
-
-bool BackendCursorCapture(ScreenCapturer* capturer, bool requested) {
-  // GDI cannot exclude usbmmidd's software cursor. Compose and advertise it
-  // as part of the frame so native controllers suppress their extra cursor.
-  // DXGI already detects cursor embedding from the selected output's metadata.
-  return requested || (dynamic_cast<ScreenCapturerGdi*>(capturer) &&
-                        !SharedDxgiCursorState().PrivacyCursorHidden() &&
-                        CapturesUsbmmiddOutput(capturer));
 }
 
 // Debug aid: CROSSDESK_FORCE_HEADLESS=1 makes a host that has monitors behave
@@ -407,6 +400,82 @@ void ScreenCapturerWin::SetSuperScreenDisplay(
     replacement_display_slot_ = 0;
   }
 }
+
+bool ScreenCapturerWin::BindSessionVirtualDisplay(const std::string& display_device) {
+  // GDI source names are ASCII (\\.\DISPLAYn), unlike monitor friendly names.
+  ScopedWindowsPhysicalCoordinates physical_coordinates;
+  const std::wstring device(display_device.begin(), display_device.end());
+  std::string key;
+  if (!IsAnyVirtualDisplayDevice(device) || !WindowsResolutionDeviceKey(device, key))
+    return false;
+  std::unique_lock impl_lock(impl_mutex_);
+  if (!running_.load() || !impl_ || SuperScreenOwnsTopology() ||
+      secure_desktop_capture_active_.load() || paused_.load()) return false;
+  auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get());
+  const auto current = dxgi ? dxgi->RefreshDisplayInfoList() : impl_->GetDisplayInfoList();
+  std::unique_lock alias_lock(alias_mutex_);
+  if (session_virtual_slot_index_ < 0 || !replacement_display_name_.empty() ||
+      session_refresh_pending_.load() ||
+      (!session_virtual_key_.empty() && session_virtual_key_ != key)) return false;
+  session_virtual_name_ = GetDisplayLabel(device);
+  session_virtual_key_ = key;
+  // These indices belong to the same backend. Only the session display may
+  // claim a slot that wasn't already mapped, including on a DXGI hotplug.
+  auto prepared = PrepareAliasesLocked(current, true);
+  if (prepared.BackendIndex(session_virtual_slot_index_) >= 0) {
+    aliases_ = std::move(prepared);
+    return true;
+  }
+
+  // WGC and GDI take their monitor snapshots at Init. Some adapters don't
+  // expose every output to DXGI. Refresh on the management thread
+  // so replacement, WinRT setup and secure-desktop suspension stay serialized.
+  session_refresh_pending_.store(true);
+  impl_lock.unlock();
+  const bool completed = session_refresh_complete_.wait_for(
+      alias_lock, std::chrono::seconds(5), [this] {
+        return !session_refresh_pending_.load() || !running_.load();
+      });
+  if (completed && running_.load() && session_virtual_key_ == key &&
+      aliases_.BackendIndex(session_virtual_slot_index_) >= 0) return true;
+  if (session_virtual_key_ == key) ClearSessionDisplayLocked();
+  return false;
+}
+
+void ScreenCapturerWin::ClearSessionDisplayLocked() {
+  session_virtual_name_.clear();
+  session_virtual_key_.clear();
+  const auto slot = static_cast<size_t>(session_virtual_slot_index_);
+  if (slot >= aliases_.canonical.size()) return;
+  const auto& display = aliases_.canonical.back();
+  aliases_.handles.erase(display.handle);
+  aliases_.stream_ids.erase(display.name);
+  for (size_t i = 0; i < aliases_.backend_to_canonical.size(); ++i) {
+    if (aliases_.backend_to_canonical[i] != session_virtual_slot_index_) continue;
+    aliases_.backend_to_canonical[i] = -1;
+    aliases_.stream_ids.erase(MakeDisplayStreamId(i));
+  }
+  aliases_.canonical.pop_back();
+}
+
+bool ScreenCapturerWin::UnbindSessionVirtualDisplay() {
+  std::lock_guard impl_lock(impl_mutex_);
+  std::unique_lock alias_lock(alias_mutex_);
+  if (session_virtual_key_.empty()) return false;
+  const bool reset = monitor_index_.load() == session_virtual_slot_index_;
+  const int primary = aliases_.BackendIndex(0);
+  ClearSessionDisplayLocked();
+  if (!reset) return false;
+  monitor_index_.store(0);
+  alias_lock.unlock();
+  // A secure desktop can already have retired the normal backend. Its next
+  // start will use slot 0. If the live backend lost the primary, re-enumerate.
+  if (impl_ && (primary < 0 || impl_->SwitchTo(primary) != 0))
+    session_refresh_pending_.store(true);
+  SharedCapturedCursorState().Reset();
+  return true;
+}
+
 ScreenCapturerWin::~ScreenCapturerWin() { Destroy(); }
 
 const char* ScreenCapturerWin::CaptureBackendLabel() const {
@@ -535,9 +604,9 @@ ScreenCapturer::cb_desktop_data ScreenCapturerWin::MakeBackendCallback(
       std::optional<size_t> alias;
       if (it != aliases_.stream_ids.end()) {
         alias = it->second;
-      } else if (!replacement_display_name_.empty()) {
-        // During IDD takeover, never relabel a late frame from the old output
-        // as the virtual display's stream.
+      } else if (!replacement_display_name_.empty() || DisplayStreamIndex(raw_stream_id)) {
+        // Never relabel a late frame from an unbound or replaced backend
+        // slot as the currently selected physical display.
         return;
       }
       // Unknown backend labels fall back to the selected logical display.
@@ -635,6 +704,9 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
         aliases_.canonical.push_back(displays.front());
       }
       aliases_ = PrepareAliasesLocked(displays, false);
+      const auto count = aliases_.canonical.size();
+      session_virtual_slot_index_ = count && count < static_cast<size_t>(kMaxResolutionDisplays)
+          ? static_cast<int>(count) : -1;
       monitor_index_.store(0, std::memory_order_relaxed);
     }
     if (prepared_display) {
@@ -679,6 +751,9 @@ int ScreenCapturerWin::Destroy() {
   {
     std::lock_guard<std::mutex> lock(alias_mutex_);
     aliases_ = {};
+    session_virtual_name_.clear();
+    session_virtual_key_.clear();
+    session_virtual_slot_index_ = -1;
   }
   cb_orig_ = {};
   native_frame_pool_.reset();
@@ -765,22 +840,30 @@ bool ScreenCapturerWin::TryStartBackend(
   int ret = candidate->Init(fps_, MakeBackendCallback(startup));
   DisplayAliases prepared;
   std::string required_display;
+  std::string session_key;
+  bool session_missing = false;
   int selected = -1;
   if (ret == 0) {
     const auto displays = candidate->GetDisplayInfoList();
     {
       std::lock_guard lock(alias_mutex_);
       required_display = replacement_display_name_;
+      session_key = session_virtual_key_;
       prepared = PrepareAliasesLocked(displays, false);
       const int slot = required_display.empty() ? monitor_index
                                                 : replacement_display_slot_;
       selected = prepared.BackendIndex(slot);
+      // During binding, try the next backend if this one cannot see the
+      // additional output. Never report a successful switch to a substitute.
+      session_missing = !session_key.empty() && required_display.empty() &&
+          (session_refresh_pending_.load() || slot == session_virtual_slot_index_) &&
+          prepared.BackendIndex(session_virtual_slot_index_) < 0;
     }
     // If a physical monitor was unplugged, keep the backend's mapped default.
     // A pinned virtual/returning display must never fall back to another one.
-    if (selected < 0 && required_display.empty())
+    if (selected < 0 && !session_missing && required_display.empty())
       selected = candidate->GetCurrentMonitorIndex();
-    if (selected < 0 ||
+    if (session_missing || selected < 0 ||
         selected >= static_cast<int>(prepared.backend_to_canonical.size()) ||
         prepared.backend_to_canonical[selected] < 0) {
       ret = -1;
@@ -790,19 +873,20 @@ bool ScreenCapturerWin::TryStartBackend(
   }
   if (ret == 0) {
     UpdateNativeCursor(candidate.get());
-    const bool effective_cursor = BackendCursorCapture(candidate.get(), show_cursor);
     // Take the publication locks before launching capture. No DXGI queries,
     // monitor switches or old-backend destruction may hold up the first frame.
     std::lock_guard impl_lock(impl_mutex_);
     candidate->SetTrueColorEnabled(true_color_);
     std::lock_guard alias_lock(alias_mutex_);
-    ret = candidate->Start(effective_cursor);
+    // A release may have raced initialization while the previous backend
+    // was retired. Never publish a candidate with the old session mapping.
+    ret = session_key == session_virtual_key_ ? candidate->Start(show_cursor) : -1;
     if (ret == 0) {
       impl_ = std::move(candidate);
       std::swap(aliases_, prepared);
       monitor_index_.store(aliases_.backend_to_canonical[selected],
                            std::memory_order_relaxed);
-      applied_show_cursor_.store(effective_cursor, std::memory_order_relaxed);
+      applied_show_cursor_.store(show_cursor, std::memory_order_relaxed);
       backend_frame_received_.store(false, std::memory_order_relaxed);
       backend_reset_pending_.store(false, std::memory_order_relaxed);
       last_capture_progress_tick_.store(GetTickCount64(), std::memory_order_relaxed);
@@ -911,6 +995,11 @@ int ScreenCapturerWin::Stop() {
   // Drain management operations before stopping/replacing their backend.
   virtual_display_.RequestCancel();
   StopSecureCaptureThread();
+  {
+    std::lock_guard lock(alias_mutex_);
+    session_refresh_pending_.store(false);
+  }
+  session_refresh_complete_.notify_all();
   // A recovery already in progress can publish "running" while Stop waits.
   // Publish the final stopped state after that management thread has exited.
   NotifyPrivacyCapture(false);
@@ -1092,6 +1181,11 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
   DisplayAliases next;
   const bool initial = aliases_.canonical.empty();
   next.canonical = initial ? current : aliases_.canonical;
+  // Re-resolve the optional tail every time. A stale handle, missing output
+  // or recycled DISPLAYn must never make an unrelated monitor selectable.
+  if (!initial && session_virtual_slot_index_ >= 0 &&
+      next.canonical.size() > static_cast<size_t>(session_virtual_slot_index_))
+    next.canonical.pop_back();
   if (current.empty() || next.canonical.empty()) return next;
   if (!initial && !replacement_display_name_.empty()) {
     // Bind IDD (or the returning physical screen) to the same wire slot.
@@ -1106,10 +1200,7 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
     }
     return next;
   }
-  if (stable_slots)
-    next.backend_to_canonical = aliases_.backend_to_canonical;
-  else
-    next.backend_to_canonical.assign(current.size(), -1);
+  next.backend_to_canonical.assign(current.size(), -1);
   std::unordered_map<std::string, size_t> name_counts;
   for (const auto& display : current) {
     if (!display.name.empty()) {
@@ -1128,11 +1219,16 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
        ++current_index) {
     const auto& di = current[current_index];
     int canonical_index = initial ? static_cast<int>(current_index) : -1;
-    if (stable_slots) {
-      // New outputs have no registered wire stream in this session.
-      if (current_index >= next.backend_to_canonical.size() ||
-          next.backend_to_canonical[current_index] < 0) continue;
-      canonical_index = next.backend_to_canonical[current_index];
+    if (!session_virtual_name_.empty() && di.name == session_virtual_name_) {
+      if (di.is_primary || next.canonical.size() != static_cast<size_t>(session_virtual_slot_index_) ||
+          !WindowsCaptureKeyMatches(di, session_virtual_key_)) continue;
+      canonical_index = session_virtual_slot_index_;
+      next.canonical.push_back(di);
+      used.push_back(false);
+    } else if (stable_slots) {
+      if (current_index >= aliases_.backend_to_canonical.size()) continue;
+      canonical_index = aliases_.backend_to_canonical[current_index];
+      if (canonical_index < 0 || canonical_index == session_virtual_slot_index_) continue;
     }
     if (canonical_index < 0) {
       const auto old_handle = aliases_.handles.find(di.handle);
@@ -1169,7 +1265,7 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
       next.stream_ids[di.name] = canonical_index;
     }
     if (di.handle) next.handles[di.handle] = canonical_index;
-    if (!initial) canonical = di;
+    if (!initial && canonical_index != session_virtual_slot_index_) canonical = di;
     if (canonical.name.empty()) canonical.name = MakeDisplayStreamId(canonical_index);
   }
   return next;
@@ -1334,6 +1430,27 @@ void ScreenCapturerWin::RestorePhysicalDisplay() {
 
 void ScreenCapturerWin::CheckCaptureProgress(ULONGLONG now) {
   if (!running_.load()) return;
+  if (session_refresh_pending_.load()) {
+    const int selected = monitor_index_.load();
+    NotifyPrivacyCapture(false);
+    bool started = StartPreferredBackend(selected);
+    if (!started && running_.load()) {
+      // Failure to bind an extra output must not strand the existing stream.
+      std::unique_lock lock(alias_mutex_);
+      if (!session_virtual_key_.empty()) {
+        ClearSessionDisplayLocked();
+        lock.unlock();
+        started = StartPreferredBackend(monitor_index_.load());
+      }
+    }
+    NotifyPrivacyCapture(started);
+    {
+      std::lock_guard lock(alias_mutex_);
+      session_refresh_pending_.store(false);
+    }
+    session_refresh_complete_.notify_all();
+    return;
+  }
   const auto last_progress = last_capture_progress_tick_.load(std::memory_order_relaxed);
   if (!last_progress || now < last_progress || now - last_progress < kCaptureStallTimeoutMs) return;
   if (last_capture_retry_tick_ && now - last_capture_retry_tick_ < kCaptureStallTimeoutMs) return;
@@ -1368,21 +1485,13 @@ bool ScreenCapturerWin::ApplyCursorCaptureSetting() {
   const bool requested = show_cursor_.load(std::memory_order_relaxed);
   std::lock_guard lock(impl_mutex_);
   if (!impl_) return false;
-  const bool effective = BackendCursorCapture(impl_.get(), requested);
-  if (effective == applied_show_cursor_.load(std::memory_order_relaxed))
+  if (requested == applied_show_cursor_.load(std::memory_order_relaxed))
     return true;
-  int ret = 0;
-  if (auto* gdi = dynamic_cast<ScreenCapturerGdi*>(impl_.get())) {
-    gdi->SetCursorCapture(effective);
-  } else if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get())) {
-    dxgi->SetCursorCapture(effective);
-  } else if (auto* wgc = dynamic_cast<WgcPluginCapturer*>(impl_.get())) {
-    ret = wgc->SetCursorCapture(effective);
-  }
+  const int ret = impl_->SetCursorCapture(requested);
   if (ret == 0) {
-    applied_show_cursor_.store(effective, std::memory_order_relaxed);
-    LOG_INFO("Windows capturer cursor capture updated: backend={}, requested={}, effective={}",
-             CaptureBackendName(impl_.get()), requested, effective);
+    applied_show_cursor_.store(requested, std::memory_order_relaxed);
+    LOG_INFO("Windows capturer cursor capture updated: backend={}, requested={}",
+             CaptureBackendName(impl_.get()), requested);
     return true;
   }
   LOG_WARN("Windows capturer cursor update failed, ret={}; will retry", ret);

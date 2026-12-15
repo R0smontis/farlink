@@ -548,4 +548,18 @@ int ClipboardController::SendToPeers(const std::string &text) {
   return 0;
 }
 
+std::optional<ClipboardController::FileReceiveProgress> ClipboardController::FileReceiveSnapshot(
+    const std::string& remote_id) {
+  std::shared_ptr<FileSession> session;
+  {
+    std::lock_guard lock(file_sessions_mutex_);
+    const auto found = file_sessions_.find(remote_id);
+    if (found == file_sessions_.end()) return std::nullopt;
+    session = found->second;
+  }
+  std::lock_guard lock(file_progress_mutex_);
+  if (!file_progress_ || file_progress_session_.lock() != session) return std::nullopt;
+  return file_progress_;
+}
+
 } // namespace crossdesk

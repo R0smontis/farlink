@@ -373,6 +373,23 @@ extension FarlinkHostedFileSending on FarlinkFileTransferClient {
     }
     client._command('host_drop_send', {'id': id, 'token': token, 'ticket': ticket});
   }
+
+  /// Request bounded async thumbnails for local or remote filesystem paths.
+  /// Returns null when the underlying client or core does not support thumbnails.
+  int? thumbnails(List<String> paths, {required bool local, int size = 96}) {
+    final client = this;
+    if (client is! _FfiFileTransfers || paths.isEmpty) return null;
+    try {
+      final res = client._command('thumbnails', {
+        'paths': paths,
+        'local': local,
+        'size': size,
+      });
+      return (res['id'] as num?)?.toInt();
+    } on FarlinkFileTransferException {
+      return null;
+    }
+  }
 }
 
 /// Direct `dart:ffi` bridge to `libfarlink_core` across macOS, Windows,
@@ -830,7 +847,7 @@ class FarlinkCoreFfi {
     return ffi;
   }
 
-  int start({String appVersion = '1.8.0-beta.8'}) {
+  int start({String appVersion = '1.8.1'}) {
     if (_handle != null) return 0;
     final verPtr = appVersion.toNativeUtf8();
     try {

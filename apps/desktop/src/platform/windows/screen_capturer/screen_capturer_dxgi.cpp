@@ -59,11 +59,14 @@ struct ScreenCapturerDxgi::FrameCursor {
 
   FrameCursor() = default;
   FrameCursor(const DisplayInfo& display, bool show_cursor) {
-    if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING)) return;
-    const bool separate =
-        SharedDxgiCursorState().ShouldDrawCursor(true, display.handle);
+    // In separate mode the sampler reads live pointer-plane state directly.
+    // Copying that inference into cached frame metadata would keep suppressing
+    // the local cursor after DXGI reports it visible again.
+    if (!show_cursor || !GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING)) return;
+    const bool separate = SharedDxgiCursorState().ShouldDrawCursor(
+        true, display.handle, /*requested_embedded=*/true);
     const RECT bounds{display.left, display.top, display.right, display.bottom};
-    draw = show_cursor && separate &&
+    draw = separate &&
            (PtInRect(&bounds, info.ptScreenPos) ||
             CursorIntersectsCapture(info, display.left, display.top, display.width,
                                     display.height));
@@ -148,12 +151,12 @@ int ScreenCapturerDxgi::Stop() {
   return 0;
 }
 
-int ScreenCapturerDxgi::Pause(int monitor_index) {
+int ScreenCapturerDxgi::Pause(int) {
   paused_ = true;
   return 0;
 }
 
-int ScreenCapturerDxgi::Resume(int monitor_index) {
+int ScreenCapturerDxgi::Resume(int) {
   paused_ = false;
   return 0;
 }
@@ -439,7 +442,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   DXGI_OUTPUT_DESC output_desc{};
   software_cursor_output_ =
       SUCCEEDED(outputs_[monitor_index]->GetDesc(&output_desc)) &&
-      IsAnyVirtualDisplayDevice(output_desc.DeviceName);
+      IsUsbmmiddDisplayDevice(output_desc.DeviceName);
   SharedDxgiCursorState().BeginOutput(
       display_info_list_[monitor_index].handle, software_cursor_output_);
   last_logged_cursor_embedding_ = -1;
@@ -859,12 +862,17 @@ void ScreenCapturerDxgi::CaptureLoop() {
     frame_acquired_ = true;
     acquire_failures = 0;
 
-    if (frame_monitor >= 0 &&
-        frame_monitor < static_cast<int>(display_info_list_.size())) {
-      SharedDxgiCursorState().Update(
-          frame_info.LastMouseUpdateTime.QuadPart,
-          frame_info.PointerPosition.Visible != FALSE,
-          display_info_list_[frame_monitor].handle);
+    if (frame_info.LastMouseUpdateTime.QuadPart != 0) {
+      const bool visible = frame_info.PointerPosition.Visible != FALSE;
+      void* monitor = display_info_list_[frame_monitor].handle;
+      if (!visible) {
+        CURSORINFO info{sizeof(CURSORINFO)};
+        if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) ||
+            MonitorFromPoint(info.ptScreenPos, MONITOR_DEFAULTTONULL) != monitor)
+          monitor = nullptr;
+      }
+      SharedDxgiCursorState().Update(frame_info.LastMouseUpdateTime.QuadPart,
+                                     visible, monitor);
     }
 
     // A successful acquire can contain only a cursor update. It is not a new

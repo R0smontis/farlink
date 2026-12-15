@@ -16,6 +16,7 @@ import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
 import '../dialogs/device_preferences_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
+import '../dialogs/quick_launch_picker_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
 import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
@@ -148,11 +149,28 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
 
   Future<void> _connectTool(DeviceEntry device, SessionToolIntent tool) async {
     final state = ref.read(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
     if (state.mobileViewer) {
-      ref
-          .read(farlinkControllerProvider.notifier)
-          .emitToast('此工具仅支持桌面端', isError: true);
+      ctrl.emitToast('此工具仅支持桌面端', isError: true);
       return;
+    }
+    if (tool == SessionToolIntent.files && ctrl.standaloneFileTransferSupported) {
+      await _openStandaloneFileTransfer(device);
+      return;
+    }
+    if (tool == SessionToolIntent.shutdown || tool == SessionToolIntent.reboot) {
+      final isReboot = tool == SessionToolIntent.reboot;
+      final confirmed = await _confirmDesktopPowerAction(device, reboot: isReboot);
+      if (!confirmed || !mounted) return;
+      final active = ref.read(farlinkControllerProvider).activeSession;
+      if (active != null && active.remoteId == device.id && active.isConnected) {
+        await ctrl.sendPowerAction(
+          remoteId: device.id,
+          op: isReboot ? 'reboot_remote_bound' : 'shutdown_remote_bound',
+          displayBinding: active.displays.binding,
+        );
+        return;
+      }
     }
     final pending = ref.read(sessionToolIntentProvider.notifier);
     pending.state = tool;
@@ -164,6 +182,85 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         pending.state = null;
       }
     }
+  }
+
+  Future<bool> _confirmDesktopPowerAction(
+    DeviceEntry device, {
+    required bool reboot,
+  }) async {
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final verb = reboot ? '重启' : '关闭';
+    final confirmed = await showShadDialog<bool>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: Text('确认$verb设备？'),
+        description: Text('将向「$name」发送远程$verb指令，未保存的工作可能会丢失。'),
+        actions: [
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ShadButton.destructive(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text('确认$verb'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  Future<void> _openStandaloneFileTransfer(DeviceEntry device) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final appState = ref.read(farlinkControllerProvider);
+    final trusted = _isTrustedDevice(appState.snapshot, device);
+    final alreadyConnected =
+        appState.activeSessionId == device.id ||
+        appState.snapshot.sessions.any(
+          (s) => s.remoteId == device.id && s.isConnected,
+        );
+    if (alreadyConnected || trusted || device.hasSavedPassword) {
+      await ctrl.openFileTransferForDevice(
+        device: device,
+        rememberPassword: device.hasSavedPassword,
+      );
+      return;
+    }
+    final res = await showShadDialog<
+      ({String password, bool remember, bool viewOnly})
+    >(
+      context: context,
+      builder: (_) => ConnectPasswordDialog(
+        targetLabel: device.displayName.isNotEmpty
+            ? device.displayName
+            : device.id,
+        initialViewOnly: false,
+      ),
+    );
+    if (res == null || !mounted) return;
+    await ctrl.openFileTransferForDevice(
+      device: device,
+      password: res.password,
+      rememberPassword: res.remember,
+    );
+  }
+
+  Future<void> _launchQuickItem(DeviceEntry device, QuickLaunchItem item) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (item.command.trim().isEmpty) {
+      await _connectDevice(device, viewOnly: false);
+      return;
+    }
+    final active = ref.read(farlinkControllerProvider).activeSession;
+    if (active != null && active.remoteId == device.id && active.isConnected) {
+      ctrl.launchRemoteApp(device.id, item.command);
+      unawaited(FarlinkNativeBridge.focusSessionWindow());
+      return;
+    }
+    ctrl.pendingQuickLaunchCommand = item.command;
+    await _connectTool(device, SessionToolIntent.launchApp);
   }
 
   Future<void> _connectDevice(
@@ -630,102 +727,79 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _openAddQuickLaunch(DeviceEntry device) async {
-    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
-    final titleCtrl = TextEditingController();
-    final cmdCtrl = TextEditingController();
-    final res = isMobile
-        ? await pushMobileSecondaryPage<({String title, String cmd})>(
-            context,
-            title: '添加快速启动项',
-            bodyBuilder: (_) => Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ShadInput(
-                  controller: titleCtrl,
-                  autofocus: true,
-                  placeholder: const Text('名称（例如：终端 / VS Code）'),
-                ),
-                const SizedBox(height: 10),
-                ShadInput(
-                  controller: cmdCtrl,
-                  placeholder: const Text('路径或备注'),
-                ),
-              ],
+    final appState = ref.read(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final isMobile = appState.mobileViewer;
+    if (isMobile) {
+      final titleCtrl = TextEditingController();
+      final cmdCtrl = TextEditingController();
+      final res = await pushMobileSecondaryPage<({String title, String cmd})>(
+        context,
+        title: '添加快速启动项',
+        bodyBuilder: (_) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ShadInput(
+              controller: titleCtrl,
+              autofocus: true,
+              placeholder: const Text('名称（例如：终端 / VS Code）'),
             ),
-            footerBuilder: (pageCtx) => Row(
-              children: [
-                Expanded(
-                  child: ShadButton.outline(
-                    onPressed: () => Navigator.of(pageCtx).pop(),
-                    child: const Text('取消'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: ShadButton(
-                    onPressed: () {
-                      final t = titleCtrl.text.trim();
-                      if (t.isEmpty) return;
-                      Navigator.of(pageCtx).pop((
-                        title: t,
-                        cmd: cmdCtrl.text.trim(),
-                      ));
-                    },
-                    child: const Text('添加'),
-                  ),
-                ),
-              ],
+            const SizedBox(height: 10),
+            ShadInput(
+              controller: cmdCtrl,
+              placeholder: const Text('路径或备注'),
             ),
-          )
-        : await showShadDialog<({String title, String cmd})>(
-            context: context,
-            builder: (ctx) => ShadDialog(
-              title: const Text('添加快速启动项'),
-              actions: [
-                ShadButton.outline(
-                  size: ShadButtonSize.sm,
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
-                ),
-                ShadButton(
-                  size: ShadButtonSize.sm,
-                  onPressed: () {
-                    final t = titleCtrl.text.trim();
-                    if (t.isEmpty) return;
-                    Navigator.of(ctx).pop((
-                      title: t,
-                      cmd: cmdCtrl.text.trim(),
-                    ));
-                  },
-                  child: const Text('添加'),
-                ),
-              ],
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ShadInput(
-                      controller: titleCtrl,
-                      autofocus: true,
-                      placeholder: const Text('名称（例如：终端 / VS Code）'),
-                    ),
-                    const SizedBox(height: 8),
-                    ShadInput(
-                      controller: cmdCtrl,
-                      placeholder: const Text('路径或备注'),
-                    ),
-                  ],
-                ),
+          ],
+        ),
+        footerBuilder: (pageCtx) => Row(
+          children: [
+            Expanded(
+              child: ShadButton.outline(
+                onPressed: () => Navigator.of(pageCtx).pop(),
+                child: const Text('取消'),
               ),
             ),
-          );
-    titleCtrl.dispose();
-    cmdCtrl.dispose();
-    if (res != null && mounted) {
-      ref
-          .read(farlinkControllerProvider.notifier)
-          .addQuickLaunch(device.id, res.title, res.cmd);
+            const SizedBox(width: 10),
+            Expanded(
+              child: ShadButton(
+                onPressed: () {
+                  final t = titleCtrl.text.trim();
+                  if (t.isEmpty) return;
+                  Navigator.of(pageCtx).pop((
+                    title: t,
+                    cmd: cmdCtrl.text.trim(),
+                  ));
+                },
+                child: const Text('添加'),
+              ),
+            ),
+          ],
+        ),
+      );
+      titleCtrl.dispose();
+      cmdCtrl.dispose();
+      if (res != null && mounted) {
+        ctrl.addQuickLaunch(device.id, res.title, res.cmd);
+      }
+      return;
+    }
+
+    final existingCommands = (appState.quickLaunchByDevice[device.id] ?? const [])
+        .map((e) => e.command.toLowerCase())
+        .where((c) => c.isNotEmpty)
+        .toSet();
+    final chosen = await showShadDialog<
+      List<({String title, String command, String iconBase64})>
+    >(
+      context: context,
+      builder: (_) => QuickLaunchPickerDialog(
+        device: device,
+        existingCommands: existingCommands,
+        onFetchInstalledApps: () => ctrl.fetchRemoteInstalledApps(device.id),
+      ),
+    );
+    if (chosen != null && chosen.isNotEmpty && mounted) {
+      ctrl.addQuickLaunchItems(device.id, chosen);
     }
   }
 
@@ -1206,6 +1280,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                 _connectTool(selectedDevice, SessionToolIntent.ports),
             onOpenMoreTools: () => _openMoreTools(selectedDevice),
             onAddQuickLaunch: () => _openAddQuickLaunch(selectedDevice),
+            onShutdown: () =>
+                _connectTool(selectedDevice, SessionToolIntent.shutdown),
+            onReboot: () =>
+                _connectTool(selectedDevice, SessionToolIntent.reboot),
+            onLaunchQuickItem: (item) =>
+                unawaited(_launchQuickItem(selectedDevice, item)),
           );
         } else {
           body = RemoteAssistPage(

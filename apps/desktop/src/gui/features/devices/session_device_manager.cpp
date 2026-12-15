@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <shared_mutex>
+#include <system_error>
 #include <utility>
 
 #include "app/launch_options.h"
@@ -124,6 +125,10 @@ SessionDeviceManager::~SessionDeviceManager() {
   // object would be std::terminate, and the capturer must restore the
   // cursor while the object graph is still intact.
   StopMouseCapturer();
+#endif
+#ifdef _WIN32
+  // A removal retried after DestroyDevices still uses the provisioning state.
+  if (session_virtual_thread_.joinable()) session_virtual_thread_.join();
 #endif
   speaker_capture_.Shutdown();
 }
@@ -533,6 +538,15 @@ int SessionDeviceManager::InitializeScreenCapturer() {
     if (dynamic_cast<ScreenCapturerSck*>(screen_capturer_) && ScreenCapturerSck::SessionVirtualSupported() &&
         !latest_display_info.empty() && latest_display_info.size() < kMaxResolutionDisplays &&
         latest_display_info.front().handle && latest_display_info.front().width > 0) {
+      ++registered_display_stream_count_;
+      session_virtual_slot_reserved_ = true;
+    }
+#endif
+#ifdef _WIN32
+    // ScreenCapturerWin keeps the slot after its last display for this output.
+    if (dynamic_cast<ScreenCapturerWin*>(screen_capturer_) && SessionVirtualDisplayWin::IsSupported() &&
+        !latest_display_info.empty() &&
+        latest_display_info.size() < static_cast<size_t>(kMaxResolutionDisplays)) {
       ++registered_display_stream_count_;
       session_virtual_slot_reserved_ = true;
     }
@@ -1445,6 +1459,143 @@ void SessionDeviceManager::ReleaseSessionVirtualDisplay(uint32_t id) {
   }
   SyncDisplayInfo();
 }
+
+bool SessionDeviceManager::SessionVirtualDisplayGone(uint32_t id) {
+  return ScreenCapturerSck::SessionDisplayGone(id);
+}
+#endif
+
+#ifdef _WIN32
+uint32_t SessionDeviceManager::CreateSessionVirtualDisplay() {
+  auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+  if (!windows || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_ ||
+      SuperScreenOwnsTopology()) return 0;
+  {
+    std::lock_guard lock(session_virtual_mutex_);
+    if (session_virtual_phase_ != SessionVirtualPhase::idle) return 0;
+    session_virtual_phase_ = SessionVirtualPhase::creating;
+    session_virtual_release_requested_ = false;
+  }
+  // An idle phase is the last thing the previous worker published.
+  if (session_virtual_thread_.joinable()) session_virtual_thread_.join();
+  if (!++session_virtual_id_) ++session_virtual_id_;
+  try {
+    session_virtual_thread_ = std::thread([this, windows] { RunSessionVirtualCreate(windows); });
+  } catch (const std::system_error&) {
+    std::lock_guard lock(session_virtual_mutex_);
+    session_virtual_phase_ = SessionVirtualPhase::idle;
+    return 0;
+  }
+  return session_virtual_id_;
+}
+
+void SessionDeviceManager::RunSessionVirtualCreate(ScreenCapturerWin* capturer) {
+  const auto release_requested = [this] {
+    std::lock_guard lock(session_virtual_mutex_);
+    return session_virtual_release_requested_;
+  };
+  std::string device, key, error;
+  bool ready = session_virtual_display_.Create(&device, &key, &error);
+  if (!ready) {
+    LOG_WARN("Session virtual display creation failed: {}", error);
+  } else if (!release_requested() && !capturer->BindSessionVirtualDisplay(device)) {
+    // Binding waits for the capture thread when DXGI cannot see the output.
+    LOG_WARN("Session virtual display is not available to capture");
+    ready = false;
+  }
+  {
+    std::lock_guard lock(session_virtual_mutex_);
+    if (!session_virtual_release_requested_) {
+      if (ready) session_virtual_key_ = std::move(key);
+      session_virtual_phase_ = ready ? SessionVirtualPhase::ready : SessionVirtualPhase::failed;
+      return;
+    }
+    session_virtual_phase_ = SessionVirtualPhase::releasing;
+  }
+  // The owner left, or its request expired, while Windows was adding the output.
+  RunSessionVirtualRelease(capturer);
+}
+
+void SessionDeviceManager::RunSessionVirtualRelease(ScreenCapturerWin* capturer) {
+  // A binding can complete after the application thread has withdrawn it.
+  if (capturer && capturer->UnbindSessionVirtualDisplay()) session_virtual_capture_reset_ = true;
+  std::string error;
+  const bool removed = session_virtual_display_.Release(&error);
+  if (!removed) LOG_WARN("Session virtual display removal failed: {}", error);
+  std::lock_guard lock(session_virtual_mutex_);
+  session_virtual_release_requested_ = false;
+  session_virtual_key_.clear();
+  session_virtual_phase_ = removed ? SessionVirtualPhase::idle : SessionVirtualPhase::stalled;
+}
+
+bool SessionDeviceManager::BindSessionVirtualDisplay(uint32_t id, std::string& key) {
+  if (!id || id != session_virtual_id_) return false;
+  {
+    std::lock_guard lock(session_virtual_mutex_);
+    if (session_virtual_phase_ != SessionVirtualPhase::ready) return false;
+    key = session_virtual_key_;
+  }
+  return SyncDisplayInfo();
+}
+
+bool SessionDeviceManager::SessionVirtualDisplayFailed(uint32_t id) {
+  std::lock_guard lock(session_virtual_mutex_);
+  return id == session_virtual_id_ && session_virtual_phase_ == SessionVirtualPhase::failed;
+}
+
+void SessionDeviceManager::ReleaseSessionVirtualDisplay(uint32_t id) {
+  if (!id || id != session_virtual_id_) return;
+  // The capturer is gone only when a stalled removal is retried at exit.
+  auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
+  // Withdraw the stream now. Unplugging the output can take seconds.
+  if (windows && windows->UnbindSessionVirtualDisplay()) {
+    owner_.selected_display_ = 0;
+    ReleaseRemoteMouseButtons();
+  }
+  SyncDisplayInfo();
+  {
+    std::lock_guard lock(session_virtual_mutex_);
+    switch (session_virtual_phase_) {
+      case SessionVirtualPhase::idle:
+      case SessionVirtualPhase::releasing:
+        return;
+      case SessionVirtualPhase::creating:
+        // The worker removes the output as soon as Windows has added it.
+        session_virtual_release_requested_ = true;
+        return;
+      case SessionVirtualPhase::ready:
+      case SessionVirtualPhase::failed:
+      case SessionVirtualPhase::stalled:
+        session_virtual_phase_ = SessionVirtualPhase::releasing;
+        break;
+    }
+  }
+  if (session_virtual_thread_.joinable()) session_virtual_thread_.join();
+  try {
+    session_virtual_thread_ = std::thread([this, windows] { RunSessionVirtualRelease(windows); });
+  } catch (const std::system_error&) {
+    std::lock_guard lock(session_virtual_mutex_);
+    session_virtual_phase_ = SessionVirtualPhase::stalled;
+  }
+}
+
+bool SessionDeviceManager::SessionVirtualDisplayGone(uint32_t id) {
+  if (session_virtual_capture_reset_.exchange(false)) {
+    owner_.selected_display_ = 0;
+    ReleaseRemoteMouseButtons();
+  }
+  if (id == session_virtual_id_) {
+    std::lock_guard lock(session_virtual_mutex_);
+    if (session_virtual_phase_ != SessionVirtualPhase::idle) return false;
+  }
+  SyncDisplayInfo();
+  return true;
+}
+
+void SessionDeviceManager::ShutdownSessionVirtualDisplay() {
+  ReleaseSessionVirtualDisplay(session_virtual_id_);
+  if (session_virtual_thread_.joinable()) session_virtual_thread_.join();
+}
 #endif
 
 int SessionDeviceManager::SwitchDisplay(int display_id, const std::string* expected) {
@@ -1497,6 +1648,8 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 void SessionDeviceManager::DestroyDevices() {
 #ifdef _WIN32
   ShutdownSuperScreen();
+  // The worker uses the capturer; let it unplug the output before both go.
+  ShutdownSessionVirtualDisplay();
 #endif
   session_virtual_slot_reserved_ = false;
   owner_.screen_capturer_is_started_ = false;

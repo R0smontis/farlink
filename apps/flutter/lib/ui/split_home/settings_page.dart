@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -615,6 +618,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
 
     if (isMobile) {
+      final mu = state.mobileUpdate;
+      final isAndroid = Platform.isAndroid;
+      final mobileUpdateDetail = switch (mu.checkStatus) {
+        'checking' => '正在检查更新…',
+        'current' => '当前已是最新版本（${local.version}）。',
+        'available' => '发现新版本 ${mu.tag.isNotEmpty ? mu.tag : mu.version}。',
+        'failed' => mu.error.isNotEmpty ? '检查更新失败：${mu.error}' : '检查更新失败，请稍后重试。',
+        _ => '当前版本 ${local.version}，点击检查并自动下载安装包。',
+      };
+      final mobileDownloading =
+          mu.downloadStatus == 'downloading' || mu.downloadStatus == 'verifying';
+      final mobileProgress = mu.totalBytes > 0
+          ? (mu.downloadedBytes / mu.totalBytes).clamp(0.0, 1.0)
+          : null;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -632,6 +649,124 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ],
           ),
+          if (isAndroid) ...[
+            const SizedBox(height: 10),
+            _WinCard(
+              isDark: isDark,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            LucideIcons.refreshCw,
+                            size: 16,
+                            color: tokens.textSecondary,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '应用更新',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: tokens.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  mobileUpdateDetail,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: tokens.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (mobileDownloading) ...[
+                        const SizedBox(height: 10),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: SizedBox(
+                            height: 6,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                ColoredBox(color: tokens.softButtonBg),
+                                if (mobileProgress != null)
+                                  FractionallySizedBox(
+                                    alignment: Alignment.centerLeft,
+                                    widthFactor: mobileProgress,
+                                    child: ColoredBox(color: tokens.brandBlue),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          mu.downloadStatus == 'verifying'
+                              ? '正在校验安装包完整性…'
+                              : mobileProgress != null
+                              ? '正在下载 ${(mobileProgress * 100).round()}% (${(mu.downloadedBytes / 1048576).toStringAsFixed(1)} / ${(mu.totalBytes / 1048576).toStringAsFixed(1)} MB)'
+                              : '正在下载更新包…',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          ShadButton.outline(
+                            size: ShadButtonSize.sm,
+                            onPressed:
+                                mu.checkStatus == 'checking' || mobileDownloading
+                                ? null
+                                : ctrl.checkForUpdate,
+                            child: const Text('检查更新'),
+                          ),
+                          if (mu.checkStatus == 'available' &&
+                              mu.downloadUrl.isNotEmpty &&
+                              !mobileDownloading &&
+                              mu.downloadStatus != 'needs_permission')
+                            ShadButton(
+                              size: ShadButtonSize.sm,
+                              onPressed: ctrl.downloadAndInstallMobileUpdate,
+                              child: const Text('下载并安装'),
+                            ),
+                          if (mobileDownloading)
+                            ShadButton.outline(
+                              size: ShadButtonSize.sm,
+                              onPressed: ctrl.cancelMobileUpdateDownload,
+                              child: const Text('取消下载'),
+                            ),
+                          if (mu.downloadStatus == 'needs_permission')
+                            ShadButton(
+                              size: ShadButtonSize.sm,
+                              onPressed: ctrl.installPendingMobileUpdate,
+                              child: const Text('授权后继续安装'),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (savePreviews != null) ...[
             const SizedBox(height: 10),
             previewCard,
@@ -652,7 +787,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               icon: LucideIcons.power,
               title: '开机自动启动',
               subtitle: loginDetail,
-              value: preferences.openAtLogin,
+              value: switch (preferences.loginItemStatus) {
+                'enabled' || 'needs_approval' => true,
+                'absent' => false,
+                _ => preferences.openAtLogin,
+              },
               enabled: preferences.loginItemStatus != 'unavailable',
               onChanged: ctrl.setOpenAtLogin,
             ),
@@ -721,22 +860,118 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             if (updateStatus != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    ShadButton.outline(
-                      size: ShadButtonSize.sm,
-                      onPressed: updateStatus == 'checking' ? null : ctrl.checkForUpdate,
-                      child: const Text('检查更新'),
-                    ),
-                    if (updateStatus == 'available')
-                      ShadButton.outline(
-                        size: ShadButtonSize.sm,
-                        onPressed: ctrl.openUpdateRelease,
-                        child: const Text('查看新版本'),
-                      ),
-                  ],
+                child: Builder(
+                  builder: (_) {
+                    final dlStatus = preferences.updateDownloadStatus ?? 'idle';
+                    final dlBytes = preferences.updateDownloadedBytes ?? 0;
+                    final totalBytes = preferences.updateTotalBytes ?? 0;
+                    final isDownloading =
+                        dlStatus == 'downloading' || dlStatus == 'verifying';
+                    final isReady = dlStatus == 'ready';
+                    final canAuto = preferences.updateCanAutoInstall == true;
+                    final progress = totalBytes > 0
+                        ? (dlBytes / totalBytes).clamp(0.0, 1.0)
+                        : null;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (isDownloading) ...[
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: SizedBox(
+                              height: 6,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  ColoredBox(color: tokens.softButtonBg),
+                                  if (progress != null)
+                                    FractionallySizedBox(
+                                      alignment: Alignment.centerLeft,
+                                      widthFactor: progress,
+                                      child: ColoredBox(color: tokens.brandBlue),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            dlStatus == 'verifying'
+                                ? '正在校验安装包 SHA-256…'
+                                : progress != null
+                                ? '正在下载更新 ${(progress * 100).round()}% (${(dlBytes / 1048576).toStringAsFixed(1)} / ${(totalBytes / 1048576).toStringAsFixed(1)} MB)'
+                                : '正在下载更新包…',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ] else if (dlStatus == 'failed' &&
+                            (preferences.updateError ?? '').isNotEmpty) ...[
+                          Text(
+                            '自动更新失败：${preferences.updateError}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.danger,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ] else if (isReady) ...[
+                          Text(
+                            '新版本已下载并校验通过，点击下方按钮自动完成替换并重启。',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.onlineGreen,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ShadButton.outline(
+                              size: ShadButtonSize.sm,
+                              onPressed:
+                                  updateStatus == 'checking' || isDownloading
+                                  ? null
+                                  : ctrl.checkForUpdate,
+                              child: const Text('检查更新'),
+                            ),
+                            if (updateStatus == 'available' &&
+                                canAuto &&
+                                !isDownloading &&
+                                !isReady)
+                              ShadButton(
+                                size: ShadButtonSize.sm,
+                                onPressed: ctrl.downloadUpdate,
+                                child: const Text('立即自动更新'),
+                              ),
+                            if (isDownloading)
+                              ShadButton.outline(
+                                size: ShadButtonSize.sm,
+                                onPressed: ctrl.cancelUpdateDownload,
+                                child: const Text('取消下载'),
+                              ),
+                            if (isReady)
+                              ShadButton(
+                                size: ShadButtonSize.sm,
+                                onPressed: () =>
+                                    unawaited(ctrl.installDownloadedUpdate()),
+                                child: const Text('安装并重启'),
+                              ),
+                            if (updateStatus == 'available')
+                              ShadButton.outline(
+                                size: ShadButtonSize.sm,
+                                onPressed: ctrl.openUpdateRelease,
+                                child: const Text('查看新版本'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
           ],

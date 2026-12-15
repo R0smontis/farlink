@@ -89,6 +89,12 @@ class LocalPreferences {
     this.automaticUpdateChecks,
     this.updateCheckStatus,
     this.updateReleaseTag,
+    this.updateReleaseUrl,
+    this.updateCanAutoInstall,
+    this.updateDownloadStatus,
+    this.updateDownloadedBytes,
+    this.updateTotalBytes,
+    this.updateError,
     this.dragDropPrompt,
     this.clipboardAssistDetect,
     this.showNetworkOverlay,
@@ -106,6 +112,12 @@ class LocalPreferences {
   final bool? automaticUpdateChecks;
   final String? updateCheckStatus;
   final String? updateReleaseTag;
+  final String? updateReleaseUrl;
+  final bool? updateCanAutoInstall;
+  final String? updateDownloadStatus;
+  final int? updateDownloadedBytes;
+  final int? updateTotalBytes;
+  final String? updateError;
   final bool? dragDropPrompt;
   final bool? clipboardAssistDetect;
   final bool? showNetworkOverlay;
@@ -146,6 +158,12 @@ class LocalPreferences {
       automaticUpdateChecks: field<bool>('automatic_update_checks'),
       updateCheckStatus: field<String>('update_check_status'),
       updateReleaseTag: field<String>('update_release_tag'),
+      updateReleaseUrl: field<String>('update_release_url'),
+      updateCanAutoInstall: field<bool>('update_can_auto_install'),
+      updateDownloadStatus: field<String>('update_download_status'),
+      updateDownloadedBytes: (value['update_downloaded_bytes'] as num?)?.toInt(),
+      updateTotalBytes: (value['update_total_bytes'] as num?)?.toInt(),
+      updateError: field<String>('update_error'),
       dragDropPrompt: field<bool>('drag_drop_prompt'),
       clipboardAssistDetect: field<bool>('clipboard_assist_detect'),
       showNetworkOverlay: field<bool>('show_network_overlay'),

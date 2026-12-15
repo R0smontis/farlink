@@ -932,6 +932,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         ],
         _Group.quality => [
+          if (session.relayQualityThrottled)
+            section('智能选线当前走中继：已自动使用 省流 480P / 30 帧，后台持续尝试 P2P 打洞，打通后自动恢复您的画质设置。'),
           for (final (index, label, tag, capMbps, desc) in const [
             (0, '原画', '30M', 60, '原始分辨率 · 码率上限 60Mbps'),
             (1, '超清', '14M', 30, '2K 分辨率 · 码率上限 30Mbps'),
@@ -1211,19 +1213,20 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             subtitle: savedShortcuts == null ? '当前桌面核心不支持保存快捷键设置。' : null,
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
-          if (session.platform == 'windows')
-            row(
-              '发送 Alt+Tab 到被控端',
-              interactive ? () => ctrl.sendWindowsAppSwitch(session.remoteId) : null,
-              subtitle: platform == TargetPlatform.macOS
-                  ? '远控画面有焦点时，系统交给 Farlink 的 ⌥Tab 会转发；本机占用时请点此发送。'
-                  : '本机占用 Alt+Tab 时，点此切换被控端窗口。',
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
           row(
             '系统快捷键',
             null,
-            subtitle: '只转发本机系统交给远控画面的按键，不拦截系统保留组合键。',
+            subtitle: switch ((
+              FarlinkNativeBridge.lastSystemKeyCaptureGranted,
+              platform == TargetPlatform.macOS,
+            )) {
+              (false, true) =>
+                '未能接管 ⌥Tab：请在「系统设置 › 隐私与安全性 › 辅助功能」中允许 FarLink 后重新聚焦远控画面。',
+              (false, false) => '当前系统未能接管系统组合键，仅转发系统交给远控画面的按键。',
+              (_, true) => '远控画面获焦时接管 ⌥Tab 并转发至被控端（需辅助功能权限）；⌘ 组合键仍由本机处理。',
+              (_, false) =>
+                '远控画面获焦时接管 Alt+Tab、Alt+Esc、Ctrl+Esc、Win 键及其组合、PrintScreen 并转发至被控端。',
+            },
             onHover: sideBySide ? _dismissSubGroup : null,
           ),
           divider(),
@@ -1248,10 +1251,37 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               '文件传输',
               () {
                 widget.onClose();
-                showFileTransferDialog(
-                  navigatorContext,
-                  controller: ctrl,
-                  session: session,
+                // Unavailable states (no core, watch-only, Linux) keep the
+                // in-session dialog, which explains why transfer is blocked.
+                if (!ctrl.canOpenStandaloneFileTransfer(session)) {
+                  unawaited(
+                    showFileTransferDialog(
+                      navigatorContext,
+                      controller: ctrl,
+                      session: session,
+                    ),
+                  );
+                  return;
+                }
+                unawaited(
+                  ctrl
+                      .openStandaloneFileTransferWindow(
+                        remoteId: session.remoteId,
+                        displayName: session.displayName.isEmpty
+                            ? session.remoteId
+                            : session.displayName,
+                      )
+                      .then((opened) {
+                        if (!opened && navigatorContext.mounted) {
+                          unawaited(
+                            showFileTransferDialog(
+                              navigatorContext,
+                              controller: ctrl,
+                              session: session,
+                            ),
+                          );
+                        }
+                      }),
                 );
               },
               icon: LucideIcons.folderSync,

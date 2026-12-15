@@ -131,6 +131,8 @@ void _dispatchSessionToolIntent(
   }
   switch (tool) {
     case SessionToolIntent.files:
+      // Only reached where the standalone window is unsupported; supported
+      // platforms open it from the home page without a control session.
       unawaited(
         showFileTransferDialog(context, controller: ctrl, session: session),
       );
@@ -144,6 +146,28 @@ void _dispatchSessionToolIntent(
       );
     case SessionToolIntent.privacy:
       ctrl.setPrivacyScreen(true);
+    case SessionToolIntent.shutdown:
+      unawaited(
+        ctrl.sendPowerAction(
+          remoteId: session.remoteId,
+          op: 'shutdown_remote_bound',
+          displayBinding: session.displays.binding,
+        ),
+      );
+    case SessionToolIntent.reboot:
+      unawaited(
+        ctrl.sendPowerAction(
+          remoteId: session.remoteId,
+          op: 'reboot_remote_bound',
+          displayBinding: session.displays.binding,
+        ),
+      );
+    case SessionToolIntent.launchApp:
+      final cmd = ctrl.pendingQuickLaunchCommand;
+      ctrl.pendingQuickLaunchCommand = null;
+      if (cmd != null && cmd.isNotEmpty) {
+        ctrl.launchRemoteApp(session.remoteId, cmd);
+      }
   }
 }
 
@@ -197,10 +221,12 @@ int? resolveMainViewId({
   required Iterable<({int viewId, bool hasSize})> views,
   required int? implicitViewId,
   required int? sessionViewId,
+  int? fileTransferViewId,
   required bool preferExplicitView,
   int? stickyMainViewId,
 }) {
-  if (stickyMainViewId != null && stickyMainViewId != sessionViewId) {
+  bool isSecondary(int id) => id == sessionViewId || id == fileTransferViewId;
+  if (stickyMainViewId != null && !isSecondary(stickyMainViewId)) {
     for (final v in views) {
       if (v.viewId == stickyMainViewId) return v.viewId;
     }
@@ -209,12 +235,12 @@ int? resolveMainViewId({
     // On macOS with FlutterEngine.enableMultiView, Shell::Setup still creates a
     // headless 0x0 implicit view (viewId == 0) with no NSWindow or compositor,
     // while MainFlutterWindow attaches the real main FlutterViewController at
-    // viewId >= 1. Prefer the lowest non-implicit, non-session view; only fall
+    // viewId >= 1. Prefer the lowest non-implicit, non-secondary view; only fall
     // back to the implicit view if it has real metrics (single-view fallback).
     int? explicitId;
     bool implicitHasSize = false;
     for (final v in views) {
-      if (v.viewId == sessionViewId) continue;
+      if (isSecondary(v.viewId)) continue;
       if (v.viewId == implicitViewId) {
         implicitHasSize = v.hasSize;
         continue;
@@ -225,19 +251,19 @@ int? resolveMainViewId({
     }
     if (explicitId != null) return explicitId;
     if (implicitViewId != null &&
-        implicitViewId != sessionViewId &&
+        !isSecondary(implicitViewId) &&
         implicitHasSize) {
       return implicitViewId;
     }
     return null;
   }
-  if (implicitViewId != null && implicitViewId != sessionViewId) {
+  if (implicitViewId != null && !isSecondary(implicitViewId)) {
     for (final v in views) {
       if (v.viewId == implicitViewId) return v.viewId;
     }
   }
   for (final v in views) {
-    if (v.viewId != sessionViewId) return v.viewId;
+    if (!isSecondary(v.viewId)) return v.viewId;
   }
   return null;
 }
@@ -273,8 +299,10 @@ class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
 
   @override
   Widget build(BuildContext context) {
-    final sessionViewId = ref.watch(
-      farlinkControllerProvider.select((s) => s.sessionViewId),
+    final (sessionViewId, fileTransferViewId) = ref.watch(
+      farlinkControllerProvider.select(
+        (s) => (s.sessionViewId, s.fileTransferViewId),
+      ),
     );
     final dispatcher = WidgetsBinding.instance.platformDispatcher;
     final views = dispatcher.views;
@@ -284,6 +312,7 @@ class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
       ),
       implicitViewId: dispatcher.implicitView?.viewId,
       sessionViewId: sessionViewId,
+      fileTransferViewId: fileTransferViewId,
       preferExplicitView: Platform.isMacOS,
       stickyMainViewId: _mainViewId,
     );
@@ -296,6 +325,9 @@ class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
     }
     final FlutterView? sessionView = sessionViewId != null
         ? dispatcher.view(id: sessionViewId)
+        : null;
+    final FlutterView? fileTransferView = fileTransferViewId != null
+        ? dispatcher.view(id: fileTransferViewId)
         : null;
 
     return ViewCollection(
@@ -312,9 +344,27 @@ class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
             view: sessionView,
             child: const FarlinkSessionApp(),
           ),
+        if (fileTransferView != null)
+          View(
+            key: ValueKey('file-transfer-view-${fileTransferView.viewId}'),
+            view: fileTransferView,
+            child: const FarlinkFileTransferApp(),
+          ),
       ],
     );
   }
+}
+
+class FarlinkFileTransferApp extends ConsumerWidget {
+  const FarlinkFileTransferApp({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => _buildThemedShadApp(
+    context,
+    ref,
+    home: const StandaloneFileTransferHost(),
+    enableAppLock: false,
+  );
 }
 
 class FarlinkApp extends ConsumerWidget {

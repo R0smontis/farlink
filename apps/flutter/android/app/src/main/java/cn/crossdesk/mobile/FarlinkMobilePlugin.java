@@ -51,6 +51,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private TextureRegistry textures;
     private MethodChannel channel;
     private SharedPreferences preferences;
+    private MobileUpdater updater;
     private SecretStore secrets;
     private NativeSession signaling;
     private Viewer viewer;
@@ -68,11 +69,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         secrets = new SecretStore(context);
         L10n.initialize(context);
         channel = new MethodChannel(binding.getBinaryMessenger(), "cn.farlink.app/native");
+        updater = new MobileUpdater(context, main, progress -> emit("mobileUpdateProgress", progress));
         channel.setMethodCallHandler(this);
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
         stop();
+        updater.close();
         channel.setMethodCallHandler(null);
         channel = null;
         textures = null;
@@ -94,12 +97,31 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         started = true;
                     }
                     deviceName = getDeviceName();
-                    Map<String, Object> initial = previewState();
-                    initial.put("host", host);
-                    initial.put("port", port);
-                    initial.put("trustedCertFingerprint", trustedCertFingerprint);
-                    result.success(initial);
+                    result.success(mobileLocalState());
                     ensureSignaling();
+                    break;
+                case "mobileLocalState":
+                    result.success(mobileLocalState());
+                    break;
+                case "mobileSettings":
+                    result.success(mobileSettings());
+                    break;
+                case "mobileCheckUpdate": {
+                    Map<?, ?> args = call.arguments == null ? java.util.Collections.emptyMap() : arguments(call);
+                    updater.check(optionalString(args, "currentVersion"), optionalString(args, "channel"), result::success);
+                    break;
+                }
+                case "mobileDownloadAndInstallUpdate": {
+                    Map<?, ?> args = arguments(call);
+                    result.success(updater.download(string(args, "downloadUrl"), optionalString(args, "checksumUrl"),
+                            string(args, "fileName"), optionalString(args, "expectedSha256")));
+                    break;
+                }
+                case "mobileCancelUpdateDownload":
+                    result.success(updater.cancel());
+                    break;
+                case "mobileInstallPendingUpdate":
+                    result.success(updater.installPending());
                     break;
                 case "getDeviceName":
                     deviceName = getDeviceName();
@@ -386,7 +408,27 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         return new File(previewDirectory, name);
     }
 
-    private Map<String, Object> previewState() {
+    private Map<String, Object> mobileSettings() {
+        int preset = RemoteVideoSettings.savedPreset(preferences);
+        int fps = RemoteVideoSettings.savedFps(preferences);
+        return mapOf(SAVE_PREVIEWS, savePreviews, PREVIEW_SOURCE, previewSource,
+                SKIP_CLOSE_SESSION_CONFIRM, preferences.getBoolean(SKIP_CLOSE_SESSION_CONFIRM, false),
+                "device_name", deviceName, "qualityPreset", preset, "targetFps", fps,
+                RemoteVideoSettings.PRESET_KEY, preset, RemoteVideoSettings.FPS_KEY, fps);
+    }
+
+    private Map<String, Object> mobileLocalState() {
+        Map<String, Object> settings = mobileSettings();
+        Map<String, Object> state = previewState(settings);
+        state.put("qualityPreset", settings.get("qualityPreset"));
+        state.put("targetFps", settings.get("targetFps"));
+        state.put("host", host);
+        state.put("port", port);
+        state.put("trustedCertFingerprint", trustedCertFingerprint);
+        return state;
+    }
+
+    private Map<String, Object> previewState(Map<String, Object> settings) {
         ArrayList<Map<String, Object>> devices = new ArrayList<>();
         String scope = previewScope();
         for (Map<String, Object> record : recentDevices) {
@@ -397,9 +439,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             entry.put("thumbnail_path", savePreviews && file != null && file.isFile() ? file.getAbsolutePath() : "");
             devices.add(entry);
         }
-        return mapOf("settings", mapOf(SAVE_PREVIEWS, savePreviews, PREVIEW_SOURCE, previewSource,
-                SKIP_CLOSE_SESSION_CONFIRM, preferences.getBoolean(SKIP_CLOSE_SESSION_CONFIRM, false),
-                "device_name", deviceName), "devices", devices);
+        return mapOf("settings", settings, "devices", devices);
     }
 
     private void persistDevices() {
@@ -407,7 +447,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     }
 
     private void publishPreviews() {
-        if (started && channel != null) emit("mobilePreviewState", previewState());
+        if (started && channel != null) emit("mobilePreviewState", previewState(mobileSettings()));
     }
 
     private String certificatePath(String server, int serverPort) {
@@ -570,8 +610,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         final boolean direct, viewOnlyLocked, remember;
         final String remote, credentialScope;
         final Set<Integer> keys = new HashSet<>();
-        final RemoteVideoSettings videoSettings = new RemoteVideoSettings(1);
-        final RemoteVideoSettings.Values initialVideoSettings = videoSettings.selection;
+        final RemoteVideoSettings videoSettings = new RemoteVideoSettings(preferences);
         NativeSession session;
         TextureRegistry.SurfaceProducer producer;
         MethodChannel.Result connectionResult, qualityResult, privacyResult;
@@ -631,9 +670,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         boolean current() { return viewer == this; }
 
         Map<String, Object> videoSettingsState() {
-            RemoteVideoSettings.Values applied = videoSettings.applied;
-            return mapOf("targetFps", applied.frameRate,
-                    "qualityPreset", RemoteVideoSettings.presetForWireQuality(applied.quality),
+            return mapOf("targetFps", videoSettings.requestedFps,
+                    "qualityPreset", initialSettingsResolved ? videoSettings.reportedPreset() : videoSettings.requestedPreset,
                     "supportsHighFps", videoSettings.supportsHighFps,
                     "maxFps", videoSettings.maxFps(),
                     "supportsVideoSettings", videoSettings.supported,
@@ -646,13 +684,6 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         void cancelInitialSettingsTimeout() {
             if (initialSettingsTimeout != null) main.removeCallbacks(initialSettingsTimeout);
             initialSettingsTimeout = null;
-        }
-
-        RemoteVideoSettings.Values initialSettingsTarget() {
-            int fps = initialVideoSettings.frameRate;
-            if (fps > videoSettings.maxFps()) fps = videoSettings.maxFps();
-            return new RemoteVideoSettings.Values(initialVideoSettings.quality, fps,
-                    initialVideoSettings.preference);
         }
 
         void sendInitialVideoSettings(RemoteVideoSettings.Values target) {
@@ -683,9 +714,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         void reconcileInitialVideoSettings() {
-            if (!videoSettings.supported || initialSettingsResolved || initialSettingsPending) return;
-            RemoteVideoSettings.Values target = initialSettingsTarget();
-            if (videoSettings.applied.frameRate == target.frameRate &&
+            if (!ready || !videoSettings.supported || initialSettingsResolved || initialSettingsPending) return;
+            RemoteVideoSettings.Values target = videoSettings.requestedTarget();
+            if (videoSettings.observed && videoSettings.applied.frameRate == target.frameRate &&
                     videoSettings.applied.quality == target.quality &&
                     videoSettings.applied.preference == target.preference) {
                 initialSettingsResolved = true;
@@ -832,7 +863,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         void begin() {
-            event(mapOf("status", "connecting"));
+            event(mapOf("status", "connecting", "qualityPreset", videoSettings.requestedPreset,
+                    "targetFps", videoSettings.requestedFps));
             credentials.execute(() -> {
                 String resolved;
                 try { resolved = password.isEmpty() ? secrets.get(credentialScope) : password; }
@@ -912,6 +944,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     Map<String, Object> connectedEvent = mapOf("status", "connected");
                     connectedEvent.putAll(videoSettingsState());
                     event(connectedEvent);
+                    reconcileInitialVideoSettings();
                     if (connectionResult != null) {
                         connectionResult.success(producer.id());
                         connectionResult = null;
@@ -1007,6 +1040,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (list != null) displays = list;
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false),
                         info.optBoolean("supports_high_fps", false));
+                if (!videoSettings.pending) {
+                    if (qualityResult != null) completeQuality(false);
+                    if (initialSettingsPending) {
+                        cancelInitialSettingsTimeout();
+                        initialSettingsPending = false;
+                    }
+                }
                 observeHostVideoSettings(info);
                 Map<String, Object> hostEvent = mapOf("displayName", info.optString("host_name", ""),
                         "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length()),
@@ -1025,7 +1065,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (initialResponse && !videoSettings.pending) {
                     cancelInitialSettingsTimeout();
                     initialSettingsPending = false;
-                    RemoteVideoSettings.Values target = initialSettingsTarget();
+                    RemoteVideoSettings.Values target = videoSettings.requestedTarget();
                     if (!videoSettings.failed && initialSettingsRetries == 0 &&
                             videoSettings.applied.frameRate != target.frameRate &&
                             videoSettings.supportsFrameRate(target.frameRate)) {
@@ -1203,30 +1243,23 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         result.success(false);
                         return;
                     }
-                    int quality = videoSettings.selection.quality, fps = videoSettings.selection.frameRate;
-                    if (args.get("preset") != null) {
-                        int preset = integer(args, "preset", 0, 4);
-                        quality = RemoteVideoSettings.wireQualityForPreset(preset);
-                    }
-                    if (args.get("fps") != null) fps = integer(args, "fps", 1, 240);
-                    if (!RemoteVideoSettings.validFrameRate(fps) ||
-                            args.get("preset") == null && args.get("fps") == null ||
-                            !videoSettings.supportsFrameRate(fps)) {
-                        result.success(false);
-                        return;
-                    }
-                    RemoteVideoSettings.Values value = new RemoteVideoSettings.Values(
-                            quality, fps, videoSettings.selection.preference);
+                    Integer preset = args.get("preset") == null ? null : integer(args, "preset", 0, 4);
+                    Integer fps = args.get("fps") == null ? null : integer(args, "fps", 1, 240);
+                    if (preset == null && fps == null) { result.success(false); return; }
+                    long request = videoSettings.beginSelection(preset, fps);
+                    if (request < 0) { result.success(false); return; }
                     if (qualityResult != null) completeQuality(false);
                     cancelInitialSettingsTimeout();
                     initialSettingsPending = false;
                     initialSettingsResolved = true;
-                    long request = videoSettings.begin(value);
-                    if (request < 0) { result.success(false); return; }
                     qualityResult = result;
-                    qualityTimeout = () -> { videoSettings.expire(request); completeQuality(false); };
+                    qualityTimeout = () -> {
+                        videoSettings.expire(request);
+                        publishVideoSettingsState();
+                        completeQuality(false);
+                    };
                     main.postDelayed(qualityTimeout, 5000);
-                    session.videoSettings(value, request);
+                    session.videoSettings(videoSettings.selection, request);
                     return;
                 }
                 case "audio":
@@ -1255,6 +1288,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         void completeQuality(boolean accepted) {
             if (qualityTimeout != null) main.removeCallbacks(qualityTimeout);
             qualityTimeout = null;
+            if (accepted) emit("mobilePreviewState", mapOf("settings", mobileSettings()));
             if (qualityResult != null) qualityResult.success(accepted);
             qualityResult = null;
         }
@@ -1350,7 +1384,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         return endpoint;
     }
 
-    private static HashMap<String, Object> mapOf(Object... kv) {
+    static HashMap<String, Object> mapOf(Object... kv) {
         HashMap<String, Object> result = new HashMap<>();
         for (int i = 0; i < kv.length; i += 2)
             result.put((String)kv[i], kv[i + 1]);
@@ -1364,6 +1398,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private static String string(Map<?, ?> args, String key) {
         if (args.get(key) instanceof String value) return value;
         throw new IllegalArgumentException("Expected " + key + " string");
+    }
+    private static String optionalString(Map<?, ?> args, String key) {
+        return args.get(key) == null ? "" : string(args, key).trim();
     }
     private static boolean bool(Map<?, ?> args, String key) {
         if (args.get(key) instanceof Boolean value) return value;

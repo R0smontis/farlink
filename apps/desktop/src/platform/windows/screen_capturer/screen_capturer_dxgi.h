@@ -59,6 +59,14 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   // Rebuild the selected output on the capture thread, never on the caller.
   void RequestTopologyRefresh() { topology_refresh_requested_.store(true); }
 
+  // Session binding needs the new slot before the next periodic topology poll.
+  // Recreate the duplication on the capture thread if its topology changed.
+  std::vector<DisplayInfo> RefreshDisplayInfoList() {
+    auto lock = capture_gate_.LockForControl();
+    if (EnumerateDisplays()) RequestTopologyRefresh();
+    return display_info_list_;
+  }
+
   std::vector<DisplayInfo> GetDisplayInfoList() override {
     auto lock = capture_gate_.LockForControl();
     return display_info_list_;

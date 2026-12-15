@@ -32,6 +32,10 @@ class MoreToolsDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final canWake = canWakeOverride ?? device.wakeMac.isNotEmpty;
+    final isOnline =
+        device.online ||
+        device.connected ||
+        (device.lan && !device.presenceKnown);
 
     return ShadDialog(
       title: const Text('更多工具'),
@@ -53,6 +57,7 @@ class MoreToolsDialog extends StatelessWidget {
                 icon: LucideIcons.folderSync,
                 label: '文件传输',
                 tinted: true,
+                enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
                   onFileTransfer();
@@ -62,6 +67,7 @@ class MoreToolsDialog extends StatelessWidget {
                 icon: LucideIcons.monitorPlay,
                 label: '观看模式',
                 tinted: true,
+                enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
                   onWatchMode();
@@ -71,6 +77,7 @@ class MoreToolsDialog extends StatelessWidget {
                 icon: LucideIcons.cable,
                 label: '端口映射',
                 tinted: true,
+                enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
                   onPortForward();
@@ -80,6 +87,7 @@ class MoreToolsDialog extends StatelessWidget {
                 icon: LucideIcons.eyeOff,
                 label: '连接后开启防窥',
                 tinted: true,
+                enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
                   onPrivacySession();

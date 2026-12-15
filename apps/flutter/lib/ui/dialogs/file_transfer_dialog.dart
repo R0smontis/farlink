@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
@@ -108,8 +111,110 @@ class _QuickAccessItem {
   final IconData icon;
 }
 
-/// Dual-pane file transfer window with quick-access path combo, sortable
-/// multi-column tables, and bottom transfer queue.
+/// Standalone native window host for File Transfer that runs completely
+/// independently of whether a Remote Control session window is open.
+class StandaloneFileTransferHost extends ConsumerWidget {
+  const StandaloneFileTransferHost({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(farlinkControllerProvider);
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final tokens = FarlinkTokens.of(context);
+    final remoteId = state.fileTransferRemoteId;
+    if (remoteId == null || remoteId.isEmpty) {
+      return ColoredBox(
+        color: tokens.workspaceBg,
+        child: Center(
+          child: Text(
+            '未选择文件传输目标设备',
+            style: TextStyle(fontSize: 13.5, color: tokens.textSecondary),
+          ),
+        ),
+      );
+    }
+    RemoteSessionState? session;
+    for (final s in state.snapshot.sessions) {
+      if (s.remoteId == remoteId) {
+        session = s;
+        break;
+      }
+    }
+    final peerName = (state.fileTransferDeviceName ?? '').isNotEmpty
+        ? state.fileTransferDeviceName!
+        : (session?.displayName.isNotEmpty == true
+              ? session!.displayName
+              : remoteId);
+    final client = FarlinkCoreFfi.activeInstance?.fileTransfers(remoteId);
+    if (client == null || session == null || !session.isConnected) {
+      final failed = session?.isFailed == true;
+      return ColoredBox(
+        color: tokens.workspaceBg,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                failed ? LucideIcons.circleAlert : LucideIcons.folderSync,
+                size: 32,
+                color: failed ? tokens.danger : tokens.brandBlue,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                failed ? '文件传输连接失败或已断开' : '正在建立独立文件传输通道…',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: tokens.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                session?.connectionDetail.isNotEmpty == true
+                    ? session!.connectionDetail
+                    : peerName,
+                style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+              ),
+              const SizedBox(height: 16),
+              ShadButton.outline(
+                size: ShadButtonSize.sm,
+                onPressed: () => unawaited(ctrl.closeFileTransferWindow()),
+                child: const Text('关闭窗口'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final localName = ctrl.localHostName.trim();
+    return FileTransferDialog(
+      key: ValueKey('standalone-ft-$remoteId'),
+      client: client,
+      peerName: peerName,
+      localName: localName.isNotEmpty ? localName : _defaultLocalHostName(),
+      remoteId: remoteId,
+      standaloneWindow: true,
+      initialViewMode: state.fileTransferViewMode,
+      initialLocalPath: state.fileTransferLastLocalPath,
+      initialRemotePath: state.fileTransferLastRemotePathByDevice[remoteId] ?? '',
+      defaultQuickDir: state.fileTransferDefaultDir,
+      onViewModeChanged: ctrl.setFileTransferViewMode,
+      onDefaultQuickDirChanged: ctrl.setFileTransferDefaultDir,
+      onPathsChanged: ({String? localPath, String? remotePath}) =>
+          ctrl.rememberFileTransferPaths(
+            localPath: localPath,
+            remoteId: remoteId,
+            remotePath: remotePath,
+          ),
+      onCloseStandalone: () => unawaited(ctrl.closeFileTransferWindow()),
+    );
+  }
+}
+
+/// Dual-pane file transfer workspace supporting standalone independent window
+/// mode, Windows Explorer Quick Access, real async thumbnails, switchable
+/// List/Grid/Large-Icon views, path memory, and configurable default quick dir.
 class FileTransferDialog extends StatefulWidget {
   const FileTransferDialog({
     super.key,
@@ -117,12 +222,30 @@ class FileTransferDialog extends StatefulWidget {
     required this.peerName,
     this.localName = '',
     this.remoteId = '',
+    this.standaloneWindow = false,
+    this.initialViewMode = 'list',
+    this.initialLocalPath = '',
+    this.initialRemotePath = '',
+    this.defaultQuickDir = '',
+    this.onViewModeChanged,
+    this.onDefaultQuickDirChanged,
+    this.onPathsChanged,
+    this.onCloseStandalone,
   });
 
   final FarlinkFileTransferClient client;
   final String peerName;
   final String localName;
   final String remoteId;
+  final bool standaloneWindow;
+  final String initialViewMode;
+  final String initialLocalPath;
+  final String initialRemotePath;
+  final String defaultQuickDir;
+  final ValueChanged<String>? onViewModeChanged;
+  final ValueChanged<String>? onDefaultQuickDirChanged;
+  final void Function({String? localPath, String? remotePath})? onPathsChanged;
+  final VoidCallback? onCloseStandalone;
 
   @override
   State<FileTransferDialog> createState() => _FileTransferDialogState();
@@ -139,9 +262,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   String? _error;
   String? _notice;
 
+  late String _viewMode = widget.initialViewMode;
+  late String _defaultQuickDir = widget.defaultQuickDir;
+
   final List<_TransferPathRecord> _pendingPathRecords = [];
   final Map<int, _TransferPathRecord> _taskPathRecords = {};
   final Set<int> _mkdirRequestIds = {};
+  final Map<int, bool> _thumbnailRequestLocal = {};
+  final Map<String, Uint8List?> _thumbnailCache = {};
 
   bool get _ready =>
       _consented &&
@@ -186,6 +314,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           // Ignore.
         }
       }
+      if (_ready && pane.quickAccessRequestId != 0) {
+        try {
+          widget.client.cancelList(pane.quickAccessRequestId);
+        } on FarlinkFileTransferException {
+          // Ignore.
+        }
+      }
       pane.pathInput.dispose();
       pane.pathFocusNode.dispose();
       pane.quickAccessCtrl.dispose();
@@ -206,11 +341,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         setState(() => _error = '连接已失效或权限已撤回，请重新连接后再授权。');
         return;
       }
-      _load(_local, local: true, path: '');
+      final startLocal = widget.initialLocalPath.trim();
+      _local.usedRememberedStartPath = startLocal.isNotEmpty;
+      _load(_local, local: true, path: startLocal);
       _loadRoots(_local, local: true);
+      _loadQuickAccess(_local, local: true);
       if (_browserSupported) {
-        _load(_remote, local: false, path: '');
+        final startRemote = widget.initialRemotePath.trim();
+        _remote.usedRememberedStartPath = startRemote.isNotEmpty;
+        _load(_remote, local: false, path: startRemote);
         _loadRoots(_remote, local: false);
+        _loadQuickAccess(_remote, local: false);
       }
       _pollTimer = Timer.periodic(
         const Duration(milliseconds: 250),
@@ -227,6 +368,91 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.rootsRequestId = widget.client.list('@roots', local: local);
     } catch (_) {
       pane.rootsRequestId = 0;
+    }
+  }
+
+  void _loadQuickAccess(_DirectoryPane pane, {required bool local}) {
+    if (!_ready) return;
+    try {
+      pane.quickAccessRequestId = widget.client.list(
+        '@quick_access',
+        local: local,
+      );
+    } catch (_) {
+      pane.quickAccessRequestId = 0;
+    }
+  }
+
+  void _requestThumbnails(_DirectoryPane pane) {
+    if (!_ready || pane.path == '@roots' || pane.entries.isEmpty) return;
+    final prefix = pane.isLocal ? 'L:' : 'R:';
+    final pending = <String>[];
+    for (final entry in pane.entries) {
+      if (entry.directory || entry.link) continue;
+      final key = '$prefix${entry.path}';
+      if (_thumbnailCache.containsKey(key)) continue;
+      pending.add(entry.path);
+      if (pending.length >= 16) break;
+    }
+    if (pending.isEmpty) return;
+    final reqId = widget.client.thumbnails(
+      pending,
+      local: pane.isLocal,
+      size: 96,
+    );
+    if (reqId != null && reqId > 0) {
+      _thumbnailRequestLocal[reqId] = pane.isLocal;
+    }
+  }
+
+  void _applyQuickAccess(_DirectoryPane pane, Map<String, dynamic> result) {
+    pane.quickAccessRequestId = 0;
+    if (result['ok'] != true) return;
+    final raw = result['entries'] as List<dynamic>? ?? const [];
+    final items = <_QuickAccessItem>[];
+    final seen = <String>{};
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final name = (item['name'] as String? ?? '').trim();
+      final path = (item['path'] as String? ?? '').trim();
+      final kind = (item['kind'] as String? ?? '').trim();
+      if (name.isEmpty || path.isEmpty || !seen.add(path.toLowerCase())) {
+        continue;
+      }
+      items.add(
+        _QuickAccessItem(
+          label: name,
+          path: path,
+          icon: _quickAccessIconForKind(kind),
+        ),
+      );
+    }
+    if (items.isNotEmpty) {
+      pane.nativeQuickAccess = items;
+    }
+  }
+
+  void _applyThumbnails(bool isLocal, Map<String, dynamic> result) {
+    if (result['ok'] != true) return;
+    final raw = result['items'] as List<dynamic>? ?? const [];
+    final prefix = isLocal ? 'L:' : 'R:';
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final path = (item['path'] as String? ?? '').trim();
+      if (path.isEmpty) continue;
+      final b64 = (item['data_b64'] as String? ?? '').trim();
+      Uint8List? bytes;
+      if (b64.isNotEmpty) {
+        try {
+          bytes = base64Decode(b64);
+        } catch (_) {
+          bytes = null;
+        }
+      }
+      if (_thumbnailCache.length >= 240) {
+        _thumbnailCache.remove(_thumbnailCache.keys.first);
+      }
+      _thumbnailCache['$prefix$path'] = bytes;
     }
   }
 
@@ -292,11 +518,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     pane.loading = false;
     pane.requestId = 0;
     if (result['ok'] != true) {
+      if (pane.usedRememberedStartPath) {
+        pane.usedRememberedStartPath = false;
+        _load(pane, local: pane.isLocal, path: '');
+        return;
+      }
       pane.error = _transferError(
         FarlinkFileTransferException(result['error'] as String),
       );
       return;
     }
+    pane.usedRememberedStartPath = false;
     final resolvedPath = result['path'] as String;
     pane.path = resolvedPath;
     pane.parent = result['parent'] as String;
@@ -311,10 +543,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     pane.sortEntries();
     pane.error = null;
 
+    if (resolvedPath.isNotEmpty && resolvedPath != '@roots') {
+      if (pane.isLocal) {
+        widget.onPathsChanged?.call(localPath: resolvedPath);
+      } else {
+        widget.onPathsChanged?.call(remotePath: resolvedPath);
+      }
+    }
     if (pane.homePath.isEmpty && resolvedPath != '@roots') {
       pane.homePath = resolvedPath;
       pane.detectQuickFolders(entries);
     }
+    _requestThumbnails(pane);
     if (pane.pendingRecordHistory) {
       if (pane.historyIndex < pane.history.length - 1) {
         pane.history.removeRange(pane.historyIndex + 1, pane.history.length);
@@ -367,6 +607,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           } else if (_remote.rootsRequestId != 0 &&
               event.id == _remote.rootsRequestId) {
             _applyRoots(_remote, event.result);
+          } else if (_local.quickAccessRequestId != 0 &&
+              event.id == _local.quickAccessRequestId) {
+            _applyQuickAccess(_local, event.result);
+          } else if (_remote.quickAccessRequestId != 0 &&
+              event.id == _remote.quickAccessRequestId) {
+            _applyQuickAccess(_remote, event.result);
+          } else if (_thumbnailRequestLocal.containsKey(event.id)) {
+            final isLocalThumb = _thumbnailRequestLocal.remove(event.id) ?? true;
+            _applyThumbnails(isLocalThumb, event.result);
           } else if (_mkdirRequestIds.remove(event.id)) {
             if (event.result['ok'] == true) {
               _notice = '已新建文件夹「${event.result['name'] ?? ''}」';
@@ -414,8 +663,11 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           snapshot.browserSupported &&
           !(previous?.browserSupported ?? false)) {
         widget.client.open();
-        _load(_remote, local: false, path: '');
+        final startRemote = widget.initialRemotePath.trim();
+        _remote.usedRememberedStartPath = startRemote.isNotEmpty;
+        _load(_remote, local: false, path: startRemote);
         _loadRoots(_remote, local: false);
+        _loadQuickAccess(_remote, local: false);
       }
     } catch (error) {
       setState(() => _invalidateGrant(_transferError(error)));
@@ -639,6 +891,69 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final localTitle =
         widget.localName.isNotEmpty ? widget.localName : _defaultLocalHostName();
 
+    final workspace = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolbarStrip(tokens),
+        const SizedBox(height: 8),
+        _buildTopHeaderRow(tokens, localTitle),
+        const SizedBox(height: 10),
+        Expanded(
+          flex: 3,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final panes = [
+                _pane(_local, local: true, tokens: tokens),
+                _pane(_remote, local: false, tokens: tokens),
+              ];
+              if (constraints.maxWidth < 700) {
+                return Column(
+                  children: [
+                    Expanded(child: panes[0]),
+                    const SizedBox(height: 8),
+                    Expanded(child: panes[1]),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: panes[0]),
+                  const SizedBox(width: 12),
+                  Expanded(child: panes[1]),
+                ],
+              );
+            },
+          ),
+        ),
+        if (_error != null || _notice != null) ...[
+          const SizedBox(height: 6),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              _error ?? _notice!,
+              softWrap: true,
+              style: TextStyle(
+                fontSize: 12,
+                color: _error != null ? tokens.danger : tokens.textSecondary,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+        Expanded(flex: 2, child: _buildTransferList(tokens)),
+      ],
+    );
+
+    if (widget.standaloneWindow) {
+      return ColoredBox(
+        color: tokens.workspaceBg,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+          child: workspace,
+        ),
+      );
+    }
+
     return ShadDialog(
       title: const Text('文件传输'),
       constraints: BoxConstraints(
@@ -656,59 +971,312 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       child: SizedBox(
         width: 1020,
         height: contentHeight,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildTopHeaderRow(tokens, localTitle),
-            const SizedBox(height: 10),
-            Expanded(
-              flex: 3,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final panes = [
-                    _pane(_local, local: true, tokens: tokens),
-                    _pane(_remote, local: false, tokens: tokens),
-                  ];
-                  if (constraints.maxWidth < 700) {
-                    return Column(
-                      children: [
-                        Expanded(child: panes[0]),
-                        const SizedBox(height: 8),
-                        Expanded(child: panes[1]),
-                      ],
-                    );
-                  }
-                  return Row(
-                    children: [
-                      Expanded(child: panes[0]),
-                      const SizedBox(width: 12),
-                      Expanded(child: panes[1]),
-                    ],
-                  );
-                },
-              ),
+        child: workspace,
+      ),
+    );
+  }
+
+  Widget _buildToolbarStrip(FarlinkTokens tokens) {
+    Widget viewBtn(String mode, IconData icon, String label) {
+      final active = _viewMode == mode;
+      return GestureDetector(
+        onTap: () {
+          if (_viewMode == mode) return;
+          setState(() => _viewMode = mode);
+          widget.onViewModeChanged?.call(mode);
+        },
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: active ? tokens.brandBlue.withValues(alpha: 0.14) : null,
+              borderRadius: BorderRadius.circular(6),
             ),
-            if (_error != null || _notice != null) ...[
-              const SizedBox(height: 6),
-              Semantics(
-                liveRegion: true,
-                child: Text(
-                  _error ?? _notice!,
-                  softWrap: true,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: 13,
+                  color: active ? tokens.brandBlue : tokens.textSecondary,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  label,
                   style: TextStyle(
-                    fontSize: 12,
-                    color: _error != null
-                        ? tokens.danger
-                        : tokens.textSecondary,
+                    fontSize: 11.5,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                    color: active ? tokens.brandBlue : tokens.textSecondary,
                   ),
                 ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        Container(
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            color: tokens.cardBg,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: tokens.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              viewBtn('list', LucideIcons.list, '列表'),
+              viewBtn('grid', LucideIcons.layoutGrid, '网格'),
+              viewBtn('large', LucideIcons.image, '大图标'),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        ShadButton.outline(
+          size: ShadButtonSize.sm,
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          onPressed: _promptDefaultQuickDir,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.folderInput, size: 13, color: tokens.brandBlue),
+              const SizedBox(width: 5),
+              Text(
+                _defaultQuickDir.isNotEmpty
+                    ? '默认快捷目录：${_shortDirName(_defaultQuickDir)}'
+                    : '设置默认快捷目录',
+                style: const TextStyle(fontSize: 11.5),
               ),
             ],
-            const SizedBox(height: 10),
-            Expanded(flex: 2, child: _buildTransferList(tokens)),
-          ],
+          ),
+        ),
+        if (_defaultQuickDir.isNotEmpty) ...[
+          const SizedBox(width: 6),
+          ShadButton.ghost(
+            size: ShadButtonSize.sm,
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            onPressed: _ready
+                ? () => _load(_local, local: true, path: _defaultQuickDir)
+                : null,
+            child: const Text('定位到默认目录', style: TextStyle(fontSize: 11.5)),
+          ),
+        ],
+        const Spacer(),
+        if (widget.standaloneWindow && widget.onCloseStandalone != null)
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            onPressed: widget.onCloseStandalone,
+            child: const Text('关闭窗口', style: TextStyle(fontSize: 11.5)),
+          ),
+      ],
+    );
+  }
+
+  String _shortDirName(String path) {
+    final clean = path.replaceAll(RegExp(r'[\\/]+$'), '');
+    final idx = math.max(clean.lastIndexOf('/'), clean.lastIndexOf(r'\'));
+    if (idx >= 0 && idx + 1 < clean.length) return clean.substring(idx + 1);
+    return clean;
+  }
+
+  Future<void> _promptDefaultQuickDir() async {
+    final ctrl = TextEditingController(text: _defaultQuickDir);
+    final res = await showShadDialog<String>(
+      context: context,
+      builder: (ctx) => ShadDialog(
+        title: const Text('设置默认快捷传输目录'),
+        description: const Text('选择远端文件后可一键快捷下载到此本机目录。'),
+        actions: [
+          if (_local.path.isNotEmpty && _local.path != '@roots')
+            ShadButton.ghost(
+              size: ShadButtonSize.sm,
+              onPressed: () {
+                ctrl.text = _local.path;
+              },
+              child: const Text('使用当前本机目录'),
+            ),
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          ShadButton(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: ShadInput(
+            controller: ctrl,
+            autofocus: true,
+            placeholder: const Text('输入本机绝对目录路径（留空则清除）'),
+          ),
         ),
       ),
+    );
+    ctrl.dispose();
+    if (res != null && mounted) {
+      setState(() => _defaultQuickDir = res);
+      widget.onDefaultQuickDirChanged?.call(res);
+    }
+  }
+
+  void _quickDownloadToDefaultDir() {
+    if (!_ready || _operationPending || _defaultQuickDir.isEmpty) return;
+    final items = _remote.selected.values.where((e) => !e.link).toList();
+    if (items.isEmpty) return;
+    try {
+      for (final item in items) {
+        _pendingPathRecords.add(
+          _TransferPathRecord(
+            name: item.name,
+            receiving: true,
+            sourcePath: item.path,
+            destPath: _defaultQuickDir,
+          ),
+        );
+      }
+      widget.client.copy(
+        items.map((e) => e.path).toList(),
+        _defaultQuickDir,
+        download: true,
+      );
+      setState(() {
+        _operationPending = true;
+        _error = null;
+        _notice = '已加入快捷下载队列 → $_defaultQuickDir';
+        _remote.selected.clear();
+      });
+    } catch (error) {
+      setState(() {
+        _operationPending = false;
+        _error = _transferError(error);
+      });
+    }
+  }
+
+  Widget _buildEntryVisual(
+    _FileEntry entry, {
+    required bool local,
+    required bool isRoot,
+    required double size,
+    required FarlinkTokens tokens,
+  }) {
+    final prefix = local ? 'L:' : 'R:';
+    final thumb = _thumbnailCache['$prefix${entry.path}'];
+    if (thumb != null && thumb.isNotEmpty) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(size >= 40 ? 8 : 4),
+        child: Image.memory(
+          thumb,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => Icon(
+            _entryIcon(entry, isRoot),
+            size: size * 0.72,
+            color: entry.directory ? tokens.brandBlue : tokens.textSecondary,
+          ),
+        ),
+      );
+    }
+    return Icon(
+      _entryIcon(entry, isRoot),
+      size: size >= 40 ? size * 0.62 : math.min(size, 15.0),
+      color: entry.directory ? tokens.brandBlue : tokens.textSecondary,
+    );
+  }
+
+  Widget _buildEntryGrid(
+    _DirectoryPane pane, {
+    required bool local,
+    required FarlinkTokens tokens,
+    required bool large,
+  }) {
+    final tileExtent = large ? 124.0 : 94.0;
+    final iconSize = large ? 64.0 : 44.0;
+    return GridView.builder(
+      padding: const EdgeInsets.all(8),
+      gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: tileExtent,
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        childAspectRatio: large ? 0.86 : 0.90,
+      ),
+      itemCount: pane.entries.length,
+      itemBuilder: (context, index) {
+        final entry = pane.entries[index];
+        final selected = pane.selected.containsKey(entry.path);
+        final canSelect = _ready && !entry.link && pane.path != '@roots';
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: canSelect
+              ? () => setState(() {
+                  if (selected) {
+                    pane.selected.remove(entry.path);
+                  } else {
+                    pane.selected[entry.path] = entry;
+                  }
+                })
+              : (entry.directory && _ready && pane.path == '@roots'
+                    ? () => _load(pane, local: local, path: entry.path)
+                    : null),
+          onDoubleTap: entry.directory && _ready
+              ? () => _load(pane, local: local, path: entry.path)
+              : null,
+          child: Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: selected
+                  ? tokens.brandBlue.withValues(alpha: 0.12)
+                  : tokens.cardBg,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: selected
+                    ? tokens.brandBlue.withValues(alpha: 0.55)
+                    : tokens.border,
+              ),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Center(
+                    child: _buildEntryVisual(
+                      entry,
+                      local: local,
+                      isRoot: pane.path == '@roots',
+                      size: iconSize,
+                      tokens: tokens,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  entry.name,
+                  maxLines: 2,
+                  textAlign: TextAlign.center,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: large ? 11.5 : 11,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -801,6 +1369,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 ],
               ),
             ),
+            if (_defaultQuickDir.isNotEmpty && remoteSelected > 0) ...[
+              const SizedBox(width: 6),
+              ShadButton.ghost(
+                size: ShadButtonSize.sm,
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                onPressed: _ready && !_operationPending
+                    ? _quickDownloadToDefaultDir
+                    : null,
+                child: const Text('快捷下载', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
             const Spacer(),
             pillBadge('远端', green: true),
             const SizedBox(width: 8),
@@ -924,9 +1504,72 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               ],
             ),
           ),
+          if (pane.nativeQuickAccess.isNotEmpty)
+            SizedBox(
+              height: 30,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 5),
+                itemCount: pane.nativeQuickAccess.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                itemBuilder: (ctx, i) {
+                  final qa = pane.nativeQuickAccess[i];
+                  final active = pane.path == qa.path;
+                  return GestureDetector(
+                    onTap: _ready
+                        ? () => _load(pane, local: local, path: qa.path)
+                        : null,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: active
+                              ? tokens.brandBlue.withValues(alpha: 0.14)
+                              : tokens.softButtonBg,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: active
+                                ? tokens.brandBlue.withValues(alpha: 0.45)
+                                : tokens.border,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              qa.icon,
+                              size: 12,
+                              color: active
+                                  ? tokens.brandBlue
+                                  : tokens.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              qa.label,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: active
+                                    ? tokens.brandBlue
+                                    : tokens.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
           Container(height: 1, color: tokens.separator),
-          _buildPaneTableHeader(pane, tokens, allSelected, selectable),
-          Container(height: 1, color: tokens.separator),
+          if (_viewMode == 'list') ...[
+            _buildPaneTableHeader(pane, tokens, allSelected, selectable),
+            Container(height: 1, color: tokens.separator),
+          ],
           Expanded(
             child: pane.loading
                 ? Center(
@@ -950,7 +1593,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                       style: TextStyle(fontSize: 12.5, color: tokens.textMuted),
                     ),
                   )
-                : ListView.builder(
+                : _viewMode == 'list'
+                ? ListView.builder(
                     itemCount: pane.entries.length,
                     itemExtent: 34,
                     itemBuilder: (context, index) => _buildEntryRow(
@@ -959,6 +1603,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                       local: local,
                       tokens: tokens,
                     ),
+                  )
+                : _buildEntryGrid(
+                    pane,
+                    local: local,
+                    tokens: tokens,
+                    large: _viewMode == 'large',
                   ),
           ),
         ],
@@ -1208,12 +1858,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 flex: 5,
                 child: Row(
                   children: [
-                    Icon(
-                      _entryIcon(entry, pane.path == '@roots'),
-                      size: 15,
-                      color: entry.directory
-                          ? tokens.brandBlue
-                          : tokens.textSecondary,
+                    _buildEntryVisual(
+                      entry,
+                      local: local,
+                      isRoot: pane.path == '@roots',
+                      size: 18,
+                      tokens: tokens,
                     ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -1811,12 +2461,15 @@ class _DirectoryPane {
   String homePath = '';
   int requestId = 0;
   int rootsRequestId = 0;
+  int quickAccessRequestId = 0;
+  bool usedRememberedStartPath = false;
   bool loading = false;
   bool pendingRecordHistory = true;
   String? error;
   List<_FileEntry> rawEntries = const [];
   List<_FileEntry> entries = const [];
   List<_FileEntry> rootEntries = const [];
+  List<_QuickAccessItem> nativeQuickAccess = const [];
   final List<_QuickAccessItem> quickFolders = [];
   final selected = <String, _FileEntry>{};
   final List<String> history = [];
@@ -1849,26 +2502,41 @@ class _DirectoryPane {
   }
 
   List<_QuickAccessItem> buildQuickAccessItems() {
+    final seen = <String>{};
     final items = <_QuickAccessItem>[
       const _QuickAccessItem(
         label: '此电脑',
         path: '@roots',
         icon: LucideIcons.monitor,
       ),
-      for (final root in rootEntries)
-        _QuickAccessItem(
-          label: root.name,
-          path: root.path,
-          icon: LucideIcons.hardDrive,
-        ),
-      if (homePath.isNotEmpty)
+    ];
+    seen.add('@roots');
+    for (final qa in nativeQuickAccess) {
+      if (seen.add(qa.path.toLowerCase())) items.add(qa);
+    }
+    for (final root in rootEntries) {
+      if (seen.add(root.path.toLowerCase())) {
+        items.add(
+          _QuickAccessItem(
+            label: root.name,
+            path: root.path,
+            icon: LucideIcons.hardDrive,
+          ),
+        );
+      }
+    }
+    if (homePath.isNotEmpty && seen.add(homePath.toLowerCase())) {
+      items.add(
         _QuickAccessItem(
           label: '主目录',
           path: homePath,
           icon: LucideIcons.house,
         ),
-      ...quickFolders,
-    ];
+      );
+    }
+    for (final q in quickFolders) {
+      if (seen.add(q.path.toLowerCase())) items.add(q);
+    }
     return items;
   }
 
@@ -1972,6 +2640,20 @@ class _FileEntry {
   }
 }
 
+IconData _quickAccessIconForKind(String kind) => switch (kind) {
+  'desktop' => LucideIcons.monitor,
+  'downloads' => LucideIcons.download,
+  'documents' => LucideIcons.fileText,
+  'pictures' => LucideIcons.image,
+  'videos' => LucideIcons.video,
+  'music' => LucideIcons.music,
+  'home' => LucideIcons.house,
+  'applications' => LucideIcons.appWindow,
+  'pinned' => LucideIcons.pin,
+  'drive' => LucideIcons.hardDrive,
+  _ => LucideIcons.folder,
+};
+
 IconData _entryIcon(_FileEntry entry, bool isRoot) {
   if (isRoot) return LucideIcons.hardDrive;
   if (entry.directory) return LucideIcons.folder;
@@ -1979,10 +2661,24 @@ IconData _entryIcon(_FileEntry entry, bool isRoot) {
   final dot = entry.name.lastIndexOf('.');
   if (dot > 0) {
     final ext = entry.name.substring(dot + 1).toLowerCase();
-    if (const {'png', 'jpg', 'jpeg', 'gif', 'webp'}.contains(ext)) {
+    if (const {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic'}
+        .contains(ext)) {
       return LucideIcons.image;
     }
-    if (const {'zip', 'gz', 'tar', '7z', 'rar'}.contains(ext)) {
+    if (const {'mp4', 'mov', 'mkv', 'avi', 'webm', 'flv'}.contains(ext)) {
+      return LucideIcons.video;
+    }
+    if (const {'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'}.contains(ext)) {
+      return LucideIcons.music;
+    }
+    if (const {'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'}
+        .contains(ext)) {
+      return LucideIcons.fileText;
+    }
+    if (const {'exe', 'msi', 'app', 'dmg', 'apk', 'pkg'}.contains(ext)) {
+      return LucideIcons.appWindow;
+    }
+    if (const {'zip', 'gz', 'tar', '7z', 'rar', 'xz'}.contains(ext)) {
       return LucideIcons.fileArchive;
     }
   }

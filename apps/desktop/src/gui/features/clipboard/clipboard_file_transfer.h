@@ -33,6 +33,8 @@ class ClipboardFileTransfer {
     uint64_t total = 0, received = 0;
     std::string name;
     file_transfer::ReceiveStatus status = file_transfer::ReceiveStatus::Receiving;
+    // Published to the OS, awaiting a native paste request. No bytes yet.
+    bool offered = false;
   };
   using OnReceiveProgress = std::function<void(const ReceiveProgress&)>;
   ClipboardFileTransfer(Send send, Begin begin, Offer offer, Progress progress = {},
@@ -40,7 +42,9 @@ class ClipboardFileTransfer {
   ~ClipboardFileTransfer();
   void Copy(std::vector<std::string> paths);
   void Receive(const char* data, size_t size);
-  void Paste(uint32_t token);
+  bool Paste(uint32_t token);
+  // During blur, admit only the receive half of the explicitly requested paste.
+  bool CanContinuePaste(const char* data, size_t size, uint32_t published_token) const;
   void CancelReceive(uint32_t token);
   bool Current(uint32_t token) const { return current_receive_token_.load() == token; }
   void Stop();
@@ -79,6 +83,7 @@ class ClipboardFileTransfer {
   uint32_t paste_ = 0;
   std::thread worker_;
   std::atomic<uint32_t> current_receive_token_{0};
+  std::atomic<uint32_t> requested_receive_token_{0};
   // Worker thread only below.
   std::unique_ptr<file_transfer::Session> outgoing_, incoming_;
   std::vector<Item> items_;
@@ -92,7 +97,6 @@ class ClipboardFileTransfer {
   std::map<uint32_t, uint64_t> received_bytes_;
   std::optional<ReceiveProgress> receiving_;
   std::vector<uint32_t> order_;
-  uint32_t completed_id_ = 0;
   std::shared_ptr<Files> files_;
   std::shared_ptr<ClipboardFilePromise> offered_;
   std::chrono::steady_clock::time_point send_activity_, receive_activity_;

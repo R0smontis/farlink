@@ -2,7 +2,7 @@
 
 #include <Windows.h>
 #include <string>
-#include "display_info.h"
+#include "../../../common/display_info.h"
 #include "display_label.h"
 
 namespace crossdesk {

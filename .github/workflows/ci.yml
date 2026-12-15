@@ -400,7 +400,6 @@ jobs:
       - name: Build Android native MiniRTC libraries
         run: |
           set -euo pipefail
-          python3 apps/android/scripts/build_native.py --configure-only
           python3 apps/android/scripts/build_native.py
 
       - name: Build Flutter Android APK
@@ -505,7 +504,6 @@ jobs:
           CROSSDESK_NATIVE_VERBOSE: '1'
         run: |
           set -euo pipefail
-          apps/ios/scripts/build_minirtc_ios.sh --configure-only
           apps/ios/scripts/build_minirtc_ios.sh
 
       - name: Build Flutter iOS (unsigned)

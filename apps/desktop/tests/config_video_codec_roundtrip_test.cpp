@@ -84,9 +84,10 @@ int main() {
     const auto path = (dir / "inbound-policy.ini").string();
     ConfigCenter local(path);
     ConfigCenter machine((dir / "managed-inbound-policy.ini").string());
-    Expect(!local.IsRemoteAssistAllowed() && local.AllowSameAccountControl(),
-           "a fresh host requires assistance consent but allows same-account control by default");
-    Expect(local.SetRemoteAssistAllowed(true) == 0 &&
+    Expect(local.IsRemoteAssistAllowed() && local.AllowSameAccountControl() &&
+               !local.IsTrustedDevicesOnly() && !local.ConfirmIncomingConnections(),
+           "a fresh host allows assistance and same-account control");
+    Expect(machine.SetRemoteAssistAllowed(false) == 0 &&
                machine.ApplySharedHostConfig(local.ExportSharedHostConfig()) == 0 &&
                machine.IsRemoteAssistAllowed() && machine.AllowSameAccountControl(),
            "the machine host receives the local policy through shared host settings");
@@ -98,6 +99,14 @@ int main() {
     Expect(reopened.ApplySharedHostConfig("[Settings]\nshared_identity_config_version=1\n") == 0 &&
                !reopened.IsRemoteAssistAllowed() && !reopened.AllowSameAccountControl(),
            "a legacy IPC settings snapshot cannot reopen a restricted host");
+    SeedIni(path, "[Settings]\nallow_same_account_control=false\n");
+    ConfigCenter legacy(path);
+    Expect(legacy.IsRemoteAssistAllowed() && legacy.IsVideoTrueColor444(),
+           "existing profiles without explicit choices allow assistance and 4:4:4");
+    SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=0\n");
+    ConfigCenter disabled(path);
+    Expect(!disabled.IsRemoteAssistAllowed() && disabled.Save() == 0 && !ConfigCenter(path).IsRemoteAssistAllowed(),
+           "an explicit numeric assistance opt-out must survive a full save");
     SeedIni(path, "[Settings]\nflutter_remote_assist_allowed=true\n");
     ConfigCenter unconfigured(path);
     Expect(unconfigured.IsRemoteAssistAllowed() && unconfigured.AllowSameAccountControl(),

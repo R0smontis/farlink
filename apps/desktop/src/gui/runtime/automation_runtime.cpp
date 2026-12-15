@@ -21,11 +21,17 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
   };
   try {
     const auto method = request.value("method", std::string{});
+    // The service host has no user desktop. Nothing launches or inspects
+    // applications from its SYSTEM context, and nothing drains its queue.
+    if (unattended_host_ && (method == "desktop" || method == "system")) {
+      reply(false, "UNSUPPORTED_OPERATION");
+      return;
+    }
     if (method == "capabilities") {
       json capabilities{{"input_ack", true}, {"clipboard", true}, {"files", true}};
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
-      capabilities["system"] = true;
-      capabilities["desktop"] = true;
+      capabilities["system"] = !unattended_host_;
+      capabilities["desktop"] = !unattended_host_;
 #endif
       reply(true, std::move(capabilities));
     } else if (method == "input") {

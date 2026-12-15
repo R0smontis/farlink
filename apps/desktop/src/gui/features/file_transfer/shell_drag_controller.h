@@ -21,6 +21,17 @@ namespace shell_drag {
 
 enum class SourceHit { Pending, NoFiles, Files };
 
+// AppKit and Quartz share global point units, including on mixed-DPI displays.
+constexpr Point DesktopPointFromAppKit(double x, double y, double primary_height) {
+  return {x, primary_height - y};
+}
+
+// Called only for a confirmed outside drop or an authorized host hit-test.
+// An empty FinishExport destination remains an explicit cancellation.
+std::filesystem::path ResolveDropDirectory(
+    const std::string& shell_directory,
+    const std::function<std::string(UserFolder)>& user_folder);
+
 // Adapter-neutral shell drag state machine. Native shell access, transport,
 // authorization, clocks and persistence are injected by FileTransferManager.
 // The control protocol never carries paths; FilesAt/DirectoryAt resolve them

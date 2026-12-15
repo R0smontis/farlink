@@ -40,9 +40,11 @@ struct ReleaseDocument {
 };
 
 CheckResult HttpError(int status, bool limit_reached) {
-  return {.error = status == 429 || (status == 403 && limit_reached)
-                      ? CheckError::rate_limited : CheckError::http,
-          .http_status = status};
+  CheckResult result;
+  result.error = status == 429 || (status == 403 && limit_reached)
+                   ? CheckError::rate_limited : CheckError::http;
+  result.http_status = status;
+  return result;
 }
 
 CheckError TransportError(CURLcode error) {
@@ -227,8 +229,9 @@ std::optional<std::string_view> NextOpeningElement(
     const auto begin = text.find('<', cursor);
     if (begin == text.npos) break;
     const auto rest = text.substr(begin);
-    if (rest.starts_with("<!--") || rest.starts_with("<![CDATA[")) {
-      const std::string_view closer = rest.starts_with("<!--") ? "-->" : "]]>";
+    const bool comment = rest.substr(0, 4) == "<!--";
+    if (comment || rest.substr(0, 9) == "<![CDATA[") {
+      const std::string_view closer = comment ? "-->" : "]]>";
       const auto end = text.find(closer, begin + 4);
       if (end == text.npos) break;
       cursor = end + closer.size();
@@ -249,7 +252,7 @@ std::optional<std::string_view> NextOpeningElement(
     if (end == text.size()) break;
     cursor = end + 1;
     const auto element = text.substr(begin + 1, end - begin - 1);
-    if (element.starts_with(name) && element.size() > name.size() &&
+    if (element.substr(0, name.size()) == name && element.size() > name.size() &&
         std::string_view(" \t\r\n/").find(element[name.size()]) != text.npos) {
       return element.substr(name.size());
     }
@@ -286,8 +289,8 @@ std::optional<std::string_view> QuotedAttribute(
 }
 
 std::optional<std::string> ReleaseTagFromUrl(std::string_view url) {
-  if (url.starts_with(kGitHubOrigin)) url.remove_prefix(kGitHubOrigin.size());
-  if (!url.starts_with(kReleasePagePath)) return std::nullopt;
+  if (url.substr(0, kGitHubOrigin.size()) == kGitHubOrigin) url.remove_prefix(kGitHubOrigin.size());
+  if (url.substr(0, kReleasePagePath.size()) != kReleasePagePath) return std::nullopt;
   url.remove_prefix(kReleasePagePath.size());
   if (url.empty() || url.size() > 3 * 255) return std::nullopt;
   std::string tag;
@@ -355,7 +358,7 @@ std::optional<CheckResult> SelectPublicRelease(
 }
 
 bool MatchesAssetHref(std::string_view href, std::string_view expected) {
-  if (href.starts_with(kGitHubOrigin)) href.remove_prefix(kGitHubOrigin.size());
+  if (href.substr(0, kGitHubOrigin.size()) == kGitHubOrigin) href.remove_prefix(kGitHubOrigin.size());
   size_t position = 0;
   for (size_t i = 0; i < href.size(); ++i) {
     char ch = href[i];
@@ -396,7 +399,7 @@ CheckResult AddPublicReleaseAssets(
   // an HTML-provided URL as a download target or guess a missing asset.
   const std::array<std::string, 4> names{
       checksums, "SHA256SUMS", prefix + selected.tag + suffix,
-      selected.tag.starts_with('v') ? prefix + selected.tag.substr(1) + suffix : ""};
+      !selected.tag.empty() && selected.tag.front() == 'v' ? prefix + selected.tag.substr(1) + suffix : ""};
   std::array<std::string, 4> paths;
   std::array<bool, 4> found{};
   for (size_t i = 0; i < names.size(); ++i) {
@@ -499,8 +502,8 @@ std::optional<ParsedHttpsUrl> ParseHttpsUrl(std::string_view url) {
 
 std::string ResolveRedirect(std::string_view current_url,
                             std::string_view location) {
-  if (location.starts_with("https://")) return std::string(location);
-  if (location.starts_with("/")) {
+  if (location.substr(0, 8) == "https://") return std::string(location);
+  if (!location.empty() && location.front() == '/') {
     const auto parsed = ParseHttpsUrl(current_url);
     if (!parsed) return {};
     return "https://" + parsed->host + std::string(location);
@@ -605,15 +608,22 @@ int CurlProgressCallback(void* context, curl_off_t dltotal, curl_off_t dlnow,
   return 0;
 }
 
+DownloadResult DownloadStatus(DownloadError error, int http_status = 0) {
+  DownloadResult result;
+  result.error = error;
+  result.http_status = http_status;
+  return result;
+}
+
 DownloadResult DownloadTrustedHttps(
     std::string_view user_agent, std::string url, DownloadSink& sink,
     std::chrono::seconds timeout, const ConfigCenter::NetworkProxy& proxy) {
   for (int redirect = 0; redirect <= kMaxRedirects; ++redirect) {
     if (sink.cancel && sink.cancel->load(std::memory_order_acquire)) {
-      return {.error = DownloadError::cancelled};
+      return DownloadStatus(DownloadError::cancelled);
     }
     const auto parsed = ParseHttpsUrl(url);
-    if (!parsed) return {.error = DownloadError::invalid_url};
+    if (!parsed) return DownloadStatus(DownloadError::invalid_url);
     sink.written = 0;
     if (sink.memory) sink.memory->clear();
     if (sink.file) {
@@ -621,11 +631,11 @@ DownloadResult DownloadTrustedHttps(
     }
 
     static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
-    if (initialized != CURLE_OK) return {.error = DownloadError::network};
+    if (initialized != CURLE_OK) return DownloadStatus(DownloadError::network);
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(
         curl_easy_init(), curl_easy_cleanup);
-    if (!client) return {.error = DownloadError::network};
-    if (!ConfigureRoute(client.get(), url, proxy)) return {.error = DownloadError::network};
+    if (!client) return DownloadStatus(DownloadError::network);
+    if (!ConfigureRoute(client.get(), url, proxy)) return DownloadStatus(DownloadError::network);
     std::string location;
     curl_easy_setopt(client.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(client.get(), CURLOPT_USERAGENT, std::string(user_agent).c_str());
@@ -642,31 +652,29 @@ DownloadResult DownloadTrustedHttps(
     curl_easy_setopt(client.get(), CURLOPT_XFERINFOFUNCTION, CurlProgressCallback);
     curl_easy_setopt(client.get(), CURLOPT_XFERINFODATA, &sink);
     const auto err = curl_easy_perform(client.get());
-    if (sink.cancelled) return {.error = DownloadError::cancelled};
-    if (sink.io_error) return {.error = DownloadError::io};
-    if (sink.overflow) return {.error = DownloadError::http};
+    if (sink.cancelled) return DownloadStatus(DownloadError::cancelled);
+    if (sink.io_error) return DownloadStatus(DownloadError::io);
+    if (sink.overflow) return DownloadStatus(DownloadError::http);
     long status = 0;
     curl_easy_getinfo(client.get(), CURLINFO_RESPONSE_CODE, &status);
     if (err == CURLE_OK && (status == 301 || status == 302 || status == 303 ||
                             status == 307 || status == 308)) {
       const std::string next = ResolveRedirect(url, location);
       if (next.empty() || !IsTrustedDownloadUrl(next)) {
-        return {.error = DownloadError::invalid_url,
-                .http_status = static_cast<int>(status)};
+        return DownloadStatus(DownloadError::invalid_url, static_cast<int>(status));
       }
       url = next;
       continue;
     }
     if (err != CURLE_OK) {
-      return {.error = MapCheckError(TransportError(err)),
-              .http_status = static_cast<int>(status)};
+      return DownloadStatus(MapCheckError(TransportError(err)), static_cast<int>(status));
     }
     if (status != 200) {
-      return {.error = DownloadError::http, .http_status = static_cast<int>(status)};
+      return DownloadStatus(DownloadError::http, static_cast<int>(status));
     }
-    return {.error = DownloadError::none, .http_status = 200};
+    return DownloadStatus(DownloadError::none, 200);
   }
-  return {.error = DownloadError::http};
+  return DownloadStatus(DownloadError::http);
 }
 
 }  // namespace
@@ -710,7 +718,7 @@ DownloadResult DownloadVerifiedRelease(
     const std::filesystem::path& staging_dir, const std::atomic<bool>& cancel,
     const std::function<void(DownloadProgress)>& on_progress, const ConfigCenter::NetworkProxy& proxy) {
   if (!release.HasVerifiedAsset()) {
-    return {.error = DownloadError::invalid_url};
+    return DownloadStatus(DownloadError::invalid_url);
   }
   const std::string user_agent = "Farlink/" + std::string(current_version);
 
@@ -725,12 +733,12 @@ DownloadResult DownloadVerifiedRelease(
 
   const auto expected = ParseSha256Sums(sums_body, release.asset.name);
   if (!expected) {
-    return {.error = DownloadError::checksum_missing};
+    return DownloadStatus(DownloadError::checksum_missing);
   }
 
   std::error_code ec;
   std::filesystem::create_directories(staging_dir, ec);
-  if (ec) return {.error = DownloadError::io};
+  if (ec) return DownloadStatus(DownloadError::io);
 
   const auto part_path = staging_dir / (release.asset.name + ".part");
   const auto final_path = staging_dir / release.asset.name;
@@ -739,7 +747,7 @@ DownloadResult DownloadVerifiedRelease(
 
   {
     std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return {.error = DownloadError::io};
+    if (!out.is_open()) return DownloadStatus(DownloadError::io);
     DownloadSink asset_sink;
     asset_sink.file = &out;
     asset_sink.max_bytes = kMaxAssetBytes;
@@ -757,32 +765,26 @@ DownloadResult DownloadVerifiedRelease(
     }
     if (!stream_ok) {
       std::filesystem::remove(part_path, ec);
-      return {.error = DownloadError::io};
+      return DownloadStatus(DownloadError::io);
     }
   }
 
   const auto actual = ComputeFileSha256(part_path);
   if (!actual) {
     std::filesystem::remove(part_path, ec);
-    return {.error = DownloadError::io};
+    return DownloadStatus(DownloadError::io);
   }
   if (*actual != *expected) {
     std::filesystem::remove(part_path, ec);
-    return {.error = DownloadError::checksum_mismatch,
-            .expected_sha256 = *expected,
-            .actual_sha256 = *actual};
+    return {DownloadError::checksum_mismatch, 0, {}, *expected, *actual};
   }
 
   std::filesystem::rename(part_path, final_path, ec);
   if (ec) {
     std::filesystem::remove(part_path, ec);
-    return {.error = DownloadError::io};
+    return DownloadStatus(DownloadError::io);
   }
-  return {.error = DownloadError::none,
-          .http_status = 200,
-          .file_path = final_path,
-          .expected_sha256 = *expected,
-          .actual_sha256 = *actual};
+  return {DownloadError::none, 200, final_path, *expected, *actual};
 }
 
 }  // namespace crossdesk::updates

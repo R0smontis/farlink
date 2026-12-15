@@ -39,6 +39,7 @@
 #include "core_video_bridge.h"
 #include "features/input/keyboard_platform_support.h"
 #include "display_sources_snapshot.h"
+#include "features/file_transfer/shell_drag_controller.h"
 #include "features/settings/bitrate_cap_preset.h"
 #include "features/settings/video_quality_preset.h"
 #include "network/lan/wake_on_lan.h"
@@ -62,6 +63,7 @@
 #include "runtime/account_runtime.h"
 #include "runtime/cursor_state_provider.h"
 #include "runtime/gui_runtime.h"
+#include "runtime/relay_quality.h"
 
 namespace crossdesk {
 namespace {
@@ -379,6 +381,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
     if (!path_manager_->CreateDirectories(cache_dir)) return -1;
     cache_path_ = cache_dir.string();
+    local_preferences_.SetCacheDirectory(cache_dir);
     config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
 #ifdef _WIN32
     devices_.SetSuperScreenRecoveryPath(cache_dir / "super_screen_topology_backup.json");
@@ -526,12 +529,15 @@ class FarlinkCoreEngine : public GuiRuntime {
     HandleConnectionStatusChange();
     if (!app_lock_.locked()) {
       HandlePendingRejoins();
+      HandleP2pRetries();
       HandlePendingPresenceProbe();
     }
     HandlePresenceProbeTimeout();
     HandleDisplayResolutionChanges();
     HandlePrivacy();
     HandleCursorModes();
+    // An interactive host runs one admitted automation request per tick.
+    if (!unattended_host_) ProcessAutomationRequests();
     devices_.UpdateInteractions();
     BroadcastHostCursor();
     PollPortForward();
@@ -1081,6 +1087,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (watch_only) {
       StopSessionMicrophone(*session, true);
       SetClipboardFocus(session, false);
+      session->RevokeClipboardFileOffer();
     }
     session->watch_only_.store(watch_only, std::memory_order_relaxed);
     session->enable_mouse_control_ = !watch_only;
@@ -1111,8 +1118,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto preference = static_cast<CursorMode>(cursor_mode);
     {
       std::shared_lock lock(remote_sessions_mutex_);
-      if (!SendCursorModeLocked(*session, cursor,
-              SuperScreenActive(*session) ? CursorMode::host : preference)) return -1;
+      if (!SendCursorModeLocked(*session, cursor, preference)) return -1;
     }
     cursor.preference = preference;
     if (!session->device_preference_key_.empty())
@@ -1357,6 +1363,34 @@ class FarlinkCoreEngine : public GuiRuntime {
       BumpVersion();
       return reply(true);
     }
+    if (op == "set_media_paused") {
+      const auto paused = command.find("paused");
+      if (paused == command.end() || !paused->is_boolean()) return reply(false, "invalid_request");
+      if (!session || session->closing_) return reply(false, "session_not_connected");
+      // The next subscription stops or resumes video and audio. Files and the
+      // browser keep their own channels throughout.
+      session->media_paused_for_file_only_.store(paused->get<bool>());
+      session->preview_needs_sync_.store(true);
+      BumpVersion();
+      return reply(true);
+    }
+    if (op == "poll_automation_results") {
+      if (!session) return reply(false, "session_not_connected");
+      std::deque<std::string> results;
+      {
+        std::lock_guard lock(session->automation_results_mutex_);
+        results.swap(session->automation_results_);
+      }
+      // Each entry carries the request_id that list_installed_apps or
+      // launch_app returned, ok, and the host's result fields or its error.
+      std::string out = R"({"ok":true,"results":[)";
+      for (const auto& result : results) {
+        if (out.back() != '[') out += ',';
+        out += result;
+      }
+      out += "]}";
+      return out;
+    }
     if (op == "set_super_screen_keep_on_disconnect") {
       const auto keep = command.find("keep");
       if (!session || keep == command.end() || !keep->is_boolean()) {
@@ -1377,10 +1411,20 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (on && !InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
       if (op == "viewport_focus") {
         if (!on && foreground_input_target_.lock() == session) RetireInputTarget();
+        if (on) {
+          // A stream keeps this claim while a local application has focus
+          // for a paste. Only another stream takes it over.
+          const auto previous = clipboard_stream_focus_.lock();
+          if (previous && previous != session) previous->SetClipboardStreamFocused(false);
+          session->SetClipboardStreamFocused(true);
+          clipboard_stream_focus_ = session;
+        }
         if (clipboard_available_) SetClipboardFocus(session, on);
       } else {
         if (!clipboard_available_) return reply(false, "unsupported");
         session->clipboard_requested_ = on;
+        // Withdrawn consent also expires an offer the system already holds.
+        if (!on) session->RevokeClipboardFileOffer();
         SetClipboardAllowed(*session, on && clipboard_focus_.lock() == session);
         BumpVersion();
       }
@@ -1474,6 +1518,36 @@ class FarlinkCoreEngine : public GuiRuntime {
       return result.dump();
     }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "list_installed_apps" || op == "launch_app") {
+      Json arguments;
+      if (op == "launch_app") {
+        const auto application = command.find("application");
+        if (application == command.end() || !application->is_string() ||
+            application->get_ref<const std::string&>().empty())
+          return reply(false, "invalid_request");
+        arguments = {{"operation", "launch"}, {"application", *application}};
+      } else {
+        arguments = {{"operation", "list_installed_apps"}, {"include_icons", true}};
+        for (const char* key : {"offset", "limit"}) {
+          const auto value = command.find(key);
+          if (value == command.end()) continue;
+          if (!value->is_number_unsigned()) return reply(false, "invalid_request");
+          arguments[key] = *value;
+        }
+        if (const auto icons = command.find("include_icons"); icons != command.end()) {
+          if (!icons->is_boolean()) return reply(false, "invalid_request");
+          arguments["include_icons"] = *icons;
+        }
+      }
+      if (!++next_automation_request_) ++next_automation_request_;
+      const auto id = next_automation_request_;
+      // The host runs this through its desktop automation and answers with an
+      // automation_result that carries the same id.
+      const auto message = Json{{"type", "automation"}, {"version", 1}, {"id", id},
+          {"method", "desktop"}, {"arguments", std::move(arguments)}}.dump();
+      if (SendSessionControl(*session, message) != 0) return reply(false, "send_failed");
+      return Json{{"ok", true}, {"request_id", id}}.dump();
+    }
     if (op == "create_virtual_display" || op == "release_virtual_display") {
       const bool create = op == "create_virtual_display";
       RemoteAction action{};
@@ -1755,8 +1829,34 @@ class FarlinkCoreEngine : public GuiRuntime {
       case Code::kTimeout: return "timeout";
       case Code::kStatusUnknown: return "status_unknown";
       case Code::kTransferFailed: return "transfer_failed";
+      case Code::kTransferStarted: return "queued";
+      case Code::kTransferCompleted: return "completed";
+      case Code::kTransferDenied: return "denied";
     }
     return "transfer_failed";
+  }
+
+  static const char* ShellSourceName(shell_drag::SourceHit hit) {
+    switch (hit) {
+      case shell_drag::SourceHit::Files: return "files";
+      case shell_drag::SourceHit::Pending: return "pending";
+      case shell_drag::SourceHit::NoFiles: break;
+    }
+    return "none";
+  }
+
+  // The host's hit test of every armed press that has left its stream.
+  std::vector<std::pair<std::string, shell_drag::SourceHit>> ShellExportSources() {
+    std::vector<std::pair<std::string, shell_drag::SourceHit>> sources;
+    std::lock_guard registrations(shell_viewports_mutex_);
+    for (const auto& [_, state] : shell_viewports_) {
+      std::lock_guard lock(state->mutex);
+      if (!state->gesture) continue;
+      if (const auto session = state->session.lock())
+        sources.emplace_back(session->remote_id_,
+                             transfers_.ShellExportSource(session->remote_id_, state->gesture));
+    }
+    return sources;
   }
 #endif
 
@@ -1903,6 +2003,19 @@ class FarlinkCoreEngine : public GuiRuntime {
       state->CancelExport();
       return 0;
     }
+    if (op == "export_source") {
+      // Lets the UI tell a file drag from an ordinary remote drag: 0 when the
+      // armed press hit files on the host, 1 while the host is still
+      // resolving it, 2 when there is nothing to export.
+      const auto session = state->gesture ? state->session.lock() : nullptr;
+      if (!session) return 2;
+      switch (transfers_.ShellExportSource(session->remote_id_, state->gesture)) {
+        case shell_drag::SourceHit::Files: return 0;
+        case shell_drag::SourceHit::Pending: return 1;
+        case shell_drag::SourceHit::NoFiles: break;
+      }
+      return 2;
+    }
     if (op != "arm" || !request.value("x", Json{}).is_number() ||
         !request.value("y", Json{}).is_number() ||
         !request.value("secondary", Json{}).is_boolean()) return -2;
@@ -2045,6 +2158,23 @@ class FarlinkCoreEngine : public GuiRuntime {
       const bool local = command["local"].get<bool>();
       if (!local && !transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
       const auto id = transfers_.browser().List(remote_id, command["path"].get<std::string>(), local);
+      return Json{{"ok", true}, {"id", id}}.dump();
+    }
+    if (op == "thumbnails") {
+      const auto paths = command.find("paths"), size = command.find("size");
+      if (!command.contains("local") || !command["local"].is_boolean() ||
+          paths == command.end() || !paths->is_array() ||
+          (size != command.end() && !size->is_number_integer()) ||
+          !std::all_of(paths->begin(), paths->end(), [](const auto& path) { return path.is_string(); }))
+        return failure("invalid_request");
+      const bool local = command["local"].get<bool>();
+      if (!local && !transfers_.BrowserSupported(remote_id)) return failure("browser_unsupported");
+      // The browser validates the batch and its edge length, and reports all
+      // thumbnails as one event.
+      const int edge = size == command.end() ? 96
+          : static_cast<int>(std::clamp<int64_t>(size->get<int64_t>(), 0, 4096));
+      const auto id = transfers_.RequestThumbnails(remote_id,
+          paths->get<std::vector<std::string>>(), edge, local);
       return Json{{"ok", true}, {"id", id}}.dump();
     }
     if (op == "mkdir") {
@@ -2776,6 +2906,10 @@ class FarlinkCoreEngine : public GuiRuntime {
 
     // Active / connecting / failed sessions
     nlohmann::json sessions_arr = nlohmann::json::array();
+#if defined(_WIN32) || defined(__APPLE__)
+    // Resolved before the session lock: a viewport locks sessions itself.
+    const auto export_sources = ShellExportSources();
+#endif
     {
       std::shared_lock lock(remote_sessions_mutex_);
       for (const auto& [id, s] : remote_sessions_) {
@@ -2836,7 +2970,10 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["watch_only"] = s->watch_only_.load();
         sj["view_only_locked"] = s->view_only_locked_.load();
         sj["mouse_control"] = s->enable_mouse_control_;
-        if (clipboard_available_) sj["clipboard_requested"] = s->clipboard_requested_.load();
+        if (clipboard_available_) {
+          sj["clipboard_requested"] = s->clipboard_requested_.load();
+          sj["clipboard_file_transfer"] = ClipboardFileTransferJson(id);
+        }
         const bool relative = s->supports_relative_mouse_.load();
         sj["game_mouse_available"] = relative;
         sj["supports_relative_mouse"] = relative;
@@ -2844,6 +2981,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["game_mouse_active"] = ManualGameMouse(*s);
         if (!s->closing_ && s->connection_status_ == MiniRtcConnectionConnected) {
           sj["cursor"] = SessionCursorFor(*s).ToJson();
+        }
+        {
+          // The saved choice is what the host is asked for on every output.
+          const auto cursor = session_cursors_.find(id);
+          sj["cursor_mode"] = cursor != session_cursors_.end() && cursor->second.preference
+              ? static_cast<int>(*cursor->second.preference)
+              : config_center_->GetDeviceCursorMode(s->device_preference_key_);
         }
         sj["audio_muted"] = !s->audio_capture_button_pressed_;
         sj["volume_percent"] = s->device_preference_key_.empty() ? 100 :
@@ -2867,16 +3011,37 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (s->host_mute_supported_ && output_mute != HostMuteState::unknown)
           sj["host_output_muted"] = output_mute == HostMuteState::muted;
         sj["shell_file_drag_supported"] = transfers_.ShellDragSupported(id);
+        const char* export_source = "none";
+#if defined(_WIN32) || defined(__APPLE__)
+        for (const auto& [remote, hit] : export_sources) {
+          if (remote != id || hit == shell_drag::SourceHit::NoFiles) continue;
+          export_source = ShellSourceName(hit);
+          if (hit == shell_drag::SourceHit::Files) break;
+        }
+#endif
+        sj["shell_export_source"] = export_source;
         AppendSessionMedia(sj, *s);
-        sj["quality_preset"] = s->video_quality_preset_.load();
+        sj["media_paused"] = s->media_paused_for_file_only_.load();
+        const int quality_preset = s->video_quality_preset_.load();
+        sj["quality_preset"] = quality_preset;
         sj["bitrate_cap_bps"] = s->video_bitrate_cap_bps_.load();
         sj["custom_bitrate_enabled"] = s->custom_bitrate_enabled_.load();
         sj["custom_bitrate_mbps"] = s->custom_bitrate_mbps_.load();
         sj["selected_display"] = s->selected_display_;
+        int target_fps;
         {
           std::lock_guard vlock(s->video_settings_mutex_);
-          sj["target_fps"] = s->requested_video_frame_rate_;
+          target_fps = s->requested_video_frame_rate_;
         }
+        sj["target_fps"] = target_fps;
+        // Smart mode on a relay demands less than the saved choice above.
+        const bool relay_throttled = RelayQuality::Throttled(*s);
+        sj["relay_quality_throttled"] = relay_throttled;
+        sj["effective_quality_preset"] = relay_throttled
+            ? static_cast<int>(RelayQuality::kPreset)
+            : static_cast<int>(ClampVideoQualityPreset(quality_preset));
+        sj["effective_target_fps"] =
+            relay_throttled ? std::min(target_fps, RelayQuality::kFrameRate) : target_fps;
         MiniRtcConnectionStatus connection_status;
         core_snapshot::PrivacyReportSnapshot privacy_report;
         {
@@ -2895,6 +3060,12 @@ class FarlinkCoreEngine : public GuiRuntime {
               s->privacy_desktop_available_ && s->privacy_status_.supported;
         }
         const bool rejected = s->credential_rejected_.load() || s->password_prompt_reset_pending_.load();
+        if (P2pRetrying(id)) {
+          // Strict P2P stays one logical connection attempt across retries.
+          sj["status"] = "connecting";
+          sj["connection_phase"] = "p2p_retrying";
+          sj["connection_detail"] = "正在持续尝试 P2P 直连打洞...";
+        }
         if (!sj.contains("status")) {
           sj["status"] = ConnectionStatusName(connection_status);
           const bool relay = traversal == MiniRtcTraversalRelay ||
@@ -2955,6 +3126,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     ClearGameMouse();
     session_cursors_.clear();
     cloud_watch_requests_.clear();
+    p2p_retries_.clear();
     for (auto& [_, request] : pending_reconnects_)
       OPENSSL_cleanse(request.password.data(), request.password.size());
     pending_reconnects_.clear();
@@ -3097,10 +3269,13 @@ class FarlinkCoreEngine : public GuiRuntime {
       OPENSSL_cleanse(password.data(), password.size());
       if (!lan_error_.empty() || !lan_connecting_ || lan_connecting_->closing)
         return fail("lan_reconnect_failed");
-      if (auto next = FindRemoteSession(lan_connecting_->key); next && watching) {
-        next->watch_only_ = true;
-        next->control_mouse_ = false;
-        next->enable_mouse_control_ = false;
+      if (auto next = FindRemoteSession(lan_connecting_->key)) {
+        next->media_paused_for_file_only_ = session->media_paused_for_file_only_.load();
+        if (watching) {
+          next->watch_only_ = true;
+          next->control_mouse_ = false;
+          next->enable_mouse_control_ = false;
+        }
       }
       dismissed_sessions_.insert(id);
       BumpVersion();
@@ -3109,7 +3284,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (color && session->turn_once_) relay = session->params_.turn_mode;
     pending_reconnects_[id] = {session->remote_password_, session->remember_password_,
         false, true, {color.value_or(session->true_color_444_), relay,
-                      session->watch_only_.load(), session->view_only_locked_.load()}};
+                      session->watch_only_.load(), session->view_only_locked_.load(),
+                      session->media_paused_for_file_only_.load()}};
     if (controlled_remote_id_ == id) RetireInputTarget();
     session->media_reconnect_queued_ = true;
     StopSessionMicrophone(*session, true);
@@ -3187,6 +3363,37 @@ class FarlinkCoreEngine : public GuiRuntime {
     media["microphone_active"] = connected && session.microphone_active_;
     media["microphone_error"] = session.microphone_error_.load();
     out["media"] = std::move(media);
+  }
+
+  // The receive that belongs to this connection, for its own session row.
+  nlohmann::json ClipboardFileTransferJson(const std::string& remote_id) {
+    using Status = file_transfer::ReceiveStatus;
+    using OfferError = Clipboard::FileOfferError;
+    nlohmann::json out{{"state", "idle"}, {"file_count", 0}, {"completed_bytes", 0},
+                       {"total_bytes", 0}, {"error", ""}};
+    const auto progress = clipboard_.FileReceiveSnapshot(remote_id);
+    if (!progress) return out;
+    const auto& transfer = progress->transfer;
+    const char* state = "receiving";
+    // Offered files wait in the system clipboard for a native paste.
+    if (transfer.offered) state = "offered";
+    else if (transfer.status == Status::Completed) state = "completed";
+    else if (transfer.status == Status::Cancelled) state = "cancelled";
+    else if (transfer.status == Status::Failed) {
+      state = "failed";
+      switch (progress->offer_error) {
+        case OfferError::NoError: out["error"] = "transfer_failed"; break;
+        case OfferError::UnavailableRuntime: out["error"] = "unavailable_runtime"; break;
+        case OfferError::MountFailed: out["error"] = "mount_failed"; break;
+        case OfferError::PublishFailed: out["error"] = "publish_failed"; break;
+      }
+    }
+    out["id"] = progress->id;
+    out["state"] = state;
+    out["file_count"] = transfer.files;
+    out["completed_bytes"] = transfer.received;
+    out["total_bytes"] = transfer.total;
+    return out;
   }
 
   bool AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
@@ -3633,18 +3840,22 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   static void ApplyWatchRequest(RemoteSession& session, bool watch_only) {
     if (!watch_only) return;
+    session.RevokeClipboardFileOffer();
     session.watch_only_.store(true);
     session.view_only_locked_.store(true);
     session.control_mouse_ = false;
     session.enable_mouse_control_ = false;
   }
 
-  int SendSessionAction(const RemoteSession& session, const RemoteAction& action) {
-    const auto message = action.to_json();
+  int SendSessionControl(const RemoteSession& session, const std::string& message) {
     std::shared_lock lock(remote_sessions_mutex_);
     if (!session.peer_ || session.closing_) return -1;
     return MiniRtcSendReliableDataFrame(session.peer_, message.data(), message.size(),
                                         session.control_data_label_.c_str());
+  }
+
+  int SendSessionAction(const RemoteSession& session, const RemoteAction& action) {
+    return SendSessionControl(session, action.to_json());
   }
 
   // UI-thread host state. A new admission must receive a complete first
@@ -3748,7 +3959,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
     // The caller holds remote_cursor_state_mutex_ and samples the clock after
     // acquiring it, so a transport update cannot be newer than the UI tick.
-    bool UpdateLocked(RemoteSession& session, bool super_screen, uint64_t now) {
+    bool UpdateLocked(RemoteSession& session, uint64_t now) {
       const bool previous_relative = relative;
       relative = session.supports_relative_mouse_.load();
       const int ack = session.cursor_mode_ack_.load(std::memory_order_acquire);
@@ -3756,7 +3967,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           ack == EncodeCursorModeAck(*sent_mode, true);
       auto& presentation = session.cursor_presentation_;
       const auto& received = session.remote_cursor_state_;
-      CursorState next = InitialCursor(super_screen || acknowledged_embedded);
+      CursorState next = InitialCursor(acknowledged_embedded);
       if (session.remote_cursor_state_received_ && presentation.HasFreshSample(now)) {
         if (received.render_mode == CursorRenderMode::unknown) {
           // Preserve the last valid appearance across short sampling failures.
@@ -3764,7 +3975,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         } else {
           next = received;
           if (next.render_mode == CursorRenderMode::legacy) {
-            if (acknowledged_embedded || super_screen) next = InitialCursor(true);
+            if (acknowledged_embedded) next = InitialCursor(true);
             else next.render_mode = next.visible ? CursorRenderMode::separate
                                                 : CursorRenderMode::unknown;
           }
@@ -3837,12 +4048,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     return cursor;
   }
 
-  static bool SuperScreenActive(RemoteSession& session) {
-    if (!session.supports_super_screen_) return false;
-    std::lock_guard lock(session.super_screen_mutex_);
-    return session.super_screen_state_.enabled && session.super_screen_state_.accepted;
-  }
-
   static bool SendCursorModeLocked(RemoteSession& session, SessionCursor& cursor,
                                    CursorMode mode) {
     if (!session.peer_ || session.closing_) return false;
@@ -3885,18 +4090,16 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
         continue;
       auto& cursor = SessionCursorFor(*session);
-      const bool super_screen = SuperScreenActive(*session);
       if (session->supports_cursor_modes_ && !session->watch_only_ && !session->view_only_locked_) {
         if (!cursor.preference) cursor.preference = static_cast<CursorMode>(
             config_center_->GetDeviceCursorMode(session->device_preference_key_));
-        // A virtual output with a separate hardware plane must be composed
-        // by the capturer. Restore the saved preference after Super Screen.
-        SendCursorModeLocked(*session, cursor,
-                             super_screen ? CursorMode::host : *cursor.preference);
+        // The user's choice applies to every output, virtual ones included.
+        // The host reports whether it had to embed the cursor after all.
+        SendCursorModeLocked(*session, cursor, *cursor.preference);
       }
       std::lock_guard cursor_lock(session->remote_cursor_state_mutex_);
       const bool was_hidden = CursorHiddenByHost(cursor.state);
-      if (cursor.UpdateLocked(*session, super_screen, SDL_GetTicks())) {
+      if (cursor.UpdateLocked(*session, SDL_GetTicks())) {
         if (was_hidden && !CursorHiddenByHost(cursor.state) && !ManualGameMouse(*session) &&
             relative_input_binding_ == cursor.binding) relative_input_binding_ = 0;
         BumpVersion();
@@ -3913,19 +4116,32 @@ class FarlinkCoreEngine : public GuiRuntime {
       const bool dirty = s->preview_needs_sync_.exchange(false);
       const bool acknowledged = s->preview_ack_.load() == s->preview_request_ && s->preview_accepted_;
       if (!dirty && (acknowledged || now - s->preview_request_at_ < std::chrono::seconds(5))) continue;
-      const auto preset = ClampVideoQualityPreset(s->video_quality_preset_.load());
+      // Smart mode on a relay demands an economical stream. The saved preset,
+      // frame rate and cap are only read, so a direct path restores them.
+      const bool relay_throttled = RelayQuality::Throttled(*s);
+      const auto preset = relay_throttled ? RelayQuality::kPreset
+          : ClampVideoQualityPreset(s->video_quality_preset_.load());
       const bool adaptive = s->adaptive_resolution_.load();
       int fps;
       {
         std::lock_guard settings_lock(s->video_settings_mutex_);
         fps = NegotiatedVideoFrameRate(s->requested_video_frame_rate_, s->high_fps_supported_);
       }
+      if (relay_throttled) fps = std::min(fps, RelayQuality::kFrameRate);
       auto demand = PreviewSubscription::Interactive(VideoQualityPresetWireQuality(preset), fps,
           EffectiveDegradationPreference(fps, std::optional<bool>(adaptive)),
           s->audio_capture_button_pressed_);
       demand.adaptive_resolution = adaptive;
-      if (s->preview_bandwidth_supported_)
-        demand.max_bitrate_bps = BitrateCapPreset::WireCapBpsForPeer(s->video_bitrate_cap_bps_.load(), s->high_bitrate_supported_);
+      if (s->preview_bandwidth_supported_) {
+        const int cap = s->video_bitrate_cap_bps_.load();
+        demand.max_bitrate_bps = BitrateCapPreset::WireCapBpsForPeer(
+            relay_throttled ? RelayQuality::BitrateCapBps(cap) : cap, s->high_bitrate_supported_);
+      }
+      if (s->media_paused_for_file_only_) {
+        // A standalone file transfer receives no video or audio at all.
+        demand.fps = 0;
+        demand.audio = false;
+      }
       if (s->preview_resolution_supported_) {
         int width = 0, height = 0;
         {
@@ -4048,6 +4264,9 @@ class FarlinkCoreEngine : public GuiRuntime {
 #endif
   bool clipboard_available_ = false;
   std::weak_ptr<RemoteSession> clipboard_focus_;
+  // The stream that last had focus, including while a local window has it.
+  std::weak_ptr<RemoteSession> clipboard_stream_focus_;
+  uint32_t next_automation_request_ = 0;
   std::weak_ptr<RemoteSession> last_clipboard_viewer_;
   uint64_t last_clipboard_blur_count_ = 0;
   uint64_t clipboard_baseline_ = 0;
@@ -4104,7 +4323,7 @@ uint32_t farlink_core_abi_version(void) { return FARLINK_CORE_ABI_VERSION; }
 FarlinkCore* farlink_core_create(const char* app_version) {
   auto* handle = new FarlinkCore();
   handle->engine = std::make_unique<crossdesk::FarlinkCoreEngine>(
-      app_version && app_version[0] ? app_version : "1.8.0-beta.8");
+      app_version && app_version[0] ? app_version : "1.8.1");
   {
     std::lock_guard lock(shell_core_mutex);
     shell_cores.insert(handle);

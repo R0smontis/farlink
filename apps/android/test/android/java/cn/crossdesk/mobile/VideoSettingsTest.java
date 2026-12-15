@@ -1,5 +1,7 @@
 package cn.crossdesk.mobile;
 
+import android.content.Context;
+import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
@@ -28,6 +30,48 @@ public class VideoSettingsTest {
         assertTrue(id>=0);
         assertTrue(state.pending);
         assertEquals(30,state.applied.frameRate);
+    }
+
+    @Test public void reconnectKeepsExactPresetAndDesiredFpsAcrossPeerLimits() {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String name = "test_video_settings_reconnect";
+        var settings = context.getSharedPreferences(name, Context.MODE_PRIVATE);
+        settings.edit().clear().commit();
+        try {
+            RemoteVideoSettings state = new RemoteVideoSettings(settings);
+            assertEquals(2, state.reportedPreset());
+            assertEquals(60, state.requestedFps);
+            state.setSupported(true, true);
+            long original = state.beginSelection(0, 144);
+            state.receive(state.selection, original, true);
+            assertEquals(0, new RemoteVideoSettings(settings).reportedPreset());
+
+            // HD has the same wire quality as Original, and changes only the preset.
+            long hd = state.beginSelection(2, null);
+            state.receive(state.selection, hd, true);
+            assertEquals(2, state.reportedPreset());
+            assertEquals(2, settings.getInt("video_quality_preset", -1));
+            assertEquals(144, settings.getInt("video_target_fps", -1));
+
+            RemoteVideoSettings capped = new RemoteVideoSettings(settings);
+            capped.setSupported(true, false);
+            RemoteVideoSettings.Values target = capped.requestedTarget();
+            same(new RemoteVideoSettings.Values(2, 60, 1), target);
+            capped.receive(target, capped.begin(target), true);
+            assertEquals(2, capped.reportedPreset());
+            assertEquals(144, capped.requestedFps);
+            long change = capped.beginSelection(4, null);
+            capped.receive(capped.selection, change, true);
+            long rejected = capped.beginSelection(null, 30);
+            capped.receive(capped.selection, rejected, false);
+
+            RemoteVideoSettings reconnected = new RemoteVideoSettings(settings);
+            reconnected.setSupported(true, true);
+            same(new RemoteVideoSettings.Values(0, 144, 1), reconnected.requestedTarget());
+            assertEquals(4, reconnected.reportedPreset());
+        } finally {
+            context.deleteSharedPreferences(name);
+        }
     }
 
     @Test public void highFrameRateTiersRequirePeerCapability(){

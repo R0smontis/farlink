@@ -168,74 +168,75 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       ),
     ];
 
-    final headerSurface = Container(
-      height: 52,
-      padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
+    // Keep background decoration below the drag backdrop and keep the foreground
+    // row transparent to hits outside interactive controls so the entire top
+    // header drags cleanly on Windows without adding double-tap delay to buttons.
+    final headerBackground = DecoratedBox(
       decoration: BoxDecoration(
         color: tokens.workspaceBg,
         border: isWindowsDesktop
             ? Border(bottom: BorderSide(color: tokens.separator))
             : null,
       ),
+    );
+    final headerForeground = Padding(
+      padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
       child: Row(
         children: [
-            if (widget.onOpenMobileDrawer != null) ...[
-              ShadButton.ghost(
-                size: ShadButtonSize.sm,
-                width: 32,
-                height: 32,
-                padding: EdgeInsets.zero,
-                onPressed: widget.onOpenMobileDrawer,
-                child: Icon(
-                  LucideIcons.menu,
-                  size: 16,
-                  color: tokens.textPrimary,
-                ),
-              ),
-              const SizedBox(width: 8),
-            ],
-            Expanded(
-              child: _buildLeftContext(
-                state.section,
-                device,
-                isFavorite,
-                tokens,
-                ctrl,
+          if (widget.onOpenMobileDrawer != null) ...[
+            ShadButton.ghost(
+              size: ShadButtonSize.sm,
+              width: 32,
+              height: 32,
+              padding: EdgeInsets.zero,
+              onPressed: widget.onOpenMobileDrawer,
+              child: Icon(
+                LucideIcons.menu,
+                size: 16,
+                color: tokens.textPrimary,
               ),
             ),
-            if (isWindowsDesktop) ...[
-              Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
-              const SizedBox(width: 8),
-              _HomeWindowsCaptionControls(brightness: brightness),
-            ] else
-              Container(
-                height: 34,
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                decoration: BoxDecoration(
-                  color: tokens.pillBg,
-                  borderRadius: BorderRadius.circular(17),
-                  border: Border.all(color: tokens.border),
-                  boxShadow: isDark
-                      ? null
-                      : const [
-                          BoxShadow(
-                            color: Color(0x0A000000),
-                            blurRadius: 8,
-                            offset: Offset(0, 2),
-                          ),
-                        ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: actionButtons,
-                ),
-              ),
+            const SizedBox(width: 8),
           ],
-        ),
-      );
-    // Keep window drag/double-tap as a background sibling behind interactive
-    // controls so child buttons never wait for kDoubleTapTimeout (300ms) in
-    // Flutter's gesture arena before opening popovers or dialogs.
+          Expanded(
+            child: _buildLeftContext(
+              state.section,
+              device,
+              isFavorite,
+              tokens,
+              ctrl,
+            ),
+          ),
+          if (isWindowsDesktop) ...[
+            Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
+            const SizedBox(width: 8),
+            _HomeWindowsCaptionControls(brightness: brightness),
+          ] else
+            Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 5),
+              decoration: BoxDecoration(
+                color: tokens.pillBg,
+                borderRadius: BorderRadius.circular(17),
+                border: Border.all(color: tokens.border),
+                boxShadow: isDark
+                    ? null
+                    : const [
+                        BoxShadow(
+                          color: Color(0x0A000000),
+                          blurRadius: 8,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: actionButtons,
+              ),
+            ),
+        ],
+      ),
+    );
     final dragBackdrop = Platform.isMacOS
         ? GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -249,8 +250,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       child: Stack(
         fit: StackFit.expand,
         children: [
+          headerBackground,
           dragBackdrop,
-          headerSurface,
+          headerForeground,
         ],
       ),
     );
@@ -270,47 +272,51 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           (device.lan && !device.presenceKnown);
       return Row(
         children: [
-          Container(
-            height: 22,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            decoration: BoxDecoration(
-              color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
-              borderRadius: BorderRadius.circular(11),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 6.5,
-                  height: 6.5,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: isOnline ? tokens.onlineGreen : tokens.tileGray,
+          IgnorePointer(
+            child: Container(
+              height: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 6.5,
+                    height: 6.5,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isOnline ? tokens.onlineGreen : tokens.tileGray,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 5),
-                Text(
-                  isOnline ? '在线' : '离线',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: isOnline
-                        ? const Color(0xFFFFFFFF)
-                        : tokens.textSecondary,
+                  const SizedBox(width: 5),
+                  Text(
+                    isOnline ? '在线' : '离线',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: isOnline
+                          ? const Color(0xFFFFFFFF)
+                          : tokens.textSecondary,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
           const SizedBox(width: 10),
           Flexible(
-            child: Text(
-              device.displayName.isNotEmpty ? device.displayName : device.id,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: tokens.textPrimary,
+            child: IgnorePointer(
+              child: Text(
+                device.displayName.isNotEmpty ? device.displayName : device.id,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: tokens.textPrimary,
+                ),
               ),
             ),
           ),
@@ -365,12 +371,14 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       HomeSection.deviceDetail => '我的设备',
       HomeSection.settings => '设置',
     };
-    return Text(
-      title,
-      style: TextStyle(
-        fontSize: 16,
-        fontWeight: FontWeight.w600,
-        color: tokens.textPrimary,
+    return IgnorePointer(
+      child: Text(
+        title,
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+          color: tokens.textPrimary,
+        ),
       ),
     );
   }
