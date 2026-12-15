@@ -313,7 +313,16 @@ abstract interface class FarlinkFileTransferClient {
   void cancel(int id);
 }
 
-class _FfiFileTransfers implements FarlinkFileTransferClient {
+/// Optional capability of a file transfer client that renders file previews.
+abstract interface class FarlinkFileThumbnailClient {
+  /// Requests previews for at most 16 paths. Returns the browser event id that
+  /// will carry `{ok, items: [{path, data_b64, mime}]}`, or null when the
+  /// request was not accepted.
+  int? thumbnails(List<String> paths, {required bool local, int size});
+}
+
+class _FfiFileTransfers
+    implements FarlinkFileTransferClient, FarlinkFileThumbnailClient {
   const _FfiFileTransfers(this.core, this.remoteId);
   final FarlinkCoreFfi core;
   final String remoteId;
@@ -363,6 +372,21 @@ class _FfiFileTransfers implements FarlinkFileTransferClient {
   void cancel(int id) {
     _command('cancel', {'id': id});
   }
+
+  @override
+  int? thumbnails(List<String> paths, {required bool local, int size = 96}) {
+    if (paths.isEmpty) return null;
+    try {
+      final res = _command('thumbnails', {
+        'paths': paths,
+        'local': local,
+        'size': size,
+      });
+      return (res['id'] as num?)?.toInt();
+    } on FarlinkFileTransferException {
+      return null;
+    }
+  }
 }
 
 extension FarlinkHostedFileSending on FarlinkFileTransferClient {
@@ -372,23 +396,6 @@ extension FarlinkHostedFileSending on FarlinkFileTransferClient {
       throw const FarlinkFileTransferException('core_unavailable');
     }
     client._command('host_drop_send', {'id': id, 'token': token, 'ticket': ticket});
-  }
-
-  /// Request bounded async thumbnails for local or remote filesystem paths.
-  /// Returns null when the underlying client or core does not support thumbnails.
-  int? thumbnails(List<String> paths, {required bool local, int size = 96}) {
-    final client = this;
-    if (client is! _FfiFileTransfers || paths.isEmpty) return null;
-    try {
-      final res = client._command('thumbnails', {
-        'paths': paths,
-        'local': local,
-        'size': size,
-      });
-      return (res['id'] as num?)?.toInt();
-    } on FarlinkFileTransferException {
-      return null;
-    }
   }
 }
 

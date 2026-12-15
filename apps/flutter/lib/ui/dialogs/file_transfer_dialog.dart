@@ -383,25 +383,41 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
   }
 
+  // The browser serves at most 16 paths per request. Batches are chained one
+  // at a time per pane, and each listing asks for a bounded number of files so
+  // a huge folder never keeps the host rendering previews indefinitely.
+  static const int _thumbnailBatch = 16;
+  static const int _thumbnailsPerListing = 192;
+  static const int _thumbnailCacheEntries = 512;
+
   void _requestThumbnails(_DirectoryPane pane) {
-    if (!_ready || pane.path == '@roots' || pane.entries.isEmpty) return;
+    // Typed as Object so the capability check promotes to the thumbnail API.
+    final Object client = widget.client;
+    if (client is! FarlinkFileThumbnailClient ||
+        !_ready ||
+        pane.path == '@roots' ||
+        pane.thumbRequestId != 0 ||
+        pane.thumbRequested.length >= _thumbnailsPerListing) {
+      return;
+    }
     final prefix = pane.isLocal ? 'L:' : 'R:';
     final pending = <String>[];
     for (final entry in pane.entries) {
       if (entry.directory || entry.link) continue;
-      final key = '$prefix${entry.path}';
-      if (_thumbnailCache.containsKey(key)) continue;
+      if (_thumbnailCache.containsKey('$prefix${entry.path}')) continue;
+      // Never ask twice within one listing, even when a reply omits a path.
+      if (!pane.thumbRequested.add(entry.path)) continue;
       pending.add(entry.path);
-      if (pending.length >= 16) break;
+      if (pending.length >= _thumbnailBatch ||
+          pane.thumbRequested.length >= _thumbnailsPerListing) {
+        break;
+      }
     }
     if (pending.isEmpty) return;
-    final reqId = widget.client.thumbnails(
-      pending,
-      local: pane.isLocal,
-      size: 96,
-    );
+    final reqId = client.thumbnails(pending, local: pane.isLocal, size: 96);
     if (reqId != null && reqId > 0) {
       _thumbnailRequestLocal[reqId] = pane.isLocal;
+      pane.thumbRequestId = reqId;
     }
   }
 
@@ -432,8 +448,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
   }
 
-  void _applyThumbnails(bool isLocal, Map<String, dynamic> result) {
-    if (result['ok'] != true) return;
+  bool _applyThumbnails(bool isLocal, Map<String, dynamic> result) {
+    if (result['ok'] != true) return false;
     final raw = result['items'] as List<dynamic>? ?? const [];
     final prefix = isLocal ? 'L:' : 'R:';
     for (final item in raw) {
@@ -449,11 +465,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           bytes = null;
         }
       }
-      if (_thumbnailCache.length >= 240) {
+      if (_thumbnailCache.length >= _thumbnailCacheEntries) {
         _thumbnailCache.remove(_thumbnailCache.keys.first);
       }
       _thumbnailCache['$prefix$path'] = bytes;
     }
+    return true;
   }
 
   void _load(
@@ -554,6 +571,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.homePath = resolvedPath;
       pane.detectQuickFolders(entries);
     }
+    pane.thumbRequested.clear();
+    pane.thumbRequestId = 0;
     _requestThumbnails(pane);
     if (pane.pendingRecordHistory) {
       if (pane.historyIndex < pane.history.length - 1) {
@@ -615,7 +634,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             _applyQuickAccess(_remote, event.result);
           } else if (_thumbnailRequestLocal.containsKey(event.id)) {
             final isLocalThumb = _thumbnailRequestLocal.remove(event.id) ?? true;
-            _applyThumbnails(isLocalThumb, event.result);
+            final thumbPane = isLocalThumb ? _local : _remote;
+            final applied = _applyThumbnails(isLocalThumb, event.result);
+            // Only the newest request of the current listing continues the
+            // chain; a failed batch ends it instead of retrying forever.
+            if (thumbPane.thumbRequestId == event.id) {
+              thumbPane.thumbRequestId = 0;
+              if (applied) _requestThumbnails(thumbPane);
+            }
           } else if (_mkdirRequestIds.remove(event.id)) {
             if (event.result['ok'] == true) {
               _notice = '已新建文件夹「${event.result['name'] ?? ''}」';
@@ -2462,6 +2488,8 @@ class _DirectoryPane {
   int requestId = 0;
   int rootsRequestId = 0;
   int quickAccessRequestId = 0;
+  int thumbRequestId = 0;
+  final Set<String> thumbRequested = <String>{};
   bool usedRememberedStartPath = false;
   bool loading = false;
   bool pendingRecordHistory = true;

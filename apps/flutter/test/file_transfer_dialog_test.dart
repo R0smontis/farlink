@@ -82,6 +82,36 @@ class _FileClient implements FarlinkFileTransferClient {
   }
 }
 
+class _ThumbnailClient extends _FileClient
+    implements FarlinkFileThumbnailClient {
+  final thumbnailRequests = <({int id, List<String> paths, bool local})>[];
+
+  @override
+  int? thumbnails(List<String> paths, {required bool local, int size = 96}) {
+    final id = nextId++;
+    thumbnailRequests.add((id: id, paths: List.of(paths), local: local));
+    return id;
+  }
+
+  void reply(int id, {bool ok = true}) {
+    final request = thumbnailRequests.firstWhere((r) => r.id == id);
+    events.add(
+      FarlinkFileBrowserEvent(
+        id: id,
+        result: ok
+            ? {
+                'ok': true,
+                'items': [
+                  for (final path in request.paths)
+                    {'path': path, 'data_b64': '', 'mime': ''},
+                ],
+              }
+            : {'ok': false, 'error': 'invalid_thumbnail'},
+      ),
+    );
+  }
+}
+
 Map<String, dynamic> _file(
   String name, {
   bool directory = false,
@@ -128,6 +158,62 @@ Future<void> _open(WidgetTester tester, _FileClient client) async {
 }
 
 void main() {
+  testWidgets('Thumbnails are requested in chained batches, once per file', (
+    tester,
+  ) async {
+    final client = _ThumbnailClient()..browserSupported = false;
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    final listing = client.listings.firstWhere(
+      (r) => r.local && !r.path.startsWith('@'),
+    );
+    client.directory(listing.id, '/pics', [
+      _file('folder', directory: true),
+      for (var i = 0; i < 40; i++) _file('p$i.png'),
+    ]);
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // One batch in flight at a time; directories are never requested.
+    expect(client.thumbnailRequests, hasLength(1));
+    expect(client.thumbnailRequests[0].paths, hasLength(16));
+    client.reply(client.thumbnailRequests[0].id);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(client.thumbnailRequests, hasLength(2));
+    client.reply(client.thumbnailRequests[1].id);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(client.thumbnailRequests, hasLength(3));
+    client.reply(client.thumbnailRequests[2].id);
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // 40 files → 16 + 16 + 8, each asked exactly once, then the chain ends.
+    expect(client.thumbnailRequests, hasLength(3));
+    final asked = [for (final r in client.thumbnailRequests) ...r.paths];
+    expect(asked, hasLength(40));
+    expect(asked.toSet(), hasLength(40));
+    expect(asked.any((p) => p.endsWith('folder')), isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('A failed thumbnail batch ends the chain instead of retrying', (
+    tester,
+  ) async {
+    final client = _ThumbnailClient()..browserSupported = false;
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    final listing = client.listings.firstWhere(
+      (r) => r.local && !r.path.startsWith('@'),
+    );
+    client.directory(listing.id, '/pics', [
+      for (var i = 0; i < 40; i++) _file('p$i.png'),
+    ]);
+    await tester.pump(const Duration(milliseconds: 250));
+    client.reply(client.thumbnailRequests.single.id, ok: false);
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(client.thumbnailRequests, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Interactive session file transfer auto-opens immediately without extra consent prompt', (
     tester,
   ) async {
