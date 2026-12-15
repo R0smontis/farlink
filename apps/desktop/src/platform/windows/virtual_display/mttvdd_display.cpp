@@ -324,7 +324,11 @@ bool MttVddDisplay::Start(Mode mode, std::string* error) {
     // in this session. Only the pipe GUID crosses IPC; the elevated helper
     // stages the pinned XML itself. Never retry a service rejection via UAC.
     const auto package = Package().u8string();
-    const std::string channel(token, token + 38);
+    std::string channel;
+    channel.reserve(38);
+    for (int i = 0; i < 38 && token[i] != L'\0'; ++i) {
+      channel.push_back(static_cast<char>(token[i]));
+    }
     if (!ProvisionMttVddViaService(std::string(package.begin(), package.end()),
             channel, mode.width, mode.height, mode.refresh_hz, error)) return false;
     expected_pid = ProvisionedMttVddHelperPid(channel);

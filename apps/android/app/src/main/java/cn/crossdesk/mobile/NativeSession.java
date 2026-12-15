@@ -442,7 +442,7 @@ final class NativeSession implements AutoCloseable {
                     ui(() -> listener.videoSize(width, height));
                 } else if (type == 7) {
                     RemoteNetworkStatistics.Report report = new RemoteNetworkStatistics.Report(event);
-                    long now = RemoteNetworkStatistics.now();
+                    double now = RemoteNetworkStatistics.now();
                     networkStatistics.receive(report, now);
                     if (!connected && report.mode == 1) {
                         ui(() -> listener.statistics(networkStatistics.snapshot(now)));
