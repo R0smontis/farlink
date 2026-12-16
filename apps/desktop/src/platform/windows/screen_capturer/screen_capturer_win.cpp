@@ -1235,7 +1235,9 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
   // or recycled DISPLAYn must never make an unrelated monitor selectable.
   if (!initial && session_virtual_slot_index_ >= 0 &&
       next.canonical.size() > static_cast<size_t>(session_virtual_slot_index_))
-    next.canonical.resize(static_cast<size_t>(session_virtual_slot_index_));
+    next.canonical.erase(
+        next.canonical.begin() + static_cast<ptrdiff_t>(session_virtual_slot_index_),
+        next.canonical.end());
   if (current.empty() || next.canonical.empty()) return next;
   if (!initial && !replacement_display_name_.empty()) {
     // Bind IDD (or the returning physical screen) to the same wire slot.
