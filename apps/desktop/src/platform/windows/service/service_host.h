@@ -9,14 +9,18 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <cstdint>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
 
 namespace crossdesk {
+
+struct ServiceKeyboard;
 
 inline constexpr wchar_t kCrossDeskServiceName[] = L"FarlinkService";
 inline constexpr wchar_t kCrossDeskServiceDisplayName[] = L"Farlink Service";
@@ -97,6 +101,10 @@ class CrossDeskServiceHost {
                                           bool has_wheel_units);
   std::string SendSecureDesktopTextInput(DWORD client_session_id,
                                          const std::string& text);
+  std::string WriteVirtualKeyboard(DWORD client_session_id, DWORD client_pid,
+                                   const std::string& state);
+  // A client that exits or crashes must not leave its keys down.
+  void ReleaseAbandonedVirtualKeys();
 
   static void WINAPI ServiceMain(DWORD argc, LPWSTR* argv);
   static BOOL WINAPI ConsoleControlHandler(DWORD control_type);
@@ -112,6 +120,9 @@ class CrossDeskServiceHost {
   HANDLE session_state_event_ = nullptr;
   std::thread client_process_monitor_thread_;
   HANDLE client_process_monitor_event_ = nullptr;
+  // The virtual keyboard remote keys are typed on, and its installation.
+  std::unique_ptr<ServiceKeyboard> keyboard_;
+  std::thread keyboard_install_thread_;
   // Owned exclusively by the monitor, then drained after it joins.
   HANDLE unattended_process_ = nullptr;
   HANDLE unattended_stop_event_ = nullptr;
@@ -202,6 +213,14 @@ bool ProvisionMttVddViaService(const std::string& driver_dir,
                                std::string* error = nullptr);
 // Match the connected helper to the last launch on this thread and channel.
 DWORD ProvisionedMttVddHelperPid(const std::string& channel);
+// A game that saturates the GPU leaves a process of the normal scheduling
+// class waiting for GPU time: desktop copies and the encoder queue behind the
+// game's frames, and the stream falls well below what the game renders. Only
+// a privileged process may leave the normal class, so the desktop application
+// asks the service to raise it. NVIDIA's driver stalls its encoder in the
+// realtime class once it schedules the GPU itself, which is why the adapter
+// that is captured selects the class.
+bool RaiseGpuSchedulingClass(const LUID& adapter, unsigned vendor_id);
 enum class ServiceRegistrationState {
   not_installed,
   current,
@@ -227,6 +246,11 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
                                                uint32_t scan_code = 0,
                                                bool extended = false,
                                                DWORD timeout_ms = 1000);
+// Hands the service the keys that are down on the virtual keyboard: the
+// modifier bits, a reserved byte and six key usages. Windows takes them for
+// the keys of a real keyboard. False without a service or a keyboard.
+bool SendVirtualKeyboardState(const std::array<uint8_t, 8>& state,
+                              DWORD timeout_ms = 250);
 std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
                                                  int flag,
                                                  DWORD timeout_ms = 1000);

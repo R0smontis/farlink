@@ -139,7 +139,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var systemKeySource: CFRunLoopSource?
   private var interceptedKeys: [Int: Int] = [:]
   private var pointerLocked = false
-  private var pointerSuspended = false
   private var cursorHiddenForLock = false
   private var pointerLockMonitor: Any?
   private var pointerEscapeMonitor: Any?
@@ -347,7 +346,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       if args["enabled"] as? Bool == true {
         result(lockPointer())
       } else {
-        unlockPointer(temporary: args["temporary"] as? Bool == true)
+        unlockPointer()
         result(true)
       }
 
@@ -606,7 +605,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
           let flutterView = sessionViewController?.view ?? mainViewController?.view ?? view,
           flutterView.window === win, win.makeFirstResponder(flutterView) else { return false }
     if pointerLocked { return true }
-    if pointerSuspended { unlockPointer() }
     guard centerPointer(in: flutterView),
           CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
     let events: NSEvent.EventTypeMask = [
@@ -659,40 +657,30 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func handlePointerModifiers(_ flags: NSEvent.ModifierFlags) {
-    if !sessionHasFocus || flags.contains([.control, .option]) {
-      unlockPointer()
-    } else if pointerSuspended && !flags.contains(.option) {
-      unlockPointer()
-      channel.invokeMethod("onPointerLockAltReleased", arguments: nil)
-    }
+    if !sessionHasFocus || flags.contains([.control, .option]) { unlockPointer() }
   }
 
-  private func unlockPointer(temporary: Bool = false) {
-    guard pointerLocked || pointerSuspended else { return }
-    let wasLocked = pointerLocked
+  private func unlockPointer() {
+    guard pointerLocked else { return }
     pointerLocked = false
-    pointerSuspended = temporary && sessionHasFocus
     if let monitor = pointerLockMonitor {
       NSEvent.removeMonitor(monitor)
       pointerLockMonitor = nil
     }
-    if !pointerSuspended, let monitor = pointerEscapeMonitor {
+    if let monitor = pointerEscapeMonitor {
       NSEvent.removeMonitor(monitor)
       pointerEscapeMonitor = nil
     }
     for observer in pointerLockObservers { NotificationCenter.default.removeObserver(observer) }
     pointerLockObservers.removeAll()
-    if wasLocked { CGAssociateMouseAndMouseCursorPosition(boolean_t(1)) }
+    CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
     if cursorHiddenForLock {
       NSCursor.arrow.set()
       NSCursor.unhide()
       cursorHiddenForLock = false
     }
-    updateCursorObserver()
     applyRemoteCursor()
-    if wasLocked { channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false]) }
-    // Option may have gone up before Dart's request reached the platform thread.
-    if pointerSuspended { handlePointerModifiers(NSEvent.modifierFlags) }
+    channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false])
   }
 
   private func suspendPointer() {
@@ -795,7 +783,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func updateCursorObserver() {
-    if !pointerSuspended && remoteCursor == nil {
+    if remoteCursor == nil {
       if let observer = remoteCursorObserver {
         CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
         remoteCursorObserver = nil
@@ -812,7 +800,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func applyRemoteCursor() {
-    guard !pointerLocked, let cursor = pointerSuspended ? NSCursor.arrow : remoteCursor,
+    guard !pointerLocked, let cursor = remoteCursor,
           NSCursor.current !== cursor,
           let win = activeSessionTargetWindow, win.isKeyWindow, NSApp.isActive,
           let content = win.contentView,

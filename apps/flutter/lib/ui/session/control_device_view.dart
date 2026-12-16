@@ -64,8 +64,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _hideFullscreenBall = false;
   late final FarlinkController _controller;
   final _remoteKeys = <PhysicalKeyboardKey, int>{};
-  final _pendingModifiers =
-      <PhysicalKeyboardKey, ({int code, bool usedLocally})>{};
+  // Modifiers still held on this keyboard that a local shortcut took off the
+  // wire. The next remote stroke presses them again.
+  final _suspendedModifiers = <PhysicalKeyboardKey, int>{};
   final _localKeys = <PhysicalKeyboardKey, KeyEventResult>{};
   bool _windowFocused = true;
   bool _appActive = true;
@@ -83,7 +84,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _pointerLocked = false;
   bool _pointerLockRequested = false;
   bool _autoLockEscaped = false;
-  bool _altTemporarilyReleased = false;
   bool _pointerLockBannerVisible = false;
   Timer? _pointerLockBannerTimer;
   DateTime? _lastPointerLockBannerAt;
@@ -139,29 +139,23 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!cursor.hiddenByHost && _autoLockEscaped) {
       _autoLockEscaped = false;
     }
-    if (!interactive || !_canFocusViewport) {
-      _altTemporarilyReleased = false;
-    }
 
-    final wantsLock =
+    // The lock follows the host cursor. A game that shows its cursor while a
+    // key such as Alt is held frees the pointer here for as long as it does.
+    final shouldLock =
         interactive &&
         _canFocusViewport &&
         session.supportsRelativeMouse &&
         (session.gameMouseActive ||
             (cursor.hiddenByHost && _pointerInsideSurface && !_autoLockEscaped));
-    final shouldLock = wantsLock && !_altTemporarilyReleased;
 
     if (shouldLock != _pointerLockRequested) {
       _pointerLockRequested = shouldLock;
-      final temporaryUnlock = !shouldLock && _altTemporarilyReleased;
       if (shouldLock && !_focusNode.hasPrimaryFocus) {
         _focusNode.requestFocus();
       }
       unawaited(
-        FarlinkNativeBridge.setPointerLock(
-          shouldLock,
-          temporary: temporaryUnlock,
-        ).then((ok) {
+        FarlinkNativeBridge.setPointerLock(shouldLock).then((ok) {
           if (!mounted) return;
           if (shouldLock && !ok) {
             _pointerLockRequested = false;
@@ -186,7 +180,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final cursorActive =
         interactive &&
         _canFocusViewport &&
-        !_altTemporarilyReleased &&
         (_pointerInsideSurface || _pointerLocked);
     final cursorVisible =
         cursorActive && !_pointerLocked && !cursor.embedded && cursor.visible;
@@ -250,11 +243,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!node.hasPrimaryFocus || !_canFocusViewport) {
       return KeyEventResult.ignored;
     }
-    final isAltPhysicalKey =
-        key == PhysicalKeyboardKey.altLeft ||
-        key == PhysicalKeyboardKey.altRight;
-    if ((_pointerLocked || _pointerLockRequested || _altTemporarilyReleased) &&
-        event is KeyDownEvent) {
+    if ((_pointerLocked || _pointerLockRequested) && event is KeyDownEvent) {
       final pressed = HardwareKeyboard.instance.physicalKeysPressed;
       final ctrlDown =
           pressed.contains(PhysicalKeyboardKey.controlLeft) ||
@@ -264,7 +253,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           pressed.contains(PhysicalKeyboardKey.altRight);
       if (ctrlDown && altDown) {
         _autoLockEscaped = true;
-        _altTemporarilyReleased = false;
         _pointerLockRequested = false;
         if (_pointerLocked) {
           setState(() => _pointerLocked = false);
@@ -272,35 +260,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _hidePointerLockBanner();
         unawaited(FarlinkNativeBridge.setPointerLock(false));
         _syncPointerLockAndCursor();
-        return KeyEventResult.handled;
-      }
-      // Hold Alt/Option alone in pointer-locked games: temporarily free cursor
-      // while still forwarding Alt to the remote game so in-game Alt-cursor
-      // overlays (inventory/map/free-mouse) work smoothly.
-      if (isAltPhysicalKey && !ctrlDown && !_altTemporarilyReleased) {
-        _altTemporarilyReleased = true;
-        _syncPointerLockAndCursor();
-      }
-    }
-    if (event is KeyUpEvent && isAltPhysicalKey && _altTemporarilyReleased) {
-      final pressed = HardwareKeyboard.instance.physicalKeysPressed;
-      final anyAltStillHeld =
-          pressed.contains(PhysicalKeyboardKey.altLeft) ||
-          pressed.contains(PhysicalKeyboardKey.altRight);
-      if (!anyAltStillHeld) {
-        _altTemporarilyReleased = false;
-        _syncPointerLockAndCursor();
+        return _keepChordLocal(key, KeyEventResult.handled);
       }
     }
     if (event is KeyUpEvent) {
-      if (_pendingModifiers[key] case final pending?) {
-        if (pending.usedLocally || event.synthesized) {
-          _pendingModifiers.remove(key);
-          return KeyEventResult.handled;
-        }
-        // Preserve modifier-only taps and chords, without replaying a
-        // modifier already used in a local shortcut.
-        _flushPendingModifiers(includeLocallyUsed: false);
+      if (_suspendedModifiers.remove(key) != null) {
+        return KeyEventResult.handled;
       }
       final code = _remoteKeys.remove(key);
       if (code == null) return KeyEventResult.ignored;
@@ -310,7 +275,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       return KeyEventResult.handled;
     }
     if (event is KeyRepeatEvent) {
-      return _remoteKeys.containsKey(key) || _pendingModifiers.containsKey(key)
+      return _remoteKeys.containsKey(key) || _suspendedModifiers.containsKey(key)
           ? KeyEventResult.handled
           : KeyEventResult.ignored;
     }
@@ -349,29 +314,34 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     final code = remoteKeyCode(key, swapCtrlCommand: session.ctrlCommandSwap == true);
     if (code == null) return KeyEventResult.ignored;
-    if (desktop && modifier) {
-      // Wait for a main key or pointer action before committing these edges.
-      _pendingModifiers[key] = (code: code, usedLocally: false);
-    } else {
-      _flushPendingModifiers();
-      _pressRemoteKey(key, code);
-    }
+    // Modifiers go to the host as they are pressed: games read a held Alt,
+    // Ctrl or Win key on its own.
+    if (!modifier) _resumeSuspendedModifiers();
+    _pressRemoteKey(key, code);
     return KeyEventResult.handled;
   }
 
+  // The chord belongs to this machine, so its modifiers leave the wire until
+  // the next remote stroke. The controller keeps a Windows host from reading
+  // that release as a Start menu or menu bar tap.
   KeyEventResult _keepChordLocal(PhysicalKeyboardKey key, KeyEventResult result) {
-    _pendingModifiers.updateAll((_, pending) => (code: pending.code, usedLocally: true));
+    final held = {
+      for (final entry in _remoteKeys.entries)
+        if (keyboardModifier(entry.key) != 0) entry.key: entry.value,
+    };
+    if (held.isNotEmpty) {
+      _remoteKeys.removeWhere((key, _) => held.containsKey(key));
+      _controller.releaseHeldKeys(held.values.toSet());
+      _suspendedModifiers.addAll(held);
+    }
     _localKeys[key] = result;
     return result;
   }
 
-  void _flushPendingModifiers({bool includeLocallyUsed = true}) {
-    if (_pendingModifiers.isEmpty) return;
-    _pendingModifiers.removeWhere((key, pending) {
-      if (!includeLocallyUsed && pending.usedLocally) return false;
-      _pressRemoteKey(key, pending.code);
-      return true;
-    });
+  void _resumeSuspendedModifiers() {
+    if (_suspendedModifiers.isEmpty) return;
+    _suspendedModifiers.forEach(_pressRemoteKey);
+    _suspendedModifiers.clear();
   }
 
   void _pressRemoteKey(PhysicalKeyboardKey key, int code) {
@@ -414,7 +384,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _togglePinnedToolbar() => setState(() => _pinToolbar = !_pinToolbar);
 
   void _releaseInput() {
-    _pendingModifiers.clear();
+    _suspendedModifiers.clear();
     _remoteKeys.clear();
     _controller.releaseSessionInput();
   }
@@ -436,9 +406,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (previous != null && _controller.mounted) {
       // Release natively intercepted keys while the session can still take
       // input; after the blur below sendKey has no active input session.
-      for (final vk in _interceptedRemoteKeys) {
-        _controller.sendKey(keyCode: vk, isDown: false);
-      }
+      _controller.releaseHeldKeys(_interceptedRemoteKeys);
       _interceptedRemoteKeys.clear();
       _controller.setSessionViewportFocused(previous, false);
     }
@@ -630,7 +598,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!ref.read(farlinkControllerProvider).mobileViewer) {
       FarlinkNativeBridge.setPointerLockHandlers(
         onRelativeMouseDelta: (dx, dy) {
-          if (!mounted || !_pointerLocked || _altTemporarilyReleased) return;
+          if (!mounted || !_pointerLocked) return;
           if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
             _focusNode.requestFocus();
           }
@@ -638,9 +606,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         },
         onPointerLockChanged: (locked) {
           if (!mounted) return;
-          if (!locked &&
-              !_altTemporarilyReleased &&
-              (_pointerLocked || _pointerLockRequested)) {
+          if (!locked && (_pointerLocked || _pointerLockRequested)) {
             _autoLockEscaped = true;
           }
           if (!locked) {
@@ -656,11 +622,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           }
           _syncPointerLockAndCursor();
         },
-        onPointerLockAltReleased: () {
-          if (!mounted || !_altTemporarilyReleased) return;
-          _altTemporarilyReleased = false;
-          _syncPointerLockAndCursor();
-        },
       );
       FarlinkNativeBridge.setSystemKeyCaptureHandler((
         vk,
@@ -669,6 +630,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ctrl,
         shift,
         win,
+        forced,
       ) {
         if (!mounted) return;
         if (down) {
@@ -676,6 +638,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           _interceptedRemoteKeys.add(vk);
         } else if (!_interceptedRemoteKeys.remove(vk)) {
           // Never forward an up whose down was not forwarded.
+          return;
+        } else if (forced) {
+          // The capture ended with the key still down. That is not a tap.
+          _controller.releaseHeldKeys({vk});
           return;
         }
         _controller.sendKey(keyCode: vk, isDown: down);
@@ -940,10 +906,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _systemKeyCaptureActive = false;
       unawaited(FarlinkNativeBridge.setSystemKeyCapture(false));
     }
-    if (_pointerLockRequested || _pointerLocked || _altTemporarilyReleased) {
+    if (_pointerLockRequested || _pointerLocked) {
       _pointerLockRequested = false;
       _pointerLocked = false;
-      _altTemporarilyReleased = false;
       unawaited(FarlinkNativeBridge.setPointerLock(false));
     }
     if (_nativeCursorActive) {
@@ -1183,7 +1148,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         // Watch ownership, not texture or error metadata. Invalidate the
         // surface immediately even if a reconnect reuses both IDs before paint.
         _pointerEpoch++;
-        if (_remoteKeys.isNotEmpty || _pendingModifiers.isNotEmpty) {
+        if (_remoteKeys.isNotEmpty || _suspendedModifiers.isNotEmpty) {
           _releaseInput();
         }
         // Invalidate the viewport lease on mode change or a replacement peer,
@@ -1328,7 +1293,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 shellForSessionWindow: state.sessionViewId != null,
                 remoteCursor: session.cursor,
                 pointerLocked: _pointerLocked,
-                altTemporarilyReleased: _altTemporarilyReleased,
                 onDesktopHoverChanged: (inside) {
                   if (_pointerInsideSurface == inside) return;
                   _pointerInsideSurface = inside;
@@ -1349,7 +1313,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     }
                   }
                   if (!isHover) {
-                    _flushPendingModifiers();
+                    _resumeSuspendedModifiers();
                   }
                   // While native pointer lock is active, relative deltas arrive
                   // via onRelativeMouseDelta; suppress absolute move warps so
@@ -1410,8 +1374,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       ),
                       child: Text(
                         defaultTargetPlatform == TargetPlatform.macOS
-                            ? '鼠标已吸附锁定 · 按 Control+Option 释放 · 按住 Option 临时解锁'
-                            : '鼠标已吸附锁定 · 按 Ctrl+Alt 释放 · 按住 Alt 临时解锁',
+                            ? '鼠标已吸附锁定 · 按 Control+Option 释放'
+                            : '鼠标已吸附锁定 · 按 Ctrl+Alt 释放',
                         style: const TextStyle(
                           fontSize: 11.5,
                           color: Color(0xFFE5E7EB),
@@ -1737,7 +1701,6 @@ class _VideoViewport extends StatelessWidget {
     this.shellForSessionWindow = false,
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
-    this.altTemporarilyReleased = false,
     this.onDesktopHoverChanged,
     required this.transformController,
     required this.onScaleChanged,
@@ -1777,7 +1740,6 @@ class _VideoViewport extends StatelessWidget {
   final bool shellForSessionWindow;
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
-  final bool altTemporarilyReleased;
   final ValueChanged<bool>? onDesktopHoverChanged;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
@@ -1926,7 +1888,6 @@ class _VideoViewport extends StatelessWidget {
                     shellForSessionWindow: shellForSessionWindow,
                     remoteCursor: remoteCursor,
                     pointerLocked: pointerLocked,
-                    altTemporarilyReleased: altTemporarilyReleased,
                     onHoverChanged: onDesktopHoverChanged,
                     mobileLayout: null,
                     send: onPointerEvent,
@@ -2678,7 +2639,6 @@ class _RemotePointerSurface extends StatefulWidget {
     this.shellForSessionWindow = false,
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
-    this.altTemporarilyReleased = false,
     this.onHoverChanged,
   });
   final int textureId;
@@ -2692,7 +2652,6 @@ class _RemotePointerSurface extends StatefulWidget {
   final bool shellForSessionWindow;
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
-  final bool altTemporarilyReleased;
   final ValueChanged<bool>? onHoverChanged;
 
   @override
@@ -2793,9 +2752,6 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   }
 
   MouseCursor _resolveMouseCursor() {
-    if (widget.altTemporarilyReleased) {
-      return SystemMouseCursors.basic;
-    }
     if (widget.pointerLocked ||
         widget.remoteCursor.embedded ||
         !widget.remoteCursor.visible) {

@@ -1528,7 +1528,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         arguments = {{"operation", "launch"}, {"application", *application}};
       } else {
         arguments = {{"operation", "list_installed_apps"}, {"include_icons", true}};
-        for (const char* key : {"offset", "limit"}) {
+        for (const char* key : {"offset", "limit", "icon_size"}) {
           const auto value = command.find(key);
           if (value == command.end()) continue;
           if (!value->is_number_unsigned()) return reply(false, "invalid_request");

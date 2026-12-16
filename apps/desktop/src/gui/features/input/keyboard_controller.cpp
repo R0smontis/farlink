@@ -21,6 +21,7 @@
 #include "interactive_desktop.h"
 #include "service_host.h"
 #include "platform/windows/input/windows_input_injector.h"
+#include "platform/windows/input/windows_keyboard_input.h"
 #include "platform/windows/input/windows_text_input.h"
 #endif
 
@@ -213,6 +214,21 @@ bool KeyboardController::InjectRemoteKey(int key_code, bool is_down,
   if (owner_.privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable()) {
     owner_.privacy_.SuspendForDesktop();
   }
+  // Windows marks every key that a program injects, and protected password
+  // fields and some games turn those away. The virtual keyboard's keys carry
+  // no mark, on the secure desktop either. The privacy guard blocks every
+  // unmarked key while it hides the screen, so its keys stay injected.
+  if (virtual_keys_.Apply(
+          key_code, scan_code, extended, is_down, !owner_.privacy_.Engaged(),
+          GetTickCount(),
+          [](int vk) {
+            return MapVirtualKeyExW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX,
+                                    ForegroundKeyboardLayout());
+          },
+          [](const virtual_keyboard::State& state) {
+            return SendVirtualKeyboardState(state);
+          }))
+    return true;
   {
     return DispatchDesktopInput(
         [&] { return PreferUserDesktopInput(owner_.windows_consent_ui_.load()); },

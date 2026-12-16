@@ -158,7 +158,7 @@ Future<void> _open(WidgetTester tester, _FileClient client) async {
 }
 
 void main() {
-  testWidgets('Thumbnails are requested in chained batches, once per file', (
+  testWidgets('Thumbnails follow the rows on screen in chained batches, folders included', (
     tester,
   ) async {
     final client = _ThumbnailClient()..browserSupported = false;
@@ -169,28 +169,74 @@ void main() {
     );
     client.directory(listing.id, '/pics', [
       _file('folder', directory: true),
-      for (var i = 0; i < 40; i++) _file('p$i.png'),
+      for (var i = 0; i < 400; i++) _file('p$i.png'),
     ]);
     await tester.pump(const Duration(milliseconds: 250));
 
-    // One batch in flight at a time; directories are never requested.
-    expect(client.thumbnailRequests, hasLength(1));
-    expect(client.thumbnailRequests[0].paths, hasLength(16));
-    client.reply(client.thumbnailRequests[0].id);
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(client.thumbnailRequests, hasLength(2));
-    client.reply(client.thumbnailRequests[1].id);
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(client.thumbnailRequests, hasLength(3));
-    client.reply(client.thumbnailRequests[2].id);
-    await tester.pump(const Duration(milliseconds: 250));
+    // One batch in flight at a time, until every row on screen was asked for.
+    Future<void> serve(int from) async {
+      for (var served = from; served < client.thumbnailRequests.length; served++) {
+        expect(client.thumbnailRequests, hasLength(served + 1));
+        expect(client.thumbnailRequests[served].paths.length, inInclusiveRange(1, 16));
+        client.reply(client.thumbnailRequests[served].id);
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+    }
 
-    // 40 files → 16 + 16 + 8, each asked exactly once, then the chain ends.
-    expect(client.thumbnailRequests, hasLength(3));
-    final asked = [for (final r in client.thumbnailRequests) ...r.paths];
-    expect(asked, hasLength(40));
-    expect(asked.toSet(), hasLength(40));
-    expect(asked.any((p) => p.endsWith('folder')), isFalse);
+    expect(client.thumbnailRequests, hasLength(1));
+    await serve(0);
+    List<String> asked() => [for (final r in client.thumbnailRequests) ...r.paths];
+    final first = asked();
+    expect(first.toSet(), hasLength(first.length));
+    expect(first.any((p) => p.endsWith('folder')), isTrue);
+    expect(first.any((p) => p.endsWith('p0.png')), isTrue);
+    // Rows far below the viewport cost nothing until they are scrolled to.
+    expect(first.length, lessThan(100));
+
+    final batches = client.thumbnailRequests.length;
+    await tester.drag(find.text('p0.png'), const Offset(0, -20000));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(client.thumbnailRequests, hasLength(batches + 1));
+    await serve(batches);
+    final all = asked();
+    expect(all.length, greaterThan(first.length));
+    expect(all.toSet(), hasLength(all.length));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('A folder is selected by its first tap and opened by a double tap', (
+    tester,
+  ) async {
+    final client = _FileClient()..browserSupported = false;
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    final listing = client.listings.firstWhere(
+      (r) => r.local && !r.path.startsWith('@'),
+    );
+    client.directory(listing.id, '/pics', [_file('folder', directory: true)]);
+    await tester.pump(const Duration(milliseconds: 250));
+    bool? selected() => tester
+        .widget<Semantics>(
+          find.byWidgetPredicate(
+            (w) => w is Semantics && w.properties.label == '文件夹 folder',
+          ),
+        )
+        .properties
+        .selected;
+
+    // No frame of double-tap waiting passes before the selection shows.
+    await tester.tap(find.text('folder'));
+    await tester.pump();
+    expect(selected(), isTrue);
+
+    final listed = client.listings.length;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.text('folder'));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(find.text('folder'));
+    await tester.pump();
+    expect(client.listings, hasLength(listed + 1));
+    expect(client.listings.last.path, endsWith('folder'));
     await tester.pumpWidget(const SizedBox());
   });
 

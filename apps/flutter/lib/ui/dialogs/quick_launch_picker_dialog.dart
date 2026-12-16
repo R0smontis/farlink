@@ -18,12 +18,14 @@ class QuickLaunchPickerDialog extends StatefulWidget {
   const QuickLaunchPickerDialog({
     super.key,
     required this.device,
-    required this.onFetchInstalledApps,
+    required this.loadApps,
     this.existingCommands = const {},
   });
 
   final DeviceEntry device;
-  final Future<List<RemoteInstalledApp>> Function() onFetchInstalledApps;
+
+  /// Every application by name first, then the same list again as icons arrive.
+  final Stream<List<RemoteInstalledApp>> Function() loadApps;
   final Set<String> existingCommands;
 
   @override
@@ -39,6 +41,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
   final Set<int> _selectedIndices = <int>{};
 
   List<RemoteInstalledApp> _apps = const [];
+  StreamSubscription<List<RemoteInstalledApp>>? _loader;
   bool _loading = true;
   bool _manualMode = false;
   String _query = '';
@@ -58,6 +61,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
 
   @override
   void dispose() {
+    unawaited(_loader?.cancel());
     _searchCtrl.dispose();
     _manualTitleCtrl.dispose();
     _manualCmdCtrl.dispose();
@@ -65,27 +69,31 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
   }
 
   Future<void> _loadApps() async {
+    await _loader?.cancel();
+    if (!mounted) return;
     setState(() {
+      _apps = const [];
+      _selectedIndices.clear();
+      _decodedIcons.clear();
       _loading = true;
       _loadError = '';
     });
-    try {
-      final list = await widget.onFetchInstalledApps();
-      if (!mounted) return;
-      setState(() {
-        _apps = list;
-        _loading = false;
-        if (list.isEmpty) {
-          _loadError = '未获取到已安装应用列表，可先连接被控端后重试或点击右上角「手动添加」。';
-        }
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadError = '获取被控端应用列表失败，可点击「手动添加」。';
-      });
-    }
+    _loader = widget.loadApps().listen(
+      (apps) {
+        if (!mounted) return;
+        setState(() {
+          _apps = apps;
+          _loading = false;
+        });
+      },
+      onDone: () {
+        if (!mounted || !_loading) return;
+        setState(() {
+          _loading = false;
+          _loadError = '未获取到被控端的应用列表，请确认设备在线后点击「刷新」，或点击右上角「手动添加」。';
+        });
+      },
+    );
   }
 
   Uint8List? _iconBytes(RemoteInstalledApp app) {
@@ -402,9 +410,11 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   child: bytes != null
                                       ? Image.memory(
                                           bytes,
-                                          width: 30,
-                                          height: 30,
-                                          fit: BoxFit.cover,
+                                          width: 36,
+                                          height: 36,
+                                          fit: BoxFit.contain,
+                                          filterQuality: FilterQuality.medium,
+                                          gaplessPlayback: true,
                                           errorBuilder: (_, _, _) =>
                                               _FallbackAppIcon(tokens: tokens),
                                         )
@@ -493,15 +503,15 @@ class _FallbackAppIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 30,
-      height: 30,
+      width: 36,
+      height: 36,
       decoration: BoxDecoration(
         color: tokens.softButtonBg,
         borderRadius: BorderRadius.circular(7),
       ),
       child: Icon(
         LucideIcons.appWindow,
-        size: 16,
+        size: 18,
         color: tokens.brandBlue,
       ),
     );

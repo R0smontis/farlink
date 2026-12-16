@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <new>
 #include <string>
@@ -19,6 +20,7 @@
 #include "libyuv.h"
 #include "rd_log.h"
 #include "scrgb_normalizer.h"
+#include "service_host.h"
 #include "windows_thread_dpi.h"
 #include "../virtual_display/usbmmidd_virtual_display.h"
 
@@ -30,6 +32,21 @@ namespace {
 constexpr auto kStaticRefreshInterval = std::chrono::milliseconds(65);
 constexpr auto kFirstPresentTimeout = std::chrono::milliseconds(150);
 constexpr auto kTopologyCheckInterval = std::chrono::milliseconds(500);
+
+// Desktop copies and conversions go ahead of the frames a game on the same
+// GPU queues. The class belongs to the process and is raised once. A service
+// that was not running yet is asked again with a later duplication.
+void RaiseCaptureGpuPriority(ID3D11Device* device, const DXGI_ADAPTER_DESC& adapter) {
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf()))))
+    dxgi->SetGPUThreadPriority(7);
+  static std::atomic<bool> raised{false};
+  static std::atomic<ULONGLONG> retry_tick{0};
+  const ULONGLONG now = GetTickCount64();
+  if (raised.load() || now < retry_tick.load()) return;
+  retry_tick.store(now + 30000);
+  if (RaiseGpuSchedulingClass(adapter.AdapterLuid, adapter.VendorId)) raised.store(true);
+}
 
 // Request a real desktop present through the compositor, keeping HDR and
 // cursor handling on the normal DXGI path. Do not wait for WM_PAINT handlers.
@@ -439,6 +456,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
 #endif
   DXGI_ADAPTER_DESC adapter_desc{};
   output_adapter->GetDesc(&adapter_desc);
+  RaiseCaptureGpuPriority(d3d_device_.Get(), adapter_desc);
   DXGI_OUTPUT_DESC output_desc{};
   software_cursor_output_ =
       SUCCEEDED(outputs_[monitor_index]->GetDesc(&output_desc)) &&
@@ -627,6 +645,9 @@ OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
 }
 
 void ScreenCapturerDxgi::CaptureLoop() {
+  // A game uses every core. The thread that copies and converts each desktop
+  // frame must not wait for a time slice behind it.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   CursorFrameCompositor cursor_compositor;
   const int timeout_ms = (std::max)(1, 1000 / (std::max)(1, fps_));

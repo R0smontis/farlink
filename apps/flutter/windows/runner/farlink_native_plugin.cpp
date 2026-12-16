@@ -502,19 +502,16 @@ class FarlinkNativePlugin::PointerState final {
     return false;
   }
 
-  bool SetLock(bool enabled, bool temporary, HWND hwnd, HWND view) {
+  bool SetLock(bool enabled, HWND hwnd, HWND view) {
     if (!enabled) {
-      Unlock(temporary);
+      Unlock();
       ApplyCursor();
-      // Dart may have requested the suspension after the Alt up was dispatched.
-      if (pointer_suspended_ && !(GetKeyState(VK_MENU) & 0x8000)) AltReleased();
       return true;
     }
     if (!hwnd || GetForegroundWindow() != hwnd || !Attach(hwnd, view)) return false;
     SetFocus(view);
     if (GetFocus() != view) return false;
     if (pointer_locked_) return true;
-    pointer_suspended_ = false;
     // Preserve legacy mouse buttons/wheel for Flutter while collecting raw motion.
     RAWINPUTDEVICE device{0x01, 0x02, 0, hwnd};
     if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return false;
@@ -613,7 +610,7 @@ class FarlinkNativePlugin::PointerState final {
     // A pending down can be discarded. A down already sent to Dart needs an up
     // even if the physical release now goes to a different window.
     for (size_t key = 0; key < delivered_keys_.size(); ++key) {
-      if (delivered_keys_[key]) SendInterceptedKey(static_cast<LPARAM>(key));
+      if (delivered_keys_[key]) SendInterceptedKey(static_cast<LPARAM>(key) | kForcedUp);
     }
   }
 
@@ -633,6 +630,8 @@ class FarlinkNativePlugin::PointerState final {
   static constexpr LPARAM kCtrlDown = 1 << 10;
   static constexpr LPARAM kShiftDown = 1 << 11;
   static constexpr LPARAM kWinDown = 1 << 12;
+  // The capture ended with the key still held. The user did not release it.
+  static constexpr LPARAM kForcedUp = 1 << 13;
 
   bool InterceptKey(WPARAM message, const KBDLLHOOKSTRUCT& key) {
     const DWORD vk = key.vkCode;
@@ -651,7 +650,7 @@ class FarlinkNativePlugin::PointerState final {
     const bool alt = (key.flags & LLKHF_ALTDOWN) || (GetAsyncKeyState(VK_MENU) & 0x8000);
     const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     if (!captured_keys_[vk]) {
-      if (ctrl && alt && (pointer_locked_ || pointer_suspended_ || vk == VK_DELETE)) {
+      if (ctrl && alt && (pointer_locked_ || vk == VK_DELETE)) {
         return false;
       }
       if (!win_key && !win_held && vk != VK_SNAPSHOT &&
@@ -684,6 +683,7 @@ class FarlinkNativePlugin::PointerState final {
         {EncodableValue("ctrl"), EncodableValue((edge & kCtrlDown) != 0)},
         {EncodableValue("shift"), EncodableValue((edge & kShiftDown) != 0)},
         {EncodableValue("win"), EncodableValue((edge & kWinDown) != 0)},
+        {EncodableValue("forced"), EncodableValue((edge & kForcedUp) != 0)},
     };
     channel_->InvokeMethod("onInterceptedKey", std::make_unique<EncodableValue>(std::move(args)));
   }
@@ -697,8 +697,7 @@ class FarlinkNativePlugin::PointerState final {
     return ClipCursor(&clip) && SetCursorPos(center_.x, center_.y);
   }
 
-  void Unlock(bool temporary = false) {
-    pointer_suspended_ = temporary && (pointer_locked_ || pointer_suspended_) && HasFocus();
+  void Unlock() {
     if (locked_hwnd_) {
       ClipCursor(nullptr);
       locked_hwnd_ = nullptr;
@@ -717,11 +716,6 @@ class FarlinkNativePlugin::PointerState final {
       SetCursor(LoadCursorW(nullptr, IDC_ARROW));
       NotifyLock();
     }
-  }
-
-  void AltReleased() {
-    pointer_suspended_ = false;
-    if (HasFocus()) channel_->InvokeMethod("onPointerLockAltReleased", nullptr);
   }
 
   void NotifyLock() {
@@ -753,14 +747,10 @@ class FarlinkNativePlugin::PointerState final {
                            std::make_unique<flutter::EncodableValue>(std::move(args)));
   }
 
-  HCURSOR ActiveCursor() const {
-    if (pointer_locked_) return nullptr;
-    return pointer_suspended_ ? LoadCursorW(nullptr, IDC_ARROW) : remote_cursor_;
-  }
+  HCURSOR ActiveCursor() const { return pointer_locked_ ? nullptr : remote_cursor_; }
 
   void ApplyCursor() const {
-    if ((!remote_active_ && !pointer_suspended_) || pointer_locked_ ||
-        GetForegroundWindow() != root_) return;
+    if (!remote_active_ || pointer_locked_ || GetForegroundWindow() != root_) return;
     POINT pos{};
     if (GetCursorPos(&pos) && WindowFromPoint(pos) == view_) SetCursor(ActiveCursor());
   }
@@ -790,7 +780,7 @@ class FarlinkNativePlugin::PointerState final {
             self->HasFocus()) self->SendInterceptedKey(lparam);
         return 0;
       case WM_SETCURSOR:
-        if (LOWORD(lparam) == HTCLIENT && (self->pointer_locked_ || self->pointer_suspended_ ||
+        if (LOWORD(lparam) == HTCLIENT && (self->pointer_locked_ ||
             (self->remote_active_ && GetForegroundWindow() == self->root_))) {
           SetCursor(self->ActiveCursor());
           return TRUE;
@@ -803,19 +793,11 @@ class FarlinkNativePlugin::PointerState final {
         break;  // Foreground raw input still needs DefWindowProc cleanup.
       case WM_KEYDOWN:
       case WM_SYSKEYDOWN:
-        if ((self->pointer_locked_ || self->pointer_suspended_) &&
+        if (self->pointer_locked_ &&
             (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
           self->Unlock();
         }
         break;  // Forward both key edges to Flutter through DefSubclassProc.
-      case WM_KEYUP:
-      case WM_SYSKEYUP:
-        if (self->pointer_suspended_ &&
-            (wparam == VK_MENU || wparam == VK_LMENU || wparam == VK_RMENU) &&
-            !(GetKeyState(VK_MENU) & 0x8000)) {
-          self->AltReleased();
-        }
-        break;
       case WM_SIZE:
       case WM_MOVE:
         if (self->pointer_locked_ &&
@@ -862,7 +844,6 @@ class FarlinkNativePlugin::PointerState final {
   std::array<bool, 256> delivered_keys_{};
   POINT center_{};
   bool pointer_locked_ = false;
-  bool pointer_suspended_ = false;
   int cursor_hidden_for_lock_ = 0;
   bool raw_input_registered_ = false;
   bool remote_active_ = false;
@@ -1675,9 +1656,7 @@ void FarlinkNativePlugin::HandleMethodCall(
       if (call.method_name() == "setSystemKeyCapture") {
         result->Success(flutter::EncodableValue(pointer_->SetSystemKeyCapture(enabled, root, view)));
       } else {
-        bool temporary = false;
-        if (map) ReadBool(*map, "temporary", &temporary);
-        result->Success(flutter::EncodableValue(pointer_->SetLock(enabled, temporary, root, view)));
+        result->Success(flutter::EncodableValue(pointer_->SetLock(enabled, root, view)));
       }
     }
     return;

@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
@@ -16,7 +15,7 @@ import '../../theme/farlink_theme.dart';
 /// 2. Flush integrated horizontal toolbar adapting to Online vs Offline state:
 ///    - Online: `关机 | 重启 | 观看模式 | 文件传输 | ⊞`
 ///    - Offline: `远程开机 | 文件传输(禁用) | 观看模式(禁用) | 端口映射(禁用) | ⊞`
-/// 3. `快速启动` section with dashed rounded `+ 添加` tile
+/// 3. `快速启动` section: a grid of application icons ending in the `添加` tile
 class DeviceHomePage extends ConsumerWidget {
   const DeviceHomePage({
     super.key,
@@ -215,42 +214,15 @@ class DeviceHomePage extends ConsumerWidget {
 
               const SizedBox(height: 30),
 
-              // 3. 快速启动 section (`01-home.png`)
-              Text(
-                '快速启动',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: tokens.textPrimary,
-                ),
+              // 3. 快速启动 section
+              _QuickLaunchSection(
+                items: quickItems,
+                onLaunch: (item) => onLaunchQuickItem != null
+                    ? onLaunchQuickItem!(item)
+                    : onEnterDesktop(),
+                onRemove: (item) => ctrl.removeQuickLaunch(device.id, item.id),
+                onAdd: onAddQuickLaunch,
               ),
-              const SizedBox(height: 14),
-              if (quickItems.isEmpty)
-                _DashedAddTile(height: 162, onTap: onAddQuickLaunch)
-              else
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  children: [
-                    for (final item in quickItems)
-                      _QuickLaunchTile(
-                        item: item,
-                        onLaunch: onLaunchQuickItem != null
-                            ? () => onLaunchQuickItem!(item)
-                            : onEnterDesktop,
-                        onRemove: () =>
-                            ctrl.removeQuickLaunch(device.id, item.id),
-                      ),
-                    SizedBox(
-                      width: 148,
-                      child: _DashedAddTile(
-                        height: 92,
-                        compact: true,
-                        onTap: onAddQuickLaunch,
-                      ),
-                    ),
-                  ],
-                ),
             ],
           ),
         ),
@@ -522,22 +494,116 @@ class _VerticalHairline extends StatelessWidget {
   }
 }
 
-class _DashedAddTile extends StatefulWidget {
-  const _DashedAddTile({
-    required this.height,
-    required this.onTap,
-    this.compact = false,
+const _quickLaunchTileWidth = 104.0;
+const _quickLaunchIconSize = 64.0;
+
+/// The applications added for this device as a grid of icons. The last tile
+/// adds one, and 应用管理 turns each icon into a remove button.
+class _QuickLaunchSection extends StatefulWidget {
+  const _QuickLaunchSection({
+    required this.items,
+    required this.onLaunch,
+    required this.onRemove,
+    required this.onAdd,
   });
 
-  final double height;
-  final VoidCallback onTap;
-  final bool compact;
+  final List<QuickLaunchItem> items;
+  final ValueChanged<QuickLaunchItem> onLaunch;
+  final ValueChanged<QuickLaunchItem> onRemove;
+  final VoidCallback onAdd;
 
   @override
-  State<_DashedAddTile> createState() => _DashedAddTileState();
+  State<_QuickLaunchSection> createState() => _QuickLaunchSectionState();
 }
 
-class _DashedAddTileState extends State<_DashedAddTile> {
+class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
+  bool _managing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final managing = _managing && widget.items.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '快速启动',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: tokens.textPrimary,
+                ),
+              ),
+            ),
+            if (widget.items.isNotEmpty)
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _managing = !managing),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        managing ? LucideIcons.check : LucideIcons.layoutGrid,
+                        size: 14,
+                        color: tokens.brandBlue,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        managing ? '完成' : '应用管理',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: tokens.brandBlue,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Wrap(
+          spacing: 22,
+          runSpacing: 22,
+          children: [
+            for (final item in widget.items)
+              _QuickLaunchTile(
+                key: ValueKey(item.id),
+                item: item,
+                managing: managing,
+                onTap: () =>
+                    managing ? widget.onRemove(item) : widget.onLaunch(item),
+              ),
+            if (!managing) _QuickLaunchAddTile(onTap: widget.onAdd),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _QuickLaunchTile extends StatefulWidget {
+  const _QuickLaunchTile({
+    super.key,
+    required this.item,
+    required this.managing,
+    required this.onTap,
+  });
+
+  final QuickLaunchItem item;
+  final bool managing;
+  final VoidCallback onTap;
+
+  @override
+  State<_QuickLaunchTile> createState() => _QuickLaunchTileState();
+}
+
+class _QuickLaunchTileState extends State<_QuickLaunchTile> {
   bool _hovered = false;
 
   @override
@@ -548,115 +614,52 @@ class _DashedAddTileState extends State<_DashedAddTile> {
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
-        child: CustomPaint(
-          painter: _DashedRRectPainter(
-            color: _hovered
-                ? tokens.brandBlue.withValues(alpha: 0.5)
-                : tokens.dashedBorder,
-            radius: 12,
-          ),
-          child: SizedBox(
-            height: widget.height,
-            width: double.infinity,
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: widget.compact ? 32 : 40,
-                    height: widget.compact ? 32 : 40,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _hovered
-                          ? tokens.softButtonHoverBg
-                          : tokens.softButtonBg,
-                    ),
-                    child: Icon(
-                      LucideIcons.plus,
-                      size: widget.compact ? 16 : 18,
-                      color: tokens.textSecondary,
-                    ),
-                  ),
-                  SizedBox(height: widget.compact ? 6 : 10),
-                  Text(
-                    '添加',
-                    style: TextStyle(
-                      fontSize: widget.compact ? 12 : 13,
-                      color: tokens.textPrimary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _QuickLaunchTile extends StatelessWidget {
-  const _QuickLaunchTile({
-    required this.item,
-    required this.onLaunch,
-    required this.onRemove,
-  });
-
-  final QuickLaunchItem item;
-  final VoidCallback onLaunch;
-  final VoidCallback onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    return GestureDetector(
-      onTap: onLaunch,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: Container(
-          width: 148,
-          height: 92,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: tokens.cardBg,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: tokens.border),
-          ),
+        child: SizedBox(
+          width: _quickLaunchTileWidth,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
+              Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  _QuickLaunchIcon(
-                    iconBase64: item.iconBase64,
-                    fallbackColor: tokens.tileBlue,
+                  AnimatedScale(
+                    scale: _hovered && !widget.managing ? 1.06 : 1,
+                    duration: const Duration(milliseconds: 120),
+                    child: _QuickLaunchIcon(iconBase64: widget.item.iconBase64),
                   ),
-                  const Spacer(),
-                  GestureDetector(
-                    onTap: onRemove,
-                    child: Icon(
-                      LucideIcons.x,
-                      size: 13,
-                      color: tokens.textMuted,
+                  if (widget.managing)
+                    Positioned(
+                      top: -6,
+                      right: -6,
+                      child: Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: tokens.danger,
+                        ),
+                        child: const Icon(
+                          LucideIcons.minus,
+                          size: 13,
+                          color: Color(0xFFFFFFFF),
+                        ),
+                      ),
                     ),
-                  ),
                 ],
               ),
-              const Spacer(),
+              const SizedBox(height: 10),
               Text(
-                item.title,
+                widget.item.title,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
-                  fontWeight: FontWeight.w500,
+                  height: 1.25,
                   color: tokens.textPrimary,
                 ),
-              ),
-              Text(
-                item.command,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: tokens.textMuted),
               ),
             ],
           ),
@@ -666,69 +669,117 @@ class _QuickLaunchTile extends StatelessWidget {
   }
 }
 
-class _QuickLaunchIcon extends StatelessWidget {
-  const _QuickLaunchIcon({
-    required this.iconBase64,
-    required this.fallbackColor,
-  });
+class _QuickLaunchIcon extends StatefulWidget {
+  const _QuickLaunchIcon({required this.iconBase64});
 
   final String iconBase64;
-  final Color fallbackColor;
+
+  @override
+  State<_QuickLaunchIcon> createState() => _QuickLaunchIconState();
+}
+
+class _QuickLaunchIconState extends State<_QuickLaunchIcon> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode();
+  }
+
+  @override
+  void didUpdateWidget(_QuickLaunchIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.iconBase64 != widget.iconBase64) _decode();
+  }
+
+  void _decode() {
+    _bytes = null;
+    if (widget.iconBase64.isEmpty) return;
+    try {
+      _bytes = base64Decode(widget.iconBase64);
+    } on FormatException {
+      // A damaged saved icon falls back to the generic one.
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    if (iconBase64.isNotEmpty) {
-      try {
-        final Uint8List bytes = base64Decode(iconBase64);
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(5),
-          child: Image.memory(
-            bytes,
-            width: 22,
-            height: 22,
-            fit: BoxFit.cover,
-            errorBuilder: (_, _, _) =>
-                Icon(LucideIcons.appWindow, size: 18, color: fallbackColor),
-          ),
-        );
-      } catch (_) {}
-    }
-    return Icon(LucideIcons.appWindow, size: 18, color: fallbackColor);
+    final tokens = FarlinkTokens.of(context);
+    final fallback = Container(
+      width: _quickLaunchIconSize,
+      height: _quickLaunchIconSize,
+      decoration: BoxDecoration(
+        color: tokens.softButtonBg,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Icon(LucideIcons.appWindow, size: 28, color: tokens.tileBlue),
+    );
+    final bytes = _bytes;
+    if (bytes == null) return fallback;
+    return Image.memory(
+      bytes,
+      width: _quickLaunchIconSize,
+      height: _quickLaunchIconSize,
+      fit: BoxFit.contain,
+      filterQuality: FilterQuality.medium,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => fallback,
+    );
   }
 }
 
-class _DashedRRectPainter extends CustomPainter {
-  const _DashedRRectPainter({required this.color, required this.radius});
+class _QuickLaunchAddTile extends StatefulWidget {
+  const _QuickLaunchAddTile({required this.onTap});
 
-  final Color color;
-  final double radius;
+  final VoidCallback onTap;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1.2
-      ..style = PaintingStyle.stroke;
+  State<_QuickLaunchAddTile> createState() => _QuickLaunchAddTileState();
+}
 
-    final rrect = RRect.fromRectAndRadius(
-      Offset.zero & size,
-      Radius.circular(radius),
+class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: SizedBox(
+          width: _quickLaunchTileWidth,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: _quickLaunchIconSize,
+                height: _quickLaunchIconSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _hovered
+                      ? tokens.softButtonHoverBg
+                      : tokens.softButtonBg,
+                ),
+                child: Icon(
+                  LucideIcons.plus,
+                  size: 24,
+                  color: tokens.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '添加',
+                style: TextStyle(fontSize: 13, color: tokens.textPrimary),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
-    final path = Path()..addRRect(rrect);
-    const dashLen = 6.0;
-    const gapLen = 4.5;
-
-    for (final metric in path.computeMetrics()) {
-      double dist = 0;
-      while (dist < metric.length) {
-        final next = math.min(dist + dashLen, metric.length);
-        canvas.drawPath(metric.extractPath(dist, next), paint);
-        dist += dashLen + gapLen;
-      }
-    }
   }
-
-  @override
-  bool shouldRepaint(_DashedRRectPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.radius != radius;
 }

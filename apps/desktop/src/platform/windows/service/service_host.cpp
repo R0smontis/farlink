@@ -4,6 +4,7 @@
 #include <TlHelp32.h>
 #include <Userenv.h>
 #include <WtsApi32.h>
+#include <d3dkmthk.h>
 #include <sddl.h>
 #include <shellapi.h>
 
@@ -20,6 +21,7 @@
 
 #include "input_service_security.h"
 #include "../virtual_display/mttvdd_display.h"
+#include "../virtual_keyboard/virtual_keyboard.h"
 #include "interactive_state.h"
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
@@ -43,11 +45,63 @@ using Json = nlohmann::json;
 constexpr char kSecureDesktopKeyboardIpcCommandPrefix[] = "secure-input-key:";
 constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
 constexpr char kProvisionMttVddPrefix[] = "PROVISION_MTTVDD:";
+constexpr char kGpuClassHighCommand[] = "gpu-class-high";
+constexpr char kGpuClassRealtimeCommand[] = "gpu-class-realtime";
+constexpr char kVirtualKeyboardPrefix[] = "virtual-keyboard:";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
 constexpr ULONGLONG kSasSecureDesktopGraceMs = 15000;
 constexpr ULONGLONG kUserDesktopInputIdleMs = 5000;
 
 using SendSasFunction = VOID(WINAPI*)(BOOL);
+
+// gdi32 exports the D3DKMT entry points, but not every import library lists them.
+template <typename Function>
+Function GdiFunction(const char* name) {
+  const HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+  return gdi ? reinterpret_cast<Function>(GetProcAddress(gdi, name)) : nullptr;
+}
+
+bool SetGpuSchedulingClass(HANDLE process, bool realtime) {
+  using Set = NTSTATUS(APIENTRY*)(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS);
+  const auto set = GdiFunction<Set>("D3DKMTSetProcessSchedulingPriorityClass");
+  if (!set) return false;
+  // Present in an elevated or service token, but not always enabled.
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+    TOKEN_PRIVILEGES privileges{};
+    privileges.PrivilegeCount = 1;
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(nullptr, SE_INC_BASE_PRIORITY_NAME, &privileges.Privileges[0].Luid))
+      AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+    CloseHandle(token);
+  }
+  return set(process, realtime ? D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME
+                               : D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH) >= 0;
+}
+
+// Hardware-accelerated GPU scheduling moves the queue into the driver.
+bool HardwareGpuScheduling(const LUID& adapter) {
+  using Open = NTSTATUS(APIENTRY*)(D3DKMT_OPENADAPTERFROMLUID*);
+  using Query = NTSTATUS(APIENTRY*)(const D3DKMT_QUERYADAPTERINFO*);
+  using Close = NTSTATUS(APIENTRY*)(const D3DKMT_CLOSEADAPTER*);
+  const auto open = GdiFunction<Open>("D3DKMTOpenAdapterFromLuid");
+  const auto query = GdiFunction<Query>("D3DKMTQueryAdapterInfo");
+  const auto close = GdiFunction<Close>("D3DKMTCloseAdapter");
+  D3DKMT_OPENADAPTERFROMLUID opened{};
+  opened.AdapterLuid = adapter;
+  if (!open || !query || !close || open(&opened) < 0) return false;
+  D3DKMT_WDDM_2_7_CAPS caps{};
+  D3DKMT_QUERYADAPTERINFO info{};
+  info.hAdapter = opened.hAdapter;
+  info.Type = KMTQAITYPE_WDDM_2_7_CAPS;
+  info.pPrivateDriverData = &caps;
+  info.PrivateDriverDataSize = sizeof(caps);
+  const bool enabled = query(&info) >= 0 && caps.HwSchEnabled;
+  D3DKMT_CLOSEADAPTER closing{};
+  closing.hAdapter = opened.hAdapter;
+  close(&closing);
+  return enabled;
+}
 
 struct SasResult {
   bool success = false;
@@ -958,7 +1012,18 @@ struct KernelObjectSecurityAttributes {
 
 CrossDeskServiceHost* CrossDeskServiceHost::instance_ = nullptr;
 
-CrossDeskServiceHost::CrossDeskServiceHost() { InitializeServiceLogger(); }
+struct ServiceKeyboard {
+  std::mutex mutex;
+  virtual_keyboard::Device device;
+  // The client that holds keys down, to release them when it is gone.
+  HANDLE owner = nullptr;
+  DWORD owner_pid = 0;
+};
+
+CrossDeskServiceHost::CrossDeskServiceHost()
+    : keyboard_(std::make_unique<ServiceKeyboard>()) {
+  InitializeServiceLogger();
+}
 
 CrossDeskServiceHost::~CrossDeskServiceHost() { ShutdownRuntime(); }
 
@@ -1154,6 +1219,25 @@ int CrossDeskServiceHost::InitializeRuntime() {
   last_session_event_session_id_ = active_session_id_;
   RefreshSessionState();
   EnsureSessionHelper();
+  const std::filesystem::path service(GetCurrentExecutablePathW());
+  // The driver package is trusted like the service beside it. A service that
+  // runs from anywhere else leaves the keyboard alone.
+  if (!console_mode_ && IsLocalSystemProcess() &&
+      input_service::ProtectedServicePair(service)) {
+    keyboard_install_thread_ = std::thread(
+        [this, package = service.parent_path() / virtual_keyboard::kPackageDirectory] {
+          // Windows cannot replace a keyboard that is open, and typing has
+          // to wait for the new one.
+          std::lock_guard<std::mutex> lock(keyboard_->mutex);
+          keyboard_->device.Close();
+          const DWORD error = virtual_keyboard::Install(package);
+          if (error == ERROR_SUCCESS) {
+            LOG_INFO("Virtual keyboard is ready");
+          } else {
+            LOG_WARN("Virtual keyboard is unavailable, error={}", error);
+          }
+        });
+  }
   session_state_thread_ = std::thread(&CrossDeskServiceHost::SessionStateLoop, this);
   ipc_thread_ = std::thread(&CrossDeskServiceHost::IpcServerLoop, this);
   if (!console_mode_) {
@@ -1178,6 +1262,13 @@ void CrossDeskServiceHost::ShutdownRuntime() {
     ipc_thread_.join();
   }
   if (session_state_thread_.joinable()) session_state_thread_.join();
+  if (keyboard_install_thread_.joinable()) keyboard_install_thread_.join();
+  if (keyboard_->owner) {
+    keyboard_->device.Write({});
+    CloseHandle(keyboard_->owner);
+    keyboard_->owner = nullptr;
+  }
+  keyboard_->device.Close();
   // The authenticated GUI handoff command also signals the monitor event.
   if (client_process_monitor_event_) {
     CloseHandle(client_process_monitor_event_);
@@ -2291,11 +2382,25 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
       return LaunchMttVddHelper(client_session_id, pid,
                                command.substr(sizeof(kProvisionMttVddPrefix) - 1));
     }
+    if (command == kGpuClassHighCommand || command == kGpuClassRealtimeCommand) {
+      const bool realtime = command == kGpuClassRealtimeCommand;
+      const HANDLE process = OpenProcess(
+          PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+      const bool raised = process && SetGpuSchedulingClass(process, realtime);
+      const DWORD error = raised ? ERROR_SUCCESS : GetLastError();
+      if (process) CloseHandle(process);
+      LOG_INFO("GPU scheduling class for pid {}: {}, raised={}", pid,
+               realtime ? "realtime" : "high", raised);
+      return raised ? "{\"ok\":true}" : BuildErrorJson("gpu_class_failed", error);
+    }
     if (command == "gui-signaling-changed" && client_process_monitor_event_) {
       SetEvent(client_process_monitor_event_);
       return "{\"ok\":true}";
     }
     if (command == "ping-input") return "{\"ok\":true,\"reply\":\"pong\"}";
+    if (command.rfind(kVirtualKeyboardPrefix, 0) == 0)
+      return WriteVirtualKeyboard(client_session_id, pid,
+                                  command.substr(sizeof(kVirtualKeyboardPrefix) - 1));
   }
   // Password text is case/whitespace sensitive. Parse before normalizing the
   // legacy command verbs, and never accept the caller's desktop selection.
@@ -2353,6 +2458,52 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
   return BuildErrorJson("unknown_command");
 }
 
+std::string CrossDeskServiceHost::WriteVirtualKeyboard(
+    DWORD client_session_id, DWORD client_pid, const std::string& hex) {
+  virtual_keyboard::State state{};
+  if (hex.size() != state.size() * 2)
+    return BuildErrorJson("invalid_virtual_keyboard_state", ERROR_INVALID_PARAMETER);
+  for (size_t index = 0; index < state.size(); ++index) {
+    const auto digit = [&](size_t offset) {
+      const char c = hex[index * 2 + offset];
+      return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+    };
+    if (digit(0) < 0 || digit(1) < 0)
+      return BuildErrorJson("invalid_virtual_keyboard_state", ERROR_INVALID_PARAMETER);
+    state[index] = static_cast<uint8_t>(digit(0) * 16 + digit(1));
+  }
+  // The keyboard types at the console, so only a client there may use it.
+  if (client_session_id == 0xFFFFFFFF ||
+      client_session_id != WTSGetActiveConsoleSessionId())
+    return BuildErrorJson("service_session_mismatch", ERROR_ACCESS_DENIED);
+  std::unique_lock<std::mutex> lock(keyboard_->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return BuildErrorJson("virtual_keyboard_busy", ERROR_BUSY);
+  const DWORD error = keyboard_->device.Write(state);
+  if (error != ERROR_SUCCESS)
+    return BuildErrorJson("virtual_keyboard_unavailable", error);
+  const bool held = state != virtual_keyboard::State{};
+  if (keyboard_->owner && (!held || keyboard_->owner_pid != client_pid)) {
+    CloseHandle(keyboard_->owner);
+    keyboard_->owner = nullptr;
+  }
+  if (held && !keyboard_->owner) {
+    keyboard_->owner = OpenProcess(SYNCHRONIZE, FALSE, client_pid);
+    keyboard_->owner_pid = client_pid;
+  }
+  return "{\"ok\":true}";
+}
+
+void CrossDeskServiceHost::ReleaseAbandonedVirtualKeys() {
+  std::unique_lock<std::mutex> lock(keyboard_->mutex, std::try_to_lock);
+  if (!lock.owns_lock() || !keyboard_->owner ||
+      WaitForSingleObject(keyboard_->owner, 0) == WAIT_TIMEOUT)
+    return;
+  LOG_WARN("Releasing virtual keyboard keys of an exited client");
+  keyboard_->device.Write({});
+  CloseHandle(keyboard_->owner);
+  keyboard_->owner = nullptr;
+}
+
 void CrossDeskServiceHost::WakeSessionState() {
   if (session_state_event_) SetEvent(session_state_event_);
 }
@@ -2361,6 +2512,7 @@ void CrossDeskServiceHost::SessionStateLoop() {
   HANDLE events[] = {stop_event_, session_state_event_};
   while (WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
     RefreshInteractiveState();
+    ReleaseAbandonedVirtualKeys();
     if (WaitForMultipleObjects(2, events, FALSE, 250) == WAIT_OBJECT_0) break;
   }
 }
@@ -3136,6 +3288,22 @@ bool ProvisionMttVddViaService(const std::string& driver_dir,
   return true;
 }
 
+bool RaiseGpuSchedulingClass(const LUID& adapter, unsigned vendor_id) {
+  const bool realtime = !(vendor_id == 0x10de && HardwareGpuScheduling(adapter));
+  // An elevated portable run holds the privilege itself.
+  bool raised = SetGpuSchedulingClass(GetCurrentProcess(), realtime);
+  if (!raised) {
+    if (const DWORD pid = input_service::RunningServicePid()) {
+      const auto reply = Json::parse(QueryNamedPipeMessage(kCrossDeskServicePipeName,
+          realtime ? kGpuClassRealtimeCommand : kGpuClassHighCommand, 1000, pid), nullptr, false);
+      raised = reply.is_object() && reply.value("ok", false);
+    }
+  }
+  LOG_INFO("GPU scheduling class {}: {}", realtime ? "realtime" : "high",
+           raised ? "raised" : "unavailable, capture may slow down under GPU load");
+  return raised;
+}
+
 DWORD ProvisionedMttVddHelperPid(const std::string& channel) {
   return channel == mttvdd_launch.channel ? mttvdd_launch.pid : 0;
 }
@@ -3238,6 +3406,19 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
   return QueryDesktopInput(BuildSecureDesktopKeyboardIpcCommand(
                                key_code, is_down, scan_code, extended),
                            timeout_ms, InputRequest::key);
+}
+
+bool SendVirtualKeyboardState(const std::array<uint8_t, 8>& state,
+                              DWORD timeout_ms) {
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string command = kVirtualKeyboardPrefix;
+  for (const uint8_t byte : state) {
+    command += digits[byte >> 4];
+    command += digits[byte & 15];
+  }
+  const auto json = Json::parse(QueryCrossDeskService(command, timeout_ms),
+                                nullptr, false);
+  return json.is_object() && json.value("ok", false);
 }
 
 std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,

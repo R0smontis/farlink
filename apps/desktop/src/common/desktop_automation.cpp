@@ -22,11 +22,15 @@ bool DesktopUninstaller(const std::string& name) {
          lower.find("アンインストール") != std::string::npos;
 }
 json DesktopAutomation::ListInstalledApps(const json& request) {
-  constexpr size_t kMaxApps = 200;
+  // A Start menu holds several hundred shortcuts, and names outside ASCII sort
+  // last. The bound only keeps a broken profile off the control channel.
+  constexpr size_t kMaxApps = 2000;
   const auto offset = request.value("offset", size_t{0});
   const auto limit = request.value("limit", kMaxApps);
   const bool icons = request.value("include_icons", true);
-  if (offset > kMaxApps || !limit || limit > kMaxApps) throw std::invalid_argument("INVALID_ARGUMENT");
+  const int icon_size = request.value("icon_size", 32);
+  if (offset > kMaxApps || !limit || limit > kMaxApps || icon_size < 16 || icon_size > 128)
+    throw std::invalid_argument("INVALID_ARGUMENT");
   if (applications_expire_ <= std::chrono::steady_clock::now()) {
     applications_ = DesktopInstalledApps();
     const auto less = [](unsigned char a, unsigned char b) { return std::tolower(a) < std::tolower(b); };
@@ -42,9 +46,10 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   while (next < applications_.size() && apps.size() < limit) {
     const auto& app = applications_[next];
     json row{{"name", app.name}, {"path", app.path}, {"icon_b64", ""}};
-    auto icon = icons ? DesktopApplicationIcon(app) : std::string{};
+    auto icon = icons ? DesktopApplicationIcon(app, icon_size) : std::string{};
+    if (icon.size() > kDesktopIconBase64) icon.clear();
     const auto encoded = row.dump().size() + 1 + icon.size();
-    if (bytes + encoded > 48000) break;
+    if (bytes + encoded > 48000 && !apps.empty()) break;
     bytes += encoded;
     row["icon_b64"] = std::move(icon);
     apps.push_back(std::move(row));
@@ -124,7 +129,7 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
 #if defined(__OHOS__)
 json DesktopCapabilities() { return {{"available", false}}; }
 std::vector<DesktopApplication> DesktopInstalledApps() { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
-std::string DesktopApplicationIcon(const DesktopApplication&) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
+std::string DesktopApplicationIcon(const DesktopApplication&, int) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 DesktopSnapshot DesktopWindows() { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 DesktopSnapshot DesktopTree(int, int, int) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }
 json DesktopLaunch(const std::string&) { throw std::runtime_error("UI_AUTOMATION_UNSUPPORTED"); }

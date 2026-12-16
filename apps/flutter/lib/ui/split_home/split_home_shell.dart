@@ -158,20 +158,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       await _openStandaloneFileTransfer(device);
       return;
     }
-    if (tool == SessionToolIntent.shutdown || tool == SessionToolIntent.reboot) {
-      final isReboot = tool == SessionToolIntent.reboot;
-      final confirmed = await _confirmDesktopPowerAction(device, reboot: isReboot);
-      if (!confirmed || !mounted) return;
-      final active = ref.read(farlinkControllerProvider).activeSession;
-      if (active != null && active.remoteId == device.id && active.isConnected) {
-        await ctrl.sendPowerAction(
-          remoteId: device.id,
-          op: isReboot ? 'reboot_remote_bound' : 'shutdown_remote_bound',
-          displayBinding: active.displays.binding,
-        );
-        return;
-      }
-    }
     final pending = ref.read(sessionToolIntentProvider.notifier);
     pending.state = tool;
     final provider = ProviderScope.containerOf(context, listen: false);
@@ -212,21 +198,19 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     return confirmed == true;
   }
 
-  Future<void> _openStandaloneFileTransfer(DeviceEntry device) async {
+  // What a connection with no control window needs to sign in: nothing for a
+  // device that is connected, trusted or remembered, else the typed password.
+  // Null when the user cancels.
+  Future<({String password, bool remember})?> _toolCredentials(
+    DeviceEntry device,
+  ) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final appState = ref.read(farlinkControllerProvider);
-    final trusted = _isTrustedDevice(appState.snapshot, device);
-    final alreadyConnected =
+    if (ctrl.sessionForDevice(device)?.isConnected == true ||
         appState.activeSessionId == device.id ||
-        appState.snapshot.sessions.any(
-          (s) => s.remoteId == device.id && s.isConnected,
-        );
-    if (alreadyConnected || trusted || device.hasSavedPassword) {
-      await ctrl.openFileTransferForDevice(
-        device: device,
-        rememberPassword: device.hasSavedPassword,
-      );
-      return;
+        _isTrustedDevice(appState.snapshot, device) ||
+        device.hasSavedPassword) {
+      return (password: '', remember: device.hasSavedPassword);
     }
     final res = await showShadDialog<
       ({String password, bool remember, bool viewOnly})
@@ -239,11 +223,37 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         initialViewOnly: false,
       ),
     );
-    if (res == null || !mounted) return;
+    return res == null ? null : (password: res.password, remember: res.remember);
+  }
+
+  Future<void> _openStandaloneFileTransfer(DeviceEntry device) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final credentials = await _toolCredentials(device);
+    if (credentials == null || !mounted) return;
     await ctrl.openFileTransferForDevice(
       device: device,
-      password: res.password,
-      rememberPassword: res.remember,
+      password: credentials.password,
+      rememberPassword: credentials.remember,
+    );
+  }
+
+  // Shutting a device down needs no remote desktop on screen.
+  Future<void> _powerAction(DeviceEntry device, {required bool reboot}) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      ctrl.emitToast('此工具仅支持桌面端', isError: true);
+      return;
+    }
+    if (!await _confirmDesktopPowerAction(device, reboot: reboot) || !mounted) {
+      return;
+    }
+    final credentials = await _toolCredentials(device);
+    if (credentials == null || !mounted) return;
+    await ctrl.sendDevicePowerAction(
+      device,
+      reboot: reboot,
+      password: credentials.password,
+      rememberPassword: credentials.remember,
     );
   }
 
@@ -253,14 +263,28 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       await _connectDevice(device, viewOnly: false);
       return;
     }
-    final active = ref.read(farlinkControllerProvider).activeSession;
-    if (active != null && active.remoteId == device.id && active.isConnected) {
-      ctrl.launchRemoteApp(device.id, item.command);
+    final appState = ref.read(farlinkControllerProvider);
+    final active = appState.activeSession;
+    if (active != null &&
+        active.isConnected &&
+        ctrl.sessionForDevice(device)?.remoteId == active.remoteId) {
+      ctrl.launchRemoteApp(active.remoteId, item.command);
       unawaited(FarlinkNativeBridge.focusSessionWindow());
       return;
     }
-    ctrl.pendingQuickLaunchCommand = item.command;
-    await _connectTool(device, SessionToolIntent.launchApp);
+    // The host starts the application while the control window is still
+    // opening: the request leaves as soon as the data channel is up.
+    final previous = appState.activeSessionId;
+    await _connectDevice(device, viewOnly: false);
+    if (!mounted) return;
+    final remoteId = ref.read(farlinkControllerProvider).activeSessionId;
+    // A cancelled password prompt leaves the previous session active.
+    if (remoteId == null ||
+        (remoteId == previous &&
+            ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
+      return;
+    }
+    unawaited(ctrl.launchRemoteAppWhenReady(remoteId, item.command));
   }
 
   Future<void> _connectDevice(
@@ -788,6 +812,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         .map((e) => e.command.toLowerCase())
         .where((c) => c.isNotEmpty)
         .toSet();
+    final credentials = await _toolCredentials(device);
+    if (credentials == null || !mounted) return;
     final chosen = await showShadDialog<
       List<({String title, String command, String iconBase64})>
     >(
@@ -795,7 +821,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       builder: (_) => QuickLaunchPickerDialog(
         device: device,
         existingCommands: existingCommands,
-        onFetchInstalledApps: () => ctrl.fetchRemoteInstalledApps(device.id),
+        loadApps: () => ctrl
+            .remoteInstalledApps(
+              device,
+              password: credentials.password,
+              rememberPassword: credentials.remember,
+            )
+            .map((apps) {
+              ctrl.refreshQuickLaunchIcons(device.id, apps);
+              return apps;
+            }),
       ),
     );
     if (chosen != null && chosen.isNotEmpty && mounted) {
@@ -1281,9 +1316,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             onOpenMoreTools: () => _openMoreTools(selectedDevice),
             onAddQuickLaunch: () => _openAddQuickLaunch(selectedDevice),
             onShutdown: () =>
-                _connectTool(selectedDevice, SessionToolIntent.shutdown),
+                unawaited(_powerAction(selectedDevice, reboot: false)),
             onReboot: () =>
-                _connectTool(selectedDevice, SessionToolIntent.reboot),
+                unawaited(_powerAction(selectedDevice, reboot: true)),
             onLaunchQuickItem: (item) =>
                 unawaited(_launchQuickItem(selectedDevice, item)),
           );

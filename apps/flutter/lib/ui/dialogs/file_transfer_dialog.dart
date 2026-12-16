@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -270,6 +271,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   final Set<int> _mkdirRequestIds = {};
   final Map<int, bool> _thumbnailRequestLocal = {};
   final Map<String, Uint8List?> _thumbnailCache = {};
+  String? _lastTapKey;
+  Timer? _lastTapTimer;
 
   bool get _ready =>
       _consented &&
@@ -299,6 +302,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _lastTapTimer?.cancel();
     for (final pane in [_local, _remote]) {
       if (_ready && pane.requestId != 0) {
         try {
@@ -384,11 +388,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   // The browser serves at most 16 paths per request. Batches are chained one
-  // at a time per pane, and each listing asks for a bounded number of files so
-  // a huge folder never keeps the host rendering previews indefinitely.
+  // at a time per pane and follow what is on screen, so every file and folder
+  // gets the system's own picture and a huge folder costs only what is seen.
   static const int _thumbnailBatch = 16;
-  static const int _thumbnailsPerListing = 192;
-  static const int _thumbnailCacheEntries = 512;
+  static const int _thumbnailCacheEntries = 2048;
 
   void _requestThumbnails(_DirectoryPane pane) {
     // Typed as Object so the capability check promotes to the thumbnail API.
@@ -397,28 +400,62 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         !_ready ||
         pane.path == '@roots' ||
         pane.thumbRequestId != 0 ||
-        pane.thumbRequested.length >= _thumbnailsPerListing) {
+        pane.thumbWanted.isEmpty) {
       return;
     }
-    final prefix = pane.isLocal ? 'L:' : 'R:';
-    final pending = <String>[];
-    for (final entry in pane.entries) {
-      if (entry.directory || entry.link) continue;
-      if (_thumbnailCache.containsKey('$prefix${entry.path}')) continue;
-      // Never ask twice within one listing, even when a reply omits a path.
-      if (!pane.thumbRequested.add(entry.path)) continue;
-      pending.add(entry.path);
-      if (pending.length >= _thumbnailBatch ||
-          pane.thumbRequested.length >= _thumbnailsPerListing) {
-        break;
-      }
-    }
-    if (pending.isEmpty) return;
+    // The rows built last are the ones on screen after a scroll.
+    final wanted = pane.thumbWanted.toList();
+    final pending = wanted.sublist(math.max(0, wanted.length - _thumbnailBatch));
+    pane.thumbWanted.removeAll(pending);
+    // Never ask twice within one listing, even when a reply omits a path.
+    pane.thumbRequested.addAll(pending);
     final reqId = client.thumbnails(pending, local: pane.isLocal, size: 96);
     if (reqId != null && reqId > 0) {
       _thumbnailRequestLocal[reqId] = pane.isLocal;
       pane.thumbRequestId = reqId;
     }
+  }
+
+  // Called while a row or tile is built, which only happens near the viewport.
+  void _wantThumbnail(_DirectoryPane pane, _FileEntry entry) {
+    if (entry.link ||
+        pane.path == '@roots' ||
+        pane.thumbRequested.contains(entry.path) ||
+        !pane.thumbWanted.add(entry.path) ||
+        pane.thumbRequestScheduled) {
+      return;
+    }
+    pane.thumbRequestScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      pane.thumbRequestScheduled = false;
+      if (mounted) _requestThumbnails(pane);
+    });
+  }
+
+  // The first tap selects at once. A second one on the same folder within the
+  // double-click time opens it. A double-tap recognizer would hold every tap
+  // in the row back for that time, the checkbox included.
+  void _tapEntry(_DirectoryPane pane, _FileEntry entry, {required bool local}) {
+    if (!_ready) return;
+    if (pane.path == '@roots') {
+      if (entry.directory) _load(pane, local: local, path: entry.path);
+      return;
+    }
+    final key = '${local ? 'L:' : 'R:'}${entry.path}';
+    final open = entry.directory && _lastTapKey == key;
+    _lastTapTimer?.cancel();
+    _lastTapKey = open ? null : key;
+    if (!open) {
+      _lastTapTimer = Timer(kDoubleTapTimeout, () => _lastTapKey = null);
+    }
+    if (!entry.link) {
+      setState(() {
+        if (pane.selected.remove(entry.path) == null) {
+          pane.selected[entry.path] = entry;
+        }
+      });
+    }
+    if (open) _load(pane, local: local, path: entry.path);
   }
 
   void _applyQuickAccess(_DirectoryPane pane, Map<String, dynamic> result) {
@@ -466,7 +503,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         }
       }
       if (_thumbnailCache.length >= _thumbnailCacheEntries) {
-        _thumbnailCache.remove(_thumbnailCache.keys.first);
+        final oldest = _thumbnailCache.keys.first;
+        _thumbnailCache.remove(oldest);
+        // Scrolling back to that entry asks for its picture again.
+        (oldest.startsWith('L:') ? _local : _remote).thumbRequested.remove(
+          oldest.substring(2),
+        );
       }
       _thumbnailCache['$prefix$path'] = bytes;
     }
@@ -572,8 +614,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.detectQuickFolders(entries);
     }
     pane.thumbRequested.clear();
+    pane.thumbWanted.clear();
     pane.thumbRequestId = 0;
-    _requestThumbnails(pane);
     if (pane.pendingRecordHistory) {
       if (pane.historyIndex < pane.history.length - 1) {
         pane.history.removeRange(pane.historyIndex + 1, pane.history.length);
@@ -1192,6 +1234,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   Widget _buildEntryVisual(
+    _DirectoryPane pane,
     _FileEntry entry, {
     required bool local,
     required bool isRoot,
@@ -1199,7 +1242,11 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     required FarlinkTokens tokens,
   }) {
     final prefix = local ? 'L:' : 'R:';
-    final thumb = _thumbnailCache['$prefix${entry.path}'];
+    final key = '$prefix${entry.path}';
+    final thumb = _thumbnailCache[key];
+    if (thumb == null && !_thumbnailCache.containsKey(key)) {
+      _wantThumbnail(pane, entry);
+    }
     if (thumb != null && thumb.isNotEmpty) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(size >= 40 ? 8 : 4),
@@ -1207,7 +1254,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           thumb,
           width: size,
           height: size,
-          fit: BoxFit.cover,
+          // A folder or file icon must stay whole. A photo fills its tile.
+          fit: entry.directory ? BoxFit.contain : BoxFit.cover,
+          filterQuality: FilterQuality.medium,
+          gaplessPlayback: true,
           errorBuilder: (_, _, _) => Icon(
             _entryIcon(entry, isRoot),
             size: size * 0.72,
@@ -1246,19 +1296,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         final canSelect = _ready && !entry.link && pane.path != '@roots';
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: canSelect
-              ? () => setState(() {
-                  if (selected) {
-                    pane.selected.remove(entry.path);
-                  } else {
-                    pane.selected[entry.path] = entry;
-                  }
-                })
-              : (entry.directory && _ready && pane.path == '@roots'
-                    ? () => _load(pane, local: local, path: entry.path)
-                    : null),
-          onDoubleTap: entry.directory && _ready
-              ? () => _load(pane, local: local, path: entry.path)
+          onTap: canSelect || (entry.directory && _ready)
+              ? () => _tapEntry(pane, entry, local: local)
               : null,
           child: Container(
             padding: const EdgeInsets.all(6),
@@ -1279,6 +1318,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 Expanded(
                   child: Center(
                     child: _buildEntryVisual(
+                      pane,
                       entry,
                       local: local,
                       isRoot: pane.path == '@roots',
@@ -1848,19 +1888,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           '${entry.directory ? '文件夹' : '文件'} ${entry.name}${entry.link ? '，符号链接不可传输' : ''}',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: canSelect
-            ? () => setState(() {
-                if (selected) {
-                  pane.selected.remove(entry.path);
-                } else {
-                  pane.selected[entry.path] = entry;
-                }
-              })
-            : (entry.directory && _ready && pane.path == '@roots'
-                  ? () => _load(pane, local: local, path: entry.path)
-                  : null),
-        onDoubleTap: entry.directory && _ready
-            ? () => _load(pane, local: local, path: entry.path)
+        onTap: canSelect || (entry.directory && _ready)
+            ? () => _tapEntry(pane, entry, local: local)
             : null,
         child: Container(
           height: 34,
@@ -1885,6 +1914,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 child: Row(
                   children: [
                     _buildEntryVisual(
+                      pane,
                       entry,
                       local: local,
                       isRoot: pane.path == '@roots',
@@ -2489,7 +2519,10 @@ class _DirectoryPane {
   int rootsRequestId = 0;
   int quickAccessRequestId = 0;
   int thumbRequestId = 0;
+  bool thumbRequestScheduled = false;
   final Set<String> thumbRequested = <String>{};
+  // Insertion ordered: the most recently built rows are served first.
+  final Set<String> thumbWanted = <String>{};
   bool usedRememberedStartPath = false;
   bool loading = false;
   bool pendingRecordHistory = true;

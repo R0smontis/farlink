@@ -132,7 +132,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(ctrl.windowCommands, [true, false]);
       expect(ctrl.current.smallWindowMode, isFalse);
-      expect(ctrl.keys, isEmpty);
+      // The modifiers reach the host as they are pressed; U never does.
+      expect(ctrl.keys, [(0xa2, true), (0xa4, true)]);
       expect(HardwareKeyboard.instance.isControlPressed, isFalse);
       expect(HardwareKeyboard.instance.isAltPressed, isFalse);
 

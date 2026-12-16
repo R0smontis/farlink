@@ -45,6 +45,13 @@ constexpr size_t kPageEntries = 512;
 constexpr size_t kPageBytes = 45000;
 constexpr size_t kThumbnailBatch = 16;
 constexpr size_t kThumbnailBytes = 24 * 1024;  // 32 KiB after base64.
+// The system's picture of a file or folder: a preview where the platform has
+// one and its icon otherwise. An icon keeps its transparent background as
+// PNG. A photo is far smaller as JPEG.
+struct Preview {
+  std::string data;  // base64
+  const char* mime = "";
+};
 
 template <typename Map, typename Pred>
 void EraseMatching(Map& map, Pred predicate) {
@@ -166,42 +173,62 @@ Json QuickAccess(const std::function<bool()>& cancelled) {
   return result;
 }
 #ifdef _WIN32
-std::string Thumbnail(const fs::path& path, int size) {
+// The shell hands icons over with premultiplied alpha. A preview provider
+// without an alpha channel leaves that byte zero in every pixel.
+bool HasAlpha(HBITMAP handle) {
+  DIBSECTION section{};
+  if (GetObjectW(handle, static_cast<int>(sizeof(section)), &section) != static_cast<int>(sizeof(section)) ||
+      section.dsBm.bmBitsPixel != 32 || !section.dsBm.bmBits) return false;
+  const auto* pixels = static_cast<const BYTE*>(section.dsBm.bmBits);
+  const size_t count = static_cast<size_t>(section.dsBm.bmWidth) *
+                       static_cast<size_t>(std::abs(section.dsBm.bmHeight));
+  bool transparent = false, opaque = false;
+  for (size_t i = 0; i < count; ++i) {
+    const BYTE alpha = pixels[i * 4 + 3];
+    if (alpha != 0 && alpha != 255) return true;
+    (alpha ? opaque : transparent) = true;
+  }
+  return transparent && opaque;
+}
+Preview Thumbnail(const fs::path& path, int size) {
   ComPtr<IShellItemImageFactory> images;
   if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images)))) return {};
   HBITMAP handle = nullptr;
   if (FAILED(images->GetImage({size, size}, SIIGBF_RESIZETOFIT, &handle)) || !handle) return {};
+  const bool alpha = HasAlpha(handle);
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmap> bitmap;
   if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                  IID_PPV_ARGS(&factory))))
-    factory->CreateBitmapFromHBITMAP(handle, nullptr, WICBitmapIgnoreAlpha, &bitmap);
+    factory->CreateBitmapFromHBITMAP(handle, nullptr,
+        alpha ? WICBitmapUsePremultipliedAlpha : WICBitmapIgnoreAlpha, &bitmap);
   DeleteObject(handle);
   if (!bitmap) return {};
   UINT width = 0, height = 0;
-  BYTE jpeg[kThumbnailBytes];
+  BYTE encoded[kThumbnailBytes];
   ComPtr<IWICStream> stream;
   ComPtr<IWICBitmapEncoder> encoder;
   ComPtr<IWICBitmapFrameEncode> frame;
-  ComPtr<IWICBitmapSource> rgb;
-  auto format = GUID_WICPixelFormat24bppBGR;
+  ComPtr<IWICBitmapSource> pixels;
+  auto format = alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
   if (FAILED(bitmap->GetSize(&width, &height)) ||
-      FAILED(WICConvertBitmapSource(format, bitmap.Get(), &rgb)) ||
+      FAILED(WICConvertBitmapSource(format, bitmap.Get(), &pixels)) ||
       FAILED(factory->CreateStream(&stream)) ||
-      FAILED(stream->InitializeFromMemory(jpeg, static_cast<DWORD>(sizeof(jpeg)))) ||
-      FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+      FAILED(stream->InitializeFromMemory(encoded, static_cast<DWORD>(sizeof(encoded)))) ||
+      FAILED(factory->CreateEncoder(alpha ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg,
+                                    nullptr, &encoder)) ||
       FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
       FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
       FAILED(frame->SetSize(width, height)) || FAILED(frame->SetPixelFormat(&format)) ||
-      FAILED(frame->WriteSource(rgb.Get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
+      FAILED(frame->WriteSource(pixels.Get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
   ULARGE_INTEGER written{};
-  if (FAILED(stream->Seek({}, STREAM_SEEK_CUR, &written)) || written.QuadPart > sizeof(jpeg)) return {};
+  if (FAILED(stream->Seek({}, STREAM_SEEK_CUR, &written)) || written.QuadPart > sizeof(encoded)) return {};
   DWORD length = ((written.LowPart + 2) / 3) * 4 + 1;
   std::string result(length, '\0');
-  if (!CryptBinaryToStringA(jpeg, written.LowPart, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+  if (!CryptBinaryToStringA(encoded, written.LowPart, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
                             result.data(), &length)) return {};
   result.resize(length);
-  return result;
+  return {std::move(result), alpha ? "image/png" : "image/jpeg"};
 }
 #elif defined(__APPLE__) && TARGET_OS_OSX
 // This library is compiled as C++. Invoke the thread-safe NSWorkspace icon
@@ -249,38 +276,33 @@ CGImageRef PreviewImage(CFURLRef url, int size, bool directory) {
   }
   return WorkspaceIcon(url, size);
 }
-std::string Thumbnail(const fs::path& path, int size) {
-  std::error_code ec;
-  const bool directory = fs::is_directory(path, ec);
-  const auto& bytes = path.native();
-  auto url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(bytes.data()),
-                                                     static_cast<CFIndex>(bytes.size()), directory);
-  if (!url) return {};
-  auto image = PreviewImage(url, size, directory);
-  CFRelease(url);
-  if (!image) return {};
-  // Icons can be Retina representations. Constrain every source to the same
-  // pixel budget and composite transparent pixels before encoding JPEG.
+// Icons can be Retina representations. Constrain every source to the same
+// pixel budget. JPEG has no alpha, so that form is composited onto white.
+std::string EncodePreview(CGImageRef image, int size, bool transparent) {
   const auto width = CGImageGetWidth(image), height = CGImageGetHeight(image);
   auto space = CGColorSpaceCreateDeviceRGB();
-  auto context = CGBitmapContextCreate(nullptr, size, size, 8, 0, space, kCGImageAlphaNoneSkipLast);
+  auto context = CGBitmapContextCreate(nullptr, size, size, 8, 0, space,
+      transparent ? kCGImageAlphaPremultipliedLast : kCGImageAlphaNoneSkipLast);
   CGColorSpaceRelease(space);
   if (!context || !width || !height) {
     if (context) CGContextRelease(context);
-    CGImageRelease(image);
     return {};
   }
   const auto scale = static_cast<CGFloat>(size) / static_cast<CGFloat>(std::max(width, height));
   const auto w = static_cast<CGFloat>(width) * scale, h = static_cast<CGFloat>(height) * scale;
-  CGContextSetRGBFillColor(context, 1, 1, 1, 1);
-  CGContextFillRect(context, CGRectMake(0, 0, size, size));
+  if (transparent) {
+    CGContextClearRect(context, CGRectMake(0, 0, size, size));
+  } else {
+    CGContextSetRGBFillColor(context, 1, 1, 1, 1);
+    CGContextFillRect(context, CGRectMake(0, 0, size, size));
+  }
   CGContextDrawImage(context, CGRectMake((size - w) / 2, (size - h) / 2, w, h), image);
-  CGImageRelease(image);
   auto preview = CGBitmapContextCreateImage(context);
   CGContextRelease(context);
   if (!preview) return {};
   auto data = CFDataCreateMutable(nullptr, 0);
-  auto dest = CGImageDestinationCreateWithData(data, CFSTR("public.jpeg"), 1, nullptr);
+  auto dest = CGImageDestinationCreateWithData(
+      data, transparent ? CFSTR("public.png") : CFSTR("public.jpeg"), 1, nullptr);
   std::string result;
   if (dest) {
     CGImageDestinationAddImage(dest, preview, nullptr);
@@ -301,8 +323,29 @@ std::string Thumbnail(const fs::path& path, int size) {
   CGImageRelease(preview);
   return result;
 }
+Preview Thumbnail(const fs::path& path, int size) {
+  std::error_code ec;
+  const bool directory = fs::is_directory(path, ec);
+  const auto& bytes = path.native();
+  auto url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(bytes.data()),
+                                                     static_cast<CFIndex>(bytes.size()), directory);
+  if (!url) return {};
+  auto image = PreviewImage(url, size, directory);
+  CFRelease(url);
+  if (!image) return {};
+  const auto info = CGImageGetAlphaInfo(image);
+  Preview preview;
+  if (info != kCGImageAlphaNone && info != kCGImageAlphaNoneSkipFirst && info != kCGImageAlphaNoneSkipLast) {
+    preview = {EncodePreview(image, size, true), "image/png"};
+  }
+  // A detailed picture that only declares an alpha channel still fits as JPEG.
+  if (preview.data.empty()) preview = {EncodePreview(image, size, false), "image/jpeg"};
+  CGImageRelease(image);
+  if (preview.data.empty()) return {};
+  return preview;
+}
 #else
-std::string Thumbnail(const fs::path&, int) { return {}; }
+Preview Thumbnail(const fs::path&, int) { return {}; }
 #endif
 
 std::pair<std::string, size_t> ParseCursor(const std::string& cursor) {
@@ -631,9 +674,10 @@ FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const J
     if (!path.is_absolute()) return Failure("invalid_path");
     std::error_code ec;
     const auto status = fs::symlink_status(path, ec);
-    std::string data;
-    if (fs::is_regular_file(status) || fs::is_directory(status)) data = Thumbnail(path, size);
-    Json row{{"path", text}, {"data_b64", ""}, {"mime", data.empty() ? "" : "image/jpeg"}};
+    Preview preview;
+    if (fs::is_regular_file(status) || fs::is_directory(status)) preview = Thumbnail(path, size);
+    auto& data = preview.data;
+    Json row{{"path", text}, {"data_b64", ""}, {"mime", preview.mime}};
     if (!local) {
       const auto encoded = row.dump().size() + 1 + data.size();
       if (bytes + encoded > kPageBytes) {

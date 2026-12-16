@@ -195,13 +195,20 @@ validate_bundle() {
   [ -f "$1/Contents/MacOS/$APP_EXEC" ] && [ -x "$1/Contents/MacOS/$APP_EXEC" ]
 }
 # Keep Developer ID updates on the same Apple team, including certificate
-# renewals. Ad-hoc builds have no team and use the verified release digest.
+# renewals. A self-signed release has no team: its designated requirement pins
+# the certificate, and macOS privacy grants follow that same requirement.
+# Ad-hoc builds have neither and use the verified release digest.
 SIGNATURE=$(/usr/bin/codesign -dv --verbose=4 "$TARGET" 2>&1 || :)
 TEAM=''
+PINNED=''
 case "$SIGNATURE" in
   *'Authority=Developer ID Application:'*)
     TEAM=$(printf '%s\n' "$SIGNATURE" | /usr/bin/sed -n 's/^TeamIdentifier=//p')
     case "$TEAM" in ''|*[!A-Z0-9]*) fail 'Missing installed Developer ID team' ;; esac ;;
+  *'Signature=adhoc'*) ;;
+  *'Authority='*)
+    PINNED=$(/usr/bin/codesign -d -r- "$TARGET" 2>/dev/null | /usr/bin/sed -n 's/^designated => //p')
+    [ -n "$PINNED" ] || fail 'Missing installed signing requirement' ;;
 esac
 swap_bundles() {
   # Darwin RENAME_SWAP atomically exchanges two directories on one volume.
@@ -239,6 +246,8 @@ NEW_APP="$WORK/${TARGET##*/}"
 /usr/bin/ditto "$SRC_APP" "$NEW_APP"
 if [ -n "$TEAM" ]; then
   /usr/bin/codesign --verify --strict --deep -R="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM\"" "$NEW_APP" || fail 'Developer ID signature mismatch'
+elif [ -n "$PINNED" ]; then
+  /usr/bin/codesign --verify --strict --deep -R="$PINNED" "$NEW_APP" || fail 'Signing identity mismatch'
 fi
 /usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
 validate_bundle "$NEW_APP" || fail 'Copied bundle version does not match target release'

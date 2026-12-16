@@ -67,6 +67,12 @@ CrossDesk 会自动选择可用的采集方式，并尝试使用随 Windows 安�
 
 安装包只附带驱动文件（位于 `usbmmidd_v2`，许可文件随包提供），安装阶段不会安装虚拟显示器驱动。需要时由应用按现有流程处理；卸载 Farlink 不会移除已安装的驱动。如不再需要，可在设备管理器中卸载“USB Mobile Monitor Virtual Display”。
 
+## Windows 被控端的密码框或游戏不接受远程键盘
+
+部分受保护的密码输入框（例如 WeGame 登录框）和游戏会拒绝程序模拟出来的按键。安装版 Windows 被控端的 Farlink Service 会安装“Farlink Virtual Keyboard”虚拟键盘，远程按键经由它输入，Windows 将其视为真实键盘。便携版、未安装服务或开启隐私屏时仍使用模拟按键，这类输入框可能无法输入。移动端软键盘提交的整段文字同样属于模拟输入，请改用按键方式输入。
+
+虚拟键盘是用户态驱动，随安装包位于 `virtual_keyboard`。安装时会把随包附带、仅用于该驱动的签名证书加入本机的“受信任的根证书颁发机构”和“受信任的发布者”；卸载 Farlink 时一并移除键盘、驱动和证书。首次安装后若设备管理器提示需要重启，重启前即可使用。
+
 ## 修改密码后连接失败
 
 密码使用 6 位数字或英文字母，区分大小写。ID 模式修改时需连接服务器，等待成功并重新连接后使用新密码；IP 直连使用独立密码，修改成功后立即生效。控制端保存的旧密码需要重新输入。
@@ -112,6 +118,7 @@ CrossDesk 会自动选择可用的采集方式，并尝试使用随 Windows 安�
 | Privacy screen does not activate for a mobile connection | Use **Privacy screen** in the native mobile floating menu. Update both clients if the entry is missing. Automatic activation also requires the host setting and a supported user desktop; older or Web controllers connected at the same time may prevent it. |
 | Windows host has no monitor attached | CrossDesk automatically selects a capture method and tries the bundled virtual display. Check that CrossDesk Service is installed and running. Unattended mode prefers a saved resolution, otherwise 1920×1080. If the driver is unavailable, resolution and frame rate may be limited. Reconnect after attaching a physical monitor to check recovery. |
 | Removing the bundled virtual display driver | The installer ships the driver files but does not install the driver. Uninstalling Farlink does not remove a driver installed later; uninstall “USB Mobile Monitor Virtual Display” in Device Manager when it is no longer needed. |
+| A password field or game on a Windows host ignores the remote keyboard | Some protected password fields, such as the WeGame sign-in box, and some games refuse keys that a program injects. On an installed Windows host, Farlink Service installs the “Farlink Virtual Keyboard”, and Windows takes remote keys typed on it for those of a real keyboard. The portable edition, a host without the service, and a host with the privacy screen on still inject keys. Text committed by a phone IME is injected too; use the key layout instead. The keyboard is a user-mode driver in `virtual_keyboard`. Installing it adds the certificate that signs only this driver to the machine’s Trusted Root Certification Authorities and Trusted Publishers; uninstalling Farlink removes the keyboard, the driver and the certificate. |
 | Saved password no longer works | Copy the current password from the host’s ID or IP panel. Passwords are case-sensitive and spaces count. A compatible self-hosted signaling server can set longer ID passwords. An ID password change takes effect after server confirmation. The separate direct IP password takes effect after the host saves it. |
 | Correct password but device is not trusted | Copy the controller’s pairing information, add it to the host’s trusted list, and compare fingerprints. Mobile: Settings → This device’s pairing info. Older clients and the current terminal CLI do not support this restriction. |
 | Cannot find received files | Desktop: Settings → File Save Path. iOS: share from `Documents/Received`. Android / HarmonyOS: use the save/export action. Export Android files before disconnecting, as its temporary received files are cleared when the session ends. |

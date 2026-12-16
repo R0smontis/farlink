@@ -1,0 +1,92 @@
+; Farlink Virtual Keyboard: a UMDF 2 HID minidriver below mshidumdf.sys.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%Farlink%
+CatalogFile=FarlinkKeyboard.cat
+DriverVer=12/16/2026,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Farlink%=Farlink,NTamd64.10.0
+
+[Farlink.NTamd64.10.0]
+%KeyboardName%=Keyboard,Root\FarlinkKeyboard
+%ControlName%=Control,HID\FarlinkKeyboard&Col02
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+FarlinkKeyboard.dll=1
+
+[DestinationDirs]
+KeyboardFiles=12,UMDF
+
+[KeyboardFiles]
+FarlinkKeyboard.dll
+
+[Keyboard.NT]
+CopyFiles=KeyboardFiles
+
+[Keyboard.NT.hw]
+AddReg=Keyboard_Filter
+
+[Keyboard_Filter]
+HKR,,"LowerFilters",0x00010008,"WUDFRd"
+
+[Keyboard.NT.Services]
+AddService=WUDFRd,0x000001f8,WUDFRd_Service
+AddService=mshidumdf,0x000001fa,mshidumdf_Service
+
+[WUDFRd_Service]
+DisplayName=%ReflectorName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[mshidumdf_Service]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidumdf.sys
+
+[Keyboard.NT.Wdf]
+UmdfService="FarlinkKeyboard",Keyboard_Umdf
+UmdfServiceOrder=FarlinkKeyboard
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction=Copy
+UmdfFsContextUsePolicy=CanUseFsContext2
+
+[Keyboard_Umdf]
+UmdfLibraryVersion=2.15.0
+ServiceBinary="%12%\UMDF\FarlinkKeyboard.dll"
+
+; The collection the service writes key states to needs no driver of its own.
+; The driver types only what the service signed; this descriptor also keeps
+; other programs from holding the collection open, which would put off a
+; driver update or removal until Windows restarts.
+[Control.NT]
+Include=input.inf
+Needs=HID_Raw_Inst.NT
+
+[Control.NT.hw]
+AddReg=Control_Security
+
+[Control_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)"
+
+[Control.NT.Services]
+Include=input.inf
+Needs=HID_Raw_Inst.NT.Services
+
+[Strings]
+Farlink="Farlink"
+KeyboardName="Farlink Virtual Keyboard"
+ControlName="Farlink Virtual Keyboard Control"
+DiskName="Farlink Virtual Keyboard Driver"
+ReflectorName="Windows Driver Foundation - User-mode Driver Framework Reflector"

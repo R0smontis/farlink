@@ -59,6 +59,19 @@ function setup_targets()
         end
     end
 
+    -- Farlink Virtual Keyboard: Windows takes the keys of this user-mode
+    -- driver for those of a real keyboard. The service installs the package
+    -- from the directory beside it.
+    local function build_virtual_keyboard(target)
+        if not target:is_plat("windows") or target:arch() ~= "x64" then
+            return
+        end
+        os.vrunv("python", {
+            path.join(os.projectdir(), "apps/desktop/scripts/windows/build_virtual_keyboard.py"),
+            "--out", path.join(target:targetdir(), "virtual_keyboard"),
+            "--cache", path.join(target:autogendir(), "virtual_keyboard")})
+    end
+
     target("rd_log")
         set_kind("object")
         add_rules("crossdesk.build_identity")
@@ -1209,6 +1222,13 @@ function setup_targets()
             "libs/wire/include")
         add_files("apps/desktop/tests/windows_input_startup_test.cpp")
 
+    target("virtual_keyboard_keys_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/virtual_keyboard_keys_test.cpp")
+
     target("windows_keyboard_injection_test")
         set_kind("binary")
         set_default(false)
@@ -1529,9 +1549,11 @@ function setup_targets()
             add_deps("rd_log", "path_manager", "windows_unattended_config")
             add_packages("nlohmann_json")
             add_files("apps/desktop/src/platform/windows/service/service_host.cpp",
-                "apps/desktop/src/platform/windows/service/rdp_session_handoff.cpp")
+                "apps/desktop/src/platform/windows/service/rdp_session_handoff.cpp",
+                "apps/desktop/src/platform/windows/virtual_keyboard/virtual_keyboard.cpp")
             add_includedirs("libs/wire/include", "apps/desktop/src/platform/windows/screen_capturer")
-            add_syslinks("Advapi32", "Wtsapi32", "Ole32", "Userenv", "Shell32", "Setupapi", {public = true})
+            add_syslinks("Advapi32", "Wtsapi32", "Ole32", "Userenv", "Shell32", "Setupapi",
+                "Newdev", "Cfgmgr32", "Crypt32", "Bcrypt", {public = true})
 
         target("windows_unattended_security_test")
             set_kind("binary")
@@ -1806,7 +1828,10 @@ function setup_targets()
             add_syslinks("resolv")
             add_shflags("-Wl,-Bsymbolic", {force = true})
         end
-        after_build(copy_usbmmidd_package)
+        after_build(function (target)
+            copy_usbmmidd_package(target)
+            build_virtual_keyboard(target)
+        end)
     target_end()
 
 end

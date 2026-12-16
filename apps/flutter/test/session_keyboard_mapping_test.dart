@@ -110,25 +110,26 @@ void main() {
     final ctrl = _KeyboardController();
     await _mount(tester, ctrl);
     await tester.sendKeyDownEvent(_option);
-    expect(ctrl.wire, isEmpty);
+    expect(ctrl.wire, [(_peer, 0xa4, true)]);
     await tester.sendKeyEvent(_tab);
     await tester.sendKeyUpEvent(_option);
     expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 9, true), (_peer, 9, false), (_peer, 0xa4, false)]);
   });
 
-  testWidgets('remote pointer actions use held modifiers without sending them on hover', variant: mac, (tester) async {
+  testWidgets('a held modifier reaches the host on press and stays down until released', variant: mac, (tester) async {
     final ctrl = _KeyboardController();
     await _mount(tester, ctrl);
     final mouse = TestPointer(1, PointerDeviceKind.mouse);
     final center = tester.getCenter(find.byType(Texture));
-    await tester.sendKeyDownEvent(_control);
+    await tester.sendKeyDownEvent(_option);
+    expect(ctrl.wire, [(_peer, 0xa4, true)]);
     await tester.sendEventToBinding(mouse.hover(center));
-    expect(ctrl.wire, isEmpty);
     await tester.sendEventToBinding(mouse.down(center));
     await tester.sendEventToBinding(mouse.up());
-    await tester.sendKeyUpEvent(_control);
-    expect(ctrl.pointer, [(0, 0), (1, 1), (2, 1)]);
-    expect(ctrl.wire, [(_peer, 0xa3, true), (_peer, 0xa3, false)]);
+    expect(ctrl.wire, [(_peer, 0xa4, true)]);
+    await tester.sendKeyUpEvent(_option);
+    expect(ctrl.pointer, [(0, 1), (1, 1), (2, 1)]);
+    expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 0xa4, false)]);
   });
 
   testWidgets('swap change while held pairs old ups and maps the next stroke', variant: mac, (tester) async {
@@ -165,7 +166,11 @@ void main() {
     expect(viewport.hasPrimaryFocus, isTrue);
     await tester.sendKeyUpEvent(_tab);
     await tester.sendKeyUpEvent(_option);
-    expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 9, true), (_peer, 0xa4, false), (_peer, 9, false)]);
+    expect(ctrl.wire, [
+      (_peer, 0xa4, true), (_peer, 9, true),
+      (_peer, 0xe8, true), (_peer, 0xe8, false),
+      (_peer, 0xa4, false), (_peer, 9, false),
+    ]);
 
     ctrl.wire.clear();
     await tester.sendKeyDownEvent(_command);
@@ -205,12 +210,13 @@ void main() {
     expect(ctrl.viewportFocus, [(_peer, true), (_peer, false), ('other-peer', true), ('other-peer', false)]);
   });
 
-  testWidgets('same-device reconnect drops a pending modifier from the previous connection', variant: mac, (tester) async {
+  testWidgets('same-device reconnect retires a modifier held on the previous connection', variant: mac, (tester) async {
     final ctrl = _KeyboardController();
     await _mount(tester, ctrl);
     await tester.sendKeyDownEvent(_option);
     ctrl.show(binding: 2);
     await tester.pump();
+    ctrl.wire.clear();
     await tester.sendKeyUpEvent(_option);
     expect(ctrl.wire, isEmpty);
 
@@ -218,7 +224,7 @@ void main() {
     expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 9, true), (_peer, 9, false), (_peer, 0xa4, false)]);
   });
 
-  testWidgets('reserved and saved local shortcuts send neither the main key nor modifiers', variant: mac, (tester) async {
+  testWidgets('local shortcuts keep their main key here and let go of the forwarded modifiers', variant: mac, (tester) async {
     final ctrl = _KeyboardController(
       swap: true,
       shortcuts: ForegroundShortcuts.fromCore({
@@ -229,12 +235,19 @@ void main() {
     await _mount(tester, ctrl);
     await _chord(tester, _command, LogicalKeyboardKey.keyQ);
     await _chord(tester, _command, LogicalKeyboardKey.keyK);
-    expect(ctrl.wire, isEmpty);
+    expect(ctrl.wire, [
+      (_peer, 0xa2, true), (_peer, 0xa2, false),
+      (_peer, 0xa2, true), (_peer, 0xa2, false),
+    ]);
+    ctrl.wire.clear();
     await tester.sendKeyDownEvent(_command);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
     await tester.sendKeyUpEvent(_command);
-    expect(ctrl.wire, [(_peer, 0xa2, true), (_peer, 0x43, true), (_peer, 0x43, false), (_peer, 0xa2, false)]);
+    expect(ctrl.wire, [
+      (_peer, 0xa2, true), (_peer, 0xa2, false),
+      (_peer, 0xa2, true), (_peer, 0x43, true), (_peer, 0x43, false), (_peer, 0xa2, false),
+    ]);
     ctrl.wire.clear();
     await tester.sendKeyDownEvent(_control);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
@@ -242,7 +255,13 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
     await tester.sendKeyUpEvent(_control);
     expect(ctrl.fullscreen, isTrue);
-    expect(ctrl.wire, isEmpty);
+    // The swapped Control is the host's Win key: the unassigned key in between
+    // keeps its release from opening the Start menu.
+    expect(ctrl.wire, [
+      (_peer, 0x5c, true), (_peer, 0xa0, true),
+      (_peer, 0xe8, true), (_peer, 0xe8, false),
+      (_peer, 0x5c, false), (_peer, 0xa0, false),
+    ]);
   });
 
   testWidgets('inactive app releases and refuses keyboard input until resumed', variant: mac, (tester) async {
@@ -255,16 +274,24 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.sendKeyUpEvent(_option);
     await tester.sendKeyUpEvent(_tab);
-    expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 9, true), (_peer, 0xa4, false), (_peer, 9, false)]);
+    expect(ctrl.wire, [
+      (_peer, 0xa4, true), (_peer, 9, true),
+      (_peer, 0xe8, true), (_peer, 0xe8, false),
+      (_peer, 0xa4, false), (_peer, 9, false),
+    ]);
   });
 
-  testWidgets('a modifier held across app deactivation cannot become a tap on return', variant: mac, (tester) async {
+  testWidgets('a Win key held across app deactivation is released without a Start menu tap', variant: mac, (tester) async {
     final ctrl = _KeyboardController();
     await _mount(tester, ctrl);
     await tester.sendKeyDownEvent(_command);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.sendKeyUpEvent(_command);
-    expect(ctrl.wire, isEmpty);
+    expect(ctrl.wire, [
+      (_peer, 0x5b, true),
+      (_peer, 0xe8, true), (_peer, 0xe8, false),
+      (_peer, 0x5b, false),
+    ]);
   });
 }

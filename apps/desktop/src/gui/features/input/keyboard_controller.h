@@ -11,6 +11,9 @@
 #include "keyboard_state.h"
 #include "input_outcome.h"
 #include "pending_key_releases.h"
+#if _WIN32
+#include "platform/windows/virtual_keyboard/virtual_keyboard_keys.h"
+#endif
 #include "window_shift_state.h"
 
 namespace crossdesk {
@@ -67,6 +70,10 @@ private:
   // Successful new input supersedes cleanup of an older press of that key.
   PendingKeyReleases pending_key_releases_;
   uint32_t last_release_retry_tick_ = 0;
+#if _WIN32
+  // Remote keys held on the virtual keyboard. Guarded by remote_input_mutex_.
+  virtual_keyboard::Keys virtual_keys_;
+#endif
 };
 
 } // namespace crossdesk

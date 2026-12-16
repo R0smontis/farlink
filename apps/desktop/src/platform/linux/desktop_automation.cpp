@@ -305,7 +305,7 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
   }
   return apps;
 }
-std::string DesktopApplicationIcon(const DesktopApplication& app) {
+std::string DesktopApplicationIcon(const DesktopApplication& app, int edge) {
   static const PixbufApi api;
   if (!api.load || !api.save || !api.unref || !api.free || app.icon.empty()) return {};
   fs::path icon = app.icon;
@@ -320,12 +320,13 @@ std::string DesktopApplicationIcon(const DesktopApplication& app) {
   }
   std::error_code ec;
   if (!fs::is_regular_file(icon, ec)) return {};
-  auto* bitmap = api.load(icon.c_str(), 32, 32, 0, nullptr);
+  auto* bitmap = api.load(icon.c_str(), edge, edge, 0, nullptr);
   if (!bitmap) return {};
   char* buffer = nullptr;
   size_t size = 0;
   std::string encoded;
-  if (api.save(bitmap, &buffer, &size, "png", nullptr, static_cast<char*>(nullptr)) && size <= 8192) {
+  if (api.save(bitmap, &buffer, &size, "png", nullptr, static_cast<char*>(nullptr)) &&
+      size <= kDesktopIconBase64 / 4 * 3) {
     encoded.resize(4 * ((size + 2) / 3));
     EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),
                     reinterpret_cast<const unsigned char*>(buffer), static_cast<int>(size));

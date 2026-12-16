@@ -33,7 +33,10 @@ struct DesktopApplication {
 // by a bounded, connection-scoped snapshot until expiry or a mutating action.
 nlohmann::json DesktopCapabilities();
 std::vector<DesktopApplication> DesktopInstalledApps();
-std::string DesktopApplicationIcon(const DesktopApplication& app);
+// One icon always fits a control frame beside its row.
+inline constexpr size_t kDesktopIconBase64 = 32000;
+// A base64 PNG of at most size x size pixels and kDesktopIconBase64 characters.
+std::string DesktopApplicationIcon(const DesktopApplication& app, int size);
 bool DesktopUninstaller(const std::string& name);
 DesktopSnapshot DesktopWindows();
 DesktopSnapshot DesktopTree(int pid, int limit, int depth);

@@ -139,7 +139,8 @@ void main() {
       await tester.sendKeyUpEvent(_slash);
       await tester.pumpAndSettle();
       expect(_toolbarVisible(tester), isTrue);
-      expect(ctrl.input, isEmpty);
+      // Control reaches the host as it is pressed; the backslash never does.
+      expect(ctrl.input, [(0xa2, true)]);
 
       await tester.tap(
         find.descendant(

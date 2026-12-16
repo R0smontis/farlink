@@ -6,6 +6,7 @@
 #include <string>
 
 #include "../autostart_task.h"
+#include "../virtual_keyboard/virtual_keyboard.h"
 #include "input_service_security.h"
 #include "service_host.h"
 #include "unattended_config.h"
@@ -107,6 +108,12 @@ int main(int argc, char* argv[]) {
   }
   if (command == "--uninstall") {
     bool success = crossdesk::UninstallCrossDeskService();
+    // The stopped service no longer holds the keyboard open.
+    if (success) {
+      crossdesk::virtual_keyboard::Remove(
+          std::filesystem::path(GetExecutablePath()).parent_path() /
+          crossdesk::virtual_keyboard::kPackageDirectory);
+    }
     std::cout << (success ? "uninstall ok" : "uninstall failed") << std::endl;
     return success ? 0 : 1;
   }

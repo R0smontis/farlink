@@ -146,28 +146,6 @@ void _dispatchSessionToolIntent(
       );
     case SessionToolIntent.privacy:
       ctrl.setPrivacyScreen(true);
-    case SessionToolIntent.shutdown:
-      unawaited(
-        ctrl.sendPowerAction(
-          remoteId: session.remoteId,
-          op: 'shutdown_remote_bound',
-          displayBinding: session.displays.binding,
-        ),
-      );
-    case SessionToolIntent.reboot:
-      unawaited(
-        ctrl.sendPowerAction(
-          remoteId: session.remoteId,
-          op: 'reboot_remote_bound',
-          displayBinding: session.displays.binding,
-        ),
-      );
-    case SessionToolIntent.launchApp:
-      final cmd = ctrl.pendingQuickLaunchCommand;
-      ctrl.pendingQuickLaunchCommand = null;
-      if (cmd != null && cmd.isNotEmpty) {
-        ctrl.launchRemoteApp(session.remoteId, cmd);
-      }
   }
 }
 

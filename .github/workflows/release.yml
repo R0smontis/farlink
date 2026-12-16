@@ -227,6 +227,13 @@ jobs:
             --build-name="$BASE_VERSION" --build-number="$IOS_BUILD"
 
       - name: Package and verify macOS DMG
+        env:
+          MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+          # SHA-1 of the fixed self-signed certificate. macOS keys Screen
+          # Recording and Accessibility grants to this identity, so every
+          # release must carry it for the grants to survive an update.
+          MACOS_CODESIGN_SHA1: 4B1F21A1D7154AB725DE78A874F1B124419FFDE8
         run: |
           set -euo pipefail
           built_app='apps/flutter/build/macos/Build/Products/Release/farlink_app.app'
@@ -257,7 +264,37 @@ jobs:
           lipo "$app/Contents/MacOS/$exec_name" -verify_arch arm64
           lipo "$app/Contents/Frameworks/libfarlink_core.dylib" -verify_arch arm64
 
-          codesign --force --deep --sign - "$app"
+          signing='adhoc'
+          if [[ -n "${MACOS_CODESIGN_P12_BASE64:-}" ]]; then
+            keychain="$RUNNER_TEMP/farlink-signing.keychain-db"
+            keychain_password=$(uuidgen)
+            p12="$RUNNER_TEMP/farlink-signing.p12"
+            printf '%s' "$MACOS_CODESIGN_P12_BASE64" | base64 --decode > "$p12"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$p12" -k "$keychain" -P "$MACOS_CODESIGN_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+            rm -f "$p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+            if ! security find-identity -p codesigning "$keychain" | grep -q "$MACOS_CODESIGN_SHA1"; then
+              echo "The signing secret does not hold the pinned identity $MACOS_CODESIGN_SHA1" >&2
+              exit 1
+            fi
+            # A self-signed identity is untrusted, so it is addressed by hash
+            # in its own keychain. The user search list stays untouched.
+            codesign --force --deep --keychain "$keychain" --sign "$MACOS_CODESIGN_SHA1" "$app"
+            security delete-keychain "$keychain"
+            pinned=$(printf '%s' "$MACOS_CODESIGN_SHA1" | tr 'A-F' 'a-f')
+            requirement=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^designated => //p')
+            if [[ "$requirement" != *"H\"$pinned\""* ]]; then
+              echo "Unexpected designated requirement: $requirement" >&2
+              exit 1
+            fi
+            signing="self-signed:$pinned"
+          else
+            echo '::warning::MACOS_CODESIGN_P12_BASE64 is not set. The app is ad-hoc signed, so macOS asks for its privacy permissions again after every update.'
+            codesign --force --deep --sign - "$app"
+          fi
           codesign --verify --deep --strict --verbose=2 "$app"
 
           ln -s /Applications "$staging/Applications"
@@ -273,7 +310,7 @@ jobs:
           lipo "$mounted_app/Contents/Frameworks/libfarlink_core.dylib" -verify_arch arm64
           codesign --verify --deep --strict --verbose=2 "$mounted_app"
 
-          printf '%s\n' "stack=flutter" "farlink_commit=$FARLINK_SOURCE" "minirtc_commit=$FARLINK_MINIRTC" > "$out/macos-verification.txt"
+          printf '%s\n' "stack=flutter" "farlink_commit=$FARLINK_SOURCE" "minirtc_commit=$FARLINK_MINIRTC" "signing=$signing" > "$out/macos-verification.txt"
           (cd "$out" && shasum -a 256 "$dmg" > SHA256SUMS.macos.txt)
 
       - name: Upload macOS release artifact
@@ -405,6 +442,10 @@ jobs:
             'usbmmidd_v2/mttvdd/MttVDD.dll',
             'usbmmidd_v2/mttvdd/vdd_settings.xml',
             'usbmmidd_v2/mttvdd/LICENSE',
+            'virtual_keyboard/FarlinkKeyboard.inf',
+            'virtual_keyboard/FarlinkKeyboard.cat',
+            'virtual_keyboard/FarlinkKeyboard.dll',
+            'virtual_keyboard/FarlinkKeyboard.cer',
             'farlink_app.exe',
             'farlink_core.dll',
             'farlink_service.exe',
@@ -426,6 +467,18 @@ jobs:
               throw "Invalid Super Screen driver signature: $file ($($signature.Status))"
             }
           }
+          # The keyboard driver is signed with a certificate made for this
+          # build alone. The installed service trusts the one in the package.
+          $keyboard = "$app/virtual_keyboard"
+          $signer = (Get-AuthenticodeSignature -LiteralPath "$keyboard/FarlinkKeyboard.cat").SignerCertificate
+          $shipped = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath "$keyboard/FarlinkKeyboard.cer").Path)
+          if (!$signer -or $signer.Thumbprint -ne $shipped.Thumbprint) {
+            throw 'The virtual keyboard catalog is not signed with the certificate in its package'
+          }
+          $catalog = Test-FileCatalog -Path $keyboard -CatalogFilePath "$keyboard/FarlinkKeyboard.cat" -FilesToSkip 'FarlinkKeyboard.cer' -Detailed
+          if ($catalog.Status -ne 'Valid') {
+            throw "The virtual keyboard catalog does not match its files: $($catalog.Status)"
+          }
           @'
           import struct
           import sys
@@ -441,7 +494,7 @@ jobs:
               machine = struct.unpack_from('<H', data, pe_offset + 4)[0]
               if machine != 0x8664:
                   raise SystemExit(f'{path} has unexpected PE machine 0x{machine:04x}, expected 0x8664')
-          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll" "$app/farlink_service.exe" "$app/farlink_session_helper.exe" "$app/farlink_privacy_cursor_helper.exe" "$app/wgc_plugin.dll"
+          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll" "$app/farlink_service.exe" "$app/farlink_session_helper.exe" "$app/farlink_privacy_cursor_helper.exe" "$app/wgc_plugin.dll" "$app/virtual_keyboard/FarlinkKeyboard.dll"
 
           $version = $env:ASSET_VERSION
           $versionMatch = [regex]::Match($version, '^(?<major>[0-9]+)\.(?<minor>[0-9]+)\.(?<patch>[0-9]+)(?:\.(?<build>[0-9]+))?(?:-(?<pre>[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?$')

@@ -2,6 +2,8 @@
 
 #include <Windows.h>
 #include <UIAutomation.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -174,6 +176,59 @@ bool ShortcutTarget(const fs::path& path, fs::path& target, std::wstring& argume
   if (SUCCEEDED(link->GetArguments(buffer, static_cast<int>(std::size(buffer))))) arguments = buffer;
   return true;
 }
+// A Steam or Epic game on the desktop is an Internet shortcut with the
+// launcher's own URL scheme. A link to a web page is not an application.
+bool ProtocolShortcut(const fs::path& path, std::wstring& url) {
+  wchar_t buffer[2084]{};
+  const DWORD length = GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", buffer,
+                                                static_cast<DWORD>(std::size(buffer)), path.c_str());
+  if (!length || length >= std::size(buffer) - 1) return false;
+  url.assign(buffer, length);
+  const auto scheme = url.find(L':');
+  if (scheme == std::wstring::npos || scheme < 2) return false;
+  for (const wchar_t* web : {L"http", L"https", L"ftp", L"file"}) {
+    if (scheme == wcslen(web) && _wcsnicmp(url.c_str(), web, scheme) == 0) return false;
+  }
+  return true;
+}
+// The icon of what the shortcut starts. The shell adds its shortcut arrow to
+// the icon of the .lnk file itself and offers that one at 32 pixels only.
+HICON ApplicationIcon(const fs::path& path, UINT size) {
+  std::wstring file = path.native();
+  int index = 0;
+  wchar_t buffer[4096]{};
+  const auto extension = path.extension();
+  if (_wcsicmp(extension.c_str(), L".lnk") == 0) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> persist;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+        SUCCEEDED(link.As(&persist)) && SUCCEEDED(persist->Load(path.c_str(), STGM_READ))) {
+      if (SUCCEEDED(link->GetIconLocation(buffer, static_cast<int>(std::size(buffer)), &index)) && buffer[0]) {
+        wchar_t expanded[4096]{};
+        const DWORD length = ExpandEnvironmentStringsW(buffer, expanded, static_cast<DWORD>(std::size(expanded)));
+        file = length && length <= std::size(expanded) ? expanded : buffer;
+      } else if (link->GetPath(buffer, static_cast<int>(std::size(buffer)), nullptr, 0) == S_OK) {
+        file = buffer;
+        index = 0;
+      }
+    }
+  } else if (_wcsicmp(extension.c_str(), L".url") == 0 &&
+             GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"", buffer,
+                                      static_cast<DWORD>(std::size(buffer)), path.c_str())) {
+    file = buffer;
+    index = static_cast<int>(GetPrivateProfileIntW(L"InternetShortcut", L"IconIndex", 0, path.c_str()));
+  }
+  HICON icon = nullptr;
+  if (SHDefExtractIconW(file.c_str(), index, 0, &icon, nullptr, size) == S_OK && icon) return icon;
+  // Not an icon resource, such as a script. The image list has its type icon
+  // without any overlay.
+  SHFILEINFOW info{};
+  ComPtr<IImageList> icons;
+  if (!SHGetFileInfoW(file.c_str(), 0, &info, static_cast<UINT>(sizeof(info)), SHGFI_SYSICONINDEX) ||
+      FAILED(SHGetImageList(size > 32 ? SHIL_EXTRALARGE : SHIL_LARGE, IID_PPV_ARGS(&icons)))) return nullptr;
+  icons->GetIcon(info.iIcon, ILD_TRANSPARENT, &icon);
+  return icon;
+}
 } // namespace
 nlohmann::json DesktopCapabilities() {
   return {{"available", true}, {"backend", "windows-uia"}, {"windows", true}, {"tree", true},
@@ -195,15 +250,19 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
       const auto& path = it->path();
       const auto extension = path.extension();
       const bool shortcut = _wcsicmp(extension.c_str(), L".lnk") == 0;
-      if ((!shortcut && _wcsicmp(extension.c_str(), L".exe") != 0) || !LocalFile(path)) continue;
+      const bool protocol = _wcsicmp(extension.c_str(), L".url") == 0;
+      if ((!shortcut && !protocol && _wcsicmp(extension.c_str(), L".exe") != 0) || !LocalFile(path)) continue;
       auto name = PathText(path.stem());
       if (name.empty() || DesktopUninstaller(name)) continue;
       fs::path target = path;
       std::wstring arguments;
-      if (shortcut && (!ShortcutTarget(path, target, arguments) || DesktopUninstaller(PathText(target.stem())))) continue;
+      if (protocol ? !ProtocolShortcut(path, arguments)
+                   : shortcut && (!ShortcutTarget(path, target, arguments) ||
+                                  DesktopUninstaller(PathText(target.stem())))) continue;
       auto text = PathText(path);
       if (text.size() > 4096) continue;
-      auto key = target.native();
+      // Two shortcuts to one URL are one application, whatever they are named.
+      auto key = protocol ? std::wstring() : target.native();
       CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
       if (!seen.emplace(std::move(key), std::move(arguments)).second) continue;
       apps.push_back({std::move(name), std::move(text), {}});
@@ -211,42 +270,47 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
   }
   return apps;
 }
-std::string DesktopApplicationIcon(const DesktopApplication& app) {
+std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   InitializeApartment();
-  SHFILEINFOW info{};
-  if (!SHGetFileInfoW(Wide(app.path).c_str(), 0, &info, static_cast<UINT>(sizeof(info)),
-                      SHGFI_ICON | SHGFI_LARGEICON) || !info.hIcon) return {};
+  const HICON icon = ApplicationIcon(fs::path(Wide(app.path)), static_cast<UINT>(size));
+  if (!icon) return {};
   // WIC handles the icon mask and alpha channel, including high-DPI icons.
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmap> bitmap;
   const HRESULT created = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                             IID_PPV_ARGS(&factory));
-  if (SUCCEEDED(created)) factory->CreateBitmapFromHICON(info.hIcon, &bitmap);
-  DestroyIcon(info.hIcon);
+  if (SUCCEEDED(created)) factory->CreateBitmapFromHICON(icon, &bitmap);
+  DestroyIcon(icon);
   if (!bitmap) return {};
-  ComPtr<IWICBitmapScaler> scaler;
-  ComPtr<IWICStream> stream;
-  ComPtr<IWICBitmapEncoder> encoder;
-  ComPtr<IWICBitmapFrameEncode> frame;
-  BYTE png[8192];
-  auto format = GUID_WICPixelFormat32bppBGRA;
-  if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-      FAILED(scaler->Initialize(bitmap.Get(), 32, 32, WICBitmapInterpolationModeFant)) ||
-      FAILED(factory->CreateStream(&stream)) ||
-      FAILED(stream->InitializeFromMemory(png, static_cast<DWORD>(sizeof(png)))) ||
-      FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
-      FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
-      FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
-      FAILED(frame->SetSize(32, 32)) || FAILED(frame->SetPixelFormat(&format)) ||
-      FAILED(frame->WriteSource(scaler.Get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
-  ULARGE_INTEGER written{};
-  if (FAILED(stream->Seek({}, STREAM_SEEK_CUR, &written)) || written.QuadPart > sizeof(png)) return {};
-  DWORD length = ((written.LowPart + 2) / 3) * 4 + 1;
-  std::string result(length, '\0');
-  if (!CryptBinaryToStringA(png, written.LowPart, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
-                            result.data(), &length)) return {};
-  result.resize(length);
-  return result;
+  std::vector<BYTE> png(kDesktopIconBase64 / 4 * 3);
+  // The stream ends where the base64 bound does. A detailed icon that does
+  // not fit at the requested size is sent smaller.
+  for (UINT edge = static_cast<UINT>(size); edge >= 16; edge /= 2) {
+    ComPtr<IWICBitmapScaler> scaler;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    auto format = GUID_WICPixelFormat32bppBGRA;
+    ULARGE_INTEGER written{};
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(bitmap.Get(), edge, edge, WICBitmapInterpolationModeFant)) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(png.data(), static_cast<DWORD>(png.size()))) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(edge, edge)) || FAILED(frame->SetPixelFormat(&format)) ||
+        FAILED(frame->WriteSource(scaler.Get(), nullptr)) || FAILED(frame->Commit()) ||
+        FAILED(encoder->Commit()) || FAILED(stream->Seek({}, STREAM_SEEK_CUR, &written)) ||
+        written.QuadPart > png.size()) continue;
+    DWORD length = ((written.LowPart + 2) / 3) * 4 + 1;
+    std::string result(length, '\0');
+    if (!CryptBinaryToStringA(png.data(), written.LowPart, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              result.data(), &length)) return {};
+    result.resize(length);
+    return result;
+  }
+  return {};
 }
 DesktopSnapshot DesktopWindows() {
   DesktopSnapshot result;
@@ -300,8 +364,10 @@ nlohmann::json DesktopLaunch(const std::string& application) {
   fs::path target;
   std::wstring arguments;
   const bool shortcut = _wcsicmp(path.extension().c_str(), L".lnk") == 0;
+  const bool protocol = _wcsicmp(path.extension().c_str(), L".url") == 0;
   if (!LocalFile(path) || (shortcut ? !ShortcutTarget(path, target, arguments)
-                                    : _wcsicmp(path.extension().c_str(), L".exe") != 0))
+                           : protocol ? !ProtocolShortcut(path, arguments)
+                           : _wcsicmp(path.extension().c_str(), L".exe") != 0))
     throw std::invalid_argument("APPLICATION_UNAVAILABLE");
   const auto directory = path.parent_path();
   SHELLEXECUTEINFOW info{};
@@ -309,7 +375,7 @@ nlohmann::json DesktopLaunch(const std::string& application) {
   info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
   info.lpVerb = L"open";
   info.lpFile = path.c_str();
-  info.lpDirectory = shortcut ? nullptr : directory.c_str();
+  info.lpDirectory = shortcut || protocol ? nullptr : directory.c_str();
   info.nShow = SW_SHOWNORMAL;
   if (!ShellExecuteExW(&info)) throw std::runtime_error("UI_ACTION_FAILED");
   return {{"accepted", true}};

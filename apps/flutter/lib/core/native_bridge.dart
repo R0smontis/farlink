@@ -20,7 +20,6 @@ class FarlinkNativeBridge {
   static VoidCallback? _onFileTransferWindowCloseRequested;
   static void Function(double dx, double dy)? _onRelativeMouseDelta;
   static ValueChanged<bool>? _onPointerLockChanged;
-  static VoidCallback? _onPointerLockAltReleased;
   static void Function(
     int vk,
     bool down,
@@ -28,6 +27,7 @@ class FarlinkNativeBridge {
     bool ctrl,
     bool shift,
     bool win,
+    bool forced,
   )? _onInterceptedKey;
 
   static void _syncMethodCallHandler() {
@@ -39,7 +39,6 @@ class FarlinkNativeBridge {
         _onFileTransferWindowCloseRequested == null &&
         _onRelativeMouseDelta == null &&
         _onPointerLockChanged == null &&
-        _onPointerLockAltReleased == null &&
         _onInterceptedKey == null) {
       _channel.setMethodCallHandler(null);
       return;
@@ -70,8 +69,6 @@ class FarlinkNativeBridge {
           if (call.arguments case {'locked': final bool locked}) {
             _onPointerLockChanged?.call(locked);
           }
-        case 'onPointerLockAltReleased':
-          _onPointerLockAltReleased?.call();
         case 'onInterceptedKey':
           if (call.arguments case final Map args) {
             final vk = (args['vk'] as num?)?.toInt();
@@ -83,6 +80,7 @@ class FarlinkNativeBridge {
                 args['ctrl'] == true,
                 args['shift'] == true,
                 args['win'] == true,
+                args['forced'] == true,
               );
             }
           }
@@ -131,11 +129,9 @@ class FarlinkNativeBridge {
   static void setPointerLockHandlers({
     void Function(double dx, double dy)? onRelativeMouseDelta,
     ValueChanged<bool>? onPointerLockChanged,
-    VoidCallback? onPointerLockAltReleased,
   }) {
     _onRelativeMouseDelta = onRelativeMouseDelta;
     _onPointerLockChanged = onPointerLockChanged;
-    _onPointerLockAltReleased = onPointerLockAltReleased;
     _syncMethodCallHandler();
   }
 
@@ -147,6 +143,7 @@ class FarlinkNativeBridge {
       bool ctrl,
       bool shift,
       bool win,
+      bool forced,
     )? handler,
   ) {
     _onInterceptedKey = handler;
@@ -435,15 +432,11 @@ class FarlinkNativeBridge {
     }
   }
 
-  static Future<bool> setPointerLock(
-    bool enabled, {
-    bool temporary = false,
-  }) async {
+  static Future<bool> setPointerLock(bool enabled) async {
     if (!Platform.isMacOS && !Platform.isWindows) return false;
     try {
       return await _channel.invokeMethod<bool>('setPointerLock', {
             'enabled': enabled,
-            if (!enabled && temporary) 'temporary': true,
           }) ==
           true;
     } on MissingPluginException {

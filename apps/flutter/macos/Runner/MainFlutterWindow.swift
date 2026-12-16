@@ -1,6 +1,30 @@
 import Cocoa
 import FlutterMacOS
 
+/// Flutter 3.50's back-buffer cache can hand a frame a surface of another
+/// size while a window's size flips back and forth, as it does when the title
+/// bar is double-clicked. Impeller then finds no colour attachment and the
+/// raster thread reads a null texture (flutter/flutter#185394, fixed upstream
+/// after this release). A surface of the wrong size is refused here, so the
+/// engine allocates one that fits.
+enum SurfaceCacheGuard {
+  static func install() {
+    let selector = NSSelectorFromString("removeSurfaceForSize:")
+    guard let cache = NSClassFromString("FlutterBackBufferCache"),
+          let method = class_getInstanceMethod(cache, selector) else { return }
+    typealias Take = @convention(c) (AnyObject, Selector, CGSize) -> AnyObject?
+    let take = unsafeBitCast(method_getImplementation(method), to: Take.self)
+    let guarded: @convention(block) (AnyObject, CGSize) -> AnyObject? = { cache, size in
+      guard let surface = take(cache, selector, size) else { return nil }
+      // An engine that names the size differently keeps its own behaviour.
+      guard surface.responds(to: NSSelectorFromString("size")),
+            let actual = surface.value(forKey: "size") as? NSValue else { return surface }
+      return actual.sizeValue == size ? surface : nil
+    }
+    method_setImplementation(method, imp_implementationWithBlock(guarded))
+  }
+}
+
 class MainFlutterWindow: NSWindow {
   var closeToTrayEnabled = true
 
@@ -16,6 +40,7 @@ class MainFlutterWindow: NSWindow {
   }
 
   override func awakeFromNib() {
+    SurfaceCacheGuard.install()
     let engine = FlutterEngine(
       name: "io.flutter",
       project: nil,

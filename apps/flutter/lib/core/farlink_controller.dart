@@ -35,7 +35,7 @@ enum HomeSection { deviceDetail, allDevices, remoteAssist, favorites, settings }
 
 enum FarlinkThemeMode { system, light, dark }
 
-enum SessionToolIntent { files, ports, privacy, shutdown, reboot, launchApp }
+enum SessionToolIntent { files, ports, privacy }
 
 enum ReceiveDirectoryResult {
   saved,
@@ -106,6 +106,9 @@ class RemoteInstalledApp {
   final String name;
   final String path;
   final String iconBase64;
+
+  RemoteInstalledApp withIcon(String iconBase64) =>
+      RemoteInstalledApp(name: name, path: path, iconBase64: iconBase64);
 }
 
 class MobileUpdateState {
@@ -1527,7 +1530,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   int _mobileSavedQualityPreset = 2;
   int _mobileSavedTargetFps = 60;
   String _lastClipboardFileState = 'idle';
-  String? pendingQuickLaunchCommand;
+  // Data-only connections opened for a home page tool, by number of users.
+  final _toolConnections = <String, int>{};
 
   void addQuickLaunch(
     String deviceId,
@@ -1606,65 +1610,328 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _saveLocalUiPrefs();
   }
 
-  Future<List<RemoteInstalledApp>> fetchRemoteInstalledApps(
+  /// Adopts the icons the host now sends for applications that were added
+  /// earlier, such as the sharper ones a newer host renders.
+  void refreshQuickLaunchIcons(String deviceId, List<RemoteInstalledApp> apps) {
+    final existing = state.quickLaunchByDevice[deviceId];
+    if (existing == null || existing.isEmpty) return;
+    final icons = {
+      for (final app in apps)
+        if (app.iconBase64.isNotEmpty) app.path.toLowerCase(): app.iconBase64,
+    };
+    var changed = false;
+    final updated = <QuickLaunchItem>[];
+    for (final item in existing) {
+      final icon = icons[item.command.toLowerCase()];
+      if (icon == null || icon == item.iconBase64) {
+        updated.add(item);
+        continue;
+      }
+      changed = true;
+      updated.add(
+        QuickLaunchItem(
+          id: item.id,
+          title: item.title,
+          command: item.command,
+          iconBase64: icon,
+        ),
+      );
+    }
+    if (!changed) return;
+    state = state.copyWith(
+      quickLaunchByDevice: {...state.quickLaunchByDevice, deviceId: updated},
+    );
+    _saveLocalUiPrefs();
+  }
+
+  /// The session of [device], whichever route its connection took.
+  RemoteSessionState? sessionForDevice(DeviceEntry device) {
+    for (final s in state.snapshot.sessions) {
+      if (s.remoteId == device.id) return s;
+      final lan = s.lanDeviceId;
+      if (lan.isNotEmpty && (lan == device.lanDeviceId || lan == device.id)) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  // A connection with no control window. Its media stays paused, so the host
+  // captures and encodes nothing for it.
+  String? _openDataConnection(
+    FarlinkCoreFfi ffi,
+    DeviceEntry device, {
+    String password = '',
+    bool rememberPassword = false,
+  }) {
+    final preferDirect = device.preferredConnectionMode == 'direct';
+    final lanAddr = device.preferredLanAddress.isNotEmpty
+        ? device.preferredLanAddress
+        : device.lanAddress;
+    final lanPort = device.preferredLanAddress.isNotEmpty
+        ? device.preferredLanPort
+        : device.lanPort;
+    String? remoteId;
+    if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
+      remoteId = ffi.connectLan(
+        address: lanAddr,
+        port: lanPort > 0 ? lanPort : 9095,
+        password: password,
+        rememberPassword: rememberPassword,
+        savedDeviceId: device.lanDeviceId,
+        viewOnly: false,
+      );
+    } else {
+      final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
+      final rc = ffi.connect(
+        remoteId: cleaned,
+        password: password,
+        rememberPassword: rememberPassword,
+        viewOnly: false,
+      );
+      if (rc == 0) remoteId = cleaned;
+    }
+    if (remoteId != null) setSessionMediaPaused(remoteId, true);
+    return remoteId;
+  }
+
+  RemoteSessionState? _sessionById(String remoteId) =>
+      state.snapshot.sessions.where((s) => s.remoteId == remoteId).firstOrNull;
+
+  Future<bool> _awaitSessionConnected(String remoteId) async {
+    final started = DateTime.now();
+    var seen = false;
+    while (mounted) {
+      _pullSnapshot(force: true);
+      final session = _sessionById(remoteId);
+      final elapsed = DateTime.now().difference(started);
+      if (session != null) {
+        seen = true;
+        if (session.isConnected) return true;
+        if (session.isFailed) return false;
+      } else if (seen || elapsed > const Duration(seconds: 3)) {
+        return false;
+      }
+      if (elapsed > const Duration(seconds: 25)) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    }
+    return false;
+  }
+
+  /// Runs [action] over a connection to [device] without opening a control
+  /// window. An open session is shared and left as it was.
+  Future<T?> withDeviceConnection<T>(
+    DeviceEntry device, {
+    String password = '',
+    bool rememberPassword = false,
+    required Future<T?> Function(String remoteId) action,
+  }) async {
+    final ffi = _ffi;
+    if (ffi == null || state.mobileViewer) return null;
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final existing = sessionForDevice(device);
+    var remoteId = existing != null && !existing.isFailed
+        ? existing.remoteId
+        : null;
+    if (remoteId == null) {
+      remoteId = _openDataConnection(
+        ffi,
+        device,
+        password: password,
+        rememberPassword: rememberPassword,
+      );
+      if (remoteId == null) {
+        emitToast('无法连接「$name」', isError: true);
+        return null;
+      }
+      _toolConnections[remoteId] = 1;
+    } else if (_toolConnections.containsKey(remoteId)) {
+      _toolConnections[remoteId] = _toolConnections[remoteId]! + 1;
+    }
+    try {
+      if (!await _awaitSessionConnected(remoteId)) {
+        emitToast('无法连接「$name」', isError: true);
+        return null;
+      }
+      return await action(remoteId);
+    } finally {
+      final users = _toolConnections[remoteId];
+      if (users != null && users > 1) {
+        _toolConnections[remoteId] = users - 1;
+      } else if (users != null) {
+        _toolConnections.remove(remoteId);
+        // A window opened in the meantime has taken the connection over.
+        if (mounted &&
+            state.activeSessionId != remoteId &&
+            state.fileTransferRemoteId != remoteId) {
+          ffi.disconnect(remoteId);
+          _pullSnapshot(force: true);
+        }
+      }
+    }
+  }
+
+  /// Shuts [device] down or restarts it without opening a control session.
+  Future<bool> sendDevicePowerAction(
+    DeviceEntry device, {
+    required bool reboot,
+    String password = '',
+    bool rememberPassword = false,
+  }) async {
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final verb = reboot ? '重启' : '关机';
+    if (sessionForDevice(device)?.isConnected != true) {
+      emitToast('正在连接「$name」以发送$verb指令…');
+    }
+    final sent = await withDeviceConnection<bool>(
+      device,
+      password: password,
+      rememberPassword: rememberPassword,
+      action: (remoteId) async {
+        // The host announces its power support once the data channel is up.
+        final deadline = DateTime.now().add(const Duration(seconds: 6));
+        while (mounted) {
+          _pullSnapshot(force: true);
+          final session = _sessionById(remoteId);
+          if (session == null || !session.isConnected) break;
+          if (session.supportsPowerActions) {
+            final reply = _ffi?.sessionTool(remoteId, {
+              'op': reboot ? 'reboot_remote_bound' : 'shutdown_remote_bound',
+              'display_binding': session.displays.binding,
+            });
+            if (reply?['ok'] == true) {
+              emitToast('已向「$name」发送$verb指令');
+              // The reliable channel still has to carry the command.
+              await Future<void>.delayed(const Duration(milliseconds: 800));
+              return true;
+            }
+          }
+          if (!DateTime.now().isBefore(deadline)) {
+            emitToast(
+              session.supportsPowerActions
+                  ? '$verb指令发送失败'
+                  : '「$name」不支持远程$verb',
+              isError: true,
+            );
+            return false;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        emitToast('$verb指令发送失败', isError: true);
+        return false;
+      },
+    );
+    return sent == true;
+  }
+
+  Future<Map<String, dynamic>?> _automationRequest(
     String remoteId,
+    Map<String, Object?> command,
   ) async {
     final ffi = _ffi;
-    if (ffi == null) return const [];
-    final apps = <RemoteInstalledApp>[];
+    if (ffi == null) return null;
+    final sent = ffi.sessionTool(remoteId, command);
+    final id = (sent?['request_id'] as num?)?.toInt();
+    if (sent?['ok'] != true || id == null) return null;
+    final deadline = DateTime.now().add(const Duration(seconds: 12));
+    while (mounted && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final results = ffi.sessionTool(remoteId, {
+        'op': 'poll_automation_results',
+      })?['results'];
+      if (results is! List) return null;
+      for (final item in results) {
+        if (item is Map && (item['request_id'] as num?)?.toInt() == id) {
+          return Map<String, dynamic>.from(item);
+        }
+      }
+    }
+    return null;
+  }
+
+  // Every page of the host's list. Without icons a few frames hold the whole
+  // Start menu. With them a frame holds a handful of applications.
+  Stream<List<RemoteInstalledApp>> _installedAppPages(
+    String remoteId, {
+    required bool icons,
+  }) async* {
     var offset = 0;
-    for (var page = 0; page < 20; page++) {
-      final sendRes = ffi.sessionTool(remoteId, {
+    while (true) {
+      final reply = await _automationRequest(remoteId, {
         'op': 'list_installed_apps',
         'offset': offset,
         'limit': 200,
-        'include_icons': true,
+        'include_icons': icons,
+        if (icons) 'icon_size': 96,
       });
-      if (sendRes == null || sendRes['ok'] != true) break;
-      final reqId = (sendRes['request_id'] as num?)?.toInt();
-      if (reqId == null) break;
-      Map<String, dynamic>? reply;
-      final deadline = DateTime.now().add(const Duration(seconds: 10));
-      while (DateTime.now().isBefore(deadline) && mounted) {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        final poll = ffi.sessionTool(remoteId, {
-          'op': 'poll_automation_results',
-        });
-        final results = poll?['results'];
-        if (results is List) {
-          for (final item in results) {
-            if (item is Map && (item['request_id'] as num?)?.toInt() == reqId) {
-              reply = Map<String, dynamic>.from(item);
-              break;
+      if (reply == null || reply['ok'] != true) return;
+      final page = <RemoteInstalledApp>[];
+      if (reply['apps'] case final List rows) {
+        for (final row in rows) {
+          if (row is! Map) continue;
+          final name = (row['name'] as String? ?? '').trim();
+          final path = (row['path'] as String? ?? '').trim();
+          if (name.isEmpty || path.isEmpty) continue;
+          page.add(
+            RemoteInstalledApp(
+              name: name,
+              path: path,
+              iconBase64: (row['icon_b64'] as String? ?? '').trim(),
+            ),
+          );
+        }
+      }
+      yield page;
+      final next = (reply['next_offset'] as num?)?.toInt();
+      if (reply['truncated'] != true || next == null || next <= offset) return;
+      offset = next;
+    }
+  }
+
+  /// The applications installed on [device]: first all of them by name, then
+  /// the same list again each time more icons have arrived. Needs no control
+  /// session.
+  Stream<List<RemoteInstalledApp>> remoteInstalledApps(
+    DeviceEntry device, {
+    String password = '',
+    bool rememberPassword = false,
+  }) {
+    final updates = StreamController<List<RemoteInstalledApp>>();
+    var cancelled = false;
+    updates.onCancel = () => cancelled = true;
+    unawaited(
+      withDeviceConnection<bool>(
+        device,
+        password: password,
+        rememberPassword: rememberPassword,
+        action: (remoteId) async {
+          final apps = <RemoteInstalledApp>[];
+          final index = <String, int>{};
+          await for (final page in _installedAppPages(remoteId, icons: false)) {
+            if (cancelled) return false;
+            for (final app in page) {
+              if (index.containsKey(app.path)) continue;
+              index[app.path] = apps.length;
+              apps.add(app);
             }
           }
-        }
-        if (reply != null) break;
-      }
-      if (reply == null || reply['ok'] != true) break;
-      final rawApps = reply['apps'];
-      if (rawApps is List) {
-        for (final raw in rawApps) {
-          if (raw is Map) {
-            final name = (raw['name'] as String? ?? '').trim();
-            final path = (raw['path'] as String? ?? '').trim();
-            if (name.isEmpty || path.isEmpty) continue;
-            apps.add(
-              RemoteInstalledApp(
-                name: name,
-                path: path,
-                iconBase64: (raw['icon_b64'] as String? ?? '').trim(),
-              ),
-            );
+          if (cancelled || apps.isEmpty) return false;
+          updates.add(List.of(apps));
+          await for (final page in _installedAppPages(remoteId, icons: true)) {
+            if (cancelled) return false;
+            for (final app in page) {
+              final at = index[app.path];
+              if (at != null && app.iconBase64.isNotEmpty) {
+                apps[at] = apps[at].withIcon(app.iconBase64);
+              }
+            }
+            updates.add(List.of(apps));
           }
-        }
-      }
-      final truncated = reply['truncated'] == true;
-      final nextOffset = (reply['next_offset'] as num?)?.toInt();
-      if (!truncated || nextOffset == null || nextOffset <= offset) break;
-      offset = nextOffset;
-    }
-    return apps;
+          return true;
+        },
+      ).whenComplete(updates.close),
+    );
+    return updates.stream;
   }
 
   bool launchRemoteApp(String remoteId, String application) {
@@ -1681,6 +1948,39 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       emitToast('启动应用失败', detail: trimmed, isError: true);
     }
     return ok;
+  }
+
+  /// Starts [application] as soon as the session [remoteId], which is still
+  /// connecting, can carry the request. The control window opens meanwhile.
+  Future<void> launchRemoteAppWhenReady(
+    String remoteId,
+    String application,
+  ) async {
+    final trimmed = application.trim();
+    if (trimmed.isEmpty || _ffi == null) return;
+    final deadline = DateTime.now().add(const Duration(seconds: 60));
+    var seen = false;
+    while (mounted && DateTime.now().isBefore(deadline)) {
+      final session = _sessionById(remoteId);
+      if (session == null) {
+        if (seen) return;
+      } else {
+        seen = true;
+        if (session.isFailed) return;
+        // The data channel may open a moment after the connection reports in.
+        if (session.isConnected &&
+            _ffi?.sessionTool(remoteId, {
+                  'op': 'launch_app',
+                  'application': trimmed,
+                })?['ok'] ==
+                true) {
+          emitToast('已请求启动应用', detail: trimmed);
+          return;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (seen && mounted) emitToast('启动应用失败', detail: trimmed, isError: true);
   }
 
   void setFileTransferViewMode(String mode) {
@@ -1797,44 +2097,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
               .firstOrNull;
     String targetId = existingRemoteId ?? '';
     if (targetId.isEmpty) {
-      final preferDirect = device.preferredConnectionMode == 'direct';
-      final lanAddr = device.preferredLanAddress.isNotEmpty
-          ? device.preferredLanAddress
-          : device.lanAddress;
-      final lanPort = device.preferredLanAddress.isNotEmpty
-          ? device.preferredLanPort
-          : device.lanPort;
-      if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
-        final effectivePort = lanPort > 0 ? lanPort : 9095;
-        final sessionId = ffi.connectLan(
-          address: lanAddr,
-          port: effectivePort,
-          password: password,
-          rememberPassword: rememberPassword,
-          savedDeviceId: device.lanDeviceId,
-          viewOnly: false,
-        );
-        if (sessionId == null) {
-          emitToast('无法建立文件传输连接', isError: true);
-          return;
-        }
-        targetId = sessionId;
-      } else {
-        final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
-        final rc = ffi.connect(
-          remoteId: cleaned,
-          password: password,
-          rememberPassword: rememberPassword,
-          viewOnly: false,
-        );
-        if (rc != 0) {
-          emitToast('无法建立文件传输连接', isError: true);
-          return;
-        }
-        targetId = cleaned;
+      final opened = _openDataConnection(
+        ffi,
+        device,
+        password: password,
+        rememberPassword: rememberPassword,
+      );
+      if (opened == null) {
+        emitToast('无法建立文件传输连接', isError: true);
+        return;
       }
-      // Pause media capture/video on file-only standalone connections.
-      setSessionMediaPaused(targetId, true);
+      targetId = opened;
     }
     final name = device.displayName.isNotEmpty ? device.displayName : device.id;
     final opened = await openStandaloneFileTransferWindow(
@@ -4117,6 +4390,41 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void sendDesktopKeyEdge(String remoteId, int keyCode, bool isDown) =>
       _ffi?.sendKey(remoteId: remoteId, keyCode: keyCode, isDown: isDown);
 
+  /// Lets go of keys the user still holds, such as the modifiers of a chord
+  /// that stays on this machine.
+  void releaseHeldKeys(Set<int> keys) {
+    final held = keys.where(_pressedKeys.contains).toList();
+    if (held.isEmpty) return;
+    final peer = _pressedKeyPeer;
+    _pressedKeys.removeAll(held);
+    if (_pressedKeys.isEmpty) _pressedKeyPeer = null;
+    if (_mobileAttempt case final attempt?) {
+      for (final key in held) {
+        unawaited(_runMobileCommand(attempt, 'key', {'code': key, 'down': false}));
+      }
+    } else if (peer != null) {
+      _releaseDesktopKeys(peer, held);
+    }
+  }
+
+  // The user did not tap these keys. A Windows host would still open the Start
+  // menu or the menu bar when Win or Alt go up alone, so an unassigned virtual
+  // key goes down in between.
+  void _releaseDesktopKeys(String peer, Iterable<int> keys) {
+    const tapKeys = {0x12, 0xa4, 0xa5, 0x5b, 0x5c};
+    const maskKey = 0xe8;
+    if (keys.any(tapKeys.contains) &&
+        state.snapshot.sessions.any(
+          (s) => s.remoteId == peer && s.platform == 'windows',
+        )) {
+      sendDesktopKeyEdge(peer, maskKey, true);
+      sendDesktopKeyEdge(peer, maskKey, false);
+    }
+    for (final key in keys) {
+      sendDesktopKeyEdge(peer, key, false);
+    }
+  }
+
   void setSessionViewportFocused(String remoteId, bool focused) {
     _ffi?.sessionTool(remoteId, {'op': 'viewport_focus', 'enabled': focused});
   }
@@ -4161,9 +4469,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       unawaited(_runMobileCommand(attempt, 'releaseInput', const {}));
     } else {
       if (_pressedKeyPeer case final peer?) {
-        for (final key in _pressedKeys) {
-          sendDesktopKeyEdge(peer, key, false);
-        }
+        _releaseDesktopKeys(peer, _pressedKeys);
       }
       if (state._activeInputSession case final session?) {
         for (final button in _pressedButtons) {

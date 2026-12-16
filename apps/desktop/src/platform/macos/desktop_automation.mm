@@ -137,25 +137,31 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
     return apps;
   }
 }
-std::string DesktopApplicationIcon(const DesktopApplication& app) {
+std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   @autoreleasepool {
     NSImage* image = [NSWorkspace.sharedWorkspace iconForFile:@(app.path.c_str())];
     if (!image) return {};
-    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:32
-        pixelsHigh:32 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    // A detailed icon that does not fit at the requested size is sent smaller.
+    for (int edge = size; edge >= 16; edge /= 2) {
+      NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:edge
+          pixelsHigh:edge bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+          colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
 #if !__has_feature(objc_arc)
-    [rep autorelease];
+      [rep autorelease];
 #endif
-    NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-    if (!context) return {};
-    [NSGraphicsContext saveGraphicsState];
-    NSGraphicsContext.currentContext = context;
-    context.imageInterpolation = NSImageInterpolationHigh;
-    [image drawInRect:NSMakeRect(0, 0, 32, 32) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1];
-    [NSGraphicsContext restoreGraphicsState];
-    NSData* data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    return [data base64EncodedStringWithOptions:0].UTF8String ?: "";
+      NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+      if (!context) return {};
+      [NSGraphicsContext saveGraphicsState];
+      NSGraphicsContext.currentContext = context;
+      context.imageInterpolation = NSImageInterpolationHigh;
+      [image drawInRect:NSMakeRect(0, 0, edge, edge) fromRect:NSZeroRect
+              operation:NSCompositingOperationCopy fraction:1];
+      [NSGraphicsContext restoreGraphicsState];
+      NSData* data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+      if (data.length && data.length <= kDesktopIconBase64 / 4 * 3)
+        return [data base64EncodedStringWithOptions:0].UTF8String ?: "";
+    }
+    return {};
   }
 }
 DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
