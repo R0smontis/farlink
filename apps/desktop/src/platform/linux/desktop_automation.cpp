@@ -324,14 +324,15 @@ std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   auto* bitmap = api.load(icon.c_str(), edge, edge, 0, nullptr);
   if (!bitmap) return {};
   char* buffer = nullptr;
-  size_t size = 0;
+  size_t encoded_bytes = 0;
   std::string encoded;
-  if (api.save(bitmap, &buffer, &size, "png", nullptr, static_cast<char*>(nullptr)) &&
-      size <= kDesktopIconBase64 / 4 * 3) {
-    encoded.resize(4 * ((size + 2) / 3));
+  if (api.save(bitmap, &buffer, &encoded_bytes, "png", nullptr, static_cast<char*>(nullptr)) &&
+      encoded_bytes <= kDesktopIconBase64 / 4 * 3) {
+    encoded.resize(4 * ((encoded_bytes + 2) / 3));
     EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),
-                    reinterpret_cast<const unsigned char*>(buffer), static_cast<int>(size));
+                    reinterpret_cast<const unsigned char*>(buffer), static_cast<int>(encoded_bytes));
   }
+
   api.free(buffer);
   api.unref(bitmap);
   return encoded;

@@ -156,7 +156,12 @@ inline bool SameWindowsResolutionMode(const DEVMODEW &mode,
           mode.dmDisplayFixedOutput == original.dmDisplayFixedOutput);
 }
 
+inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
+                                 std::vector<int> *available_scales);
+inline bool ApplyWindowsDisplayScale(const wchar_t *device, int scale_percent);
+
 inline std::function<bool()> CaptureWindowsDisplayResolution(
+
     const std::vector<DisplayInfo> &displays,
     const DisplayResolutionChange &change,
     const WindowsResolutionApi &api = {}) {
