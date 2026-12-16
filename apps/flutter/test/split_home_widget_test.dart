@@ -414,9 +414,10 @@ void main() {
       expect(find.text('当前画面：2560 × 1440'), findsOneWidget);
       expect(find.text('其他分辨率'), findsNothing);
       expect(find.text('1920×1080'), findsNothing);
-      await tester.tap(find.text('系统分辨率管理…'));
+      await tester.tap(find.text('系统分辨率'));
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('显示分辨率'), findsNothing);
+
 
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pump(const Duration(milliseconds: 200));

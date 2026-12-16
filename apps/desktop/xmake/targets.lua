@@ -1802,6 +1802,8 @@ function setup_targets()
             add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm")
             add_files("apps/desktop/src/platform/macos/gui/shell_file_drag.mm",
                 {mxxflags = "-fobjc-arc"})
+            add_files("apps/desktop/src/platform/macos/host_annotation_overlay_mac.mm",
+                {mxxflags = "-fobjc-arc"})
             add_includedirs("apps/desktop/src/platform/macos/input")
             add_frameworks("Cocoa", "CoreGraphics", "CoreVideo", "CoreAudio",
                 "ApplicationServices", "ScreenCaptureKit", "IOKit",
@@ -1812,12 +1814,14 @@ function setup_targets()
             add_deps("windows_unattended_config")
             add_files("apps/desktop/src/platform/windows/gui/runtime/local_host_runtime.cpp")
             add_files("apps/desktop/src/platform/windows/service/local_host_channel.cpp",
-                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp")
+                "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp",
+                "apps/desktop/src/platform/windows/host_annotation_overlay_win.cpp")
             add_includedirs("apps/desktop/src/platform/windows/service")
             add_syslinks("Wtsapi32", "Iphlpapi", "Ws2_32", "Advapi32",
                 "Crypt32", "Shell32", "OleAut32", "winmm")
         elseif is_os("linux") then
             add_deps("headless_console")
+            add_files("apps/desktop/src/platform/linux/host_annotation_overlay_linux.cpp")
             add_includedirs("apps/desktop/src/platform/linux/common")
             add_syslinks("resolv")
             add_shflags("-Wl,-Bsymbolic", {force = true})

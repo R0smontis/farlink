@@ -157,7 +157,7 @@ void main() {
       expect(compactMenu, findsOneWidget);
       final menuElement = tester.element(_button(compactMenu));
       expect(_semantic('安全状态').hitTestable(), findsOneWidget);
-      await tester.tap(_namedIcon('显示屏 1'));
+      await tester.tap(_semantic('Second').hitTestable());
       await tester.tap(_namedIcon('观看模式'));
       await tester.tap(_namedIcon('网络状态：直连'));
       await tester.pump(const Duration(milliseconds: 120));
@@ -182,7 +182,8 @@ void main() {
       final normalMenu = find.text('控制中心').hitTestable();
       expect(normalMenu, findsOneWidget);
       expect(tester.element(_button(normalMenu)), same(menuElement));
-      expect(find.text('显示屏 1').hitTestable(), findsOneWidget);
+      expect(find.text('1·Main').hitTestable(), findsOneWidget);
+      expect(find.text('4·Second').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
     variant: const TargetPlatformVariant({TargetPlatform.macOS}),
@@ -203,13 +204,16 @@ void main() {
       expect(_semantic('最大化').hitTestable(), findsOneWidget);
       expect(_semantic('关闭远控窗口').hitTestable(), findsOneWidget);
       if (scale == 1) {
-        expect(find.text('显示屏 1').hitTestable(), findsOneWidget);
+        expect(find.text('1·Main').hitTestable(), findsOneWidget);
+        expect(find.text('4·Second').hitTestable(), findsOneWidget);
         expect(find.text('观看模式').hitTestable(), findsOneWidget);
       } else {
-        expect(_namedIcon('显示屏 1').hitTestable(), findsOneWidget);
+        expect(_semantic('Main').hitTestable(), findsOneWidget);
+        expect(_semantic('Second').hitTestable(), findsOneWidget);
         expect(_namedIcon('网络状态：直连').hitTestable(), findsOneWidget);
         expect(_namedIcon('观看模式').hitTestable(), findsOneWidget);
       }
     }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
   }
+
 }

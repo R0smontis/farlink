@@ -83,6 +83,16 @@ class MainFlutterWindow: NSWindow {
     self.isMovableByWindowBackground = false
     self.contentViewController = flutterViewController
     self.setFrame(initialRect, display: true)
+    // Persist the main window's position/size across launches. Skip headless
+    // test runs so they do not read or write the user's saved defaults.
+    let environment = ProcessInfo.processInfo.environment
+    let headlessTest = environment["FLUTTER_TEST"] == "true" ||
+      environment["FARLINK_HEADLESS_TEST"] == "1" ||
+      ProcessInfo.processInfo.arguments.contains("--headless") ||
+      NSClassFromString("XCTestCase") != nil
+    if !headlessTest {
+      _ = self.setFrameAutosaveName("FarlinkMainWindow")
+    }
     plugin.attachMainViewController(flutterViewController)
 
     super.awakeFromNib()

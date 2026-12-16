@@ -901,10 +901,19 @@ void GuiRuntime::HandleRejectedCredentials() {
   std::vector<std::shared_ptr<RemoteSession>> rejected;
   {
     std::shared_lock lock(remote_sessions_mutex_);
-    for (const auto& [_, props] : remote_sessions_)
-      if (props && props->credential_rejected_.exchange(
-                       false, std::memory_order_acq_rel))
+    for (const auto& [_, props] : remote_sessions_) {
+      if (!props) continue;
+      if (props->connection_status_.load(std::memory_order_acquire) ==
+          MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        props->credential_rejected_.store(false, std::memory_order_release);
+        props->password_prompt_reset_pending_.store(false, std::memory_order_release);
+        std::lock_guard lock(props->remote_version_mutex_);
+        props->trust_reject_reason_.clear();
+        continue;
+      }
+      if (props->credential_rejected_.exchange(false, std::memory_order_acq_rel))
         rejected.push_back(props);
+    }
   }
   for (const auto& props : rejected) {
     const auto& record_id = props->credential_record_id_;

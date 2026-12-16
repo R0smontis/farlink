@@ -264,6 +264,7 @@ class AccountDeviceEntry {
     this.preferredLanPort = 52888,
     this.preferredQualityPreset = 0,
     this.preferredFps = 60,
+    this.quickLaunchJson = '',
   });
 
   final String deviceId;
@@ -281,6 +282,7 @@ class AccountDeviceEntry {
   final int preferredLanPort;
   final int preferredQualityPreset;
   final int preferredFps;
+  final String quickLaunchJson;
 
   factory AccountDeviceEntry.fromJson(Map<String, dynamic> j) {
     final alias = (j['alias'] as String? ?? '').trim();
@@ -311,11 +313,13 @@ class AccountDeviceEntry {
       preferredQualityPreset:
           (j['preferred_quality_preset'] as num?)?.toInt() ?? 0,
       preferredFps: (j['preferred_fps'] as num?)?.toInt() ?? 60,
+      quickLaunchJson: j['quick_launch_json'] as String? ?? '',
     );
   }
 }
 
 class AccountGroupEntry {
+
   const AccountGroupEntry({required this.id, required this.name});
 
   final String id;
@@ -797,6 +801,7 @@ class RemoteSessionState {
     bool? customBitrateEnabled,
     int? customBitrateMbps,
     int? selectedDisplay,
+    SessionDisplays? displays,
     SessionSuperScreenState? superScreen,
     int? targetFps,
     bool? supportsHighFps,
@@ -856,9 +861,10 @@ class RemoteSessionState {
       customBitrateMbps: customBitrateMbps ?? this.customBitrateMbps,
       selectedDisplay: selectedDisplay ?? this.selectedDisplay,
       displayCount: displayCount ?? this.displayCount,
-      displays: retireDisplays || (status != null && status != this.status)
-          ? SessionDisplays.unavailable
-          : displays,
+      displays: displays ??
+          (retireDisplays || (status != null && status != this.status)
+              ? SessionDisplays.unavailable
+              : this.displays),
       superScreen: superScreen ??
           (retireDisplays || (status != null && status != this.status)
               ? SessionSuperScreenState.unsupported

@@ -210,7 +210,7 @@ class _MobileFloatingVirtualMouseState
           onTapUp: _stopWheelRepeat,
           onTapCancel: _stopWheelRepeat,
         ),
-        // Left arm: left click / hold to drag
+        // Left arm: left click / press-and-hold to drag (releases cleanly on lift)
         armButton(
           alignment: Alignment.centerLeft,
           buttonSize: const Size(52, armThick),
@@ -231,7 +231,14 @@ class _MobileFloatingVirtualMouseState
             setState(() => _holdingLeft = true);
             widget.onLeftDown();
           },
+          onLongPressEnd: () {
+            if (_holdingLeft) {
+              setState(() => _holdingLeft = false);
+              widget.onLeftUp();
+            }
+          },
         ),
+
         // Right arm: right click
         armButton(
           alignment: Alignment.centerRight,

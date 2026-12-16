@@ -1978,7 +1978,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     id message = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
     if ([message isKindOfClass:NSDictionary.class] &&
         [message[@"type"] isEqual:@"desktop_wallpaper_preview"]) {
-      if (size > kMaxClipboardBytes) return;
+      constexpr size_t kMaxWallpaperControlBytes = 2200 * 1024;
+      if (size > kMaxWallpaperControlBytes) return;
+
       DispatchMain(^{
         if (![self isControllerGenerationActive:generation]) return;
         id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;

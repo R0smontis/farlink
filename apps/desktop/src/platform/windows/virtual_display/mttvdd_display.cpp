@@ -35,9 +35,11 @@ constexpr wchar_t kXml[] = L"vdd_settings.xml";
 constexpr wchar_t kHelper[] = L"farlink_session_helper.exe";
 constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\Farlink-SuperScreen-";
 constexpr DWORD kCommandTimeout = 120000;
-constexpr int kSessionSlot = 2;
+constexpr int kFirstSessionSlot = 2;
+constexpr int kMaxSessionSlots = SessionVirtualDisplayWin::kMaxSessionVirtualDisplays;
 constexpr const wchar_t* kInstanceIds[] = {
-    L"SuperScreen0", L"SuperScreen1", L"SessionDisplay0"};
+    L"SuperScreen0", L"SuperScreen1",
+    L"SessionDisplay0", L"SessionDisplay1", L"SessionDisplay2", L"SessionDisplay3"};
 
 struct CommandData {
   int slot;
@@ -249,7 +251,7 @@ struct DeviceSlots {
     info.cbSize = sizeof(info);
     info.pszInstanceId = kInstanceIds[command.slot];
     info.pszzHardwareIds = L"MttVDD\0";  // The INF's software-device hardware ID.
-    info.pszDeviceDescription = command.slot == kSessionSlot
+    info.pszDeviceDescription = command.slot >= kFirstSessionSlot
         ? L"Farlink Session Display" : L"Farlink Super Screen";
     info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesDriverRequired;
     const HRESULT hr = SwDeviceCreate(L"FarlinkMttVDD", L"HTREE\\ROOT\\0", &info,
@@ -562,12 +564,21 @@ bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
                                       std::string* out_display_key,
                                       std::string* out_error) {
   if (out_error) out_error->clear();
-  if (!device_.empty()) {
-    if (out_error) *out_error = "session_virtual_already_created";
-    return false;
-  }
   if (!IsSupported()) {
     if (out_error) *out_error = "session_virtual_driver_unavailable";
+    return false;
+  }
+  int chosen_slot = -1;
+  for (int s = kFirstSessionSlot; s < kFirstSessionSlot + kMaxSessionSlots; ++s) {
+    const bool in_use = std::any_of(entries_.begin(), entries_.end(),
+                                    [s](const Entry& e) { return e.slot == s; });
+    if (!in_use) {
+      chosen_slot = s;
+      break;
+    }
+  }
+  if (chosen_slot < 0) {
+    if (out_error) *out_error = "session_virtual_limit_reached";
     return false;
   }
   std::vector<DesktopSource> desktop;
@@ -579,37 +590,77 @@ bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
   constexpr Mode mode{1920, 1080, 60};
   DesktopSource session{{}, origin, static_cast<DWORD>(mode.width),
                         static_cast<DWORD>(mode.height), false};
-  if (!display_.AddSlot(kSessionSlot, mode, &session.name, out_error)) return false;
+  if (!display_.AddSlot(chosen_slot, mode, &session.name, out_error)) return false;
+  std::string new_key;
   if (!ExtendSessionDisplay(desktop, session, static_cast<DWORD>(mode.refresh_hz),
-                            &key_, out_error)) {
-    display_.Close();
-    key_.clear();
+                            &new_key, out_error)) {
+    std::string ignore_err;
+    if (entries_.empty()) {
+      display_.Close();
+    } else {
+      display_.Command(chosen_slot, Mode{}, nullptr, &ignore_err);
+    }
     return false;
   }
-  device_ = std::move(session.name);
-  if (out_display_device) *out_display_device = WideToUtf8(device_);
-  if (out_display_key) *out_display_key = key_;
+  entries_.push_back({chosen_slot, session.name, new_key});
+  if (out_display_device) *out_display_device = WideToUtf8(session.name);
+  if (out_display_key) *out_display_key = new_key;
   return true;
 }
 
-bool SessionVirtualDisplayWin::Release(std::string* out_error) {
+bool SessionVirtualDisplayWin::ReleaseKey(const std::string& display_key,
+                                          std::string* out_error) {
   if (out_error) out_error->clear();
-  if (device_.empty()) return true;
-  // Dropping our private helper pipe closes only this helper's HSWDEVICE.
-  // A service-launched helper may still be processing EOF when Close returns.
-  display_.Close();
+  if (display_key.empty()) return Release(out_error);
+  auto it = std::find_if(entries_.begin(), entries_.end(),
+                         [&](const Entry& e) { return e.key == display_key; });
+  if (it == entries_.end()) return true;
+  const Entry target = *it;
+  if (entries_.size() == 1) {
+    display_.Close();
+  } else {
+    std::string cmd_err;
+    if (!display_.Command(target.slot, Mode{}, nullptr, &cmd_err)) {
+      if (out_error) *out_error = cmd_err;
+      return false;
+    }
+  }
   const auto removed = [&] {
-    if (!IsAnyVirtualDisplayDevice(device_)) return true;
+    if (!IsAnyVirtualDisplayDevice(target.device)) return true;
     std::string current;
-    return WindowsResolutionDeviceKey(device_, current) && current != key_;
+    return WindowsResolutionDeviceKey(target.device, current) && current != target.key;
   };
   if (!WaitForDisplayReadiness(5000, removed, [] { return false; },
           [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); })) {
     if (out_error) *out_error = "session_virtual_removal_pending";
     return false;
   }
-  device_.clear();
-  key_.clear();
+  entries_.erase(it);
+  return true;
+}
+
+bool SessionVirtualDisplayWin::Release(std::string* out_error) {
+  if (out_error) out_error->clear();
+  if (entries_.empty()) return true;
+  const auto snapshot = entries_;
+  // Dropping our private helper pipe closes all HSWDEVICEs owned by this helper.
+  display_.Close();
+  const auto all_removed = [&] {
+    for (const auto& entry : snapshot) {
+      if (!IsAnyVirtualDisplayDevice(entry.device)) continue;
+      std::string current;
+      if (!WindowsResolutionDeviceKey(entry.device, current) || current == entry.key) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!WaitForDisplayReadiness(5000, all_removed, [] { return false; },
+          [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); })) {
+    if (out_error) *out_error = "session_virtual_removal_pending";
+    return false;
+  }
+  entries_.clear();
   return true;
 }
 

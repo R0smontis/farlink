@@ -56,6 +56,7 @@ struct DisplayResolutionState {
   std::optional<SourceRequest> selecting;
   bool virtual_supported = false;
   std::string virtual_key;
+  std::vector<std::string> virtual_keys;
   struct VirtualRequest {
     uint32_t id;
     bool create;
@@ -233,7 +234,19 @@ struct DisplayResolutionState {
     virtual_request.reset();
     const bool confirmed = accepted && (!create || !key.empty());
     virtual_error = confirmed ? "" : "virtual_rejected";
-    if (confirmed) virtual_key = create ? key : std::string{};
+    if (confirmed) {
+      if (create) {
+        if (std::find(virtual_keys.begin(), virtual_keys.end(), key) == virtual_keys.end()) {
+          virtual_keys.push_back(key);
+        }
+        virtual_key = key;
+      } else {
+        virtual_keys.erase(
+            std::remove(virtual_keys.begin(), virtual_keys.end(), key),
+            virtual_keys.end());
+        virtual_key = virtual_keys.empty() ? std::string{} : virtual_keys.back();
+      }
+    }
   }
 
 

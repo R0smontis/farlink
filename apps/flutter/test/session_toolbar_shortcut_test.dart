@@ -127,18 +127,19 @@ void main() {
     (tester) async {
       final ctrl = _Controller();
       await _mount(tester, ctrl);
-      expect(_toolbarVisible(tester), isFalse);
+      final startsPinned = defaultTargetPlatform == TargetPlatform.macOS;
+      expect(_toolbarVisible(tester), startsPinned);
 
       await tester.sendKeyDownEvent(_ctrl);
       await tester.sendKeyDownEvent(_slash);
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), isTrue);
+      expect(_toolbarVisible(tester), !startsPinned);
       await tester.sendKeyRepeatEvent(_slash);
       await tester.sendKeyRepeatEvent(_slash);
       await tester.sendKeyUpEvent(_ctrl);
       await tester.sendKeyUpEvent(_slash);
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), isTrue);
+      expect(_toolbarVisible(tester), !startsPinned);
       // Control reaches the host as it is pressed; the backslash never does.
       expect(ctrl.input, [(0xa2, true)]);
 
@@ -158,15 +159,15 @@ void main() {
       final beforeMenuChord = ctrl.input.length;
       await _shortcut(tester);
       expect(ctrl.input, hasLength(beforeMenuChord));
-      expect(_toolbarVisible(tester), isTrue);
+      expect(_toolbarVisible(tester), !startsPinned);
       await tester.tap(find.text('显示工具栏'));
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), isFalse);
+      expect(_toolbarVisible(tester), startsPinned);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       await _shortcut(tester);
-      expect(_toolbarVisible(tester), isTrue);
+      expect(_toolbarVisible(tester), !startsPinned);
     },
   );
 

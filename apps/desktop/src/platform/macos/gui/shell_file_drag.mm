@@ -210,6 +210,50 @@ std::string FinderWindowDirectory(CGWindowID window_id, bool allow_prompt) {
   return path;
 }
 
+std::vector<std::string> FinderSelectionPaths(bool allow_prompt) {
+  if (!FinderAutomationAllowed(allow_prompt)) return {};
+  if (!NSThread.isMainThread) {
+    auto result = std::make_shared<std::vector<std::string>>();
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      *result = FinderSelectionPaths(false);
+      dispatch_semaphore_signal(completed);
+    });
+    if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
+      return {};
+    return *result;
+  }
+  NSString* source = [NSString stringWithUTF8String:
+      "tell application id \"com.apple.finder\"\n"
+      "set chosenItems to selection\n"
+      "if (count of chosenItems) is 0 then return \"\"\n"
+      "set output to \"\"\n"
+      "repeat with chosenItem in chosenItems\n"
+      "  try\n"
+      "    set output to output & (POSIX path of (chosenItem as alias)) & linefeed\n"
+      "  end try\n"
+      "end repeat\n"
+      "return output\n"
+      "end tell"];
+  if (!source) return {};
+  NSAppleScript* script = [[NSAppleScript alloc] initWithSource:source];
+  NSDictionary* error = nil;
+  NSString* output = [script executeAndReturnError:&error].stringValue;
+  if (error || !output) return {};
+  std::vector<std::string> paths;
+  for (NSString* line in [output componentsSeparatedByString:@"\n"]) {
+    if (line.length == 0) continue;
+    std::string value = CFStringToUtf8((__bridge CFStringRef)line);
+    while (value.size() > 1 && value.back() == '/') value.pop_back();
+    if (value.empty() || value.front() != '/' || value.size() >= kPathBufferSize ||
+        value.find('\0') != std::string::npos)
+      continue;
+    if (std::find(paths.begin(), paths.end(), value) == paths.end())
+      paths.push_back(std::move(value));
+  }
+  return paths;
+}
+
 std::vector<std::string> AccessibilityChildPaths(AXUIElementRef element, CFStringRef name) {
   std::vector<std::string> paths;
   CFAuto value(CopyAccessibilityAttribute(element, name));
@@ -461,8 +505,7 @@ ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_pr
     hit.window_document = crossdesk::shell_drag::UserFolderPath(
         crossdesk::shell_drag::UserFolder::Desktop);
   }
-  if (resolve_directory && hit.window_document.empty() && !hit.blocked && hit.content_reached &&
-      !hit.item_path_present && hit.filename.empty()) {
+  if (resolve_directory && hit.window_document.empty() && !hit.blocked && !hit.desktop) {
     hit.window_document = FinderWindowDirectory(top.id, allow_prompt);
   }
   if (!hit.window_document.empty()) {
@@ -506,13 +549,25 @@ std::vector<std::string> FilesAtPoint(ShellPoint point) {
     return result;
   }
 
-  if (!hit.desktop && !hit.content_reached) return {};
-  if (!hit.filename.empty()) {
+  if (!hit.filename.empty() && (hit.desktop || hit.content_reached)) {
     const std::string joined = JoinChildPath(hit.window_document, hit.filename);
     std::vector<std::string> result;
     if (!joined.empty()) append_existing(&result, joined);
-    return result;
+    if (!result.empty()) return result;
   }
+
+  if (!hit.desktop) {
+    // AX hit-testing can land on the Finder window/background right after a
+    // drag begins. Inside that window, Finder's current selection is the
+    // authoritative item list.
+    std::vector<std::string> selected;
+    for (const auto& path : hit.selected_paths) append_existing(&selected, path);
+    if (selected.empty()) {
+      for (const auto& path : FinderSelectionPaths(false)) append_existing(&selected, path);
+    }
+    if (!selected.empty()) return selected;
+  }
+
   return {};
 }
 
@@ -520,15 +575,13 @@ std::string DirectoryAtPoint(ShellPoint point, bool allow_prompt) {
   ShellHit hit = ResolveShellHit(point, true, allow_prompt);
   if (!hit.valid || hit.blocked) return {};
 
-  if (hit.item_path_present) {
-    return IsDirectory(hit.item) ? hit.item_path : std::string();
-  }
-  if (!hit.desktop && !hit.content_reached) return {};
-  if (!hit.filename.empty()) {
+  if (hit.item_path_present && IsDirectory(hit.item)) return hit.item_path;
+  if (!hit.filename.empty() && (hit.desktop || hit.content_reached)) {
     const std::string joined = JoinChildPath(hit.window_document, hit.filename);
-    if (joined.empty()) return {};
-    return IsDirectory(InspectPath(joined)) ? joined : std::string();
+    if (!joined.empty() && IsDirectory(InspectPath(joined))) return joined;
   }
+  // Dropping on a file or on Finder window chrome still targets the window's
+  // current folder rather than letting the controller fall back to Desktop.
   return IsDirectory(hit.window_document_info) ? hit.window_document : std::string();
 }
 

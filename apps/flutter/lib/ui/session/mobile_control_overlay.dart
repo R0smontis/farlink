@@ -29,6 +29,10 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
     required this.zoomScale,
     required this.touchTrackpadMode,
     required this.onToggleTouchTrackpadMode,
+    this.virtualCursorNorm = const Offset(0.5, 0.5),
+    this.onVirtualCursorChanged,
+    this.virtualMouseVisible = false,
+    this.onVirtualMouseVisibleChanged,
     required this.onResetZoom,
     required this.onOpenTextInput,
     required this.onDisconnect,
@@ -38,6 +42,10 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
   final double zoomScale;
   final bool touchTrackpadMode;
   final ValueChanged<bool> onToggleTouchTrackpadMode;
+  final Offset virtualCursorNorm;
+  final ValueChanged<Offset>? onVirtualCursorChanged;
+  final bool virtualMouseVisible;
+  final ValueChanged<bool>? onVirtualMouseVisibleChanged;
   final VoidCallback onResetZoom;
   final VoidCallback onOpenTextInput;
   final VoidCallback onDisconnect;
@@ -52,8 +60,6 @@ class _MobileRemoteControlOverlayState
   bool _toolbarCollapsed = false;
   bool _drawerOpen = false;
   bool _keyboardBarOpen = false;
-  bool _virtualMouseVisible = false;
-  Offset _floatingCursorNorm = const Offset(0.5, 0.5);
   _MobilePanelPage _page = _MobilePanelPage.root;
   final Set<int> _stickyModifiers = <int>{};
 
@@ -223,7 +229,7 @@ class _MobileRemoteControlOverlayState
                         : session.traversal == 'relay'
                         ? 'RELAY'
                         : routeText;
-                    return DefaultTextStyle(
+                    return DefaultTextStyle.merge(
                       style: const TextStyle(
                         fontSize: 10.5,
                         height: 1.32,
@@ -251,68 +257,56 @@ class _MobileRemoteControlOverlayState
             ),
           ),
 
-        // Coexisting UU Remote floating virtual mouse overlay (works alongside direct touch).
-        if (_virtualMouseVisible && !session.watchOnly && !session.viewOnlyLocked)
-          LayoutBuilder(
-            builder: (_, box) => Stack(
-              children: [
-                MobileFloatingVirtualMouse(
-                  viewport: box.biggest,
-                  accent: accent,
-                  onMoveDelta: (dx, dy) {
-                    _floatingCursorNorm = Offset(
-                      (_floatingCursorNorm.dx + dx).clamp(0.0, 1.0),
-                      (_floatingCursorNorm.dy + dy).clamp(0.0, 1.0),
-                    );
-                    ctrl.sendMouse(
-                      actionFlag: 0,
-                      normX: _floatingCursorNorm.dx,
-                      normY: _floatingCursorNorm.dy,
-                    );
-                  },
-                  onLeftClick: () {
-                    ctrl.sendMouse(
-                      actionFlag: 1,
-                      normX: _floatingCursorNorm.dx,
-                      normY: _floatingCursorNorm.dy,
-                    );
-                    ctrl.sendMouse(
-                      actionFlag: 2,
-                      normX: _floatingCursorNorm.dx,
-                      normY: _floatingCursorNorm.dy,
-                    );
-                  },
-                  onLeftDown: () => ctrl.sendMouse(
-                    actionFlag: 1,
-                    normX: _floatingCursorNorm.dx,
-                    normY: _floatingCursorNorm.dy,
-                  ),
-                  onLeftUp: () => ctrl.sendMouse(
-                    actionFlag: 2,
-                    normX: _floatingCursorNorm.dx,
-                    normY: _floatingCursorNorm.dy,
-                  ),
-                  onRightClick: () {
-                    ctrl.sendMouse(
-                      actionFlag: 3,
-                      normX: _floatingCursorNorm.dx,
-                      normY: _floatingCursorNorm.dy,
-                    );
-                    ctrl.sendMouse(
-                      actionFlag: 4,
-                      normX: _floatingCursorNorm.dx,
-                      normY: _floatingCursorNorm.dy,
-                    );
-                  },
-                  onWheel: (deltaY) => ctrl.sendMouse(
-                    actionFlag: 7,
-                    normX: _floatingCursorNorm.dx,
-                    normY: _floatingCursorNorm.dy,
-                    wheelY: deltaY,
-                  ),
-                ),
-              ],
-            ),
+        // Coexisting UU Remote floating virtual mouse overlay (works alongside
+        // direct touch and shares the single live cursor coordinate with the viewport).
+        if (widget.virtualMouseVisible &&
+            !session.watchOnly &&
+            !session.viewOnlyLocked)
+          MobileFloatingVirtualMouse(
+            viewport: MediaQuery.sizeOf(context),
+            accent: accent,
+            onMoveDelta: (dx, dy) {
+              final next = Offset(
+                (widget.virtualCursorNorm.dx + dx / widget.zoomScale).clamp(0.0, 1.0),
+                (widget.virtualCursorNorm.dy + dy / widget.zoomScale).clamp(0.0, 1.0),
+              );
+              widget.onVirtualCursorChanged?.call(next);
+              ctrl.sendMouse(
+                actionFlag: 0,
+                normX: next.dx,
+                normY: next.dy,
+              );
+            },
+            onLeftClick: () {
+              final cur = widget.virtualCursorNorm;
+              ctrl.sendMouse(actionFlag: 0, normX: cur.dx, normY: cur.dy);
+              ctrl.sendMouse(actionFlag: 1, normX: cur.dx, normY: cur.dy);
+              ctrl.sendMouse(actionFlag: 2, normX: cur.dx, normY: cur.dy);
+            },
+            onLeftDown: () {
+              final cur = widget.virtualCursorNorm;
+              ctrl.sendMouse(actionFlag: 0, normX: cur.dx, normY: cur.dy);
+              ctrl.sendMouse(actionFlag: 1, normX: cur.dx, normY: cur.dy);
+            },
+            onLeftUp: () {
+              final cur = widget.virtualCursorNorm;
+              ctrl.sendMouse(actionFlag: 2, normX: cur.dx, normY: cur.dy);
+            },
+            onRightClick: () {
+              final cur = widget.virtualCursorNorm;
+              ctrl.sendMouse(actionFlag: 0, normX: cur.dx, normY: cur.dy);
+              ctrl.sendMouse(actionFlag: 3, normX: cur.dx, normY: cur.dy);
+              ctrl.sendMouse(actionFlag: 4, normX: cur.dx, normY: cur.dy);
+            },
+            onWheel: (deltaY) {
+              final cur = widget.virtualCursorNorm;
+              ctrl.sendMouse(
+                actionFlag: 7,
+                normX: cur.dx,
+                normY: cur.dy,
+                wheelY: deltaY,
+              );
+            },
           ),
 
         // Zoom indicator pill when zoomed > 100%.
@@ -702,9 +696,18 @@ class _MobileRemoteControlOverlayState
                   ),
                 ),
                 ShadSwitch(
-                  value: _virtualMouseVisible,
-                  onChanged: (v) => setState(() => _virtualMouseVisible = v),
+                  value: widget.virtualMouseVisible,
+                  onChanged: (v) {
+                    widget.onVirtualMouseVisibleChanged?.call(v);
+                    if (v) {
+                      setState(() {
+                        _drawerOpen = false;
+                        _page = _MobilePanelPage.root;
+                      });
+                    }
+                  },
                 ),
+
               ],
             ),
           ),
@@ -857,67 +860,112 @@ class _MobileRemoteControlOverlayState
                     ],
                   ),
                 ),
-                if (session.superScreen.supported ||
-                    session.superScreen.enabled) ...[
-                  const SizedBox(height: 12),
-                  const Text(
-                    '超级屏（虚拟显示器）',
-                    style: TextStyle(fontSize: 11.5, color: _textSecondary),
-                  ),
+                const SizedBox(height: 12),
+                const Text(
+                  '超级屏与虚拟显示器',
+                  style: TextStyle(fontSize: 11.5, color: _textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Builder(
+                  builder: (btnCtx) {
+                    final ss = session.superScreen;
+                    final view = View.of(btnCtx);
+                    final pw = view.physicalSize.width.round();
+                    final ph = view.physicalSize.height.round();
+                    final reqW = pw >= ph ? pw : ph;
+                    final reqH = pw >= ph ? ph : pw;
+                    final reqFps =
+                        session.targetFps > 0 ? session.targetFps : 60;
+                    final canToggle = (ss.supported || ss.enabled) &&
+                        !ss.pending &&
+                        !session.watchOnly &&
+                        !session.viewOnlyLocked;
+                    return _QuickActionTile(
+                      icon: LucideIcons.sparkles,
+                      label: ss.pending
+                          ? '超级屏切换中…'
+                          : ss.enabled
+                          ? '关闭超级屏（${ss.width > 0 ? ss.width : reqW}×${ss.height > 0 ? ss.height : reqH}@${ss.fps > 0 ? ss.fps : reqFps}）'
+                          : ss.supported
+                          ? '开启超级屏（$reqW×$reqH@${reqFps}Hz）'
+                          : '超级屏（当前被控端暂不支持）',
+                      active: ss.enabled,
+                      accent: accent,
+                      onTap: canToggle
+                          ? () => ctrl.setSuperScreen(
+                              enabled: !ss.enabled,
+                              width: reqW,
+                              height: reqH,
+                              fps: reqFps,
+                            )
+                          : null,
+                    );
+                  },
+                ),
+                if (session.displays.canCreateMoreVirtual ||
+                    session.displays.hasOwnedVirtual) ...[
                   const SizedBox(height: 6),
-                  Builder(
-                    builder: (btnCtx) {
-                      final ss = session.superScreen;
-                      final view = View.of(btnCtx);
-                      final pw = view.physicalSize.width.round();
-                      final ph = view.physicalSize.height.round();
-                      final reqW = pw >= ph ? pw : ph;
-                      final reqH = pw >= ph ? ph : pw;
-                      final reqFps =
-                          session.targetFps > 0 ? session.targetFps : 60;
-                      return _QuickActionTile(
-                        icon: LucideIcons.sparkles,
-                        label: ss.pending
-                            ? '超级屏切换中…'
-                            : ss.enabled
-                            ? '关闭超级屏（${ss.width > 0 ? ss.width : reqW}×${ss.height > 0 ? ss.height : reqH}@${ss.fps > 0 ? ss.fps : reqFps}）'
-                            : '开启超级屏（$reqW×$reqH@${reqFps}Hz）',
-                        active: ss.enabled,
-                        accent: accent,
-                        onTap: ss.pending ||
-                                session.watchOnly ||
-                                session.viewOnlyLocked
-                            ? null
-                            : () => ctrl.setSuperScreen(
-                                enabled: !ss.enabled,
-                                width: reqW,
-                                height: reqH,
-                                fps: reqFps,
-                              ),
-                      );
-                    },
+                  _QuickActionTile(
+                    icon: session.displays.canCreateMoreVirtual
+                        ? LucideIcons.squarePlus
+                        : LucideIcons.minus,
+                    label: session.displays.virtualPending
+                        ? '虚拟屏幕操作中…'
+                        : session.displays.canCreateMoreVirtual
+                        ? (session.displays.ownedVirtualKeys.isEmpty
+                            ? '创建虚拟屏幕'
+                            : '新增虚拟屏幕（${session.displays.ownedVirtualKeys.length}/${SessionDisplays.maxVirtualDisplays}）')
+                        : '移除会话虚拟屏幕',
+                    active: session.displays.hasOwnedVirtual,
+                    accent: accent,
+                    onTap: session.displays.virtualPending ||
+                            session.watchOnly ||
+                            session.viewOnlyLocked
+                        ? null
+                        : () => ctrl.changeSessionVirtualDisplay(
+                              session,
+                              ref.read(sessionDisplayToolProvider),
+                              create: session.displays.canCreateMoreVirtual,
+                            ),
                   ),
-                  if (sessionSuperScreenError(session.superScreen.error)
-                      case final err when err.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(
-                        err,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Color(0xFFFF8A80),
-                        ),
+                ],
+                if (sessionSuperScreenError(session.superScreen.error)
+                    case final err when err.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      err,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFFFF8A80),
                       ),
                     ),
-                ],
-                if (session.displayCount > 1) ...[
+                  ),
+                if (session.displays.virtualError.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      sessionDisplayActionError(session.displays.virtualError),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFFFF8A80),
+                      ),
+                    ),
+                  ),
+                if (session.displayCount > 1 ||
+                    session.displays.sources.length > 1) ...[
                   const SizedBox(height: 12),
                   const Text(
                     '多显示屏切换',
                     style: TextStyle(fontSize: 11.5, color: _textSecondary),
                   ),
                   const SizedBox(height: 6),
-                  for (var i = 0; i < session.displayCount; i++)
+                  for (var i = 0;
+                      i <
+                          (session.displays.sources.length > 1
+                              ? session.displays.sources.length
+                              : session.displayCount);
+                      i++)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 6),
                       child: GestureDetector(
@@ -941,18 +989,27 @@ class _MobileRemoteControlOverlayState
                           child: Row(
                             children: [
                               Icon(
-                                LucideIcons.monitor,
+                                i < session.displays.sources.length &&
+                                        session.displays.sources[i].isVirtual ==
+                                            true
+                                    ? LucideIcons.sparkles
+                                    : LucideIcons.monitor,
                                 size: 15,
                                 color: session.selectedDisplay == i
                                     ? accent
                                     : _textSecondary,
                               ),
                               const SizedBox(width: 8),
-                              Text(
-                                '显示屏 ${i + 1}',
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  color: _textPrimary,
+                              Expanded(
+                                child: Text(
+                                  i < session.displays.sources.length
+                                      ? session.displays.sources[i].displayTitle
+                                      : '显示屏 ${i + 1}',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    color: _textPrimary,
+                                  ),
                                 ),
                               ),
                             ],

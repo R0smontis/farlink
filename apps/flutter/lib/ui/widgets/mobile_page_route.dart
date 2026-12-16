@@ -50,22 +50,21 @@ Widget buildMobileSecondaryTransition({
         position: incomingSlide,
         child: FadeTransition(
           opacity: incomingFade,
-          child: DecoratedBox(
-            decoration: const BoxDecoration(
-              boxShadow: [
-                BoxShadow(
-                  color: Color(0x22000000),
-                  blurRadius: 18,
-                  offset: Offset(-4, 0),
-                ),
-              ],
-            ),
-            child: child,
+          child: Builder(
+            builder: (context) {
+              final tokens = FarlinkTokens.of(context);
+              return ColoredBox(
+                color: tokens.workspaceBg,
+                child: child,
+              );
+
+            },
           ),
         ),
       ),
     ),
   );
+
 }
 
 /// FlClash-inspired smooth slide + parallax + fade secondary page route

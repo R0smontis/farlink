@@ -9,9 +9,11 @@
 
 namespace crossdesk::wallpaper_preview {
 
-inline constexpr int kMaxWidth = 640;
-inline constexpr int kMaxHeight = 360;
-inline constexpr std::size_t kMaxBytes = 80 * 1024;
+inline constexpr int kMaxWidth = 2560;
+inline constexpr int kMaxHeight = 1440;
+inline constexpr std::size_t kMaxBytes = 1536 * 1024;
+// Complete JSON envelope (base64 payload plus field names) accepted on the wire.
+inline constexpr std::size_t kMaxWireBytes = (kMaxBytes + 2) / 3 * 4 + 4096;
 inline constexpr std::string_view kType = "desktop_wallpaper_preview";
 
 struct Image {

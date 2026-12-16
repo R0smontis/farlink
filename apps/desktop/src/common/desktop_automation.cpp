@@ -25,12 +25,15 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   // A Start menu holds several hundred shortcuts, and names outside ASCII sort
   // last. The bound only keeps a broken profile off the control channel.
   constexpr size_t kMaxApps = 2000;
+  constexpr size_t kPageBudgetBytes = 256 * 1024;
   const auto offset = request.value("offset", size_t{0});
   const auto limit = request.value("limit", kMaxApps);
   const bool icons = request.value("include_icons", true);
-  const int icon_size = request.value("icon_size", 32);
-  if (offset > kMaxApps || !limit || limit > kMaxApps || icon_size < 16 || icon_size > 128)
+  const int requested_size = request.value("icon_size", 32);
+  if (offset > kMaxApps || !limit || limit > kMaxApps || requested_size < 16 || requested_size > 128)
     throw std::invalid_argument("INVALID_ARGUMENT");
+  const int icon_size = std::min(requested_size, kDesktopIconEdge);
+  std::lock_guard lock(state_mutex_);
   if (applications_expire_ <= std::chrono::steady_clock::now()) {
     applications_ = DesktopInstalledApps();
     const auto less = [](unsigned char a, unsigned char b) { return std::tolower(a) < std::tolower(b); };
@@ -38,7 +41,7 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
       return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(), less);
     });
     if (applications_.size() > kMaxApps) applications_.resize(kMaxApps);
-    applications_expire_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    applications_expire_ = std::chrono::steady_clock::now() + std::chrono::seconds(600);
   }
   json apps = json::array();
   size_t bytes = 0, next = offset;
@@ -46,10 +49,20 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   while (next < applications_.size() && apps.size() < limit) {
     const auto& app = applications_[next];
     json row{{"name", app.name}, {"path", app.path}, {"icon_b64", ""}};
-    auto icon = icons ? DesktopApplicationIcon(app, icon_size) : std::string{};
-    if (icon.size() > kDesktopIconBase64) icon.clear();
+    std::string icon;
+    if (icons) {
+      const auto key = app.path + '\n' + std::to_string(icon_size);
+      const auto cached = icons_.find(key);
+      if (cached != icons_.end()) {
+        icon = cached->second;
+      } else {
+        icon = DesktopApplicationIcon(app, icon_size);
+        if (icon.size() > kDesktopIconBase64) icon.clear();
+        if (!icon.empty()) icons_.emplace(key, icon);
+      }
+    }
     const auto encoded = row.dump().size() + 1 + icon.size();
-    if (bytes + encoded > 48000 && !apps.empty()) break;
+    if (bytes + encoded > kPageBudgetBytes && !apps.empty()) break;
     bytes += encoded;
     row["icon_b64"] = std::move(icon);
     apps.push_back(std::move(row));
@@ -61,9 +74,79 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   result["apps"] = std::move(apps);
   return result;
 }
+void DesktopAutomation::EnsureWorkers() {
+  if (!workers_.empty()) return;
+  const unsigned available = std::thread::hardware_concurrency();
+  const unsigned count = std::max(4u, std::min(8u, available ? available : 8u));
+  workers_.reserve(count);
+  for (unsigned i = 0; i < count; ++i) workers_.emplace_back([this] { Worker(); });
+}
+void DesktopAutomation::Worker() {
+  for (;;) {
+    Job job;
+    {
+      std::unique_lock lock(workers_mutex_);
+      workers_ready_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
+      if (stopping_ && jobs_.empty()) return;
+      job = std::move(jobs_.front());
+      jobs_.pop_front();
+    }
+    json result;
+    std::string error;
+    try {
+      result = Execute(job.owner, job.request);
+    } catch (const std::exception& failure) {
+      const std::string code = failure.what();
+      error = !code.empty() && code.size() <= 64 &&
+                      code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos
+                  ? code
+                  : "UI_AUTOMATION_FAILED";
+    } catch (...) {
+      error = "UI_AUTOMATION_FAILED";
+    }
+    {
+      std::lock_guard lock(workers_mutex_);
+      if (!stopping_)
+        completed_.push_back({std::move(job.done), std::move(result), std::move(error)});
+    }
+  }
+}
+bool DesktopAutomation::Submit(const std::string& owner, const json& request, Completion done) {
+  std::lock_guard lock(workers_mutex_);
+  if (stopping_ || jobs_.size() + completed_.size() >= 128) return false;
+  EnsureWorkers();
+  jobs_.push_back({owner, request, std::move(done)});
+  workers_ready_.notify_one();
+  return true;
+}
+void DesktopAutomation::PollCompleted() {
+  std::deque<Completed> completed;
+  {
+    std::lock_guard lock(workers_mutex_);
+    completed.swap(completed_);
+  }
+  for (auto& item : completed) {
+    if (!item.done) continue;
+    try {
+      item.done(std::move(item.result), std::move(item.error));
+    } catch (...) {
+    }
+  }
+}
+DesktopAutomation::~DesktopAutomation() {
+  {
+    std::lock_guard lock(workers_mutex_);
+    stopping_ = true;
+    jobs_.clear();
+  }
+  workers_ready_.notify_all();
+  for (auto& worker : workers_)
+    if (worker.joinable()) worker.join();
+  std::lock_guard lock(workers_mutex_);
+  completed_.clear();
+}
 json DesktopAutomation::Execute(const std::string& owner, const json& request) {
   const auto now = std::chrono::steady_clock::now();
-  while (!snapshots_.empty() && snapshots_.front().expires <= now) snapshots_.pop_front();
   const auto operation = request.at("operation").get<std::string>();
   if (operation == "capabilities") return DesktopCapabilities();
   if (operation == "list_installed_apps") return ListInstalledApps(request);
@@ -77,16 +160,28 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
     return DesktopOpenUrl(value);
   }
   DesktopItem item;
-  auto found = snapshots_.end();
-  if (request.contains("snapshot_id")) {
-    const auto id = request.at("snapshot_id").get<std::string>();
-    found = std::find_if(snapshots_.begin(), snapshots_.end(), [&](const auto& snapshot) {
-      return snapshot.id == id && snapshot.owner == owner;
-    });
-    if (found == snapshots_.end()) throw std::invalid_argument("STALE_UI_SNAPSHOT");
-    const int index = request.at("element_id").get<int>();
-    if (index < 0 || size_t(index) >= found->content.items.size()) throw std::invalid_argument("INVALID_ELEMENT");
-    item = found->content.items[size_t(index)];
+  bool found_snapshot = false;
+  if (operation == "windows" || operation == "tree" || request.contains("snapshot_id")) {
+    const bool has_id = request.contains("snapshot_id");
+    std::string id;
+    int element_index = -1;
+    if (has_id) {
+      id = request.at("snapshot_id").get<std::string>();
+      element_index = request.at("element_id").get<int>();
+    }
+    std::lock_guard lock(state_mutex_);
+    while (!snapshots_.empty() && snapshots_.front().expires <= now) snapshots_.pop_front();
+    if (has_id) {
+      auto found = std::find_if(snapshots_.begin(), snapshots_.end(), [&](const auto& snapshot) {
+        return snapshot.id == id && snapshot.owner == owner;
+      });
+      if (found == snapshots_.end()) throw std::invalid_argument("STALE_UI_SNAPSHOT");
+      if (element_index < 0 || size_t(element_index) >= found->content.items.size())
+        throw std::invalid_argument("INVALID_ELEMENT");
+      item = found->content.items[size_t(element_index)];
+      found_snapshot = true;
+      if (operation != "windows" && operation != "tree") snapshots_.erase(found);
+    }
   }
   if (operation == "windows" || operation == "tree") {
     const int limit = request.value("max_nodes", 128), depth = request.value("max_depth", 8);
@@ -95,7 +190,7 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
       throw std::invalid_argument("INVALID_ARGUMENT");
     DesktopSnapshot content;
     if (operation == "windows") content = DesktopWindows();
-    else if (found != snapshots_.end()) {
+    else if (found_snapshot) {
       if (!item.inspect) throw std::invalid_argument("UNSUPPORTED_OPERATION");
       content = item.inspect(limit, depth);
     } else content = DesktopTree(pid, limit, depth);
@@ -108,6 +203,7 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
       if (bytes > 48000 || index >= 128) { content.truncated = true; content.items.resize(index); break; }
       elements.push_back(std::move(data));
     }
+    std::lock_guard lock(state_mutex_);
     const auto id = "ui_" + std::to_string(++sequence_);
     if (snapshots_.size() >= 8) snapshots_.pop_front();
     const bool truncated = content.truncated;
@@ -117,13 +213,12 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
   }
   if (operation != "activate" && operation != "press" && operation != "focus" && operation != "set_value")
     throw std::invalid_argument("UNSUPPORTED_OPERATION");
-  if (found == snapshots_.end() || !item.perform) throw std::invalid_argument("INVALID_ELEMENT");
+  if (!found_snapshot || !item.perform) throw std::invalid_argument("INVALID_ELEMENT");
   const auto value = request.value("value", std::string{});
   if (value.size() > 16384 || value.find('\0') != std::string::npos) throw std::invalid_argument("INVALID_ARGUMENT");
   if (item.data.value("secure", false)) throw std::invalid_argument("SECURE_ELEMENT");
   // The next operation must inspect the resulting UI again, even if an OS
   // provider returns an uncertain result after accepting a mutation.
-  snapshots_.erase(found);
   return item.perform(operation, value);
 }
 #if defined(__OHOS__)

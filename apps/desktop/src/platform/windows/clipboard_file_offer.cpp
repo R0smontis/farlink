@@ -12,13 +12,27 @@
 namespace crossdesk {
 namespace {
 
+std::wstring WideName(std::wstring name) {
+  for (auto& ch : name)
+    if (ch < 32 || std::wstring(L"\\/:*?\"<>|").find(ch) != std::wstring::npos) ch = L'_';
+  while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+  if (name.size() >= static_cast<size_t>(MAX_PATH)) name.resize(MAX_PATH - 1);
+  while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+  if (name.empty()) name = L"received_file";
+  return name;
+}
+
 // Keep the cache alive until Explorer releases its last file stream.
 class CachedStream final : public IStream {
  public:
   CachedStream(std::shared_ptr<ClipboardFilePromise> offer, size_t index)
-      : offer_(std::move(offer)), index_(index) {}
-  CachedStream(IStream* stream, std::shared_ptr<ClipboardFilePromise::Files> files)
-      : stream_(stream), files_(std::move(files)) {}
+      : offer_(std::move(offer)), index_(index) {
+    if (offer_ && index_ < offer_->entries().size())
+      wide_name_ = WideName(PathFromUtf8(offer_->entries()[index_].name).native());
+  }
+  CachedStream(IStream* stream, std::shared_ptr<ClipboardFilePromise::Files> files,
+               std::wstring wide_name)
+      : stream_(stream), files_(std::move(files)), wide_name_(std::move(wide_name)) {}
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -63,14 +77,19 @@ class CachedStream final : public IStream {
   }
   HRESULT STDMETHODCALLTYPE Stat(STATSTG* stat, DWORD flags) override {
     if (!stat) return E_POINTER;
-    if (stream_) return stream_->Stat(stat, flags);
-    *stat = {};
-    const auto& entry = offer_->entries()[index_];
-    stat->type = STGTY_STREAM;
-    stat->cbSize.QuadPart = entry.size;
-    stat->grfMode = STGM_READ;
+    if (stream_) {
+      const HRESULT status = stream_->Stat(stat, STATFLAG_NONAME);
+      if (FAILED(status)) return status;
+      stat->pwcsName = nullptr;
+    } else {
+      *stat = {};
+      const auto& entry = offer_->entries()[index_];
+      stat->type = STGTY_STREAM;
+      stat->cbSize.QuadPart = entry.size;
+      stat->grfMode = STGM_READ;
+    }
     if (!(flags & STATFLAG_NONAME)) {
-      const auto name = PathFromUtf8(entry.name).native();
+      const auto& name = wide_name_;
       const auto bytes = (name.size() + 1) * sizeof(wchar_t);
       stat->pwcsName = static_cast<LPOLESTR>(CoTaskMemAlloc(bytes));
       if (!stat->pwcsName) return E_OUTOFMEMORY;
@@ -87,7 +106,7 @@ class CachedStream final : public IStream {
     }
     IStream* stream = nullptr;
     const auto status = stream_->Clone(&stream);
-    if (SUCCEEDED(status)) *result = new CachedStream(stream, files_);
+    if (SUCCEEDED(status)) *result = new CachedStream(stream, files_, wide_name_);
     return status;
   }
 
@@ -108,6 +127,7 @@ class CachedStream final : public IStream {
   std::shared_ptr<ClipboardFilePromise> offer_;
   size_t index_ = 0;
   std::shared_ptr<ClipboardFilePromise::Files> files_;
+  std::wstring wide_name_;
 };
 
 class FileDataObject final : public IDataObject, public IDataObjectAsyncCapability {
@@ -188,11 +208,7 @@ class FileDataObject final : public IDataObject, public IDataObjectAsyncCapabili
         file.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
         file.nFileSizeHigh = static_cast<DWORD>(entries[i].size >> 32);
         file.nFileSizeLow = static_cast<DWORD>(entries[i].size);
-        auto name = PathFromUtf8(entries[i].name).native();
-        for (auto& ch : name)
-          if (ch < 32 || std::wstring(L"\\/:*?\"<>|").find(ch) != std::wstring::npos) ch = L'_';
-        while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
-        if (name.empty()) name = L"received_file";
+        const auto name = WideName(PathFromUtf8(entries[i].name).native());
         wcsncpy_s(file.cFileName, name.c_str(), _TRUNCATE);
       }
     }

@@ -5,9 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 
-/// Share the canonical merge across mounted home views. Polls that only change
-/// the snapshot version or session statistics never materialize a device list.
-final homeDeviceListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
+/// Scoped device list for "All Devices" (computers + mobile devices).
+/// When signed into an account, strictly scopes to same-account devices so
+/// foreign ID/IP recent connections never pollute "我的设备" / "全部设备".
+final allDevicesListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
   ref.watch(
     farlinkControllerProvider.select(
       (state) => _DeviceSources(
@@ -17,10 +18,28 @@ final homeDeviceListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
       ),
     ),
   );
+  final snapshot = ref.read(farlinkControllerProvider).snapshot;
+  final unified = snapshot.unifiedDevices;
+  if (snapshot.account.signedIn) {
+    return UnmodifiableListView(
+      unified.where((d) => d.fromAccount).toList(growable: false),
+    );
+  }
+  return UnmodifiableListView(unified);
+});
+
+/// Controllable home device list ("我的设备" / mobile "可控设备").
+/// Strictly hides Android/iOS mobile devices (shown only in All Devices) and
+/// scopes to same-account devices when signed in.
+final homeDeviceListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
+  final scoped = ref.watch(allDevicesListProvider);
   return UnmodifiableListView(
-    ref.read(farlinkControllerProvider).snapshot.unifiedDevices,
+    scoped
+        .where((d) => d.platform != 'android' && d.platform != 'ios')
+        .toList(growable: false),
   );
 });
+
 
 final homeSelectedDeviceProvider = Provider.autoDispose<DeviceEntry?>((ref) {
   final selectedId = ref.watch(

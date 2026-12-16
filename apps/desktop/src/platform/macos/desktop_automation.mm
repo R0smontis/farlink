@@ -1,7 +1,10 @@
 #include "desktop_automation.h"
 
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #include <ApplicationServices/ApplicationServices.h>
+#include <algorithm>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <stdexcept>
@@ -100,6 +103,18 @@ DesktopSnapshot Tree(Element root, int limit, int depth) {
   return result;
 }
 } // namespace
+static NSString* LocalizedApplicationName(NSBundle* bundle, NSString* path) {
+  for (NSDictionary* dictionary in @[bundle.localizedInfoDictionary ?: @{}, bundle.infoDictionary ?: @{}]) {
+    for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+      id value = dictionary[key];
+      if ([value isKindOfClass:NSString.class] && [value length]) return value;
+    }
+  }
+  NSString* display = [NSFileManager.defaultManager displayNameAtPath:path];
+  if ([display.pathExtension.lowercaseString isEqualToString:@"app"])
+    display = display.stringByDeletingPathExtension;
+  return display;
+}
 nlohmann::json DesktopCapabilities() {
   return {{"available", true}, {"backend", "macos-ax"}, {"accessibility_permission", bool(AXIsProcessTrusted())},
     {"windows", bool(AXIsProcessTrusted())}, {"tree", bool(AXIsProcessTrusted())}, {"launch", true},
@@ -123,8 +138,7 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
           NSBundle* bundle = [NSBundle bundleWithURL:url];
           if (!bundle.executableURL) continue;
           NSString* path = url.path;
-          NSString* display = [manager displayNameAtPath:path];
-          if ([display.pathExtension.lowercaseString isEqualToString:@"app"]) display = display.stringByDeletingPathExtension;
+          NSString* display = LocalizedApplicationName(bundle, path);
           NSString* key = bundle.bundleIdentifier ?: url.URLByResolvingSymlinksInPath.path;
           if (!display.length || !key.length || [seen containsObject:key]) continue;
           std::string name = display.UTF8String ?: "";
@@ -139,27 +153,44 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
 }
 std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   @autoreleasepool {
-    NSImage* image = [NSWorkspace.sharedWorkspace iconForFile:@(app.path.c_str())];
+    NSString* path = [NSString stringWithUTF8String:app.path.c_str()];
+    NSImage* image = path ? [NSWorkspace.sharedWorkspace iconForFile:path] : nil;
     if (!image) return {};
-    // A detailed icon that does not fit at the requested size is sent smaller.
-    for (int edge = size; edge >= 16; edge /= 2) {
-      NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:edge
-          pixelsHigh:edge bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-          colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
-#if !__has_feature(objc_arc)
-      [rep autorelease];
-#endif
-      NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    const int target = std::max(16, std::min(size, kDesktopIconEdge));
+    // CoreGraphics rendering is safe on the automation worker; a detailed icon
+    // that does not fit at the target edge is stepped down only when needed.
+    for (int edge = target; edge >= 16; edge /= 2) {
+      NSRect proposed = NSMakeRect(0, 0, edge, edge);
+      CGImageRef source = [image CGImageForProposedRect:&proposed context:nil hints:nil];
+      if (!source) return {};
+      CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      if (!space) return {};
+      CGContextRef context = CGBitmapContextCreate(nullptr, static_cast<size_t>(edge),
+          static_cast<size_t>(edge), 8, 0, space, kCGImageAlphaPremultipliedLast);
+      CGColorSpaceRelease(space);
       if (!context) return {};
-      [NSGraphicsContext saveGraphicsState];
-      NSGraphicsContext.currentContext = context;
-      context.imageInterpolation = NSImageInterpolationHigh;
-      [image drawInRect:NSMakeRect(0, 0, edge, edge) fromRect:NSZeroRect
-              operation:NSCompositingOperationCopy fraction:1];
-      [NSGraphicsContext restoreGraphicsState];
-      NSData* data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-      if (data.length && data.length <= kDesktopIconBase64 / 4 * 3)
-        return [data base64EncodedStringWithOptions:0].UTF8String ?: "";
+      CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+      CGContextDrawImage(context, CGRectMake(0, 0, edge, edge), source);
+      CGImageRef scaled = CGBitmapContextCreateImage(context);
+      CGContextRelease(context);
+      if (!scaled) return {};
+      CFMutableDataRef data = CFDataCreateMutable(kCFAllocatorDefault, 0);
+      CGImageDestinationRef destination = data
+          ? CGImageDestinationCreateWithData(data, CFSTR("public.png"), 1, nullptr) : nullptr;
+      bool encoded = false;
+      if (destination) {
+        CGImageDestinationAddImage(destination, scaled, nullptr);
+        encoded = CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+      }
+      CGImageRelease(scaled);
+      if (encoded && data && CFDataGetLength(data) > 0 &&
+          static_cast<size_t>(CFDataGetLength(data)) <= kDesktopIconBase64 / 4 * 3) {
+        NSData* png = CFBridgingRelease(data);
+        NSString* base64 = [png base64EncodedStringWithOptions:0];
+        return base64.UTF8String ? std::string(base64.UTF8String) : std::string{};
+      }
+      if (data) CFRelease(data);
     }
     return {};
   }
@@ -210,20 +241,40 @@ DesktopSnapshot DesktopWindows() {
 nlohmann::json DesktopLaunch(const std::string& application) {
   @autoreleasepool {
     NSString* value = [NSString stringWithUTF8String:application.c_str()];
+    if (!value.length) throw std::runtime_error("APPLICATION_UNAVAILABLE");
     NSURL* url = [value hasPrefix:@"/"] ? [NSURL fileURLWithPath:value] :
         [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:value];
     if (!url || ![url.path.pathExtension.lowercaseString isEqualToString:@"app"] ||
         ![NSBundle bundleWithURL:url].executableURL)
       throw std::runtime_error("APPLICATION_UNAVAILABLE");
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
-    return {{"accepted", true}, {"state", "requested"}};
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL opened = NO;
+    void (^completion)(NSRunningApplication*, NSError*) = ^(NSRunningApplication* app, NSError* error) {
+      opened = app != nil && error == nil;
+      dispatch_semaphore_signal(done);
+    };
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:url
+        configuration:NSWorkspaceOpenConfiguration.configuration
+        completionHandler:completion];
+    if ([NSThread isMainThread]) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+      }
+    } else {
+      dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    }
+    if (!opened) throw std::runtime_error("UI_ACTION_FAILED");
+    return {{"ok", true}, {"accepted", true}, {"state", "launched"}};
   }
 }
 nlohmann::json DesktopOpenUrl(const std::string& value) {
   @autoreleasepool {
     NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:value.c_str()]];
     if (!url || ![NSWorkspace.sharedWorkspace openURL:url]) throw std::runtime_error("UI_ACTION_FAILED");
-    return {{"accepted", true}};
+    return {{"ok", true}, {"accepted", true}};
   }
 }
 } // namespace crossdesk

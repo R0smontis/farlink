@@ -70,6 +70,38 @@ class SessionDisplaySource {
   final int? scalePercent;
 
   String get label => '显示屏 ${id + 1}';
+
+  static final _genericWinDisplayPattern =
+      RegExp(r'^(?:\\\\\.\\)?DISPLAY\d+$', caseSensitive: false);
+
+  /// Human-friendly monitor name when the host reports a real hardware/virtual
+  /// name (filtering out raw GDI `\\.\DISPLAY1` identifiers).
+  String get friendlyName {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty || _genericWinDisplayPattern.hasMatch(trimmed)) {
+      return '';
+    }
+    return trimmed;
+  }
+
+  /// Concise label for top-bar pills and menus.
+  String get displayTitle {
+    final friendly = friendlyName;
+    if (friendly.isEmpty) {
+      return isVirtual == true ? '$label（虚拟）' : label;
+    }
+    return isVirtual == true ? '$friendly（虚拟）' : friendly;
+  }
+
+  String get topBarLabel {
+    final friendly = friendlyName;
+    if (friendly.isEmpty) {
+      return isVirtual == true ? '虚拟屏 ${id + 1}' : '屏${id + 1}';
+    }
+    final short =
+        friendly.length > 14 ? '${friendly.substring(0, 13)}…' : friendly;
+    return '${id + 1}·$short';
+  }
 }
 
 class SessionDisplays {
@@ -82,6 +114,7 @@ class SessionDisplays {
     this.error = '',
     this.canCreateVirtual = false,
     this.ownedVirtualKey,
+    this.ownedVirtualKeys = const [],
     this.virtualPending = false,
     this.virtualError = '',
     this.modePending = false,
@@ -91,6 +124,8 @@ class SessionDisplays {
 
   static const unavailable = SessionDisplays._();
 
+  static const int maxVirtualDisplays = 4;
+
   final int? binding;
   final int? revision;
   final List<SessionDisplaySource> sources;
@@ -99,6 +134,7 @@ class SessionDisplays {
   final String error;
   final bool canCreateVirtual;
   final String? ownedVirtualKey;
+  final List<String> ownedVirtualKeys;
   final bool virtualPending;
   final String virtualError;
   final bool modePending;
@@ -107,9 +143,27 @@ class SessionDisplays {
 
   bool get available => binding != null && revision != null;
   bool get busy => pending != null || virtualPending || modePending;
+  bool get hasOwnedVirtual =>
+      ownedVirtualKeys.isNotEmpty || ownedVirtualKey != null;
+  bool get hasAnyVirtual =>
+      hasOwnedVirtual || sources.any((source) => source.isVirtual == true);
+  bool get canCreateMoreVirtual =>
+      canCreateVirtual && ownedVirtualKeys.length < maxVirtualDisplays;
 
   static String? _key(Object? value) => value is String && value.isNotEmpty &&
           value.length <= 1024 && !value.contains('\u0000') ? value : null;
+
+  static List<String> _keys(Object? value, String? primary) {
+    final out = <String>[];
+    if (value is List) {
+      for (final item in value) {
+        final k = _key(item);
+        if (k != null && !out.contains(k)) out.add(k);
+      }
+    }
+    if (primary != null && !out.contains(primary)) out.insert(0, primary);
+    return List.unmodifiable(out);
+  }
 
   static SessionDisplays parse(Map<String, dynamic> json) {
     final binding = json['display_binding'];
@@ -151,18 +205,75 @@ class SessionDisplays {
         follow = (slot: slot, key: key, mode: mode, localSize: localSize);
       }
     }
+    final primaryVirtual = _key(json['owned_virtual_key']);
+    final ownedKeys = _keys(json['owned_virtual_keys'], primaryVirtual);
     return SessionDisplays._(
       binding: binding, revision: revision, sources: List.unmodifiable(sources),
       received: received is int && ids.contains(received) ? received : null,
       pending: pending is int && pending >= 0 && pending < 32 ? pending : null,
       error: json['display_selection_error'] is String ? json['display_selection_error'] as String : '',
       canCreateVirtual: json['can_create_virtual_display'] == true,
-      ownedVirtualKey: _key(json['owned_virtual_key']),
+      ownedVirtualKey: ownedKeys.isNotEmpty ? ownedKeys.first : primaryVirtual,
+      ownedVirtualKeys: ownedKeys,
       virtualPending: json['virtual_display_pending'] == true,
       virtualError: json['virtual_display_error'] is String ? json['virtual_display_error'] as String : '',
       modePending: json['display_mode_pending'] == true,
       follow: follow,
       followError: json['display_follow_error'] is String ? json['display_follow_error'] as String : '',
+    );
+  }
+
+  /// Parses mobile-bridge capability payloads where native `display_binding` /
+  /// `display_revision` are not managed by `farlink_core`.
+  static SessionDisplays mergeMobile(
+      SessionDisplays previous, Map<String, dynamic> json, int selectedId) {
+    final raw = json['display_sources'];
+    var sources = previous.sources;
+    if (raw is List) {
+      final parsed = <SessionDisplaySource>[];
+      for (var i = 0; i < raw.length && i < 32; i++) {
+        final row = raw[i];
+        if (row is! Map) continue;
+        final id = (row['display_id'] as num?)?.toInt() ?? i;
+        final name = row['name'] is String ? row['name'] as String : '';
+        final key = _key(row['display_key']);
+        final modeKey = _key(row['mode_key']);
+        final kind = row['is_virtual'] is bool ? row['is_virtual'] as bool : null;
+        final scale = (row['scale_percent'] as num?)?.toInt();
+        parsed.add(SessionDisplaySource(
+          id,
+          name,
+          key,
+          kind,
+          modeKey,
+          scale != null && scale >= 25 && scale <= 500 ? scale : null,
+        ));
+      }
+      sources = List.unmodifiable(parsed);
+    }
+    final primaryVirtual = json.containsKey('owned_virtual_key')
+        ? _key(json['owned_virtual_key'])
+        : previous.ownedVirtualKey;
+    final ownedKeys = json.containsKey('owned_virtual_keys') ||
+            json.containsKey('owned_virtual_key')
+        ? _keys(json['owned_virtual_keys'], primaryVirtual)
+        : previous.ownedVirtualKeys;
+    return SessionDisplays._(
+      binding: previous.binding ?? 1,
+      revision: (previous.revision ?? 0) + 1,
+      sources: sources,
+      received: selectedId,
+      canCreateVirtual: json.containsKey('can_create_virtual_display')
+          ? json['can_create_virtual_display'] == true
+          : previous.canCreateVirtual,
+      ownedVirtualKey: ownedKeys.isNotEmpty ? ownedKeys.first : primaryVirtual,
+      ownedVirtualKeys: ownedKeys,
+      virtualPending: json.containsKey('virtual_display_pending')
+          ? json['virtual_display_pending'] == true
+          : previous.virtualPending,
+      virtualError: json['virtual_display_error'] is String
+          ? json['virtual_display_error'] as String
+          : previous.virtualError,
     );
   }
 
@@ -178,8 +289,9 @@ class SessionDisplays {
   String get activeLabel {
     final source = active;
     if (source == null) return '显示画面';
-    return source.isVirtual == true ? '${source.label}（虚拟）' : source.label;
+    return source.displayTitle;
   }
+
 
   Map<String, dynamic> target(SessionDisplaySource source, String key) => {
     'display_binding': binding,

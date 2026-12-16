@@ -53,6 +53,7 @@ struct AccountDevicePatch {
   std::optional<std::vector<std::string>> groups;
   std::optional<std::string> host_name;
   std::optional<std::string> wake_mac;
+  std::optional<std::string> quick_launch_json;
   std::optional<std::string> platform;
   std::optional<bool> auto_trust_enabled;
 

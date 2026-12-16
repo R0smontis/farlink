@@ -260,8 +260,19 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
       if (const auto props = FindRemoteSession(id);
           props && props->peer_events_.get() == events) {
         std::lock_guard lock(props->remote_version_mutex_);
-        props->trust_reject_reason_ = message.value("reason", "");
-        props->credential_rejected_.store(true, std::memory_order_release);
+        const std::string reason = message.value("reason", "");
+        props->trust_reject_reason_ = reason;
+        // Only an explicit cryptographic or credential mismatch is a
+        // rejected credential. A proof timeout, policy rejection or dropped
+        // network is transient and must leave auto-reconnect and the stored
+        // password intact.
+        const bool explicit_mismatch =
+            reason == "invalid_proof" || reason == "malformed_proof" ||
+            reason == "unsupported_proof_version" ||
+            reason == "nonce_mismatch" || reason == "invalid_signature" ||
+            reason == "public_key_not_trusted";
+        if (explicit_mismatch)
+          props->credential_rejected_.store(true, std::memory_order_release);
       }
     }
   } catch (const std::exception&) {

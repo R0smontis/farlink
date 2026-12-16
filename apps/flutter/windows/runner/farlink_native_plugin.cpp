@@ -452,9 +452,10 @@ HCURSOR BitmapCursor(const flutter::EncodableMap& args,
     };
     icon.xHotspot = hotspot(hot_x, width, w);
     icon.yHotspot = hotspot(hot_y, height, h);
-    // A fully transparent cursor has no nonzero alpha. Give the legacy AND
-    // mask all ones so Windows still treats those pixels as transparent.
-    const std::vector<BYTE> mask(static_cast<size_t>((w + 15) / 16 * 2 * h), 0xff);
+    // 32-bit color bitmaps carry their own alpha channel. An all-zero AND
+    // mask lets Windows alpha-blend the PBGRA pixels; an all-ones mask would
+    // erase every pixel of a cursor bitmap from macOS.
+    const std::vector<BYTE> mask(static_cast<size_t>((w + 15) / 16 * 2 * h), 0x00);
     icon.hbmMask = CreateBitmap(w, h, 1, 1, mask.data());
     if (icon.hbmMask) {
       cursor = CreateIconIndirect(&icon);
@@ -920,6 +921,8 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     fullscreen_ = false;
     small_window_mode_ = false;
     last_maximized_ = false;
+    user_frame_restored_ =
+        kind_ == WindowKind::kSession && origin.has_value();
     min_width_dips_ = 480;
     min_height_dips_ = 320;
     saved_small_rect_.reset();
@@ -978,6 +981,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   }
 
   void Close() {
+    user_frame_restored_ = false;
     if (!hwnd_ && !controller_) return;
     programmatic_close_ = true;
     DetachShellDrag();
@@ -1146,6 +1150,8 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   std::optional<int64_t> view_id() const { return view_id_; }
   bool fullscreen() const { return fullscreen_; }
   bool small_window_mode() const { return small_window_mode_; }
+  bool user_frame_restored() const { return user_frame_restored_; }
+  void MarkUserFrameRestored() { user_frame_restored_ = true; }
 
  private:
   static bool RegisterAuxiliaryClass(const wchar_t* class_name) {
@@ -1378,6 +1384,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   bool programmatic_close_ = false;
   bool fullscreen_ = false;
   bool small_window_mode_ = false;
+  bool user_frame_restored_ = false;
   bool last_maximized_ = false;
   bool pre_fullscreen_was_zoomed_ = false;
   LONG_PTR pre_fullscreen_style_ = 0;
@@ -1467,7 +1474,8 @@ void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
   HWND hwnd = ActiveTargetWindow();
   if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return;
   if (session_window_ &&
-      (session_window_->fullscreen() || session_window_->small_window_mode())) {
+      (session_window_->fullscreen() || session_window_->small_window_mode() ||
+       session_window_->user_frame_restored())) {
     return;
   }
   if (!session_window_ && inline_small_window_) {
@@ -1703,7 +1711,8 @@ void FarlinkNativePlugin::HandleMethodCall(
     }
     std::optional<POINT> origin;
     double x = 0, y = 0;
-    if (!session && ReadDouble(*map, "x", &x) && ReadDouble(*map, "y", &y) &&
+    if (ReadDouble(*map, "x", &x) && ReadDouble(*map, "y", &y) &&
+        std::isfinite(x) && std::isfinite(y) &&
         x >= std::numeric_limits<LONG>::min() && x <= std::numeric_limits<LONG>::max() &&
         y >= std::numeric_limits<LONG>::min() && y <= std::numeric_limits<LONG>::max()) {
       origin = POINT{std::lround(x), std::lround(y)};
@@ -1730,6 +1739,15 @@ void FarlinkNativePlugin::HandleMethodCall(
   }
   if (call.method_name() == "closeSessionWindow") {
     CloseSessionWindow();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "setSessionWindowTitle") {
+    std::string title;
+    if (session_window_ && session_window_->hwnd() && map &&
+        ReadString(*map, "title", &title)) {
+      session_window_->UpdateTitle(title);
+    }
     result->Success();
     return;
   }
@@ -1792,6 +1810,7 @@ void FarlinkNativePlugin::HandleMethodCall(
       result->Success(flutter::EncodableValue(false));
       return;
     }
+    session_window_->MarkUserFrameRestored();
     RECT target{static_cast<LONG>(x), static_cast<LONG>(y),
                 static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
     MONITORINFO mi{};

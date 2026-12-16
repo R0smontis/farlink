@@ -438,6 +438,9 @@ AccountSingleDeviceResult AccountSyncClient::UpdateDevice(
   if (patch.groups.has_value()) body["groups"] = *patch.groups;
   if (patch.host_name.has_value()) body["host_name"] = *patch.host_name;
   if (patch.wake_mac && !patch.wake_mac->empty()) body["wake_mac"] = *patch.wake_mac;
+  if (patch.quick_launch_json.has_value()) {
+    body["quick_launch_json"] = *patch.quick_launch_json;
+  }
   if (patch.platform.has_value()) body["platform"] = *patch.platform;
   if (patch.auto_trust_enabled.has_value()) {
     body["auto_trust_enabled"] = *patch.auto_trust_enabled;

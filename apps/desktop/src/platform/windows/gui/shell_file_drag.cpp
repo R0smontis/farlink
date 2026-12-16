@@ -105,18 +105,30 @@ bool PointOnDesktop(const Point& point, POINT* screen) {
 }
 
 UINT DpiForWindow(HWND window) {
-  const UINT dpi = window ? GetDpiForWindow(window) : 0;
-  return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+  using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+  using GetDpiForSystemFn = UINT(WINAPI*)();
+  static const auto get_dpi = reinterpret_cast<GetDpiForWindowFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  static const auto get_system_dpi = reinterpret_cast<GetDpiForSystemFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem"));
+  UINT dpi = (window && get_dpi) ? get_dpi(window) : 0;
+  if (dpi < 48 || dpi > 768) dpi = get_system_dpi ? get_system_dpi() : 0;
+  if (dpi < 48 || dpi > 768) dpi = USER_DEFAULT_SCREEN_DPI;
+  return dpi;
 }
 
 bool ToViewLogical(HWND window, POINTL screen, float* x, float* y) {
   if (!window || !x || !y) return false;
+  // OLE drag notifications report physical screen pixels. Convert against the
+  // window's current per-monitor DPI for every event so crossing a monitor
+  // boundary during a drag never reuses stale scaling.
   POINT point{static_cast<LONG>(screen.x), static_cast<LONG>(screen.y)};
   if (!ScreenToClient(window, &point)) return false;
   const float scale = static_cast<float>(DpiForWindow(window)) / 96.0f;
+  if (!std::isfinite(scale) || scale <= 0.0f) return false;
   *x = static_cast<float>(point.x) / scale;
   *y = static_cast<float>(point.y) / scale;
-  return true;
+  return std::isfinite(*x) && std::isfinite(*y);
 }
 
 bool IsPointInsideWindow(HWND window, POINT point) {
@@ -204,7 +216,13 @@ bool PathForItem(IShellFolder* folder, PCUITEMID_CHILD item, bool require_direct
 bool HasHDrop(IDataObject* data) {
   if (!data) return false;
   FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-  return data->QueryGetData(&format) == S_OK;
+  if (SUCCEEDED(data->QueryGetData(&format))) return true;
+  // A few shell data objects only render CF_HDROP on GetData; probing once
+  // avoids silently dropping an otherwise valid file drag.
+  STGMEDIUM medium{};
+  if (FAILED(data->GetData(&format, &medium))) return false;
+  ReleaseStgMedium(&medium);
+  return true;
 }
 
 bool ReadHDropPaths(IDataObject* data, std::vector<std::string>* paths) {
@@ -475,6 +493,47 @@ bool CurrentFolderPath(const ShellHit& hit, std::string* path) {
     return !path->empty();
   }
   return false;
+}
+
+std::vector<std::string> SelectedPathsAt(const ShellHit& hit) {
+  if (!hit.view) return {};
+  ComPtr<IFolderView2> folder_view;
+  if (SUCCEEDED(hit.view.As(&folder_view)) && folder_view) {
+    ComPtr<IShellItemArray> selection;
+    if (SUCCEEDED(folder_view->GetSelection(FALSE, selection.GetAddressOf())) &&
+        selection) {
+      DWORD count = 0;
+      if (SUCCEEDED(selection->GetCount(&count)) && count > 0) {
+        if (count > static_cast<DWORD>(kMaxDropPaths)) return {};
+        std::vector<std::string> paths;
+        paths.reserve(static_cast<size_t>(count));
+        for (DWORD index = 0; index < count; ++index) {
+          ComPtr<IShellItem> item;
+          if (FAILED(selection->GetItemAt(index, item.GetAddressOf())) || !item)
+            return {};
+          PWSTR raw = nullptr;
+          if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw)) || !raw) {
+            if (raw) CoTaskMemFree(raw);
+            return {};
+          }
+          const std::wstring name(raw);
+          CoTaskMemFree(raw);
+          if (!IsExistingPath(name)) return {};
+          std::string utf8 = Utf8FromWide(name);
+          if (utf8.empty()) return {};
+          paths.push_back(std::move(utf8));
+        }
+        if (!paths.empty()) return paths;
+      }
+    }
+  }
+  ComPtr<IDataObject> selection;
+  if (SUCCEEDED(hit.view->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&selection))) &&
+      selection && HasHDrop(selection.Get())) {
+    std::vector<std::string> paths;
+    if (ReadHDropPaths(selection.Get(), &paths)) return paths;
+  }
+  return {};
 }
 
 bool PointHitsAnyItem(const ShellHit& hit, POINT point) {
@@ -1559,22 +1618,31 @@ class ScopedCom {
 std::string DirectoryAtPoint(POINT point) {
   ShellHit hit;
   if (!ShellWindowAt(point, &hit)) return {};
+
+  const auto current_folder = [&hit]() {
+    std::string folder;
+    return CurrentFolderPath(hit, &folder) ? folder : std::string();
+  };
+
   auto automation = CreateAutomation();
-  if (!automation) return {};
+  if (!automation) return current_folder();
 
   ElementInfo item;
   const PointTarget target =
       ClassifyPoint(automation.Get(), point, static_cast<int>(hit.process_id),
                     &item);
   if (target == PointTarget::Item) {
-    return ItemPathAt(hit, item, true);
+    std::string path = ItemPathAt(hit, item, true);
+    if (!path.empty()) return path;
+    return current_folder();
   }
-  if (target != PointTarget::Background) return {};
-  if (PointHitsAnyItem(hit, point)) return {};
-
-  std::string folder;
-  if (!CurrentFolderPath(hit, &folder)) return {};
-  return folder;
+  if (target == PointTarget::Background) {
+    if (PointHitsAnyItem(hit, point)) return {};
+    return current_folder();
+  }
+  // Explorer panes, toolbars and folder chrome are valid drops into the
+  // window's current folder even when UIA cannot classify an item.
+  return current_folder();
 }
 
 std::vector<std::string> FilesAtPoint(POINT point) {
@@ -1585,10 +1653,20 @@ std::vector<std::string> FilesAtPoint(POINT point) {
   // a click on another item. Only use it if it includes the actual press.
   auto automation = CreateAutomation();
   ElementInfo item;
-  if (!automation || ClassifyPoint(automation.Get(), point, static_cast<int>(hit.process_id),
-                                   &item) != PointTarget::Item) return {};
-  auto path = ItemPathAt(hit, item, false);
-  if (path.empty()) return {};
+  std::string path;
+  if (automation &&
+      ClassifyPoint(automation.Get(), point, static_cast<int>(hit.process_id),
+                    &item) == PointTarget::Item) {
+    path = ItemPathAt(hit, item, false);
+  }
+  if (path.empty()) {
+    // UIA can miss the hovered item while a drag image overlays Explorer or
+    // immediately after the gesture begins. Inside the active view the shell's
+    // current selection is authoritative.
+    if (!IsPointInsideWindow(hit.view_window, point)) return {};
+    return SelectedPathsAt(hit);
+  }
+
   std::vector<std::string> paths;
   ComPtr<IDataObject> selection;
   if (SUCCEEDED(hit.view->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&selection))) &&

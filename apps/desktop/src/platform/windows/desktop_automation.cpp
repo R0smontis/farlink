@@ -272,7 +272,8 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
 }
 std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   InitializeApartment();
-  const HICON icon = ApplicationIcon(fs::path(Wide(app.path)), static_cast<UINT>(size));
+  const int target = std::max(16, std::min(size, kDesktopIconEdge));
+  const HICON icon = ApplicationIcon(fs::path(Wide(app.path)), static_cast<UINT>(target));
   if (!icon) return {};
   // WIC handles the icon mask and alpha channel, including high-DPI icons.
   ComPtr<IWICImagingFactory> factory;
@@ -285,7 +286,7 @@ std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   std::vector<BYTE> png(kDesktopIconBase64 / 4 * 3);
   // The stream ends where the base64 bound does. A detailed icon that does
   // not fit at the requested size is sent smaller.
-  for (UINT edge = static_cast<UINT>(size); edge >= 16; edge /= 2) {
+  for (UINT edge = static_cast<UINT>(target); edge >= 16; edge /= 2) {
     ComPtr<IWICBitmapScaler> scaler;
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapEncoder> encoder;
@@ -378,11 +379,11 @@ nlohmann::json DesktopLaunch(const std::string& application) {
   info.lpDirectory = shortcut || protocol ? nullptr : directory.c_str();
   info.nShow = SW_SHOWNORMAL;
   if (!ShellExecuteExW(&info)) throw std::runtime_error("UI_ACTION_FAILED");
-  return {{"accepted", true}};
+  return {{"ok", true}, {"accepted", true}};
 }
 nlohmann::json DesktopOpenUrl(const std::string& url) {
   if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
     throw std::runtime_error("UI_ACTION_FAILED");
-  return {{"accepted", true}};
+  return {{"ok", true}, {"accepted", true}};
 }
 } // namespace crossdesk

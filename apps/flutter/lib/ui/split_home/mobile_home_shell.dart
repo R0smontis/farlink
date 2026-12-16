@@ -39,6 +39,10 @@ class MobileHomeShell extends ConsumerStatefulWidget {
     required this.onDeleteDevice,
     required this.onAddFavorite,
     required this.onOpenAbout,
+    this.onDevicePreferences,
+    this.onShutdown,
+    this.onReboot,
+    this.onLaunchQuickItem,
   });
 
   final Future<void> Function(DeviceEntry device, {bool viewOnly})
@@ -56,6 +60,11 @@ class MobileHomeShell extends ConsumerStatefulWidget {
   final void Function(DeviceEntry device) onDeleteDevice;
   final VoidCallback onAddFavorite;
   final VoidCallback onOpenAbout;
+  final void Function(DeviceEntry device)? onDevicePreferences;
+  final void Function(DeviceEntry device)? onShutdown;
+  final void Function(DeviceEntry device)? onReboot;
+  final void Function(DeviceEntry device, QuickLaunchItem item)?
+      onLaunchQuickItem;
 
   @override
   ConsumerState<MobileHomeShell> createState() => _MobileHomeShellState();
@@ -204,6 +213,18 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
           onMoreTools: () => widget.onOpenMoreTools(selectedDevice),
           onAddQuickLaunch: () => widget.onAddQuickLaunch(selectedDevice),
           onShowInfo: () => widget.onShowDeviceInfo(selectedDevice, false),
+          onDevicePreferences: widget.onDevicePreferences != null
+              ? () => widget.onDevicePreferences!(selectedDevice)
+              : null,
+          onShutdown: widget.onShutdown != null
+              ? () => widget.onShutdown!(selectedDevice)
+              : null,
+          onReboot: widget.onReboot != null
+              ? () => widget.onReboot!(selectedDevice)
+              : null,
+          onLaunchQuickItem: widget.onLaunchQuickItem != null
+              ? (item) => widget.onLaunchQuickItem!(selectedDevice, item)
+              : null,
           canWake: ctrl.canWakeDevice(selectedDevice),
           onWake: () => ctrl.wakeDevice(
             selectedDevice.wakeMac,
@@ -1079,9 +1100,13 @@ class _MobilePullToRefresh extends StatefulWidget {
 
 class _MobilePullToRefreshState extends State<_MobilePullToRefresh>
     with SingleTickerProviderStateMixin {
-  static const double _triggerExtent = 64.0;
+  static const double _triggerExtent = 60.0;
   double _pullExtent = 0.0;
+  bool _pointerDown = false;
+  bool _armed = false;
   bool _refreshing = false;
+  bool _justFinished = false;
+  Timer? _doneTimer;
   late final AnimationController _spin = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),
@@ -1089,56 +1114,99 @@ class _MobilePullToRefreshState extends State<_MobilePullToRefresh>
 
   @override
   void dispose() {
+    _doneTimer?.cancel();
     _spin.dispose();
     super.dispose();
   }
 
   Future<void> _triggerRefresh() async {
     if (_refreshing) return;
+    _doneTimer?.cancel();
+    HapticFeedback.mediumImpact();
     setState(() {
       _refreshing = true;
+      _armed = false;
+      _justFinished = false;
       _pullExtent = _triggerExtent;
     });
     _spin.repeat();
     try {
-      await widget.onRefresh();
+      await Future.wait([
+        widget.onRefresh(),
+        Future<void>.delayed(const Duration(milliseconds: 420)),
+      ]);
     } finally {
       if (mounted) {
         _spin.stop();
         _spin.reset();
         setState(() {
           _refreshing = false;
+          _justFinished = true;
           _pullExtent = 0.0;
         });
+        _doneTimer = Timer(const Duration(milliseconds: 650), () {
+          if (mounted) setState(() => _justFinished = false);
+        });
       }
+    }
+  }
+
+  void _onPointerDown(PointerDownEvent _) {
+    _pointerDown = true;
+  }
+
+  void _onPointerRelease() {
+    if (!_pointerDown) return;
+    _pointerDown = false;
+    if (_armed && !_refreshing) {
+      unawaited(_triggerRefresh());
+    } else if (!_refreshing && _pullExtent > 0) {
+      setState(() {
+        _armed = false;
+        _pullExtent = 0.0;
+      });
     }
   }
 
   bool _onScroll(ScrollNotification notification) {
     if (notification.metrics.axis != Axis.vertical) return false;
     if (_refreshing) return false;
+    // Ignore ballistic recoil once the user lifted their finger so the label
+    // never flickers back to "下拉刷新状态" before refresh completes.
+    if (!_pointerDown) return false;
     final pixels = notification.metrics.pixels;
     if (notification is ScrollUpdateNotification) {
       if (pixels < 0) {
         final next = (-pixels).clamp(0.0, 96.0);
-        if ((next - _pullExtent).abs() > 0.5) {
-          setState(() => _pullExtent = next);
+        final nextArmed = next >= _triggerExtent;
+        if (nextArmed && !_armed) {
+          HapticFeedback.selectionClick();
         }
-      } else if (_pullExtent > 0) {
-        setState(() => _pullExtent = 0.0);
+        if ((next - _pullExtent).abs() > 0.5 || nextArmed != _armed) {
+          setState(() {
+            _pullExtent = next;
+            _armed = nextArmed;
+          });
+        }
+      } else if (_pullExtent > 0 || _armed) {
+        setState(() {
+          _pullExtent = 0.0;
+          _armed = false;
+        });
       }
     } else if (notification is OverscrollNotification) {
       if (notification.overscroll < 0) {
         final next = (_pullExtent - notification.overscroll).clamp(0.0, 96.0);
-        if ((next - _pullExtent).abs() > 0.5) {
-          setState(() => _pullExtent = next);
+        final nextArmed = next >= _triggerExtent;
+        if (nextArmed && !_armed) {
+          HapticFeedback.selectionClick();
         }
-      }
-    } else if (notification is ScrollEndNotification) {
-      if (_pullExtent >= _triggerExtent) {
-        unawaited(_triggerRefresh());
-      } else if (_pullExtent > 0) {
-        setState(() => _pullExtent = 0.0);
+        if ((next - _pullExtent).abs() > 0.5 || nextArmed != _armed) {
+          setState(() {
+            _pullExtent = next;
+            _armed = nextArmed;
+          });
+        }
       }
     }
     return false;
@@ -1146,61 +1214,74 @@ class _MobilePullToRefreshState extends State<_MobilePullToRefresh>
 
   @override
   Widget build(BuildContext context) {
-    final visibleHeight = _refreshing
+    final visibleHeight = _refreshing || _justFinished
         ? 44.0
         : (_pullExtent * 0.65).clamp(0.0, 52.0);
-    final ready = _pullExtent >= _triggerExtent;
-    return NotificationListener<ScrollNotification>(
-      onNotification: _onScroll,
-      child: Column(
-        children: [
-          AnimatedContainer(
-            duration: Duration(milliseconds: _refreshing ? 160 : 80),
-            curve: Curves.easeOutCubic,
-            height: visibleHeight,
-            clipBehavior: Clip.hardEdge,
-            decoration: const BoxDecoration(),
-            child: visibleHeight < 12
-                ? const SizedBox.shrink()
-                : Center(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_refreshing)
-                          RotationTransition(
-                            turns: _spin,
-                            child: Icon(
-                              LucideIcons.loaderCircle,
-                              size: 16,
+    final ready = _armed || _pullExtent >= _triggerExtent;
+    return Listener(
+      onPointerDown: _onPointerDown,
+      onPointerUp: (_) => _onPointerRelease(),
+      onPointerCancel: (_) => _onPointerRelease(),
+      child: NotificationListener<ScrollNotification>(
+        onNotification: _onScroll,
+        child: Column(
+          children: [
+            AnimatedContainer(
+              duration: Duration(milliseconds: _refreshing || _justFinished ? 180 : 60),
+              curve: Curves.easeOutCubic,
+              height: visibleHeight,
+              clipBehavior: Clip.hardEdge,
+              decoration: const BoxDecoration(),
+              child: visibleHeight < 12
+                  ? const SizedBox.shrink()
+                  : Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_refreshing)
+                            RotationTransition(
+                              turns: _spin,
+                              child: Icon(
+                                LucideIcons.loaderCircle,
+                                size: 16,
+                                color: widget.accent,
+                              ),
+                            )
+                          else if (_justFinished)
+                            Icon(
+                              LucideIcons.check,
+                              size: 15,
                               color: widget.accent,
+                            )
+                          else
+                            Icon(
+                              ready
+                                  ? LucideIcons.arrowUp
+                                  : LucideIcons.arrowDown,
+                              size: 15,
+                              color: ready ? widget.accent : widget.textMuted,
                             ),
-                          )
-                        else
-                          Icon(
-                            ready
-                                ? LucideIcons.arrowUp
-                                : LucideIcons.arrowDown,
-                            size: 15,
-                            color: ready ? widget.accent : widget.textMuted,
+                          const SizedBox(width: 6),
+                          Text(
+                            _refreshing
+                                ? '正在刷新设备状态…'
+                                : _justFinished
+                                ? '已刷新设备状态'
+                                : (ready ? '松开立即刷新' : '下拉刷新状态'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: ready || _refreshing || _justFinished
+                                  ? widget.accent
+                                  : widget.textMuted,
+                            ),
                           ),
-                        const SizedBox(width: 6),
-                        Text(
-                          _refreshing
-                              ? '正在刷新设备状态…'
-                              : (ready ? '松开立即刷新' : '下拉刷新状态'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: ready || _refreshing
-                                ? widget.accent
-                                : widget.textMuted,
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-          ),
-          Expanded(child: widget.child),
-        ],
+            ),
+            Expanded(child: widget.child),
+          ],
+        ),
       ),
     );
   }
@@ -1532,6 +1613,10 @@ class _MobileDeviceDetailView extends StatelessWidget {
     required this.onWake,
     required this.quickItems,
     required this.onRemoveQuickItem,
+    this.onDevicePreferences,
+    this.onShutdown,
+    this.onReboot,
+    this.onLaunchQuickItem,
   });
 
   final DeviceEntry device;
@@ -1543,6 +1628,10 @@ class _MobileDeviceDetailView extends StatelessWidget {
   final VoidCallback onMoreTools;
   final VoidCallback onAddQuickLaunch;
   final VoidCallback onShowInfo;
+  final VoidCallback? onDevicePreferences;
+  final VoidCallback? onShutdown;
+  final VoidCallback? onReboot;
+  final ValueChanged<QuickLaunchItem>? onLaunchQuickItem;
   final bool canWake;
   final VoidCallback onWake;
   final List<QuickLaunchItem> quickItems;
@@ -1788,38 +1877,83 @@ class _MobileDeviceDetailView extends StatelessWidget {
                               top: BorderSide(color: tokens.separator),
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _MobileQuickLink(
-                                  icon: LucideIcons.folderSync,
-                                  label: '文件传输',
-                                  onTap: onFileTransfer,
+                          child: isOnline
+                              ? Row(
+                                  children: [
+                                    Expanded(
+                                      child: _MobileQuickLink(
+                                        icon: LucideIcons.folderSync,
+                                        label: '文件传输',
+                                        onTap: onFileTransfer,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: _MobileQuickLink(
+                                        icon: LucideIcons.monitorPlay,
+                                        label: '观看模式',
+                                        onTap: onWatchMode,
+                                      ),
+                                    ),
+                                    if (onShutdown != null)
+                                      Expanded(
+                                        child: _MobileQuickLink(
+                                          icon: LucideIcons.power,
+                                          label: '关机',
+                                          onTap: onShutdown!,
+                                        ),
+                                      ),
+                                    if (onReboot != null)
+                                      Expanded(
+                                        child: _MobileQuickLink(
+                                          icon: LucideIcons.rotateCw,
+                                          label: '重启',
+                                          onTap: onReboot!,
+                                        ),
+                                      ),
+                                    if (onDevicePreferences != null)
+                                      Expanded(
+                                        child: _MobileQuickLink(
+                                          icon: LucideIcons.slidersHorizontal,
+                                          label: '偏好设置',
+                                          onTap: onDevicePreferences!,
+                                        ),
+                                      )
+                                    else
+                                      Expanded(
+                                        child: _MobileQuickLink(
+                                          icon: LucideIcons.info,
+                                          label: '更多',
+                                          onTap: onMoreTools,
+                                        ),
+                                      ),
+                                  ],
+                                )
+                              : Row(
+                                  children: [
+                                    Expanded(
+                                      child: _MobileQuickLink(
+                                        icon: LucideIcons.power,
+                                        label: canWake ? '远程开机' : '唤醒开机',
+                                        onTap: onWake,
+                                      ),
+                                    ),
+                                    if (onDevicePreferences != null)
+                                      Expanded(
+                                        child: _MobileQuickLink(
+                                          icon: LucideIcons.slidersHorizontal,
+                                          label: '偏好设置',
+                                          onTap: onDevicePreferences!,
+                                        ),
+                                      ),
+                                    Expanded(
+                                      child: _MobileQuickLink(
+                                        icon: LucideIcons.info,
+                                        label: '设备信息',
+                                        onTap: onShowInfo,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ),
-                              Expanded(
-                                child: _MobileQuickLink(
-                                  icon: LucideIcons.monitorPlay,
-                                  label: '观看模式',
-                                  onTap: onWatchMode,
-                                ),
-                              ),
-                              Expanded(
-                                child: _MobileQuickLink(
-                                  icon: LucideIcons.cable,
-                                  label: '端口映射',
-                                  onTap: onPortForward,
-                                ),
-                              ),
-                              Expanded(
-                                child: _MobileQuickLink(
-                                  icon: LucideIcons.info,
-                                  label: '更多',
-                                  onTap: onMoreTools,
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
                       ],
                     ),
@@ -1875,8 +2009,11 @@ class _MobileDeviceDetailView extends StatelessWidget {
                     children: [
                       for (final item in quickItems)
                         GestureDetector(
-                          onTap: onEnterDesktop,
+                          onTap: onLaunchQuickItem != null
+                              ? () => onLaunchQuickItem!(item)
+                              : onEnterDesktop,
                           onLongPress: () => onRemoveQuickItem(item.id),
+
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 14,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -127,6 +128,7 @@ CREATE TABLE IF NOT EXISTS account_devices (
 	fingerprint TEXT NOT NULL,
 	host_name TEXT NOT NULL DEFAULT '',
 	wake_mac TEXT NOT NULL DEFAULT '',
+	quick_launch_json TEXT NOT NULL DEFAULT '',
 	alias TEXT NOT NULL DEFAULT '',
 	groups_json TEXT NOT NULL DEFAULT '[]',
 	platform TEXT NOT NULL DEFAULT '',
@@ -186,6 +188,16 @@ CREATE TABLE IF NOT EXISTS router_lan_hosts (
 	if !hasWakeMAC {
 		if _, err := s.db.Exec(`ALTER TABLE account_devices ADD COLUMN wake_mac TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("migrate account_devices.wake_mac: %w", err)
+		}
+	}
+	var hasQuickLaunchJSON bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_devices') WHERE name = 'quick_launch_json')`).Scan(&hasQuickLaunchJSON); err != nil {
+		return fmt.Errorf("inspect account_devices: %w", err)
+	}
+	if !hasQuickLaunchJSON {
+		if _, err := s.db.Exec(`ALTER TABLE account_devices ADD COLUMN quick_launch_json TEXT NOT NULL DEFAULT ''`); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("migrate account_devices.quick_launch_json: %w", err)
 		}
 	}
 	return nil

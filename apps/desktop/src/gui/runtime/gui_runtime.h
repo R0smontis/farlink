@@ -84,6 +84,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool AccountTlsError() const;
   // An explicit keep request must be acknowledged before LeaveConnection.
   int SetSuperScreenKeepOnDisconnect(const std::string& remote_id, bool keep);
+  bool SetSessionVirtualKeepOnDisconnect(const std::string& remote_id, bool keep);
 
  protected:
   using FileTransferState = gui_detail::FileTransferState;
@@ -746,8 +747,12 @@ class GuiRuntime : protected gui_detail::GuiState {
     DisplayResolutionState::Clock::time_point deadline;
     DisplayResolutionState::Clock::time_point next_probe;
     bool releasing = false;
+    bool keep_on_disconnect = false;
+    bool detached = false;
   };
-  std::optional<SessionVirtualLease> session_virtual_lease_;
+  std::vector<SessionVirtualLease> session_virtual_leases_;
+  std::mutex session_virtual_keep_mutex_;
+  std::unordered_map<std::string, bool> session_virtual_keep_intent_;
   std::optional<PendingSessionVirtualDisplay> last_session_virtual_release_;
   void BeginSessionVirtualRelease(SessionVirtualLease& lease);
 #endif

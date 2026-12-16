@@ -89,6 +89,85 @@ func TestAccountDeviceNameWakeMACAndUpdateEvents(t *testing.T) {
 	}
 }
 
+func TestAccountDeviceQuickLaunchSync(t *testing.T) {
+	e := newTestEnv(t)
+	const username, password = "quick-owner", "quick-launch-test"
+	if _, err := e.store.CreateUser(username, password, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	observer := e.dialWS()
+	observerKey, observerPrivate := genEd25519(t)
+	observerID, _, _ := deviceKeyLogin(t, observer, "", observerKey, observerPrivate)
+	login := func(device map[string]any) map[string]any {
+		t.Helper()
+		status, response := e.httpJSON("POST", "/api/v1/auth/login", "", map[string]any{
+			"username": username, "password": password, "device": device,
+		})
+		if status != http.StatusOK {
+			t.Fatalf("login status %d: %v", status, response)
+		}
+		return response
+	}
+	ownerAccess := login(makeBind(username, observerID, observerKey, observerPrivate, "Phone", "android"))["access_token"].(string)
+	host := e.dialWS()
+	hostKey, hostPrivate := genEd25519(t)
+	hostID, _, _ := deviceKeyLogin(t, host, "", hostKey, hostPrivate)
+	const initial = `{"version":1,"items":[{"id":"a","title":"微信","command":"/Applications/WeChat.app"}]}`
+	bind := makeBind(username, hostID, hostKey, hostPrivate, "Host", "macos")
+	bind["quick_launch_json"] = initial
+	if device := login(bind)["device"].(map[string]any); device["quick_launch_json"] != initial {
+		t.Fatalf("login did not store quick launch data: %v", device)
+	}
+	if event := readJSON(t, observer); event["type"] != "account_device_joined" ||
+		event["device"].(map[string]any)["quick_launch_json"] != initial {
+		t.Fatalf("join event missing quick launch data: %v", event)
+	}
+	readDevices := func() map[string]any {
+		t.Helper()
+		status, body := e.httpJSON("GET", "/api/v1/devices", ownerAccess, nil)
+		if status != http.StatusOK {
+			t.Fatalf("list devices: %d", status)
+		}
+		for _, item := range body["devices"].([]any) {
+			device := item.(map[string]any)
+			if device["device_id"] == hostID {
+				return device
+			}
+		}
+		t.Fatalf("device %s missing from list: %v", hostID, body)
+		return nil
+	}
+	if device := readDevices(); device["quick_launch_json"] != initial {
+		t.Fatalf("device list missing quick launch data: %v", device)
+	}
+	const updated = `{"version":1,"items":[{"id":"b","title":"系统设置","command":"/System/Applications/System Settings.app"}]}`
+	status, response := e.httpJSON("PUT", "/api/v1/devices/"+hostID, ownerAccess,
+		map[string]any{"quick_launch_json": updated})
+	if status != http.StatusOK || response["device"].(map[string]any)["quick_launch_json"] != updated {
+		t.Fatalf("update quick launch: %d %v", status, response)
+	}
+	if event := readJSON(t, observer); event["type"] != "account_device_updated" ||
+		event["device"].(map[string]any)["quick_launch_json"] != updated {
+		t.Fatalf("update event missing quick launch data: %v", event)
+	}
+	delete(bind, "quick_launch_json")
+	if device := login(bind)["device"].(map[string]any); device["quick_launch_json"] != updated {
+		t.Fatalf("relogin erased quick launch data: %v", device)
+	}
+	status, response = e.httpJSON("PUT", "/api/v1/devices/"+hostID, ownerAccess,
+		map[string]any{"quick_launch_json": ""})
+	if status != http.StatusOK || response["device"].(map[string]any)["quick_launch_json"] != nil {
+		t.Fatalf("clear quick launch: %d %v", status, response)
+	}
+	if event := readJSON(t, observer); event["type"] != "account_device_updated" ||
+		event["device"].(map[string]any)["quick_launch_json"] != nil {
+		t.Fatalf("clear event still carries quick launch data: %v", event)
+	}
+	if device := readDevices(); device["quick_launch_json"] != nil {
+		t.Fatalf("device list still carries cleared quick launch data: %v", device)
+	}
+}
+
 func TestWakeByAccountDeviceID(t *testing.T) {
 	e := newTestEnv(t)
 	owner, other := e.routerAccount("owner"), e.routerAccount("other")

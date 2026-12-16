@@ -170,7 +170,9 @@ inline std::function<bool()> CaptureWindowsDisplayResolution(
   DEVMODEW original{};
   original.dmSize = sizeof(original);
   if (!api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &original)) return {};
-  return [device, key, original, api] {
+  int original_scale = 0;
+  QueryWindowsDpiScale(device.c_str(), &original_scale, nullptr);
+  return [device, key, original, original_scale, api] {
     std::string current_key;
     // Resolve the native output, not a capture slot or stale HMONITOR. Never
     // apply a saved mode to a different monitor plugged into the same output.
@@ -179,21 +181,142 @@ inline std::function<bool()> CaptureWindowsDisplayResolution(
     DEVMODEW current{};
     current.dmSize = sizeof(current);
     if (!api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &current)) return false;
-    if (SameWindowsResolutionMode(current, original)) return true;
-    auto mode = original;
-    if (api.change(device.c_str(), &mode, nullptr, CDS_TEST, nullptr) !=
-            DISP_CHANGE_SUCCESSFUL ||
-        api.change(device.c_str(), &mode, nullptr, 0, nullptr) !=
-            DISP_CHANGE_SUCCESSFUL)
-      return false;
-    return api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &current) &&
+    bool ok = true;
+    if (!SameWindowsResolutionMode(current, original)) {
+      auto mode = original;
+      if (api.change(device.c_str(), &mode, nullptr, CDS_TEST, nullptr) !=
+              DISP_CHANGE_SUCCESSFUL ||
+          api.change(device.c_str(), &mode, nullptr, 0, nullptr) !=
+              DISP_CHANGE_SUCCESSFUL)
+        return false;
+      ok = api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &current) &&
            SameWindowsResolutionMode(current, original);
+    }
+    if (ok && original_scale > 0) {
+      int cur_scale = 0;
+      if (QueryWindowsDpiScale(device.c_str(), &cur_scale, nullptr) &&
+          cur_scale != original_scale) {
+        ApplyWindowsDisplayScale(device.c_str(), original_scale);
+      }
+    }
+    return ok;
   };
 }
 
-// Windows exposes a supported per-monitor scale reader, but no documented
-// temporary per-monitor setter. Never write registry DPI values or advertise
-// the undocumented DisplayConfig device-info packets as editable settings.
+// Windows 10/11 per-monitor DPI scaling via DisplayConfig device info packets
+// (the same mechanism used by Windows Settings -> System -> Display -> Scale).
+constexpr int kWindowsDpiScaleTable[] = {
+    100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500};
+
+struct WindowsDisplayConfigDpiGet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  INT32 min_scale_rel;
+  INT32 cur_scale_rel;
+  INT32 max_scale_rel;
+};
+
+struct WindowsDisplayConfigDpiSet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  INT32 scale_rel;
+};
+
+inline bool ResolveWindowsDisplayConfigSource(const wchar_t *device,
+                                              LUID *adapter_id,
+                                              UINT32 *source_id) {
+  if (!device || !device[0] || !adapter_id || !source_id) return false;
+  UINT32 path_count = 0;
+  UINT32 mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
+      path_count == 0)
+    return false;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                         &mode_count, modes.data(), nullptr) != ERROR_SUCCESS)
+    return false;
+  paths.resize(path_count);
+  for (const auto &path : paths) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    source.header.size = sizeof(source);
+    source.header.adapterId = path.sourceInfo.adapterId;
+    source.header.id = path.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+    if (_wcsicmp(source.viewGdiDeviceName, device) == 0) {
+      *adapter_id = path.sourceInfo.adapterId;
+      *source_id = path.sourceInfo.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
+                                 std::vector<int> *available_scales) {
+  LUID adapter_id{};
+  UINT32 source_id = 0;
+  if (!ResolveWindowsDisplayConfigSource(device, &adapter_id, &source_id))
+    return false;
+  WindowsDisplayConfigDpiGet req{};
+  req.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+  req.header.size = sizeof(req);
+  req.header.adapterId = adapter_id;
+  req.header.id = source_id;
+  if (DisplayConfigGetDeviceInfo(&req.header) != ERROR_SUCCESS) return false;
+
+  constexpr int kTableSize =
+      static_cast<int>(sizeof(kWindowsDpiScaleTable) / sizeof(kWindowsDpiScaleTable[0]));
+  const int rec_idx = -req.min_scale_rel;
+  const int cur_idx = std::clamp(rec_idx + req.cur_scale_rel, 0, kTableSize - 1);
+  const int max_idx = std::clamp(rec_idx + req.max_scale_rel, 0, kTableSize - 1);
+  if (rec_idx < 0 || rec_idx >= kTableSize || max_idx < 0) return false;
+
+  if (current_percent) *current_percent = kWindowsDpiScaleTable[cur_idx];
+  if (available_scales) {
+    available_scales->clear();
+    for (int i = 0; i <= max_idx; ++i) {
+      available_scales->push_back(kWindowsDpiScaleTable[i]);
+    }
+  }
+  return true;
+}
+
+inline bool ApplyWindowsDisplayScale(const wchar_t *device, int target_percent) {
+  LUID adapter_id{};
+  UINT32 source_id = 0;
+  if (!ResolveWindowsDisplayConfigSource(device, &adapter_id, &source_id))
+    return false;
+  WindowsDisplayConfigDpiGet get_req{};
+  get_req.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+  get_req.header.size = sizeof(get_req);
+  get_req.header.adapterId = adapter_id;
+  get_req.header.id = source_id;
+  if (DisplayConfigGetDeviceInfo(&get_req.header) != ERROR_SUCCESS) return false;
+
+  constexpr int kTableSize =
+      static_cast<int>(sizeof(kWindowsDpiScaleTable) / sizeof(kWindowsDpiScaleTable[0]));
+  const int rec_idx = -get_req.min_scale_rel;
+  const int max_idx = std::clamp(rec_idx + get_req.max_scale_rel, 0, kTableSize - 1);
+  int target_idx = -1;
+  for (int i = 0; i <= max_idx; ++i) {
+    if (kWindowsDpiScaleTable[i] == target_percent) {
+      target_idx = i;
+      break;
+    }
+  }
+  if (target_idx < 0) return false;
+  const int target_rel = target_idx - rec_idx;
+  if (target_rel == get_req.cur_scale_rel) return true;
+
+  WindowsDisplayConfigDpiSet set_req{};
+  set_req.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+  set_req.header.size = sizeof(set_req);
+  set_req.header.adapterId = adapter_id;
+  set_req.header.id = source_id;
+  set_req.scale_rel = target_rel;
+  return DisplayConfigSetDeviceInfo(&set_req.header) == ERROR_SUCCESS;
+}
+
 inline int WindowsMonitorScale(HMONITOR monitor) {
   static const auto get_scale = []() -> decltype(&GetScaleFactorForMonitor) {
     const auto library = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -231,7 +354,14 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
         GetMonitorInfoW(static_cast<HMONITOR>(displays[index].handle), &monitor) &&
         _wcsicmp(device.c_str(), monitor.szDevice) == 0) {
       info.source_selectable = true;
-      info.scale_percent = WindowsMonitorScale(static_cast<HMONITOR>(displays[index].handle));
+      int dpi_scale = 0;
+      std::vector<int> dpi_scales;
+      if (QueryWindowsDpiScale(device.c_str(), &dpi_scale, &dpi_scales) && dpi_scale > 0) {
+        info.scale_percent = dpi_scale;
+        if (dpi_scales.size() > 1) info.scales = std::move(dpi_scales);
+      } else {
+        info.scale_percent = WindowsMonitorScale(static_cast<HMONITOR>(displays[index].handle));
+      }
       for (const auto &[source, is_virtual] : kinds) {
         if (_wcsicmp(source.c_str(), monitor.szDevice) == 0) {
           info.is_virtual = is_virtual;
@@ -257,6 +387,9 @@ ApplyWindowsDisplayResolution(const std::vector<DisplayInfo> &displays,
                                        key) ||
       key != change.display_key)
     return false;
+  if (change.scale_percent > 0) {
+    return ApplyWindowsDisplayScale(device.c_str(), change.scale_percent);
+  }
   return ApplyWindowsResolutionMode(device.c_str(), change.resolution);
 }
 

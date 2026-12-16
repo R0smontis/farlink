@@ -240,11 +240,19 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   // Shutting a device down needs no remote desktop on screen.
   Future<void> _powerAction(DeviceEntry device, {required bool reboot}) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    if (ref.read(farlinkControllerProvider).mobileViewer) {
-      ctrl.emitToast('此工具仅支持桌面端', isError: true);
+    if (!await _confirmDesktopPowerAction(device, reboot: reboot) || !mounted) {
       return;
     }
-    if (!await _confirmDesktopPowerAction(device, reboot: reboot) || !mounted) {
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      final active = ref.read(farlinkControllerProvider).activeSession;
+      if (active != null && active.isConnected) {
+        await ctrl.sendPowerAction(
+          remoteId: active.remoteId,
+          op: reboot ? 'reboot_remote_bound' : 'shutdown_remote_bound',
+        );
+      } else {
+        ctrl.emitToast('请先进入该设备桌面后再执行远程电源操作', isError: true);
+      }
       return;
     }
     final credentials = await _toolCredentials(device);
@@ -268,17 +276,25 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     if (active != null &&
         active.isConnected &&
         ctrl.sessionForDevice(device)?.remoteId == active.remoteId) {
-      ctrl.launchRemoteApp(active.remoteId, item.command);
-      unawaited(FarlinkNativeBridge.focusSessionWindow());
+      ctrl.launchRemoteApp(active.remoteId, item.command, title: item.title);
       return;
     }
-    // The host starts the application while the control window is still
-    // opening: the request leaves as soon as the data channel is up.
+    if (!appState.mobileViewer) {
+      final credentials = await _toolCredentials(device);
+      if (credentials == null || !mounted) return;
+      await ctrl.launchDeviceAppHeadless(
+        device,
+        item.command,
+        title: item.title,
+        password: credentials.password,
+        rememberPassword: credentials.remember,
+      );
+      return;
+    }
     final previous = appState.activeSessionId;
     await _connectDevice(device, viewOnly: false);
     if (!mounted) return;
     final remoteId = ref.read(farlinkControllerProvider).activeSessionId;
-    // A cancelled password prompt leaves the previous session active.
     if (remoteId == null ||
         (remoteId == previous &&
             ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
@@ -1287,7 +1303,13 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               onDeleteDevice: _confirmDeleteDevice,
               onAddFavorite: _openAddFavoriteDialog,
               onOpenAbout: _openAboutDialog,
+              onDevicePreferences: _openDevicePreferences,
+              onShutdown: (d) => unawaited(_powerAction(d, reboot: false)),
+              onReboot: (d) => unawaited(_powerAction(d, reboot: true)),
+              onLaunchQuickItem: (d, item) =>
+                  unawaited(_launchQuickItem(d, item)),
             ),
+
           ),
         ],
       );

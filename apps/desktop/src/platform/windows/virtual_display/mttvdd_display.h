@@ -4,6 +4,7 @@
 #include <Windows.h>
 
 #include <string>
+#include <vector>
 
 #include "super_screen_policy.h"
 
@@ -37,21 +38,29 @@ class MttVddDisplay {
   int previous_slot_ = -1;
 };
 
-// Owns one additional extended output, independently of Super Screen. Run
-// creation and release on the provisioning worker, outside capture locks.
+// Owns up to kMaxSessionVirtualDisplays extended outputs, independently of
+// Super Screen. Run creation and release on the provisioning worker, outside
+// capture locks.
 class SessionVirtualDisplayWin {
  public:
+  static constexpr int kMaxSessionVirtualDisplays = 4;
   static bool IsSupported();
   // The device is the UTF-8 GDI source name (including the \\.\ prefix).
   // The key identifies that source and its single target for SwitchToKeyed.
   bool Create(std::string* out_display_device, std::string* out_display_key,
               std::string* out_error);
+  bool ReleaseKey(const std::string& display_key, std::string* out_error);
   bool Release(std::string* out_error);
+  size_t ActiveCount() const { return entries_.size(); }
 
  private:
+  struct Entry {
+    int slot = -1;
+    std::wstring device;
+    std::string key;
+  };
   MttVddDisplay display_;
-  std::wstring device_;
-  std::string key_;
+  std::vector<Entry> entries_;
 };
 
 // Called exclusively from farlink_session_helper --super-screen-mttvdd.

@@ -12,6 +12,7 @@ import (
 type updateDeviceRequest struct {
 	HostName         *string   `json:"host_name,omitempty"`
 	WakeMAC          *string   `json:"wake_mac,omitempty"`
+	QuickLaunchJSON  *string   `json:"quick_launch_json,omitempty"`
 	Alias            *string   `json:"alias,omitempty"`
 	Platform         *string   `json:"platform,omitempty"`
 	Groups           *[]string `json:"groups,omitempty"`
@@ -103,6 +104,7 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.store.UpdateAccountDevice(user.ID, deviceID, store.AccountDevicePatch{
 		HostName:         req.HostName,
 		WakeMAC:          req.WakeMAC,
+		QuickLaunchJSON:  req.QuickLaunchJSON,
 		Alias:            req.Alias,
 		Platform:         req.Platform,
 		Groups:           req.Groups,

@@ -212,16 +212,27 @@ void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
 void Data(const char* data, size_t size, const char*, size_t,
           const char* stream, size_t stream_size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
-  if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !stream || size > kMaxClipboardBytes) return;
+  constexpr size_t kMaxWallpaperControlBytes = 2200 * 1024;
+  if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !stream || size > kMaxWallpaperControlBytes) return;
   const std::string name(stream, stream_size);
-  if (name == kFileStream) { ctx->owner->files.Receive(data, size); return; }
-  if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
+  if (name == kFileStream) {
+    if (size > kMaxClipboardBytes) return;
+    ctx->owner->files.Receive(data, size);
+    return;
+  }
+  if (name == kFileFeedbackStream) {
+    if (size > kMaxClipboardBytes) return;
+    ctx->owner->files.Ack(data, size);
+    return;
+  }
   if (name == kControlStream) {
     const auto message = json::parse(data, data + size, nullptr, false);
     if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview") {
       ctx->owner->Event(4, data, size);
       return;
     }
+    if (size > kMaxClipboardBytes) return;
+
     if (message.is_object() && message.value("type", json{}) == "device_trust_rejected") {
       const auto value = message.find("reason");
       const std::string reason = value != message.end() && value->is_string()
@@ -594,6 +605,14 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
   const auto data = android_controller::PrivacyMessage(flag, block_input);
   return !data.empty() &&
       MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendControlJson)(
+    JNIEnv* env, jclass, jlong handle, jstring payload) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || !payload) return false;
+  const auto data = String(env, payload);
+  if (data.empty()) return false;
+  return MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nFileDirectory)(JNIEnv* env, jclass, jlong handle, jstring directory) {
   auto* s = From(handle); if (s && !s->stopping) s->files.SetDirectory(String(env, directory));

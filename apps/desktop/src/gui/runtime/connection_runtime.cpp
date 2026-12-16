@@ -18,6 +18,7 @@
 #include "rd_log.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/device_presence_request.h"
+#include "platform/host_annotation_overlay.h"
 #include "runtime/gui_runtime.h"
 
 namespace crossdesk {
@@ -49,6 +50,13 @@ bool DirectTraversalFailed(gui_detail::RemoteSession& session) {
   if (auth.password_required || auth.incorrect_password || auth.retry_after > 0) return false;
   std::lock_guard lock(session.remote_version_mutex_);
   return session.trust_reject_reason_.empty();
+}
+
+void ClearSessionCredentialRejection(gui_detail::RemoteSession& session) {
+  session.credential_rejected_.store(false, std::memory_order_release);
+  session.password_prompt_reset_pending_.store(false, std::memory_order_release);
+  std::lock_guard lock(session.remote_version_mutex_);
+  session.trust_reject_reason_.clear();
 }
 }  // namespace
 
@@ -314,6 +322,7 @@ void GuiRuntime::RecordConnectionFailure(const std::string& remote_id,
     props->remember_password_ = remember_password;
     props->connection_status_.store(
         MiniRtcConnectionStatus::MiniRtcConnectionFailed);
+    ClearSessionCredentialRejection(*props);
   }
   // The UI thread owns both fields; the transport never reads them.
   connection_dialog_target_ = remote_id;
@@ -399,8 +408,10 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
 void GuiRuntime::HandleServerControllerDisconnected(
     const std::string& remote_id, const char* reason) {
+  HostAnnotationClear();
   WithdrawMicrophonePlayback(remote_id);
   ResetPortForwardSession(remote_id);
+
   if (auto events = ControllerEvents(remote_id))
     transfers_.Cancel(events.get(), remote_id);
   {
@@ -963,6 +974,11 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     current->rejoin_ = false;
     return 0;
   }
+  // A new connection attempt starts here: discard the previous attempt's
+  // credential/trust rejection so the UI does not stay stuck in a failed
+  // password-prompt state across reconnects.
+  if (const auto existing = FindRemoteSession(remote_id))
+    ClearSessionCredentialRejection(*existing);
   if (session_cleanup_tasks_.count(remote_id)) {
     pending_reconnects_[remote_id] = {password ? password : "", remember_password,
                                       background, bypass_presence_check, media};
@@ -1153,6 +1169,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   if (!props->connection_established_) {
     if (!background) show_connection_status_window_ = true;
 
+    ClearSessionCredentialRejection(*props);
     props->remember_password_ = remember_password;
     if (password && *password &&
         strcmp(password, props->remote_password_) != 0) {

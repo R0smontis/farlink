@@ -46,6 +46,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   double _mobileZoomScale = 1.0;
   Offset _mobilePanOffset = Offset.zero;
   bool _mobileTrackpadMode = false;
+  bool _mobileVirtualMouseVisible = false;
   Offset _mobileVirtualCursor = const Offset(0.5, 0.5);
   bool _mobileImmersiveApplied = false;
   bool _hotZoneVisible = false;
@@ -60,7 +61,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _annotations = ViewAnnotations();
   bool _actualSize = false;
   bool _annotating = false;
-  bool _pinToolbar = false;
+  bool _pinToolbar = defaultTargetPlatform == TargetPlatform.macOS;
   bool _hideFullscreenBall = false;
   late final FarlinkController _controller;
   final _remoteKeys = <PhysicalKeyboardKey, int>{};
@@ -76,6 +77,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _listeningNativeSessionFocus = false;
   String? _focusedViewportId;
   bool _smallWindowShortcutPending = false;
+  Timer? _autoReconnectTimer;
+  int _autoReconnectAttempts = 0;
+  bool _sessionEverConnected = false;
+  String? _lastWindowTitleSynced;
   int _pointerEpoch = 0;
   bool _displaySyncScheduled = false;
   ({String remoteId, int? binding, int? revision, int slot, String key,
@@ -802,11 +807,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_confirmingMobileDisconnect || _localDialogOpen) return;
     final appState = ref.read(farlinkControllerProvider);
     final current = appState.activeSession;
-    final superScreenActive =
-        current != null && current.isConnected && current.superScreen.enabled;
+    final virtualDisplayActive =
+        current != null &&
+        current.isConnected &&
+        (current.superScreen.enabled || current.displays.hasOwnedVirtual);
     if (current == null ||
         !current.isConnected ||
-        (!superScreenActive && appState.skipCloseSessionConfirm)) {
+        (!virtualDisplayActive && appState.skipCloseSessionConfirm)) {
       await ctrl.disconnectActiveSession();
       return;
     }
@@ -815,11 +822,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _syncPointerLockAndCursor();
     var dontAskAgain = false;
     try {
-      if (superScreenActive) {
+      if (virtualDisplayActive) {
+        final title =
+            current.superScreen.enabled ? '退出超级屏远控' : '退出虚拟显示器远控';
         final choice = await showShadDialog<String>(
           context: context,
           builder: (dialog) => ShadDialog.alert(
-            title: const Text('退出超级屏远控'),
+            title: Text(title),
             description: const Text(
               '当前会话正在使用虚拟显示器，请选择断开连接后的显示器处理方式：',
             ),
@@ -926,6 +935,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_controller.mounted) _controller.suspendSessionMicrophone();
     if (_controller.mounted && _remoteKeys.isNotEmpty) _releaseInput();
     _setViewportFocus(null);
+    _cancelAutoReconnect();
     _hotZoneHideTimer?.cancel();
     _clockTick?.cancel();
     _elapsed.dispose();
@@ -965,26 +975,31 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   bool _canReconnectPasswordlessly(RemoteSessionState session) {
-    if (session.credentialRejected) return false;
     final snapshot = ref.read(farlinkControllerProvider).snapshot;
+    final isSameAccount = snapshot.account.signedIn &&
+        snapshot.account.devices.any(
+          (a) =>
+              a.deviceId == session.remoteId ||
+              (session.lanDeviceId.isNotEmpty &&
+                  a.deviceId == session.lanDeviceId),
+        );
+    final isTrusted = snapshot.trustedDevices.any(
+      (t) =>
+          t.deviceId == session.remoteId ||
+          (session.lanDeviceId.isNotEmpty &&
+              t.deviceId == session.lanDeviceId),
+    );
+    if (session.credentialRejected && !isSameAccount && !isTrusted) {
+      return false;
+    }
+    if (isSameAccount || isTrusted) return true;
     if (session.lanAddress.isEmpty) {
-      if (snapshot.account.signedIn &&
-          snapshot.account.devices.any((a) => a.deviceId == session.remoteId)) {
-        return true;
-      }
-      if (snapshot.trustedDevices.any((t) => t.deviceId == session.remoteId)) {
-        return true;
-      }
       return snapshot.unifiedDevices.any(
         (d) =>
             !d.lan &&
             d.id == session.remoteId &&
             (d.fromAccount || d.autoPaired || d.hasSavedPassword),
       );
-    }
-    if (session.lanDeviceId.isNotEmpty &&
-        snapshot.trustedDevices.any((t) => t.deviceId == session.lanDeviceId)) {
-      return true;
     }
     return snapshot.unifiedDevices.any(
       (d) =>
@@ -993,6 +1008,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   d.preferredLanPort == session.lanPort) &&
           (d.fromAccount || d.autoPaired || d.hasSavedPassword),
     );
+  }
+
+  void _cancelAutoReconnect() {
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+  }
+
+  void _scheduleAutoReconnectIfEligible(RemoteSessionState session) {
+    if (_autoReconnectTimer != null || _autoReconnectAttempts >= 3) return;
+    if (!_sessionEverConnected) return;
+    if (session.credentialRejected && !_canReconnectPasswordlessly(session)) {
+      return;
+    }
+    if (!_canReconnectPasswordlessly(session)) return;
+    final delayMs = switch (_autoReconnectAttempts) {
+      0 => 1500,
+      1 => 3000,
+      _ => 6000,
+    };
+    _autoReconnectAttempts++;
+    _autoReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+      _autoReconnectTimer = null;
+      if (!mounted) return;
+      final current = ref.read(farlinkControllerProvider).activeSession;
+      if (current == null ||
+          current.remoteId != session.remoteId ||
+          current.isConnected ||
+          current.status == 'connecting') {
+        return;
+      }
+      unawaited(_reconnect(_controller, current));
+    });
   }
 
   Future<void> _reconnect(
@@ -1095,6 +1142,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   credentialRejected: s.credentialRejected,
                   trustRejectMessage: s.trustRejectMessage,
                   displayLabel: s.displays.activeLabel,
+                  displaySources: s.displays.sources,
+                  activeDisplayId: s.displays.received,
+                  pendingDisplayId: s.displays.pending,
                   displayBinding: s.displays.binding,
                   displayRevision: s.displays.revision,
                   displayFollow: s.displays.follow,
@@ -1103,10 +1153,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   shellDisplayRevision: (s.displays.revision, s.displays.received ?? s.selectedDisplay),
                   canSwitchDisplay: value.snapshot.coreLoaded && s.displays.next != null &&
                       s.isConnected && !s.watchOnly && !s.viewOnlyLocked,
-                  ownsVirtual: s.displays.ownedVirtualKey != null,
+                  ownsVirtual: s.displays.hasOwnedVirtual,
+                  canCreateMoreVirtual: s.displays.canCreateMoreVirtual,
                   canChangeVirtual: value.snapshot.coreLoaded && s.isConnected &&
                       !s.watchOnly && !s.viewOnlyLocked && !s.displays.busy &&
-                      (s.displays.canCreateVirtual || s.displays.ownedVirtualKey != null),
+                      (s.displays.canCreateMoreVirtual || s.displays.hasOwnedVirtual),
                   watchOnly: s.watchOnly,
                   shellFileDrag: s.shellFileDragSupported && !s.gameMouseActive,
                   viewOnlyLocked: s.viewOnlyLocked,
@@ -1185,15 +1236,43 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       },
     );
     if (session == null) return const SizedBox.shrink();
+    if (session.isConnected) {
+      _sessionEverConnected = true;
+      _autoReconnectAttempts = 0;
+      _cancelAutoReconnect();
+    } else if (session.status == 'disconnected' || session.status == 'failed') {
+      final activeFull = ref.read(farlinkControllerProvider).activeSession;
+      if (activeFull != null && activeFull.remoteId == session.remoteId) {
+        _scheduleAutoReconnectIfEligible(activeFull);
+      }
+    }
+    if (!state.mobileViewer &&
+        state.sessionViewId != null &&
+        session.displayName.isNotEmpty &&
+        _lastWindowTitleSynced != session.displayName) {
+      _lastWindowTitleSynced = session.displayName;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(FarlinkNativeBridge.setSessionWindowTitle(session.displayName));
+        }
+      });
+    }
     final pointerEpoch = _pointerEpoch;
 
+    // On macOS fullscreen, keep the top bar pinned in the notch / menu-bar strip
+    // by default instead of hiding behind a fragile hover slide-down hot zone.
+    final isMacFullscreen =
+        defaultTargetPlatform == TargetPlatform.macOS && state.fullscreen;
     final showTopBar = !state.fullscreen || _hotZoneVisible || _pinToolbar;
     final macTitleBar =
         defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
     final windowsTitleBar =
         defaultTargetPlatform == TargetPlatform.windows && !state.fullscreen;
+    final macSafeTop = isMacFullscreen ? MediaQuery.paddingOf(context).top : 0.0;
     final barHeight = macTitleBar
         ? 2 * _trafficLightCenter + 1
+        : isMacFullscreen
+        ? math.max(36.0, macSafeTop)
         : state.smallWindowMode
         ? 32.0
         : state.mobileViewer
@@ -1217,18 +1296,22 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       );
       if (fitKey != _lastFittedRemoteKey) {
         _lastFittedRemoteKey = fitKey;
-        final saveRestore = state.sessionViewId == null;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          unawaited(
-            FarlinkNativeBridge.fitWindowToRemoteAspect(
-              videoWidth: fitKey.$2,
-              videoHeight: fitKey.$3,
-              topChromeHeight: barHeight,
-              saveRestoreFrame: saveRestore,
-            ),
-          );
-        });
+        final hasSavedFrame = state.sessionViewId != null &&
+            ctrl.hasSavedWindowFrame(session.remoteId);
+        if (!hasSavedFrame) {
+          final saveRestore = state.sessionViewId == null;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            unawaited(
+              FarlinkNativeBridge.fitWindowToRemoteAspect(
+                videoWidth: fitKey.$2,
+                videoHeight: fitKey.$3,
+                topChromeHeight: barHeight,
+                saveRestoreFrame: saveRestore,
+              ),
+            );
+          });
+        }
       }
     }
     // Read outside SafeArea: opposite gutters can move the picture without
@@ -1246,8 +1329,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           Positioned.fill(
             child: Padding(
               padding: EdgeInsets.only(
-                top: (state.fullscreen || state.mobileViewer) ? 0 : barHeight,
+                top: state.mobileViewer
+                    ? 0
+                    : (isMacFullscreen && _pinToolbar)
+                    ? barHeight
+                    : state.fullscreen
+                    ? 0
+                    : barHeight,
               ),
+
               child: _VideoViewport(
                 textureId: state.activeTextureId,
                 status: session.status,
@@ -1269,6 +1359,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 mobileZoomScale: _mobileZoomScale,
                 mobilePanOffset: _mobilePanOffset,
                 mobileTrackpadMode: _mobileTrackpadMode,
+                mobileShowVirtualCursor:
+                    _mobileTrackpadMode || _mobileVirtualMouseVisible,
                 mobileVirtualCursor: _mobileVirtualCursor,
                 onMobileTransformChanged: (scale, pan) {
                   setState(() {
@@ -1297,6 +1389,27 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   if (_pointerInsideSurface == inside) return;
                   _pointerInsideSurface = inside;
                   _syncPointerLockAndCursor();
+                },
+                onPinchZoom: (normX, normY, wheelDelta) {
+                  // Map trackpad pinch to remote Ctrl+wheel zoom (works across
+                  // Windows & macOS apps without clobbering user scroll).
+                  const vkControl = 0x11;
+                  ctrl.sendKey(keyCode: vkControl, isDown: true);
+                  ctrl.sendMouse(
+                    actionFlag: 7,
+                    normX: normX,
+                    normY: normY,
+                    wheelY: wheelDelta,
+                  );
+                  ctrl.sendKey(keyCode: vkControl, isDown: false);
+                },
+                onAnnotationStroke: (points, color, width) {
+                  ctrl.sendRemoteAnnotation(
+                    action: 'stroke',
+                    color: color.toARGB32(),
+                    width: width,
+                    points: points,
+                  );
                 },
                 transformController: _transformCtrl,
                 onScaleChanged: _updateZoomScale,
@@ -1347,6 +1460,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               touchTrackpadMode: _mobileTrackpadMode,
               onToggleTouchTrackpadMode: (trackpad) =>
                   setState(() => _mobileTrackpadMode = trackpad),
+              virtualCursorNorm: _mobileVirtualCursor,
+              onVirtualCursorChanged: (norm) =>
+                  setState(() => _mobileVirtualCursor = norm),
+              virtualMouseVisible: _mobileVirtualMouseVisible,
+              onVirtualMouseVisibleChanged: (visible) =>
+                  setState(() => _mobileVirtualMouseVisible = visible),
               onResetZoom: _resetMobileZoom,
               onOpenTextInput: () => _enterRemoteText(ctrl),
               onDisconnect: () => unawaited(_handleMobileBack(ctrl)),
@@ -1431,6 +1550,29 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                         traversal: session.traversal,
                         onOpenNetwork: _openNetworkPopover,
                         displayLabel: session.displayLabel,
+                        displaySources: session.displaySources,
+                        activeDisplayId: session.activeDisplayId,
+                        pendingDisplayId: session.pendingDisplayId,
+                        onSelectDisplaySource: session.canSwitchDisplay
+                            ? (source) {
+                                final current = ref.read(
+                                  farlinkControllerProvider,
+                                );
+                                final active = current.activeSession;
+                                if (active != null &&
+                                    active.remoteId == session.remoteId &&
+                                    active.displays.binding ==
+                                        session.displayBinding &&
+                                    active.displays.revision ==
+                                        session.displayRevision) {
+                                  ctrl.selectSessionDisplay(
+                                    active,
+                                    source,
+                                    ref.read(sessionDisplayToolProvider),
+                                  );
+                                }
+                              }
+                            : null,
                         privacyBadge: session.privacyBadge,
                         microphoneActive: session.microphoneActive,
                         microphoneRequested: session.microphoneRequested,
@@ -1459,6 +1601,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                               }
                             : null,
                         ownsVirtualDisplay: session.ownsVirtual,
+                        canCreateMoreVirtual: session.canCreateMoreVirtual,
                         onChangeVirtualDisplay: session.canChangeVirtual
                             ? () {
                                 final active = ref
@@ -1469,15 +1612,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                                     active.displays.binding !=
                                         session.displayBinding ||
                                     active.displays.revision !=
-                                        session.displayRevision ||
-                                    (active.displays.ownedVirtualKey != null) !=
-                                        session.ownsVirtual) {
+                                        session.displayRevision) {
                                   return;
                                 }
                                 ctrl.changeSessionVirtualDisplay(
                                   active,
                                   ref.read(sessionDisplayToolProvider),
-                                  create: !session.ownsVirtual,
+                                  create: session.canCreateMoreVirtual,
                                 );
                               }
                             : null,
@@ -1558,7 +1699,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   onToggleAnnotation: session.isConnected
                       ? () => setState(() => _annotating = !_annotating)
                       : null,
-                  onClearAnnotations: _annotations.clear,
+                  onClearAnnotations: () {
+                    _annotations.clear();
+                    ctrl.sendRemoteAnnotation(action: 'clear');
+                  },
                   onZoomOut: () => _setZoom(_zoomScale - 0.25),
                   onZoomReset: () => _setActualSize(false),
                   onZoomIn: () => _setZoom(_zoomScale + 0.25),
@@ -1643,7 +1787,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 right: true,
                 child: viewportStack,
               )
-            : SafeArea(child: viewportStack),
+            : SafeArea(top: !isMacFullscreen, child: viewportStack),
       ),
     );
     if (!state.mobileViewer) {
@@ -1690,6 +1834,7 @@ class _VideoViewport extends StatelessWidget {
     required this.mobileZoomScale,
     required this.mobilePanOffset,
     required this.mobileTrackpadMode,
+    required this.mobileShowVirtualCursor,
     required this.mobileVirtualCursor,
     required this.onMobileTransformChanged,
     required this.onMobileVirtualCursorChanged,
@@ -1702,6 +1847,8 @@ class _VideoViewport extends StatelessWidget {
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
     this.onDesktopHoverChanged,
+    this.onPinchZoom,
+    this.onAnnotationStroke,
     required this.transformController,
     required this.onScaleChanged,
     required this.onPointerEvent,
@@ -1729,6 +1876,7 @@ class _VideoViewport extends StatelessWidget {
   final double mobileZoomScale;
   final Offset mobilePanOffset;
   final bool mobileTrackpadMode;
+  final bool mobileShowVirtualCursor;
   final Offset mobileVirtualCursor;
   final void Function(double scale, Offset pan) onMobileTransformChanged;
   final ValueChanged<Offset> onMobileVirtualCursorChanged;
@@ -1741,6 +1889,9 @@ class _VideoViewport extends StatelessWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onDesktopHoverChanged;
+  final void Function(double normX, double normY, double wheelDelta)? onPinchZoom;
+  final void Function(List<Offset> points, Color color, double width)?
+      onAnnotationStroke;
   final TransformationController transformController;
   final ValueChanged<double> onScaleChanged;
   final _RemotePointerDispatch onPointerEvent;
@@ -1853,6 +2004,7 @@ class _VideoViewport extends StatelessWidget {
               zoomScale: mobileZoomScale,
               panOffset: mobilePanOffset,
               trackpadMode: mobileTrackpadMode,
+              showVirtualCursor: mobileShowVirtualCursor,
               virtualCursorNorm: mobileVirtualCursor,
               onTransformChanged: onMobileTransformChanged,
               onVirtualCursorChanged: onMobileVirtualCursorChanged,
@@ -1874,6 +2026,7 @@ class _VideoViewport extends StatelessWidget {
                       ViewAnnotationSurface(
                         model: annotations,
                         enabled: annotating,
+                        onStrokeCompleted: onAnnotationStroke,
                       ),
                     ],
                   )
@@ -1889,6 +2042,17 @@ class _VideoViewport extends StatelessWidget {
                     remoteCursor: remoteCursor,
                     pointerLocked: pointerLocked,
                     onHoverChanged: onDesktopHoverChanged,
+                    onPinchZoom: onPinchZoom != null
+                        ? (pos, delta) {
+                            final nx = fitted.width > 0
+                                ? (pos.dx / fitted.width).clamp(0.0, 1.0)
+                                : 0.5;
+                            final ny = fitted.height > 0
+                                ? (pos.dy / fitted.height).clamp(0.0, 1.0)
+                                : 0.5;
+                            onPinchZoom!(nx, ny, delta);
+                          }
+                        : null,
                     mobileLayout: null,
                     send: onPointerEvent,
                   ),
@@ -1947,6 +2111,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
     required this.zoomScale,
     required this.panOffset,
     required this.trackpadMode,
+    required this.showVirtualCursor,
     required this.virtualCursorNorm,
     required this.onTransformChanged,
     required this.onVirtualCursorChanged,
@@ -1960,6 +2125,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
   final double zoomScale;
   final Offset panOffset;
   final bool trackpadMode;
+  final bool showVirtualCursor;
   final Offset virtualCursorNorm;
   final void Function(double scale, Offset pan) onTransformChanged;
   final ValueChanged<Offset> onVirtualCursorChanged;
@@ -2412,6 +2578,9 @@ class _MobileZoomPointerViewportState
     }
 
     final norm = _viewportToNorm(pos);
+    if (widget.showVirtualCursor && !widget.trackpadMode) {
+      widget.onVirtualCursorChanged(norm);
+    }
     final nextButtons = _primaryIsTouch && event.buttons == 0
         ? kPrimaryButton
         : event.buttons;
@@ -2583,7 +2752,7 @@ class _MobileZoomPointerViewportState
                       textureId: widget.textureId,
                       filterQuality: FilterQuality.medium,
                     ),
-                    if (widget.trackpadMode)
+                    if (widget.showVirtualCursor)
                       Positioned(
                         left:
                             widget.virtualCursorNorm.dx *
@@ -2640,6 +2809,7 @@ class _RemotePointerSurface extends StatefulWidget {
     this.remoteCursor = RemoteCursorState.initial,
     this.pointerLocked = false,
     this.onHoverChanged,
+    this.onPinchZoom,
   });
   final int textureId;
   final Size size;
@@ -2653,6 +2823,7 @@ class _RemotePointerSurface extends StatefulWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onHoverChanged;
+  final void Function(Offset localPosition, double wheelDelta)? onPinchZoom;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -2676,6 +2847,9 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   bool _shellExportPointer = false;
   bool _shellRouteVisible = true;
   (String, Rect, Rect)? _shellGeometry;
+  double _lastPanZoomScale = 1.0;
+  double _pinchZoomAccum = 0.0;
+
 
   Future<bool> _shellCommand(String op, [Map<String, Object> fields = const {}]) async {
     final core = FarlinkCoreFfi.activeInstance;
@@ -2970,22 +3144,19 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         if (_shellBound &&
             !widget.pointerLocked &&
             event.kind == PointerDeviceKind.mouse &&
+            !HardwareKeyboard.instance.isAltPressed &&
+            !HardwareKeyboard.instance.isControlPressed &&
+            !HardwareKeyboard.instance.isMetaPressed &&
             (event.buttons == kPrimaryMouseButton ||
                 event.buttons == kSecondaryMouseButton)) {
-          // Arm native out-of-window shell export monitoring on ordinary
-          // mouse drags too: if the pointer stays inside the viewport, normal
-          // remote mouse events proceed unaffected; if dragged past the edge
-          // from a remote file/folder, native export seamlessly transfers it.
-          final explicitAlt = HardwareKeyboard.instance.isAltPressed;
-          if (explicitAlt) {
-            _shellExportPointer = true;
-          }
+          // Arm native out-of-window shell export monitoring only on unmodified
+          // mouse drags so Alt+click / Ctrl+click / Meta+click always reach the
+          // remote host without being swallowed.
           unawaited(_shellCommand('arm', {
             'x': (location.dx / widget.size.width).clamp(0, 1),
             'y': (location.dy / widget.size.height).clamp(0, 1),
             'secondary': event.buttons == kSecondaryMouseButton,
           }));
-          if (explicitAlt) return;
         }
         if (event.kind == PointerDeviceKind.touch) {
           final touchButtons =
@@ -3038,11 +3209,29 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           }
         }
       },
+      onPointerPanZoomStart: (_) {
+        _lastPanZoomScale = 1.0;
+        _pinchZoomAccum = 0.0;
+      },
+      onPointerPanZoomEnd: (_) {
+        _lastPanZoomScale = 1.0;
+        _pinchZoomAccum = 0.0;
+      },
       onPointerPanZoomUpdate: (event) {
-        // macOS trackpad two-finger scroll arrives as PointerPanZoomUpdateEvent
-        // rather than PointerScrollEvent. localPanDelta matches touch-drag sign
-        // (swiping fingers up = negative dy = scroll content down = negative wheelY).
-        if ((event.scale - 1.0).abs() >= 0.01) return;
+        // macOS trackpad two-finger scroll and pinch-to-zoom arrive as
+        // PointerPanZoomUpdateEvent. Forward pinch as Ctrl+wheel zoom on the
+        // remote host instead of dropping it, and map two-finger pan smoothly.
+        final scaleDelta = event.scale - _lastPanZoomScale;
+        _lastPanZoomScale = event.scale;
+        if ((event.scale - 1.0).abs() >= 0.015 && scaleDelta.abs() > 0.0005) {
+          _pinchZoomAccum += scaleDelta;
+          if (_pinchZoomAccum.abs() >= 0.045) {
+            final dir = _pinchZoomAccum > 0 ? 120.0 : -120.0;
+            _pinchZoomAccum = 0.0;
+            widget.onPinchZoom?.call(event.localPosition, dir);
+          }
+          return;
+        }
         const trackpadGain = 2.4;
         if (event.localPanDelta.dy != 0) {
           _send(7, event.localPosition, event.localPanDelta.dy * trackpadGain);
@@ -3108,6 +3297,10 @@ class _SessionTopBar extends StatelessWidget {
     required this.onOpenMenu,
     required this.onOpenNetwork,
     required this.displayLabel,
+    required this.displaySources,
+    required this.activeDisplayId,
+    required this.pendingDisplayId,
+    required this.onSelectDisplaySource,
     required this.privacyBadge,
     required this.microphoneActive,
     required this.microphoneRequested,
@@ -3116,6 +3309,7 @@ class _SessionTopBar extends StatelessWidget {
     required this.onToggleMicrophone,
     required this.onSwitchDisplay,
     required this.ownsVirtualDisplay,
+    required this.canCreateMoreVirtual,
     required this.onChangeVirtualDisplay,
     required this.windowsTitleBar,
     required this.macSessionWindow,
@@ -3140,6 +3334,10 @@ class _SessionTopBar extends StatelessWidget {
   final void Function(BuildContext) onOpenMenu;
   final void Function(BuildContext) onOpenNetwork;
   final String displayLabel;
+  final List<SessionDisplaySource> displaySources;
+  final int? activeDisplayId;
+  final int? pendingDisplayId;
+  final ValueChanged<SessionDisplaySource>? onSelectDisplaySource;
   final PrivacyStatusBadge privacyBadge;
   final bool microphoneActive;
   final bool microphoneRequested;
@@ -3148,6 +3346,7 @@ class _SessionTopBar extends StatelessWidget {
   final VoidCallback? onToggleMicrophone;
   final VoidCallback? onSwitchDisplay;
   final bool ownsVirtualDisplay;
+  final bool canCreateMoreVirtual;
   final VoidCallback? onChangeVirtualDisplay;
   final bool windowsTitleBar;
   final bool macSessionWindow;
@@ -3350,69 +3549,174 @@ class _SessionTopBar extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 6),
-                      Container(
-                        height: 26,
-                        padding: EdgeInsets.symmetric(
-                          horizontal: compact ? 2 : 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: tokens.cardBg,
-                          borderRadius: BorderRadius.circular(7),
-                          border: Border.all(color: tokens.border),
-                        ),
-                        child: ShadButton.ghost(
-                          size: ShadButtonSize.sm,
-                          width: compact ? 24 : null,
-                          height: 22,
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          onPressed: onSwitchDisplay,
+                      if (displaySources.length > 1)
+                        Container(
+                          height: 26,
+                          padding: const EdgeInsets.symmetric(horizontal: 2),
+                          decoration: BoxDecoration(
+                            color: tokens.cardBg,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: tokens.border),
+                          ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (compact)
-                                _topBarTooltip(
-                                  displayLabel,
+                              for (final source in displaySources) ...[
+                                Semantics(
+                                  label: source.displayTitle,
+                                  button: true,
+                                  child: _topBarTooltip(
+                                    source.displayTitle,
+                                    GestureDetector(
+                                      onTap: onSelectDisplaySource != null &&
+                                              source.key != null &&
+                                              source.id != activeDisplayId
+                                          ? () => onSelectDisplaySource!(source)
+                                          : null,
+                                    child: Container(
+                                      height: 20,
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: compact ? 5 : 7,
+                                      ),
+                                      margin: const EdgeInsets.symmetric(
+                                        horizontal: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: source.id == activeDisplayId
+                                            ? tokens.brandBlue.withValues(alpha: 0.22)
+                                            : const Color(0x00000000),
+                                        borderRadius: BorderRadius.circular(5),
+                                        border: source.id == activeDisplayId
+                                            ? Border.all(
+                                                color: tokens.brandBlue
+                                                    .withValues(alpha: 0.55),
+                                              )
+                                            : null,
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            source.isVirtual == true
+                                                ? LucideIcons.sparkles
+                                                : LucideIcons.monitor,
+                                            size: 11.5,
+                                            color: source.id == activeDisplayId
+                                                ? tokens.brandBlue
+                                                : tokens.textSecondary,
+                                          ),
+                                          const SizedBox(width: 3),
+                                          Text(
+                                            compact
+                                                ? '${source.id + 1}'
+                                                : source.topBarLabel,
+                                            style: TextStyle(
+                                              color: source.id == activeDisplayId
+                                                  ? tokens.textPrimary
+                                                  : tokens.textSecondary,
+                                              fontSize: 11.5,
+                                              fontWeight:
+                                                  source.id == activeDisplayId
+                                                      ? FontWeight.w600
+                                                      : FontWeight.w400,
+                                            ),
+                                          ),
+                                          if (pendingDisplayId == source.id) ...[
+                                            const SizedBox(width: 3),
+                                            Text(
+                                              '…',
+                                              style: TextStyle(
+                                                color: tokens.brandBlue,
+                                                fontSize: 11,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+
+                            ],
+                          ),
+                        )
+                      else
+                        Container(
+                          height: 26,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compact ? 2 : 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: tokens.cardBg,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: tokens.border),
+                          ),
+                          child: ShadButton.ghost(
+                            size: ShadButtonSize.sm,
+                            width: compact ? 24 : null,
+                            height: 22,
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            onPressed: onSwitchDisplay,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (compact)
+                                  _topBarTooltip(
+                                    displayLabel,
+                                    Icon(
+                                      LucideIcons.monitor,
+                                      size: 13,
+                                      color: tokens.textPrimary,
+                                      semanticLabel: displayLabel,
+                                    ),
+                                  )
+                                else ...[
                                   Icon(
                                     LucideIcons.monitor,
                                     size: 13,
                                     color: tokens.textPrimary,
-                                    semanticLabel: displayLabel,
                                   ),
-                                )
-                              else ...[
-                                Icon(
-                                  LucideIcons.monitor,
-                                  size: 13,
-                                  color: tokens.textPrimary,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  displayLabel,
-                                  style: TextStyle(
-                                    color: tokens.textPrimary,
-                                    fontSize: 12,
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    displayLabel,
+                                    style: TextStyle(
+                                      color: tokens.textPrimary,
+                                      fontSize: 12,
+                                    ),
                                   ),
-                                ),
+                                ],
                               ],
-                            ],
+                            ),
                           ),
                         ),
-                      ),
                       if (onChangeVirtualDisplay != null) ...[
                         const SizedBox(width: 2),
                         ShadTooltip(
-                          builder: (_) => Text(ownsVirtualDisplay ? '销毁会话虚拟屏幕' : '创建虚拟屏幕'),
+                          builder: (_) => Text(
+                            canCreateMoreVirtual ? '新增虚拟屏幕' : '移除会话虚拟屏幕',
+                          ),
                           child: ShadButton.ghost(
                             size: ShadButtonSize.sm,
                             width: 24,
                             height: 24,
                             padding: EdgeInsets.zero,
                             onPressed: onChangeVirtualDisplay,
-                            child: Icon(ownsVirtualDisplay ? LucideIcons.minus : LucideIcons.plus,
-                                size: 14, semanticLabel: ownsVirtualDisplay ? '销毁会话虚拟屏幕' : '创建虚拟屏幕'),
+                            child: Icon(
+                              canCreateMoreVirtual
+                                  ? LucideIcons.plus
+                                  : LucideIcons.minus,
+                              size: 14,
+                              semanticLabel: canCreateMoreVirtual
+                                  ? '新增虚拟屏幕'
+                                  : '移除会话虚拟屏幕',
+                            ),
                           ),
                         ),
                       ],
+
                     ],
                     const SizedBox(width: 6),
                     networkButton,

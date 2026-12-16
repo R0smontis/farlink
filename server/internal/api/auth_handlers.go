@@ -21,6 +21,7 @@ type deviceBindPayload struct {
 	PublicKey        string `json:"public_key"`
 	HostName         string `json:"host_name"`
 	WakeMAC          string `json:"wake_mac,omitempty"`
+	QuickLaunchJSON  string `json:"quick_launch_json,omitempty"`
 	Alias            string `json:"alias,omitempty"`
 	Platform         string `json:"platform"`
 	Timestamp        int64  `json:"timestamp"`
@@ -149,6 +150,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Fingerprint:      fp,
 		HostName:         req.Device.HostName,
 		WakeMAC:          req.Device.WakeMAC,
+		QuickLaunchJSON:  req.Device.QuickLaunchJSON,
 		Alias:            req.Device.Alias,
 		Platform:         strings.TrimSpace(req.Device.Platform),
 		AutoTrustEnabled: autoTrust,

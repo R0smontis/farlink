@@ -25,6 +25,46 @@
 
 namespace crossdesk::file_transfer {
 
+// Wire filenames are UTF-8. Keep the 512-byte cap for long CJK names while
+// still respecting the 255 UTF-16 code-unit limit of Windows path components.
+inline bool ValidFileNameComponent(const std::string& name) {
+  if (name.empty() || name.size() > 512) return false;
+  size_t units = 0;
+  for (size_t i = 0; i < name.size();) {
+    const auto first = static_cast<unsigned char>(name[i]);
+    uint32_t code = first;
+    size_t extra = 0;
+    if (first < 0x80) {
+      extra = 0;
+    } else if ((first & 0xE0) == 0xC0) {
+      extra = 1;
+      code = static_cast<uint32_t>(first & 0x1F);
+    } else if ((first & 0xF0) == 0xE0) {
+      extra = 2;
+      code = static_cast<uint32_t>(first & 0x0F);
+    } else if ((first & 0xF8) == 0xF0) {
+      extra = 3;
+      code = static_cast<uint32_t>(first & 0x07);
+    } else {
+      return false;
+    }
+    if (i + extra >= name.size()) return false;
+    for (size_t j = 1; j <= extra; ++j) {
+      const auto next = static_cast<unsigned char>(name[i + j]);
+      if ((next & 0xC0) != 0x80) return false;
+      code = (code << 6) | (next & 0x3F);
+    }
+    if ((extra == 1 && code < 0x80) || (extra == 2 && code < 0x800) ||
+        (extra == 3 && (code < 0x10000 || code > 0x10FFFF)) ||
+        (code >= 0xD800 && code <= 0xDFFF))
+      return false;
+    i += extra + 1;
+    units += code > 0xFFFF ? 2 : 1;
+    if (units > 255) return false;
+  }
+  return true;
+}
+
 // UI, RTC peers and platform permissions stay in the adapters. Only mobile
 // adapters transfer ownership of disposable picker copies to this engine.
 struct Options {
@@ -106,7 +146,7 @@ class Session {
     return true;
   }
 
-  // At most one chunk per pump; bound queued but unacknowledged bytes to 1 MiB.
+  // At most one chunk per pump; bound queued but unacknowledged bytes to 4 MiB.
   bool Pump(Clock::time_point now = Clock::now()) {
     std::vector<FileTransferAck> expired;
     std::vector<char> chunk;
@@ -128,7 +168,7 @@ class Session {
       if (outgoing_) {
         auto& file = *outgoing_;
         if (now - file.updated >= timeout_) FinishSend(false);
-        else if (!file.last && file.sent - file.acked < 1024 * 1024) {
+        else if (!file.last && file.sent - file.acked < 4 * 1024 * 1024) {
           std::array<char, kFileChunkSize> payload{};
           const auto size = static_cast<uint32_t>((std::min<uint64_t>)(payload.size(), file.total - file.sent));
           if (size) file.input.read(payload.data(), size);
@@ -430,7 +470,7 @@ class Session {
     for (auto& ch : name)
       if (static_cast<unsigned char>(ch) < 32 || std::string(":*?\"<>|").find(ch) != std::string::npos) ch = '_';
     while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
-    if (name.empty() || name == ".partial" || name.size() > 240) return "received_file";
+    if (name.empty() || name == ".partial" || !ValidFileNameComponent(name)) return "received_file";
     return name;
   }
   static void Remove(Incoming& file) {

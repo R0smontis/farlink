@@ -173,11 +173,12 @@ void main() {
     ]);
     await tester.pump(const Duration(milliseconds: 250));
 
-    // One batch in flight at a time, until every row on screen was asked for.
+    // One batch in flight at a time (up to 32 per batch), preloading the whole
+    // directory automatically with visible rows prioritized first.
     Future<void> serve(int from) async {
       for (var served = from; served < client.thumbnailRequests.length; served++) {
         expect(client.thumbnailRequests, hasLength(served + 1));
-        expect(client.thumbnailRequests[served].paths.length, inInclusiveRange(1, 16));
+        expect(client.thumbnailRequests[served].paths.length, inInclusiveRange(1, 32));
         client.reply(client.thumbnailRequests[served].id);
         await tester.pump(const Duration(milliseconds: 250));
       }
@@ -186,21 +187,12 @@ void main() {
     expect(client.thumbnailRequests, hasLength(1));
     await serve(0);
     List<String> asked() => [for (final r in client.thumbnailRequests) ...r.paths];
-    final first = asked();
-    expect(first.toSet(), hasLength(first.length));
-    expect(first.any((p) => p.endsWith('folder')), isTrue);
-    expect(first.any((p) => p.endsWith('p0.png')), isTrue);
-    // Rows far below the viewport cost nothing until they are scrolled to.
-    expect(first.length, lessThan(100));
-
-    final batches = client.thumbnailRequests.length;
-    await tester.drag(find.text('p0.png'), const Offset(0, -20000));
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(client.thumbnailRequests, hasLength(batches + 1));
-    await serve(batches);
     final all = asked();
-    expect(all.length, greaterThan(first.length));
     expect(all.toSet(), hasLength(all.length));
+    expect(all.any((p) => p.endsWith('folder')), isTrue);
+    expect(all.any((p) => p.endsWith('p0.png')), isTrue);
+    expect(all.length, equals(401));
+
     await tester.pumpWidget(const SizedBox());
   });
 

@@ -40,7 +40,7 @@ class WindowsCursorState {
                          : embedded ? CursorRenderMode::embedded
                                     : CursorRenderMode::separate;
     state->visible = state->render_mode == CursorRenderMode::separate;
-    const bool arrow = state->visible && info.hCursor == LoadCursorW(nullptr, IDC_ARROW);
+    const bool arrow = state->visible && info.hCursor == CachedWindowsArrowCursor();
     state->shape = !state->visible ? RemoteCursorShape::none
                    : arrow ? RemoteCursorShape::default_cursor
                            : ShapeFromWindowsCursor(info.hCursor);
@@ -215,7 +215,8 @@ class WindowsCursorState {
         return false;
       }
       const size_t plane_bytes = static_cast<size_t>(raw_w) * raw_h * 4;
-      for (size_t p = 0; p < static_cast<size_t>(raw_w) * raw_h; ++p) {
+      const size_t pixel_count = static_cast<size_t>(raw_w) * raw_h;
+      for (size_t p = 0; p < pixel_count; ++p) {
         const size_t i = p * 4;
         const bool and_bit = mask_bgra[i] != 0;
         const bool xor_bit = mask_bgra[plane_bytes + i] != 0;
@@ -226,8 +227,34 @@ class WindowsCursorState {
         } else if (!and_bit && xor_bit) {
           rgba[i + 0] = 255; rgba[i + 1] = 255; rgba[i + 2] = 255; rgba[i + 3] = 255;
         } else {
-          // Inverted monochrome cursor (e.g. I-beam): render dark crisp glyph.
-          rgba[i + 0] = 20; rgba[i + 1] = 20; rgba[i + 2] = 20; rgba[i + 3] = 255;
+          // Inverted monochrome cursor (e.g. I-beam): a dark core needs a
+          // white halo so it stays visible on both dark and light themes.
+          rgba[i + 0] = 16; rgba[i + 1] = 16; rgba[i + 2] = 16; rgba[i + 3] = 255;
+        }
+      }
+      // Paint a one-pixel opaque white halo around the inverted glyph so it
+      // remains readable over both dark and light remote desktops.
+      for (int y = 0; y < raw_h; ++y) {
+        for (int x = 0; x < raw_w; ++x) {
+          const size_t p = static_cast<size_t>(y) * static_cast<size_t>(raw_w) +
+                           static_cast<size_t>(x);
+          const size_t i = p * 4;
+          if (mask_bgra[i] == 0 || mask_bgra[plane_bytes + i] == 0) continue;
+          for (int dy = -1; dy <= 1; ++dy) {
+            const int ny = y + dy;
+            if (ny < 0 || ny >= raw_h) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+              if (dx == 0 && dy == 0) continue;
+              const int nx = x + dx;
+              if (nx < 0 || nx >= raw_w) continue;
+              const size_t ni =
+                  (static_cast<size_t>(ny) * static_cast<size_t>(raw_w) +
+                   static_cast<size_t>(nx)) * 4;
+              if (rgba[ni + 3] != 0) continue;
+              rgba[ni + 0] = 255; rgba[ni + 1] = 255;
+              rgba[ni + 2] = 255; rgba[ni + 3] = 255;
+            }
+          }
         }
       }
     } else {

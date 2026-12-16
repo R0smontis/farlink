@@ -199,6 +199,30 @@ bool AccountRuntime::RenameDevice(const std::string& device_id, const std::strin
   }, error);
 }
 
+bool AccountRuntime::UpdateDeviceQuickLaunch(const std::string& device_id,
+                                             const std::string& quick_launch_json,
+                                             std::string* error) {
+  if (device_id.empty()) {
+    if (error) *error = "missing_device_id";
+    return false;
+  }
+  AccountDevicePatch patch;
+  patch.quick_launch_json = quick_launch_json;
+  return Perform([&](const AccountEndpoint& endpoint, const std::string& token) {
+    return AccountSyncClient::UpdateDevice(endpoint, token, device_id, patch);
+  }, [&](AccountSession& session, AccountSingleDeviceResult& result) {
+    for (auto& device : session.devices) {
+      if (device.device_id != device_id || device.public_key != result.device.public_key) continue;
+      device.quick_launch_json = std::move(result.device.quick_launch_json);
+      device.updated_at = result.device.updated_at;
+      if (runtime_.account_session_store_) runtime_.account_session_store_->Save(session);
+      break;
+    }
+    runtime_.account_device_feed_.NoteChange();
+    runtime_.account_sync_requested_ = true;
+  }, error);
+}
+
 bool AccountRuntime::WakeDeviceViaRouter(const std::string& mac, const std::string& device_id,
                                          std::string* out_router_name, std::string* error) {
   if (out_router_name) out_router_name->clear();

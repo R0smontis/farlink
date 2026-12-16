@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
+import '../../core/farlink_models.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../core/local_preferences.dart';
 import '../../core/session_displays.dart';
@@ -33,6 +34,8 @@ enum _Group {
 }
 
 enum _SubGroup {
+  displayResolution,
+  displayScale,
   customBitrate,
   opacity,
   privacyMode,
@@ -61,6 +64,8 @@ double _submenuWidth(_Group group) => switch (group) {
 };
 
 double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
+  _SubGroup.displayResolution => 244,
+  _SubGroup.displayScale => 204,
   _SubGroup.customBitrate => 268,
   _SubGroup.opacity => 218,
   _SubGroup.privacyMode => 196,
@@ -292,6 +297,60 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   double? _groupRowTop;
   double? _subGroupRowTop;
   ({int width, int height, int? refreshHz})? _localDisplayMetrics;
+  Map<String, dynamic>? _inlineDisplayModes;
+  String? _inlineDisplayModesKey;
+  String? _inlineDisplayError;
+
+  Map<String, dynamic>? _ensureInlineDisplayModes(
+    RemoteSessionState session,
+    SessionDisplaySource? activeDisplay, {
+    bool force = false,
+  }) {
+    final displays = session.displays;
+    final key = activeDisplay?.modeKey;
+    if (!displays.available || activeDisplay == null || key == null) {
+      return null;
+    }
+    final cacheKey =
+        '${session.remoteId}:${displays.binding}:${displays.revision}:${activeDisplay.id}:$key';
+    if (!force && _inlineDisplayModesKey == cacheKey && _inlineDisplayModes != null) {
+      return _inlineDisplayModes;
+    }
+    final tool = ref.read(sessionDisplayToolProvider);
+    final resp = displays.readModes(activeDisplay, (req) => tool(session.remoteId, req));
+    _inlineDisplayModesKey = cacheKey;
+    _inlineDisplayModes = resp;
+    return resp;
+  }
+
+  void _applyInlineDisplayOp(
+    RemoteSessionState session,
+    SessionDisplaySource target,
+    String op,
+    Map<String, dynamic> fields,
+  ) {
+    final key = target.modeKey;
+    if (key == null || !session.displays.available) return;
+    final tool = ref.read(sessionDisplayToolProvider);
+    final resp = tool(session.remoteId, {
+      'op': op,
+      ...fields,
+      ...session.displays.target(target, key),
+    });
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (resp?['ok'] != true) {
+      final msg = sessionDisplayActionError(resp?['error']);
+      setState(() => _inlineDisplayError = msg);
+      ctrl.emitToast(msg, isError: true);
+      return;
+    }
+    setState(() {
+      _inlineDisplayError = null;
+      _inlineDisplayModes = null;
+      _inlineDisplayModesKey = null;
+    });
+    _ensureInlineDisplayModes(session, target, force: true);
+  }
 
   @override
   void initState() {
@@ -414,7 +473,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         displays.sources.any((source) => source.modeKey != null);
     final canManageScale = canManageModes &&
         displays.sources.any((source) => source.scalePercent != null);
-    final ownsVirtual = displays.ownedVirtualKey != null;
     final fullscreenLabel = state.fullscreen ? '退出全屏幕' : '进入全屏幕';
     final navigatorContext = Navigator.of(context).context;
     final container = ProviderScope.containerOf(context, listen: false);
@@ -704,6 +762,112 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
     List<Widget> subItems(_SubGroup subGroup, bool sideBySide) =>
         switch (subGroup) {
+          _SubGroup.displayResolution => () {
+            final target = activeDisplay;
+            final data = _ensureInlineDisplayModes(session, target);
+            if (target == null || data == null || data['ok'] != true) {
+              return <Widget>[
+                section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
+              ];
+            }
+            final cur = parseSessionDisplaySize(data['current']);
+            final rawModes = data['modes'] is List ? data['modes'] as List : const [];
+            final modes = <SessionDisplaySize>[];
+            for (final m in rawModes) {
+              final parsed = parseSessionDisplaySize(m);
+              if (parsed != null && !modes.contains(parsed)) modes.add(parsed);
+            }
+            final pending = data['pending'] == true || displays.modePending;
+            final following = data['following'] == true;
+            final canFollow = data['can_follow'] == true;
+            final followingHost = data['following_host'] == true;
+            final canRestore = data['can_restore'] == true;
+            final list = <Widget>[
+              section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
+              if (canFollow || following)
+                row(
+                  '跟随主控屏幕分辨率',
+                  pending
+                      ? null
+                      : () {
+                          if (following) {
+                            _applyInlineDisplayOp(session, target, 'stop_display_follow', const {});
+                          } else {
+                            final view = View.of(context);
+                            final physW = _localDisplayMetrics?.width ?? view.display.size.width.round();
+                            final physH = _localDisplayMetrics?.height ?? view.display.size.height.round();
+                            if (physW > 0 && physH > 0) {
+                              _applyInlineDisplayOp(session, target, 'follow_display_mode', {
+                                'local_width': physW,
+                                'local_height': physH,
+                              });
+                            }
+                          }
+                        },
+                  checked: following,
+                ),
+              if (canRestore)
+                row(
+                  '恢复主机原分辨率',
+                  pending || followingHost
+                      ? null
+                      : () => _applyInlineDisplayOp(session, target, 'follow_host_mode', const {}),
+                  checked: followingHost,
+                ),
+              if (canFollow || following || canRestore) divider(),
+              for (final mode in modes)
+                row(
+                  '${mode.width} × ${mode.height}',
+                  pending
+                      ? null
+                      : () => _applyInlineDisplayOp(session, target, 'set_display_mode', {
+                            'width': mode.width,
+                            'height': mode.height,
+                          }),
+                  checked: cur == mode && !following,
+                ),
+              if (_inlineDisplayError != null) section(_inlineDisplayError!),
+            ];
+            return list;
+          }(),
+          _SubGroup.displayScale => () {
+            final target = activeDisplay;
+            final data = _ensureInlineDisplayModes(session, target);
+            if (target == null || data == null || data['ok'] != true) {
+              return <Widget>[
+                section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
+              ];
+            }
+            final curScale = data['scale_percent'] is int
+                ? data['scale_percent'] as int
+                : target.scalePercent;
+            final rawScales = data['scales'] is List ? data['scales'] as List : const [];
+            final scales = <int>[
+              for (final item in rawScales)
+                if (item is int && item >= 25 && item <= 500) item,
+            ];
+            final pending = data['pending'] == true || displays.modePending;
+            if (scales.isEmpty) {
+              return <Widget>[
+                section('当前显示屏未报告可选缩放比例'),
+              ];
+            }
+            return <Widget>[
+              section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
+              for (final pct in scales)
+                row(
+                  '$pct%',
+                  pending || curScale == pct
+                      ? null
+                      : () => _applyInlineDisplayOp(session, target, 'set_display_scale', {
+                            'scale_percent': pct,
+                          }),
+                  checked: curScale == pct,
+                ),
+
+              if (_inlineDisplayError != null) section(_inlineDisplayError!),
+            ];
+          }(),
           _SubGroup.customBitrate => [
             row(
               '启用自定义码率',
@@ -827,11 +991,11 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             section('显示源'),
             for (final source in displays.sources)
               row(
-                source.label,
+                source.displayTitle,
                 canChangeDisplay && source.key != null && source.id != displays.received
                     ? () => selectDisplay(source) : null,
                 checked: displays.received == source.id,
-                subtitle: source.name.isEmpty ? null : source.name,
+                subtitle: source.friendlyName.isNotEmpty ? source.label : null,
                 inlineTag: displays.pending == source.id ? '切换中' :
                     source.isVirtual == true ? '虚拟' : null,
                 onHover: sideBySide ? _dismissSubGroup : null,
@@ -844,22 +1008,42 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 ? '当前画面：${session.width} × ${session.height}'
                 : '当前画面尺寸未知',
           ),
-          row(
-            '系统分辨率管理…',
-            canManageModes ? () => openSessionTool(true) : null,
-            inlineTag: canManageModes ? null : '不可用',
-            icon: LucideIcons.monitor,
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
-          row(
-            '主机显示缩放',
-            canManageScale ? () => openSessionTool(true, scale: true) : null,
-            inlineTag: switch (activeDisplay?.scalePercent) {
-              final int percent => '$percent%',
-              null => canManageScale ? null : '不可用',
-            },
-            onHover: sideBySide ? _dismissSubGroup : null,
-          ),
+          if (canManageModes)
+            subGroupRow(
+              '系统分辨率',
+              _SubGroup.displayResolution,
+              icon: LucideIcons.monitor,
+              inlineTag: session.width > 0 && session.height > 0
+                  ? '${session.width}×${session.height}'
+                  : null,
+            )
+          else
+            row(
+              '系统分辨率',
+              null,
+              inlineTag: '不可用',
+              icon: LucideIcons.monitor,
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+          if (canManageScale)
+            subGroupRow(
+              '主机显示缩放',
+              _SubGroup.displayScale,
+              inlineTag: switch (activeDisplay?.scalePercent) {
+                final int percent => '$percent%',
+                null => null,
+              },
+            )
+          else
+            row(
+              '主机显示缩放',
+              null,
+              inlineTag: switch (activeDisplay?.scalePercent) {
+                final int percent => '$percent%',
+                null => '不可用',
+              },
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           if (!mobile) ...[
             divider(),
             Builder(
@@ -917,18 +1101,46 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               },
             ),
             row(
-              ownsVirtual ? '销毁会话虚拟屏幕' : '创建虚拟屏幕',
-              canChangeDisplay && (ownsVirtual || displays.canCreateVirtual)
-                  ? () => ctrl.changeSessionVirtualDisplay(session,
-                      ref.read(sessionDisplayToolProvider), create: !ownsVirtual)
+              displays.ownedVirtualKeys.isEmpty
+                  ? '创建虚拟屏幕'
+                  : '新增虚拟屏幕（${displays.ownedVirtualKeys.length}/${SessionDisplays.maxVirtualDisplays}）',
+              canChangeDisplay && displays.canCreateMoreVirtual
+                  ? () => ctrl.changeSessionVirtualDisplay(
+                        session,
+                        ref.read(sessionDisplayToolProvider),
+                        create: true,
+                      )
                   : null,
-              icon: ownsVirtual ? LucideIcons.minus : LucideIcons.squarePlus,
-              inlineTag: displays.virtualPending ? '等待确认' :
-                  ownsVirtual || displays.canCreateVirtual ? null : '暂不支持',
+              icon: LucideIcons.squarePlus,
+              inlineTag: displays.virtualPending
+                  ? '等待确认'
+                  : displays.canCreateMoreVirtual
+                  ? null
+                  : (displays.ownedVirtualKeys.length >=
+                            SessionDisplays.maxVirtualDisplays
+                        ? '已达上限'
+                        : '暂不支持'),
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
+            for (var vIdx = 0; vIdx < displays.ownedVirtualKeys.length; vIdx++)
+              row(
+                displays.ownedVirtualKeys.length == 1
+                    ? '移除会话虚拟屏幕'
+                    : '移除虚拟屏幕 #${vIdx + 1}',
+                canChangeDisplay
+                    ? () => ctrl.changeSessionVirtualDisplay(
+                          session,
+                          ref.read(sessionDisplayToolProvider),
+                          create: false,
+                          displayKey: displays.ownedVirtualKeys[vIdx],
+                        )
+                    : null,
+                icon: LucideIcons.minus,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
             if (displays.virtualError.isNotEmpty)
               section(sessionDisplayActionError(displays.virtualError)),
+
           ],
         ],
         _Group.quality => [

@@ -184,7 +184,7 @@ bool ScaleNv12ToABGR(const char* src, int src_w, int src_h, int dst_w,
 namespace wallpaper_preview {
 namespace {
 constexpr size_t kMaxBase64 = (kMaxBytes + 2) / 3 * 4;
-static_assert(kMaxBase64 + 256 < kMaxClipboardBytes);
+static_assert(kMaxBase64 + 256 < kMaxWireBytes);
 }  // namespace
 
 std::string Message(const Image& image) {
@@ -203,7 +203,7 @@ std::string Message(const Image& image) {
 
 std::shared_ptr<const std::string> Parse(std::string_view message, bool* matched) {
   if (matched) *matched = false;
-  if (message.size() > kMaxClipboardBytes || message.find(kType) == std::string_view::npos) return {};
+  if (message.size() > kMaxWireBytes || message.find(kType) == std::string_view::npos) return {};
   const auto object = nlohmann::json::parse(message, nullptr, false);
   const auto type_it = object.is_object() ? object.find("type") : object.end();
   if (type_it == object.end() || !type_it->is_string() ||
@@ -274,7 +274,7 @@ Image ReadFile(const std::filesystem::path& path) {
                             image.width, image.height, libyuv::kFilterBox) != 0) return {};
       pixels = scaled.data();
     }
-    for (int quality : {78, 62, 45}) {
+    for (int quality : {86, 84, 80, 74, 66, 58}) {
       image.jpeg.clear();
       if (!stbi_write_jpg_to_func(AppendImageBytes, &image.jpeg, image.width,
                                   image.height, 4, pixels, quality)) return {};

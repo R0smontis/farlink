@@ -24,6 +24,7 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   out["virtual_display_error"] = "";
   out["can_create_virtual_display"] = false;
   out["owned_virtual_key"] = nullptr;
+  out["owned_virtual_keys"] = nlohmann::json::array();
   out["display_binding"] = nullptr;
   out["display_mode_pending"] = false;
   out["display_revision"] = nullptr;
@@ -42,6 +43,7 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   }
   out["display_follow_error"] = modes.follow_error;
   if (!modes.virtual_key.empty()) out["owned_virtual_key"] = modes.virtual_key;
+  for (const auto& vk : modes.virtual_keys) out["owned_virtual_keys"].push_back(vk);
   out["virtual_display_pending"] = modes.virtual_request.has_value();
   out["virtual_display_error"] = modes.virtual_error;
   out["display_mode_pending"] = modes.pending;

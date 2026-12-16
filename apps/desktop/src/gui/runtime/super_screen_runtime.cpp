@@ -135,7 +135,7 @@ void GuiRuntime::HandleSuperScreenChanges() {
       continue;
     // Both features rewrite the desktop topology. Retire the session output
     // first and apply this request once Windows has removed it.
-    if (request.command.enabled && session_virtual_lease_) {
+    if (request.command.enabled && !session_virtual_leases_.empty()) {
       if (RetireSessionVirtualForSuperScreen()) deferred.push_back(std::move(request));
       else send_status(request.remote_id, request.command, "super_screen_busy");
       continue;

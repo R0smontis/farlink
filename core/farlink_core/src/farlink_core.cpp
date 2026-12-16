@@ -250,6 +250,13 @@ const char* ConnectionPhase(const gui_detail::RemoteSession& session,
   }
 }
 
+void ClearSessionCredentialRejection(gui_detail::RemoteSession& session) {
+  session.credential_rejected_.store(false, std::memory_order_release);
+  session.password_prompt_reset_pending_.store(false, std::memory_order_release);
+  std::lock_guard lock(session.remote_version_mutex_);
+  session.trust_reject_reason_.clear();
+}
+
 std::optional<std::string> GenerateRandomHostPassword(std::string_view current) {
   constexpr std::string_view alphabet =
       "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -659,10 +666,17 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   int ConnectDevice(const std::string& remote_id, const std::string& password,
-                    bool remember_password, bool view_only) {
+                    bool remember_password, bool view_only,
+                    const std::string& display_name = {}) {
     if (LocalClientLocked()) return -3;
     if (remote_id.empty() || !signal_connected_.load()) return -1;
     dismissed_sessions_.erase(remote_id);
+    if (display_name.empty())
+      session_display_names_.erase(remote_id);
+    else
+      session_display_names_[remote_id] = display_name;
+    if (const auto session = FindRemoteSession(remote_id))
+      ClearSessionCredentialRejection(*session);
     const char* credential = password.c_str();
     if (password.empty()) {
       const auto saved = std::find_if(recent_connections_.begin(), recent_connections_.end(),
@@ -685,7 +699,8 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   std::string ConnectLanEndpoint(const std::string& address, unsigned port,
                                  const std::string& password, bool remember_password,
-                                 const std::string& saved_device_id, bool view_only) {
+                                 const std::string& saved_device_id, bool view_only,
+                                 const std::string& display_name = {}) {
     if (LocalClientLocked()) return {};
     if (address.empty() || port == 0 || port > 65535 || !LanAvailable() ||
         (lan_connecting_ && !lan_connecting_->closing)) return {};
@@ -693,6 +708,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     ConnectLan(address, port, password, remember_password, saved_device_id);
     BumpVersion();
     if (!lan_error_.empty() || !lan_connecting_) return {};
+    if (!display_name.empty())
+      session_display_names_[lan_connecting_->key] = display_name;
     return lan_connecting_->key;
   }
 
@@ -1548,6 +1565,30 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (SendSessionControl(*session, message) != 0) return reply(false, "send_failed");
       return Json{{"ok", true}, {"request_id", id}}.dump();
     }
+    if (op == "send_annotation") {
+      const auto action_it = command.find("action");
+      if (action_it == command.end() || !action_it->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      Json payload{
+          {"type", static_cast<int>(ControlType::remote_annotation)},
+          {"action", action_it->get<std::string>()},
+          {"display_id", command.value("display_id", 0)},
+      };
+      if (command.contains("color") && command["color"].is_number_unsigned()) {
+        payload["color"] = command["color"].get<uint32_t>();
+      }
+      if (command.contains("width") && command["width"].is_number()) {
+        payload["width"] = command["width"].get<double>();
+      }
+      if (command.contains("points") && command["points"].is_array()) {
+        payload["points"] = command["points"];
+      }
+      if (SendSessionControl(*session, payload.dump()) != 0) {
+        return reply(false, "send_failed");
+      }
+      return Json{{"ok", true}}.dump();
+    }
     if (op == "create_virtual_display" || op == "release_virtual_display") {
       const bool create = op == "create_virtual_display";
       RemoteAction action{};
@@ -1561,11 +1602,19 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (!command.contains("display_binding") || command["display_binding"] != state.binding)
           return reply(false, "display_replaced");
         if (state.virtual_request || state.selecting || state.pending) return reply(false, "display_busy");
-        if (create ? !state.virtual_supported || !state.virtual_key.empty()
-                   : state.virtual_key.empty() || !command.contains("display_key") ||
-                     command["display_key"] != state.virtual_key)
+        std::string target_key;
+        if (!create && command.contains("display_key") && command["display_key"].is_string()) {
+          target_key = command["display_key"].get<std::string>();
+        }
+        const bool key_is_virtual = !target_key.empty() && (
+            std::find(state.virtual_keys.begin(), state.virtual_keys.end(), target_key) != state.virtual_keys.end() ||
+            std::any_of(state.displays.begin(), state.displays.end(), [&](const auto& d) {
+              return d.display_key == target_key && d.is_virtual == true;
+            }));
+        if (create ? !state.virtual_supported || state.virtual_keys.size() >= 4
+                   : !key_is_virtual)
           return reply(false, "virtual_unavailable");
-        v = {DisplayResolutionState::NextRequestId(), create, false, state.virtual_key};
+        v = {DisplayResolutionState::NextRequestId(), create, false, create ? std::string{} : target_key};
         state.virtual_request = DisplayResolutionState::VirtualRequest{v.request_id, create, now, v.display_key};
         state.virtual_error = "";
       }
@@ -2029,9 +2078,15 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (!state) return;
       std::lock_guard lock(state->mutex);
       if (state->gesture_generation != generation) return;
-      if (const auto session = state->Session())
-        state->gesture = state->owner->transfers_.BeginShellDrag(session->remote_id_,
-            state->display, x, y, secondary);
+      if (const auto session = state->Session()) {
+        // The host still holds the left button down from the drag press.
+        // Release it before asking the host shell to hit-test files so its
+        // modal drag loop exits and FilesAt/AX sees a clean desktop.
+        state->owner->SendMouse(session->remote_id_, MouseFlag::left_up,
+                                x, y, 0.0f, 0.0f, 0.0f);
+        state->gesture = state->owner->transfers_.BeginShellDrag(
+            session->remote_id_, state->display, x, y, secondary);
+      }
     }, [weak, generation, secondary](std::string destination, shell_drag::Operation op) {
       const auto state = weak.lock();
       if (!state) return;
@@ -2606,6 +2661,15 @@ class FarlinkCoreEngine : public GuiRuntime {
                 key, (*prefs)["target_fps"].get<int>()) != 0) return -2;
       }
     }
+    if (const auto ql = j.find("device_quick_launch");
+        ql != j.end() && ql->is_object()) {
+      const auto device_id = ql->value("device_id", std::string{});
+      const auto ql_json = ql->value("quick_launch_json", std::string{});
+      if (!device_id.empty()) {
+        std::string err;
+        AccountRuntime(*this).UpdateDeviceQuickLaunch(device_id, ql_json, &err);
+      }
+    }
     BumpVersion();
     return 0;
   }
@@ -2809,9 +2873,11 @@ class FarlinkCoreEngine : public GuiRuntime {
            config_center_ ? config_center_->GetVideoQualityPreset(pref_key) : 0},
           {"preferred_fps",
            config_center_ ? config_center_->GetDeviceVideoFrameRatePreference(pref_key) : 60},
+          {"quick_launch_json", d.quick_launch_json},
       });
     }
     acct["devices"] = std::move(acct_devices);
+
     nlohmann::json acct_groups = nlohmann::json::array();
     for (const auto& g : AccountSyncedGroups()) {
       acct_groups.push_back({{"id", g.id}, {"name", g.name}});
@@ -3250,6 +3316,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     if (color && *color == session->true_color_444_)
       return Json{{"ok", true}}.dump();
+    ClearSessionCredentialRejection(*session);
     const auto& id = session->remote_id_;
     if (session->lan_session_) {
       if (!LanAvailable() || (lan_connecting_ && lan_connecting_ != session->lan_session_ &&
@@ -3396,12 +3463,77 @@ class FarlinkCoreEngine : public GuiRuntime {
     return out;
   }
 
+  std::string SessionDisplayName(const RemoteSession& s,
+                                 const std::string& live_host_name) {
+    std::string device_id = s.lan_device_id_;
+    if (device_id.empty() && s.lan_session_)
+      device_id = s.lan_session_->target.device_id;
+    const Thumbnail::RecentConnection* recent = nullptr;
+    for (const auto& [_, record] : recent_connections_) {
+      if (record.remote_id == s.remote_id_) {
+        recent = &record;
+        break;
+      }
+      if (!device_id.empty() && !record.lan.device_id.empty() &&
+          record.lan.device_id == device_id) {
+        recent = &record;
+        break;
+      }
+      if (!s.lan_endpoint_address_.empty() && !record.lan.address.empty() &&
+          record.lan.address == s.lan_endpoint_address_ &&
+          (s.lan_endpoint_port_ == 0 || record.lan.port == s.lan_endpoint_port_)) {
+        recent = &record;
+        break;
+      }
+    }
+    if (config_center_) {
+      const auto alias = config_center_->GetRecentConnectionAlias(s.remote_id_);
+      if (!alias.empty()) return alias;
+      if (!device_id.empty() && device_id != s.remote_id_) {
+        const auto device_alias = config_center_->GetRecentConnectionAlias(device_id);
+        if (!device_alias.empty()) return device_alias;
+      }
+      if (recent) {
+        const auto recent_alias =
+            config_center_->GetRecentConnectionAlias(recent->remote_id);
+        if (!recent_alias.empty()) return recent_alias;
+      }
+    }
+    const auto account_devices = AccountSyncedDevices();
+    std::string account_host;
+    for (const auto& device : account_devices) {
+      if (device.device_id.empty()) continue;
+      if (device.device_id != s.remote_id_ &&
+          (device_id.empty() || device.device_id != device_id)) continue;
+      if (!device.alias.empty()) return device.alias;
+      if (!device.host_name.empty() && device.host_name != "unknown")
+        account_host = device.host_name;
+    }
+    if (const auto override_it = session_display_names_.find(s.remote_id_);
+        override_it != session_display_names_.end() && !override_it->second.empty())
+      return override_it->second;
+    if (!live_host_name.empty() && live_host_name != "unknown")
+      return live_host_name;
+    if (recent) {
+      const auto saved = settings_.RecentConnectionDisplayName(*recent);
+      if (!saved.empty() && saved != recent->remote_id) return saved;
+    }
+    if (!account_host.empty()) return account_host;
+    return s.remote_id_.empty() ? live_host_name : s.remote_id_;
+  }
+
   bool AppendSessionDisplays(nlohmann::json& out, RemoteSession& s) {
+    std::string live_host_name;
+    {
+      std::lock_guard version_lock(s.remote_version_mutex_);
+      live_host_name = s.remote_host_name_;
+    }
+    const std::string display_name = SessionDisplayName(s, live_host_name);
     std::scoped_lock lock(s.remote_version_mutex_, s.display_resolution_mutex_);
     s.display_resolution_.Expire(SDL_GetTicks());
     s.display_resolution_.ExpireVirtual(DisplayResolutionState::Clock::now());
     const auto decoded = s.received_video_stats_.Get();
-    out["display_name"] = s.remote_host_name_.empty() ? s.remote_id_ : s.remote_host_name_;
+    out["display_name"] = display_name;
     out["display_count"] = std::max<size_t>(1, s.display_info_list_.size());
     out["width"] = decoded.width;
     out["height"] = decoded.height;
@@ -3980,7 +4112,8 @@ class FarlinkCoreEngine : public GuiRuntime {
                                                 : CursorRenderMode::unknown;
           }
           if (next.render_mode == CursorRenderMode::hidden &&
-              next.hidden_reason == CursorHiddenReason::no_pointing_device) {
+              (next.hidden_reason == CursorHiddenReason::no_pointing_device ||
+               next.hidden_reason == CursorHiddenReason::system_hidden)) {
             next.shape = presentation.Resolve(now, session.remote_platform_atomic_.load());
             next.visible = next.shape != RemoteCursorShape::none;
             if (next.visible) next.render_mode = CursorRenderMode::separate;
@@ -4022,7 +4155,12 @@ class FarlinkCoreEngine : public GuiRuntime {
 
     nlohmann::json ToJson() const {
       nlohmann::json cursor;
-      cursor["shape"] = state.image_hash ? "custom" : CursorShapeName(state.shape);
+      // A custom bitmap is the only fallback for unknown shapes. Known
+      // standard shapes stay semantic so controllers can select native
+      // cursors while still receiving the bitmap as a fallback.
+      const bool custom_shape =
+          state.image_hash && state.shape == RemoteCursorShape::default_cursor;
+      cursor["shape"] = custom_shape ? "custom" : CursorShapeName(state.shape);
       cursor["visible"] = state.visible;
       cursor["render_mode"] = CursorRenderModeName(state.render_mode);
       cursor["embedded"] = state.render_mode == CursorRenderMode::embedded;
@@ -4282,6 +4420,9 @@ class FarlinkCoreEngine : public GuiRuntime {
   uint32_t host_cursor_sequence_ = 0;
   std::unordered_map<std::string, CursorDelivery> cursor_deliveries_;
   std::unordered_map<std::string, SessionCursor> session_cursors_;
+  // Optional display name supplied with a connect request, keyed by session
+  // remote_id_, preferred over raw host names in session snapshots.
+  std::unordered_map<std::string, std::string> session_display_names_;
   std::unordered_map<std::string, bool> cloud_watch_requests_;
   std::set<std::string> dismissed_sessions_;
   std::set<std::string> confirming_display_sources_;

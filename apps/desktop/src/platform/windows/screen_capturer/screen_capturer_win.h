@@ -90,7 +90,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // only while the session's exact GDI source and target are available.
   bool BindSessionVirtualDisplay(const std::string& display_device);
   // Returns true if removing the selected session output reset capture to 0.
-  bool UnbindSessionVirtualDisplay();
+  bool UnbindSessionVirtualDisplay(const std::string& display_key = {});
   bool HasCapturedCurrentOutput() const { return frame_generation_.Ready(); }
   // Query synchronously inside the frame callback, on the delivering thread.
   // This describes the actual frame, independently of service status polling.
@@ -132,10 +132,19 @@ class ScreenCapturerWin : public ScreenCapturer {
   };
   std::mutex alias_mutex_;
   DisplayAliases aliases_;
+  struct BoundSessionVirtual {
+    int slot = -1;
+    std::string name;
+    std::string key;
+  };
   int session_virtual_slot_index_ = -1;
-  std::string session_virtual_name_;
-  std::string session_virtual_key_;
-  void ClearSessionDisplayLocked();
+  int session_virtual_slot_capacity_ = 0;
+  std::vector<BoundSessionVirtual> session_virtual_displays_;
+  uint64_t session_virtual_generation_ = 0;
+  bool IsSessionVirtualSlotLocked(int slot) const {
+    return session_virtual_slot_index_ >= 0 && slot >= session_virtual_slot_index_;
+  }
+  void ClearSessionDisplayLocked(const std::string& display_key = {});
   std::atomic<bool> session_refresh_pending_{false};
   std::condition_variable session_refresh_complete_;
   std::atomic<bool> invalid_stream_id_logged_{false};

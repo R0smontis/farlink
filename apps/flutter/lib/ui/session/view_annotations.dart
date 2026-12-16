@@ -96,10 +96,13 @@ class ViewAnnotationSurface extends StatefulWidget {
     super.key,
     required this.model,
     required this.enabled,
+    this.onStrokeCompleted,
   });
 
   final ViewAnnotations model;
   final bool enabled;
+  final void Function(List<Offset> normalizedPoints, Color color, double width)?
+      onStrokeCompleted;
 
   @override
   State<ViewAnnotationSurface> createState() => _ViewAnnotationSurfaceState();
@@ -131,7 +134,16 @@ class _ViewAnnotationSurfaceState extends State<ViewAnnotationSurface> {
   }
 
   void _end(PointerEvent event) {
-    if (_pointer == event.pointer) _pointer = null;
+    if (_pointer != event.pointer) return;
+    _pointer = null;
+    final strokes = widget.model._strokes;
+    if (strokes.isNotEmpty && widget.onStrokeCompleted != null) {
+      final pts = List<Offset>.unmodifiable(strokes.last.points);
+      if (pts.isNotEmpty) {
+        final color = FarlinkTokens.of(context).brandBlue;
+        widget.onStrokeCompleted!(pts, color, 3.5);
+      }
+    }
   }
 
   @override

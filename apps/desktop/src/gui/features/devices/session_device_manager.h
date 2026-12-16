@@ -9,8 +9,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -274,19 +276,29 @@ private:
   std::chrono::steady_clock::time_point next_super_screen_timeout_poll_{};
 #ifdef _WIN32
   // The driver helper and the topology change block for seconds, so a single
-  // worker provisions and unplugs the session output. The mutex guards the
-  // phase, the key and the release request; the ticket and the thread belong
-  // to the application thread.
+  // worker serializes provisioning and unplugging of up to 4 session outputs.
   enum class SessionVirtualPhase { idle, creating, ready, failed, releasing, stalled };
-  void RunSessionVirtualCreate(ScreenCapturerWin* capturer);
-  void RunSessionVirtualRelease(ScreenCapturerWin* capturer);
+  struct SessionVirtualItem {
+    uint32_t id = 0;
+    SessionVirtualPhase phase = SessionVirtualPhase::idle;
+    bool release_requested = false;
+    std::string key;
+  };
+  struct SessionVirtualJob {
+    uint32_t id = 0;
+    bool create = false;
+    std::string key;
+  };
+  void EnsureSessionVirtualWorkerLocked();
+  void RunSessionVirtualWorker();
   void ShutdownSessionVirtualDisplay();
   SessionVirtualDisplayWin session_virtual_display_;
   std::thread session_virtual_thread_;
   std::mutex session_virtual_mutex_;
-  SessionVirtualPhase session_virtual_phase_ = SessionVirtualPhase::idle;
-  bool session_virtual_release_requested_ = false;
-  std::string session_virtual_key_;
+  std::condition_variable session_virtual_cv_;
+  bool session_virtual_worker_stop_ = false;
+  std::deque<SessionVirtualJob> session_virtual_jobs_;
+  std::unordered_map<uint32_t, SessionVirtualItem> session_virtual_items_;
   uint32_t session_virtual_id_ = 0;
   // Set by the worker when it withdrew the stream that was being captured.
   std::atomic<bool> session_virtual_capture_reset_{false};

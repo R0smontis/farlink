@@ -86,7 +86,21 @@ Widget _buildThemedShadApp(
     child: ShadApp(
       title: 'Farlink',
       debugShowCheckedModeBanner: false,
+      locale: const Locale.fromSubtags(
+        languageCode: 'zh',
+        scriptCode: 'Hans',
+        countryCode: 'CN',
+      ),
+      supportedLocales: const [
+        Locale.fromSubtags(
+          languageCode: 'zh',
+          scriptCode: 'Hans',
+          countryCode: 'CN',
+        ),
+        Locale('en', 'US'),
+      ],
       theme: buildFarlinkTheme(resolvedBrightness, accent: accentColor),
+
       builder: (_, child) => FarlinkThemeScope(
         tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
         accent: accentColor,

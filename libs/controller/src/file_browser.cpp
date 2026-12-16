@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
@@ -42,8 +43,8 @@ namespace {
 using Json = FileBrowser::Json;
 namespace fs = std::filesystem;
 constexpr size_t kPageEntries = 512;
-constexpr size_t kPageBytes = 45000;
-constexpr size_t kThumbnailBatch = 16;
+constexpr size_t kPageBytes = 180000;
+constexpr size_t kThumbnailBatch = 32;
 constexpr size_t kThumbnailBytes = 24 * 1024;  // 32 KiB after base64.
 // The system's picture of a file or folder: a preview where the platform has
 // one and its icon otherwise. An icon keeps its transparent background as
@@ -191,19 +192,42 @@ bool HasAlpha(HBITMAP handle) {
   return transparent && opaque;
 }
 Preview Thumbnail(const fs::path& path, int size) {
-  ComPtr<IShellItemImageFactory> images;
-  if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images)))) return {};
-  HBITMAP handle = nullptr;
-  if (FAILED(images->GetImage({size, size}, SIIGBF_RESIZETOFIT, &handle)) || !handle) return {};
-  const bool alpha = HasAlpha(handle);
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmap> bitmap;
-  if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                 IID_PPV_ARGS(&factory))))
-    factory->CreateBitmapFromHBITMAP(handle, nullptr,
-        alpha ? WICBitmapUsePremultipliedAlpha : WICBitmapIgnoreAlpha, &bitmap);
-  DeleteObject(handle);
-  if (!bitmap) return {};
+  bool alpha = false;
+  HBITMAP handle = nullptr;
+  ComPtr<IShellItemImageFactory> images;
+  if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images)))) {
+    if (FAILED(images->GetImage({size, size}, SIIGBF_RESIZETOFIT, &handle)) || !handle) {
+      if (handle) { DeleteObject(handle); handle = nullptr; }
+      if (FAILED(images->GetImage({size, size}, SIIGBF_ICONONLY, &handle)) || !handle) {
+        if (handle) { DeleteObject(handle); handle = nullptr; }
+      }
+    }
+  }
+  if (handle) {
+    alpha = HasAlpha(handle);
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory))))
+      factory->CreateBitmapFromHBITMAP(handle, nullptr,
+          alpha ? WICBitmapUsePremultipliedAlpha : WICBitmapIgnoreAlpha, &bitmap);
+    DeleteObject(handle);
+  }
+  if (!bitmap) {
+    if (!factory &&
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))))
+      return {};
+    SHFILEINFOW info{};
+    if (!SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_DIRECTORY, &info,
+                        static_cast<UINT>(sizeof(info)),
+                        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) ||
+        !info.hIcon)
+      return {};
+    if (SUCCEEDED(factory->CreateBitmapFromHICON(info.hIcon, &bitmap))) alpha = true;
+    DestroyIcon(info.hIcon);
+  }
+  if (!bitmap || !factory) return {};
   UINT width = 0, height = 0;
   BYTE encoded[kThumbnailBytes];
   ComPtr<IWICStream> stream;
@@ -674,8 +698,14 @@ FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const J
     if (!path.is_absolute()) return Failure("invalid_path");
     std::error_code ec;
     const auto status = fs::symlink_status(path, ec);
+    bool previewable = fs::is_regular_file(status) || fs::is_directory(status);
+    if (!previewable && fs::is_symlink(status)) {
+      ec.clear();
+      const auto target = fs::status(path, ec);
+      previewable = !ec && fs::is_directory(target);
+    }
     Preview preview;
-    if (fs::is_regular_file(status) || fs::is_directory(status)) preview = Thumbnail(path, size);
+    if (previewable) preview = Thumbnail(path, size);
     auto& data = preview.data;
     Json row{{"path", text}, {"data_b64", ""}, {"mime", preview.mime}};
     if (!local) {

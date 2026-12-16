@@ -150,8 +150,11 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     if (props && !props->closing_) {
       props->connection_auth_.Rejected(j);
       const auto auth = props->connection_auth_.Get();
-      if (auth.incorrect_password ||
-          (auth.password_required && props->remote_password_[0] == '\0'))
+      // Only an actual incorrect-password rejection clears the saved
+      // credential and asks the user to re-enter one. A missing password for
+      // a same-account/trusted-device attempt, or a transient join failure,
+      // must not masquerade as credential rejection.
+      if (auth.incorrect_password)
         props->credential_rejected_.store(true, std::memory_order_release);
     }
   } else if (type == "presence") {
@@ -488,6 +491,15 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 
     switch (status) {
       case MiniRtcConnectionStatus::MiniRtcConnectionConnected: {
+        // A successful connection clears every prior credential/trust
+        // rejection, including the pending password-prompt reset, so the
+        // snapshot cannot stay permanently marked credential_rejected.
+        props->credential_rejected_.store(false, std::memory_order_release);
+        props->password_prompt_reset_pending_.store(false, std::memory_order_release);
+        {
+          std::lock_guard lock(props->remote_version_mutex_);
+          props->trust_reject_reason_.clear();
+        }
         runtime->ResetRemoteServiceStatus(*props);
         {
           std::lock_guard lock(props->remote_cursor_state_mutex_);

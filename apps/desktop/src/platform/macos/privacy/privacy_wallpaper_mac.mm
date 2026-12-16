@@ -254,6 +254,26 @@ CGImageRef CopyScaled(CGImageRef image, int edge) {
 
 Image EncodeWallpaper(CGImageSourceRef source, CGImageRef captured) {
   int edge = kMaxWidth;
+  if (source) {
+    CFDictionaryRef properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr);
+    if (properties) {
+      int source_w = 0, source_h = 0;
+      const auto width = static_cast<CFNumberRef>(CFDictionaryGetValue(properties, kCGImagePropertyPixelWidth));
+      const auto height = static_cast<CFNumberRef>(CFDictionaryGetValue(properties, kCGImagePropertyPixelHeight));
+      if (width && height &&
+          CFGetTypeID(width) == CFNumberGetTypeID() &&
+          CFGetTypeID(height) == CFNumberGetTypeID() &&
+          CFNumberGetValue(width, kCFNumberIntType, &source_w) &&
+          CFNumberGetValue(height, kCFNumberIntType, &source_h) &&
+          source_w > 0 && source_h > 0) {
+        const double scale = std::min({1.0, double(kMaxWidth) / source_w,
+                                       double(kMaxHeight) / source_h});
+        edge = std::max(1, static_cast<int>(std::lround(
+            std::max(source_w, source_h) * scale)));
+      }
+      CFRelease(properties);
+    }
+  }
   while (edge > 0) {
     CGImageRef pixels;
     if (captured) {
@@ -275,7 +295,7 @@ Image EncodeWallpaper(CGImageSourceRef source, CGImageRef captured) {
     }
     NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:pixels];
     CGImageRelease(pixels);
-    for (double quality : {0.78, 0.62, 0.45}) {
+    for (double quality : {0.86, 0.84, 0.80, 0.74, 0.66, 0.58}) {
       NSData* jpeg = [rep representationUsingType:NSBitmapImageFileTypeJPEG
                                       properties:@{NSImageCompressionFactor : @(quality)}];
       if (jpeg.length && jpeg.length <= kMaxBytes)

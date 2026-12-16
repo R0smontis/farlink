@@ -79,7 +79,7 @@ bool ValidAbsoluteDirectory(const std::string& text, fs::path* path) {
   auto candidate = PathFromUtf8(text);
   if (!candidate.is_absolute()) return false;
   std::error_code error;
-  const auto status = fs::symlink_status(candidate, error);
+  const auto status = fs::status(candidate, error);
   if (error || !fs::is_directory(status)) return false;
   *path = std::move(candidate);
   return true;

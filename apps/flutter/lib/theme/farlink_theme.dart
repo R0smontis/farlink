@@ -4,7 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 String? farlinkDefaultFontFamily() {
-  if (Platform.isWindows) return 'Microsoft YaHei';
+  if (Platform.isWindows) return 'Microsoft YaHei UI';
   if (Platform.isMacOS || Platform.isIOS) return '.AppleSystemUIFont';
   return null;
 }
@@ -12,10 +12,9 @@ String? farlinkDefaultFontFamily() {
 List<String> farlinkFontFamilyFallback() {
   if (Platform.isWindows) {
     return const [
-      'Microsoft YaHei',
       'Microsoft YaHei UI',
+      'Microsoft YaHei',
       'Segoe UI',
-      'Microsoft JhengHei UI',
       'sans-serif',
     ];
   }

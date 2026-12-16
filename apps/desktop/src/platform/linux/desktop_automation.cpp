@@ -68,7 +68,7 @@ class LaunchedProcesses {
 };
 json Spawn(const std::string& executable, const std::string& argument = {}, const std::string& second = {}) {
   static LaunchedProcesses processes;
-  return {{"accepted", true}, {"pid", processes.Spawn(executable, argument, second)}};
+  return {{"ok", true}, {"accepted", true}, {"pid", processes.Spawn(executable, argument, second)}};
 }
 namespace fs = std::filesystem;
 std::vector<fs::path> ApplicationFolders() {
@@ -305,9 +305,10 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
   }
   return apps;
 }
-std::string DesktopApplicationIcon(const DesktopApplication& app, int edge) {
+std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   static const PixbufApi api;
   if (!api.load || !api.save || !api.unref || !api.free || app.icon.empty()) return {};
+  const int edge = std::max(16, std::min(size, kDesktopIconEdge));
   fs::path icon = app.icon;
   if (!icon.is_absolute()) {
     if (icon.has_parent_path()) return {};

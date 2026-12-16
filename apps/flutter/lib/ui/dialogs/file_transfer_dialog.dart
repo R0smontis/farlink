@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, PointerScrollEvent, kDoubleTapTimeout;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -328,6 +329,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.pathInput.dispose();
       pane.pathFocusNode.dispose();
       pane.quickAccessCtrl.dispose();
+      pane.quickJumpScrollCtrl.dispose();
     }
     super.dispose();
   }
@@ -387,10 +389,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
   }
 
-  // The browser serves at most 16 paths per request. Batches are chained one
-  // at a time per pane and follow what is on screen, so every file and folder
-  // gets the system's own picture and a huge folder costs only what is seen.
-  static const int _thumbnailBatch = 16;
+  // Batch up to 32 paths per thumbnail request (matching backend cap) and
+  // proactively preload the full directory so thumbnails appear immediately
+  // without waiting for the user to scroll down.
+  static const int _thumbnailBatch = 32;
   static const int _thumbnailCacheEntries = 2048;
 
   void _requestThumbnails(_DirectoryPane pane) {
@@ -403,11 +405,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         pane.thumbWanted.isEmpty) {
       return;
     }
-    // The rows built last are the ones on screen after a scroll.
+    // Prioritize recently built viewport rows at the tail of thumbWanted.
     final wanted = pane.thumbWanted.toList();
     final pending = wanted.sublist(math.max(0, wanted.length - _thumbnailBatch));
     pane.thumbWanted.removeAll(pending);
-    // Never ask twice within one listing, even when a reply omits a path.
     pane.thumbRequested.addAll(pending);
     final reqId = client.thumbnails(pending, local: pane.isLocal, size: 96);
     if (reqId != null && reqId > 0) {
@@ -416,15 +417,46 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
   }
 
-  // Called while a row or tile is built, which only happens near the viewport.
+  void _preloadDirectoryThumbnails(_DirectoryPane pane) {
+    if (pane.path == '@roots' || pane.entries.isEmpty) return;
+    // Queue in reverse order so the top entries sit at the tail (highest priority)
+    // while off-screen entries still preload automatically right after them.
+    var added = false;
+    for (var i = pane.entries.length - 1; i >= 0; i--) {
+      final entry = pane.entries[i];
+      if (!entry.directory && entry.link) continue;
+      if (pane.thumbRequested.contains(entry.path)) continue;
+      final prefix = pane.isLocal ? 'L:' : 'R:';
+      if (_thumbnailCache.containsKey('$prefix${entry.path}')) {
+
+        continue;
+      }
+      if (pane.thumbWanted.add(entry.path)) {
+        added = true;
+      }
+    }
+    if (added && !pane.thumbRequestScheduled) {
+      pane.thumbRequestScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        pane.thumbRequestScheduled = false;
+        if (mounted) _requestThumbnails(pane);
+      });
+    }
+  }
+
+  // Called while a row or tile is built so visible items jump to front of queue.
   void _wantThumbnail(_DirectoryPane pane, _FileEntry entry) {
-    if (entry.link ||
+    // Allow Windows special/junction folders (entry.directory && entry.link)
+    // so they receive their real Windows system folder icons.
+    if ((!entry.directory && entry.link) ||
         pane.path == '@roots' ||
-        pane.thumbRequested.contains(entry.path) ||
-        !pane.thumbWanted.add(entry.path) ||
-        pane.thumbRequestScheduled) {
+        pane.thumbRequested.contains(entry.path)) {
       return;
     }
+    // Re-insert at tail so currently visible rows are prioritized ahead of preload.
+    pane.thumbWanted.remove(entry.path);
+    pane.thumbWanted.add(entry.path);
+    if (pane.thumbRequestScheduled) return;
     pane.thumbRequestScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       pane.thumbRequestScheduled = false;
@@ -616,6 +648,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     pane.thumbRequested.clear();
     pane.thumbWanted.clear();
     pane.thumbRequestId = 0;
+    _preloadDirectoryThumbnails(pane);
     if (pane.pendingRecordHistory) {
       if (pane.historyIndex < pane.history.length - 1) {
         pane.history.removeRange(pane.historyIndex + 1, pane.history.length);
@@ -1572,63 +1605,89 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
           if (pane.nativeQuickAccess.isNotEmpty)
             SizedBox(
-              height: 30,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.fromLTRB(8, 0, 8, 5),
-                itemCount: pane.nativeQuickAccess.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 6),
-                itemBuilder: (ctx, i) {
-                  final qa = pane.nativeQuickAccess[i];
-                  final active = pane.path == qa.path;
-                  return GestureDetector(
-                    onTap: _ready
-                        ? () => _load(pane, local: local, path: qa.path)
-                        : null,
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: active
-                              ? tokens.brandBlue.withValues(alpha: 0.14)
-                              : tokens.softButtonBg,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: active
-                                ? tokens.brandBlue.withValues(alpha: 0.45)
-                                : tokens.border,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              qa.icon,
-                              size: 12,
-                              color: active
-                                  ? tokens.brandBlue
-                                  : tokens.textSecondary,
+              height: 32,
+              child: Listener(
+                onPointerSignal: (event) {
+                  if (event is PointerScrollEvent &&
+                      pane.quickJumpScrollCtrl.hasClients) {
+                    final delta = event.scrollDelta.dx != 0
+                        ? event.scrollDelta.dx
+                        : event.scrollDelta.dy;
+                    if (delta != 0) {
+                      final pos = pane.quickJumpScrollCtrl.position;
+                      final target = (pos.pixels + delta)
+                          .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+                      pane.quickJumpScrollCtrl.jumpTo(target);
+                    }
+                  }
+                },
+                child: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(context).copyWith(
+                    dragDevices: const {
+                      PointerDeviceKind.touch,
+                      PointerDeviceKind.mouse,
+                      PointerDeviceKind.trackpad,
+                    },
+                  ),
+                  child: ListView.separated(
+                    controller: pane.quickJumpScrollCtrl,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                    itemCount: pane.nativeQuickAccess.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 6),
+                    itemBuilder: (ctx, i) {
+                      final qa = pane.nativeQuickAccess[i];
+                      final active = pane.path == qa.path;
+                      return GestureDetector(
+                        onTap: _ready
+                            ? () => _load(pane, local: local, path: qa.path)
+                            : null,
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
                             ),
-                            const SizedBox(width: 4),
-                            Text(
-                              qa.label,
-                              style: TextStyle(
-                                fontSize: 11,
+                            decoration: BoxDecoration(
+                              color: active
+                                  ? tokens.brandBlue.withValues(alpha: 0.14)
+                                  : tokens.softButtonBg,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
                                 color: active
-                                    ? tokens.brandBlue
-                                    : tokens.textPrimary,
+                                    ? tokens.brandBlue.withValues(alpha: 0.45)
+                                    : tokens.border,
                               ),
                             ),
-                          ],
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  qa.icon,
+                                  size: 12,
+                                  color: active
+                                      ? tokens.brandBlue
+                                      : tokens.textSecondary,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  qa.label,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: active
+                                        ? tokens.brandBlue
+                                        : tokens.textPrimary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                  );
-                },
+                      );
+                    },
+                  ),
+                ),
               ),
             ),
           Container(height: 1, color: tokens.separator),
@@ -1708,93 +1767,109 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     required FarlinkTokens tokens,
   }) {
     final quickItems = pane.buildQuickAccessItems();
-    return ShadPopover(
-      controller: pane.quickAccessCtrl,
-      anchor: const ShadAnchorAuto(offset: Offset(0, 4)),
-      popover: (_) => Container(
-        width: 240,
-        constraints: const BoxConstraints(maxHeight: 320),
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        decoration: BoxDecoration(
-          color: tokens.workspaceBg,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: tokens.border),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x22000000),
-              blurRadius: 18,
-              offset: Offset(0, 8),
-            ),
-          ],
-        ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final item in quickItems)
-                _QuickAccessRow(
-                  item: item,
-                  active: pane.path == item.path,
-                  onTap: () {
-                    pane.quickAccessCtrl.hide();
-                    _load(pane, local: local, path: item.path);
-                  },
+    return LayoutBuilder(
+      builder: (_, box) {
+        final popoverWidth = math.max(260.0, box.maxWidth);
+        return ShadPopover(
+          controller: pane.quickAccessCtrl,
+          anchor: const ShadAnchorAuto(offset: Offset(0, 4)),
+          popover: (_) => Container(
+            width: popoverWidth,
+            constraints: const BoxConstraints(maxHeight: 340),
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(
+              color: tokens.workspaceBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: tokens.border),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x22000000),
+                  blurRadius: 18,
+                  offset: Offset(0, 8),
                 ),
-            ],
-          ),
-        ),
-      ),
-      child: Container(
-        height: 30,
-        decoration: BoxDecoration(
-          color: tokens.cardBg,
-          borderRadius: BorderRadius.circular(7),
-          border: Border.all(color: tokens.border),
-        ),
-        child: Row(
-          children: [
-            const SizedBox(width: 8),
-            Icon(
-              pane.path == '@roots' ? LucideIcons.monitor : LucideIcons.folder,
-              size: 14,
-              color: tokens.brandBlue,
+              ],
             ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Semantics(
-                label: '${local ? '本机' : '远端'}目录路径',
-                child: EditableText(
-                  controller: pane.pathInput,
-                  focusNode: pane.pathFocusNode,
-                  readOnly: !_ready,
-                  style: TextStyle(fontSize: 12, color: tokens.textPrimary),
-                  cursorColor: tokens.brandBlue,
-                  backgroundCursorColor: tokens.keycapBg,
-                  onSubmitted: (value) =>
-                      _load(pane, local: local, path: value.trim()),
-                ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final item in quickItems)
+                    _QuickAccessRow(
+                      item: item,
+                      active: pane.path == item.path,
+                      onTap: () {
+                        pane.quickAccessCtrl.hide();
+                        _load(pane, local: local, path: item.path);
+                      },
+                    ),
+                ],
               ),
             ),
-            GestureDetector(
-              onTap: _ready ? pane.quickAccessCtrl.toggle : null,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: Container(
-                  width: 26,
-                  height: 28,
-                  alignment: Alignment.center,
-                  child: Icon(
-                    LucideIcons.chevronsUpDown,
-                    size: 13,
-                    color: tokens.textMuted,
-                    semanticLabel: '${local ? '本机' : '远端'}快速访问',
+          ),
+          child: Container(
+            height: 30,
+            decoration: BoxDecoration(
+              color: tokens.cardBg,
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(color: tokens.border),
+            ),
+            child: Row(
+              children: [
+                const SizedBox(width: 8),
+                Icon(
+                  pane.path == '@roots'
+                      ? LucideIcons.monitor
+                      : LucideIcons.folder,
+                  size: 14,
+                  color: tokens.brandBlue,
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Semantics(
+                    label: '${local ? '本机' : '远端'}目录路径',
+                    child: ShadInput(
+                      controller: pane.pathInput,
+                      focusNode: pane.pathFocusNode,
+                      readOnly: !_ready,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 4,
+                      ),
+                      decoration: const ShadDecoration(
+                        border: ShadBorder.none,
+                        focusedBorder: ShadBorder.none,
+                        secondaryBorder: ShadBorder.none,
+                        secondaryFocusedBorder: ShadBorder.none,
+                        disableSecondaryBorder: true,
+                      ),
+                      style: TextStyle(fontSize: 12, color: tokens.textPrimary),
+                      onSubmitted: (value) =>
+                          _load(pane, local: local, path: value.trim()),
+                    ),
                   ),
                 ),
-              ),
+                GestureDetector(
+                  onTap: _ready ? pane.quickAccessCtrl.toggle : null,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: Container(
+                      width: 26,
+                      height: 28,
+                      alignment: Alignment.center,
+                      child: Icon(
+                        LucideIcons.chevronsUpDown,
+                        size: 13,
+                        color: tokens.textMuted,
+                        semanticLabel: '${local ? '本机' : '远端'}快速访问',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -2512,6 +2587,7 @@ class _DirectoryPane {
   final pathInput = TextEditingController();
   final pathFocusNode = FocusNode();
   final quickAccessCtrl = ShadPopoverController();
+  final quickJumpScrollCtrl = ScrollController();
   String path = '';
   String parent = '';
   String homePath = '';

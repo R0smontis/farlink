@@ -619,6 +619,11 @@ final class NativeSession implements AutoCloseable {
         boolean sent=connected&&nSecureAttention(handle);
         ui(()->listener.controlFeedback(sent?L10n.tr("已发送 Ctrl+Alt+Del"):L10n.tr("指令发送失败，请重试")));
     });}
+    boolean sendControlJson(String json) {
+        if (closed || !connected || json == null || json.isEmpty()) return false;
+        execute(() -> { if (connected) nSendControlJson(handle, json); });
+        return true;
+    }
     void sendFile(android.net.Uri uri){
         if(closed)return;
         if(sendingFile){listener.controlFeedback(L10n.tr("请等待当前文件发送完成"));return;}
@@ -671,6 +676,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
+    private static native boolean nSendControlJson(long handle, String payload);
     private static native void nFileDirectory(long handle,String directory);
     private static native boolean nSendFile(long handle,String path,byte[] name);
     private static native boolean nPumpFiles(long handle);

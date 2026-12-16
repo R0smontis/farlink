@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -27,6 +29,7 @@
 #include "filesystem_utf8.h"
 #include "platform.h"
 #include "platform/common/desktop_wallpaper_preview.h"
+#include "platform/host_annotation_overlay.h"
 #include "platform/windows/service/remote_service_command.h"
 #include "screen_lock.h"
 #include "rd_log.h"
@@ -38,7 +41,6 @@
 #include "web_clipboard_protocol.h"
 
 #if _WIN32
-#include <cmath>
 #include "desktop_transition_policy.h"
 #include "interactive_desktop.h"
 #include "service_host.h"
@@ -72,6 +74,91 @@ void LogSecureDesktopInputBlocked(uint32_t *last_tick, const char *side,
 
 #endif
 
+constexpr std::size_t kMaxRemoteAnnotationPoints = 4096;
+constexpr double kMaxRemoteAnnotationWidth = 64.0;
+
+bool IsRemoteAnnotationMessage(const nlohmann::json& object) {
+  if (!object.is_object()) return false;
+  const auto type_it = object.find("type");
+  if (type_it == object.end()) return false;
+  const int64_t expected =
+      static_cast<int64_t>(ControlType::remote_annotation);
+  if (type_it->is_number_unsigned()) {
+    return type_it->get<uint64_t>() == static_cast<uint64_t>(expected);
+  }
+  if (type_it->is_number_integer()) {
+    return type_it->get<int64_t>() == expected;
+  }
+  return false;
+}
+
+bool ReadRemoteAnnotationDisplayId(const nlohmann::json& object,
+                                   int& display_id) {
+  display_id = -1;
+  const auto it = object.find("display_id");
+  if (it == object.end()) return true;
+  if (it->is_number_unsigned()) {
+    const uint64_t value = it->get<uint64_t>();
+    if (value > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+      return false;
+    display_id = static_cast<int>(value);
+    return true;
+  }
+  if (it->is_number_integer()) {
+    const int64_t value = it->get<int64_t>();
+    if (value < 0 ||
+        value > static_cast<int64_t>(std::numeric_limits<int>::max()))
+      return false;
+    display_id = static_cast<int>(value);
+    return true;
+  }
+  return false;
+}
+
+bool ParseRemoteAnnotationStroke(const nlohmann::json& object,
+                                 HostAnnotationStroke& stroke) {
+  stroke = HostAnnotationStroke{};
+  const auto color_it = object.find("color");
+  if (color_it != object.end()) {
+    if (color_it->is_number_unsigned()) {
+      const uint64_t value = color_it->get<uint64_t>();
+      if (value > UINT32_MAX) return false;
+      stroke.color_argb = static_cast<uint32_t>(value);
+    } else if (color_it->is_number_integer()) {
+      const int64_t value = color_it->get<int64_t>();
+      if (value < 0 || value > static_cast<int64_t>(UINT32_MAX)) return false;
+      stroke.color_argb = static_cast<uint32_t>(value);
+    } else {
+      return false;
+    }
+  }
+  const auto width_it = object.find("width");
+  if (width_it != object.end()) {
+    if (!width_it->is_number()) return false;
+    const double width = width_it->get<double>();
+    if (!std::isfinite(width) || width <= 0.0) return false;
+    stroke.width =
+        static_cast<float>(std::min(width, kMaxRemoteAnnotationWidth));
+  }
+  const auto points_it = object.find("points");
+  if (points_it == object.end() || !points_it->is_array()) return false;
+  if (points_it->empty() || points_it->size() > kMaxRemoteAnnotationPoints)
+    return false;
+  stroke.points.reserve(points_it->size());
+  for (const auto& point : *points_it) {
+    if (!point.is_array() || point.size() != 2 || !point[0].is_number() ||
+        !point[1].is_number())
+      return false;
+    const double x = point[0].get<double>();
+    const double y = point[1].get<double>();
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    stroke.points.push_back(
+        HostAnnotationPoint{std::clamp(x, 0.0, 1.0),
+                            std::clamp(y, 0.0, 1.0)});
+  }
+  return true;
+}
+
 } // namespace
 
 bool GuiRuntime::ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
@@ -102,8 +189,9 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   // The authenticated host may already have sent its image while our LAN
   // manager is still posting Connected. Defer one bounded image, without
   // expanding the pre-admission allowance for controller commands.
-  if (!session->incoming && size > 8192 && size <= kMaxClipboardBytes &&
+  if (!session->incoming && size > 8192 && size <= wallpaper_preview::kMaxWireBytes &&
       std::string_view(data, size).find(wallpaper_preview::kType) != std::string_view::npos) {
+
     const auto envelope = nlohmann::json::parse(data, data + size, nullptr, false);
     const auto type_it = envelope.is_object() ? envelope.find("type") : envelope.end();
     if (type_it != envelope.end() && type_it->is_string() &&
@@ -432,6 +520,61 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (json_str.find("\"action\"") != std::string::npos) {
+    const auto annotation = nlohmann::json::parse(json_str, nullptr, false);
+    if (IsRemoteAnnotationMessage(annotation)) {
+      // Host-side only: an authorized controller may draw over the host's
+      // own desktop, never the other way around.
+      if (!viewer && source_id == runtime->control_data_label_ &&
+          !runtime->unattended_host_ &&
+          runtime->IsAuthorizedController(remote_id)) {
+        const auto action_it = annotation.find("action");
+        if (action_it != annotation.end() && action_it->is_string()) {
+          const std::string& action =
+              action_it->get_ref<const std::string&>();
+          if (action == "clear") {
+            HostAnnotationClear();
+          } else if (action == "undo") {
+            HostAnnotationUndo();
+          } else if (action == "stroke") {
+            int display_id = -1;
+            HostAnnotationStroke stroke;
+            if (ReadRemoteAnnotationDisplayId(annotation, display_id) &&
+                ParseRemoteAnnotationStroke(annotation, stroke)) {
+              auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
+              if (bounds.right <= bounds.left ||
+                  bounds.bottom <= bounds.top) {
+                bounds = runtime->devices_.DisplayBoundsAt(
+                    runtime->selected_display_.load());
+              }
+              if (bounds.right <= bounds.left ||
+                  bounds.bottom <= bounds.top) {
+                const auto displays = runtime->devices_.display_info_list();
+                for (std::size_t index = 0; index < displays.size(); ++index) {
+                  if (displays[index].is_primary) {
+                    bounds = runtime->devices_.DisplayBoundsAt(
+                        static_cast<int>(index));
+                    break;
+                  }
+                }
+              }
+              if (bounds.right <= bounds.left ||
+                  bounds.bottom <= bounds.top) {
+                bounds = runtime->devices_.DisplayBoundsAt(0);
+              }
+              const int width = bounds.right - bounds.left;
+              const int height = bounds.bottom - bounds.top;
+              if (width > 0 && height > 0) {
+                HostAnnotationAddStroke(bounds.left, bounds.top, width, height,
+                                        stroke);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+  }
   RemoteAction remote_action{};
   if (!remote_action.from_json(json_str)) {
     LOG_ERROR("Failed to parse RemoteAction JSON payload");
@@ -496,17 +639,22 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   }
   if (remote_action.type == ControlType::super_screen_disconnect) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (viewer || source_id != runtime->control_data_label_ || runtime->unattended_host_ ||
         (runtime->managed_host_frontend_ && !handler->IsDirect()) ||
         runtime->ControllerEvents(remote_id).get() != handler ||
         !runtime->IsAuthorizedController(remote_id)) return;
-    // Commit on this callback, before acknowledging and before a disconnect
-    // can invalidate the usual GUI-thread command queue.
     remote_action.type = ControlType::super_screen_disconnect_status;
     auto& command = remote_action.super_screen;
-    command.accepted = runtime->devices_.SetSuperScreenKeepOnDisconnect(
+    bool accepted = false;
+#ifdef _WIN32
+    accepted = runtime->devices_.SetSuperScreenKeepOnDisconnect(
         remote_id, command.keep_on_disconnect);
+#endif
+    if (runtime->SetSessionVirtualKeepOnDisconnect(remote_id, command.keep_on_disconnect)) {
+      accepted = true;
+    }
+    command.accepted = accepted;
     const auto reply = remote_action.to_json();
     runtime->SendControllerData(remote_id, reply.data(), reply.size(),
                                 runtime->control_data_label_.c_str());

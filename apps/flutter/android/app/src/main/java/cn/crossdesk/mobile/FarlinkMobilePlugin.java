@@ -101,8 +101,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     ensureSignaling();
                     break;
                 case "mobileLocalState":
-                    result.success(mobileLocalState());
+                case "mobileRefreshDevices": {
+                    Map<String, Object> state = mobileLocalState();
+                    if (channel != null) {
+                        emit("mobilePreviewState", previewState(mobileSettings()));
+                    }
+                    result.success(state);
                     break;
+                }
                 case "mobileSettings":
                     result.success(mobileSettings());
                     break;
@@ -622,6 +628,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         boolean joining;
         boolean relayConnecting;
         JSONArray displays = new JSONArray();
+        JSONArray displayResolutions = new JSONArray();
+        boolean supportsSuperScreen, supportsSessionVirtualDisplay, supportsPowerActions;
+        boolean superScreenEnabled, superScreenActive, superScreenPending;
+        String superScreenError = "";
+        int superScreenWidth, superScreenHeight, superScreenFps;
+        final List<String> ownedVirtualKeys = new ArrayList<>();
+        boolean virtualDisplayPending;
+        String virtualDisplayError = "";
+        long nextControlRequestId = 1;
         int selectedDisplay, buttons;
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
@@ -1038,6 +1053,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 if (ready) { persistDevices(); publishPreviews(); }
                 JSONArray list = info.optJSONArray("displays");
                 if (list != null) displays = list;
+                JSONArray resList = info.optJSONArray("display_resolutions");
+                if (resList != null) displayResolutions = resList;
+                supportsSuperScreen = info.optBoolean("supports_super_screen", false);
+                supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
+                supportsPowerActions = info.optBoolean("supports_power_actions", false);
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false),
                         info.optBoolean("supports_high_fps", false));
                 if (!videoSettings.pending) {
@@ -1051,12 +1071,61 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 Map<String, Object> hostEvent = mapOf("displayName", info.optString("host_name", ""),
                         "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length()),
                         "remote_version", info.optString("app_version", ""),
-                        "capture_method", info.optString("capture_method", ""));
+                        "capture_method", info.optString("capture_method", ""),
+                        "supports_power_actions", supportsPowerActions);
                 hostEvent.putAll(videoSettingsState());
+                hostEvent.putAll(displayCapabilitiesState());
                 event(hostEvent);
                 reconcileInitialVideoSettings();
             }
-            if (message.optInt("type", -1) == 12) {
+            int msgType = message.optInt("type", -1);
+            if (msgType == 16 || msgType == 31 || msgType == 37) {
+                JSONArray resList = message.optJSONArray("display_resolutions");
+                if (resList != null) {
+                    displayResolutions = resList;
+                    event(displayCapabilitiesState());
+                }
+            }
+            if (msgType == 39) {
+                JSONObject ss = message.optJSONObject("super_screen");
+                if (ss != null) {
+                    boolean accepted = ss.optBoolean("accepted", false);
+                    boolean enabled = ss.optBoolean("enabled", false);
+                    superScreenPending = false;
+                    if (accepted) {
+                        superScreenEnabled = enabled;
+                        superScreenActive = enabled;
+                        superScreenError = "";
+                        superScreenWidth = ss.optInt("applied_width", ss.optInt("width", superScreenWidth));
+                        superScreenHeight = ss.optInt("applied_height", ss.optInt("height", superScreenHeight));
+                        superScreenFps = ss.optInt("applied_fps", ss.optInt("fps", superScreenFps));
+                    } else {
+                        superScreenError = ss.optString("error", "super_screen_rejected");
+                    }
+                    event(displayCapabilitiesState());
+                }
+            }
+            if (msgType == 33) {
+                JSONObject vd = message.optJSONObject("virtual_display");
+                if (vd != null) {
+                    boolean accepted = vd.optBoolean("accepted", false);
+                    boolean create = vd.optBoolean("create", false);
+                    String key = vd.optString("display_key", "");
+                    virtualDisplayPending = false;
+                    if (accepted) {
+                        virtualDisplayError = "";
+                        if (create && !key.isEmpty() && !ownedVirtualKeys.contains(key)) {
+                            ownedVirtualKeys.add(key);
+                        } else if (!create && !key.isEmpty()) {
+                            ownedVirtualKeys.remove(key);
+                        }
+                    } else {
+                        virtualDisplayError = "virtual_rejected";
+                    }
+                    event(displayCapabilitiesState());
+                }
+            }
+            if (msgType == 12) {
                 JSONObject settings = message.optJSONObject("video_settings");
                 if (settings == null) return;
                 long responseId = settings.optLong("request_id", -1);
@@ -1187,18 +1256,32 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 case "mouse": {
                     if (!canInput) { result.success(false); return; }
                     int flag = integer(args, "flag", 0, 8);
-                    double x = decimal(args, "x"), y = decimal(args, "y"), wheel = decimal(args, "wheel");
-                    if (x < 0 || x > 1 || y < 0 || y > 1 || Math.abs(wheel) > Integer.MAX_VALUE)
+                    double x = decimal(args, "x"), y = decimal(args, "y");
+                    double wheel = optionalDecimal(args, "wheel", 0.0);
+                    double dx = optionalDecimal(args, "dx", 0.0);
+                    double dy = optionalDecimal(args, "dy", 0.0);
+                    if (x < 0 || x > 1 || y < 0 || y > 1 ||
+                            Math.abs(wheel) > Integer.MAX_VALUE ||
+                            Math.abs(dx) > Integer.MAX_VALUE ||
+                            Math.abs(dy) > Integer.MAX_VALUE)
                         throw new IllegalArgumentException("Invalid pointer coordinates");
                     int amount = 0;
                     if (flag == 7 || flag == 8) {
-                        double scaled = wheel / 9.0;
+                        double delta = flag == 7
+                                ? (wheel != 0.0 ? wheel : dy)
+                                : (dx != 0.0 ? dx : wheel);
+                        double scaled = delta / 3.0;
                         double prev = flag == 7 ? wheelRemainderY : wheelRemainderX;
                         if (prev * scaled < 0.0) prev = 0.0;
                         double total = prev + scaled;
                         amount = (int)total;
-                        if (flag == 7) wheelRemainderY = total - amount;
-                        else wheelRemainderX = total - amount;
+                        double remainder = total - amount;
+                        if (amount == 0 && delta != 0.0) {
+                            amount = delta > 0.0 ? 1 : -1;
+                            remainder = 0.0;
+                        }
+                        if (flag == 7) wheelRemainderY = remainder;
+                        else wheelRemainderX = remainder;
                         if (amount == 0) { result.success(true); return; }
                         session.pointer(pointerX, pointerY, flag, amount);
                         result.success(true);
@@ -1280,9 +1363,150 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     session.togglePrivacy();
                     return;
                 }
+                case "superScreen": {
+                    if (!canInput || !supportsSuperScreen) { result.success(false); return; }
+                    boolean enabled = bool(args, "enabled");
+                    int w = enabled ? integer(args, "width", 2, 16384) : 0;
+                    int h = enabled ? integer(args, "height", 2, 16384) : 0;
+                    int fps = enabled ? integer(args, "fps", 1, 240) : 0;
+                    long reqId = ++nextControlRequestId;
+                    try {
+                        JSONObject ss = new JSONObject();
+                        ss.put("request_id", reqId);
+                        ss.put("enabled", enabled);
+                        ss.put("width", w);
+                        ss.put("height", h);
+                        ss.put("fps", fps);
+                        if (enabled) ss.put("refresh_hz", fps);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", 38);
+                        msg.put("super_screen", ss);
+                        boolean ok = session.sendControlJson(msg.toString());
+                        if (ok) {
+                            superScreenPending = true;
+                            superScreenError = "";
+                            event(displayCapabilitiesState());
+                        }
+                        result.success(ok);
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "superScreenDisconnect": {
+                    if (!canInput) { result.success(false); return; }
+                    boolean keep = bool(args, "keep");
+                    long reqId = ++nextControlRequestId;
+                    try {
+                        JSONObject ss = new JSONObject();
+                        ss.put("request_id", reqId);
+                        ss.put("keep_on_disconnect", keep);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", 41);
+                        msg.put("super_screen", ss);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "virtualDisplay": {
+                    if (!canInput || !supportsSessionVirtualDisplay) { result.success(false); return; }
+                    boolean create = bool(args, "create");
+                    String displayKey = string(args, "displayKey");
+                    if (!create && displayKey.isEmpty() && !ownedVirtualKeys.isEmpty()) {
+                        displayKey = ownedVirtualKeys.get(ownedVirtualKeys.size() - 1);
+                    }
+                    long reqId = ++nextControlRequestId;
+                    try {
+                        JSONObject vd = new JSONObject();
+                        vd.put("request_id", reqId);
+                        vd.put("create", create);
+                        vd.put("display_key", create ? "" : displayKey);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", 32);
+                        msg.put("virtual_display", vd);
+                        boolean ok = session.sendControlJson(msg.toString());
+                        if (ok) {
+                            virtualDisplayPending = true;
+                            virtualDisplayError = "";
+                            event(displayCapabilitiesState());
+                        }
+                        result.success(ok);
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "power": {
+                    if (!canInput) { result.success(false); return; }
+                    String op = string(args, "op");
+                    int flag = "shutdown".equals(op) ? 2 : "reboot".equals(op) ? 3 : -1;
+                    if (flag < 0) { result.success(false); return; }
+                    try {
+                        JSONObject sc = new JSONObject();
+                        sc.put("flag", flag);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", 5);
+                        msg.put("service_command", sc);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
                 default:
                     result.success(false);
             }
+        }
+
+        Map<String, Object> displayCapabilitiesState() {
+            List<Map<String, Object>> sources = new ArrayList<>();
+            Map<Integer, JSONObject> resBySlot = new HashMap<>();
+            for (int i = 0; i < displayResolutions.length(); i++) {
+                JSONObject r = displayResolutions.optJSONObject(i);
+                if (r != null) resBySlot.put(r.optInt("display_id", i), r);
+            }
+            int count = Math.min(8, Math.max(displays.length(), displayResolutions.length()));
+            for (int i = 0; i < count; i++) {
+                JSONObject d = displays.optJSONObject(i);
+                String name = d != null ? d.optString("name", "") : displays.optString(i, "");
+                JSONObject r = resBySlot.get(i);
+                Map<String, Object> item = new HashMap<>();
+                item.put("display_id", i);
+                item.put("name", name);
+                if (r != null) {
+                    String key = r.optString("display_key", "");
+                    if (!key.isEmpty()) {
+                        item.put("display_key", key);
+                        item.put("mode_key", key);
+                    }
+                    if (r.has("is_virtual") && !r.isNull("is_virtual")) {
+                        item.put("is_virtual", r.optBoolean("is_virtual"));
+                    }
+                    int sp = r.optInt("scale_percent", 0);
+                    if (sp > 0) item.put("scale_percent", sp);
+                }
+                sources.add(item);
+            }
+            Map<String, Object> ss = new HashMap<>();
+            ss.put("supported", supportsSuperScreen);
+            ss.put("enabled", superScreenEnabled);
+            ss.put("active", superScreenActive);
+            ss.put("pending", superScreenPending);
+            ss.put("error", superScreenError);
+            ss.put("width", superScreenWidth);
+            ss.put("height", superScreenHeight);
+            ss.put("fps", superScreenFps);
+            Map<String, Object> out = new HashMap<>();
+            out.put("display_sources", sources);
+            out.put("can_create_virtual_display", supportsSessionVirtualDisplay);
+            out.put("owned_virtual_key", ownedVirtualKeys.isEmpty() ? null : ownedVirtualKeys.get(ownedVirtualKeys.size() - 1));
+            out.put("owned_virtual_keys", new ArrayList<>(ownedVirtualKeys));
+            out.put("virtual_display_pending", virtualDisplayPending);
+            out.put("virtual_display_error", virtualDisplayError);
+            out.put("super_screen", ss);
+            return out;
         }
 
         void completeQuality(boolean accepted) {
@@ -1419,6 +1643,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     }
     private static double decimal(Map<?, ?> args, String key) {
         if (args.get(key) instanceof Number value && Double.isFinite(value.doubleValue())) return value.doubleValue();
+        throw new IllegalArgumentException("Invalid " + key + " number");
+    }
+    private static double optionalDecimal(Map<?, ?> args, String key, double fallback) {
+        Object value = args.get(key);
+        if (value == null) return fallback;
+        if (value instanceof Number number && Double.isFinite(number.doubleValue())) return number.doubleValue();
         throw new IllegalArgumentException("Invalid " + key + " number");
     }
 }

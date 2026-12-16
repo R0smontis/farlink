@@ -73,6 +73,13 @@ enum ControlType {
   // disconnect preference as a display change.
   super_screen_disconnect = 41,
   super_screen_disconnect_status = 42,
+  // Controller -> host: ephemeral annotation strokes drawn over the host's
+  // screen. Top-level JSON payload:
+  //   action: "stroke" | "clear" | "undo"
+  //   display_id: target display slot
+  //   color: ARGB uint32, width: stroke width in logical px
+  //   points: [[nx, ny], ...] normalized to the target display bounds
+  remote_annotation = 43,
 };
 
 enum class HostMuteState : uint8_t { unknown, unmuted, muted };

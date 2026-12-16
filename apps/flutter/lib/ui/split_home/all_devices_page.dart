@@ -70,7 +70,8 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       endpoint: lan != null ? '${lan.$1}:${lan.$2}' : '',
     );
 
-    final all = ref.watch(homeDeviceListProvider);
+    final all = ref.watch(allDevicesListProvider);
+
     final computers = <(DeviceEntry, bool)>[
       (localEntry, true),
       for (final d in all)

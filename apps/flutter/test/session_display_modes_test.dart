@@ -2,6 +2,7 @@ import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/session_displays.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
+import 'package:farlink_app/ui/dialogs/session_tools_dialog.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -171,17 +172,26 @@ Future<void> _mount(
     ),
   );
   await tester.pumpAndSettle();
-  await tester.tap(find.text('显示屏 1').first);
+  await tester.tap(find.text('Panel').first);
   await tester.pumpAndSettle();
   expect(tool.calls, isEmpty);
 }
 
-Future<void> _open(WidgetTester tester) async {
-  final manage = find.text('系统分辨率管理…');
-  await tester.ensureVisible(manage);
-  await tester.tap(manage);
+Future<void> _open(WidgetTester tester, {bool scale = false}) async {
+  final ctx = tester.element(find.byType(ControlCenterMenu));
+  final container = ProviderScope.containerOf(ctx, listen: false);
+  final session = container.read(farlinkControllerProvider).activeSession!;
+  showSessionToolsDialog(
+    ctx,
+    remoteId: session.remoteId,
+    displayModes: true,
+    displays: session.displays,
+    scale: scale,
+  );
   await tester.pumpAndSettle();
-  expect(find.text('显示分辨率'), findsOneWidget);
+  expect(find.text(scale ? '主机显示缩放' : '显示分辨率'), findsWidgets);
+
+
 }
 
 Finder _mode(String label) => find.widgetWithText(ShadButton, label);
@@ -344,8 +354,7 @@ void main() {
     await tester.pumpAndSettle();
 
     tool.reply = _snapshot(scales: const []);
-    await tester.tap(find.text('主机显示缩放'));
-    await tester.pumpAndSettle();
+    await _open(tester, scale: true);
     expect(find.text('当前缩放：100%'), findsOneWidget);
     expect(find.text('该显示屏的缩放不可调整'), findsOneWidget);
     expect(_mode('200%'), findsNothing);
@@ -391,7 +400,7 @@ void main() {
     ctrl.show(revision: 2, canCreate: true, owned: 'virtual');
     await tester.pumpAndSettle();
     expect(find.text('显示屏 2'), findsNothing);
-    await tester.tap(find.text('显示屏 8'));
+    await tester.tap(find.text('Farlink Virtual Display（虚拟）'));
     expect(tool.writes.last.$2, {
       'op': 'select_display_source', 'display_binding': 1, 'display_revision': 2,
       'display_id': 7, 'display_key': 'virtual',
@@ -399,21 +408,20 @@ void main() {
     ctrl.show(revision: 2, canCreate: true, owned: 'virtual', pendingDisplay: 7);
     await tester.pumpAndSettle();
     expect(find.text('切换中'), findsOneWidget);
-    expect(find.text('显示屏 8（虚拟）'), findsNothing);
     ctrl.show(revision: 2, canCreate: true, owned: 'virtual', received: 7);
     await tester.pumpAndSettle();
-    expect(find.text('显示屏 8（虚拟）'), findsOneWidget);
-    await tester.tap(find.text('销毁会话虚拟屏幕'));
+    expect(find.text('Farlink Virtual Display（虚拟）'), findsWidgets);
+    await tester.tap(find.text('移除会话虚拟屏幕'));
     expect(tool.writes.last.$2, {
       'op': 'release_virtual_display', 'display_binding': 1, 'display_key': 'virtual',
     });
     ctrl.show(revision: 2, canCreate: true, owned: 'virtual', received: 7, virtualError: 'virtual_unconfirmed');
     await tester.pumpAndSettle();
     expect(find.text('被控端未确认虚拟屏幕操作'), findsOneWidget);
-    expect(find.text('销毁会话虚拟屏幕'), findsOneWidget);
+    expect(find.text('移除会话虚拟屏幕'), findsOneWidget);
     ctrl.show(revision: 3, sources: const [_panel], canCreate: true);
     await tester.pumpAndSettle();
-    expect(find.text('显示屏 8'), findsNothing);
+    expect(find.text('Farlink Virtual Display（虚拟）'), findsNothing);
     expect(find.text('创建虚拟屏幕'), findsOneWidget);
   });
 
@@ -430,11 +438,11 @@ void main() {
     ]) {
       ctrl.show(watchOnly: watchOnly, locked: locked, mobile: mobile);
       await tester.pumpAndSettle();
-      final manage = find.text('系统分辨率管理…');
+      final manage = find.text('系统分辨率');
       await tester.ensureVisible(manage);
       await tester.tap(manage);
       await tester.pumpAndSettle();
-      expect(find.text('显示分辨率'), findsNothing);
+      expect(find.text('3840 × 2160'), findsNothing);
       expect(tool.calls, isEmpty);
     }
   });

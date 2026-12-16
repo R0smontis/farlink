@@ -53,6 +53,26 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
     } else if (method == "desktop") {
       const auto arguments = request.at("arguments");
       if (!arguments.is_object()) { reply(false, "INVALID_ARGUMENT"); return; }
+      const auto operation_it = arguments.find("operation");
+      const std::string operation = operation_it != arguments.end() && operation_it->is_string()
+          ? operation_it->get<std::string>() : std::string{};
+      if (operation == "list_installed_apps" || operation == "launch" || operation == "open_url") {
+        {
+          std::lock_guard lock(automation_mutex_);
+          if (automation_closing_) { reply(false, "BUSY"); return; }
+        }
+        if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
+        // Listing icons and launching applications must never hold up the UI
+        // tick or serialize behind a slow application launch.
+        const auto submitted = desktop_automation_.Submit(remote_id, arguments,
+            [this, source, remote_id, reply](json result, std::string error) {
+              if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
+              if (!error.empty()) reply(false, std::move(error));
+              else reply(true, std::move(result));
+            });
+        if (!submitted) { reply(false, "BUSY"); return; }
+        return;
+      }
       std::lock_guard lock(automation_mutex_);
       if (automation_closing_ || automation_tasks_.size() >= 32) { reply(false, "BUSY"); return; }
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -116,6 +136,7 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
 }
 
 void GuiRuntime::ProcessAutomationRequests() {
+  desktop_automation_.PollCompleted();
   if (remote_input_.InputPaused()) return;
   std::function<void()> task;
   {

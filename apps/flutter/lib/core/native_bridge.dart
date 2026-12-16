@@ -650,6 +650,8 @@ class FarlinkNativeBridge {
     required String title,
     double width = 1120,
     double height = 700,
+    double? x,
+    double? y,
   }) async {
     if (!(Platform.isMacOS || Platform.isWindows)) return null;
     final engineId = PlatformDispatcher.instance.engineId;
@@ -660,11 +662,40 @@ class FarlinkNativeBridge {
         'title': title,
         'width': width,
         'height': height,
+        if (x != null) 'x': x,
+        if (y != null) 'y': y,
       });
     } on MissingPluginException {
       return null;
     }
   }
+
+  static Future<void> setSessionWindowTitle(String title) async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    try {
+      await _channel.invokeMethod<void>('setSessionWindowTitle', {
+        'title': title,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests / older hosts.
+    }
+  }
+
+  static Future<Map<String, dynamic>?> mobileLocalState() async {
+    if (!(Platform.isAndroid || Platform.isIOS)) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'mobileLocalState',
+      );
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
 
   static Future<void> closeSessionWindow() async {
     if (!(Platform.isMacOS || Platform.isWindows)) return;

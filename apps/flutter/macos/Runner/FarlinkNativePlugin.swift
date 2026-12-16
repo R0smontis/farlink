@@ -132,6 +132,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var savedPreSessionMinSize: NSSize?
   private var mainWindowObservers: [NSObjectProtocol] = []
   private var preFullscreenFrame: NSRect?
+  // True when the session window was opened at (or moved to) a user-saved
+  // frame; auto aspect fitting must not recenter or overwrite it.
+  private var userFrameRestored = false
   private var captureSystemKeys = false
   private var captureOptionTab = true
   private var captureFunctionKeys = false
@@ -292,6 +295,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     case "getSessionWindowFrame":
       result(sessionWindow.map { framePayload(savedNormalFrame ?? preFullscreenFrame ?? $0.frame) })
 
+    case "setSessionWindowTitle":
+      if let title = args["title"] as? String {
+        sessionWindow?.title = title
+      }
+      result(nil)
+
     case "setSessionWindowFrame":
       guard let win = sessionWindow, savedNormalFrame == nil, preFullscreenFrame == nil,
             !win.styleMask.contains(.fullScreen),
@@ -314,6 +323,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       frame.origin.x = max(visible.minX, min(x, visible.maxX - frame.width))
       frame.origin.y = max(visible.minY, min(y, visible.maxY - frame.height))
       win.setFrame(frame, display: true)
+      userFrameRestored = true
       result(true)
 
     case "windowDisplayPixels":
@@ -336,7 +346,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         let notchPx = Int((Double(notchPt) * scaleY).rounded())
         usableHeight = max(2, (mode.pixelHeight - notchPx) & ~1)
       }
-      var metrics = ["width": mode.pixelWidth, "height": usableHeight]
+      let safeTopInset = max(0, Int(top.rounded()))
+      var metrics = [
+        "width": mode.pixelWidth,
+        "height": usableHeight,
+        "safeTopInset": safeTopInset,
+        "notchHeight": safeTopInset,
+      ]
       if mode.refreshRate > 0 {
         metrics["refreshHz"] = Int(mode.refreshRate.rounded())
       }
@@ -377,7 +393,14 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       let title = args["title"] as? String ?? "Farlink"
       let width = (args["width"] as? NSNumber)?.doubleValue ?? 1120.0
       let height = (args["height"] as? NSNumber)?.doubleValue ?? 700.0
-      let viewId = openSessionWindow(title: title, width: width, height: height)
+      var origin: NSPoint?
+      if let x = (args["x"] as? NSNumber)?.doubleValue,
+         let y = (args["y"] as? NSNumber)?.doubleValue, x.isFinite, y.isFinite {
+        origin = NSPoint(x: x, y: y)
+      }
+      let viewId = openSessionWindow(
+        title: title, width: width, height: height, origin: origin
+      )
       result(viewId.map { NSNumber(value: $0) })
 
     case "openFileTransferWindow":
@@ -943,6 +966,32 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
         self?.closeSessionWindow()
       }
     )
+    // window_manager owns the main window's delegate, so observe its
+    // fullscreen notifications directly to report green-button/Esc toggles.
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSWindow.didEnterFullScreenNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self, self.sessionWindow == nil else { return }
+        self.channel.invokeMethod(
+          "onSessionFullscreenChanged", arguments: ["fullscreen": true]
+        )
+      }
+    )
+    mainWindowObservers.append(
+      center.addObserver(
+        forName: NSWindow.didExitFullScreenNotification,
+        object: win,
+        queue: .main
+      ) { [weak self] _ in
+        guard let self, self.sessionWindow == nil else { return }
+        self.channel.invokeMethod(
+          "onSessionFullscreenChanged", arguments: ["fullscreen": false]
+        )
+      }
+    )
   }
 
   private func makeAuxiliaryWindow(
@@ -995,20 +1044,23 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     return (win, vc)
   }
 
-  private func openSessionWindow(title: String, width: Double, height: Double) -> Int64? {
+  private func openSessionWindow(
+    title: String, width: Double, height: Double, origin: NSPoint?
+  ) -> Int64? {
     if let win = sessionWindow, let vc = sessionViewController {
       win.title = title
       focusWindow(win)
       return vc.viewIdentifier
     }
     guard let (win, vc) = makeAuxiliaryWindow(
-      title: title, width: width, height: height, origin: nil, forSession: true
+      title: title, width: width, height: height, origin: origin, forSession: true
     ) else { return nil }
     setSystemKeyCapture(false)
     clearRemoteCursor()
     unlockPointer()
     savedNormalFrame = nil
     savedMinSize = nil
+    userFrameRestored = origin != nil
     sessionViewController = vc
     sessionWindow = win
     focusWindow(win)
@@ -1055,6 +1107,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     preFullscreenFrame = nil
     savedNormalFrame = nil
     savedMinSize = nil
+    userFrameRestored = false
     if let mainWin = window, mainWin.isKeyWindow,
        let controller = mainViewController, controller.attached() {
       notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
@@ -1200,6 +1253,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   ) {
     guard videoWidth > 0, videoHeight > 0, let win = activeSessionTargetWindow else { return }
     if win.styleMask.contains(.fullScreen) || win.isZoomed || savedNormalFrame != nil {
+      return
+    }
+    if win === sessionWindow && userFrameRestored {
       return
     }
     if saveRestoreFrame && sessionWindow == nil && savedPreSessionFrame == nil {

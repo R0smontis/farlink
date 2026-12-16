@@ -107,17 +107,36 @@ void GuiRuntime::BeginSessionVirtualRelease(SessionVirtualLease& lease) {
 }
 #endif
 
+bool GuiRuntime::SetSessionVirtualKeepOnDisconnect(const std::string& remote_id,
+                                                   bool keep) {
+#if defined(__APPLE__) || defined(_WIN32)
+  if (remote_id.empty()) return false;
+  std::lock_guard lock(session_virtual_keep_mutex_);
+  session_virtual_keep_intent_[remote_id] = keep;
+  return true;
+#else
+  (void)remote_id;
+  (void)keep;
+  return false;
+#endif
+}
+
 #ifdef _WIN32
 bool GuiRuntime::RetireSessionVirtualForSuperScreen() {
-  auto& lease = *session_virtual_lease_;
-  if (!lease.releasing) {
-    if (lease.pending) {
-      SendSessionVirtualResult(*lease.pending, false);
-      lease.pending.reset();
+  bool any_waiting = false;
+  for (auto& lease : session_virtual_leases_) {
+    if (!lease.releasing) {
+      if (lease.pending) {
+        SendSessionVirtualResult(*lease.pending, false);
+        lease.pending.reset();
+      }
+      BeginSessionVirtualRelease(lease);
     }
-    BeginSessionVirtualRelease(lease);
+    if (DisplayResolutionState::Clock::now() < lease.deadline) {
+      any_waiting = true;
+    }
   }
-  return DisplayResolutionState::Clock::now() < lease.deadline;
+  return any_waiting;
 }
 #endif
 
@@ -127,6 +146,20 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   using Clock = DisplayResolutionState::Clock;
   const auto same_owner = [](const auto& a, const auto& b) {
     return a.remote_id == b.remote_id && a.generation == b.generation;
+  };
+  const auto take_keep_intent = [this](const std::string& remote_id) {
+    std::lock_guard lock(session_virtual_keep_mutex_);
+    auto it = session_virtual_keep_intent_.find(remote_id);
+    if (it == session_virtual_keep_intent_.end()) return false;
+    const bool keep = it->second;
+    session_virtual_keep_intent_.erase(it);
+    return keep;
+  };
+  const auto peek_keep_intent = [this](const std::string& remote_id) -> std::optional<bool> {
+    std::lock_guard lock(session_virtual_keep_mutex_);
+    auto it = session_virtual_keep_intent_.find(remote_id);
+    if (it == session_virtual_keep_intent_.end()) return std::nullopt;
+    return it->second;
   };
   // Privacy covers and Super Screen own the desktop topology exclusively.
   const auto blocked = [&] {
@@ -139,16 +172,31 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
 #ifdef _WIN32
   retire = retire || devices_.SuperScreenOwnsTopology();
 #endif
-  if (session_virtual_lease_ && !session_virtual_lease_->releasing &&
-      (retire || !SessionVirtualControllerActive(session_virtual_lease_->owner))) {
-    auto& lease = *session_virtual_lease_;
-    // Only a live owner that lost the topology to Super Screen hears back.
-    if (lease.pending && !shutdown) SendSessionVirtualResult(*lease.pending, false);
-    lease.pending.reset();
-    BeginSessionVirtualRelease(lease);
+  for (auto& lease : session_virtual_leases_) {
+    if (lease.releasing) continue;
+    if (!lease.detached) {
+      if (const auto intent = peek_keep_intent(lease.owner.remote_id)) {
+        lease.keep_on_disconnect = *intent;
+      }
+    }
+    const bool active_owner = !lease.detached && SessionVirtualControllerActive(lease.owner);
+    if (retire) {
+      if (lease.pending && !shutdown) SendSessionVirtualResult(*lease.pending, false);
+      lease.pending.reset();
+      BeginSessionVirtualRelease(lease);
+    } else if (!lease.detached && !active_owner) {
+      const bool keep = lease.keep_on_disconnect || take_keep_intent(lease.owner.remote_id);
+      if (keep && !lease.key.empty()) {
+        lease.detached = true;
+        lease.pending.reset();
+      } else {
+        if (lease.pending) SendSessionVirtualResult(*lease.pending, false);
+        lease.pending.reset();
+        BeginSessionVirtualRelease(lease);
+      }
+    }
   }
 #endif
-  // Don't allocate a deque on every video tick.
   std::vector<PendingSessionVirtualDisplay> commands;
   {
     std::lock_guard lock(display_resolution_commands_mutex_);
@@ -158,31 +206,39 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   for (auto& request : commands) {
     if (!SessionVirtualControllerActive(request)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
-    auto& lease = session_virtual_lease_;
     if (request.command.create && !blocked()) {
-      if (!lease) {
+#ifdef _WIN32
+      constexpr size_t kMaxLeases = 4;
+#else
+      constexpr size_t kMaxLeases = 1;
+#endif
+      // Allow creating additional virtual displays up to kMaxLeases.
+      if (session_virtual_leases_.size() < kMaxLeases) {
         const auto id = devices_.CreateSessionVirtualDisplay();
         if (id) {
           const auto now = Clock::now();
-          lease = SessionVirtualLease{id, request, {}, std::move(request),
-                                      now + kSessionVirtualCreateTimeout, now};
+          session_virtual_leases_.push_back(SessionVirtualLease{
+              id, request, {}, std::move(request),
+              now + kSessionVirtualCreateTimeout, now, false, false, false});
           last_session_virtual_release_.reset();
-          continue;
-        }
-      } else if (!lease->releasing && same_owner(lease->owner, request) && !lease->key.empty()) {
-        std::string key;
-        if (devices_.BindSessionVirtualDisplay(lease->native_id, key) && key == lease->key) {
-          AnnounceHostCapabilities(request.remote_id);
-          SendSessionVirtualResult(request, true, key);
           continue;
         }
       }
     } else if (!request.command.create) {
-      if (lease && same_owner(lease->owner, request) && !lease->key.empty() &&
-          request.command.display_key == lease->key && !lease->pending) {
-        lease->pending = std::move(request);
-        if (!lease->releasing) BeginSessionVirtualRelease(*lease);
-        else lease->deadline = Clock::now() + kSessionVirtualReleaseTimeout;
+      auto it = std::find_if(session_virtual_leases_.begin(), session_virtual_leases_.end(),
+                             [&](const SessionVirtualLease& l) {
+                               return !l.key.empty() &&
+                                      l.key == request.command.display_key &&
+                                      !l.pending &&
+                                      (l.detached || same_owner(l.owner, request));
+                             });
+      if (it != session_virtual_leases_.end()) {
+        it->owner = request;
+        it->detached = false;
+        it->keep_on_disconnect = false;
+        it->pending = std::move(request);
+        if (!it->releasing) BeginSessionVirtualRelease(*it);
+        else it->deadline = Clock::now() + kSessionVirtualReleaseTimeout;
         continue;
       }
       if (last_session_virtual_release_ && same_owner(*last_session_virtual_release_, request) &&
@@ -196,60 +252,74 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
     SendSessionVirtualResult(request, false);
   }
 #if defined(__APPLE__) || defined(_WIN32)
-  if (!session_virtual_lease_) return;
-  auto& lease = *session_virtual_lease_;
-  if (!lease.releasing && !lease.pending) return;
   const auto now = Clock::now();
-  if (!shutdown && now < lease.next_probe) return;
-  lease.next_probe = now + 200ms;
-  if (lease.releasing) {
-    if (devices_.SessionVirtualDisplayGone(lease.native_id)) {
-      if (!lease.key.empty()) {
-        display_resolution_restoration_.ForgetRemovedDisplay(lease.key);
-        last_session_virtual_release_ = lease.owner;
-        last_session_virtual_release_->command.display_key = std::move(lease.key);
-      }
-      if (lease.pending) {
-        AnnounceHostCapabilities(lease.pending->remote_id);
-        SendSessionVirtualResult(*lease.pending, true);
-      }
-      session_virtual_lease_.reset();
-    } else if (now >= lease.deadline) {
-      if (lease.pending) {
-        SendSessionVirtualResult(*lease.pending, false);
-        lease.pending.reset();
-      }
-      // Keep ownership and wait for native removal before another creation.
-      lease.next_probe = now + 2s;
-#ifdef _WIN32
-      // The worker gave up on a removal that Windows had not completed.
-      devices_.ReleaseSessionVirtualDisplay(lease.native_id);
-#endif
+  for (auto it = session_virtual_leases_.begin(); it != session_virtual_leases_.end();) {
+    auto& lease = *it;
+    if (!lease.releasing && !lease.pending) {
+      ++it;
+      continue;
     }
-    return;
-  }
-  bool failed = now >= lease.deadline || blocked();
+    if (!shutdown && now < lease.next_probe) {
+      ++it;
+      continue;
+    }
+    lease.next_probe = now + 200ms;
+    if (lease.releasing) {
+      if (devices_.SessionVirtualDisplayGone(lease.native_id)) {
+        if (!lease.key.empty()) {
+          display_resolution_restoration_.ForgetRemovedDisplay(lease.key);
+          last_session_virtual_release_ = lease.owner;
+          last_session_virtual_release_->command.display_key = std::move(lease.key);
+        }
+        if (lease.pending) {
+          AnnounceHostCapabilities(lease.pending->remote_id);
+          SendSessionVirtualResult(*lease.pending, true);
+        }
+        it = session_virtual_leases_.erase(it);
+        continue;
+      }
+      if (now >= lease.deadline) {
+        if (lease.pending) {
+          SendSessionVirtualResult(*lease.pending, false);
+          lease.pending.reset();
+        }
+        lease.next_probe = now + 2s;
 #ifdef _WIN32
-  failed = failed || devices_.SessionVirtualDisplayFailed(lease.native_id);
+        devices_.ReleaseSessionVirtualDisplay(lease.native_id);
 #endif
-  if (failed) {
-    SendSessionVirtualResult(*lease.pending, false);
+      }
+      ++it;
+      continue;
+    }
+    bool failed = now >= lease.deadline || blocked();
+#ifdef _WIN32
+    failed = failed || devices_.SessionVirtualDisplayFailed(lease.native_id);
+#endif
+    if (failed) {
+      SendSessionVirtualResult(*lease.pending, false);
+      lease.pending.reset();
+      BeginSessionVirtualRelease(lease);
+      ++it;
+      continue;
+    }
+    std::string key;
+    if (!devices_.BindSessionVirtualDisplay(lease.native_id, key)) {
+      ++it;
+      continue;
+    }
+    if (!SessionVirtualControllerActive(lease.owner)) {
+      lease.pending.reset();
+      BeginSessionVirtualRelease(lease);
+      ++it;
+      continue;
+    }
+    lease.key = std::move(key);
+    AnnounceHostCapabilities(lease.pending->remote_id);
+    SendSessionVirtualResult(*lease.pending, true, lease.key);
     lease.pending.reset();
-    BeginSessionVirtualRelease(lease);
-    return;
+    next_display_resolution_poll_ = 0;
+    ++it;
   }
-  std::string key;
-  if (!devices_.BindSessionVirtualDisplay(lease.native_id, key)) return;
-  if (!SessionVirtualControllerActive(lease.owner)) {
-    lease.pending.reset();
-    BeginSessionVirtualRelease(lease);
-    return;
-  }
-  lease.key = std::move(key);
-  AnnounceHostCapabilities(lease.pending->remote_id);
-  SendSessionVirtualResult(*lease.pending, true, lease.key);
-  lease.pending.reset();
-  next_display_resolution_poll_ = 0;
 #endif
 }
 

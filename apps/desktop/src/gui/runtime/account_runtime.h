@@ -26,6 +26,9 @@ class AccountRuntime {
   bool HasOnlineRouter() const;
   bool RenameDevice(const std::string& device_id, const std::string& alias,
                     std::string* error = nullptr);
+  bool UpdateDeviceQuickLaunch(const std::string& device_id,
+                               const std::string& quick_launch_json,
+                               std::string* error = nullptr);
   bool WakeDeviceViaRouter(const std::string& mac, const std::string& device_id,
                            std::string* out_router_name = nullptr,
                            std::string* error = nullptr);

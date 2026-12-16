@@ -10,6 +10,7 @@
 #include <Windows.h>
 
 #include <string>
+#include <vector>
 
 namespace crossdesk {
 
@@ -34,6 +35,72 @@ inline std::string GetDisplayLabel(const std::wstring& wide_name) {
     name.erase(0, sizeof(kDevicePrefix) - 1);
   }
   return name;
+}
+
+inline std::string TrimDisplayName(std::string s) {
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    s.pop_back();
+  size_t start = 0;
+  while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+  if (start > 0) s.erase(0, start);
+  return s;
+}
+
+// Resolves the EDID/CCD friendly physical monitor name (e.g. "ROG PG32UCDM")
+// for a GDI source label ("DISPLAY1" or "\\.\DISPLAY1"), falling back to the
+// original label when no friendly name is reported (such as virtual outputs).
+inline std::string GetFriendlyMonitorName(const std::string& display_label) {
+  std::string normalized = display_label;
+  constexpr char kDevicePrefix[] = "\\\\.\\";
+  if (normalized.rfind(kDevicePrefix, 0) == 0) {
+    normalized.erase(0, sizeof(kDevicePrefix) - 1);
+  }
+  if (normalized.empty()) return display_label;
+
+  UINT32 path_count = 0;
+  UINT32 mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS &&
+      path_count > 0) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                           &mode_count, modes.data(), nullptr) == ERROR_SUCCESS) {
+      paths.resize(path_count);
+      for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        if (GetDisplayLabel(source.viewGdiDeviceName) != normalized) continue;
+
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+        target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = sizeof(target);
+        target.header.adapterId = path.targetInfo.adapterId;
+        target.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS &&
+            target.monitorFriendlyDeviceName[0] != L'\0') {
+          auto friendly = TrimDisplayName(WideToUtf8(target.monitorFriendlyDeviceName));
+          if (!friendly.empty()) return friendly;
+        }
+      }
+    }
+  }
+
+  std::wstring gdi_device = L"\\\\.\\" + std::wstring(normalized.begin(), normalized.end());
+  DISPLAY_DEVICEW mon{};
+  mon.cb = sizeof(mon);
+  if (EnumDisplayDevicesW(gdi_device.c_str(), 0, &mon, 0) && mon.DeviceString[0] != L'\0') {
+    auto fallback = TrimDisplayName(WideToUtf8(mon.DeviceString));
+    if (!fallback.empty() && fallback != "Generic PnP Monitor" &&
+        fallback != "Generic Non-PnP Monitor" &&
+        fallback != "\xE9\x80\x9A\xE7\x94\xA8\xE5\x8D\xB3\xE6\x8F\x92\xE5\x8D\xB3\xE7\x94\xA8\xE7\x9B\x91\xE8\xA7\x86\xE5\x99\xA8") {
+      return fallback;
+    }
+  }
+  return display_label;
 }
 
 }  // namespace crossdesk

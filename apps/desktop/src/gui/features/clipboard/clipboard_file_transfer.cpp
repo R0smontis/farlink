@@ -26,6 +26,25 @@ std::string Utf8(const std::filesystem::path& path) {
   return {value.begin(), value.end()};
 }
 
+bool ValidOfferName(const std::string& name) {
+  return file_transfer::ValidFileNameComponent(name) && name != "." && name != ".." &&
+         name.find_first_of("/\\") == std::string::npos &&
+         name.find('\0') == std::string::npos;
+}
+
+std::string NormalizeChunkName(std::string name) {
+  const auto slash = name.find_last_of("/\\");
+  if (slash != std::string::npos) name.erase(0, slash + 1);
+  for (auto& ch : name)
+    if (static_cast<unsigned char>(ch) < 32 ||
+        std::string(":*?\"<>|").find(ch) != std::string::npos)
+      ch = '_';
+  while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+  if (name.empty() || name == ".partial" || !file_transfer::ValidFileNameComponent(name))
+    return "received_file";
+  return name;
+}
+
 std::filesystem::path MakeCache() {
   std::error_code ec;
   const auto temp = std::filesystem::temp_directory_path(ec);
@@ -162,7 +181,7 @@ void ClipboardFileTransfer::StartCopy(const std::vector<std::string>& paths) {
     if (!path.is_absolute() || !std::filesystem::is_regular_file(path, ec)) return;
     const auto size = std::filesystem::file_size(path, ec);
     const auto name = Utf8(path.filename());
-    if (ec || size > INT64_MAX || name.empty() || name.size() > 240) return;
+    if (ec || size > INT64_MAX || !file_transfer::ValidFileNameComponent(name)) return;
     const auto id = file_transfer::Session::NextFileId();
     list.push_back({{"id", id}, {"name", name}, {"size", size}});
     items.push_back({id, value, name, size});
@@ -289,8 +308,7 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
         reject(); return;
       }
       const auto name = entry["name"].get<std::string>();
-      if (name.empty() || name.size() > 240 || name == "." || name == ".." ||
-          name.find_first_of("/\\") != std::string::npos || name.find('\0') != std::string::npos) {
+      if (!ValidOfferName(name)) {
         reject(); return;
       }
       entries.push_back({static_cast<uint32_t>(id), name, bytes});
@@ -314,7 +332,11 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
     const auto entry = std::find_if(entries.begin(), entries.end(),
         [&](const auto& value) { return value.id == chunk.header.file_id; });
     if (chunk.header.flags & 0x01) {
-      if (entry == entries.end() || chunk.file_name != entry->name) {
+      // Compare the normalized shell-safe spelling as well as the raw wire
+      // name so SafeName's platform sanitization never aborts a valid receive.
+      if (entry == entries.end() ||
+          (chunk.file_name != entry->name &&
+           NormalizeChunkName(chunk.file_name) != NormalizeChunkName(entry->name))) {
         FinishReceive(file_transfer::ReceiveStatus::Failed);
         SendPacket(kReject, token); ResetIncoming(); return;
       }
