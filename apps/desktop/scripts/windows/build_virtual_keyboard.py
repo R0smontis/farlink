@@ -147,8 +147,13 @@ def main() -> int:
     if not signs:
         print("The package is unsigned: catalogs are written and signed on Windows only.")
         return 0
+    # PowerShell 7 puts its own module directories on PSModulePath, which stops
+    # Windows PowerShell 5.1 from mounting the Cert: drive.
+    sign_environment = {
+        key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"
+    }
     run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SIGN,
-         "-Package", out], dict(os.environ))
+         "-Package", out], sign_environment)
     return 0
 
 

@@ -4,6 +4,8 @@
 param([Parameter(Mandatory = $true)][string]$Package)
 
 $ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
+Import-Module PKI -ErrorAction Stop
 $directory = (Resolve-Path -LiteralPath $Package).Path
 $catalog = Join-Path $directory 'FarlinkKeyboard.cat'
 $public = Join-Path $directory 'FarlinkKeyboard.cer'
