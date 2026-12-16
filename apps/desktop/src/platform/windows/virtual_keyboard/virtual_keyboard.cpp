@@ -183,10 +183,12 @@ DWORD RemoveKeyboards() {
   DWORD error = ERROR_SUCCESS;
   SP_DEVINFO_DATA device{};
   device.cbSize = sizeof(device);
-  for (DWORD index = 0; SetupDiEnumDeviceInfo(devices.set, index, &device); ++index)
-    if (IsKeyboard(devices.set, &device) &&
-        !SetupDiCallClassInstaller(DIF_REMOVE, devices.set, &device))
+  for (DWORD index = 0; SetupDiEnumDeviceInfo(devices.set, index, &device); ++index) {
+    if (!IsKeyboard(devices.set, &device)) continue;
+    BOOL reboot = FALSE;
+    if (!DiUninstallDevice(nullptr, devices.set, &device, 0, &reboot))
       error = GetLastError();
+  }
   return error;
 }
 

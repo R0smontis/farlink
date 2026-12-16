@@ -56,20 +56,14 @@ function setup_targets()
             local driver = path.join(destination, "mttvdd")
             archive.extract(package, driver)
             os.cp(license, path.join(driver, "LICENSE"))
+            -- Farlink Virtual Keyboard: Windows takes the keys of this
+            -- user-mode driver for those of a real keyboard. The service
+            -- installs the package from the directory beside it.
+            os.vrunv("python", {
+                path.join(os.projectdir(), "apps/desktop/scripts/windows/build_virtual_keyboard.py"),
+                "--out", path.join(target:targetdir(), "virtual_keyboard"),
+                "--cache", path.join(target:autogendir(), "virtual_keyboard")})
         end
-    end
-
-    -- Farlink Virtual Keyboard: Windows takes the keys of this user-mode
-    -- driver for those of a real keyboard. The service installs the package
-    -- from the directory beside it.
-    local function build_virtual_keyboard(target)
-        if not target:is_plat("windows") or target:arch() ~= "x64" then
-            return
-        end
-        os.vrunv("python", {
-            path.join(os.projectdir(), "apps/desktop/scripts/windows/build_virtual_keyboard.py"),
-            "--out", path.join(target:targetdir(), "virtual_keyboard"),
-            "--cache", path.join(target:autogendir(), "virtual_keyboard")})
     end
 
     target("rd_log")
@@ -1828,10 +1822,7 @@ function setup_targets()
             add_syslinks("resolv")
             add_shflags("-Wl,-Bsymbolic", {force = true})
         end
-        after_build(function (target)
-            copy_usbmmidd_package(target)
-            build_virtual_keyboard(target)
-        end)
+        after_build(copy_usbmmidd_package)
     target_end()
 
 end
