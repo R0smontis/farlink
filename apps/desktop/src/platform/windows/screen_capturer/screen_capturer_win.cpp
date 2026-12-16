@@ -755,9 +755,10 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
       const auto count = aliases_.canonical.size();
       const int available = count && count < static_cast<size_t>(kMaxResolutionDisplays)
           ? static_cast<int>(static_cast<size_t>(kMaxResolutionDisplays) - count) : 0;
+      constexpr int kMaxSessionVirtualDisplays = 4;
       session_virtual_slot_index_ = available > 0 ? static_cast<int>(count) : -1;
       session_virtual_slot_capacity_ = std::min(
-          available, SessionVirtualDisplayWin::kMaxSessionVirtualDisplays);
+          available, kMaxSessionVirtualDisplays);
       monitor_index_.store(0, std::memory_order_relaxed);
     }
     if (prepared_display) {
