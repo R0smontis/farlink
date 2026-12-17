@@ -699,7 +699,7 @@ bool FileTransferManager::SendBrowserFrame(PeerEventHandler& events,
   if (!callback || !events.DataAllowed()) return false;
   MiniRtcPeerPtr* peer = events.IsDirect() ? events.DirectPeer() : props ? props->peer_ : owner_.peer_;
   const auto data = message.dump(-1, ' ', false, FileBrowser::Json::error_handler_t::replace);
-  if (!peer || data.size() > 60000 ||
+  if (!peer || data.size() > 131072 ||
       (host_ticket && !CanTransfer(&events, remote, host_ticket))) return false;
   const auto wire_id = events.WireId(remote);
   return PeerSendReliableDataFrameToPeer(peer, data.data(), data.size(),
@@ -710,7 +710,7 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
   if (shell_drag_ && shell_drag_->HandleControl(handler, remote, data, size))
     return true;
-  if (!data || size > 60000 || std::string_view(data, size).find("file_browser") == std::string_view::npos)
+  if (!data || size > 131072 || std::string_view(data, size).find("file_browser") == std::string_view::npos)
     return false;
   auto message = FileBrowser::Json::parse(data, data + size, nullptr, false);
   if (!message.is_object() || message.value("type", FileBrowser::Json{}) != "file_browser") return false;

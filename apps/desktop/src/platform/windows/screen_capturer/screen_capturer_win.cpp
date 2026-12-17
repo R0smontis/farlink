@@ -409,7 +409,9 @@ bool ScreenCapturerWin::BindSessionVirtualDisplay(const std::string& display_dev
   if (!IsAnyVirtualDisplayDevice(device) || !WindowsResolutionDeviceKey(device, key))
     return false;
   std::unique_lock impl_lock(impl_mutex_);
-  if (!running_.load() || !impl_ || SuperScreenOwnsTopology() ||
+  // Allow extended session virtual displays (slots 2..5) to coexist with
+  // Super Screen (slots 0..1); PrepareAliasesLocked maps both cleanly.
+  if (!running_.load() || !impl_ ||
       secure_desktop_capture_active_.load() || paused_.load()) return false;
   auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get());
   const auto current = dxgi ? dxgi->RefreshDisplayInfoList() : impl_->GetDisplayInfoList();

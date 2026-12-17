@@ -80,6 +80,9 @@ enum ControlType {
   //   color: ARGB uint32, width: stroke width in logical px
   //   points: [[nx, ny], ...] normalized to the target display bounds
   remote_annotation = 43,
+  // Controller -> host: native precision trackpad gesture (two-finger smooth
+  // scroll with phases or two-finger analog pinch-to-zoom).
+  trackpad_gesture = 44,
 };
 
 enum class HostMuteState : uint8_t { unknown, unmuted, muted };

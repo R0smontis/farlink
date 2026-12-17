@@ -717,6 +717,11 @@ bool GuiRuntime::DisconnectIncomingSession(const std::string& id, uint64_t ticke
     if (!entry) return false;
     instance = entry->transport;
   }
+  // Notify the controller that the host explicitly initiated this disconnect
+  // so the controller never misclassifies it as a network drop and reconnects.
+  const std::string notice = nlohmann::json{{"type", "host_disconnect"}}.dump();
+  SendControllerData(id, notice.data(), notice.size(),
+                     control_data_label_.c_str());
   if (id.starts_with("lan/")) {
     // LAN IDs contain a random nonce for each accepted connection.
     std::shared_ptr<lan::Session> session;

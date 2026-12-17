@@ -1080,6 +1080,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 reconcileInitialVideoSettings();
             }
             int msgType = message.optInt("type", -1);
+            if ("automation_result".equals(message.optString("type"))) {
+                event(mapOf("automation_result", message.toString()));
+                return;
+            }
             if (msgType == 16 || msgType == 31 || msgType == 37) {
                 JSONArray resList = message.optJSONArray("display_resolutions");
                 if (resList != null) {
@@ -1271,7 +1275,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         double delta = flag == 7
                                 ? (wheel != 0.0 ? wheel : dy)
                                 : (dx != 0.0 ? dx : wheel);
-                        double scaled = delta / 6.5;
+                        double scaled = delta / 12.0;
 
                         double prev = flag == 7 ? wheelRemainderY : wheelRemainderX;
                         if (prev * scaled < 0.0) prev = 0.0;
@@ -1404,6 +1408,33 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         JSONObject arguments = new JSONObject();
                         arguments.put("operation", "launch");
                         arguments.put("application", app);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", "automation");
+                        msg.put("version", 1);
+                        msg.put("id", reqId);
+                        msg.put("method", "desktop");
+                        msg.put("arguments", arguments);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "listInstalledApps": {
+                    if (!canInput) { result.success(false); return; }
+                    long reqId = integer(args, "request_id", 1, Integer.MAX_VALUE);
+                    if (reqId <= 0) reqId = ++nextControlRequestId;
+                    int offset = integer(args, "offset", 0, 100000);
+                    int limit = integer(args, "limit", 1, 500);
+                    boolean includeIcons = bool(args, "include_icons");
+                    int iconSize = integer(args, "icon_size", 16, 128);
+                    try {
+                        JSONObject arguments = new JSONObject();
+                        arguments.put("operation", "list_installed_apps");
+                        arguments.put("offset", offset);
+                        arguments.put("limit", limit);
+                        arguments.put("include_icons", includeIcons);
+                        if (includeIcons) arguments.put("icon_size", iconSize);
                         JSONObject msg = new JSONObject();
                         msg.put("type", "automation");
                         msg.put("version", 1);

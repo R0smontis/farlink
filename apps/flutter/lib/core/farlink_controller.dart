@@ -1023,6 +1023,28 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void _onMobileEvent(String method, Map<String, dynamic> args) {
     if (!mounted) return;
+    if (method == 'mobileEvent' && args['automation_result'] is String) {
+      try {
+        final decoded = jsonDecode(args['automation_result'] as String);
+        if (decoded is Map<String, dynamic>) {
+          final id = (decoded['id'] as num?)?.toInt();
+          if (id != null) {
+            final waiter = _mobileAutomationWaiters.remove(id);
+            if (waiter != null && !waiter.isCompleted) {
+              final ok = decoded['ok'] == true;
+              final body = decoded['result'];
+              final entry = ok && body is Map<String, dynamic>
+                  ? Map<String, dynamic>.from(body)
+                  : <String, dynamic>{};
+              entry['ok'] = ok;
+              if (!ok) entry['error'] = decoded['error'];
+              waiter.complete(entry);
+            }
+          }
+        }
+      } catch (_) {}
+      return;
+    }
     if (method == 'mobileSignal') {
       final prevSignal = _mobileSignal;
       _mobileSignal = args['status'] as String? ?? 'closed';
@@ -1709,6 +1731,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String _lastClipboardFileState = 'idle';
   // Data-only connections opened for a home page tool, by number of users.
   final _toolConnections = <String, int>{};
+  int _mobileAutomationReqSeq = 1000;
+  final Map<int, Completer<Map<String, dynamic>?>> _mobileAutomationWaiters = {};
 
   Map<String, List<QuickLaunchItem>> _mergeAccountQuickLaunch(
     Map<String, List<QuickLaunchItem>> current,
@@ -1718,28 +1742,70 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     for (final ad in accountDevices) {
       if (ad.quickLaunchJson.trim().isEmpty) continue;
       final existing = (updated ?? current)[ad.deviceId];
-      if (existing != null && existing.isNotEmpty) continue;
       try {
         final decoded = jsonDecode(ad.quickLaunchJson);
         if (decoded is! List || decoded.isEmpty) continue;
+        final existingIcons = <String, String>{
+          if (existing != null)
+            for (final e in existing)
+              if (e.iconBase64.isNotEmpty && e.command.isNotEmpty)
+                e.command.toLowerCase(): e.iconBase64,
+        };
         final parsed = <QuickLaunchItem>[];
         for (final row in decoded) {
           if (row is! Map) continue;
           final title = (row['title'] as String? ?? '').trim();
           final cmd = (row['command'] as String? ?? '').trim();
           if (title.isEmpty && cmd.isEmpty) continue;
+          final syncedIcon = (row['icon_b64'] as String? ?? '').trim();
+          final icon = syncedIcon.isNotEmpty
+              ? syncedIcon
+              : (existingIcons[cmd.toLowerCase()] ?? '');
           parsed.add(
             QuickLaunchItem(
               id: (row['id']?.toString() ?? '${parsed.length}'),
               title: title.isNotEmpty ? title : cmd,
               command: cmd,
+              iconBase64: icon,
             ),
           );
         }
-        if (parsed.isNotEmpty) {
-          updated ??= Map<String, List<QuickLaunchItem>>.from(current);
-          updated[ad.deviceId] = parsed;
+        if (parsed.isEmpty) continue;
+        if (existing != null && existing.isNotEmpty) {
+          // Fill in any missing thumbnails on existing local entries from synced icons.
+          final syncedByCmd = <String, String>{
+            for (final p in parsed)
+              if (p.iconBase64.isNotEmpty && p.command.isNotEmpty)
+                p.command.toLowerCase(): p.iconBase64,
+          };
+          var filled = false;
+          final merged = <QuickLaunchItem>[];
+          for (final item in existing) {
+            final replacement = item.iconBase64.isEmpty
+                ? syncedByCmd[item.command.toLowerCase()]
+                : null;
+            if (replacement != null && replacement.isNotEmpty) {
+              filled = true;
+              merged.add(
+                QuickLaunchItem(
+                  id: item.id,
+                  title: item.title,
+                  command: item.command,
+                  iconBase64: replacement,
+                ),
+              );
+            } else {
+              merged.add(item);
+            }
+          }
+          if (filled) {
+            updated ??= Map<String, List<QuickLaunchItem>>.from(current);
+            updated[ad.deviceId] = merged;
+          }
+          continue;
         }
+        updated ??= Map<String, List<QuickLaunchItem>>.from(current);
+        updated[ad.deviceId] = parsed;
       } catch (_) {}
     }
     return updated ?? current;
@@ -1752,6 +1818,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'id': item.id,
           'title': item.title,
           'command': item.command,
+          // Preserve thumbnails across desktop and Android devices (bounded).
+          if (item.iconBase64.isNotEmpty && item.iconBase64.length <= 48000)
+            'icon_b64': item.iconBase64,
         },
     ]);
     if (state.mobileViewer) {
@@ -1998,23 +2067,48 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     } else if (_toolConnections.containsKey(remoteId)) {
       _toolConnections[remoteId] = _toolConnections[remoteId]! + 1;
     }
+    String activeId = remoteId;
     try {
-      if (!await _awaitSessionConnected(remoteId)) {
+      var connected = await _awaitSessionConnected(activeId);
+      // If a LAN direct attempt failed on an auto-routed cloud device (e.g.
+      // Win->Mac stale LAN port/IP), fall back cleanly to cloud signaling so
+      // headless Quick Launch discovery never silently fails (08-03).
+      if (!connected &&
+          activeId.startsWith('lan/') &&
+          device.preferredConnectionMode != 'direct' &&
+          RegExp(r'^\d{6,12}$').hasMatch(device.id.replaceAll(RegExp(r'\s+'), ''))) {
+        ffi.disconnect(activeId);
+        _toolConnections.remove(activeId);
+        final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
+        if (ffi.connect(
+              remoteId: cleaned,
+              password: password,
+              rememberPassword: rememberPassword,
+              viewOnly: false,
+            ) ==
+            0) {
+          setSessionMediaPaused(cleaned, true);
+          activeId = cleaned;
+          _toolConnections[activeId] = 1;
+          connected = await _awaitSessionConnected(activeId);
+        }
+      }
+      if (!connected) {
         emitToast('无法连接「$name」', isError: true);
         return null;
       }
-      return await action(remoteId);
+      return await action(activeId);
     } finally {
-      final users = _toolConnections[remoteId];
+      final users = _toolConnections[activeId];
       if (users != null && users > 1) {
-        _toolConnections[remoteId] = users - 1;
+        _toolConnections[activeId] = users - 1;
       } else if (users != null) {
-        _toolConnections.remove(remoteId);
+        _toolConnections.remove(activeId);
         // A window opened in the meantime has taken the connection over.
         if (mounted &&
-            state.activeSessionId != remoteId &&
-            state.fileTransferRemoteId != remoteId) {
-          ffi.disconnect(remoteId);
+            state.activeSessionId != activeId &&
+            state.fileTransferRemoteId != activeId) {
+          ffi.disconnect(activeId);
           _pullSnapshot(force: true);
         }
       }
@@ -2152,11 +2246,152 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   /// The applications installed on [device]: first all of them by name, then
   /// the same list again each time more icons have arrived. Needs no control
   /// session.
+  Future<Map<String, dynamic>?> _mobileAutomationRequest(
+    int attempt,
+    String command,
+    Map<String, Object?> args,
+  ) async {
+    final reqId = ++_mobileAutomationReqSeq;
+    final completer = Completer<Map<String, dynamic>?>();
+    _mobileAutomationWaiters[reqId] = completer;
+    final ok = await FarlinkNativeBridge.mobileCommand(attempt, command, {
+      ...args,
+      'request_id': reqId,
+    });
+    if (!ok) {
+      _mobileAutomationWaiters.remove(reqId);
+      return null;
+    }
+    return completer.future.timeout(
+      const Duration(seconds: 12),
+      onTimeout: () {
+        _mobileAutomationWaiters.remove(reqId);
+        return null;
+      },
+    );
+  }
+
+  Stream<List<RemoteInstalledApp>> _mobileInstalledApps(
+    DeviceEntry device, {
+    required String password,
+    required bool rememberPassword,
+  }) {
+    final updates = StreamController<List<RemoteInstalledApp>>();
+    var cancelled = false;
+    updates.onCancel = () => cancelled = true;
+    unawaited(() async {
+      var openedTemp = false;
+      try {
+        var attempt = _mobileAttempt;
+        if (attempt == null) {
+          openedTemp = true;
+          final lanAddr = device.preferredLanAddress.isNotEmpty
+              ? device.preferredLanAddress
+              : device.lanAddress;
+          final lanPort = device.preferredLanAddress.isNotEmpty
+              ? device.preferredLanPort
+              : device.lanPort;
+          if ((device.lan || device.preferredConnectionMode == 'direct') &&
+              lanAddr.isNotEmpty) {
+            await _connectMobile(
+              host: lanAddr,
+              port: lanPort > 0 ? lanPort : 52888,
+              savedDeviceId: device.lanDeviceId,
+              password: password,
+              rememberPassword: rememberPassword,
+              viewOnly: false,
+            );
+          } else {
+            await _connectMobile(
+              remoteId: device.id.replaceAll(RegExp(r'\s+'), ''),
+              password: password,
+              rememberPassword: rememberPassword,
+              viewOnly: false,
+            );
+          }
+          attempt = _mobileAttempt;
+        }
+        if (attempt == null) return;
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
+        while (mounted && !cancelled && DateTime.now().isBefore(deadline)) {
+          if (_mobileAttempt != attempt) return;
+          final s = state.activeSession;
+          if (s != null && s.isConnected) break;
+          if (s != null && s.isFailed) return;
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        }
+        if (!mounted || cancelled || _mobileAttempt != attempt) return;
+        if (state.activeSession?.isConnected != true) return;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+
+        final apps = <RemoteInstalledApp>[];
+        final index = <String, int>{};
+        Future<void> fetchPass({required bool icons}) async {
+          var offset = 0;
+          while (mounted && !cancelled && _mobileAttempt == attempt) {
+            final reply = await _mobileAutomationRequest(
+              attempt!,
+              'listInstalledApps',
+              {
+                'offset': offset,
+                'limit': 200,
+                'include_icons': icons,
+                'icon_size': 96,
+              },
+            );
+            if (reply == null || reply['ok'] != true) return;
+            if (reply['apps'] case final List rows) {
+              for (final row in rows) {
+                if (row is! Map) continue;
+                final name = (row['name'] as String? ?? '').trim();
+                final path = (row['path'] as String? ?? '').trim();
+                if (name.isEmpty || path.isEmpty) continue;
+                final icon = (row['icon_b64'] as String? ?? '').trim();
+                if (!icons) {
+                  if (index.containsKey(path)) continue;
+                  index[path] = apps.length;
+                  apps.add(RemoteInstalledApp(name: name, path: path, iconBase64: icon));
+                } else {
+                  final at = index[path];
+                  if (at != null && icon.isNotEmpty) {
+                    apps[at] = apps[at].withIcon(icon);
+                  }
+                }
+              }
+            }
+            if (icons && apps.isNotEmpty) updates.add(List.of(apps));
+            final next = (reply['next_offset'] as num?)?.toInt();
+            if (reply['truncated'] != true || next == null || next <= offset) return;
+            offset = next;
+          }
+        }
+
+        await fetchPass(icons: false);
+        if (cancelled || apps.isEmpty) return;
+        updates.add(List.of(apps));
+        await fetchPass(icons: true);
+      } finally {
+        if (openedTemp && mounted) {
+          await disconnectActiveSession();
+        }
+        await updates.close();
+      }
+    }());
+    return updates.stream;
+  }
+
   Stream<List<RemoteInstalledApp>> remoteInstalledApps(
     DeviceEntry device, {
     String password = '',
     bool rememberPassword = false,
   }) {
+    if (state.mobileViewer) {
+      return _mobileInstalledApps(
+        device,
+        password: password,
+        rememberPassword: rememberPassword,
+      );
+    }
     final updates = StreamController<List<RemoteInstalledApp>>();
     var cancelled = false;
     updates.onCancel = () => cancelled = true;
@@ -2294,6 +2529,36 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       },
     );
     return res == true;
+  }
+
+  void sendTrackpadGesture({
+    required String kind,
+    required int phase,
+    required double normX,
+    required double normY,
+    double delta = 0.0,
+    double dx = 0.0,
+    double dy = 0.0,
+  }) {
+    final s = state.activeSession;
+    if (s == null ||
+        !s.isConnected ||
+        s.watchOnly ||
+        s.viewOnlyLocked ||
+        state.mobileViewer) {
+      return;
+    }
+    _ffi?.sessionTool(s.remoteId, {
+      'op': 'trackpad_gesture',
+      'kind': kind,
+      'phase': phase,
+      'display_id': s.displays.received ?? s.selectedDisplay,
+      'x': normX.clamp(0.0, 1.0),
+      'y': normY.clamp(0.0, 1.0),
+      'delta': delta,
+      'dx': dx,
+      'dy': dy,
+    });
   }
 
   void sendRemoteAnnotation({

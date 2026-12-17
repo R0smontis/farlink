@@ -55,6 +55,13 @@ inline const char* ForegroundElevationForInputLog() {
 // count and preserves the failure code in the calling thread's last-error value.
 UINT SendInputOnUserDesktop(const INPUT& input);
 
+// Injects a native Windows precision trackpad gesture (two-finger analog
+// pinch via InjectTouchInput, or atomic 2D sub-notch smooth scroll) on the
+// active Default user desktop. phase: 0=begin, 1=update, 2=end.
+bool InjectTrackpadGestureOnUserDesktop(int screen_x, int screen_y,
+                                        bool is_pinch, int phase,
+                                        double delta, double dx, double dy);
+
 // Synchronously injects one ordered batch. The caller owns the buffer until
 // this function returns, including while the worker is using it.
 UINT SendInputOnUserDesktop(INPUT* inputs, UINT count);

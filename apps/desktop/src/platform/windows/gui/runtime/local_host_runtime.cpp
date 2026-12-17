@@ -25,7 +25,7 @@ bool GuiRuntime::IsUserSessionFileFrame(std::string_view stream,
                                        const char* data, size_t size) const {
   if (stream == file_label_ || stream == file_feedback_label_ ||
       stream == kClipboardFilesStream) return true;
-  if ((stream != control_data_label_ && stream != kWebControlStream) || size > 65536)
+  if ((stream != control_data_label_ && stream != kWebControlStream) || size > 131072)
     return false;
   const std::string_view bytes(data, size);
   if (bytes.find("file_browser") == std::string_view::npos &&
@@ -47,13 +47,17 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
                            stream == kClipboardFilesStream;
   Json action;
   if ((stream == control_data_label_ || stream == kWebControlStream) &&
-      size <= 65536) {
+      size <= 131072) {
     action = Json::parse(data, data + size, nullptr, false);
   }
   const auto type = action.is_object() ? action.value("type", Json{}) : Json{};
   const bool host_info = type == static_cast<int>(ControlType::host_infomation);
   const bool preview = type == "deskhub_preview";
+  const bool desktop_automation =
+      type == "automation" && action.value("method", std::string{}) == "desktop";
   const bool user_control = type == "file_browser" || type == "shell_drag" ||
+      desktop_automation ||
+      type == static_cast<int>(ControlType::remote_annotation) ||
       type == static_cast<int>(ControlType::privacy_command);
   if (!local_gui_file_transfer_.load() &&
       (stream == file_label_ || stream == file_feedback_label_ ||

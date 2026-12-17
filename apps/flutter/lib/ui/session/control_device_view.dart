@@ -161,15 +161,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     _wasCursorHiddenByHost = cursor.hiddenByHost;
 
-    // If a real game hid the cursor while the user was idle (e.g. after a
-    // cutscene), re-engage lock once the user actively moves and the cursor
-    // stays hidden for >= 250ms (a video player unhides immediately on move).
+    // Video players (YouTube/Bilibili) hide the cursor while idle and may take
+    // 300-600ms (JS throttle + remote round-trip) to unhide when the user moves
+    // the mouse to pause/seek. Never auto-lock from an idle-hidden cursor unless
+    // the host explicitly reports confined/game mouse or the cursor stays hidden
+    // through >= 900ms of continuous active motion.
     if (_idleAutoHideSuppressed && cursor.hiddenByHost) {
       final activeMove =
-          now.difference(_lastLocalPointerActiveAt).inMilliseconds < 300;
+          now.difference(_lastLocalPointerActiveAt).inMilliseconds < 250;
       if (activeMove) {
         _hiddenDuringActiveMotionSince ??= now;
-        if (now.difference(_hiddenDuringActiveMotionSince!).inMilliseconds >= 250) {
+        if (now.difference(_hiddenDuringActiveMotionSince!).inMilliseconds >= 900) {
           _idleAutoHideSuppressed = false;
         }
       } else {
@@ -302,6 +304,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _syncPointerLockAndCursor();
         return _keepChordLocal(key, KeyEventResult.handled);
       }
+    }
+    // On macOS with system key capture active, physical CapsLock press/hold/
+    // release is delivered directly via IOHIDManager (onInterceptedKey 0x14)
+    // so holding CapsLock works instead of macOS's single toggle pulse.
+    if (key == PhysicalKeyboardKey.capsLock &&
+        defaultTargetPlatform == TargetPlatform.macOS &&
+        _systemKeyCaptureActive) {
+      return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
       if (_suspendedModifiers.remove(key) != null) {
@@ -605,6 +615,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final session = ref.read(farlinkControllerProvider).activeSession;
     if (session == null ||
         !session.isConnected ||
+        session.hostDisconnected ||
         session.width <= 0 ||
         session.height <= 0 ||
         !_canReconnectPasswordlessly(session)) {
@@ -1094,6 +1105,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _scheduleAutoReconnectIfEligible(RemoteSessionState session) {
     if (_autoReconnectTimer != null || _autoReconnectAttempts >= 5) return;
     if (!_sessionEverConnected) return;
+    // Never auto-reconnect when the remote host intentionally closed/kicked
+    // this controller session.
+    if (session.hostDisconnected || session.status == 'closed') return;
     if (session.credentialRejected && !_canReconnectPasswordlessly(session)) {
       return;
     }
@@ -1318,11 +1332,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _sessionEverConnected = true;
       _autoReconnectAttempts = 0;
       _cancelAutoReconnect();
-    } else if (session.status == 'disconnected' ||
-        session.status == 'failed' ||
-        session.status == 'closed') {
+    } else if (session.status == 'closed') {
+      _cancelAutoReconnect();
+    } else if (session.status == 'disconnected' || session.status == 'failed') {
       final activeFull = ref.read(farlinkControllerProvider).activeSession;
-      if (activeFull != null && activeFull.remoteId == session.remoteId) {
+      if (activeFull != null &&
+          activeFull.remoteId == session.remoteId &&
+          !activeFull.hostDisconnected) {
         _scheduleAutoReconnectIfEligible(activeFull);
       }
     }
@@ -1349,11 +1365,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
     final windowsTitleBar =
         defaultTargetPlatform == TargetPlatform.windows && !state.fullscreen;
-    final macSafeTop = isMacFullscreen ? MediaQuery.paddingOf(context).top : 0.0;
+    final nativeNotchH =
+        isMacFullscreen ? FarlinkNativeBridge.lastMacNotchHeight : 0.0;
+    final nativeNotchW =
+        isMacFullscreen ? FarlinkNativeBridge.lastMacNotchWidth : 0.0;
+    final macSafeTop = isMacFullscreen
+        ? math.max(nativeNotchH, MediaQuery.paddingOf(context).top)
+        : 0.0;
     final barHeight = macTitleBar
         ? 2 * _trafficLightCenter + 1
         : isMacFullscreen
-        ? math.max(36.0, macSafeTop)
+        ? (macSafeTop > 0 ? macSafeTop : 32.0)
         : state.smallWindowMode
         ? 32.0
         : state.mobileViewer
@@ -1471,23 +1493,24 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   _pointerInsideSurface = inside;
                   _syncPointerLockAndCursor();
                 },
-                onPinchZoom: (normX, normY, wheelDelta, phase) {
-                  // Hold Ctrl (or Meta on macOS host) across the entire pinch
-                  // gesture and emit smooth continuous wheel deltas instead of
-                  // hammering Ctrl down/up per tick.
-                  const vkControl = 0x11;
-                  if (phase == 0) {
-                    ctrl.sendKey(keyCode: vkControl, isDown: true);
-                  } else if (phase == 2) {
-                    ctrl.sendKey(keyCode: vkControl, isDown: false);
-                  } else if (wheelDelta != 0) {
-                    ctrl.sendMouse(
-                      actionFlag: 7,
-                      normX: normX,
-                      normY: normY,
-                      wheelY: wheelDelta,
-                    );
-                  }
+                onPinchZoom: (normX, normY, scaleDelta, phase) {
+                  ctrl.sendTrackpadGesture(
+                    kind: 'pinch',
+                    phase: phase,
+                    normX: normX,
+                    normY: normY,
+                    delta: scaleDelta,
+                  );
+                },
+                onTrackpadScroll: (normX, normY, dx, dy, phase) {
+                  ctrl.sendTrackpadGesture(
+                    kind: 'scroll',
+                    phase: phase,
+                    normX: normX,
+                    normY: normY,
+                    dx: dx,
+                    dy: dy,
+                  );
                 },
                 onAnnotationStroke: (points, color, width) {
                   ctrl.sendRemoteAnnotation(
@@ -1633,7 +1656,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                         privacyBadge: session.privacyBadge,
                         watchOnly: session.watchOnly,
                         height: barHeight,
-                        notchClearance: macSafeTop > 28 ? 220.0 : 24.0,
+                        notchClearance: nativeNotchW > 40
+                            ? nativeNotchW + 24.0
+                            : (macSafeTop > 24 ? 210.0 : 24.0),
                         duration: _elapsed,
                       )
                     : state.smallWindowMode
@@ -1953,6 +1978,7 @@ class _VideoViewport extends StatelessWidget {
     this.pointerLocked = false,
     this.onDesktopHoverChanged,
     this.onPinchZoom,
+    this.onTrackpadScroll,
     this.onAnnotationStroke,
     required this.transformController,
     required this.onScaleChanged,
@@ -1994,8 +2020,10 @@ class _VideoViewport extends StatelessWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onDesktopHoverChanged;
-  final void Function(double normX, double normY, double wheelDelta, int phase)?
+  final void Function(double normX, double normY, double scaleDelta, int phase)?
       onPinchZoom;
+  final void Function(double normX, double normY, double dx, double dy, int phase)?
+      onTrackpadScroll;
   final void Function(List<Offset> points, Color color, double width)?
       onAnnotationStroke;
   final TransformationController transformController;
@@ -2157,6 +2185,17 @@ class _VideoViewport extends StatelessWidget {
                                 ? (pos.dy / fitted.height).clamp(0.0, 1.0)
                                 : 0.5;
                             onPinchZoom!(nx, ny, delta, phase);
+                          }
+                        : null,
+                    onTrackpadScroll: onTrackpadScroll != null
+                        ? (pos, dx, dy, phase) {
+                            final nx = fitted.width > 0
+                                ? (pos.dx / fitted.width).clamp(0.0, 1.0)
+                                : 0.5;
+                            final ny = fitted.height > 0
+                                ? (pos.dy / fitted.height).clamp(0.0, 1.0)
+                                : 0.5;
+                            onTrackpadScroll!(nx, ny, dx, dy, phase);
                           }
                         : null,
                     mobileLayout: null,
@@ -2916,6 +2955,7 @@ class _RemotePointerSurface extends StatefulWidget {
     this.pointerLocked = false,
     this.onHoverChanged,
     this.onPinchZoom,
+    this.onTrackpadScroll,
   });
   final int textureId;
   final Size size;
@@ -2929,8 +2969,10 @@ class _RemotePointerSurface extends StatefulWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onHoverChanged;
-  final void Function(Offset localPosition, double wheelDelta, int phase)?
+  final void Function(Offset localPosition, double scaleDelta, int phase)?
       onPinchZoom;
+  final void Function(Offset localPosition, double dx, double dy, int phase)?
+      onTrackpadScroll;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -3334,6 +3376,8 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         if (_pinchModifierHeld) {
           _pinchModifierHeld = false;
           widget.onPinchZoom?.call(event.localPosition, 0, 2);
+        } else if (_panZoomMode == 1 && widget.onTrackpadScroll != null) {
+          widget.onTrackpadScroll!(event.localPosition, 0, 0, 2);
         }
         _lastPanZoomScale = 1.0;
         _pinchZoomAccum = 0.0;
@@ -3355,6 +3399,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
             }
           } else if (_panZoomAccum.distance >= 4.0) {
             _panZoomMode = 1;
+            widget.onTrackpadScroll?.call(event.localPosition, 0, 0, 0);
           } else {
             return;
           }
@@ -3362,11 +3407,22 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         if (_panZoomMode == 2) {
           if (scaleDelta.abs() > 0.0005) {
             _pinchZoomAccum += scaleDelta;
-            if (_pinchZoomAccum.abs() >= 0.015) {
-              final delta = (_pinchZoomAccum * 320.0).clamp(-48.0, 48.0);
+            if (_pinchZoomAccum.abs() >= 0.008) {
+              final mag = _pinchZoomAccum.clamp(-0.5, 0.5);
               _pinchZoomAccum = 0.0;
-              widget.onPinchZoom?.call(event.localPosition, delta, 1);
+              widget.onPinchZoom?.call(event.localPosition, mag, 1);
             }
+          }
+          return;
+        }
+        if (widget.onTrackpadScroll != null) {
+          if (event.localPanDelta.dx != 0 || event.localPanDelta.dy != 0) {
+            widget.onTrackpadScroll!(
+              event.localPosition,
+              event.localPanDelta.dx * 1.8,
+              event.localPanDelta.dy * 1.8,
+              1,
+            );
           }
           return;
         }

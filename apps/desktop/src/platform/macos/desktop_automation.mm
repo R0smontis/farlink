@@ -104,10 +104,63 @@ DesktopSnapshot Tree(Element root, int limit, int depth) {
 }
 } // namespace
 static NSString* LocalizedApplicationName(NSBundle* bundle, NSString* path) {
-  // Prefer macOS OS-level localized name (Finder / LaunchServices / NSURL)
-  // first: NSBundle.localizedInfoDictionary resolves using the calling app's
-  // own lproj list (English for Farlink), which returns English names for
-  // /System/Applications on Chinese macOS.
+  // Read the OS user's actual AppleLanguages preference (not the calling app's
+  // own lproj list, which only declares English for Farlink and otherwise makes
+  // NSURLLocalizedNameKey / localizedInfoDictionary return English names for
+  // /System/Applications on Chinese macOS).
+  NSArray* appleLangs = [NSUserDefaults.standardUserDefaults arrayForKey:@"AppleLanguages"];
+  NSString* preferredLang =
+      (appleLangs.count > 0 && [appleLangs.firstObject isKindOfClass:NSString.class])
+          ? appleLangs.firstObject
+          : (NSLocale.preferredLanguages.firstObject ?: @"");
+
+  if (bundle && preferredLang.length) {
+    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+    if ([preferredLang hasPrefix:@"zh-Hant"] || [preferredLang hasPrefix:@"zh_TW"] ||
+        [preferredLang hasPrefix:@"zh-TW"] || [preferredLang hasPrefix:@"zh-HK"]) {
+      [candidates addObjectsFromArray:@[@"zh_TW", @"zh-Hant", @"zh_HK", @"zh-Hant-TW"]];
+    } else if ([preferredLang hasPrefix:@"zh"]) {
+      [candidates addObjectsFromArray:@[@"zh_CN", @"zh-Hans", @"zh_Hans", @"zh-Hans-CN"]];
+    } else {
+      [candidates addObject:preferredLang];
+      NSString* langPrefix = [preferredLang componentsSeparatedByString:@"-"].firstObject;
+      if (langPrefix.length && ![langPrefix isEqualToString:preferredLang]) {
+        [candidates addObject:langPrefix];
+      }
+    }
+
+    // macOS 13+ stores /System/Applications localized names in InfoPlist.loctable.
+    NSString* loctablePath = [bundle pathForResource:@"InfoPlist" ofType:@"loctable"];
+    if (loctablePath.length) {
+      NSDictionary* table = [NSDictionary dictionaryWithContentsOfFile:loctablePath];
+      if ([table isKindOfClass:NSDictionary.class]) {
+        for (NSString* lang in candidates) {
+          id entry = table[lang];
+          if (![entry isKindOfClass:NSDictionary.class]) continue;
+          for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+            id value = entry[key];
+            if ([value isKindOfClass:NSString.class] && [value length]) return value;
+          }
+        }
+      }
+    }
+
+    // Classic *.lproj/InfoPlist.strings for third-party & older bundles.
+    for (NSString* lproj in candidates) {
+      NSString* stringsPath = [bundle pathForResource:@"InfoPlist"
+                                               ofType:@"strings"
+                                          inDirectory:nil
+                                      forLocalization:lproj];
+      if (!stringsPath.length) continue;
+      NSDictionary* dict = [NSDictionary dictionaryWithContentsOfFile:stringsPath];
+      if (![dict isKindOfClass:NSDictionary.class]) continue;
+      for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+        id value = dict[key];
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+      }
+    }
+  }
+
   NSURL* url = path.length ? [NSURL fileURLWithPath:path] : nil;
   NSString* urlLocalized = nil;
   if (url && [url getResourceValue:&urlLocalized forKey:NSURLLocalizedNameKey error:nil] &&
@@ -119,23 +172,6 @@ static NSString* LocalizedApplicationName(NSBundle* bundle, NSString* path) {
   NSString* display = [NSFileManager.defaultManager displayNameAtPath:path];
   if ([display.pathExtension.lowercaseString isEqualToString:@"app"])
     display = display.stringByDeletingPathExtension;
-  // Also explicitly inspect zh-Hans / zh_CN InfoPlist.strings when running on a
-  // Chinese macOS host if Finder's display name is still unlocalized.
-  NSString* preferredLang = NSLocale.preferredLanguages.firstObject ?: @"";
-  if ([preferredLang hasPrefix:@"zh"] && bundle) {
-    for (NSString* lproj in @[@"zh_CN", @"zh-Hans", @"zh-Hans-CN"]) {
-      NSString* stringsPath = [bundle pathForResource:@"InfoPlist"
-                                               ofType:@"strings"
-                                          inDirectory:nil
-                                      forLocalization:lproj];
-      if (!stringsPath.length) continue;
-      NSDictionary* dict = [NSDictionary dictionaryWithContentsOfFile:stringsPath];
-      for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
-        id value = dict[key];
-        if ([value isKindOfClass:NSString.class] && [value length]) return value;
-      }
-    }
-  }
   if (display.length) return display;
   for (NSDictionary* dictionary in @[bundle.localizedInfoDictionary ?: @{}, bundle.infoDictionary ?: @{}]) {
     for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
@@ -190,9 +226,16 @@ std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
     const int target = std::max(16, std::min(size, kDesktopIconEdge));
     // CoreGraphics rendering is safe on the automation worker; a detailed icon
     // that does not fit at the target edge is stepped down only when needed.
+    // Request a high-DPI representation (256pt) so NSImage never picks a tiny
+    // 32x32 bitmap rep from .icns before we downscale cleanly to target edge.
+    NSRect hiResRect = NSMakeRect(0, 0, 256, 256);
+    CGImageRef bestSource =
+        [image CGImageForProposedRect:&hiResRect context:nil hints:nil];
     for (int edge = target; edge >= 16; edge /= 2) {
       NSRect proposed = NSMakeRect(0, 0, edge, edge);
-      CGImageRef source = [image CGImageForProposedRect:&proposed context:nil hints:nil];
+      CGImageRef source = bestSource
+          ? bestSource
+          : [image CGImageForProposedRect:&proposed context:nil hints:nil];
       if (!source) return {};
       CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
       if (!space) return {};

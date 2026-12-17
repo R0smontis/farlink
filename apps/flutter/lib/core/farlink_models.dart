@@ -438,6 +438,7 @@ class DeviceEntry {
     this.hasSavedPassword = false,
     this.autoPaired = false,
     this.thumbnailPath = '',
+    this.thumbnailVersion = '',
     this.fromAccount = false,
     this.preferredConnectionMode = 'auto',
     this.preferredLanAddress = '',
@@ -462,6 +463,7 @@ class DeviceEntry {
   final bool hasSavedPassword;
   final bool autoPaired;
   final String thumbnailPath;
+  final String thumbnailVersion;
   final bool fromAccount;
   final String preferredConnectionMode;
   final String preferredLanAddress;
@@ -487,6 +489,7 @@ class DeviceEntry {
       hasSavedPassword: j['has_saved_password'] as bool? ?? false,
       autoPaired: j['auto_paired'] as bool? ?? false,
       thumbnailPath: j['thumbnail_path'] as String? ?? '',
+      thumbnailVersion: j['thumbnail_version'] as String? ?? '',
       preferredConnectionMode:
           j['preferred_connection_mode'] as String? ?? 'auto',
       preferredLanAddress: j['preferred_lan_address'] as String? ?? '',
@@ -684,6 +687,7 @@ class RemoteSessionState {
     this.privacyAvailable = false,
     this.privacyReport,
     this.credentialRejected = false,
+    this.hostDisconnected = false,
     this.trustRejectReason,
     this.platform = 'unknown',
     this.cursorMode = 0,
@@ -744,6 +748,7 @@ class RemoteSessionState {
   final bool privacyAvailable;
   final SessionPrivacyReport? privacyReport;
   final bool credentialRejected;
+  final bool hostDisconnected;
   final String? trustRejectReason;
   final String platform;
 
@@ -789,6 +794,7 @@ class RemoteSessionState {
     int? displayCount,
     bool? privacyAvailable,
     bool? credentialRejected,
+    bool? hostDisconnected,
     String? trustRejectReason,
     String? platform,
     SessionMediaState? media,
@@ -883,6 +889,7 @@ class RemoteSessionState {
           ? SessionPrivacyReport.absent
           : privacyReport,
       credentialRejected: credentialRejected ?? this.credentialRejected,
+      hostDisconnected: hostDisconnected ?? this.hostDisconnected,
       trustRejectReason: trustRejectReason ?? this.trustRejectReason,
       platform: platform ?? this.platform,
       cursorMode: cursorMode ?? this.cursorMode,
@@ -956,6 +963,7 @@ class RemoteSessionState {
       privacyAvailable: j['privacy_available'] as bool? ?? false,
       privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),
       credentialRejected: j['credential_rejected'] as bool? ?? false,
+      hostDisconnected: j['host_disconnected'] == true,
       trustRejectReason: switch (j['trust_reject_reason']) {
         final String s when s.trim().isNotEmpty => s.trim(),
         _ => null,
@@ -1247,9 +1255,12 @@ class CoreSnapshot {
       hasSavedPassword:
           primary.hasSavedPassword || secondary.hasSavedPassword,
       autoPaired: primary.autoPaired || secondary.autoPaired,
-      thumbnailPath: primary.thumbnailPath.isNotEmpty
-          ? primary.thumbnailPath
-          : secondary.thumbnailPath,
+          thumbnailPath: primary.thumbnailPath.isNotEmpty
+              ? primary.thumbnailPath
+              : secondary.thumbnailPath,
+          thumbnailVersion: primary.thumbnailPath.isNotEmpty
+              ? primary.thumbnailVersion
+              : secondary.thumbnailVersion,
       fromAccount: primary.fromAccount || secondary.fromAccount,
       preferredConnectionMode: primary.preferredConnectionMode != 'auto'
           ? primary.preferredConnectionMode
@@ -1321,6 +1332,7 @@ class CoreSnapshot {
           hasSavedPassword: existing.hasSavedPassword,
           autoPaired: existing.autoPaired,
           thumbnailPath: existing.thumbnailPath,
+          thumbnailVersion: existing.thumbnailVersion,
           fromAccount: true,
           preferredConnectionMode: existing.preferredConnectionMode != 'auto'
               ? existing.preferredConnectionMode

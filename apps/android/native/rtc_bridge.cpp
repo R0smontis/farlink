@@ -236,6 +236,12 @@ void Data(const char* data, size_t size, const char*, size_t,
       ctx->owner->Event(4, data, size);
       return;
     }
+    if (message.is_object() && message.value("type", json{}) == "automation_result") {
+      if (size <= 131072) {
+        ctx->owner->Event(4, data, size);
+      }
+      return;
+    }
     if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview_chunk") {
       const uint64_t id = message.value("id", uint64_t{0});
       const size_t idx = message.value("index", size_t{0});

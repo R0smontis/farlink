@@ -39,10 +39,9 @@ struct DesktopApplication {
 nlohmann::json DesktopCapabilities();
 std::vector<DesktopApplication> DesktopInstalledApps();
 // One icon always fits a control frame beside its row.
-inline constexpr size_t kDesktopIconBase64 = 32000;
-// Icons are encoded at a small fixed edge so a page of shortcuts remains fast
-// and compact; callers may request any edge in the validated range.
-inline constexpr int kDesktopIconEdge = 48;
+inline constexpr size_t kDesktopIconBase64 = 48000;
+// Icons are encoded at 96x96 so high-DPI macOS and Windows tiles stay crisp.
+inline constexpr int kDesktopIconEdge = 96;
 // A base64 PNG of at most size x size pixels and kDesktopIconBase64 characters.
 std::string DesktopApplicationIcon(const DesktopApplication& app, int size);
 bool DesktopUninstaller(const std::string& name);

@@ -688,6 +688,33 @@ void ScreenCapturerDxgi::CaptureLoop() {
   auto request_present_at = started + kFirstPresentTimeout;
   unsigned acquire_failures = 0;
   auto cursor_revision = SharedDxgiCursorState().CursorVisibilityRevision();
+  // Elevate capture thread priority and register with MMCSS ("Games") so DWM
+  // desktop acquisition is scheduled ahead of background work under heavy GPU/CPU load.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  using AvSetMmThreadCharacteristicsWFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+  using AvRevertMmThreadCharacteristicsFn = BOOL(WINAPI*)(HANDLE);
+  HMODULE avrt_mod = LoadLibraryW(L"avrt.dll");
+  HANDLE mmcss_handle = nullptr;
+  AvRevertMmThreadCharacteristicsFn av_revert = nullptr;
+  if (avrt_mod) {
+    auto av_set = reinterpret_cast<AvSetMmThreadCharacteristicsWFn>(
+        GetProcAddress(avrt_mod, "AvSetMmThreadCharacteristicsW"));
+    av_revert = reinterpret_cast<AvRevertMmThreadCharacteristicsFn>(
+        GetProcAddress(avrt_mod, "AvRevertMmThreadCharacteristics"));
+    if (av_set) {
+      DWORD task_idx = 0;
+      mmcss_handle = av_set(L"Games", &task_idx);
+    }
+  }
+  struct MmcssGuard {
+    HANDLE handle;
+    AvRevertMmThreadCharacteristicsFn revert;
+    HMODULE mod;
+    ~MmcssGuard() {
+      if (handle && revert) revert(handle);
+      if (mod) FreeLibrary(mod);
+    }
+  } mmcss_guard{mmcss_handle, av_revert, avrt_mod};
   while (running_) {
     if (paused_) {
       if (cached_frame_valid)
@@ -998,10 +1025,27 @@ void ScreenCapturerDxgi::CaptureLoop() {
         }
       }
     }
+    bool needs_cpu_convert = false;
     if (!converted) {
-      if (StageTexture(desktop_bgra, desktop_bgra_desc))
-        cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
-                                  cursor_compositor, true_color, cached_planar);
+      if (StageTexture(desktop_bgra, desktop_bgra_desc)) {
+        // Flush the GPU copy and release the DXGI acquired frame BEFORE doing
+        // CPU Map()+YUV444 conversion so DWM and 3D games never stall waiting
+        // on our readback under high GPU load (04-04).
+        d3d_context_->Flush();
+        needs_cpu_convert = true;
+      }
+    }
+    // Release the DXGI frame immediately after GPU-side work is queued.
+    if (FAILED(ReleaseAcquiredFrame())) {
+      staging_current = false;
+      cached_frame_valid = false;
+      ReleaseDuplication();
+      next_topology_check = std::chrono::steady_clock::now();
+      continue;
+    }
+    if (needs_cpu_convert) {
+      cached_cpu = ConvertFrame(frame_monitor, cursor, &cursor_embedded,
+                                cursor_compositor, true_color, cached_planar);
       converted = cached_cpu || cached_planar;
       staging_current = converted;
     }
@@ -1021,14 +1065,6 @@ void ScreenCapturerDxgi::CaptureLoop() {
                  show_cursor_.load(std::memory_order_relaxed), cursor_embedded);
         last_logged_cursor_embedding_ = static_cast<int>(cursor_embedded);
       }
-    }
-    // A mode/desktop transition can invalidate the acquire during readback.
-    // Do not publish that frame if releasing it reports the lost capture.
-    if (FAILED(ReleaseAcquiredFrame())) {
-      staging_current = false;
-      ReleaseDuplication();
-      next_topology_check = std::chrono::steady_clock::now();
-      continue;
     }
     capture_lock.unlock();
 

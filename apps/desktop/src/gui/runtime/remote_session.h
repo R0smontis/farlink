@@ -164,6 +164,7 @@ struct RemoteSession {
   std::atomic<float> last_synced_pointer_x_{-1.0f};
   std::atomic<float> last_synced_pointer_y_{-1.0f};
   std::atomic<bool> host_restarting_{false};
+  std::atomic<bool> host_disconnected_{false};
   std::atomic<int64_t> host_restart_retry_after_ms_{3000};
   std::atomic<int64_t> host_restart_window_ms_{120000};
   std::string lan_endpoint_address_;

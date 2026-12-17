@@ -776,85 +776,51 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final appState = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final isMobile = appState.mobileViewer;
-    if (isMobile) {
-      final titleCtrl = TextEditingController();
-      final cmdCtrl = TextEditingController();
-      final res = await pushMobileSecondaryPage<({String title, String cmd})>(
-        context,
-        title: '添加快速启动项',
-        bodyBuilder: (_) => Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ShadInput(
-              controller: titleCtrl,
-              autofocus: true,
-              placeholder: const Text('名称（例如：终端 / VS Code）'),
-            ),
-            const SizedBox(height: 10),
-            ShadInput(
-              controller: cmdCtrl,
-              placeholder: const Text('路径或备注'),
-            ),
-          ],
-        ),
-        footerBuilder: (pageCtx) => Row(
-          children: [
-            Expanded(
-              child: ShadButton.outline(
-                onPressed: () => Navigator.of(pageCtx).pop(),
-                child: const Text('取消'),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: ShadButton(
-                onPressed: () {
-                  final t = titleCtrl.text.trim();
-                  if (t.isEmpty) return;
-                  Navigator.of(pageCtx).pop((
-                    title: t,
-                    cmd: cmdCtrl.text.trim(),
-                  ));
-                },
-                child: const Text('添加'),
-              ),
-            ),
-          ],
-        ),
-      );
-      titleCtrl.dispose();
-      cmdCtrl.dispose();
-      if (res != null && mounted) {
-        ctrl.addQuickLaunch(device.id, res.title, res.cmd);
-      }
-      return;
-    }
-
     final existingCommands = (appState.quickLaunchByDevice[device.id] ?? const [])
         .map((e) => e.command.toLowerCase())
         .where((c) => c.isNotEmpty)
         .toSet();
     final credentials = await _toolCredentials(device);
     if (credentials == null || !mounted) return;
-    final chosen = await showShadDialog<
-      List<({String title, String command, String iconBase64})>
-    >(
-      context: context,
-      builder: (_) => QuickLaunchPickerDialog(
-        device: device,
-        existingCommands: existingCommands,
-        loadApps: () => ctrl
-            .remoteInstalledApps(
-              device,
-              password: credentials.password,
-              rememberPassword: credentials.remember,
-            )
-            .map((apps) {
-              ctrl.refreshQuickLaunchIcons(device.id, apps);
-              return apps;
-            }),
-      ),
-    );
+    Stream<List<RemoteInstalledApp>> load() => ctrl
+        .remoteInstalledApps(
+          device,
+          password: credentials.password,
+          rememberPassword: credentials.remember,
+        )
+        .map((apps) {
+          ctrl.refreshQuickLaunchIcons(device.id, apps);
+          return apps;
+        });
+    final List<({String title, String command, String iconBase64})>? chosen;
+    if (isMobile) {
+      chosen = await pushMobileSecondaryPage<
+        List<({String title, String command, String iconBase64})>
+      >(
+        context,
+        title: '添加快速启动项',
+        bodyBuilder: (_) => SizedBox(
+          height: MediaQuery.sizeOf(context).height - 140,
+          child: QuickLaunchPickerDialog(
+            device: device,
+            existingCommands: existingCommands,
+            loadApps: load,
+            embedded: true,
+          ),
+        ),
+      );
+    } else {
+      chosen = await showShadDialog<
+        List<({String title, String command, String iconBase64})>
+      >(
+        context: context,
+        builder: (_) => QuickLaunchPickerDialog(
+          device: device,
+          existingCommands: existingCommands,
+          loadApps: load,
+        ),
+      );
+    }
     if (chosen != null && chosen.isNotEmpty && mounted) {
       ctrl.addQuickLaunchItems(device.id, chosen);
     }

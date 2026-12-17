@@ -15,6 +15,8 @@ class FarlinkNativeBridge {
   _mobileHandler;
   static VoidCallback? _onSessionWindowCloseRequested;
   static ValueChanged<bool>? _onSessionFullscreenChanged;
+  static double lastMacNotchHeight = 0.0;
+  static double lastMacNotchWidth = 0.0;
   static ValueChanged<bool>? _onSessionMaximizedChanged;
   static ValueChanged<bool>? _onSessionWindowFocusChanged;
   static VoidCallback? _onFileTransferWindowCloseRequested;
@@ -51,7 +53,12 @@ class FarlinkNativeBridge {
           _onFileTransferWindowCloseRequested?.call();
         case 'onSessionFullscreenChanged':
           if (call.arguments case final Map args) {
-            _onSessionFullscreenChanged?.call(args['fullscreen'] == true);
+            final full = args['fullscreen'] == true;
+            lastMacNotchHeight =
+                full ? ((args['notchHeight'] as num?)?.toDouble() ?? 0.0) : 0.0;
+            lastMacNotchWidth =
+                full ? ((args['notchWidth'] as num?)?.toDouble() ?? 0.0) : 0.0;
+            _onSessionFullscreenChanged?.call(full);
           }
         case 'onSessionMaximizedChanged':
           if (call.arguments case final Map args) {
@@ -460,6 +467,7 @@ class FarlinkNativeBridge {
       ok =
           await _channel.invokeMethod<bool>('setSystemKeyCapture', {
             'enabled': enabled,
+            'captureFunctionKeys': true,
           }) ==
           true;
     } on MissingPluginException {

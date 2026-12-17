@@ -13,7 +13,7 @@ class IncomingSessionsButton extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final count = ref.watch(
       farlinkControllerProvider.select(
-        (s) => s.snapshot.incomingSessions.length,
+        (s) => s.snapshot.incomingSessions.where((r) => !r.dataOnly).length,
       ),
     );
     if (count == 0) return const SizedBox.shrink();
@@ -41,7 +41,9 @@ class _IncomingSessionsDialog extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final rows = ref.watch(
-      farlinkControllerProvider.select((s) => s.snapshot.incomingSessions),
+      farlinkControllerProvider.select(
+        (s) => s.snapshot.incomingSessions.where((r) => !r.dataOnly).toList(),
+      ),
     );
     Future<void> confirm(List<IncomingSession> targets) async {
       final ok = await showShadDialog<bool>(

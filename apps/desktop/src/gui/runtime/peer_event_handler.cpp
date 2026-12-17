@@ -530,6 +530,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           }
         }
 
+        props->host_disconnected_.store(false, std::memory_order_release);
         props->connection_established_ = true;
         // Ice-ready anchor for the first-presented observability line.
         props->session_observability_->connected_since_epoch_ns.store(
@@ -543,6 +544,10 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       case MiniRtcConnectionStatus::MiniRtcConnectionDisconnected:
       case MiniRtcConnectionStatus::MiniRtcConnectionFailed:
       case MiniRtcConnectionStatus::MiniRtcConnectionClosed: {
+        if (status == MiniRtcConnectionStatus::MiniRtcConnectionClosed &&
+            !props->closing_) {
+          props->host_disconnected_.store(true, std::memory_order_release);
+        }
         // The disconnect path clears every per-session accumulator below,
         // including the transport codec report the session summary reads.
         // Capture both before any reset runs: the summary emitted at the

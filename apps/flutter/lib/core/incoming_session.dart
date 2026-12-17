@@ -9,6 +9,7 @@ class IncomingSession {
     required this.startedAt,
     required this.elapsed,
     required this.canDisconnect,
+    this.dataOnly = false,
     this.clipboardEnabled,
     this.canSendFiles = false,
   });
@@ -19,6 +20,7 @@ class IncomingSession {
   final DateTime startedAt;
   final Duration elapsed;
   final bool canDisconnect;
+  final bool dataOnly;
   final bool? clipboardEnabled;
   final bool canSendFiles;
 
@@ -48,6 +50,7 @@ class IncomingSession {
             startedAt: DateTime.fromMillisecondsSinceEpoch(start),
             elapsed: Duration(seconds: seconds),
             canDisconnect: row['can_disconnect'] == true,
+            dataOnly: row['data_only'] == true,
             canSendFiles: row['can_send_files'] == true,
             clipboardEnabled:
                 row['clipboard_available'] == true &&

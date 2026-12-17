@@ -52,11 +52,28 @@ class WindowsCursorState {
     state->image_scale = 1.0f;
     state->hidden_reason = CursorHiddenReason::unspecified;
     if (!showing) {
+      // Distinguish real game pointer capture (which confines the cursor via
+      // ClipCursor or locks it inside a window) from web video players that
+      // merely call ShowCursor(FALSE) while idle without confining it.
+      bool confined = false;
+      RECT clip{};
+      if (GetClipCursor(&clip)) {
+        const int v_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int v_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const int c_w = clip.right - clip.left;
+        const int c_h = clip.bottom - clip.top;
+        if (v_w > 0 && v_h > 0 && c_w > 0 && c_h > 0 &&
+            (c_w < v_w - 4 || c_h < v_h - 4)) {
+          confined = true;
+        }
+      }
       state->hidden_reason = (info.flags & CURSOR_SUPPRESSED)
                                  ? CursorHiddenReason::system_suppressed
                              : NoPointingDevice()
                                  ? CursorHiddenReason::no_pointing_device
-                                 : CursorHiddenReason::system_hidden;
+                             : confined
+                                 ? CursorHiddenReason::system_hidden
+                                 : CursorHiddenReason::unspecified;
     }
     // Keep the semantic fallback even when sending the host's system artwork.
     // In custom-only mode, distinguish IDC_ARROW from unmapped application art.
@@ -188,6 +205,11 @@ class WindowsCursorState {
         GetDIBits(hdc, ii.hbmMask, 0, raw_h, mask_bgra.data(), &bi,
                   DIB_RGB_COLORS);
       }
+      bool has_color_invert = false;
+      std::vector<uint8_t> invert_mask;
+      if (!has_alpha && !mask_bgra.empty()) {
+        invert_mask.assign(static_cast<size_t>(raw_w) * raw_h, 0);
+      }
       for (size_t p = 0; p < static_cast<size_t>(raw_w) * raw_h; ++p) {
         const size_t i = p * 4;
         rgba[i + 0] = bgra[i + 2];
@@ -196,9 +218,53 @@ class WindowsCursorState {
         if (has_alpha) {
           rgba[i + 3] = bgra[i + 3];
         } else if (!mask_bgra.empty()) {
-          rgba[i + 3] = (mask_bgra[i] == 0) ? 255 : 0;
+          const bool and_bit = mask_bgra[i] != 0;
+          const bool xor_nonzero =
+              (bgra[i + 0] | bgra[i + 1] | bgra[i + 2]) != 0;
+          if (!and_bit) {
+            rgba[i + 3] = 255;
+          } else if (xor_nonzero) {
+            // Windows 11 IDC_IBEAM is a 32-bpp color cursor with alpha==0,
+            // AND==1, and white RGB for XOR-invert glyph pixels. Render a
+            // crisp dark core with a 1px white halo so it never vanishes.
+            rgba[i + 0] = 16;
+            rgba[i + 1] = 16;
+            rgba[i + 2] = 16;
+            rgba[i + 3] = 255;
+            invert_mask[p] = 1;
+            has_color_invert = true;
+          } else {
+            rgba[i + 3] = 0;
+          }
         } else {
           rgba[i + 3] = 255;
+        }
+      }
+      if (has_color_invert) {
+        for (int y = 0; y < raw_h; ++y) {
+          for (int x = 0; x < raw_w; ++x) {
+            const size_t p =
+                static_cast<size_t>(y) * static_cast<size_t>(raw_w) +
+                static_cast<size_t>(x);
+            if (!invert_mask[p]) continue;
+            for (int dy = -1; dy <= 1; ++dy) {
+              const int ny = y + dy;
+              if (ny < 0 || ny >= raw_h) continue;
+              for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const int nx = x + dx;
+                if (nx < 0 || nx >= raw_w) continue;
+                const size_t ni =
+                    (static_cast<size_t>(ny) * static_cast<size_t>(raw_w) +
+                     static_cast<size_t>(nx)) * 4;
+                if (rgba[ni + 3] != 0) continue;
+                rgba[ni + 0] = 255;
+                rgba[ni + 1] = 255;
+                rgba[ni + 2] = 255;
+                rgba[ni + 3] = 255;
+              }
+            }
+          }
         }
       }
     } else if (ii.hbmMask) {

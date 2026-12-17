@@ -5,6 +5,7 @@ import Cocoa
 import CoreGraphics
 import CoreVideo
 import FlutterMacOS
+import IOKit.hid
 
 // MARK: - Zero-Copy CVPixelBuffer FlutterTexture
 
@@ -32,6 +33,21 @@ private typealias FarlinkShellDragViewC = @convention(c) (
 private typealias FlutterEngineWindowKeyNotifyC = @convention(c) (
   AnyObject, Selector, Int64
 ) -> Void
+
+/// Session window subclass that remains key/main while borderless (for true
+/// notch-spanning fullscreen on MacBook Pro) and routes green-button
+/// toggleFullScreen through the plugin's fullscreen handler.
+final class FarlinkSessionWindow: NSWindow {
+  var onToggleFullScreenOverride: (() -> Bool)?
+
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+
+  override func toggleFullScreen(_ sender: Any?) {
+    if onToggleFullScreenOverride?() == true { return }
+    super.toggleFullScreen(sender)
+  }
+}
 
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
@@ -132,14 +148,18 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var savedPreSessionMinSize: NSSize?
   private var mainWindowObservers: [NSObjectProtocol] = []
   private var preFullscreenFrame: NSRect?
+  private var preFullscreenStyleMask: NSWindow.StyleMask?
+  private var notchFullscreenActive = false
   // True when the session window was opened at (or moved to) a user-saved
   // frame; auto aspect fitting must not recenter or overwrite it.
   private var userFrameRestored = false
   private var captureSystemKeys = false
   private var captureOptionTab = true
-  private var captureFunctionKeys = false
+  private var captureFunctionKeys = true
   private var systemKeyTap: CFMachPort?
   private var systemKeySource: CFRunLoopSource?
+  private var capsLockHidManager: IOHIDManager?
+  private var capsLockHidDown = false
   private var interceptedKeys: [Int: Int] = [:]
   private var pointerLocked = false
   private var cursorHiddenForLock = false
@@ -368,7 +388,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
     case "setSystemKeyCapture":
       captureOptionTab = args["captureOptionTab"] as? Bool ?? true
-      captureFunctionKeys = args["captureFunctionKeys"] as? Bool ?? false
+      captureFunctionKeys = args["captureFunctionKeys"] as? Bool ?? true
       result(setSystemKeyCapture(args["enabled"] as? Bool == true))
 
     case "setRemoteCursor":
@@ -553,10 +573,63 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     systemKeySource = source
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     CGEvent.tapEnable(tap: tap, enable: true)
+    startCapsLockHidMonitor()
     return true
   }
 
+  private func startCapsLockHidMonitor() {
+    guard capsLockHidManager == nil else { return }
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    let match: [[String: Any]] = [[
+      kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+      kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
+    ]]
+    IOHIDManagerSetDeviceMatchingMultiple(manager, match as CFArray)
+    let cb: IOHIDValueCallback = { context, _, _, value in
+      guard let context else { return }
+      let plugin = Unmanaged<FarlinkNativePlugin>.fromOpaque(context).takeUnretainedValue()
+      let elem = IOHIDValueGetElement(value)
+      guard IOHIDElementGetUsagePage(elem) == UInt32(kHIDPage_KeyboardOrKeypad),
+            IOHIDElementGetUsage(elem) == UInt32(kHIDUsage_KeyboardCapsLock) else { return }
+      let down = IOHIDValueGetIntegerValue(value) != 0
+      DispatchQueue.main.async { [weak plugin] in
+        guard let plugin, plugin.captureSystemKeys, plugin.sessionHasFocus else { return }
+        if plugin.capsLockHidDown == down { return }
+        plugin.capsLockHidDown = down
+        plugin.sendInterceptedKey(0x14, down: down, flags: [])
+      }
+    }
+    IOHIDManagerRegisterInputValueCallback(
+      manager, cb, Unmanaged.passUnretained(self).toOpaque()
+    )
+    IOHIDManagerScheduleWithRunLoop(
+      manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue
+    )
+    if IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess {
+      capsLockHidManager = manager
+    } else {
+      IOHIDManagerUnscheduleFromRunLoop(
+        manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue
+      )
+    }
+  }
+
+  private func stopCapsLockHidMonitor() {
+    if capsLockHidDown {
+      capsLockHidDown = false
+      sendInterceptedKey(0x14, down: false, flags: [])
+    }
+    if let manager = capsLockHidManager {
+      IOHIDManagerUnscheduleFromRunLoop(
+        manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue
+      )
+      IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+      capsLockHidManager = nil
+    }
+  }
+
   private func stopSystemKeyTap() {
+    stopCapsLockHidMonitor()
     if let tap = systemKeyTap {
       CGEvent.tapEnable(tap: tap, enable: false)
       CFMachPortInvalidate(tap)
@@ -1035,7 +1108,29 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     )
     var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
     if forSession { style.insert(.fullSizeContentView) }
-    let win = NSWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
+    let win: NSWindow
+    if forSession {
+      let sw = FarlinkSessionWindow(
+        contentRect: initialRect, styleMask: style, backing: .buffered, defer: false
+      )
+      sw.onToggleFullScreenOverride = { [weak self] in
+        guard let self else { return false }
+        let screen = sw.screen ?? NSScreen.main
+        let hasNotch = (screen?.safeAreaInsets.top ?? 0) > 0
+        if self.notchFullscreenActive {
+          self.setSessionFullscreen(enabled: false)
+          return true
+        }
+        if hasNotch && !sw.styleMask.contains(.fullScreen) {
+          self.setSessionFullscreen(enabled: true)
+          return true
+        }
+        return false
+      }
+      win = sw
+    } else {
+      win = NSWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
+    }
     win.isReleasedWhenClosed = false
     win.tabbingMode = .disallowed
     win.title = title
@@ -1100,6 +1195,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func closeSessionWindow() {
+    if notchFullscreenActive {
+      notchFullscreenActive = false
+      preFullscreenStyleMask = nil
+      preFullscreenFrame = nil
+      NSApp.presentationOptions = []
+    }
     setSystemKeyCapture(false)
     clearRemoteCursor()
     unlockPointer()
@@ -1159,6 +1260,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }
     if win === sessionWindow {
+      if notchFullscreenActive {
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        if let screen = win.screen ?? NSScreen.main, win.frame != screen.frame {
+          win.setFrame(screen.frame, display: false)
+        }
+      }
       startSystemKeyTap()
       channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
     }
@@ -1170,6 +1277,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: false)
     }
     if win === sessionWindow {
+      if notchFullscreenActive {
+        NSApp.presentationOptions = []
+      }
       stopSystemKeyTap()
       suspendPointer()
       channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": false])
@@ -1185,9 +1295,63 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   private func setSessionFullscreen(enabled: Bool) {
     guard let win = sessionWindow else { return }
-    let isFull = win.styleMask.contains(.fullScreen)
-    if isFull != enabled {
+    let screen = win.screen ?? NSScreen.main
+    let safeTop = Double(screen?.safeAreaInsets.top ?? 0)
+    if enabled {
+      if notchFullscreenActive || win.styleMask.contains(.fullScreen) { return }
+      if safeTop > 0, let screen {
+        // On notched MacBooks, macOS native Spaces fullscreen black-bars the
+        // notch strip by default. Use a borderless window covering the full
+        // screen.frame so the info-only top bar renders inside the notch ears.
+        preFullscreenFrame = win.frame
+        preFullscreenStyleMask = win.styleMask
+        notchFullscreenActive = true
+        win.styleMask = [.borderless, .fullSizeContentView]
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        win.setFrame(screen.frame, display: true)
+        win.makeKeyAndOrderFront(nil)
+        var notchWidth = 200.0
+        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+          let gap = Double(right.minX - left.maxX)
+          if gap > 40 && gap < Double(screen.frame.width) * 0.6 {
+            notchWidth = gap
+          }
+        }
+        channel.invokeMethod("onSessionFullscreenChanged", arguments: [
+          "fullscreen": true,
+          "notchHeight": safeTop,
+          "notchWidth": notchWidth,
+        ])
+        return
+      }
       win.toggleFullScreen(nil)
+    } else {
+      if notchFullscreenActive {
+        notchFullscreenActive = false
+        NSApp.presentationOptions = []
+        let restoredStyle = preFullscreenStyleMask ??
+          [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        preFullscreenStyleMask = nil
+        win.styleMask = restoredStyle
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        if let frame = preFullscreenFrame {
+          win.setFrame(frame, display: true)
+          preFullscreenFrame = nil
+        }
+        win.makeKeyAndOrderFront(nil)
+        channel.invokeMethod("onSessionFullscreenChanged", arguments: [
+          "fullscreen": false,
+          "notchHeight": 0.0,
+          "notchWidth": 0.0,
+        ])
+        return
+      }
+      if win.styleMask.contains(.fullScreen) {
+        win.toggleFullScreen(nil)
+      }
     }
   }
 

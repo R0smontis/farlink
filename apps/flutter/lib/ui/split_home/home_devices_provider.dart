@@ -100,6 +100,7 @@ bool _sameRecent(DeviceEntry a, DeviceEntry b) =>
     a.hasSavedPassword == b.hasSavedPassword &&
     a.autoPaired == b.autoPaired &&
     a.thumbnailPath == b.thumbnailPath &&
+    a.thumbnailVersion == b.thumbnailVersion &&
     a.fromAccount == b.fromAccount &&
     a.preferredConnectionMode == b.preferredConnectionMode &&
     a.preferredLanAddress == b.preferredLanAddress &&

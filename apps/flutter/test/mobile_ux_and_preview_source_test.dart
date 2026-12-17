@@ -43,7 +43,30 @@ class _MobileTestController extends FarlinkController {
   }
 
   final List<({int flag, double x, double y, double wheel})> mouseEvents = [];
+  final List<({String kind, int phase, double x, double y, double delta, double dx, double dy})>
+      trackpadGestures = [];
   final List<String> previewSourceWrites = [];
+
+  @override
+  void sendTrackpadGesture({
+    required String kind,
+    required int phase,
+    required double normX,
+    required double normY,
+    double delta = 0.0,
+    double dx = 0.0,
+    double dy = 0.0,
+  }) {
+    trackpadGestures.add((
+      kind: kind,
+      phase: phase,
+      x: normX,
+      y: normY,
+      delta: delta,
+      dx: dx,
+      dy: dy,
+    ));
+  }
 
   @override
   void sendMouse({
@@ -534,13 +557,16 @@ void main() {
       await tester.sendEventToBinding(trackpad.panZoomEnd());
       await tester.pump();
 
-      final vert = ctrl.mouseEvents.where((e) => e.flag == 7).toList();
-      final horiz = ctrl.mouseEvents.where((e) => e.flag == 8).toList();
-      expect(vert, hasLength(2));
-      expect(vert.first.wheel, closeTo(-24.0 * 2.4, 0.01));
-      expect(vert.last.wheel, closeTo(-16.0 * 2.4, 0.01));
-      expect(horiz, hasLength(1));
-      expect(horiz.single.wheel, closeTo(16.0 * 2.4, 0.01));
+      final scrolls = ctrl.trackpadGestures.where((g) => g.kind == 'scroll').toList();
+      final pinches = ctrl.trackpadGestures.where((g) => g.kind == 'pinch').toList();
+      expect(pinches, isEmpty);
+      expect(scrolls.first.phase, 0);
+      expect(scrolls.last.phase, 2);
+      final updates = scrolls.where((g) => g.phase == 1).toList();
+      expect(updates, hasLength(3));
+      expect(updates[0].dy, closeTo(-24.0 * 1.8, 0.01));
+      expect(updates[1].dx, closeTo(16.0 * 1.8, 0.01));
+      expect(updates[2].dy, closeTo(-16.0 * 1.8, 0.01));
 
     },
   );

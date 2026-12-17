@@ -30,6 +30,11 @@
 #include "platform.h"
 #include "platform/common/desktop_wallpaper_preview.h"
 #include "platform/host_annotation_overlay.h"
+#ifdef _WIN32
+#include "platform/windows/input/windows_input_injector.h"
+#elif defined(__APPLE__)
+#include <ApplicationServices/ApplicationServices.h>
+#endif
 #include "platform/windows/service/remote_service_command.h"
 #include "screen_lock.h"
 #include "rd_log.h"
@@ -367,6 +372,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
   MiniRtcPeerPtr* bound_peer =
       handler->IsDirect() ? handler->DirectPeer() : runtime->peer_;
   std::string json_str(data, size);
+  if (json_str.find("\"host_disconnect\"") != std::string::npos) {
+    if (viewer && source_id == viewer->control_data_label_) {
+      const auto msg = nlohmann::json::parse(json_str, nullptr, false);
+      if (msg.is_object() && msg.value("type", nlohmann::json{}) == "host_disconnect") {
+        viewer->host_disconnected_.store(true, std::memory_order_release);
+        LOG_INFO("Remote host explicitly disconnected controller: id={}", remote_id);
+        return;
+      }
+    }
+  }
   if (json_str.find("\"host_restarting\"") != std::string::npos) {
     if (viewer && source_id == viewer->control_data_label_) {
       if (const auto notice = updates::ParseHostRestartingMessage(json_str)) {
@@ -443,6 +458,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!subscription) return;
     runtime->transfers_.SetControllerWatchOnly(
         remote_id, preview_json.value("watch_only", nlohmann::json{}));
+    {
+      std::unique_lock lock(runtime->connection_status_mutex_);
+      runtime->incoming_sessions_.SetDataOnly(
+          remote_id, subscription->fps == 0 && !subscription->audio);
+    }
     if (runtime->managed_host_frontend_ && !handler->IsDirect()) {
       runtime->preview_subscriptions_.Set(remote_id, *subscription);
       if (subscription->audio) runtime->devices_.StartSpeakerCapturer();
@@ -522,6 +542,86 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (json_str.find("\"kind\"") != std::string::npos) {
+    const auto gesture = nlohmann::json::parse(json_str, nullptr, false);
+    if (gesture.is_object() &&
+        gesture.value("type", -1) ==
+            static_cast<int>(ControlType::trackpad_gesture)) {
+      if (!viewer && source_id == runtime->control_data_label_ &&
+          runtime->IsAuthorizedController(remote_id) &&
+          !runtime->incoming_sessions_.WatchOnly(remote_id)) {
+        const std::string kind = gesture.value("kind", std::string{});
+        const int phase = gesture.value("phase", 1);
+        const double nx = std::clamp(gesture.value("x", 0.5), 0.0, 1.0);
+        const double ny = std::clamp(gesture.value("y", 0.5), 0.0, 1.0);
+        const double delta = gesture.value("delta", 0.0);
+        const double dx = gesture.value("dx", 0.0);
+        const double dy = gesture.value("dy", 0.0);
+        int display_id = runtime->selected_display_.load();
+        if (gesture.contains("display_id") &&
+            gesture["display_id"].is_number_integer()) {
+          display_id = gesture["display_id"].get<int>();
+        }
+        auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
+        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+          bounds = runtime->devices_.DisplayBoundsAt(0);
+        }
+        const int sx = bounds.left +
+            static_cast<int>(std::lround(nx * (std::max)(1, bounds.right - bounds.left - 1)));
+        const int sy = bounds.top +
+            static_cast<int>(std::lround(ny * (std::max)(1, bounds.bottom - bounds.top - 1)));
+#ifdef _WIN32
+        if (!runtime->managed_host_frontend_ || handler->IsDirect()) {
+          InjectTrackpadGestureOnUserDesktop(
+              sx, sy, kind == "pinch", phase, delta, dx, dy);
+        }
+#elif defined(__APPLE__)
+        if (CGEventSourceRef source =
+                CGEventSourceCreate(kCGEventSourceStateHIDSystemState)) {
+          const CGPoint pt = CGPointMake(sx, sy);
+          if (kind == "pinch") {
+            // Native macOS Trackpad Zoom Gesture (NSEventTypeGesture / kIOHIDEventTypeZoom).
+            if (CGEventRef ev = CGEventCreate(source)) {
+              CGEventSetType(ev, static_cast<CGEventType>(29));
+              CGEventSetLocation(ev, pt);
+              CGEventSetIntegerValueField(ev, static_cast<CGEventField>(110), 8);
+              CGEventSetDoubleValueField(ev, static_cast<CGEventField>(113),
+                                         phase == 1 ? delta : 0.0);
+              const int64_t cg_phase = (phase == 0) ? 1 : (phase == 2 ? 4 : 2);
+              CGEventSetIntegerValueField(ev, static_cast<CGEventField>(132), cg_phase);
+              CGEventPost(kCGHIDEventTap, ev);
+              CFRelease(ev);
+            }
+          } else if (kind == "scroll") {
+            if (CGEventRef ev = CGEventCreateScrollWheelEvent2(
+                    source, kCGScrollEventUnitPixel, 2, 0, 0, 0)) {
+              CGEventSetLocation(ev, pt);
+              CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+              const int64_t cg_phase = (phase == 0) ? 1 : (phase == 2 ? 4 : 2);
+              CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, cg_phase);
+              if (phase == 1) {
+                CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1,
+                                            static_cast<int64_t>(std::llround(dy)));
+                CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2,
+                                            static_cast<int64_t>(std::llround(dx)));
+                CGEventSetIntegerValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1,
+                                            static_cast<int64_t>(dy * 65536.0));
+                CGEventSetIntegerValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2,
+                                            static_cast<int64_t>(dx * 65536.0));
+                CGEventSetDoubleValueField(ev, kCGScrollWheelEventPointDeltaAxis1, dy);
+                CGEventSetDoubleValueField(ev, kCGScrollWheelEventPointDeltaAxis2, dx);
+              }
+              CGEventPost(kCGHIDEventTap, ev);
+              CFRelease(ev);
+            }
+          }
+          CFRelease(source);
+        }
+#endif
+      }
+      return;
+    }
+  }
   if (json_str.find("\"action\"") != std::string::npos) {
     const auto annotation = nlohmann::json::parse(json_str, nullptr, false);
     if (IsRemoteAnnotationMessage(annotation)) {
@@ -564,6 +664,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
                   bounds.bottom <= bounds.top) {
                 bounds = runtime->devices_.DisplayBoundsAt(0);
               }
+#ifdef _WIN32
+              if ((bounds.right <= bounds.left || bounds.bottom <= bounds.top) &&
+                  runtime->managed_host_frontend_) {
+                std::lock_guard lock(runtime->local_host_state_mutex_);
+                bounds = runtime->mirrored_drag_bounds_;
+              }
+              if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+                const int sw = GetSystemMetrics(SM_CXSCREEN);
+                const int sh = GetSystemMetrics(SM_CYSCREEN);
+                if (sw > 0 && sh > 0) bounds = {0, 0, sw, sh};
+              }
+#endif
               const int width = bounds.right - bounds.left;
               const int height = bounds.bottom - bounds.top;
               if (width > 0 && height > 0) {

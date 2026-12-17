@@ -183,6 +183,179 @@ class UserDesktopInputWorker {
 
 }  // namespace
 
+namespace {
+struct WinTrackpadPinchState {
+  bool initialized = false;
+  bool available = false;
+  bool active = false;
+  int center_x = 0;
+  int center_y = 0;
+  double radius = 100.0;
+  double scroll_rem_x = 0.0;
+  double scroll_rem_y = 0.0;
+};
+
+WinTrackpadPinchState& TrackpadState() {
+  static WinTrackpadPinchState state;
+  return state;
+}
+
+bool EnsureTouchInjectionInitialized(WinTrackpadPinchState& state) {
+  if (state.initialized) return state.available;
+  state.initialized = true;
+  using InitTouchFn = BOOL(WINAPI*)(UINT32, DWORD);
+  static const auto init_fn = reinterpret_cast<InitTouchFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "InitializeTouchInjection"));
+  if (!init_fn) {
+    state.available = false;
+    return false;
+  }
+  state.available = init_fn(2, TOUCH_FEEDBACK_NONE) != FALSE;
+  return state.available;
+}
+
+bool InjectTwoFingerContacts(int cx, int cy, double radius, DWORD flags) {
+  using InjectTouchFn = BOOL(WINAPI*)(UINT32, const POINTER_TOUCH_INFO*);
+  static const auto inject_fn = reinterpret_cast<InjectTouchFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "InjectTouchInput"));
+  if (!inject_fn) return false;
+  const int v_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  const int v_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int v_right = v_left + GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1;
+  const int v_bottom = v_top + GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1;
+  const int r = static_cast<int>(std::clamp(radius, 16.0, 480.0));
+  POINTER_TOUCH_INFO contacts[2]{};
+  for (int i = 0; i < 2; ++i) {
+    auto& c = contacts[i];
+    c.pointerInfo.pointerType = PT_TOUCH;
+    c.pointerInfo.pointerId = static_cast<UINT32>(i);
+    c.pointerInfo.pointerFlags = flags;
+    const int px = std::clamp(cx + (i == 0 ? -r : r), v_left, v_right);
+    const int py = std::clamp(cy, v_top, v_bottom);
+    c.pointerInfo.ptPixelLocation.x = px;
+    c.pointerInfo.ptPixelLocation.y = py;
+    c.touchFlags = TOUCH_FLAG_NONE;
+    c.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
+    c.pressure = 512;
+    c.rcContact.left = px - 2;
+    c.rcContact.right = px + 2;
+    c.rcContact.top = py - 2;
+    c.rcContact.bottom = py + 2;
+  }
+  return inject_fn(2, contacts) != FALSE;
+}
+
+bool RunTrackpadGestureOnCurrentDesktop(int screen_x, int screen_y,
+                                        bool is_pinch, int phase,
+                                        double delta, double dx, double dy) {
+  static std::mutex gesture_mutex;
+  std::lock_guard<std::mutex> lock(gesture_mutex);
+  auto& st = TrackpadState();
+  if (is_pinch) {
+    if (!EnsureTouchInjectionInitialized(st)) {
+      // Fallback for restricted/legacy desktops without touch injection.
+      if (phase == 1 && delta != 0.0) {
+        INPUT seq[3]{};
+        seq[0].type = INPUT_KEYBOARD;
+        seq[0].ki.wVk = VK_CONTROL;
+        seq[1].type = INPUT_MOUSE;
+        seq[1].mi.dwFlags = MOUSEEVENTF_WHEEL;
+        seq[1].mi.mouseData = static_cast<DWORD>(
+            std::clamp(static_cast<int>(std::lround(delta * 480.0)), -240, 240));
+        seq[2].type = INPUT_KEYBOARD;
+        seq[2].ki.wVk = VK_CONTROL;
+        seq[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        return SendInput(3, seq, sizeof(INPUT)) == 3;
+      }
+      return true;
+    }
+    if (phase == 0) {
+      if (st.active) {
+        InjectTwoFingerContacts(st.center_x, st.center_y, st.radius, POINTER_FLAG_UP);
+      }
+      st.center_x = screen_x;
+      st.center_y = screen_y;
+      st.radius = 110.0;
+      st.active = InjectTwoFingerContacts(
+          st.center_x, st.center_y, st.radius,
+          POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+      return st.active;
+    }
+    if (phase == 1) {
+      if (!st.active) {
+        st.center_x = screen_x;
+        st.center_y = screen_y;
+        st.radius = 110.0;
+        st.active = InjectTwoFingerContacts(
+            st.center_x, st.center_y, st.radius,
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+        if (!st.active) return false;
+      }
+      // Exponential scaling matches macOS/Windows Precision Touchpad pinch feel.
+      const double clamped = std::clamp(delta, -0.5, 0.5);
+      st.radius = std::clamp(st.radius * std::exp(clamped * 1.4), 20.0, 460.0);
+      return InjectTwoFingerContacts(
+          st.center_x, st.center_y, st.radius,
+          POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+    }
+    if (st.active) {
+      st.active = false;
+      return InjectTwoFingerContacts(st.center_x, st.center_y, st.radius,
+                                     POINTER_FLAG_UP);
+    }
+    return true;
+  }
+
+  // Two-finger smooth scroll: emit atomic dual-axis sub-notch WHEEL_DELTA
+  // events (down to +-1 unit) matching Windows Precision Touchpad output.
+  if (phase == 0 || phase == 2) {
+    st.scroll_rem_x = 0.0;
+    st.scroll_rem_y = 0.0;
+    return true;
+  }
+  constexpr double kUnitsPerPixel = 2.2;
+  if (st.scroll_rem_y * dy < 0.0) st.scroll_rem_y = 0.0;
+  if (st.scroll_rem_x * dx < 0.0) st.scroll_rem_x = 0.0;
+  st.scroll_rem_y += dy * kUnitsPerPixel;
+  st.scroll_rem_x += dx * kUnitsPerPixel;
+  const int uy = static_cast<int>(st.scroll_rem_y);
+  const int ux = static_cast<int>(st.scroll_rem_x);
+  st.scroll_rem_y -= uy;
+  st.scroll_rem_x -= ux;
+  INPUT batch[2]{};
+  UINT count = 0;
+  if (uy != 0) {
+    batch[count].type = INPUT_MOUSE;
+    batch[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
+    batch[count].mi.mouseData = static_cast<DWORD>(uy);
+    ++count;
+  }
+  if (ux != 0) {
+    batch[count].type = INPUT_MOUSE;
+    batch[count].mi.dwFlags = MOUSEEVENTF_HWHEEL;
+    batch[count].mi.mouseData = static_cast<DWORD>(ux);
+    ++count;
+  }
+  if (count == 0) return true;
+  return SendInput(count, batch, sizeof(INPUT)) == count;
+}
+}  // namespace
+
+bool InjectTrackpadGestureOnUserDesktop(int screen_x, int screen_y,
+                                        bool is_pinch, int phase,
+                                        double delta, double dx, double dy) {
+  if (!IsCurrentSessionUnlocked()) return false;
+  ScopedInteractiveDesktop desktop;
+  if (!IsCurrentThreadOnActiveDefaultDesktop()) {
+    if (!desktop.Bind(L"") || !desktop.IsReceivingInput() ||
+        _wcsicmp(desktop.name().c_str(), L"Default") != 0) {
+      return false;
+    }
+  }
+  return RunTrackpadGestureOnCurrentDesktop(screen_x, screen_y, is_pinch, phase,
+                                            delta, dx, dy);
+}
+
 UINT SendInputOnUserDesktop(const INPUT& input) {
   INPUT copy = input;
   return SendInputOnUserDesktop(&copy, 1);

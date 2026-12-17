@@ -20,6 +20,7 @@ class IncomingSessions {
     uint64_t clipboard_grant = 0;
     bool clipboard_requested = true;
     bool watch_only = false;
+    bool data_only = false;
   };
 
   void Connected(const std::string& id, uint64_t transport) {
@@ -55,6 +56,12 @@ class IncomingSessions {
     if (it == rows_.end() || it->second.watch_only == watch_only) return false;
     it->second.watch_only = watch_only;
     UpdateClipboardGrant(it->second);
+    return true;
+  }
+  bool SetDataOnly(const std::string& id, bool data_only) {
+    auto it = rows_.find(id);
+    if (it == rows_.end() || it->second.data_only == data_only) return false;
+    it->second.data_only = data_only;
     return true;
   }
   bool WatchOnly(const std::string& id) const {

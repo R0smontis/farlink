@@ -250,9 +250,22 @@ class _DesktopPreviewArea extends StatefulWidget {
 
 class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
   bool _hovered = false;
+  String _lastEvictedThumbKey = '';
+
+  void _evictIfThumbnailUpdated() {
+    final path = widget.device.thumbnailPath;
+    final ver = widget.device.thumbnailVersion;
+    if (path.isEmpty) return;
+    final key = '$path|$ver';
+    if (_lastEvictedThumbKey.isNotEmpty && _lastEvictedThumbKey != key) {
+      FileImage(File(path)).evict();
+    }
+    _lastEvictedThumbKey = key;
+  }
 
   @override
   Widget build(BuildContext context) {
+    _evictIfThumbnailUpdated();
     final tokens = FarlinkTokens.of(context);
     final thumbFile = widget.device.thumbnailPath.isNotEmpty
         ? File(widget.device.thumbnailPath)
@@ -288,7 +301,11 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                         : 0.45,
                     child: Image.file(
                       thumbFile,
+                      key: ValueKey(
+                        '${widget.device.thumbnailPath}|${widget.device.thumbnailVersion}',
+                      ),
                       fit: BoxFit.cover,
+                      gaplessPlayback: true,
                       errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                     ),
                   ),

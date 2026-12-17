@@ -45,7 +45,7 @@ namespace fs = std::filesystem;
 constexpr size_t kPageEntries = 512;
 // Keep every file_browser JSON frame safely below KCP's 127-fragment cap
 // (~139 KiB at MAX_NALU_LEN=1150) so rich thumbnail pages never fail ikcp_send.
-constexpr size_t kPageBytes = 92000;
+constexpr size_t kPageBytes = 88000;
 constexpr size_t kThumbnailBatch = 32;
 constexpr size_t kThumbnailBytes = 24 * 1024;  // 32 KiB after base64.
 // The system's picture of a file or folder: a preview where the platform has

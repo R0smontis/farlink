@@ -20,6 +20,7 @@ class QuickLaunchPickerDialog extends StatefulWidget {
     required this.device,
     required this.loadApps,
     this.existingCommands = const {},
+    this.embedded = false,
   });
 
   final DeviceEntry device;
@@ -27,6 +28,7 @@ class QuickLaunchPickerDialog extends StatefulWidget {
   /// Every application by name first, then the same list again as icons arrive.
   final Stream<List<RemoteInstalledApp>> Function() loadApps;
   final Set<String> existingCommands;
+  final bool embedded;
 
   @override
   State<QuickLaunchPickerDialog> createState() =>
@@ -154,43 +156,54 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
         ? _manualTitleCtrl.text.trim().isNotEmpty
         : _selectedIndices.isNotEmpty;
 
-    return ShadDialog(
-      padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
-      child: SizedBox(
-        width: 520,
-        height: 540,
-        child: Column(
+    final body = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // Header row: Title + Search box (matching UU Remote reference)
             Row(
               children: [
-                Expanded(
-                  child: Text(
-                    '选择要添加的快速启动应用',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: tokens.textPrimary,
-                    ),
-                  ),
-                ),
-                if (!_manualMode)
-                  SizedBox(
-                    width: 196,
-                    child: ShadInput(
-                      controller: _searchCtrl,
-                      placeholder: const Text('搜索'),
-                      leading: Padding(
-                        padding: const EdgeInsets.only(left: 4),
-                        child: Icon(
-                          LucideIcons.search,
-                          size: 14,
-                          color: tokens.textMuted,
-                        ),
+                if (!widget.embedded)
+                  Expanded(
+                    child: Text(
+                      '选择要添加的快速启动应用',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
                       ),
                     ),
                   ),
+                if (!_manualMode)
+                  widget.embedded
+                      ? Expanded(
+                          child: ShadInput(
+                            controller: _searchCtrl,
+                            placeholder: const Text('搜索已安装应用'),
+                            leading: Padding(
+                              padding: const EdgeInsets.only(left: 4),
+                              child: Icon(
+                                LucideIcons.search,
+                                size: 14,
+                                color: tokens.textMuted,
+                              ),
+                            ),
+                          ),
+                        )
+                      : SizedBox(
+                          width: 196,
+                          child: ShadInput(
+                            controller: _searchCtrl,
+                            placeholder: const Text('搜索'),
+                            leading: Padding(
+                              padding: const EdgeInsets.only(left: 4),
+                              child: Icon(
+                                LucideIcons.search,
+                                size: 14,
+                                color: tokens.textMuted,
+                              ),
+                            ),
+                          ),
+                        ),
               ],
             ),
             const SizedBox(height: 12),
@@ -489,8 +502,11 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
               ],
             ),
           ],
-        ),
-      ),
+        );
+    if (widget.embedded) return body;
+    return ShadDialog(
+      padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
+      child: SizedBox(width: 520, height: 540, child: body),
     );
   }
 }

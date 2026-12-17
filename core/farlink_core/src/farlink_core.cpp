@@ -1568,6 +1568,26 @@ class FarlinkCoreEngine : public GuiRuntime {
       return Json{{"ok", true}}.dump();
     }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "trackpad_gesture") {
+      const auto kind_it = command.find("kind");
+      if (kind_it == command.end() || !kind_it->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      Json payload{
+          {"type", static_cast<int>(ControlType::trackpad_gesture)},
+          {"kind", kind_it->get<std::string>()},
+          {"phase", command.value("phase", 1)},
+          {"display_id", command.value("display_id", session->selected_display_)},
+          {"x", command.value("x", 0.5)},
+          {"y", command.value("y", 0.5)},
+          {"delta", command.value("delta", 0.0)},
+          {"dx", command.value("dx", 0.0)},
+          {"dy", command.value("dy", 0.0)},
+      };
+      return SendSessionControl(*session, payload.dump()) == 0
+                 ? Json{{"ok", true}}.dump()
+                 : reply(false, "send_failed");
+    }
     if (op == "list_installed_apps" || op == "launch_app") {
       Json arguments;
       if (op == "launch_app") {
@@ -2957,6 +2977,16 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"has_saved_password", rec.remember_password && !rec.password.empty()},
           {"auto_paired", rec.auto_paired},
           {"thumbnail_path", rec.image_path.string()},
+          {"thumbnail_version", [&] {
+            std::error_code ec;
+            if (rec.image_path.empty() || !std::filesystem::is_regular_file(rec.image_path, ec)) {
+              return std::string{};
+            }
+            const auto sz = std::filesystem::file_size(rec.image_path, ec);
+            const auto mt = std::filesystem::last_write_time(rec.image_path, ec);
+            if (ec) return std::string{};
+            return std::to_string(mt.time_since_epoch().count()) + ":" + std::to_string(sz);
+          }()},
           {"preferred_connection_mode",
            config_center_ ? config_center_->GetDeviceConnectionMode(pref_key) : "auto"},
           {"preferred_lan_address",
@@ -3098,6 +3128,8 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["shell_export_source"] = export_source;
         AppendSessionMedia(sj, *s);
         sj["media_paused"] = s->media_paused_for_file_only_.load();
+        sj["host_disconnected"] =
+            s->host_disconnected_.load(std::memory_order_acquire);
         const int quality_preset = s->video_quality_preset_.load();
         sj["quality_preset"] = quality_preset;
         sj["bitrate_cap_bps"] = s->video_bitrate_cap_bps_.load();
@@ -3241,11 +3273,15 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto now = IncomingSessions::Clock::now();
     for (const auto& [id, entry] : incoming_sessions_.rows()) {
       const auto name = connection_host_names_.find(id);
+      const auto sub = preview_subscriptions_.Get(id);
+      const bool data_only =
+          entry.data_only || (sub.has_value() && sub->fps == 0 && !sub->audio);
       auto& row = incoming.emplace_back(nlohmann::json{
           {"remote_id", id}, {"ticket", entry.ticket},
           {"display_name", name != connection_host_names_.end() && !name->second.empty() ? name->second : id},
           {"started_at_ms", std::chrono::duration_cast<std::chrono::milliseconds>(entry.started.time_since_epoch()).count()},
           {"elapsed_seconds", std::chrono::duration_cast<std::chrono::seconds>(now - entry.connected).count()},
+          {"data_only", data_only},
           {"can_disconnect", id.starts_with("lan/") || entry.transport != 0}});
       if (!locked) {
         row["clipboard_available"] = clipboard_available_;

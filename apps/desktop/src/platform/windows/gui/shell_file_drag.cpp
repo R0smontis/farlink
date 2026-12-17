@@ -1524,6 +1524,17 @@ class WinDropTarget final : public DropTarget {
           }
           RemovePropW(view_, kDropFilesStateProp);
           RemovePropW(view_, kDropFilesProcProp);
+          if (root_view_ && root_view_ != view_ && IsWindow(root_view_)) {
+            DragAcceptFiles(root_view_, FALSE);
+            if (original_root_wndproc_ &&
+                reinterpret_cast<WNDPROC>(GetWindowLongPtrW(root_view_, GWLP_WNDPROC)) ==
+                    &DropFilesWndProc) {
+              SetWindowLongPtrW(root_view_, GWLP_WNDPROC,
+                                reinterpret_cast<LONG_PTR>(original_root_wndproc_));
+            }
+            RemovePropW(root_view_, kDropFilesStateProp);
+            RemovePropW(root_view_, kDropFilesProcProp);
+          }
           if (previous_) {
             RegisterDragDrop(view_, previous_.Get());
           }
@@ -1612,10 +1623,12 @@ class WinDropTarget final : public DropTarget {
   WinDropTarget() = default;
 
   HWND view_ = nullptr;
+  HWND root_view_ = nullptr;
   std::shared_ptr<DropState> state_;
   ComPtr<OleDropTarget> ole_target_;
   ComPtr<IDropTarget> previous_;
   WNDPROC original_wndproc_ = nullptr;
+  WNDPROC original_root_wndproc_ = nullptr;
   bool wm_drop_files_ = false;
   bool registered_ = false;
   bool ole_initialized_ = false;
@@ -1677,17 +1690,36 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
   }
 
   if (elevated) {
+    // Allow cross-IL WM_DROPFILES on BOTH the child Flutter view AND the
+    // top-level session window, and revoke any OLE target on both so Medium-IL
+    // Explorer sees WS_EX_ACCEPTFILES instead of UIPI E_ACCESSDENIED (red
+    // forbidden cursor).
+    if (root && root != view) {
+      RevokeDragDrop(root);
+      AllowDropMessages(root);
+      DragAcceptFiles(root, TRUE);
+    }
+    AllowDropMessages(view);
     DragAcceptFiles(view, TRUE);
     SetPropW(view, kDropFilesStateProp, state.get());
     WNDPROC original = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
         view, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DropFilesWndProc)));
     SetPropW(view, kDropFilesProcProp, reinterpret_cast<HANDLE>(original));
+    WNDPROC original_root = nullptr;
+    if (root && root != view) {
+      SetPropW(root, kDropFilesStateProp, state.get());
+      original_root = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+          root, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DropFilesWndProc)));
+      SetPropW(root, kDropFilesProcProp, reinterpret_cast<HANDLE>(original_root));
+    }
 
     auto result = std::unique_ptr<WinDropTarget>(new WinDropTarget());
     result->view_ = view;
+    result->root_view_ = (root && root != view) ? root : nullptr;
     result->state_ = std::move(state);
     result->previous_ = std::move(previous);
     result->original_wndproc_ = original;
+    result->original_root_wndproc_ = original_root;
     result->wm_drop_files_ = true;
     result->ole_initialized_ = ole_initialized;
     return result;
@@ -1738,7 +1770,12 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
 
 class ScopedCom {
  public:
-  ScopedCom() : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+  // Windows Explorer's IShellWindows, IShellView, IFolderView2 and UIA shell
+  // proxies require STA marshalling; MTA causes Explorer window enumeration
+  // and SVGIO_SELECTION queries to fail on Windows 11.
+  ScopedCom()
+      : result_(CoInitializeEx(
+            nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
   ~ScopedCom() {
     if (SUCCEEDED(result_)) CoUninitialize();
   }
@@ -1774,7 +1811,8 @@ std::string DirectoryAtPoint(POINT point) {
     return current_folder();
   }
   if (target == PointTarget::Background) {
-    if (PointHitsAnyItem(hit, point)) return {};
+    // Dropping onto a non-folder item row inside an Explorer window should
+    // land in that Explorer window's current folder, never fall back to Desktop.
     return current_folder();
   }
   // Explorer panes, toolbars and folder chrome are valid drops into the
@@ -1798,9 +1836,12 @@ std::vector<std::string> FilesAtPoint(POINT point) {
   }
   if (path.empty()) {
     // UIA can miss the hovered item while a drag image overlays Explorer or
-    // immediately after the gesture begins. Inside the active view the shell's
-    // current selection is authoritative.
-    if (!IsPointInsideWindow(hit.view_window, point)) return {};
+    // immediately after the gesture begins. Inside the active Explorer window
+    // the shell's current selection is authoritative.
+    if (!IsPointInsideWindow(hit.view_window, point) &&
+        !IsPointInsideWindow(hit.top_window, point)) {
+      return {};
+    }
     return SelectedPathsAt(hit);
   }
 
@@ -1836,6 +1877,9 @@ std::vector<std::string> FilesAt(Point point) {
   // The remote mouse-down can arrive slightly after the shell_drag begin
   // control packet; give Explorer one brief tick to select the pressed item.
   Sleep(45);
+  paths = FilesAtPoint(screen);
+  if (!paths.empty()) return paths;
+  Sleep(75);
   return FilesAtPoint(screen);
 }
 
