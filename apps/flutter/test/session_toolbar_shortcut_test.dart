@@ -105,7 +105,9 @@ Future<FocusNode> _mount(
 
 bool _toolbarVisible(WidgetTester tester) {
   final topBar = find.byWidgetPredicate(
-    (widget) => widget.runtimeType.toString() == '_SessionTopBar',
+    (widget) =>
+        widget.runtimeType.toString() == '_SessionTopBar' ||
+        widget.runtimeType.toString() == '_MacFullscreenNotchTopBar',
   );
   return tester.getTopLeft(topBar).dy >= 0;
 }
@@ -127,19 +129,40 @@ void main() {
     (tester) async {
       final ctrl = _Controller();
       await _mount(tester, ctrl);
-      final startsPinned = defaultTargetPlatform == TargetPlatform.macOS;
-      expect(_toolbarVisible(tester), startsPinned);
+      final isMac = defaultTargetPlatform == TargetPlatform.macOS;
+      expect(_toolbarVisible(tester), isMac);
+      if (isMac) {
+        // On macOS fullscreen, the info-only notch top bar remains permanently
+        // pinned while all interactive controls move into the floating ball.
+        expect(
+          find.byWidgetPredicate(
+            (w) => w.runtimeType.toString() == '_MacFullscreenNotchTopBar',
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.descendant(
+            of: find.byType(FloatingBallOverlay),
+            matching: find.byType(ShadButton),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('工具'));
+        await tester.pumpAndSettle();
+        expect(find.text('⌃\\'), findsOneWidget);
+        return;
+      }
 
       await tester.sendKeyDownEvent(_ctrl);
       await tester.sendKeyDownEvent(_slash);
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), !startsPinned);
+      expect(_toolbarVisible(tester), isTrue);
       await tester.sendKeyRepeatEvent(_slash);
       await tester.sendKeyRepeatEvent(_slash);
       await tester.sendKeyUpEvent(_ctrl);
       await tester.sendKeyUpEvent(_slash);
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), !startsPinned);
+      expect(_toolbarVisible(tester), isTrue);
       // Control reaches the host as it is pressed; the backslash never does.
       expect(ctrl.input, [(0xa2, true)]);
 
@@ -152,22 +175,19 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('工具'));
       await tester.pumpAndSettle();
-      final hint = defaultTargetPlatform == TargetPlatform.macOS
-          ? '⌃\\'
-          : 'Ctrl+\\';
-      expect(find.text(hint), findsOneWidget);
+      expect(find.text('Ctrl+\\'), findsOneWidget);
       final beforeMenuChord = ctrl.input.length;
       await _shortcut(tester);
       expect(ctrl.input, hasLength(beforeMenuChord));
-      expect(_toolbarVisible(tester), !startsPinned);
+      expect(_toolbarVisible(tester), isTrue);
       await tester.tap(find.text('显示工具栏'));
       await tester.pumpAndSettle();
-      expect(_toolbarVisible(tester), startsPinned);
+      expect(_toolbarVisible(tester), isFalse);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       await _shortcut(tester);
-      expect(_toolbarVisible(tester), !startsPinned);
+      expect(_toolbarVisible(tester), isTrue);
     },
   );
 

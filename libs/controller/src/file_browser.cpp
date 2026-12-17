@@ -43,7 +43,9 @@ namespace {
 using Json = FileBrowser::Json;
 namespace fs = std::filesystem;
 constexpr size_t kPageEntries = 512;
-constexpr size_t kPageBytes = 180000;
+// Keep every file_browser JSON frame safely below KCP's 127-fragment cap
+// (~139 KiB at MAX_NALU_LEN=1150) so rich thumbnail pages never fail ikcp_send.
+constexpr size_t kPageBytes = 92000;
 constexpr size_t kThumbnailBatch = 32;
 constexpr size_t kThumbnailBytes = 24 * 1024;  // 32 KiB after base64.
 // The system's picture of a file or folder: a preview where the platform has
@@ -219,11 +221,18 @@ Preview Thumbnail(const fs::path& path, int size) {
                                 IID_PPV_ARGS(&factory))))
       return {};
     SHFILEINFOW info{};
-    if (!SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_DIRECTORY, &info,
-                        static_cast<UINT>(sizeof(info)),
-                        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) ||
-        !info.hIcon)
+    // Query the real shell item icon first so Windows drives (C:\) and Quick
+    // Access folders (Desktop/Downloads/Pictures/OneDrive) return their native
+    // shell icons instead of the generic yellow folder icon.
+    if ((!SHGetFileInfoW(path.c_str(), 0, &info, static_cast<UINT>(sizeof(info)),
+                         SHGFI_ICON | SHGFI_LARGEICON) ||
+         !info.hIcon) &&
+        (!SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_DIRECTORY, &info,
+                         static_cast<UINT>(sizeof(info)),
+                         SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) ||
+         !info.hIcon)) {
       return {};
+    }
     if (SUCCEEDED(factory->CreateBitmapFromHICON(info.hIcon, &bitmap))) alpha = true;
     DestroyIcon(info.hIcon);
   }
@@ -698,11 +707,16 @@ FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const J
     if (!path.is_absolute()) return Failure("invalid_path");
     std::error_code ec;
     const auto status = fs::symlink_status(path, ec);
-    bool previewable = fs::is_regular_file(status) || fs::is_directory(status);
-    if (!previewable && fs::is_symlink(status)) {
+    bool previewable =
+        !ec && (fs::is_regular_file(status) || fs::is_directory(status));
+    if (!previewable) {
+      // MSVC STL reports Windows NTFS junctions and some known/drive folders
+      // as file_type::junction rather than symlink/directory. Fall back to
+      // fs::status (and absolute drive roots) so their shell icons still load.
       ec.clear();
       const auto target = fs::status(path, ec);
-      previewable = !ec && fs::is_directory(target);
+      previewable =
+          !ec && (fs::is_regular_file(target) || fs::is_directory(target));
     }
     Preview preview;
     if (previewable) preview = Thumbnail(path, size);

@@ -379,6 +379,10 @@ bool ConsiderShellWindow(IDispatch* dispatch, POINT point, HWND under, ShellHit*
     // happens on a secondary one. The desktop namespace is shared, so the
     // desktop browser remains the right shell source/target.
     distance = inside ? 2 : 3;
+  } else if (!desktop && top == under_top && inside) {
+    // Windows 11 tabbed Explorer hosts XAML/DirectUI overlay HWNDs as siblings
+    // of SHELLDLL_DefView inside the same CabinetWClass top-level window.
+    distance = 2;
   } else {
     return false;
   }
@@ -1182,6 +1186,59 @@ class DropState : public std::enable_shared_from_this<DropState> {
     drag_has_files_ = false;
   }
 
+  // Elevated (High-IL) fallback for drops from Medium-IL Windows Explorer,
+  // where Windows UIPI blocks OLE IDropTarget COM marshalling with a forbidden
+  // cursor while allowing WM_DROPFILES via ChangeWindowMessageFilterEx.
+  bool HandleDropFiles(HDROP drop) {
+    if (!drop || shutdown_ || GetCurrentThreadId() != ui_thread_ ||
+        !IsWindow(view_)) {
+      return false;
+    }
+    auto callbacks = callbacks_;
+    if (!callbacks || !callbacks->dropped) return false;
+    POINT client{};
+    if (!DragQueryPoint(drop, &client)) {
+      if (!GetCursorPos(&client) || !ScreenToClient(view_, &client)) {
+        return false;
+      }
+    }
+    const float scale = static_cast<float>(DpiForWindow(view_)) / 96.0f;
+    if (!std::isfinite(scale) || scale <= 0.0f) return false;
+    const float x = static_cast<float>(client.x) / scale;
+    const float y = static_cast<float>(client.y) / scale;
+    if (callbacks->accepts) {
+      bool accepted = false;
+      try {
+        accepted = callbacks->accepts(x, y);
+      } catch (...) {
+        accepted = false;
+      }
+      if (!accepted || shutdown_) return false;
+    }
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+    if (count == 0 || count > kMaxDropPaths) return false;
+    std::vector<std::string> paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+      const UINT chars = DragQueryFileW(drop, i, nullptr, 0);
+      if (chars == 0 || chars > 32768) continue;
+      std::wstring wide(chars + 1, L'\0');
+      const UINT copied = DragQueryFileW(drop, i, wide.data(), chars + 1);
+      if (copied == 0) continue;
+      wide.resize(copied);
+      if (!IsExistingPath(wide)) continue;
+      std::string utf8 = Utf8FromWide(wide);
+      if (!utf8.empty()) paths.push_back(std::move(utf8));
+    }
+    if (paths.empty() || shutdown_) return false;
+    try {
+      return callbacks->dropped(std::move(paths), x, y, Operation::Copy);
+    } catch (...) {
+      LOG_WARN("Windows shell file drag: WM_DROPFILES callback failed");
+      return false;
+    }
+  }
+
   bool CanChooseMove() {
     auto callbacks = callbacks_;
     if (!callbacks) return false;
@@ -1452,21 +1509,36 @@ class WinDropTarget final : public DropTarget {
   ~WinDropTarget() override {
     const bool on_ui = !state_ || GetCurrentThreadId() == state_->ui_thread();
     if (state_) state_->Shutdown();
-    if (registered_ && view_ && IsWindow(view_)) {
+    if (view_ && IsWindow(view_)) {
       if (!on_ui) {
         LOG_WARN("Windows shell file drag: drop target destroyed off the UI "
                  "thread; leaving it inert until the window closes");
       } else {
-        const HRESULT revoked = RevokeDragDrop(view_);
-        if (FAILED(revoked)) {
-          LOG_WARN("Windows shell file drag: RevokeDragDrop failed (0x{:08x})",
-                   static_cast<unsigned>(revoked));
-        } else if (previous_) {
-          const HRESULT restored = RegisterDragDrop(view_, previous_.Get());
-          if (FAILED(restored)) {
-            LOG_WARN("Windows shell file drag: restoring the previous drop target "
-                     "failed (0x{:08x})",
-                     static_cast<unsigned>(restored));
+        if (wm_drop_files_) {
+          DragAcceptFiles(view_, FALSE);
+          if (original_wndproc_ &&
+              reinterpret_cast<WNDPROC>(GetWindowLongPtrW(view_, GWLP_WNDPROC)) ==
+                  &DropFilesWndProc) {
+            SetWindowLongPtrW(view_, GWLP_WNDPROC,
+                              reinterpret_cast<LONG_PTR>(original_wndproc_));
+          }
+          RemovePropW(view_, kDropFilesStateProp);
+          RemovePropW(view_, kDropFilesProcProp);
+          if (previous_) {
+            RegisterDragDrop(view_, previous_.Get());
+          }
+        } else if (registered_) {
+          const HRESULT revoked = RevokeDragDrop(view_);
+          if (FAILED(revoked)) {
+            LOG_WARN("Windows shell file drag: RevokeDragDrop failed (0x{:08x})",
+                     static_cast<unsigned>(revoked));
+          } else if (previous_) {
+            const HRESULT restored = RegisterDragDrop(view_, previous_.Get());
+            if (FAILED(restored)) {
+              LOG_WARN("Windows shell file drag: restoring the previous drop target "
+                       "failed (0x{:08x})",
+                       static_cast<unsigned>(restored));
+            }
           }
         }
       }
@@ -1488,12 +1560,63 @@ class WinDropTarget final : public DropTarget {
   static std::unique_ptr<DropTarget> Create(HWND view, DropCallbacks callbacks);
 
  private:
+  static constexpr wchar_t kDropFilesStateProp[] = L"FarlinkDropFilesState";
+  static constexpr wchar_t kDropFilesProcProp[] = L"FarlinkDropFilesProc";
+
+  static bool IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token) {
+      return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation,
+                                        sizeof(elevation), &size);
+    CloseHandle(token);
+    return ok != FALSE && elevation.TokenIsElevated != 0;
+  }
+
+  static void AllowDropMessages(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    constexpr UINT kCopyGlobalData = 0x0049;  // WM_COPYGLOBALDATA
+    for (const UINT message :
+         {UINT(WM_DROPFILES), UINT(WM_COPYDATA), kCopyGlobalData}) {
+      ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, nullptr);
+    }
+  }
+
+  static LRESULT CALLBACK DropFilesWndProc(HWND hwnd, UINT msg, WPARAM wp,
+                                           LPARAM lp) {
+    auto* original =
+        reinterpret_cast<WNDPROC>(GetPropW(hwnd, kDropFilesProcProp));
+    if (msg == WM_DROPFILES) {
+      auto* state =
+          reinterpret_cast<DropState*>(GetPropW(hwnd, kDropFilesStateProp));
+      HDROP drop = reinterpret_cast<HDROP>(wp);
+      if (state) state->HandleDropFiles(drop);
+      DragFinish(drop);
+      return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+      RemovePropW(hwnd, kDropFilesStateProp);
+      RemovePropW(hwnd, kDropFilesProcProp);
+      if (original) {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(original));
+      }
+    }
+    return original ? CallWindowProcW(original, hwnd, msg, wp, lp)
+                    : DefWindowProcW(hwnd, msg, wp, lp);
+  }
+
   WinDropTarget() = default;
 
   HWND view_ = nullptr;
   std::shared_ptr<DropState> state_;
   ComPtr<OleDropTarget> ole_target_;
   ComPtr<IDropTarget> previous_;
+  WNDPROC original_wndproc_ = nullptr;
+  bool wm_drop_files_ = false;
   bool registered_ = false;
   bool ole_initialized_ = false;
 };
@@ -1506,13 +1629,14 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
     return nullptr;
   }
 
+  const bool elevated = IsProcessElevated();
   const HRESULT ole_result = OleInitialize(nullptr);
-  if (FAILED(ole_result)) {
+  const bool ole_initialized = SUCCEEDED(ole_result);
+  if (!ole_initialized && !elevated) {
     LOG_WARN("Windows shell file drag: OleInitialize failed (0x{:08x})",
              static_cast<unsigned>(ole_result));
     return nullptr;
   }
-  const bool ole_initialized = true;
 
   auto callbacks_holder =
       std::make_shared<const DropCallbacks>(std::move(callbacks));
@@ -1527,13 +1651,16 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
   }
   state->AttachHelper(helper);
 
+  HWND root = GetAncestor(view, GA_ROOT);
+  AllowDropMessages(view);
+  if (root && root != view) AllowDropMessages(root);
+
   // Preserve whatever OLE target already belongs to this exact window. Flutter
-  // and winit can both have their own registration. Our target
-  // forwards to it and restores it on teardown instead of revoking it for good.
+  // and winit can both have their own registration.
   ComPtr<IDropTarget> previous = ExistingDropTarget(view);
   if (previous) {
     const HRESULT revoked = RevokeDragDrop(view);
-    if (FAILED(revoked)) {
+    if (FAILED(revoked) && !elevated) {
       LOG_WARN("Windows shell file drag: could not take over the existing drop "
                "target (0x{:08x})",
                static_cast<unsigned>(revoked));
@@ -1543,6 +1670,27 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
       if (ole_initialized) OleUninitialize();
       return nullptr;
     }
+  } else if (elevated) {
+    // Also revoke any opaque OLE target on view/root so Explorer uses
+    // WM_DROPFILES instead of hitting UIPI E_ACCESSDENIED (forbidden cursor).
+    RevokeDragDrop(view);
+  }
+
+  if (elevated) {
+    DragAcceptFiles(view, TRUE);
+    SetPropW(view, kDropFilesStateProp, state.get());
+    WNDPROC original = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        view, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DropFilesWndProc)));
+    SetPropW(view, kDropFilesProcProp, reinterpret_cast<HANDLE>(original));
+
+    auto result = std::unique_ptr<WinDropTarget>(new WinDropTarget());
+    result->view_ = view;
+    result->state_ = std::move(state);
+    result->previous_ = std::move(previous);
+    result->original_wndproc_ = original;
+    result->wm_drop_files_ = true;
+    result->ole_initialized_ = ole_initialized;
+    return result;
   }
 
   auto* raw_target = new OleDropTarget(state, previous);
@@ -1576,17 +1724,6 @@ std::unique_ptr<DropTarget> WinDropTarget::Create(HWND view, DropCallbacks callb
     state.reset();
     if (ole_initialized) OleUninitialize();
     return nullptr;
-  }
-
-  // Explorer can run at a lower integrity level than this window. Limit the
-  // exception to the three shell-transfer messages on the registered HWND.
-  constexpr UINT kCopyGlobalData = 0x0049;  // WM_COPYGLOBALDATA
-  for (const UINT message : {UINT(WM_DROPFILES), UINT(WM_COPYDATA), kCopyGlobalData}) {
-    if (!ChangeWindowMessageFilterEx(view, message, MSGFLT_ALLOW, nullptr)) {
-      const DWORD error = GetLastError();
-      LOG_WARN("Windows shell file drag: ChangeWindowMessageFilterEx(0x{:04x}) failed ({})",
-               message, error);
-    }
   }
 
   auto result = std::unique_ptr<WinDropTarget>(new WinDropTarget());
@@ -1694,6 +1831,11 @@ std::vector<std::string> FilesAt(Point point) {
   if (!PointOnDesktop(point, &screen)) return {};
   ScopedCom com;
   if (!com.ready()) return {};
+  auto paths = FilesAtPoint(screen);
+  if (!paths.empty()) return paths;
+  // The remote mouse-down can arrive slightly after the shell_drag begin
+  // control packet; give Explorer one brief tick to select the pressed item.
+  Sleep(45);
   return FilesAtPoint(screen);
 }
 

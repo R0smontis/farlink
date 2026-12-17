@@ -271,8 +271,9 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
       }
     }
     if (started) {
+      uint32_t pump_iter = 0;
       do {
-        {
+        if ((pump_iter++ & 7u) == 0) {
           std::lock_guard lock(state.file_transfer_list_mutex_);
           for (const auto& info : state.file_transfer_list_) if (info.file_id == id) {
             cancelled = info.status == FileTransferState::FileTransferStatus::Cancelling;
@@ -294,7 +295,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
         if (progress.status != file_transfer::Status::Sending) break;
         if (!pumped) {
           std::unique_lock lock(wake_mutex_);
-          wake_.wait_for(lock, std::chrono::milliseconds(5));
+          wake_.wait_for(lock, std::chrono::milliseconds(1));
         }
       } while (true);
     }

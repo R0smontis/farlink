@@ -415,7 +415,7 @@ bool ScreenCapturerWin::BindSessionVirtualDisplay(const std::string& display_dev
   const auto current = dxgi ? dxgi->RefreshDisplayInfoList() : impl_->GetDisplayInfoList();
   std::unique_lock alias_lock(alias_mutex_);
   if (session_virtual_slot_index_ < 0 || session_virtual_slot_capacity_ <= 0 ||
-      !replacement_display_name_.empty() || session_refresh_pending_.load())
+      session_refresh_pending_.load())
     return false;
   int target_slot = -1;
   auto existing = std::find_if(session_virtual_displays_.begin(),
@@ -1240,8 +1240,8 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
         next.canonical.end());
   if (current.empty() || next.canonical.empty()) return next;
   if (!initial && !replacement_display_name_.empty()) {
-    // Bind IDD (or the returning physical screen) to the same wire slot.
-    // The first enumerated output may still be a phantom NVIDIA desktop.
+    // Bind Super Screen / replacement output to its wire slot, and still map
+    // any coexisting extended session virtual displays onto tail slots.
     const int i = BindVirtualDisplayToStream(current, replacement_display_name_,
         replacement_display_slot_, &next.canonical, &next.backend_to_canonical);
     if (i >= 0) {
@@ -1249,6 +1249,28 @@ ScreenCapturerWin::DisplayAliases ScreenCapturerWin::PrepareAliasesLocked(
       next.stream_ids[MakeDisplayStreamId(i)] = slot;
       next.stream_ids[current[i].name] = slot;
       if (current[i].handle) next.handles[current[i].handle] = slot;
+    }
+    if (!session_virtual_displays_.empty()) {
+      for (size_t ci = 0; ci < current.size(); ++ci) {
+        const auto& di = current[ci];
+        auto virt = std::find_if(session_virtual_displays_.begin(),
+                                 session_virtual_displays_.end(),
+                                 [&](const BoundSessionVirtual& v) { return v.name == di.name; });
+        if (virt == session_virtual_displays_.end()) continue;
+        if (di.is_primary || virt->slot < session_virtual_slot_index_ ||
+            !WindowsCaptureKeyMatches(di, virt->key)) continue;
+        const auto vslot = static_cast<size_t>(virt->slot);
+        if (next.canonical.size() <= vslot) {
+          next.canonical.resize(vslot + 1, DisplayInfo("", 0, 0, 0, 0));
+        }
+        next.canonical[vslot] = di;
+        if (ci < next.backend_to_canonical.size()) {
+          next.backend_to_canonical[ci] = virt->slot;
+        }
+        next.stream_ids[MakeDisplayStreamId(ci)] = vslot;
+        next.stream_ids[di.name] = vslot;
+        if (di.handle) next.handles[di.handle] = vslot;
+      }
     }
     return next;
   }

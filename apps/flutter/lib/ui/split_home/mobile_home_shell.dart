@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -2003,37 +2004,132 @@ class _MobileDeviceDetailView extends StatelessWidget {
                     ),
                   )
                 else
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      for (final item in quickItems)
-                        GestureDetector(
-                          onTap: onLaunchQuickItem != null
-                              ? () => onLaunchQuickItem!(item)
-                              : onEnterDesktop,
-                          onLongPress: () => onRemoveQuickItem(item.id),
-
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 4,
+                      mainAxisSpacing: 10,
+                      crossAxisSpacing: 10,
+                      childAspectRatio: 0.88,
+                    ),
+                    itemCount: quickItems.length + 1,
+                    itemBuilder: (_, index) {
+                      if (index == quickItems.length) {
+                        return GestureDetector(
+                          onTap: onAddQuickLaunch,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
                             decoration: BoxDecoration(
                               color: surface,
-                              borderRadius: BorderRadius.circular(10),
+                              borderRadius: BorderRadius.circular(12),
                               border: Border.all(color: tokens.border),
                             ),
-                            child: Text(
-                              item.title,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: tokens.textPrimary,
-                              ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Container(
+                                  width: 38,
+                                  height: 38,
+                                  decoration: BoxDecoration(
+                                    color: tokens.softButtonBg,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Icon(
+                                    LucideIcons.plus,
+                                    size: 18,
+                                    color: tokens.textSecondary,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  '添加',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: tokens.textSecondary,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
+                        );
+                      }
+                      final item = quickItems[index];
+                      Uint8List? iconBytes;
+                      if (item.iconBase64.isNotEmpty) {
+                        try {
+                          iconBytes = base64Decode(item.iconBase64);
+                        } catch (_) {}
+                      }
+                      return GestureDetector(
+                        onTap: onLaunchQuickItem != null
+                            ? () => onLaunchQuickItem!(item)
+                            : onEnterDesktop,
+                        onLongPress: () => onRemoveQuickItem(item.id),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: surface,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: tokens.border),
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: iconBytes != null
+                                    ? Image.memory(
+                                        iconBytes,
+                                        width: 38,
+                                        height: 38,
+                                        fit: BoxFit.contain,
+                                        filterQuality: FilterQuality.medium,
+                                        errorBuilder: (_, _, _) => Container(
+                                          width: 38,
+                                          height: 38,
+                                          color: tokens.brandBlue
+                                              .withValues(alpha: 0.14),
+                                          child: Icon(
+                                            LucideIcons.appWindow,
+                                            size: 18,
+                                            color: tokens.brandBlue,
+                                          ),
+                                        ),
+                                      )
+                                    : Container(
+                                        width: 38,
+                                        height: 38,
+                                        color: tokens.brandBlue
+                                            .withValues(alpha: 0.14),
+                                        child: Icon(
+                                          LucideIcons.appWindow,
+                                          size: 18,
+                                          color: tokens.brandBlue,
+                                        ),
+                                      ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: tokens.textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                    ],
+                      );
+                    },
                   ),
               ],
             ),

@@ -759,13 +759,19 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           if (!active) return;
           auto& runtime = owner->owner_;
           if (!runtime.IsAuthorizedController(remote_id)) return;
-          const auto message = wallpaper_preview::Message(image);
-          if (message.empty()) return;
+          const auto frames = wallpaper_preview::ChunkMessages(image);
+          if (frames.empty()) return;
           {
             std::shared_lock lock(runtime.connection_status_mutex_);
             if (!runtime.incoming_sessions_.Find(remote_id, new_ticket)) return;
           }
-          runtime.SendControllerData(remote_id, message.data(), message.size(), kControlStream);
+          for (const auto& frame : frames) {
+            if (runtime.SendControllerData(remote_id, frame.data(), frame.size(),
+                                           kControlStream) != 0) {
+              break;
+            }
+          }
+
         });
       }
 #endif

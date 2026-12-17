@@ -11,11 +11,15 @@
 #include <shellscalingapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
 
 #include "display_info.h"
 #include "windows_display_key.h"
@@ -256,8 +260,40 @@ inline bool ResolveWindowsDisplayConfigSource(const wchar_t *device,
   return false;
 }
 
+struct WindowsDpiScaleCacheEntry {
+  int current_percent = 0;
+  std::vector<int> available_scales;
+  std::chrono::steady_clock::time_point expires;
+};
+
+inline std::pair<std::mutex&, std::unordered_map<std::wstring, WindowsDpiScaleCacheEntry>&>
+WindowsDpiScaleCache() {
+  static std::mutex mutex;
+  static std::unordered_map<std::wstring, WindowsDpiScaleCacheEntry> entries;
+  return {mutex, entries};
+}
+
+inline void InvalidateWindowsDpiScaleCache(const wchar_t *device = nullptr) {
+  auto [mutex, entries] = WindowsDpiScaleCache();
+  std::lock_guard lock(mutex);
+  if (device && device[0]) entries.erase(device);
+  else entries.clear();
+}
+
 inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
                                  std::vector<int> *available_scales) {
+  if (!device || !device[0]) return false;
+  const auto now = std::chrono::steady_clock::now();
+  {
+    auto [mutex, entries] = WindowsDpiScaleCache();
+    std::lock_guard lock(mutex);
+    const auto it = entries.find(device);
+    if (it != entries.end() && now < it->second.expires) {
+      if (current_percent) *current_percent = it->second.current_percent;
+      if (available_scales) *available_scales = it->second.available_scales;
+      return it->second.current_percent > 0;
+    }
+  }
   LUID adapter_id{};
   UINT32 source_id = 0;
   if (!ResolveWindowsDisplayConfigSource(device, &adapter_id, &source_id))
@@ -276,12 +312,18 @@ inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
   const int max_idx = std::clamp(rec_idx + req.max_scale_rel, 0, kTableSize - 1);
   if (rec_idx < 0 || rec_idx >= kTableSize || max_idx < 0) return false;
 
-  if (current_percent) *current_percent = kWindowsDpiScaleTable[cur_idx];
-  if (available_scales) {
-    available_scales->clear();
-    for (int i = 0; i <= max_idx; ++i) {
-      available_scales->push_back(kWindowsDpiScaleTable[i]);
-    }
+  WindowsDpiScaleCacheEntry cached;
+  cached.current_percent = kWindowsDpiScaleTable[cur_idx];
+  for (int i = 0; i <= max_idx; ++i) {
+    cached.available_scales.push_back(kWindowsDpiScaleTable[i]);
+  }
+  cached.expires = now + std::chrono::seconds(30);
+  if (current_percent) *current_percent = cached.current_percent;
+  if (available_scales) *available_scales = cached.available_scales;
+  {
+    auto [mutex, entries] = WindowsDpiScaleCache();
+    std::lock_guard lock(mutex);
+    entries[device] = std::move(cached);
   }
   return true;
 }
@@ -319,7 +361,10 @@ inline bool ApplyWindowsDisplayScale(const wchar_t *device, int target_percent) 
   set_req.header.adapterId = adapter_id;
   set_req.header.id = source_id;
   set_req.scale_rel = target_rel;
-  return DisplayConfigSetDeviceInfo(&set_req.header) == ERROR_SUCCESS;
+  const bool ok = DisplayConfigSetDeviceInfo(&set_req.header) == ERROR_SUCCESS;
+  if (ok) InvalidateWindowsDpiScaleCache(device);
+  return ok;
+
 }
 
 inline int WindowsMonitorScale(HMONITOR monitor) {

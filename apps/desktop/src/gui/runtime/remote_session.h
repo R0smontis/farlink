@@ -35,7 +35,9 @@
 #include "runtime/display_resolution_state.h"
 #include "cursor_presentation.h"
 #include "minirtc.h"
+#include "platform/common/desktop_wallpaper_preview.h"
 #include "rendering/video_latency.h"
+
 #include "runtime/net_traffic_stats_cache.h"
 #include "runtime/display_fps.h"
 #include "runtime/received_video_stats.h"
@@ -291,6 +293,8 @@ struct RemoteSession {
   // Validated JPEG from this host. Protected by video_frame_mutex_ and kept
   // until the final history write even if the renderer has already shut down.
   std::shared_ptr<const std::string> wallpaper_preview_;
+  wallpaper_preview::ChunkAssembler wallpaper_assembler_;
+
   int thumbnail_width_ = 0;
   int thumbnail_height_ = 0;
   std::chrono::steady_clock::time_point background_snapshot_time_;

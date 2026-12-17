@@ -514,6 +514,29 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
     if (items.isNotEmpty) {
       pane.nativeQuickAccess = items;
+      _preloadQuickAccessThumbnails(pane);
+    }
+  }
+
+  void _preloadQuickAccessThumbnails(_DirectoryPane pane) {
+    final Object client = widget.client;
+    if (client is! FarlinkFileThumbnailClient) return;
+    final prefix = pane.isLocal ? 'L:' : 'R:';
+    var added = false;
+    for (final item in pane.nativeQuickAccess) {
+      if (item.path.isEmpty || item.path.startsWith('@')) continue;
+      if (_thumbnailCache.containsKey('$prefix${item.path}')) continue;
+      if (pane.thumbRequested.contains(item.path)) continue;
+      if (pane.thumbWanted.contains(item.path)) continue;
+      pane.thumbWanted.add(item.path);
+      added = true;
+    }
+    if (added && pane.thumbRequestId == 0 && !pane.thumbRequestScheduled) {
+      pane.thumbRequestScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        pane.thumbRequestScheduled = false;
+        if (mounted) _requestThumbnails(pane);
+      });
     }
   }
 
@@ -1663,12 +1686,34 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  qa.icon,
-                                  size: 12,
-                                  color: active
-                                      ? tokens.brandBlue
-                                      : tokens.textSecondary,
+                                Builder(
+                                  builder: (_) {
+                                    final qaThumb = _thumbnailCache[
+                                        '${local ? 'L:' : 'R:'}${qa.path}'];
+                                    if (qaThumb != null && qaThumb.isNotEmpty) {
+                                      return Image.memory(
+                                        qaThumb,
+                                        width: 14,
+                                        height: 14,
+                                        fit: BoxFit.contain,
+                                        gaplessPlayback: true,
+                                        errorBuilder: (_, _, _) => Icon(
+                                          qa.icon,
+                                          size: 12,
+                                          color: active
+                                              ? tokens.brandBlue
+                                              : tokens.textSecondary,
+                                        ),
+                                      );
+                                    }
+                                    return Icon(
+                                      qa.icon,
+                                      size: 12,
+                                      color: active
+                                          ? tokens.brandBlue
+                                          : tokens.textSecondary,
+                                    );
+                                  },
                                 ),
                                 const SizedBox(width: 4),
                                 Text(

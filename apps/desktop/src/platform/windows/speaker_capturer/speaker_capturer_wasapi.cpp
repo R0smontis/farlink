@@ -1,5 +1,10 @@
 #include "speaker_capturer_wasapi.h"
 
+#include <mmdeviceapi.h>
+#include <objbase.h>
+
+#include <atomic>
+#include <string>
 #include <utility>
 
 #include "rd_log.h"
@@ -8,6 +13,36 @@
 #include "miniaudio.h"
 
 namespace crossdesk {
+namespace {
+
+std::wstring QueryDefaultRenderEndpointId() {
+  const HRESULT hr_init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool should_uninit = SUCCEEDED(hr_init);
+  if (FAILED(hr_init) && hr_init != RPC_E_CHANGED_MODE) return {};
+  std::wstring result;
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                 CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&enumerator))) &&
+      enumerator) {
+    IMMDevice* device = nullptr;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                      &device)) &&
+        device) {
+      LPWSTR id = nullptr;
+      if (SUCCEEDED(device->GetId(&id)) && id) {
+        result = id;
+        CoTaskMemFree(id);
+      }
+      device->Release();
+    }
+    enumerator->Release();
+  }
+  if (should_uninit) CoUninitialize();
+  return result;
+}
+
+}  // namespace
 
 // Each attempt owns its device. A failed/old session must never uninitialize
 // a device belonging to another capturer or reuse already released storage.
@@ -15,6 +50,8 @@ class SpeakerCapturerWasapi::Impl {
  public:
   ma_device device{};
   bool initialized = false;
+  std::atomic<bool> invalidated{false};
+  std::wstring bound_endpoint_id;
   speaker_data_cb callback;
 };
 
@@ -40,8 +77,19 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
   // float/multichannel PCM and resamples to the client format before its
   // fixed-size callback, including for 44.1 and 96 kHz endpoints.
   config.wasapi.noAutoConvertSRC = MA_TRUE;
+  config.periods = 3;
   config.periodSizeInFrames = config.sampleRate / 100;
   config.pUserData = impl_;
+  config.notificationCallback = [](const ma_device_notification* notification) {
+    if (!notification || !notification->pDevice) return;
+    auto* state = static_cast<Impl*>(notification->pDevice->pUserData);
+    if (!state) return;
+    if (notification->type == ma_device_notification_type_stopped ||
+        notification->type == ma_device_notification_type_rerouted ||
+        notification->type == ma_device_notification_type_interruption_began) {
+      state->invalidated.store(true, std::memory_order_release);
+    }
+  };
   config.dataCallback = [](ma_device* device, void*, const void* input,
                            ma_uint32 frames) {
     auto* state = static_cast<Impl*>(device->pUserData);
@@ -51,6 +99,8 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
     state->callback(static_cast<unsigned char*>(const_cast<void*>(input)),
                     frames * 2 * sizeof(int16_t), "audio");
   };
+  impl_->invalidated.store(false, std::memory_order_release);
+  impl_->bound_endpoint_id = QueryDefaultRenderEndpointId();
   ma_backend backends[] = {ma_backend_wasapi};
   const ma_result result =
       ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
@@ -99,8 +149,23 @@ int SpeakerCapturerWasapi::Destroy() {
 }
 
 bool SpeakerCapturerWasapi::IsRunning() const {
-  return impl_->initialized && ma_device_is_started(&impl_->device);
+  if (!impl_->initialized || impl_->invalidated.load(std::memory_order_acquire) ||
+      !ma_device_is_started(&impl_->device)) {
+    return false;
+  }
+  // Detect Windows default render endpoint changes (e.g. virtual display HDMI
+  // audio arriving/departing) so the controller rebinds loopback immediately.
+  if (!impl_->bound_endpoint_id.empty()) {
+    const auto current = QueryDefaultRenderEndpointId();
+    if (!current.empty() && current != impl_->bound_endpoint_id) {
+      LOG_INFO("WASAPI default render endpoint changed; rebinding audio loopback");
+      impl_->invalidated.store(true, std::memory_order_release);
+      return false;
+    }
+  }
+  return true;
 }
+
 int SpeakerCapturerWasapi::Pause() { return Stop(); }
 int SpeakerCapturerWasapi::Resume() { return Start(); }
 }  // namespace crossdesk

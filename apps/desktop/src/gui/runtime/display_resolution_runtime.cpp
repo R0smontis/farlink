@@ -161,17 +161,13 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
     if (it == session_virtual_keep_intent_.end()) return std::nullopt;
     return it->second;
   };
-  // Privacy covers and Super Screen own the desktop topology exclusively.
+  // Privacy covers own the desktop exclusively; Super Screen (slots 0..1) can
+  // coexist with additional extended session virtual displays (slots 2..5).
   const auto blocked = [&] {
-#ifdef _WIN32
-    if (devices_.SuperScreenOwnsTopology()) return true;
-#endif
     return privacy_.Requested() || privacy_.Engaged();
   };
   bool retire = shutdown;
-#ifdef _WIN32
-  retire = retire || devices_.SuperScreenOwnsTopology();
-#endif
+
   for (auto& lease : session_virtual_leases_) {
     if (lease.releasing) continue;
     if (!lease.detached) {

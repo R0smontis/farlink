@@ -9,7 +9,10 @@
 
 #include <Windows.h>
 
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace crossdesk {
@@ -57,6 +60,28 @@ inline std::string GetFriendlyMonitorName(const std::string& display_label) {
   }
   if (normalized.empty()) return display_label;
 
+  // Cache EDID/CCD friendly names for 30s so periodic polling never acquires
+  // the WDDM display topology lock while a 3D game is running.
+  struct CachedMonitorName {
+    std::string friendly;
+    std::chrono::steady_clock::time_point expires;
+  };
+  static std::mutex cache_mutex;
+  static std::unordered_map<std::string, CachedMonitorName> cache;
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard lock(cache_mutex);
+    auto it = cache.find(normalized);
+    if (it != cache.end() && now < it->second.expires) {
+      return it->second.friendly;
+    }
+  }
+  const auto store_and_return = [&](std::string resolved) -> std::string {
+    std::lock_guard lock(cache_mutex);
+    cache[normalized] = {resolved, now + std::chrono::seconds(30)};
+    return resolved;
+  };
+
   UINT32 path_count = 0;
   UINT32 mode_count = 0;
   if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) == ERROR_SUCCESS &&
@@ -83,7 +108,7 @@ inline std::string GetFriendlyMonitorName(const std::string& display_label) {
         if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS &&
             target.monitorFriendlyDeviceName[0] != L'\0') {
           auto friendly = TrimDisplayName(WideToUtf8(target.monitorFriendlyDeviceName));
-          if (!friendly.empty()) return friendly;
+          if (!friendly.empty()) return store_and_return(std::move(friendly));
         }
       }
     }
@@ -97,10 +122,11 @@ inline std::string GetFriendlyMonitorName(const std::string& display_label) {
     if (!fallback.empty() && fallback != "Generic PnP Monitor" &&
         fallback != "Generic Non-PnP Monitor" &&
         fallback != "\xE9\x80\x9A\xE7\x94\xA8\xE5\x8D\xB3\xE6\x8F\x92\xE5\x8D\xB3\xE7\x94\xA8\xE7\x9B\x91\xE8\xA7\x86\xE5\x99\xA8") {
-      return fallback;
+      return store_and_return(std::move(fallback));
     }
   }
-  return display_label;
+  return store_and_return(display_label);
+
 }
 
 }  // namespace crossdesk

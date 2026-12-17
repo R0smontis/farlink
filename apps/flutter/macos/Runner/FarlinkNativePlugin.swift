@@ -521,25 +521,34 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     guard sessionHasFocus, systemKeyTap == nil else { return true }
     let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
       | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-    guard let tap = CGEvent.tapCreate(
-      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-      eventsOfInterest: mask, callback: { _, type, event, context in
-        guard let context else { return Unmanaged.passUnretained(event) }
-        let plugin = Unmanaged<FarlinkNativePlugin>.fromOpaque(context).takeUnretainedValue()
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-          plugin.releaseInterceptedKeys()
-          if let tap = plugin.systemKeyTap, plugin.captureSystemKeys, plugin.sessionHasFocus {
-            CGEvent.tapEnable(tap: tap, enable: true)
-          }
-        } else if plugin.interceptSystemKey(type, event: event) {
-          return nil
+    let callback: CGEventTapCallBack = { _, type, event, context in
+      guard let context else { return Unmanaged.passUnretained(event) }
+      let plugin = Unmanaged<FarlinkNativePlugin>.fromOpaque(context).takeUnretainedValue()
+      if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        plugin.releaseInterceptedKeys()
+        if let tap = plugin.systemKeyTap, plugin.captureSystemKeys, plugin.sessionHasFocus {
+          CGEvent.tapEnable(tap: tap, enable: true)
         }
-        return Unmanaged.passUnretained(event)
-      }, userInfo: Unmanaged.passUnretained(self).toOpaque()
-    ), let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+      } else if plugin.interceptSystemKey(type, event: event) {
+        return nil
+      }
+      return Unmanaged.passUnretained(event)
+    }
+    let userInfo = Unmanaged.passUnretained(self).toOpaque()
+    // Prefer HID-level tap so Fn+F11 is intercepted before macOS Mission
+    // Control ("Show Desktop") consumes it; fall back to session tap if needed.
+    let tap = CGEvent.tapCreate(
+      tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+      eventsOfInterest: mask, callback: callback, userInfo: userInfo
+    ) ?? CGEvent.tapCreate(
+      tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+      eventsOfInterest: mask, callback: callback, userInfo: userInfo
+    )
+    guard let tap, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
       captureSystemKeys = false
       return false
     }
+
     systemKeyTap = tap
     systemKeySource = source
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)

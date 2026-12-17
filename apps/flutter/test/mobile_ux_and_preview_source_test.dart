@@ -526,7 +526,8 @@ void main() {
       await tester.sendEventToBinding(
         trackpad.panZoomUpdate(center, pan: const Offset(16, -24)),
       );
-      // Pinch zoom (scale != 1.0) maps to remote Ctrl+wheel zoom (+120).
+      // Once locked into scroll mode, stray scale jitter within the same gesture
+      // must NOT trigger pinch zoom simultaneously (mutual exclusion).
       await tester.sendEventToBinding(
         trackpad.panZoomUpdate(center, pan: const Offset(16, -40), scale: 1.25),
       );
@@ -537,7 +538,7 @@ void main() {
       final horiz = ctrl.mouseEvents.where((e) => e.flag == 8).toList();
       expect(vert, hasLength(2));
       expect(vert.first.wheel, closeTo(-24.0 * 2.4, 0.01));
-      expect(vert.last.wheel, closeTo(120.0, 0.01));
+      expect(vert.last.wheel, closeTo(-16.0 * 2.4, 0.01));
       expect(horiz, hasLength(1));
       expect(horiz.single.wheel, closeTo(16.0 * 2.4, 0.01));
 

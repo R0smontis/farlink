@@ -19,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -136,6 +137,9 @@ class Session {
     const auto size = std::filesystem::file_size(path, ec);
     if (ec || size > INT64_MAX) return false;
     Outgoing file;
+    file.io_buf = std::make_unique<char[]>(kIoBufferSize);
+    file.input.rdbuf()->pubsetbuf(file.io_buf.get(),
+                                  static_cast<std::streamsize>(kIoBufferSize));
     file.input.open(path, std::ios::binary);
     if (!file.input) return false;
     file.id = id ? id : NextFileId();
@@ -146,7 +150,8 @@ class Session {
     return true;
   }
 
-  // At most one chunk per pump; bound queued but unacknowledged bytes to 4 MiB.
+  // At most one chunk per pump; allow up to 16 MiB in flight so Gigabit/2.5G
+  // LAN transfers stay pipe-full even with batched ACKs.
   bool Pump(Clock::time_point now = Clock::now()) {
     std::vector<FileTransferAck> expired;
     std::vector<char> chunk;
@@ -168,7 +173,7 @@ class Session {
       if (outgoing_) {
         auto& file = *outgoing_;
         if (now - file.updated >= timeout_) FinishSend(false);
-        else if (!file.last && file.sent - file.acked < 4 * 1024 * 1024) {
+        else if (!file.last && file.sent - file.acked < 16 * 1024 * 1024) {
           std::array<char, kFileChunkSize> payload{};
           const auto size = static_cast<uint32_t>((std::min<uint64_t>)(payload.size(), file.total - file.sent));
           if (size) file.input.read(payload.data(), size);
@@ -221,12 +226,13 @@ class Session {
     FileChunkView chunk;
     if (!DecodeFileChunk(data, size, &chunk)) return false;
     FileTransferAck ack;
+    bool should_send_ack = true;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (closed_) return false;
-      ack = ReceiveLocked(chunk, size, now);
+      ack = ReceiveLocked(chunk, size, now, &should_send_ack);
     }
-    SendAck(ack);
+    if (should_send_ack) SendAck(ack);
     return (ack.flags & 2) == 0;
   }
   bool Sending() const { return Snapshot().status == Status::Sending; }
@@ -269,10 +275,13 @@ class Session {
   }
 
  private:
+  static constexpr size_t kIoBufferSize = 512 * 1024;
+  static constexpr uint64_t kAckBatchBytes = 512 * 1024;
   struct Outgoing {
     uint32_t id = 0;
     std::string name;
     std::filesystem::path path;
+    std::unique_ptr<char[]> io_buf;  // Destroyed after input closes.
     std::ifstream input;
     uint64_t total = 0, sent = 0, acked = 0;
     bool last = false;
@@ -282,8 +291,9 @@ class Session {
   struct Incoming {
     std::string name;
     std::filesystem::path path, partial, folder, directory;
+    std::unique_ptr<char[]> io_buf;  // Destroyed after output closes.
     std::ofstream output;
-    uint64_t total = 0, received = 0;
+    uint64_t total = 0, received = 0, write_pos = 0, last_acked = 0;
     bool first = false, last = false;
     std::map<uint64_t, uint64_t> ranges;
     int percent = -1;
@@ -296,7 +306,10 @@ class Session {
                              ? PathUtf8(file.path)
                              : std::string{}});
   }
-  FileTransferAck ReceiveLocked(const FileChunkView& chunk, size_t size, Clock::time_point now) {
+  FileTransferAck ReceiveLocked(const FileChunkView& chunk, size_t size,
+                                Clock::time_point now,
+                                bool* should_send_ack = nullptr) {
+    if (should_send_ack) *should_send_ack = true;
     const auto& h = chunk.header;
     auto it = incoming_.find(h.file_id);
     if (h.flags == kFileCancelFlag) {
@@ -361,6 +374,9 @@ class Session {
       }
       file.path = file.folder / NamePath(file.name);
       file.partial = file.folder / ".partial";
+      file.io_buf = std::make_unique<char[]>(kIoBufferSize);
+      file.output.rdbuf()->pubsetbuf(file.io_buf.get(),
+                                     static_cast<std::streamsize>(kIoBufferSize));
       file.output.open(file.partial, std::ios::binary | std::ios::trunc);
       if (!file.output) { Remove(file); return reject(); }
       it = incoming_.emplace(h.file_id, std::move(file)).first;
@@ -376,12 +392,21 @@ class Session {
     // KCP's RTP and timer callbacks can race: ACK only contiguous coverage.
     file.received = !file.ranges.empty() && file.ranges.begin()->first == 0 ? file.ranges.begin()->second : 0;
     const bool complete = file.first && file.last && file.received == file.total;
-    file.output.seekp(static_cast<std::streamoff>(h.offset));
+    // Avoid seeking on sequential writes so the 512 KiB filebuf stays warm
+    // instead of flushing and issuing SetFilePointerEx+WriteFile every 64 KiB.
+    if (h.offset != file.write_pos) {
+      file.output.seekp(static_cast<std::streamoff>(h.offset));
+    }
     file.output.write(chunk.payload, chunk.payload_size);
+    file.write_pos = h.offset + chunk.payload_size;
     if (complete) { file.output.flush(); file.output.close(); }
     if (file.output.fail() || (complete && !Publish(file))) return reject();
     file.updated = now;
     const FileTransferAck ack{kFileAckMagic, h.file_id, file.received, file.total, complete ? 1u : 0u};
+    const bool emit_ack = complete || first || last ||
+                          file.received >= file.last_acked + kAckBatchBytes;
+    if (emit_ack) file.last_acked = file.received;
+    if (should_send_ack) *should_send_ack = emit_ack;
     NotifyReceive(h.file_id, file, complete ? ReceiveStatus::Completed : ReceiveStatus::Receiving);
     if (complete) {
       const auto path = file.path.u8string();

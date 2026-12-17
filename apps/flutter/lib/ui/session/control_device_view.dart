@@ -89,6 +89,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _pointerLocked = false;
   bool _pointerLockRequested = false;
   bool _autoLockEscaped = false;
+  DateTime _lastLocalPointerActiveAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime? _hiddenDuringActiveMotionSince;
+  bool _wasCursorHiddenByHost = false;
+  bool _idleAutoHideSuppressed = false;
   bool _pointerLockBannerVisible = false;
   Timer? _pointerLockBannerTimer;
   DateTime? _lastPointerLockBannerAt;
@@ -140,9 +144,37 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         !session.viewOnlyLocked;
     final cursor = session?.cursor ?? RemoteCursorState.initial;
 
-    // Auto-clear temporary escape once the host unhides its cursor again.
-    if (!cursor.hiddenByHost && _autoLockEscaped) {
+    final now = DateTime.now();
+    // Auto-clear temporary escape & idle-hide suppression once host unhides cursor.
+    if (!cursor.hiddenByHost) {
       _autoLockEscaped = false;
+      _idleAutoHideSuppressed = false;
+      _hiddenDuringActiveMotionSince = null;
+    } else if (!_wasCursorHiddenByHost) {
+      // Video players (YouTube/Bilibili) hide the cursor after several seconds
+      // of pointer inactivity without confining it. Suppress auto pointer-lock
+      // when the host hides the cursor while the local pointer has been idle.
+      final idleMs = now.difference(_lastLocalPointerActiveAt).inMilliseconds;
+      _idleAutoHideSuppressed =
+          (session?.gameMouseActive != true) && idleMs > 1200;
+      _hiddenDuringActiveMotionSince = null;
+    }
+    _wasCursorHiddenByHost = cursor.hiddenByHost;
+
+    // If a real game hid the cursor while the user was idle (e.g. after a
+    // cutscene), re-engage lock once the user actively moves and the cursor
+    // stays hidden for >= 250ms (a video player unhides immediately on move).
+    if (_idleAutoHideSuppressed && cursor.hiddenByHost) {
+      final activeMove =
+          now.difference(_lastLocalPointerActiveAt).inMilliseconds < 300;
+      if (activeMove) {
+        _hiddenDuringActiveMotionSince ??= now;
+        if (now.difference(_hiddenDuringActiveMotionSince!).inMilliseconds >= 250) {
+          _idleAutoHideSuppressed = false;
+        }
+      } else {
+        _hiddenDuringActiveMotionSince = null;
+      }
     }
 
     // The lock follows the host cursor. A game that shows its cursor while a
@@ -152,7 +184,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _canFocusViewport &&
         session.supportsRelativeMouse &&
         (session.gameMouseActive ||
-            (cursor.hiddenByHost && _pointerInsideSurface && !_autoLockEscaped));
+            (cursor.hiddenByHost &&
+                _pointerInsideSurface &&
+                !_autoLockEscaped &&
+                !_idleAutoHideSuppressed));
 
     if (shouldLock != _pointerLockRequested) {
       _pointerLockRequested = shouldLock;
@@ -280,6 +315,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       return KeyEventResult.handled;
     }
     if (event is KeyRepeatEvent) {
+      // Forward repeat for held CapsLock so remote apps/games that detect
+      // long-press CapsLock receive continuous held-down state.
+      if (key == PhysicalKeyboardKey.capsLock && _remoteKeys.containsKey(key)) {
+        _controller.sendKey(keyCode: 0x14, isDown: true);
+        return KeyEventResult.handled;
+      }
       return _remoteKeys.containsKey(key) || _suspendedModifiers.containsKey(key)
           ? KeyEventResult.handled
           : KeyEventResult.ignored;
@@ -555,6 +596,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _elapsed = ValueNotifier(Duration.zero);
   final _connectedClock = Stopwatch();
   Timer? _clockTick;
+  bool _hadNonZeroMediaTraffic = false;
+  int _mediaStallSeconds = 0;
+
+  void _checkMediaHealthTick() {
+    if (!mounted || !_sessionEverConnected || !_appActive) return;
+    if (_autoReconnectTimer != null) return;
+    final session = ref.read(farlinkControllerProvider).activeSession;
+    if (session == null ||
+        !session.isConnected ||
+        session.width <= 0 ||
+        session.height <= 0 ||
+        !_canReconnectPasswordlessly(session)) {
+      _mediaStallSeconds = 0;
+      return;
+    }
+    final activeTraffic =
+        session.fps > 0 || (session.network.videoBitrateBps ?? 0) > 0;
+    if (activeTraffic) {
+      _hadNonZeroMediaTraffic = true;
+      _mediaStallSeconds = 0;
+      return;
+    }
+    if (!_hadNonZeroMediaTraffic) return;
+    if (++_mediaStallSeconds >= 5) {
+      // Dead link (e.g. host toggled TUN/NIC): reconnect immediately instead
+      // of waiting ~20s for ICE consent freshness timeout.
+      _mediaStallSeconds = 0;
+      _hadNonZeroMediaTraffic = false;
+      _controller.emitToast('连接中断，正在自动重连…');
+      unawaited(_reconnect(_controller, session));
+    }
+  }
 
   void _setClockRunning(bool connected) {
     _clockTick?.cancel();
@@ -562,10 +635,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _connectedClock.stop();
     _connectedClock.reset();
     _elapsed.value = Duration.zero;
+    _hadNonZeroMediaTraffic = false;
+    _mediaStallSeconds = 0;
     if (connected) {
       _connectedClock.start();
       _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
         _elapsed.value = _connectedClock.elapsed;
+        _checkMediaHealthTick();
       });
     }
   }
@@ -1016,15 +1092,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   void _scheduleAutoReconnectIfEligible(RemoteSessionState session) {
-    if (_autoReconnectTimer != null || _autoReconnectAttempts >= 3) return;
+    if (_autoReconnectTimer != null || _autoReconnectAttempts >= 5) return;
     if (!_sessionEverConnected) return;
     if (session.credentialRejected && !_canReconnectPasswordlessly(session)) {
       return;
     }
     if (!_canReconnectPasswordlessly(session)) return;
     final delayMs = switch (_autoReconnectAttempts) {
-      0 => 1500,
-      1 => 3000,
+      0 => 400,
+      1 => 1200,
+      2 => 2500,
+      3 => 4000,
       _ => 6000,
     };
     _autoReconnectAttempts++;
@@ -1240,7 +1318,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _sessionEverConnected = true;
       _autoReconnectAttempts = 0;
       _cancelAutoReconnect();
-    } else if (session.status == 'disconnected' || session.status == 'failed') {
+    } else if (session.status == 'disconnected' ||
+        session.status == 'failed' ||
+        session.status == 'closed') {
       final activeFull = ref.read(farlinkControllerProvider).activeSession;
       if (activeFull != null && activeFull.remoteId == session.remoteId) {
         _scheduleAutoReconnectIfEligible(activeFull);
@@ -1259,11 +1339,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     final pointerEpoch = _pointerEpoch;
 
-    // On macOS fullscreen, keep the top bar pinned in the notch / menu-bar strip
-    // by default instead of hiding behind a fragile hover slide-down hot zone.
+    // On macOS fullscreen, keep the info-only status bar permanently pinned in
+    // the notch / menu-bar strip while all actions live in the floating ball.
     final isMacFullscreen =
         defaultTargetPlatform == TargetPlatform.macOS && state.fullscreen;
-    final showTopBar = !state.fullscreen || _hotZoneVisible || _pinToolbar;
+    final showTopBar =
+        isMacFullscreen || !state.fullscreen || _hotZoneVisible || _pinToolbar;
     final macTitleBar =
         defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
     final windowsTitleBar =
@@ -1331,7 +1412,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               padding: EdgeInsets.only(
                 top: state.mobileViewer
                     ? 0
-                    : (isMacFullscreen && _pinToolbar)
+                    : isMacFullscreen
                     ? barHeight
                     : state.fullscreen
                     ? 0
@@ -1390,18 +1471,23 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   _pointerInsideSurface = inside;
                   _syncPointerLockAndCursor();
                 },
-                onPinchZoom: (normX, normY, wheelDelta) {
-                  // Map trackpad pinch to remote Ctrl+wheel zoom (works across
-                  // Windows & macOS apps without clobbering user scroll).
+                onPinchZoom: (normX, normY, wheelDelta, phase) {
+                  // Hold Ctrl (or Meta on macOS host) across the entire pinch
+                  // gesture and emit smooth continuous wheel deltas instead of
+                  // hammering Ctrl down/up per tick.
                   const vkControl = 0x11;
-                  ctrl.sendKey(keyCode: vkControl, isDown: true);
-                  ctrl.sendMouse(
-                    actionFlag: 7,
-                    normX: normX,
-                    normY: normY,
-                    wheelY: wheelDelta,
-                  );
-                  ctrl.sendKey(keyCode: vkControl, isDown: false);
+                  if (phase == 0) {
+                    ctrl.sendKey(keyCode: vkControl, isDown: true);
+                  } else if (phase == 2) {
+                    ctrl.sendKey(keyCode: vkControl, isDown: false);
+                  } else if (wheelDelta != 0) {
+                    ctrl.sendMouse(
+                      actionFlag: 7,
+                      normX: normX,
+                      normY: normY,
+                      wheelY: wheelDelta,
+                    );
+                  }
                 },
                 onAnnotationStroke: (points, color, width) {
                   ctrl.sendRemoteAnnotation(
@@ -1415,7 +1501,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 onScaleChanged: _updateZoomScale,
                 onPointerEvent: (flag, nx, ny, wheel, isHover) {
                   if (!mounted || pointerEpoch != _pointerEpoch) return;
+                  _lastLocalPointerActiveAt = DateTime.now();
                   if ((flag == 1 || flag == 3 || flag == 5) &&
+
                       _canFocusViewport) {
                     if (!_focusNode.hasPrimaryFocus) {
                       _focusNode.requestFocus();
@@ -1506,8 +1594,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               ),
             ),
 
-          // Top HotZone trigger strip for desktop fullscreen mode (`HotZoneOverlay`)
-          if (state.fullscreen && !state.mobileViewer)
+          // Top HotZone trigger strip for non-macOS desktop fullscreen mode
+          if (state.fullscreen && !isMacFullscreen && !state.mobileViewer)
             Positioned(
               top: 0,
               left: 0,
@@ -1519,7 +1607,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               ),
             ),
 
-          // Desktop top bar: Small-window top bar OR ControlDeviceTitleBar / HotZone bar
+          // Desktop top bar: macOS fullscreen info-only notch bar, small-window bar, or standard bar
           if (!state.mobileViewer)
             AnimatedPositioned(
               duration: const Duration(milliseconds: 160),
@@ -1528,11 +1616,27 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               left: 0,
               right: 0,
               child: MouseRegion(
-                onEnter: (_) => _showHotZone(),
-                onExit: (_) {
-                  if (state.fullscreen) _scheduleHideHotZone();
+                onEnter: (_) {
+                  if (!isMacFullscreen) _showHotZone();
                 },
-                child: state.smallWindowMode
+                onExit: (_) {
+                  if (state.fullscreen && !isMacFullscreen) {
+                    _scheduleHideHotZone();
+                  }
+                },
+                child: isMacFullscreen
+                    ? _MacFullscreenNotchTopBar(
+                        title: session.displayName,
+                        status: session.status,
+                        traversal: session.traversal,
+                        displayLabel: session.displayLabel,
+                        privacyBadge: session.privacyBadge,
+                        watchOnly: session.watchOnly,
+                        height: barHeight,
+                        notchClearance: macSafeTop > 28 ? 220.0 : 24.0,
+                        duration: _elapsed,
+                      )
+                    : state.smallWindowMode
                     ? _SmallWindowTopBar(
                         title: session.displayName,
                         height: barHeight,
@@ -1716,8 +1820,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           if (!state.mobileViewer &&
               !state.smallWindowMode &&
               state.fullscreen &&
-              !_hideFullscreenBall)
+              (isMacFullscreen || !_hideFullscreenBall))
             FloatingBallOverlay(
+              topInset: isMacFullscreen ? barHeight + 8 : 12,
               onOpen: (anchor) => _openControlCenter(anchor, fromBall: true),
             ),
 
@@ -1889,7 +1994,8 @@ class _VideoViewport extends StatelessWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onDesktopHoverChanged;
-  final void Function(double normX, double normY, double wheelDelta)? onPinchZoom;
+  final void Function(double normX, double normY, double wheelDelta, int phase)?
+      onPinchZoom;
   final void Function(List<Offset> points, Color color, double width)?
       onAnnotationStroke;
   final TransformationController transformController;
@@ -2043,14 +2149,14 @@ class _VideoViewport extends StatelessWidget {
                     pointerLocked: pointerLocked,
                     onHoverChanged: onDesktopHoverChanged,
                     onPinchZoom: onPinchZoom != null
-                        ? (pos, delta) {
+                        ? (pos, delta, phase) {
                             final nx = fitted.width > 0
                                 ? (pos.dx / fitted.width).clamp(0.0, 1.0)
                                 : 0.5;
                             final ny = fitted.height > 0
                                 ? (pos.dy / fitted.height).clamp(0.0, 1.0)
                                 : 0.5;
-                            onPinchZoom!(nx, ny, delta);
+                            onPinchZoom!(nx, ny, delta, phase);
                           }
                         : null,
                     mobileLayout: null,
@@ -2140,7 +2246,7 @@ class _MobileZoomPointerViewportState
     extends State<_MobileZoomPointerViewport> {
   static const Duration _kTwoFingerGrace = Duration(milliseconds: 50);
   static const Duration _kZoomedLongPressDelay = Duration(milliseconds: 300);
-  static const double _kMobileWheelGain = 2.8;
+  static const double _kMobileWheelGain = 2.0;
 
   int? _primaryPointer;
   int _buttons = 0;
@@ -2823,7 +2929,8 @@ class _RemotePointerSurface extends StatefulWidget {
   final RemoteCursorState remoteCursor;
   final bool pointerLocked;
   final ValueChanged<bool>? onHoverChanged;
-  final void Function(Offset localPosition, double wheelDelta)? onPinchZoom;
+  final void Function(Offset localPosition, double wheelDelta, int phase)?
+      onPinchZoom;
 
   @override
   State<_RemotePointerSurface> createState() => _RemotePointerSurfaceState();
@@ -2849,6 +2956,10 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   (String, Rect, Rect)? _shellGeometry;
   double _lastPanZoomScale = 1.0;
   double _pinchZoomAccum = 0.0;
+  Offset _panZoomAccum = Offset.zero;
+  // 0 = undecided, 1 = scroll, 2 = pinch (strictly mutually exclusive per gesture)
+  int _panZoomMode = 0;
+  bool _pinchModifierHeld = false;
 
 
   Future<bool> _shellCommand(String op, [Map<String, Object> fields = const {}]) async {
@@ -2921,6 +3032,10 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
 
   @override
   void dispose() {
+    if (_pinchModifierHeld) {
+      _pinchModifierHeld = false;
+      widget.onPinchZoom?.call(Offset.zero, 0, 2);
+    }
     _clearShell();
     super.dispose();
   }
@@ -3212,23 +3327,46 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       onPointerPanZoomStart: (_) {
         _lastPanZoomScale = 1.0;
         _pinchZoomAccum = 0.0;
+        _panZoomAccum = Offset.zero;
+        _panZoomMode = 0;
       },
-      onPointerPanZoomEnd: (_) {
+      onPointerPanZoomEnd: (event) {
+        if (_pinchModifierHeld) {
+          _pinchModifierHeld = false;
+          widget.onPinchZoom?.call(event.localPosition, 0, 2);
+        }
         _lastPanZoomScale = 1.0;
         _pinchZoomAccum = 0.0;
+        _panZoomAccum = Offset.zero;
+        _panZoomMode = 0;
       },
       onPointerPanZoomUpdate: (event) {
-        // macOS trackpad two-finger scroll and pinch-to-zoom arrive as
-        // PointerPanZoomUpdateEvent. Forward pinch as Ctrl+wheel zoom on the
-        // remote host instead of dropping it, and map two-finger pan smoothly.
+        // Strictly lock each trackpad gesture into either two-finger scroll OR
+        // pinch-to-zoom so the two never fire simultaneously.
         final scaleDelta = event.scale - _lastPanZoomScale;
         _lastPanZoomScale = event.scale;
-        if ((event.scale - 1.0).abs() >= 0.015 && scaleDelta.abs() > 0.0005) {
-          _pinchZoomAccum += scaleDelta;
-          if (_pinchZoomAccum.abs() >= 0.045) {
-            final dir = _pinchZoomAccum > 0 ? 120.0 : -120.0;
-            _pinchZoomAccum = 0.0;
-            widget.onPinchZoom?.call(event.localPosition, dir);
+        if (_panZoomMode == 0) {
+          _panZoomAccum += event.localPanDelta;
+          if ((event.scale - 1.0).abs() >= 0.03) {
+            _panZoomMode = 2;
+            if (!_pinchModifierHeld) {
+              _pinchModifierHeld = true;
+              widget.onPinchZoom?.call(event.localPosition, 0, 0);
+            }
+          } else if (_panZoomAccum.distance >= 4.0) {
+            _panZoomMode = 1;
+          } else {
+            return;
+          }
+        }
+        if (_panZoomMode == 2) {
+          if (scaleDelta.abs() > 0.0005) {
+            _pinchZoomAccum += scaleDelta;
+            if (_pinchZoomAccum.abs() >= 0.015) {
+              final delta = (_pinchZoomAccum * 320.0).clamp(-48.0, 48.0);
+              _pinchZoomAccum = 0.0;
+              widget.onPinchZoom?.call(event.localPosition, delta, 1);
+            }
           }
           return;
         }
@@ -3795,6 +3933,162 @@ class _SessionTopBar extends StatelessWidget {
       color: tokens.textPrimary,
     ),
   );
+}
+
+/// Info-only top bar permanently pinned in the macOS fullscreen notch strip.
+/// All interactive controls move into the 4-edge snapping floating ball.
+class _MacFullscreenNotchTopBar extends StatelessWidget {
+  const _MacFullscreenNotchTopBar({
+    required this.title,
+    required this.status,
+    required this.traversal,
+    required this.displayLabel,
+    required this.privacyBadge,
+    required this.watchOnly,
+    required this.height,
+    required this.notchClearance,
+    required this.duration,
+  });
+
+  final String title;
+  final String status;
+  final String traversal;
+  final String? displayLabel;
+  final PrivacyStatusBadge privacyBadge;
+  final bool watchOnly;
+  final double height;
+  final double notchClearance;
+  final ValueListenable<Duration> duration;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final routeLabel = switch (status) {
+      'connected' when traversal == 'lan' => '局域网',
+      'connected' when traversal == 'direct' => 'P2P 直连',
+      'connected' when traversal == 'relay' => '中转',
+      'connected' => '已连接',
+      'connecting' => '连接中',
+      _ => '已断开',
+    };
+    return IgnorePointer(
+      child: Container(
+        height: height,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        decoration: BoxDecoration(
+          color: tokens.workspaceBg.withValues(alpha: 0.94),
+          border: Border(bottom: BorderSide(color: tokens.border)),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Row(
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: status == 'connected'
+                          ? tokens.onlineGreen
+                          : tokens.warning,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    routeLabel,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: tokens.textSecondary,
+                    ),
+                  ),
+                  if (watchOnly) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '观看模式',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.brandBlue,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  Icon(
+                    switch (privacyBadge) {
+                      PrivacyStatusBadge.legacyReportedOn =>
+                        LucideIcons.shieldCheck,
+                      PrivacyStatusBadge.recentReport => LucideIcons.shield,
+                      PrivacyStatusBadge.unconfirmed => LucideIcons.shieldAlert,
+                    },
+                    size: 13,
+                    color: switch (privacyBadge) {
+                      PrivacyStatusBadge.legacyReportedOn => tokens.onlineGreen,
+                      PrivacyStatusBadge.recentReport => tokens.textMuted,
+                      PrivacyStatusBadge.unconfirmed => tokens.warning,
+                    },
+                  ),
+                ],
+              ),
+            ),
+            SizedBox(width: notchClearance),
+            Expanded(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (displayLabel != null && displayLabel!.isNotEmpty) ...[
+                    Flexible(
+                      child: Text(
+                        displayLabel!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: tokens.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
+                  ValueListenableBuilder<Duration>(
+                    valueListenable: duration,
+                    builder: (_, value, _) {
+                      final s = value.inSeconds;
+                      final clock = [
+                        s ~/ 3600,
+                        s ~/ 60 % 60,
+                        s % 60,
+                      ].map((n) => n.toString().padLeft(2, '0')).join(':');
+                      return Text(
+                        clock,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: tokens.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _WindowsCaptionControls extends StatefulWidget {

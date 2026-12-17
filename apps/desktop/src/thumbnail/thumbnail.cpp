@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
@@ -200,6 +202,108 @@ std::string Message(const Image& image) {
                         {"width", image.width}, {"height", image.height},
                         {"data_b64", std::move(base64)}}.dump();
 }
+
+std::vector<std::string> ChunkMessages(const Image& image) {
+  if (image.width <= 0 || image.width > kMaxWidth || image.height <= 0 ||
+      image.height > kMaxHeight || image.jpeg.empty() || image.jpeg.size() > kMaxBytes)
+    return {};
+  std::string base64(4 * ((image.jpeg.size() + 2) / 3) + 1, '\0');
+  const int count = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(base64.data()),
+      reinterpret_cast<const unsigned char*>(image.jpeg.data()), static_cast<int>(image.jpeg.size()));
+  if (count <= 0) return {};
+  base64.resize(static_cast<size_t>(count));
+  std::string single = nlohmann::json{{"type", kType}, {"mime", "image/jpeg"},
+                                      {"width", image.width}, {"height", image.height},
+                                      {"data_b64", base64}}.dump();
+  if (single.size() <= kMaxSingleFrameBytes) {
+    return {std::move(single)};
+  }
+  static std::atomic<uint64_t> next_id{1};
+  const uint64_t transfer_id = next_id.fetch_add(1, std::memory_order_relaxed);
+  const size_t total = (base64.size() + kChunkBase64Bytes - 1) / kChunkBase64Bytes;
+  if (total == 0 || total > kMaxChunks) return {};
+  std::vector<std::string> frames;
+  frames.reserve(total);
+  for (size_t i = 0; i < total; ++i) {
+    const size_t start = i * kChunkBase64Bytes;
+    const size_t len = std::min(kChunkBase64Bytes, base64.size() - start);
+    frames.push_back(nlohmann::json{
+        {"type", kChunkType},
+        {"id", transfer_id},
+        {"index", i},
+        {"total", total},
+        {"width", image.width},
+        {"height", image.height},
+        {"data", base64.substr(start, len)},
+    }.dump());
+  }
+  return frames;
+}
+
+std::shared_ptr<const std::string> ChunkAssembler::Feed(std::string_view message,
+                                                        bool* matched) {
+  if (matched) *matched = false;
+  if (message.size() > kMaxSingleFrameBytes * 2 ||
+      message.find(kChunkType) == std::string_view::npos)
+    return {};
+  const auto object = nlohmann::json::parse(message, nullptr, false);
+  const auto type_it = object.is_object() ? object.find("type") : object.end();
+  if (type_it == object.end() || !type_it->is_string() ||
+      type_it->get_ref<const std::string&>() != kChunkType)
+    return {};
+  if (matched) *matched = true;
+  if (!object.contains("id") || !object["id"].is_number_unsigned() ||
+      !object.contains("index") || !object["index"].is_number_unsigned() ||
+      !object.contains("total") || !object["total"].is_number_unsigned() ||
+      !object.contains("width") || !object["width"].is_number_integer() ||
+      !object.contains("height") || !object["height"].is_number_integer() ||
+      !object.contains("data") || !object["data"].is_string()) {
+    return {};
+  }
+  const uint64_t id = object["id"].get<uint64_t>();
+  const size_t index = object["index"].get<size_t>();
+  const size_t total = object["total"].get<size_t>();
+  const int width = object["width"].get<int>();
+  const int height = object["height"].get<int>();
+  const auto& piece = object["data"].get_ref<const std::string&>();
+  if (!id || !total || total > kMaxChunks || index >= total ||
+      width <= 0 || width > kMaxWidth || height <= 0 || height > kMaxHeight ||
+      piece.empty() || piece.size() > kChunkBase64Bytes + 16) {
+    return {};
+  }
+  if (id != id_ || total != total_ || width != width_ || height != height_) {
+    Reset();
+    id_ = id;
+    total_ = total;
+    width_ = width;
+    height_ = height;
+    chunks_.assign(total, {});
+  }
+  if (chunks_[index].empty()) {
+    chunks_[index] = piece;
+    ++received_;
+  }
+  if (received_ < total_) return {};
+  std::string joined;
+  size_t total_len = 0;
+  for (const auto& c : chunks_) total_len += c.size();
+  if (total_len == 0 || total_len > kMaxBase64) {
+    Reset();
+    return {};
+  }
+  joined.reserve(total_len);
+  for (const auto& c : chunks_) joined.append(c);
+  const std::string full = nlohmann::json{
+      {"type", kType},
+      {"mime", "image/jpeg"},
+      {"width", width_},
+      {"height", height_},
+      {"data_b64", std::move(joined)},
+  }.dump();
+  Reset();
+  return Parse(full);
+}
+
 
 std::shared_ptr<const std::string> Parse(std::string_view message, bool* matched) {
   if (matched) *matched = false;

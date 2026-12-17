@@ -25,7 +25,10 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   // A Start menu holds several hundred shortcuts, and names outside ASCII sort
   // last. The bound only keeps a broken profile off the control channel.
   constexpr size_t kMaxApps = 2000;
-  constexpr size_t kPageBudgetBytes = 256 * 1024;
+  // Keep every response safely below KCP's 127-fragment cap (~139 KiB at 1150 B MTU)
+  // and kMaxClipboardBytes (128 KiB), otherwise ikcp_send returns -2 and drops the page.
+  constexpr size_t kPageBudgetBytes = 92 * 1024;
+
   const auto offset = request.value("offset", size_t{0});
   const auto limit = request.value("limit", kMaxApps);
   const bool icons = request.value("include_icons", true);

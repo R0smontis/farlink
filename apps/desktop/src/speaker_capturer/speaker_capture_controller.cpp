@@ -120,6 +120,7 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
           state->running = true;
         }
         LOG_INFO("System audio capture started (attempt {})", attempt);
+        const auto started_at = std::chrono::steady_clock::now();
         while (!cancelled()) {
           if (state->wake.wait_for(lock, state->policy.health_interval,
                                    cancelled))
@@ -129,6 +130,12 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
           lock.lock();
           if (!healthy) {
             LOG_WARN("System audio capture stopped unexpectedly");
+            if (std::chrono::steady_clock::now() - started_at >=
+                std::chrono::seconds(5)) {
+              // Healthy session interrupted by device reroute/virtual display
+              // hotplug: reset backoff so audio always recovers.
+              attempt = 0;
+            }
             break;
           }
         }

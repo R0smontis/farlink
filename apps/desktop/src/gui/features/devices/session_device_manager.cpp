@@ -1564,8 +1564,8 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
 
 uint32_t SessionDeviceManager::CreateSessionVirtualDisplay() {
   auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
-  if (!windows || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_ ||
-      SuperScreenOwnsTopology()) return 0;
+  if (!windows || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_) return 0;
+
   std::lock_guard lock(session_virtual_mutex_);
   size_t active_count = 0;
   for (const auto& [_, item] : session_virtual_items_) {

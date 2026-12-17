@@ -79,6 +79,11 @@ struct Session {
   std::set<int> pressed_keys;
   unsigned pressed_buttons = 0;
   float pointer_x = .5f, pointer_y = .5f;
+  std::mutex wallpaper_chunk_mutex;
+  uint64_t wallpaper_chunk_id = 0;
+  int wallpaper_chunk_w = 0, wallpaper_chunk_h = 0;
+  size_t wallpaper_chunk_total = 0, wallpaper_chunk_received = 0;
+  std::vector<std::string> wallpaper_chunks;
   android_controller::LatestFrameWorker<VideoPicture> renderer{
       [this](VideoPicture picture) { RenderVideo(this, std::move(picture)); }};
   android_controller::FileTransferSession files{
@@ -91,7 +96,7 @@ struct Session {
       }};
 
   void Event(int type, const char* data, size_t size) {
-    if (stopping || !owner || !event_method || !data || size > 1024 * 1024) return;
+    if (stopping || !owner || !event_method || !data || size > 2 * 1024 * 1024) return;
     Environment scope;
     if (!scope.env) return;
     jbyteArray bytes = scope.env->NewByteArray(static_cast<jsize>(size));
@@ -231,7 +236,48 @@ void Data(const char* data, size_t size, const char*, size_t,
       ctx->owner->Event(4, data, size);
       return;
     }
+    if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview_chunk") {
+      const uint64_t id = message.value("id", uint64_t{0});
+      const size_t idx = message.value("index", size_t{0});
+      const size_t total = message.value("total", size_t{0});
+      const int w = message.value("width", 0);
+      const int h = message.value("height", 0);
+      const std::string piece = message.value("data", std::string{});
+      if (id && total > 0 && total <= 32 && idx < total && w > 0 && h > 0 && !piece.empty()) {
+        std::string completed;
+        {
+          std::lock_guard<std::mutex> lock(ctx->owner->wallpaper_chunk_mutex);
+          auto* b = ctx->owner;
+          if (b->wallpaper_chunk_id != id || b->wallpaper_chunk_total != total) {
+            b->wallpaper_chunk_id = id;
+            b->wallpaper_chunk_w = w;
+            b->wallpaper_chunk_h = h;
+            b->wallpaper_chunk_total = total;
+            b->wallpaper_chunk_received = 0;
+            b->wallpaper_chunks.assign(total, {});
+          }
+          if (b->wallpaper_chunks[idx].empty()) {
+            b->wallpaper_chunks[idx] = piece;
+            ++b->wallpaper_chunk_received;
+          }
+          if (b->wallpaper_chunk_received == b->wallpaper_chunk_total) {
+            std::string joined;
+            for (const auto& c : b->wallpaper_chunks) joined.append(c);
+            completed = json{{"type", "desktop_wallpaper_preview"}, {"mime", "image/jpeg"},
+                             {"width", b->wallpaper_chunk_w}, {"height", b->wallpaper_chunk_h},
+                             {"data_b64", std::move(joined)}}.dump();
+            b->wallpaper_chunk_id = 0;
+            b->wallpaper_chunks.clear();
+          }
+        }
+        if (!completed.empty()) {
+          ctx->owner->Event(4, completed.data(), completed.size());
+        }
+      }
+      return;
+    }
     if (size > kMaxClipboardBytes) return;
+
 
     if (message.is_object() && message.value("type", json{}) == "device_trust_rejected") {
       const auto value = message.find("reason");

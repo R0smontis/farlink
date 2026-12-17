@@ -304,6 +304,54 @@ class FarlinkAppState {
   RemoteSessionState? get _activeInputSession =>
       _resolveActiveSession(mergeUiOverrides: false);
 
+  String _resolveUnifiedSessionName(
+    RemoteSessionState s, {
+    String overrideName = '',
+  }) {
+    // 1. Account device alias is authoritative across desktop & mobile so the
+    //    connecting overlay, top bar, and OS window title never regress to the
+    //    raw device ID or the target's default OS hostname.
+    for (final ad in snapshot.account.devices) {
+      final matched = ad.deviceId == s.remoteId ||
+          (s.lanDeviceId.isNotEmpty && ad.deviceId == s.lanDeviceId);
+      if (matched && ad.alias.trim().isNotEmpty) {
+        return ad.alias.trim();
+      }
+    }
+    // 2. Unified device list (merges account alias, local alias, LAN peer name).
+    for (final d in snapshot.unifiedDevices) {
+      final matched = d.id == s.remoteId ||
+          (s.lanDeviceId.isNotEmpty &&
+              (d.id == s.lanDeviceId || d.lanDeviceId == s.lanDeviceId)) ||
+          (s.lanAddress.isNotEmpty &&
+              ((d.lanAddress == s.lanAddress && d.lanPort == s.lanPort) ||
+                  (d.preferredLanAddress == s.lanAddress &&
+                      d.preferredLanPort == s.lanPort)));
+      final candidate = d.displayName.trim();
+      if (matched &&
+          candidate.isNotEmpty &&
+          candidate != d.id &&
+          candidate != s.remoteId &&
+          candidate != s.lanAddress) {
+        return candidate;
+      }
+    }
+    // 3. Explicit UI override name (when non-raw) or session-reported name.
+    final ov = overrideName.trim();
+    final cur = s.displayName.trim();
+    final ovIsRaw = ov.isEmpty ||
+        ov == s.remoteId ||
+        ov == s.lanAddress ||
+        ov.contains(':');
+    final curIsRaw = cur.isEmpty ||
+        cur == s.remoteId ||
+        cur == s.lanAddress ||
+        cur.contains(':');
+    if (!ovIsRaw) return ov;
+    if (!curIsRaw) return cur;
+    return ov.isNotEmpty ? ov : (cur.isNotEmpty ? cur : s.remoteId);
+  }
+
   RemoteSessionState? _resolveActiveSession({bool mergeUiOverrides = true}) {
     if (appLocked) return null;
     final id = activeSessionId;
@@ -312,25 +360,39 @@ class FarlinkAppState {
       if (s.remoteId == id) {
         if (!mergeUiOverrides) return s;
         final ov = sessionOverrides[id];
-        if (ov == null) return s;
-        final preferAlias = ov.displayName.trim().isNotEmpty &&
-            (s.displayName.trim().isEmpty ||
-                s.displayName.trim() == s.remoteId ||
-                s.displayName.trim() == s.lanAddress ||
-                s.displayName.trim().contains(':'));
+        final resolvedName = _resolveUnifiedSessionName(
+          s,
+          overrideName: ov?.displayName ?? '',
+        );
         return s.copyWith(
-          cursorMode: ov.cursorMode,
-          displayName: preferAlias ? ov.displayName : null,
+          cursorMode: ov?.cursorMode,
+          displayName: resolvedName != s.displayName ? resolvedName : null,
         );
       }
     }
     final cached = sessionOverrides[id];
-    if (mobileViewer) return cached;
+    if (mobileViewer) {
+      if (cached == null || !mergeUiOverrides) return cached;
+      final resolvedName = _resolveUnifiedSessionName(
+        cached,
+        overrideName: cached.displayName,
+      );
+      return resolvedName != cached.displayName
+          ? cached.copyWith(displayName: resolvedName)
+          : cached;
+    }
     if (!mergeUiOverrides || cached == null) return null;
-    if (cached.isConnected) return cached.copyWith(status: 'disconnected');
-    return identical(cached.media, const SessionMediaState())
-        ? cached
-        : cached.copyWith(retireMedia: true);
+    final resolvedName = _resolveUnifiedSessionName(
+      cached,
+      overrideName: cached.displayName,
+    );
+    var next = resolvedName != cached.displayName
+        ? cached.copyWith(displayName: resolvedName)
+        : cached;
+    if (next.isConnected) return next.copyWith(status: 'disconnected');
+    return identical(next.media, const SessionMediaState())
+        ? next
+        : next.copyWith(retireMedia: true);
   }
 
   FarlinkAppState withDesktopSnapshot(
@@ -742,6 +804,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     int lanPort = 0,
     String lanDeviceId = '',
   }) {
+    for (final ad in state.snapshot.account.devices) {
+      final matched = (remoteId.isNotEmpty && ad.deviceId == remoteId) ||
+          (lanDeviceId.isNotEmpty && ad.deviceId == lanDeviceId);
+      if (matched && ad.alias.trim().isNotEmpty) {
+        return ad.alias.trim();
+      }
+    }
     for (final d in state.snapshot.unifiedDevices) {
       final matched = (remoteId.isNotEmpty && d.id == remoteId) ||
           (lanDeviceId.isNotEmpty &&
@@ -955,12 +1024,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void _onMobileEvent(String method, Map<String, dynamic> args) {
     if (!mounted) return;
     if (method == 'mobileSignal') {
+      final prevSignal = _mobileSignal;
       _mobileSignal = args['status'] as String? ?? 'closed';
       _mobileDeviceId = args['deviceId'] as String? ?? '';
       if (args['trustedCertFingerprint'] case final String fp) {
         _mobileTrustedCertFingerprint = fp;
       }
       _publishMobileLocal();
+      if (_mobileSignal == 'connected' &&
+          prevSignal != 'connected' &&
+          _mobileAccountSession != null) {
+        unawaited(_mobileAccountSync(silent: true));
+      }
       return;
     }
     if (method == 'mobilePreviewState') {
@@ -1057,7 +1132,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             (args['connectionPhase'] as String?),
         connectionDetail: (args['connection_detail'] as String?) ??
             (args['connectionDetail'] as String?),
-        displayName: name.isEmpty ? null : name,
+        displayName: _resolvePreferredDisplayName(
+          fallback: name.isNotEmpty ? name : s.displayName,
+          remoteId: s.remoteId,
+          lanAddress: s.lanAddress,
+          lanPort: s.lanPort,
+          lanDeviceId: s.lanDeviceId,
+        ),
         traversal: args['traversal'] as String?,
         supportsPowerActions: args['supports_power_actions'] as bool? ??
             args['supportsPowerActions'] as bool?,
@@ -1109,15 +1190,24 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final attempt = ++_nextAttempt;
     _mobileAttempt = attempt;
     final id = host.isEmpty ? remoteId : 'lan/$attempt';
-    final session = RemoteSessionState(
-      remoteId: id,
-      displayName: host.isEmpty
-          ? remoteId
-          : host.contains(':')
-          ? '[$host]:$port'
-          : '$host:$port',
+    final fallbackTitle = host.isEmpty
+        ? remoteId
+        : host.contains(':')
+        ? '[$host]:$port'
+        : '$host:$port';
+    final resolvedTitle = _resolvePreferredDisplayName(
+      fallback: fallbackTitle,
+      remoteId: host.isEmpty ? remoteId : '',
       lanAddress: host,
       lanPort: port,
+      lanDeviceId: savedDeviceId,
+    );
+    final session = RemoteSessionState(
+      remoteId: id,
+      displayName: resolvedTitle,
+      lanAddress: host,
+      lanPort: port,
+      lanDeviceId: savedDeviceId,
       watchOnly: viewOnly,
       viewOnlyLocked: viewOnly,
       qualityPreset: _mobileSavedQualityPreset,
@@ -1990,8 +2080,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   ) async {
     final ffi = _ffi;
     if (ffi == null) return null;
-    final sent = ffi.sessionTool(remoteId, command);
-    final id = (sent?['request_id'] as num?)?.toInt();
+    // Newly connected headless data sessions (especially Win->Mac) may need a
+    // brief window for DataAllowed() / control stream readiness before sending.
+    Map<String, dynamic>? sent;
+    int? id;
+    final sendDeadline = DateTime.now().add(const Duration(seconds: 5));
+    while (mounted && DateTime.now().isBefore(sendDeadline)) {
+      sent = ffi.sessionTool(remoteId, command);
+      id = (sent?['request_id'] as num?)?.toInt();
+      if (sent?['ok'] == true && id != null) break;
+      final session = _sessionById(remoteId);
+      if (session == null || session.isFailed) return null;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
     if (sent?['ok'] != true || id == null) return null;
     final deadline = DateTime.now().add(const Duration(seconds: 12));
     while (mounted && DateTime.now().isBefore(deadline)) {
@@ -2221,10 +2322,41 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   /// connecting, can carry the request. The control window opens meanwhile.
   Future<void> launchRemoteAppWhenReady(
     String remoteId,
-    String application,
-  ) async {
+    String application, {
+    String? title,
+  }) async {
     final trimmed = application.trim();
-    if (trimmed.isEmpty || _ffi == null) return;
+    if (trimmed.isEmpty) return;
+    final label = (title != null && title.trim().isNotEmpty)
+        ? title.trim()
+        : trimmed;
+    if (state.mobileViewer) {
+      final deadline = DateTime.now().add(const Duration(seconds: 60));
+      while (mounted && DateTime.now().isBefore(deadline)) {
+        final session = state.activeSession;
+        final attempt = _mobileAttempt;
+        if (session == null || attempt == null) return;
+        if (session.isFailed) return;
+        if (session.isConnected) {
+          // Give the control channel a brief moment to settle right after connect.
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          if (!mounted || _mobileAttempt != attempt) return;
+          final ok = await FarlinkNativeBridge.mobileCommand(
+            attempt,
+            'launchApp',
+            {'application': trimmed},
+          );
+          if (ok) {
+            emitToast('已请求启动应用', detail: label);
+            return;
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      if (mounted) emitToast('启动应用失败', detail: label, isError: true);
+      return;
+    }
+    if (_ffi == null) return;
     final deadline = DateTime.now().add(const Duration(seconds: 60));
     var seen = false;
     while (mounted && DateTime.now().isBefore(deadline)) {
@@ -2235,20 +2367,27 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         seen = true;
         if (session.isFailed) return;
         // The data channel may open a moment after the connection reports in.
-        if (session.isConnected &&
-            _ffi?.sessionTool(remoteId, {
-                  'op': 'launch_app',
-                  'application': trimmed,
-                })?['ok'] ==
-                true) {
-          emitToast('已请求启动应用', detail: trimmed);
-          return;
+        if (session.isConnected) {
+          final reply = _ffi?.sessionTool(remoteId, {
+            'op': 'launch_app',
+            'application': trimmed,
+          });
+          if (reply?['ok'] == true) {
+            final reqId = (reply?['request_id']?.toString() ?? '').trim();
+            if (reqId.isNotEmpty) {
+              await _awaitAutomationLaunchResult(remoteId, reqId, label);
+            } else {
+              emitToast('已启动应用', detail: label);
+            }
+            return;
+          }
         }
       }
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    if (seen && mounted) emitToast('启动应用失败', detail: trimmed, isError: true);
+    if (seen && mounted) emitToast('启动应用失败', detail: label, isError: true);
   }
+
 
   void setFileTransferViewMode(String mode) {
     if (mode != 'list' && mode != 'grid' && mode != 'large') return;
@@ -2968,6 +3107,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     final rc = _ffi?.renameDevice(remoteId, trimmed) ?? -1;
     if (rc == 0) {
+      if (trimmed.isNotEmpty) {
+        final active = state.activeSession;
+        if (active != null &&
+            (active.remoteId == remoteId || active.lanDeviceId == remoteId)) {
+          _updateSessionOverride(
+            active.remoteId,
+            (s) => s.copyWith(displayName: trimmed),
+          );
+          if (state.sessionViewId != null) {
+            unawaited(FarlinkNativeBridge.setSessionWindowTitle(trimmed));
+          }
+        }
+      }
       emitToast('设备名称已更新并同步');
       _pullSnapshot(force: true);
     }

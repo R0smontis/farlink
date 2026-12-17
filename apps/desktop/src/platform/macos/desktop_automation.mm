@@ -104,17 +104,48 @@ DesktopSnapshot Tree(Element root, int limit, int depth) {
 }
 } // namespace
 static NSString* LocalizedApplicationName(NSBundle* bundle, NSString* path) {
+  // Prefer macOS OS-level localized name (Finder / LaunchServices / NSURL)
+  // first: NSBundle.localizedInfoDictionary resolves using the calling app's
+  // own lproj list (English for Farlink), which returns English names for
+  // /System/Applications on Chinese macOS.
+  NSURL* url = path.length ? [NSURL fileURLWithPath:path] : nil;
+  NSString* urlLocalized = nil;
+  if (url && [url getResourceValue:&urlLocalized forKey:NSURLLocalizedNameKey error:nil] &&
+      urlLocalized.length) {
+    if ([urlLocalized.pathExtension.lowercaseString isEqualToString:@"app"])
+      urlLocalized = urlLocalized.stringByDeletingPathExtension;
+    if (urlLocalized.length) return urlLocalized;
+  }
+  NSString* display = [NSFileManager.defaultManager displayNameAtPath:path];
+  if ([display.pathExtension.lowercaseString isEqualToString:@"app"])
+    display = display.stringByDeletingPathExtension;
+  // Also explicitly inspect zh-Hans / zh_CN InfoPlist.strings when running on a
+  // Chinese macOS host if Finder's display name is still unlocalized.
+  NSString* preferredLang = NSLocale.preferredLanguages.firstObject ?: @"";
+  if ([preferredLang hasPrefix:@"zh"] && bundle) {
+    for (NSString* lproj in @[@"zh_CN", @"zh-Hans", @"zh-Hans-CN"]) {
+      NSString* stringsPath = [bundle pathForResource:@"InfoPlist"
+                                               ofType:@"strings"
+                                          inDirectory:nil
+                                      forLocalization:lproj];
+      if (!stringsPath.length) continue;
+      NSDictionary* dict = [NSDictionary dictionaryWithContentsOfFile:stringsPath];
+      for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+        id value = dict[key];
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+      }
+    }
+  }
+  if (display.length) return display;
   for (NSDictionary* dictionary in @[bundle.localizedInfoDictionary ?: @{}, bundle.infoDictionary ?: @{}]) {
     for (NSString* key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
       id value = dictionary[key];
       if ([value isKindOfClass:NSString.class] && [value length]) return value;
     }
   }
-  NSString* display = [NSFileManager.defaultManager displayNameAtPath:path];
-  if ([display.pathExtension.lowercaseString isEqualToString:@"app"])
-    display = display.stringByDeletingPathExtension;
-  return display;
+  return display ?: @"";
 }
+
 nlohmann::json DesktopCapabilities() {
   return {{"available", true}, {"backend", "macos-ax"}, {"accessibility_permission", bool(AXIsProcessTrusted())},
     {"windows", bool(AXIsProcessTrusted())}, {"tree", bool(AXIsProcessTrusted())}, {"launch", true},

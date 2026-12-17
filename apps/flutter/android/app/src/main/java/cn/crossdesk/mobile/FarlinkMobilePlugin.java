@@ -1271,7 +1271,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         double delta = flag == 7
                                 ? (wheel != 0.0 ? wheel : dy)
                                 : (dx != 0.0 ? dx : wheel);
-                        double scaled = delta / 3.0;
+                        double scaled = delta / 6.5;
+
                         double prev = flag == 7 ? wheelRemainderY : wheelRemainderX;
                         if (prev * scaled < 0.0) prev = 0.0;
                         double total = prev + scaled;
@@ -1394,7 +1395,29 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     }
                     return;
                 }
+                case "launchApp": {
+                    if (!canInput) { result.success(false); return; }
+                    String app = string(args, "application").trim();
+                    if (app.isEmpty()) { result.success(false); return; }
+                    long reqId = ++nextControlRequestId;
+                    try {
+                        JSONObject arguments = new JSONObject();
+                        arguments.put("operation", "launch");
+                        arguments.put("application", app);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", "automation");
+                        msg.put("version", 1);
+                        msg.put("id", reqId);
+                        msg.put("method", "desktop");
+                        msg.put("arguments", arguments);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
                 case "superScreenDisconnect": {
+
                     if (!canInput) { result.success(false); return; }
                     boolean keep = bool(args, "keep");
                     long reqId = ++nextControlRequestId;

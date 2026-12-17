@@ -327,8 +327,11 @@ bool MatchesDesktopSource(const DesktopSource& source, DWORD refresh = 0) {
 
 bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
                         const DesktopSource& session, DWORD refresh) {
-  // Check active attachments as well as modes. A detached adapter can still
-  // advertise its last settings while Windows is processing the hotplug.
+  // Check active attachments and valid desktop geometry. Windows 11 may adjust
+  // the extended monitor's exact (x, y) or refresh rate when attaching a 2nd+
+  // virtual adapter, so accept any valid non-primary attachment once all
+  // pre-existing displays remain attached.
+  (void)refresh;
   size_t matched = 0;
   bool extended = false;
   for (DWORD index = 0;; ++index) {
@@ -338,7 +341,13 @@ bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
     if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
     const bool primary = (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
     if (_wcsicmp(adapter.DeviceName, session.name.c_str()) == 0) {
-      if (primary || !MatchesDesktopSource(session, refresh)) return false;
+      DEVMODEW cur{};
+      cur.dmSize = sizeof(cur);
+      if (primary ||
+          !EnumDisplaySettingsExW(session.name.c_str(), ENUM_CURRENT_SETTINGS, &cur, 0) ||
+          cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0) {
+        return false;
+      }
       extended = true;
       continue;
     }
@@ -346,7 +355,7 @@ bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
       return _wcsicmp(source.name.c_str(), adapter.DeviceName) == 0;
     });
     if (original == desktop.end()) continue;
-    if (primary != original->primary || !MatchesDesktopSource(*original)) return false;
+    if (primary != original->primary) return false;
     ++matched;
   }
   return extended && matched == desktop.size();
@@ -373,15 +382,25 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
     mode.dmPelsHeight = session.height;
     mode.dmBitsPerPel = 32;
     mode.dmDisplayFrequency = refresh;
-    // Temporary, device-specific change. Never save a topology or set primary.
     LONG result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
-    if (result == DISP_CHANGE_SUCCESSFUL)
+    if (result == DISP_CHANGE_SUCCESSFUL) {
       result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, 0, nullptr);
+    }
     if (result != DISP_CHANGE_SUCCESSFUL) {
+      // Attaching a 2nd+ detached virtual monitor on Windows 11 often requires
+      // staging with CDS_UPDATEREGISTRY | CDS_NORESET then committing globally.
+      result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr,
+                                        CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+      if (result == DISP_CHANGE_SUCCESSFUL) {
+        result = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+      }
+    }
+    if (result != DISP_CHANGE_SUCCESSFUL && !SessionLayoutReady(desktop, session, refresh)) {
       if (error) *error = "session_virtual_extend_failed:" + std::to_string(result);
       return false;
     }
   }
+
   const auto ready = [&] {
     return SessionLayoutReady(desktop, session, refresh) &&
            WindowsResolutionDeviceKey(session.name, *key);

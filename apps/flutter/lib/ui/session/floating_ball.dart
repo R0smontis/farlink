@@ -125,20 +125,30 @@ class _FarlinkAppMarkPainter extends CustomPainter {
       oldDelegate.monochromeColor != monochromeColor;
 }
 
+enum _FloatingBallEdge { left, right, top, bottom }
+
 class FloatingBallOverlay extends StatefulWidget {
-  const FloatingBallOverlay({super.key, required this.onOpen});
+  const FloatingBallOverlay({
+    super.key,
+    required this.onOpen,
+    this.topInset = 12.0,
+  });
 
   final void Function(BuildContext) onOpen;
+  final double topInset;
 
   @override
   State<FloatingBallOverlay> createState() => _FloatingBallOverlayState();
 }
 
 class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
-  bool _dockedRight = true;
+  _FloatingBallEdge _edge = _FloatingBallEdge.right;
   bool _hovered = false;
+  bool _dragging = false;
+  double _x = 120;
   double _y = 120;
   double? _dragX;
+  double? _dragY;
 
   @override
   Widget build(BuildContext context) {
@@ -148,12 +158,36 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
       TargetPlatform.android || TargetPlatform.iOS => true,
       _ => false,
     };
+    const margin = 10.0;
     final diameter = mobile ? 48.0 : 40.0;
-    final rightEdge = (size.width - diameter - 10).clamp(10.0, double.infinity);
-    final left = (_dragX ?? (_dockedRight ? rightEdge : 10.0)).clamp(
-      10.0,
-      rightEdge,
+    final minTop = widget.topInset < margin ? margin : widget.topInset;
+    final rightEdge = (size.width - diameter - margin).clamp(
+      margin,
+      double.infinity,
     );
+    final bottomEdge = (size.height - diameter - margin).clamp(
+      minTop,
+      double.infinity,
+    );
+    final dockedLeft = switch (_edge) {
+      _FloatingBallEdge.left => margin,
+      _FloatingBallEdge.right => rightEdge,
+      _FloatingBallEdge.top || _FloatingBallEdge.bottom => _x.clamp(
+        margin,
+        rightEdge,
+      ),
+    };
+    final dockedTop = switch (_edge) {
+      _FloatingBallEdge.top => minTop,
+      _FloatingBallEdge.bottom => bottomEdge,
+      _FloatingBallEdge.left || _FloatingBallEdge.right => _y.clamp(
+        minTop,
+        bottomEdge,
+      ),
+    };
+    final left = (_dragX ?? dockedLeft).clamp(margin, rightEdge);
+    final top = (_dragY ?? dockedTop).clamp(minTop, bottomEdge);
+
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final bgColor = _hovered
         ? (isDark ? const Color(0xFF282D38) : const Color(0xFFFFFFFF))
@@ -164,11 +198,40 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
             ? const Color(0xFF3A4150)
             : tokens.brandBlue.withValues(alpha: 0.28));
 
-    return Positioned(
-      top: _y.clamp(
-        12.0,
-        (size.height - diameter - 12).clamp(12.0, double.infinity),
-      ),
+    void snapToNearestEdge() {
+      final curX = (_dragX ?? left).clamp(margin, rightEdge);
+      final curY = (_dragY ?? top).clamp(minTop, bottomEdge);
+      final dLeft = curX - margin;
+      final dRight = rightEdge - curX;
+      final dTop = curY - minTop;
+      final dBottom = bottomEdge - curY;
+      var best = _FloatingBallEdge.right;
+      var minDist = dRight;
+      if (dLeft < minDist) {
+        minDist = dLeft;
+        best = _FloatingBallEdge.left;
+      }
+      if (dTop < minDist) {
+        minDist = dTop;
+        best = _FloatingBallEdge.top;
+      }
+      if (dBottom < minDist) {
+        best = _FloatingBallEdge.bottom;
+      }
+      setState(() {
+        _edge = best;
+        _x = curX;
+        _y = curY;
+        _dragX = null;
+        _dragY = null;
+        _dragging = false;
+      });
+    }
+
+    return AnimatedPositioned(
+      duration: _dragging ? Duration.zero : const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      top: top,
       left: left,
       child: Builder(
         builder: (buttonContext) => Semantics(
@@ -182,18 +245,18 @@ class _FloatingBallOverlayState extends State<FloatingBallOverlay> {
               builder: (_) => const Text('控制中心'),
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
+                onPanStart: (_) => setState(() {
+                  _dragging = true;
+                  _dragX = left;
+                  _dragY = top;
+                }),
                 onPanUpdate: (event) => setState(() {
-                  _dragX = left + event.delta.dx;
-                  _y = (_y + event.delta.dy).clamp(
-                    12.0,
-                    (size.height - diameter - 12).clamp(12.0, double.infinity),
-                  );
+                  _dragging = true;
+                  _dragX = (left + event.delta.dx).clamp(margin, rightEdge);
+                  _dragY = (top + event.delta.dy).clamp(minTop, bottomEdge);
                 }),
-                onPanEnd: (_) => setState(() {
-                  _dockedRight = left + diameter / 2 >= size.width / 2;
-                  _dragX = null;
-                }),
-                onPanCancel: () => setState(() => _dragX = null),
+                onPanEnd: (_) => snapToNearestEdge(),
+                onPanCancel: snapToNearestEdge,
                 child: ShadButton.ghost(
                   width: diameter,
                   height: diameter,

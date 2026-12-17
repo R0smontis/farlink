@@ -1534,6 +1534,39 @@ class FarlinkCoreEngine : public GuiRuntime {
       AppendSessionDisplays(result, *session);
       return result.dump();
     }
+    // Remote annotations are drawn in Watch Mode as well as interactive control,
+    // so they must not be gated by !watch_only_ inside InteractiveSessionReady.
+    if (op == "send_annotation") {
+      if (!session || session->closing_ ||
+          session->connection_status_ != MiniRtcConnectionConnected ||
+          !session->peer_ || !session->peer_events_ ||
+          !session->peer_events_->IsActive() ||
+          !session->peer_events_->DataAllowed()) {
+        return reply(false, "session_not_connected");
+      }
+      const auto action_it = command.find("action");
+      if (action_it == command.end() || !action_it->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      Json payload{
+          {"type", static_cast<int>(ControlType::remote_annotation)},
+          {"action", action_it->get<std::string>()},
+          {"display_id", command.value("display_id", 0)},
+      };
+      if (command.contains("color") && command["color"].is_number_unsigned()) {
+        payload["color"] = command["color"].get<uint32_t>();
+      }
+      if (command.contains("width") && command["width"].is_number()) {
+        payload["width"] = command["width"].get<double>();
+      }
+      if (command.contains("points") && command["points"].is_array()) {
+        payload["points"] = command["points"];
+      }
+      if (SendSessionControl(*session, payload.dump()) != 0) {
+        return reply(false, "send_failed");
+      }
+      return Json{{"ok", true}}.dump();
+    }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
     if (op == "list_installed_apps" || op == "launch_app") {
       Json arguments;
@@ -1565,30 +1598,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (SendSessionControl(*session, message) != 0) return reply(false, "send_failed");
       return Json{{"ok", true}, {"request_id", id}}.dump();
     }
-    if (op == "send_annotation") {
-      const auto action_it = command.find("action");
-      if (action_it == command.end() || !action_it->is_string()) {
-        return reply(false, "invalid_request");
-      }
-      Json payload{
-          {"type", static_cast<int>(ControlType::remote_annotation)},
-          {"action", action_it->get<std::string>()},
-          {"display_id", command.value("display_id", 0)},
-      };
-      if (command.contains("color") && command["color"].is_number_unsigned()) {
-        payload["color"] = command["color"].get<uint32_t>();
-      }
-      if (command.contains("width") && command["width"].is_number()) {
-        payload["width"] = command["width"].get<double>();
-      }
-      if (command.contains("points") && command["points"].is_array()) {
-        payload["points"] = command["points"];
-      }
-      if (SendSessionControl(*session, payload.dump()) != 0) {
-        return reply(false, "send_failed");
-      }
-      return Json{{"ok", true}}.dump();
-    }
+
     if (op == "create_virtual_display" || op == "release_virtual_display") {
       const bool create = op == "create_virtual_display";
       RemoteAction action{};
@@ -4155,12 +4165,12 @@ class FarlinkCoreEngine : public GuiRuntime {
 
     nlohmann::json ToJson() const {
       nlohmann::json cursor;
-      // A custom bitmap is the only fallback for unknown shapes. Known
-      // standard shapes stay semantic so controllers can select native
-      // cursors while still receiving the bitmap as a fallback.
-      const bool custom_shape =
-          state.image_hash && state.shape == RemoteCursorShape::default_cursor;
-      cursor["shape"] = custom_shape ? "custom" : CursorShapeName(state.shape);
+      // Always prefer the remote host's own cursor bitmap whenever available
+      // so Mac->Win shows real Windows cursors (arrow/hand/I-beam/spinner) and
+      // Win->Mac shows real macOS cursors, falling back to semantic shapes only
+      // when no bitmap is attached.
+      cursor["shape"] = state.image_hash ? "custom" : CursorShapeName(state.shape);
+
       cursor["visible"] = state.visible;
       cursor["render_mode"] = CursorRenderModeName(state.render_mode);
       cursor["embedded"] = state.render_mode == CursorRenderMode::embedded;

@@ -190,16 +190,14 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   // manager is still posting Connected. Defer one bounded image, without
   // expanding the pre-admission allowance for controller commands.
   if (!session->incoming && size > 8192 && size <= wallpaper_preview::kMaxWireBytes &&
-      std::string_view(data, size).find(wallpaper_preview::kType) != std::string_view::npos) {
-
+      (std::string_view(data, size).find(wallpaper_preview::kType) != std::string_view::npos ||
+       std::string_view(data, size).find(wallpaper_preview::kChunkType) != std::string_view::npos)) {
     const auto envelope = nlohmann::json::parse(data, data + size, nullptr, false);
     const auto type_it = envelope.is_object() ? envelope.find("type") : envelope.end();
     if (type_it != envelope.end() && type_it->is_string() &&
-        type_it->get_ref<const std::string&>() == wallpaper_preview::kType) {
-      if (early_data_.size() < 16 &&
-          std::none_of(early_data_.begin(), early_data_.end(), [](const auto& entry) {
-            return entry.size() > 8192;
-          })) early_data_.emplace_back(data, size);
+        (type_it->get_ref<const std::string&>() == wallpaper_preview::kType ||
+         type_it->get_ref<const std::string&>() == wallpaper_preview::kChunkType)) {
+      if (early_data_.size() < 48) early_data_.emplace_back(data, size);
       return true;
     }
   }
@@ -248,6 +246,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->config_center_->IsSaveRemotePreviews() && !viewer->closing_) {
     bool matched = false;
     auto jpeg = wallpaper_preview::Parse({data, size}, &matched);
+    if (!matched) {
+      std::lock_guard lock(viewer->video_frame_mutex_);
+      jpeg = viewer->wallpaper_assembler_.Feed({data, size}, &matched);
+    }
     if (matched) {
       if (!jpeg) return;
       std::lock_guard lock(viewer->video_frame_mutex_);

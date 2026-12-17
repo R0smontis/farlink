@@ -376,10 +376,14 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
           fp_key = fp.pixel_hash ^
               (static_cast<uint64_t>(std::lround(fp.hot_spot.x * 16.0)) << 16) ^
               (static_cast<uint64_t>(std::lround(fp.hot_spot.y * 16.0)) << 32);
-          auto it = standard ? impl_->encoded_cache.end() : impl_->encoded_cache.find(fp_key);
-          if (!standard && it == impl_->encoded_cache.end()) {
+          // Always extract & cache the real macOS cursor bitmap (even for
+          // standard arrow/hand/I-beam shapes) so Windows controllers render
+          // authentic macOS cursor styles rather than local Windows cursors.
+          auto it = impl_->encoded_cache.find(fp_key);
+          if (it == impl_->encoded_cache.end()) {
             CachedEncodedCursor entry{};
             if (ExtractMacCursorImage(cursor, &entry)) {
+
               while (impl_->cache_order.size() >= Impl::kMaxCacheEntries) {
                 const uint64_t oldest = impl_->cache_order.front();
                 impl_->cache_order.pop_front();

@@ -437,12 +437,14 @@ ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_pr
   // AX hit testing can return a visible element from a covered Finder window
   // when another application exposes no accessibility element at that point.
   // Require the frontmost Core Graphics window under the pointer to be the
-  // same process before trusting any path from Finder.
+  // same process before trusting any path from Finder (except Desktop icons,
+  // where macOS 14+ WallpaperAgent/Dock layers sit at negative z-order).
   const TopWindow top = TopmostWindowAt(point);
-  if (!top.found || top.pid != element.pid) return hit;
+  const bool desktop_layer = top.found && top.layer < 0;
+  if (!top.found || (!desktop_layer && top.pid != element.pid)) return hit;
 
   hit.valid = true;
-  hit.desktop = top.layer < 0;
+  hit.desktop = desktop_layer;
 
   AXUIElementRef current = element.element.get();
   CFAuto parent;
@@ -556,10 +558,10 @@ std::vector<std::string> FilesAtPoint(ShellPoint point) {
     if (!result.empty()) return result;
   }
 
-  if (!hit.desktop) {
-    // AX hit-testing can land on the Finder window/background right after a
-    // drag begins. Inside that window, Finder's current selection is the
-    // authoritative item list.
+  // AX hit-testing can land on the Finder window/background or Desktop right
+  // after a drag begins before item-level AXURL resolves. Finder's current
+  // selection covers both Finder windows and Desktop icons.
+  {
     std::vector<std::string> selected;
     for (const auto& path : hit.selected_paths) append_existing(&selected, path);
     if (selected.empty()) {
@@ -1684,7 +1686,18 @@ std::unique_ptr<DropTarget> InstallDropTarget(void* native_view, DropCallbacks c
 
 std::vector<std::string> FilesAt(crossdesk::shell_drag::Point point) {
   @autoreleasepool {
-    return FilesAtPoint(point);
+    auto paths = FilesAtPoint(point);
+    if (!paths.empty()) return paths;
+    // Allow Finder a brief moment to process the concurrent remote mouse-down
+    // and update its selection before reporting no file at the drag origin.
+    [NSThread sleepForTimeInterval:0.045];
+    paths = FilesAtPoint(point);
+    if (!paths.empty()) return paths;
+    const TopWindow top = TopmostWindowAt(point);
+    if (top.found && (IsFinderProcess(top.pid) || top.layer < 0)) {
+      return FinderSelectionPaths(false);
+    }
+    return {};
   }
 }
 

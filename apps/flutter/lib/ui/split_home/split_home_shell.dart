@@ -275,32 +275,38 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final active = appState.activeSession;
     if (active != null &&
         active.isConnected &&
-        ctrl.sessionForDevice(device)?.remoteId == active.remoteId) {
-      ctrl.launchRemoteApp(active.remoteId, item.command, title: item.title);
+        (appState.mobileViewer ||
+            ctrl.sessionForDevice(device)?.remoteId == active.remoteId)) {
+      if (appState.mobileViewer) {
+        unawaited(
+          ctrl.launchRemoteAppWhenReady(
+            active.remoteId,
+            item.command,
+            title: item.title,
+          ),
+        );
+      } else {
+        ctrl.launchRemoteApp(active.remoteId, item.command, title: item.title);
+        unawaited(FarlinkNativeBridge.focusSessionWindow());
+      }
       return;
     }
-    if (!appState.mobileViewer) {
-      final credentials = await _toolCredentials(device);
-      if (credentials == null || !mounted) return;
-      await ctrl.launchDeviceAppHeadless(
-        device,
-        item.command,
-        title: item.title,
-        password: credentials.password,
-        rememberPassword: credentials.remember,
-      );
-      return;
-    }
+    // Launch application in parallel with opening the remote desktop session
+    // on both desktop and Android (08-06).
     final previous = appState.activeSessionId;
     await _connectDevice(device, viewOnly: false);
     if (!mounted) return;
     final remoteId = ref.read(farlinkControllerProvider).activeSessionId;
     if (remoteId == null ||
-        (remoteId == previous &&
+        (!appState.mobileViewer &&
+            remoteId == previous &&
             ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
       return;
     }
-    unawaited(ctrl.launchRemoteAppWhenReady(remoteId, item.command));
+    unawaited(
+      ctrl.launchRemoteAppWhenReady(remoteId, item.command, title: item.title),
+    );
+
   }
 
   Future<void> _connectDevice(

@@ -113,6 +113,12 @@ struct RTCState {
   std::unordered_set<int> pressed_buttons;
   float pointer_x = 0;
   float pointer_y = 0;
+  uint64_t wallpaper_chunk_id = 0;
+  int wallpaper_chunk_w = 0;
+  int wallpaper_chunk_h = 0;
+  size_t wallpaper_chunk_total = 0;
+  size_t wallpaper_chunk_received = 0;
+  std::vector<std::string> wallpaper_chunks;
 };
 
 std::atomic<uint32_t> g_next_file_id{1};
@@ -1987,6 +1993,51 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveWallpaperPreview:)])
           [delegate rtcBridge:self didReceiveWallpaperPreview:message];
       });
+      return;
+    }
+    if ([message isKindOfClass:NSDictionary.class] &&
+        [message[@"type"] isEqual:@"desktop_wallpaper_preview_chunk"]) {
+      uint64_t cid = [message[@"id"] isKindOfClass:NSNumber.class] ? [message[@"id"] unsignedLongLongValue] : 0;
+      NSUInteger idx = [message[@"index"] isKindOfClass:NSNumber.class] ? [message[@"index"] unsignedIntegerValue] : 0;
+      NSUInteger total = [message[@"total"] isKindOfClass:NSNumber.class] ? [message[@"total"] unsignedIntegerValue] : 0;
+      int w = [message[@"width"] isKindOfClass:NSNumber.class] ? [message[@"width"] intValue] : 0;
+      int h = [message[@"height"] isKindOfClass:NSNumber.class] ? [message[@"height"] intValue] : 0;
+      NSString *piece = [message[@"data"] isKindOfClass:NSString.class] ? message[@"data"] : nil;
+      if (cid && total > 0 && total <= 32 && idx < total && w > 0 && h > 0 && piece.length > 0) {
+        std::string pieceUtf8(piece.UTF8String ?: "");
+        DispatchMain(^{
+          if (![self isControllerGenerationActive:generation] || !self->_state) return;
+          auto *st = self->_state;
+          if (st->wallpaper_chunk_id != cid || st->wallpaper_chunk_total != total) {
+            st->wallpaper_chunk_id = cid;
+            st->wallpaper_chunk_w = w;
+            st->wallpaper_chunk_h = h;
+            st->wallpaper_chunk_total = total;
+            st->wallpaper_chunk_received = 0;
+            st->wallpaper_chunks.assign(total, {});
+          }
+          if (st->wallpaper_chunks[idx].empty()) {
+            st->wallpaper_chunks[idx] = pieceUtf8;
+            ++st->wallpaper_chunk_received;
+          }
+          if (st->wallpaper_chunk_received == st->wallpaper_chunk_total) {
+            std::string joined;
+            for (const auto &c : st->wallpaper_chunks) joined.append(c);
+            NSDictionary *full = @{
+              @"type": @"desktop_wallpaper_preview",
+              @"mime": @"image/jpeg",
+              @"width": @(st->wallpaper_chunk_w),
+              @"height": @(st->wallpaper_chunk_h),
+              @"data_b64": [NSString stringWithUTF8String:joined.c_str()] ?: @"",
+            };
+            st->wallpaper_chunk_id = 0;
+            st->wallpaper_chunks.clear();
+            id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+            if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveWallpaperPreview:)])
+              [delegate rtcBridge:self didReceiveWallpaperPreview:full];
+          }
+        });
+      }
       return;
     }
     if ([message isKindOfClass:NSDictionary.class] &&
