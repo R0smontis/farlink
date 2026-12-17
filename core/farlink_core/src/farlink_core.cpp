@@ -2985,7 +2985,10 @@ class FarlinkCoreEngine : public GuiRuntime {
             const auto sz = std::filesystem::file_size(rec.image_path, ec);
             const auto mt = std::filesystem::last_write_time(rec.image_path, ec);
             if (ec) return std::string{};
-            return std::to_string(mt.time_since_epoch().count()) + ":" + std::to_string(sz);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                mt.time_since_epoch()).count();
+            return std::to_string(static_cast<int64_t>(ms)) + ":" +
+                   std::to_string(static_cast<uint64_t>(sz));
           }()},
           {"preferred_connection_mode",
            config_center_ ? config_center_->GetDeviceConnectionMode(pref_key) : "auto"},
