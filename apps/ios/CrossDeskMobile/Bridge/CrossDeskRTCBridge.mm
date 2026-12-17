@@ -2007,7 +2007,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         std::string pieceUtf8(piece.UTF8String ?: "");
         DispatchMain(^{
           if (![self isControllerGenerationActive:generation] || !self->_state) return;
-          auto *st = self->_state;
+          auto *st = self->_state.get();
           if (st->wallpaper_chunk_id != cid || st->wallpaper_chunk_total != total) {
             st->wallpaper_chunk_id = cid;
             st->wallpaper_chunk_w = w;
