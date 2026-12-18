@@ -29,6 +29,17 @@ type IceConfig struct {
 	Servers   []IceServerEntry `json:"servers"`
 }
 
+// DefaultExtraStunURLs provides fast, geographically diverse public STUN endpoints
+// used when the operator has not explicitly configured extra_stun_urls. At least
+// two distinct STUN server IPs are required by MiniRTC to classify endpoint-independent
+// vs destination-dependent (symmetric) NATs and activate UDP hole punching.
+var DefaultExtraStunURLs = []string{
+	"stun:stun.miwifi.com:3478",
+	"stun:stun.chat.bilibili.com:3478",
+	"stun:stun.hitv.com:3478",
+	"stun:stun.cloudflare.com:3478",
+}
+
 // LegacyTurnConfig matches MiniRTC's pre-ice_config_version=1 turn payload.
 type LegacyTurnConfig struct {
 	Host      string `json:"host"`
@@ -78,6 +89,19 @@ func BuildIceConfig(cfg config.Config, userTag string, now time.Time) (*IceConfi
 
 	servers := make([]IceServerEntry, 0)
 	var stunURLs []string
+	seenStun := make(map[string]struct{}, 8)
+	appendStun := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if !strings.HasPrefix(u, "stun:") || len(stunURLs) >= 8 {
+			return
+		}
+		key := strings.ToLower(u)
+		if _, ok := seenStun[key]; ok {
+			return
+		}
+		seenStun[key] = struct{}{}
+		stunURLs = append(stunURLs, u)
+	}
 
 	stunHost := strings.TrimSpace(cfg.StunHost)
 	if stunHost == "" {
@@ -91,13 +115,14 @@ func BuildIceConfig(cfg config.Config, userTag string, now time.Time) (*IceConfi
 		if stunPort <= 0 {
 			stunPort = 3478
 		}
-		stunURLs = append(stunURLs, "stun:"+formatHostPort(stunHost, stunPort))
+		appendStun("stun:" + formatHostPort(stunHost, stunPort))
 	}
-	for _, u := range cfg.ExtraStunURLs {
-		u = strings.TrimSpace(u)
-		if strings.HasPrefix(u, "stun:") {
-			stunURLs = append(stunURLs, u)
-		}
+	extraStun := cfg.ExtraStunURLs
+	if len(extraStun) == 0 {
+		extraStun = DefaultExtraStunURLs
+	}
+	for _, u := range extraStun {
+		appendStun(u)
 	}
 	if len(stunURLs) > 0 {
 		servers = append(servers, IceServerEntry{URLs: stunURLs})
