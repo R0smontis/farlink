@@ -2917,7 +2917,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     {
       auto info = nlohmann::json::parse(GetLocalDeviceInfoJson(), nullptr, false);
       if (!info.is_object()) info = nlohmann::json::object();
-      info["app_version"] = CROSSDESK_VERSION;
+      if (!app_version_.empty()) info["app_version"] = app_version_;
       if (!lan_address.empty()) info["lan_ip"] = lan_address;
       local["device_info_json"] = info.dump();
     }

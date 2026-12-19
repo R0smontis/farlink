@@ -70,7 +70,9 @@ std::optional<AccountApiError> SyncLocalMetadata(const AccountEndpoint& endpoint
     std::string local_device_info = GetLocalDeviceInfoJson();
     if (auto parsed = nlohmann::json::parse(local_device_info, nullptr, false);
         parsed.is_object()) {
+#ifdef CROSSDESK_VERSION
       parsed["app_version"] = CROSSDESK_VERSION;
+#endif
       local_device_info = parsed.dump();
     }
     const auto patch = AccountDevicePatch::LocalChanges(
