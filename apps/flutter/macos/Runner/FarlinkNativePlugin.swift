@@ -34,6 +34,276 @@ private typealias FlutterEngineWindowKeyNotifyC = @convention(c) (
   AnyObject, Selector, Int64
 ) -> Void
 
+/// Pure-black borderless NSPanel rendered directly inside the macOS hardware
+/// notch strip of a dedicated native Fullscreen Space. Left/right regions
+/// strictly obey NSScreen.auxiliaryTopLeftArea / auxiliaryTopRightArea.
+private final class FullscreenNotchBarPanel: NSPanel {
+  private let leftStack = NSStackView()
+  private let rightStack = NSStackView()
+  private let statusDot = NSView()
+  private let titleLabel = NSTextField(labelWithString: "")
+  private let routeLabel = NSTextField(labelWithString: "")
+  private let routePill = NSView()
+  private let displaysStack = NSStackView()
+  private let badgesStack = NSStackView()
+  private let durationLabel = NSTextField(labelWithString: "")
+  private var leftLeadingConstraint: NSLayoutConstraint?
+  private var leftWidthConstraint: NSLayoutConstraint?
+  private var rightTrailingConstraint: NSLayoutConstraint?
+  private var rightWidthConstraint: NSLayoutConstraint?
+  private var displayButtonIds: [Int] = []
+  var onSelectDisplay: ((Int) -> Void)?
+
+  init() {
+    super.init(
+      contentRect: NSRect(x: 0, y: 0, width: 1200, height: 32),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    backgroundColor = .black
+    isOpaque = true
+    hasShadow = false
+    ignoresMouseEvents = false
+    hidesOnDeactivate = false
+    level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
+    collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+    isReleasedWhenClosed = false
+    buildUI()
+  }
+
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  private func buildUI() {
+    let root = NSView(frame: contentRect(forFrameRect: frame))
+    root.wantsLayer = true
+    root.layer?.backgroundColor = NSColor.black.cgColor
+    contentView = root
+
+    statusDot.wantsLayer = true
+    statusDot.layer?.cornerRadius = 3.5
+    statusDot.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      statusDot.widthAnchor.constraint(equalToConstant: 7),
+      statusDot.heightAnchor.constraint(equalToConstant: 7),
+    ])
+
+    titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    titleLabel.textColor = NSColor(white: 0.96, alpha: 1.0)
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    routeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+    routeLabel.textColor = NSColor(white: 0.84, alpha: 1.0)
+    routeLabel.translatesAutoresizingMaskIntoConstraints = false
+    routePill.wantsLayer = true
+    routePill.layer?.cornerRadius = 4
+    routePill.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+    routePill.translatesAutoresizingMaskIntoConstraints = false
+    routePill.addSubview(routeLabel)
+    NSLayoutConstraint.activate([
+      routeLabel.leadingAnchor.constraint(equalTo: routePill.leadingAnchor, constant: 6),
+      routeLabel.trailingAnchor.constraint(equalTo: routePill.trailingAnchor, constant: -6),
+      routeLabel.topAnchor.constraint(equalTo: routePill.topAnchor, constant: 2),
+      routeLabel.bottomAnchor.constraint(equalTo: routePill.bottomAnchor, constant: -2),
+    ])
+
+    displaysStack.orientation = .horizontal
+    displaysStack.alignment = .centerY
+    displaysStack.spacing = 4
+    displaysStack.translatesAutoresizingMaskIntoConstraints = false
+
+    leftStack.orientation = .horizontal
+    leftStack.alignment = .centerY
+    leftStack.spacing = 8
+    leftStack.translatesAutoresizingMaskIntoConstraints = false
+    leftStack.addArrangedSubview(statusDot)
+    leftStack.addArrangedSubview(titleLabel)
+    leftStack.addArrangedSubview(routePill)
+    leftStack.addArrangedSubview(displaysStack)
+
+    badgesStack.orientation = .horizontal
+    badgesStack.alignment = .centerY
+    badgesStack.spacing = 6
+    badgesStack.translatesAutoresizingMaskIntoConstraints = false
+
+    durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    durationLabel.textColor = NSColor(white: 0.72, alpha: 1.0)
+    durationLabel.alignment = .right
+
+    rightStack.orientation = .horizontal
+    rightStack.alignment = .centerY
+    rightStack.spacing = 8
+    rightStack.translatesAutoresizingMaskIntoConstraints = false
+    rightStack.addArrangedSubview(badgesStack)
+    rightStack.addArrangedSubview(durationLabel)
+
+    root.addSubview(leftStack)
+    root.addSubview(rightStack)
+
+    let lLead = leftStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14)
+    let lWidth = leftStack.widthAnchor.constraint(lessThanOrEqualToConstant: 600)
+    let rTrail = rightStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14)
+    let rWidth = rightStack.widthAnchor.constraint(lessThanOrEqualToConstant: 600)
+    leftLeadingConstraint = lLead
+    leftWidthConstraint = lWidth
+    rightTrailingConstraint = rTrail
+    rightWidthConstraint = rWidth
+
+    NSLayoutConstraint.activate([
+      lLead,
+      lWidth,
+      leftStack.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+      rTrail,
+      rWidth,
+      rightStack.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+    ])
+  }
+
+  func layoutForScreen(_ screen: NSScreen, sessionWindow: NSWindow) {
+    let notchH = max(screen.safeAreaInsets.top, screen.frame.maxY - sessionWindow.frame.maxY)
+    guard notchH > 0 else { return }
+    let barRect = NSRect(
+      x: screen.frame.minX,
+      y: screen.frame.maxY - notchH,
+      width: screen.frame.width,
+      height: notchH
+    )
+    if frame != barRect {
+      setFrame(barRect, display: true)
+    }
+    var leftMaxW = max(120, screen.frame.width * 0.5 - 120)
+    var rightMaxW = leftMaxW
+    if let leftArea = screen.auxiliaryTopLeftArea, let rightArea = screen.auxiliaryTopRightArea {
+      leftMaxW = max(80, leftArea.width - 24)
+      rightMaxW = max(80, rightArea.width - 24)
+    }
+    leftWidthConstraint?.constant = leftMaxW
+    rightWidthConstraint?.constant = rightMaxW
+  }
+
+  private func makeBadge(text: String, bg: NSColor, fg: NSColor) -> NSView {
+    let box = NSView()
+    box.wantsLayer = true
+    box.layer?.cornerRadius = 4
+    box.layer?.backgroundColor = bg.cgColor
+    box.translatesAutoresizingMaskIntoConstraints = false
+    let label = NSTextField(labelWithString: text)
+    label.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+    label.textColor = fg
+    label.translatesAutoresizingMaskIntoConstraints = false
+    box.addSubview(label)
+    NSLayoutConstraint.activate([
+      label.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 6),
+      label.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -6),
+      label.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
+      label.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2),
+    ])
+    return box
+  }
+
+  @objc private func handleDisplayPill(_ sender: NSButton) {
+    let idx = sender.tag
+    if idx >= 0 && idx < displayButtonIds.count {
+      onSelectDisplay?(displayButtonIds[idx])
+    }
+  }
+
+  func update(args: [String: Any]) {
+    let title = args["title"] as? String ?? "Farlink"
+    let status = args["status"] as? String ?? ""
+    let route = args["route"] as? String ?? ""
+    let duration = args["duration"] as? String ?? ""
+    let watchOnly = args["watchOnly"] as? Bool ?? false
+    let privacy = args["privacyBadge"] as? String ?? ""
+    let micActive = args["microphoneActive"] as? Bool ?? false
+    let activeDisplayId = (args["activeDisplayId"] as? NSNumber)?.intValue ?? 0
+    let displays = args["displays"] as? [[String: Any]] ?? []
+
+    titleLabel.stringValue = title
+    switch status {
+    case "connected":
+      statusDot.layer?.backgroundColor = NSColor(srgbRed: 0.06, green: 0.73, blue: 0.51, alpha: 1).cgColor
+    case "connecting":
+      statusDot.layer?.backgroundColor = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1).cgColor
+    default:
+      statusDot.layer?.backgroundColor = NSColor(srgbRed: 0.94, green: 0.27, blue: 0.27, alpha: 1).cgColor
+    }
+
+    routeLabel.stringValue = route
+    routePill.isHidden = route.isEmpty
+    durationLabel.stringValue = duration
+    durationLabel.isHidden = duration.isEmpty
+
+    for v in displaysStack.arrangedSubviews {
+      displaysStack.removeArrangedSubview(v)
+      v.removeFromSuperview()
+    }
+    displayButtonIds.removeAll()
+    if displays.count > 1 {
+      for (idx, item) in displays.prefix(6).enumerated() {
+        let id = (item["id"] as? NSNumber)?.intValue ?? idx
+        let label = item["label"] as? String ?? "屏\(id + 1)"
+        let active = id == activeDisplayId
+        displayButtonIds.append(id)
+        let btn = NSButton(title: label, target: self, action: #selector(handleDisplayPill(_:)))
+        btn.tag = idx
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 4
+        btn.layer?.backgroundColor = active
+          ? NSColor(srgbRed: 0.22, green: 0.55, blue: 0.96, alpha: 0.34).cgColor
+          : NSColor(white: 1.0, alpha: 0.10).cgColor
+        btn.attributedTitle = NSAttributedString(
+          string: "  \(label)  ",
+          attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: active ? .semibold : .regular),
+            .foregroundColor: active ? NSColor.white : NSColor(white: 0.78, alpha: 1.0),
+          ]
+        )
+        displaysStack.addArrangedSubview(btn)
+      }
+      displaysStack.isHidden = false
+    } else {
+      displaysStack.isHidden = true
+    }
+
+    for v in badgesStack.arrangedSubviews {
+      badgesStack.removeArrangedSubview(v)
+      v.removeFromSuperview()
+    }
+    if watchOnly {
+      badgesStack.addArrangedSubview(
+        makeBadge(
+          text: "观看模式",
+          bg: NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.24),
+          fg: NSColor(srgbRed: 0.99, green: 0.83, blue: 0.42, alpha: 1)
+        )
+      )
+    }
+    if !privacy.isEmpty {
+      badgesStack.addArrangedSubview(
+        makeBadge(
+          text: privacy,
+          bg: NSColor(srgbRed: 0.22, green: 0.55, blue: 0.96, alpha: 0.26),
+          fg: NSColor(srgbRed: 0.70, green: 0.86, blue: 1.0, alpha: 1)
+        )
+      )
+    }
+    if micActive {
+      badgesStack.addArrangedSubview(
+        makeBadge(
+          text: "麦克风",
+          bg: NSColor(srgbRed: 0.06, green: 0.73, blue: 0.51, alpha: 0.24),
+          fg: NSColor(srgbRed: 0.52, green: 0.94, blue: 0.76, alpha: 1)
+        )
+      )
+    }
+    badgesStack.isHidden = badgesStack.arrangedSubviews.isEmpty
+  }
+}
+
 /// Session window subclass that remains key/main while borderless (for true
 /// notch-spanning fullscreen on MacBook Pro) and routes green-button
 /// toggleFullScreen through the plugin's fullscreen handler.
@@ -154,6 +424,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var preFullscreenFrame: NSRect?
   private var preFullscreenStyleMask: NSWindow.StyleMask?
   private var notchFullscreenActive = false
+  private var notchBarPanel: FullscreenNotchBarPanel?
+  private var spaceObserver: NSObjectProtocol?
+  private var lastNotchBarArgs: [String: Any]?
   // True when the session window was opened at (or moved to) a user-saved
   // frame; auto aspect fitting must not recenter or overwrite it.
   private var userFrameRestored = false
@@ -197,12 +470,24 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     super.init()
     FarlinkNativePlugin.sharedForCallback = self
     installMainWindowObservers()
+    spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.activeSpaceDidChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.syncNotchBarVisibility()
+    }
   }
 
   deinit {
     stopSystemKeyTap()
     clearRemoteCursor()
     unlockPointer()
+    hideNotchBar()
+    if let obs = spaceObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+      spaceObserver = nil
+    }
     let center = NotificationCenter.default
     for observer in mainWindowObservers {
       center.removeObserver(observer)
@@ -323,6 +608,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       if let title = args["title"] as? String {
         sessionWindow?.title = title
       }
+      result(nil)
+    case "updateFullscreenNotchBar":
+      lastNotchBarArgs = args
+      notchBarPanel?.update(args: args)
+      syncNotchBarVisibility()
       result(nil)
 
     case "setSessionWindowFrame":
@@ -1221,6 +1511,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func closeSessionWindow() {
+    hideNotchBar()
+    lastNotchBarArgs = nil
     if notchFullscreenActive {
       notchFullscreenActive = false
       preFullscreenStyleMask = nil
@@ -1402,6 +1694,37 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     return true
   }
 
+  private func ensureNotchBarPanel() -> FullscreenNotchBarPanel {
+    if let existing = notchBarPanel { return existing }
+    let panel = FullscreenNotchBarPanel()
+    panel.onSelectDisplay = { [weak self] displayId in
+      self?.channel.invokeMethod("onNotchBarSelectDisplay", arguments: ["displayId": displayId])
+    }
+    notchBarPanel = panel
+    return panel
+  }
+
+  private func hideNotchBar() {
+    notchBarPanel?.orderOut(nil)
+  }
+
+  private func syncNotchBarVisibility() {
+    guard let win = sessionWindow,
+          win.styleMask.contains(.fullScreen),
+          win.isOnActiveSpace,
+          let screen = win.screen ?? NSScreen.main,
+          screen.safeAreaInsets.top > 0 else {
+      hideNotchBar()
+      return
+    }
+    let panel = ensureNotchBarPanel()
+    panel.layoutForScreen(screen, sessionWindow: win)
+    if let args = lastNotchBarArgs {
+      panel.update(args: args)
+    }
+    panel.orderFrontRegardless()
+  }
+
   func windowWillEnterFullScreen(_ notification: Notification) {
     if let win = sessionWindow, notification.object as? NSWindow === win {
       preFullscreenFrame = win.frame
@@ -1410,17 +1733,17 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   func windowDidEnterFullScreen(_ notification: Notification) {
     if let win = notification.object as? NSWindow, win === sessionWindow {
-      if let screen = win.screen ?? NSScreen.main, win.frame.size != screen.frame.size {
-        win.setFrame(screen.frame, display: true)
-      }
       NSApp.activate(ignoringOtherApps: true)
       win.makeKeyAndOrderFront(nil)
       rearmSessionHoverTracking()
+      syncNotchBarVisibility()
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
         self?.rearmSessionHoverTracking()
+        self?.syncNotchBarVisibility()
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
         self?.rearmSessionHoverTracking()
+        self?.syncNotchBarVisibility()
       }
       channel.invokeMethod(
         "onSessionFullscreenChanged",
@@ -1429,8 +1752,15 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     }
   }
 
+  func windowWillExitFullScreen(_ notification: Notification) {
+    if let win = notification.object as? NSWindow, win === sessionWindow {
+      hideNotchBar()
+    }
+  }
+
   func windowDidExitFullScreen(_ notification: Notification) {
     if let win = notification.object as? NSWindow, win === sessionWindow {
+      hideNotchBar()
       preFullscreenFrame = nil
       rearmSessionHoverTracking()
       channel.invokeMethod(

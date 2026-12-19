@@ -82,19 +82,31 @@ std::string UnbracketHost(const char* value) {
 int GuiRuntime::SetSuperScreenKeepOnDisconnect(const std::string& remote_id,
                                                bool keep) {
   const auto session = FindRemoteSession(remote_id);
-  if (!session || !session->supports_super_screen_) return keep ? -1 : 0;
+  if (!session) return keep ? -1 : 0;
+  bool virtual_supported = false;
+  bool has_virtual_lease = false;
+  {
+    std::lock_guard lock(session->display_resolution_mutex_);
+    virtual_supported = session->display_resolution_.virtual_supported;
+    has_virtual_lease = !session->display_resolution_.virtual_keys.empty() ||
+                        !session->display_resolution_.virtual_key.empty();
+  }
+  if (!session->supports_super_screen_ && !virtual_supported && !has_virtual_lease) {
+    return keep ? -1 : 0;
+  }
   RemoteAction action{};
   action.type = ControlType::super_screen_disconnect;
   auto& command = action.super_screen;
   {
     std::lock_guard lock(session->super_screen_mutex_);
     const auto& current = session->super_screen_state_;
+    const bool super_screen_active =
+        current.accepted && current.enabled && !session->super_screen_pending_;
     // Restoration is the default, including on legacy hosts. A timed-out
     // keep request may still have arrived, so explicitly revoke it on retry.
     if (!keep && !session->super_screen_keep_requested_ &&
         !current.keep_on_disconnect) return 0;
-    if (keep && (!current.accepted || !current.enabled ||
-                 session->super_screen_pending_)) return -1;
+    if (keep && !super_screen_active && !has_virtual_lease) return -1;
     do {
       command.request_id = ++session->next_super_screen_request_id_;
     } while (!command.request_id);

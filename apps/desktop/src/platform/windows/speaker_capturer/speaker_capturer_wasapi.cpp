@@ -101,6 +101,15 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
   };
   impl_->invalidated.store(false, std::memory_order_release);
   impl_->bound_endpoint_id = QueryDefaultRenderEndpointId();
+  // When Super Screen disables the only physical HDMI/DP monitor on a host
+  // without other speakers, Windows has no active default render endpoint.
+  // Skip initializing WASAPI loopback until an endpoint returns so miniaudio
+  // cannot dereference a null pCaptureClient during endpoint invalidation.
+  if (impl_->bound_endpoint_id.empty()) {
+    impl_->callback = nullptr;
+    LOG_INFO("WASAPI default render endpoint unavailable; deferring loopback capture");
+    return -1;
+  }
   ma_backend backends[] = {ma_backend_wasapi};
   const ma_result result =
       ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
@@ -157,8 +166,8 @@ bool SpeakerCapturerWasapi::IsRunning() const {
   // audio arriving/departing) so the controller rebinds loopback immediately.
   if (!impl_->bound_endpoint_id.empty()) {
     const auto current = QueryDefaultRenderEndpointId();
-    if (!current.empty() && current != impl_->bound_endpoint_id) {
-      LOG_INFO("WASAPI default render endpoint changed; rebinding audio loopback");
+    if (current != impl_->bound_endpoint_id) {
+      LOG_INFO("WASAPI default render endpoint changed or removed; rebinding audio loopback");
       impl_->invalidated.store(true, std::memory_order_release);
       return false;
     }

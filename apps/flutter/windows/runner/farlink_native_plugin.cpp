@@ -93,17 +93,30 @@ class VideoTextureState final {
     std::lock_guard lock(mutex_);
     if (!active_) return nullptr;
     if (published_) {
-      // Flutter opens the handle after this callback. Its release callback
-      // means opened, not drawn. Keep the previous binding for one more turn.
+      // Copy into a persistent shared presentation handle on the raster thread
+      // so Flutter's ExternalTextureD3d keeps its bound ANGLE EGL surface warm
+      // across frames instead of destroying/reopening handles at 120/144 Hz.
       previous_ = std::move(displayed_);
       displayed_ = std::move(published_);
       published_.reset();
+      HANDLE present_handle = displayed_->handle;
+      DXGI_FORMAT present_format = displayed_->upload
+          ? displayed_->upload->format
+          : DXGI_FORMAT_B8G8R8A8_UNORM;
+      if (presenter_) {
+        HANDLE stable_handle = nullptr;
+        DXGI_FORMAT stable_format = DXGI_FORMAT_UNKNOWN;
+        if (presenter_->PresentToStable(*displayed_, &stable_handle, &stable_format) &&
+            stable_handle) {
+          present_handle = stable_handle;
+          present_format = stable_format;
+        }
+      }
       descriptor_.struct_size = sizeof(descriptor_);
-      descriptor_.handle = displayed_->handle;
+      descriptor_.handle = present_handle;
       descriptor_.visible_width = descriptor_.width = displayed_->width;
       descriptor_.visible_height = descriptor_.height = displayed_->height;
-      descriptor_.format = displayed_->upload &&
-          displayed_->upload->format == DXGI_FORMAT_R8G8B8A8_UNORM
+      descriptor_.format = present_format == DXGI_FORMAT_R8G8B8A8_UNORM
           ? kFlutterDesktopPixelFormatRGBA8888 : kFlutterDesktopPixelFormatBGRA8888;
       RecordAcquisition();
     }

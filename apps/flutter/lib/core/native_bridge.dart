@@ -31,6 +31,7 @@ class FarlinkNativeBridge {
     bool win,
     bool forced,
   )? _onInterceptedKey;
+  static ValueChanged<int>? _onNotchBarSelectDisplay;
 
   static void _syncMethodCallHandler() {
     if (_mobileHandler == null &&
@@ -41,7 +42,8 @@ class FarlinkNativeBridge {
         _onFileTransferWindowCloseRequested == null &&
         _onRelativeMouseDelta == null &&
         _onPointerLockChanged == null &&
-        _onInterceptedKey == null) {
+        _onInterceptedKey == null &&
+        _onNotchBarSelectDisplay == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -75,6 +77,10 @@ class FarlinkNativeBridge {
         case 'onPointerLockChanged':
           if (call.arguments case {'locked': final bool locked}) {
             _onPointerLockChanged?.call(locked);
+          }
+        case 'onNotchBarSelectDisplay':
+          if (call.arguments case {'displayId': final num displayId}) {
+            _onNotchBarSelectDisplay?.call(displayId.toInt());
           }
         case 'onInterceptedKey':
           if (call.arguments case final Map args) {
@@ -125,6 +131,11 @@ class FarlinkNativeBridge {
 
   static void setSessionWindowMaximizedListener(ValueChanged<bool>? listener) {
     _onSessionMaximizedChanged = listener;
+    _syncMethodCallHandler();
+  }
+
+  static void setNotchBarSelectDisplayListener(ValueChanged<int>? listener) {
+    _onNotchBarSelectDisplay = listener;
     _syncMethodCallHandler();
   }
 
@@ -796,6 +807,17 @@ class FarlinkNativeBridge {
       await _channel.invokeMethod<void>('setSessionFullscreen', {
         'enabled': enabled,
       });
+    } on MissingPluginException {
+      // Ignore in widget tests / non-host environments.
+    }
+  }
+
+  static Future<void> updateFullscreenNotchBar(
+    Map<String, dynamic> payload,
+  ) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('updateFullscreenNotchBar', payload);
     } on MissingPluginException {
       // Ignore in widget tests / non-host environments.
     }

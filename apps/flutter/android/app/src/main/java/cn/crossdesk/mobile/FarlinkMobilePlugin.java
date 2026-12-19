@@ -1810,8 +1810,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 case "virtualDisplay": {
                     if (!canInput || !supportsSessionVirtualDisplay) { result.success(false); return; }
                     boolean create = bool(args, "create");
-                    String displayKey = string(args, "display_key");
-                    if (displayKey.isEmpty()) displayKey = string(args, "displayKey");
+                    String displayKey = optionalString(args, "display_key");
+                    if (displayKey.isEmpty()) displayKey = optionalString(args, "displayKey");
                     if (!create && displayKey.isEmpty() && !ownedVirtualKeys.isEmpty()) {
                         displayKey = ownedVirtualKeys.get(ownedVirtualKeys.size() - 1);
                     }
@@ -1838,8 +1838,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 }
                 case "power": {
                     if (!canInput) { result.success(false); return; }
-                    String op = string(args, "op");
-                    if (op.isEmpty()) op = string(args, "action");
+                    String op = optionalString(args, "op");
+                    if (op.isEmpty()) op = optionalString(args, "action");
                     int flag = "lock".equals(op) ? 1 : "shutdown".equals(op) ? 2 : "reboot".equals(op) ? 3 : -1;
                     if (flag < 0) { result.success(false); return; }
                     try {

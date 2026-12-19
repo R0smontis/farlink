@@ -78,6 +78,7 @@ type activeSession struct {
 	RouteGeneration string
 	Route           string
 	DirectOnly      bool
+	PunchBootstrap  bool
 	Alive           bool
 	Recovering      bool
 	UpdatedAt       time.Time

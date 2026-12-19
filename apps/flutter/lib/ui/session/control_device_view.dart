@@ -81,6 +81,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   int _autoReconnectAttempts = 0;
   bool _sessionEverConnected = false;
   String? _lastWindowTitleSynced;
+  String? _lastNotchBarPayloadKey;
   int _pointerEpoch = 0;
   bool _displaySyncScheduled = false;
   ({String remoteId, int? binding, int? revision, int slot, String key,
@@ -653,8 +654,93 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
         _elapsed.value = _connectedClock.elapsed;
         _checkMediaHealthTick();
+        if (defaultTargetPlatform == TargetPlatform.macOS &&
+            mounted &&
+            ref.read(farlinkControllerProvider).fullscreen &&
+            FarlinkNativeBridge.lastMacNotchHeight > 0) {
+          _syncMacNotchBarNow();
+        }
       });
     }
+  }
+
+  void _onNotchBarSelectDisplay(int displayId) {
+    if (!mounted) return;
+    final state = ref.read(farlinkControllerProvider);
+    final active = state.activeSession;
+    if (active == null || !active.isConnected || active.watchOnly || active.viewOnlyLocked) {
+      return;
+    }
+    SessionDisplaySource? target;
+    for (final src in active.displays.sources) {
+      if (src.id == displayId) {
+        target = src;
+        break;
+      }
+    }
+    if (target != null) {
+      _controller.selectSessionDisplay(
+        active,
+        target,
+        ref.read(sessionDisplayToolProvider),
+      );
+    }
+  }
+
+  static String _formatNotchDuration(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes % 60;
+    final s = d.inSeconds % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '${h.toString().padLeft(2, '0')}:$mm:$ss' : '$mm:$ss';
+  }
+
+  void _syncMacNotchBarNow() {
+    if (!mounted || defaultTargetPlatform != TargetPlatform.macOS) return;
+    final state = ref.read(farlinkControllerProvider);
+    final s = state.activeSession;
+    if (s == null || !state.fullscreen || FarlinkNativeBridge.lastMacNotchHeight <= 0) {
+      _lastNotchBarPayloadKey = null;
+      return;
+    }
+    final route = switch (s.status) {
+      'connected' => switch (s.traversal) {
+          'lan' => '局域网',
+          'direct' => '直连',
+          'relay' => '中转',
+          _ => '已连接',
+        },
+      'connecting' => '连接中',
+      _ => '已断开',
+    };
+    final duration = s.isConnected ? _formatNotchDuration(_elapsed.value) : '';
+    final privacyBadgeText =
+        s.privacyStatusBadge(coreLoaded: state.snapshot.coreLoaded) ==
+            PrivacyStatusBadge.legacyReportedOn
+        ? '隐私屏'
+        : '';
+    final displays = [
+      for (final d in s.displays.sources)
+        {'id': d.id, 'label': d.topBarLabel},
+    ];
+    final key =
+        '${s.displayName}|${s.status}|$route|$duration|${s.watchOnly}|$privacyBadgeText|${s.media.microphoneActive}|${s.selectedDisplay}|${displays.map((e) => '${e['id']}:${e['label']}').join(',')}';
+    if (key == _lastNotchBarPayloadKey) return;
+    _lastNotchBarPayloadKey = key;
+    unawaited(
+      FarlinkNativeBridge.updateFullscreenNotchBar({
+        'title': s.displayName,
+        'status': s.status,
+        'route': route,
+        'duration': duration,
+        'watchOnly': s.watchOnly,
+        'privacyBadge': privacyBadgeText,
+        'microphoneActive': s.media.microphoneActive,
+        'activeDisplayId': s.selectedDisplay,
+        'displays': displays,
+      }),
+    );
   }
 
   void _setActualSize(bool enabled) {
@@ -683,6 +769,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       FarlinkNativeBridge.setSessionWindowFocusListener(
         _onNativeSessionFocusChanged,
       );
+    }
+    if (defaultTargetPlatform == TargetPlatform.macOS && !ref.read(farlinkControllerProvider).mobileViewer) {
+      FarlinkNativeBridge.setNotchBarSelectDisplayListener(_onNotchBarSelectDisplay);
     }
     _controller.setSessionClosePromptHandler(
       () => unawaited(_handleMobileBack(_controller)),
@@ -1001,6 +1090,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     if (_listeningNativeSessionFocus) {
       FarlinkNativeBridge.setSessionWindowFocusListener(null);
+    }
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      FarlinkNativeBridge.setNotchBarSelectDisplayListener(null);
     }
     if (_controller.mounted) {
       _controller.setSessionClosePromptHandler(null);
@@ -1366,24 +1458,32 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final pointerEpoch = _pointerEpoch;
 
     // On macOS fullscreen, keep the info-only status bar permanently pinned in
-    // the notch / menu-bar strip while all actions live in the floating ball.
+    // the hardware notch strip via native FullscreenNotchBarPanel when a notch
+    // is present, or fall back to an in-window pure-black bar on non-notch displays.
     final isMacFullscreen =
         defaultTargetPlatform == TargetPlatform.macOS && state.fullscreen;
-    final showTopBar =
-        isMacFullscreen || !state.fullscreen || _hotZoneVisible || _pinToolbar;
-    final macTitleBar =
-        defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
-    final windowsTitleBar =
-        defaultTargetPlatform == TargetPlatform.windows && !state.fullscreen;
     final nativeNotchH =
         isMacFullscreen ? FarlinkNativeBridge.lastMacNotchHeight : 0.0;
     final nativeNotchW =
         isMacFullscreen ? FarlinkNativeBridge.lastMacNotchWidth : 0.0;
+    final hasNativeNotchBar = isMacFullscreen && nativeNotchH > 0;
+    final showTopBar = hasNativeNotchBar
+        ? false
+        : (isMacFullscreen ||
+              !state.fullscreen ||
+              _hotZoneVisible ||
+              _pinToolbar);
+    final macTitleBar =
+        defaultTargetPlatform == TargetPlatform.macOS && !state.fullscreen;
+    final windowsTitleBar =
+        defaultTargetPlatform == TargetPlatform.windows && !state.fullscreen;
     final macSafeTop = isMacFullscreen
         ? math.max(nativeNotchH, MediaQuery.paddingOf(context).top)
         : 0.0;
     final barHeight = macTitleBar
         ? 2 * _trafficLightCenter + 1
+        : hasNativeNotchBar
+        ? 0.0
         : isMacFullscreen
         ? (macSafeTop > 0 ? macSafeTop : 32.0)
         : state.smallWindowMode
@@ -1393,6 +1493,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         : windowsTitleBar
         ? kWindowCaptionHeight
         : 38.0;
+    if (hasNativeNotchBar) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncMacNotchBarNow();
+      });
+    } else if (_lastNotchBarPayloadKey != null) {
+      _lastNotchBarPayloadKey = null;
+    }
     if ((defaultTargetPlatform == TargetPlatform.macOS ||
             defaultTargetPlatform == TargetPlatform.windows) &&
         ctrl.hasLiveCore &&
@@ -1443,6 +1550,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             child: Padding(
               padding: EdgeInsets.only(
                 top: state.mobileViewer
+                    ? 0
+                    : hasNativeNotchBar
                     ? 0
                     : isMacFullscreen
                     ? barHeight
@@ -1641,7 +1750,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             ),
 
           // Desktop top bar: macOS fullscreen info-only notch bar, small-window bar, or standard bar
-          if (!state.mobileViewer)
+          if (!state.mobileViewer && !hasNativeNotchBar)
             AnimatedPositioned(
               duration: const Duration(milliseconds: 160),
               curve: Curves.easeOut,
@@ -1857,7 +1966,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               state.fullscreen &&
               (isMacFullscreen || !_hideFullscreenBall))
             FloatingBallOverlay(
-              topInset: isMacFullscreen ? barHeight + 8 : 12,
+              topInset: (isMacFullscreen && !hasNativeNotchBar) ? barHeight + 8 : 12,
               onOpen: (anchor) => _openControlCenter(anchor, fromBall: true),
             ),
 

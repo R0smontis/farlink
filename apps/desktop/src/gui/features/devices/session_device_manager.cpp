@@ -302,6 +302,10 @@ bool SessionDeviceManager::RequestSuperScreen(
       owner_.screen_capturer_is_started_ = true;
     }
   }
+  // Drain WASAPI loopback before Super Screen disables physical HDMI/DP
+  // displays so removing the default render endpoint cannot crash miniaudio.
+  super_screen_transitioning_ = true;
+  speaker_capture_.SetEnabled(false);
   super_screen_manager_.Request(std::move(remote_id), command);
   return true;
 }
@@ -356,9 +360,14 @@ SessionDeviceManager::SuperScreenCaptureHooks() {
 
 void SessionDeviceManager::UpdateSuperScreen(
     const std::function<bool(const std::string&)>& owner_active) {
+  const bool was_transitioning = super_screen_transitioning_;
   super_screen_manager_.Update(owner_active, SuperScreenCaptureHooks());
   const auto status = super_screen_manager_.GetStatus();
   super_screen_transitioning_ = status.pending;
+  if (was_transitioning && !super_screen_transitioning_ &&
+      speaker_capture_desired_ && !owner_.unattended_host_) {
+    speaker_capture_.SetEnabled(true);
+  }
   SetSuperScreenTopologyOwned(status.pending || status.enabled || status.recovery_pending);
   if (super_screen_manager_.NeedsOwner()) {
     for (const auto& id : owner_.ConnectedControllers()) {
@@ -717,6 +726,7 @@ int SessionDeviceManager::StopScreenCapturer() {
   ResetCaptureMetrics();
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);
+  last_announced_capture_backend_.clear();
   return 0;
 }
 
@@ -798,10 +808,15 @@ std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
 
 void SessionDeviceManager::StartSpeakerCapturer() {
   if (owner_.unattended_host_) return;
+  speaker_capture_desired_ = true;
+#ifdef _WIN32
+  if (super_screen_transitioning_) return;
+#endif
   speaker_capture_.SetEnabled(true);
 }
 
 void SessionDeviceManager::StopSpeakerCapturer() {
+  speaker_capture_desired_ = false;
   speaker_capture_.SetEnabled(false);
 }
 
@@ -1206,6 +1221,16 @@ void SessionDeviceManager::UpdateInteractions() {
   } else if (!capture_needed && owner_.screen_capturer_is_started_) {
     StopScreenCapturer();
     next_display_info_sync_ = {};
+  }
+  if (owner_.screen_capturer_is_started_ && capture_needed) {
+    const char* active_backend = CaptureBackendLabel();
+    if (active_backend && active_backend[0] != '\0' &&
+        last_announced_capture_backend_ != active_backend) {
+      last_announced_capture_backend_ = active_backend;
+      for (const auto& id : controllers) {
+        owner_.AnnounceHostCapabilities(id);
+      }
+    }
   }
   if (!capture_needed) {
     next_capture_start_retry_ = {};

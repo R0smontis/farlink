@@ -75,12 +75,97 @@ inline bool ForegroundWindowNeedsElevatedInput() {
   return WindowNeedsElevatedInput(GetForegroundWindow());
 }
 
+// Dynamically resolves DwmGetWindowAttribute to avoid adding a link-time
+// dwmapi.lib requirement to every helper binary that includes this header.
+inline bool QueryDwmWindowAttribute(HWND hwnd, DWORD attr, void* out, DWORD size) {
+  using DwmGetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+  static const DwmGetAttrFn fn = []() -> DwmGetAttrFn {
+    HMODULE mod = GetModuleHandleW(L"dwmapi.dll");
+    if (!mod) mod = LoadLibraryW(L"dwmapi.dll");
+    return mod ? reinterpret_cast<DwmGetAttrFn>(
+                     GetProcAddress(mod, "DwmGetWindowAttribute"))
+               : nullptr;
+  }();
+  return fn && SUCCEEDED(fn(hwnd, attr, out, size));
+}
+
+// True when a top-level window does not visually/interactively occupy `pt`
+// (cloaked, click-through, alpha=0 layered, outside DWM extended frame bounds,
+// or returning HTTRANSPARENT/HTNOWHERE to WM_NCHITTEST — e.g. oversized
+// transparent shadow frames around elevated launchers like Wuthering Waves).
+inline bool IsTopLevelWindowTransparentAtPoint(HWND root, POINT pt) {
+  if (!root || !IsWindow(root) || !IsWindowVisible(root) || IsIconic(root)) {
+    return true;
+  }
+  const LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+  if ((ex & WS_EX_TRANSPARENT) != 0) return true;
+  if ((ex & WS_EX_LAYERED) != 0) {
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    if (GetLayeredWindowAttributes(root, nullptr, &alpha, &flags) &&
+        (flags & LWA_ALPHA) != 0 && alpha == 0) {
+      return true;
+    }
+  }
+  DWORD cloaked = 0;
+  constexpr DWORD kDwmwaCloaked = 14;
+  if (QueryDwmWindowAttribute(root, kDwmwaCloaked, &cloaked, sizeof(cloaked)) &&
+      cloaked != 0) {
+    return true;
+  }
+  RECT dwm_rc{};
+  constexpr DWORD kDwmwaExtendedFrameBounds = 9;
+  if (QueryDwmWindowAttribute(root, kDwmwaExtendedFrameBounds, &dwm_rc,
+                              sizeof(dwm_rc)) &&
+      dwm_rc.right > dwm_rc.left && dwm_rc.bottom > dwm_rc.top &&
+      !PtInRect(&dwm_rc, pt)) {
+    return true;
+  }
+  DWORD_PTR ht = HTCLIENT;
+  if (SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+                          SMTO_ABORTIFHUNG | SMTO_BLOCK, 25, &ht) != 0) {
+    const LRESULT code = static_cast<LRESULT>(ht);
+    if (code == HTTRANSPARENT || code == HTNOWHERE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Resolves the top-level interactive window visually occupying `screen_pt`,
+// walking past oversized transparent/layered frames that WindowFromPoint alone
+// misattributes to an elevated foreground launcher (06-03).
+inline HWND ResolveVisibleTopLevelWindowAtPoint(POINT screen_pt,
+                                                bool* bypassed_oversized = nullptr) {
+  if (bypassed_oversized) *bypassed_oversized = false;
+  const HWND wfp = WindowFromPoint(screen_pt);
+  const HWND wfp_root = wfp ? GetAncestor(wfp, GA_ROOT) : nullptr;
+  if (wfp_root && !IsTopLevelWindowTransparentAtPoint(wfp_root, screen_pt)) {
+    return wfp_root;
+  }
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr;
+       cur = GetWindow(cur, GW_HWNDNEXT)) {
+    if (!IsWindowVisible(cur) || IsIconic(cur) || !IsWindowEnabled(cur)) {
+      continue;
+    }
+    RECT rc{};
+    if (!GetWindowRect(cur, &rc) || !PtInRect(&rc, screen_pt)) continue;
+    if (IsTopLevelWindowTransparentAtPoint(cur, screen_pt)) continue;
+    if (bypassed_oversized && wfp_root && cur != wfp_root) {
+      *bypassed_oversized = true;
+    }
+    return cur;
+  }
+  return wfp_root;
+}
+
 // Call with per-monitor DPI awareness so the hit test uses physical pixels.
 inline bool MouseTargetNeedsElevatedInput(std::optional<POINT> screen_pt) {
   POINT point{};
   if (screen_pt) point = *screen_pt;
   else if (!GetCursorPos(&point)) return ForegroundWindowNeedsElevatedInput();
-  return MouseWindowsNeedElevatedInput(GetForegroundWindow(), WindowFromPoint(point),
+  const HWND target = ResolveVisibleTopLevelWindowAtPoint(point);
+  return MouseWindowsNeedElevatedInput(GetForegroundWindow(), target,
       [](HWND window) { return GetAncestor(window, GA_ROOT); }, WindowNeedsElevatedInput);
 }
 

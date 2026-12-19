@@ -27,6 +27,7 @@
 
 #include "input_service_security.h"
 #include "interactive_desktop.h"
+#include "desktop_transition_policy.h"
 #include "named_pipe_deadline.h"
 #include "path_manager.h"
 #include "platform/machine_identity.h"
@@ -1342,10 +1343,33 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
   HWND click_target_root = nullptr;
   DWORD click_target_pid = 0;
   const HWND pre_click_fg = is_button_down ? GetForegroundWindow() : nullptr;
+  bool bypassed_oversized_fg = false;
+  auto activate_click_target = [&](HWND target) {
+    EnsureSessionHelperMessageQueue();
+    const DWORD helper_tid = GetCurrentThreadId();
+    const DWORD fg_tid =
+        pre_click_fg ? GetWindowThreadProcessId(pre_click_fg, nullptr) : 0;
+    const DWORD dst_tid = GetWindowThreadProcessId(target, nullptr);
+    const bool attached_fg =
+        fg_tid && fg_tid != helper_tid &&
+        AttachThreadInput(helper_tid, fg_tid, TRUE) != FALSE;
+    const bool attached_dst =
+        dst_tid && dst_tid != helper_tid && dst_tid != fg_tid &&
+        AttachThreadInput(helper_tid, dst_tid, TRUE) != FALSE;
+    if (IsIconic(target)) {
+      ShowWindowAsync(target, SW_RESTORE);
+    }
+    AllowSetForegroundWindow(ASFW_ANY);
+    SwitchToThisWindow(target, TRUE);
+    SetForegroundWindow(target);
+    BringWindowToTop(target);
+    if (attached_dst) AttachThreadInput(helper_tid, dst_tid, FALSE);
+    if (attached_fg) AttachThreadInput(helper_tid, fg_tid, FALSE);
+  };
   if (is_button_down) {
     const POINT target_pt{request.x, request.y};
-    const HWND hit = WindowFromPoint(target_pt);
-    const HWND root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+    const HWND root = crossdesk::ResolveVisibleTopLevelWindowAtPoint(
+        target_pt, &bypassed_oversized_fg);
     if (root && root != pre_click_fg && IsWindow(root) &&
         IsWindowVisible(root) && IsWindowEnabled(root)) {
       const LONG_PTR ex_style = GetWindowLongPtrW(root, GWL_EXSTYLE);
@@ -1355,6 +1379,12 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
         AllowSetForegroundWindow(ASFW_ANY);
         if (click_target_pid != 0) {
           AllowSetForegroundWindow(click_target_pid);
+        }
+        // When an elevated launcher's oversized transparent frame sat above
+        // the clicked window in Z-order, raise the real target BEFORE SendInput
+        // so the click lands directly on the underlying window on first click.
+        if (bypassed_oversized_fg) {
+          activate_click_target(click_target_root);
         }
       }
     }
@@ -1382,26 +1412,7 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
       Sleep(5);
     }
     if (GetForegroundWindow() == pre_click_fg) {
-      EnsureSessionHelperMessageQueue();
-      const DWORD helper_tid = GetCurrentThreadId();
-      const DWORD fg_tid =
-          pre_click_fg ? GetWindowThreadProcessId(pre_click_fg, nullptr) : 0;
-      const DWORD dst_tid = GetWindowThreadProcessId(click_target_root, nullptr);
-      const bool attached_fg =
-          fg_tid && fg_tid != helper_tid &&
-          AttachThreadInput(helper_tid, fg_tid, TRUE) != FALSE;
-      const bool attached_dst =
-          dst_tid && dst_tid != helper_tid && dst_tid != fg_tid &&
-          AttachThreadInput(helper_tid, dst_tid, TRUE) != FALSE;
-      if (IsIconic(click_target_root)) {
-        ShowWindowAsync(click_target_root, SW_RESTORE);
-      }
-      AllowSetForegroundWindow(ASFW_ANY);
-      SwitchToThisWindow(click_target_root, TRUE);
-      SetForegroundWindow(click_target_root);
-      BringWindowToTop(click_target_root);
-      if (attached_dst) AttachThreadInput(helper_tid, dst_tid, FALSE);
-      if (attached_fg) AttachThreadInput(helper_tid, fg_tid, FALSE);
+      activate_click_target(click_target_root);
     }
   }
 

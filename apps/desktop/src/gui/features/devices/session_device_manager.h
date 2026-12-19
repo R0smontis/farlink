@@ -237,9 +237,11 @@ private:
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;
+  std::string last_announced_capture_backend_;
   std::atomic<bool> cursor_capture_dirty_{true};
   std::atomic<bool> cursor_capture_requested_{false};
   SpeakerCaptureController speaker_capture_;
+  bool speaker_capture_desired_ = false;
   DeviceControllerFactory *device_controller_factory_ = nullptr;
   MouseController *mouse_controller_ = nullptr;
   RemoteMouseButtons remote_mouse_buttons_;

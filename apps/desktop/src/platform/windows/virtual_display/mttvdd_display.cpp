@@ -417,9 +417,15 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
                              sizeof(src_name), p.sourceInfo.adapterId,
                              p.sourceInfo.id};
           if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS) {
+            // Keep only paths belonging to the pre-existing desktop or the new
+            // session output so disabled physical monitors stay off under Super Screen.
+            if (!is_desired_source(src_name.viewGdiDeviceName)) continue;
             covered_names.emplace_back(src_name.viewGdiDeviceName);
           }
-          next_paths.push_back(p);
+          DISPLAYCONFIG_PATH_INFO kept = p;
+          kept.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+          kept.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+          next_paths.push_back(kept);
         }
         bool added_any = false;
         for (const auto& p : paths) {
@@ -445,18 +451,33 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
           added_any = true;
         }
         if (added_any) {
+          // Pass 0/nullptr for modes with INVALID mode indices so Windows CCD
+          // allocates fresh modes for ALL supplied paths instead of failing
+          // with ERROR_INVALID_PARAMETER on mixed valid/INVALID mode indices.
           SetDisplayConfig(static_cast<UINT32>(next_paths.size()),
-                           next_paths.data(),
-                           static_cast<UINT32>(modes.size()), modes.data(),
+                           next_paths.data(), 0, nullptr,
                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG |
                                SDC_ALLOW_CHANGES);
         }
       }
     }
-    if (!SessionLayoutReady(desktop, session, refresh)) {
-      // Fallback: ask Windows CCD directly for Extend across all available
-      // physical + virtual targets (restores any physical monitor Windows 11
-      // turned off when the virtual adapter arrived).
+    bool desktop_has_physical = false;
+    for (DWORD index = 0;; ++index) {
+      DISPLAY_DEVICEW adapter{};
+      adapter.cb = sizeof(adapter);
+      if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+      const bool in_desktop = std::any_of(
+          desktop.begin(), desktop.end(), [&](const auto& d) {
+            return _wcsicmp(d.name.c_str(), adapter.DeviceName) == 0;
+          });
+      if (in_desktop && KnownVirtualDisplayDriver(adapter) == nullptr) {
+        desktop_has_physical = true;
+        break;
+      }
+    }
+    if (desktop_has_physical && !SessionLayoutReady(desktop, session, refresh)) {
+      // Fallback ONLY when physical displays were already active (never when
+      // Super Screen intentionally turned physical monitors off).
       SetDisplayConfig(0, nullptr, 0, nullptr,
                        SDC_APPLY | SDC_TOPOLOGY_EXTEND);
     }

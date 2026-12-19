@@ -631,14 +631,20 @@ func (h *Hub) handlePresenceUnsubscribe(c *Client, msg map[string]any) {
 }
 
 // Keep STUN discovery (including the Coturn host as the default STUN server)
-// available to direct-only peers without issuing either form of relay credentials.
-func (h *Hub) attachSessionICE(msg map[string]any, id string, version int, directOnly bool, now time.Time) {
+// available to direct-only peers. Legacy direct-only clients receive no TURN
+// credentials; modern peers advertising punch_bootstrap receive ephemeral TURN
+// credentials solely for silent UDP hole-punch coordination (punch_only_relay).
+func (h *Hub) attachSessionICE(msg map[string]any, id string, version int, directOnly bool, punchBootstrap bool, now time.Time) {
 	cfg := h.cfg
 	delete(msg, "turn")
 	delete(msg, "ice")
 	if directOnly {
 		msg["direct_only"] = true
-		cfg.TurnSecret = ""
+		if punchBootstrap {
+			msg["punch_bootstrap"] = true
+		} else {
+			cfg.TurnSecret = ""
+		}
 	}
 	ice, legacy := auth.BuildIceConfig(cfg, id, now)
 	if version == 1 {
@@ -728,6 +734,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	}
 	sKey := sessionKey(hostID, guestID)
 	directOnly := asBool(msg["direct_only"])
+	punchBootstrap := directOnly && asBool(msg["punch_bootstrap"])
 
 	h.mu.Lock()
 	h.routeGen[sKey] = routeGen
@@ -738,6 +745,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 		Token:           ticketToken,
 		RouteGeneration: routeGen,
 		DirectOnly:      directOnly,
+		PunchBootstrap:  punchBootstrap,
 		Alive:           false,
 		UpdatedAt:       now,
 	}
@@ -776,7 +784,7 @@ func (h *Hub) handleJoinTransmission(c *Client, msg map[string]any) {
 	if passwordless {
 		joinNotice["trust_auth_required"] = true
 	}
-	h.attachSessionICE(joinNotice, hostID, hostIceVer, directOnly, now)
+	h.attachSessionICE(joinNotice, hostID, hostIceVer, directOnly, punchBootstrap, now)
 	_ = hostClient.sendJSON(joinNotice)
 }
 
@@ -797,6 +805,7 @@ func (h *Hub) handleRelay(c *Client, typeName string, msg map[string]any) {
 	routeGen := h.routeGen[key]
 	session := h.sessions[key]
 	directOnly := session != nil && session.DirectOnly
+	punchBootstrap := session != nil && session.PunchBootstrap
 	h.mu.RUnlock()
 	if !ok || target == nil {
 		return
@@ -816,7 +825,9 @@ func (h *Hub) handleRelay(c *Client, typeName string, msg map[string]any) {
 			out["route_generation"] = routeGen
 		}
 		// Older hosts may omit the flag. A viewer's join still governs this offer.
-		h.attachSessionICE(out, targetID, targetIceVer, directOnly || asBool(msg["direct_only"]), time.Now())
+		effDirect := directOnly || asBool(msg["direct_only"])
+		effBootstrap := effDirect && (punchBootstrap || asBool(msg["punch_bootstrap"]))
+		h.attachSessionICE(out, targetID, targetIceVer, effDirect, effBootstrap, time.Now())
 	}
 	_ = target.sendJSON(out)
 }

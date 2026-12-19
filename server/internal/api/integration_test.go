@@ -208,6 +208,49 @@ func TestDirectOnlyICEIsScopedToJoinAndOffer(t *testing.T) {
 	}
 }
 
+func TestDirectOnlyWithPunchBootstrapIssuesICE(t *testing.T) {
+	env := newTestEnv(t)
+	host, viewer := env.dialWS(), env.dialWS()
+	pub, priv := genEd25519(t)
+	hostID, password, _ := deviceKeyLogin(t, host, "", pub, priv)
+	pub, priv = genEd25519(t)
+	viewerID, _, _ := deviceKeyLogin(t, viewer, "C-555666778", pub, priv)
+
+	sendJSON(t, viewer, map[string]any{
+		"type":            "join_transmission",
+		"transmission_id": hostID + "@" + password,
+		"direct_only":     true,
+		"punch_bootstrap": true,
+	})
+	if readJSON(t, viewer)["type"] != "session_ticket" || readJSON(t, host)["type"] != "session_ticket" {
+		t.Fatal("missing session ticket")
+	}
+	checkHasTurn := func(message map[string]any, kind string) {
+		t.Helper()
+		if message["type"] != kind || message["direct_only"] != true || message["punch_bootstrap"] != true {
+			t.Fatalf("unexpected %s flags: direct_only=%v punch_bootstrap=%v", kind, message["direct_only"], message["punch_bootstrap"])
+		}
+		ice := message["ice"].(map[string]any)
+		var hasTurn bool
+		for _, raw := range ice["servers"].([]any) {
+			entry := raw.(map[string]any)
+			for _, url := range entry["urls"].([]any) {
+				if strings.HasPrefix(url.(string), "turn:") {
+					hasTurn = true
+				}
+			}
+		}
+		if !hasTurn {
+			t.Fatalf("expected TURN bootstrap server in %s for punch_bootstrap=true", kind)
+		}
+	}
+	checkHasTurn(readJSON(t, host), "user_join_transmission")
+	sendJSON(t, host, map[string]any{
+		"type": "offer", "transmission_id": hostID, "remote_user_id": viewerID, "sdp": "v=0\r\n",
+	})
+	checkHasTurn(readJSON(t, viewer), "offer")
+}
+
 func TestSignalingFullFlowAndPresenceV2(t *testing.T) {
 	env := newTestEnv(t)
 
