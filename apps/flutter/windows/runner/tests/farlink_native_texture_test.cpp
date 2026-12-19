@@ -1,5 +1,6 @@
 #include "farlink_native_pixel_frame.h"
 #include "farlink_nv12_rgba.h"
+#include "farlink_raster_mailbox.h"
 
 #include <algorithm>
 #include <array>
@@ -222,6 +223,62 @@ void CheckWritableSlotSelection() {
   Check(choose(kWideBytes) == 0, "multiple warm choices retain first-slot order");
 }
 
+void CheckRasterMailbox() {
+  using namespace std::chrono_literals;
+  struct Frame {
+    int id;
+    int width = 3840;
+    bool CanQueueWith(const Frame& other) const { return width == other.width; }
+  };
+  using Mailbox = farlink::windows_runner::RasterMailbox<Frame>;
+  const auto start = Mailbox::Clock::time_point{};
+  Mailbox frames;
+  const auto take = [&](Mailbox::Clock::time_point now) {
+    const auto frame = frames.Take(now);
+    return frame ? frame->id : -1;
+  };
+  frames.Publish({1}, start);
+  frames.Publish({2}, start + 6ms);
+  Check(take(start + 8ms) == 1 && frames.NeedsNextPass(),
+        "coalesced notifications leave a second raster pass to schedule");
+  Check(take(start + 14ms) == 2 && frames.NeedsNextPass(),
+        "the last frame drains once without another producer callback");
+  Check(!frames.Take(start + 20ms) && !frames.NeedsNextPass(),
+        "an idle desktop stops lookahead without repeating the final frame");
+
+  frames.Publish({3}, start + 21ms);
+  frames.Publish({4}, start + 28ms);
+  Check(take(start + 32ms) == 4 && !frames.NeedsNextPass(),
+        "late raster skips stale video instead of adding a frame of latency");
+  frames.Publish({5}, start + 40ms);
+  frames.Publish({6}, start + 42ms);
+  frames.Publish({7}, start + 44ms);
+  Check(take(start + 45ms) == 7 && !frames.NeedsNextPass(),
+        "an overrun returns directly to the live edge");
+  frames.Publish({8}, start + 50ms);
+  frames.Publish({9, 1920}, start + 56ms);
+  Check(take(start + 58ms) == 9 && !frames.NeedsNextPass(),
+        "resize never displays the old resolution first");
+  frames.Publish({10}, start + 60ms);
+  Check(take(start + 1s) == 10, "idle view retains the terminal frame");
+
+  // A 160 Hz desktop can produce bursts at 6.25 ms with skipped ticks.
+  // Two decoded images periodically land before a single Flutter callback.
+  for (int fps : {120, 144}) {
+    int delivered = 0;
+    Mailbox burst;
+    for (int tick = 0; tick <= 160; ++tick) {
+      const auto now = start + tick * 6250us;
+      if (tick % (fps == 144 ? 10 : 4) != 0) {
+        burst.Publish({tick}, now);
+      }
+      if (tick % 10 == 1) continue;
+      if (burst.Take(now + 1ms)) ++delivered;
+    }
+    Check(delivered == fps, "short vsync gaps preserve the source cadence");
+  }
+}
+
 void Benchmark(size_t width, size_t height, int repetitions) {
   using Clock = std::chrono::steady_clock;
   using Converter = void (*)(const uint8_t*, size_t, size_t, uint8_t*);
@@ -263,6 +320,7 @@ int main(int argc, char** argv) {
   CheckConversion();
   CheckFrameStorage();
   CheckWritableSlotSelection();
+  CheckRasterMailbox();
   if (argc > 1 && std::strcmp(argv[1], "--exhaustive") == 0) {
     CheckEveryCodeTriple();
   }

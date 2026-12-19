@@ -29,6 +29,11 @@ struct DxgiSurface {
   Microsoft::WRL::ComPtr<IDXGIDevice2> producer;
   HANDLE handle = nullptr;
   UINT width = 0, height = 0;
+
+  bool CanQueueWith(const DxgiSurface& other) const {
+    return producer && producer.Get() == other.producer.Get() &&
+           width == other.width && height == other.height;
+  }
 };
 
 class DxgiPresenter {

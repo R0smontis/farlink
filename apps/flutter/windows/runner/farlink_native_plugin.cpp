@@ -31,6 +31,7 @@
 #include "farlink_core.h"
 #include "farlink_dxgi_surface.h"
 #include "farlink_native_pixel_frame.h"
+#include "farlink_raster_mailbox.h"
 #include "resource.h"
 
 #pragma comment(lib, "Comctl32.lib")
@@ -90,37 +91,41 @@ class VideoTextureState final {
   }
 
   const FlutterDesktopGpuSurfaceDescriptor* AcquireSurface() {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (!active_) return nullptr;
-    if (published_) {
-      // Copy into a persistent shared presentation handle on the raster thread
-      // so Flutter's ExternalTextureD3d keeps its bound ANGLE EGL surface warm
-      // across frames instead of destroying/reopening handles at 120/144 Hz.
-      previous_ = std::move(displayed_);
-      displayed_ = std::move(published_);
-      published_.reset();
-      HANDLE present_handle = displayed_->handle;
-      DXGI_FORMAT present_format = displayed_->upload
-          ? displayed_->upload->format
-          : DXGI_FORMAT_B8G8R8A8_UNORM;
-      if (presenter_) {
-        HANDLE stable_handle = nullptr;
-        DXGI_FORMAT stable_format = DXGI_FORMAT_UNKNOWN;
-        if (presenter_->PresentToStable(*displayed_, &stable_handle, &stable_format) &&
-            stable_handle) {
-          present_handle = stable_handle;
-          present_format = stable_format;
-        }
-      }
-      descriptor_.struct_size = sizeof(descriptor_);
-      descriptor_.handle = present_handle;
-      descriptor_.visible_width = descriptor_.width = displayed_->width;
-      descriptor_.visible_height = descriptor_.height = displayed_->height;
-      descriptor_.format = present_format == DXGI_FORMAT_R8G8B8A8_UNORM
-          ? kFlutterDesktopPixelFormatRGBA8888 : kFlutterDesktopPixelFormatBGRA8888;
-      RecordAcquisition();
+    auto frame = ready_.Take(Clock::now());
+    if (!frame) return descriptor_.handle ? &descriptor_ : nullptr;
+    // Both publishes may have scheduled the same Flutter frame. Request a
+    // distinct raster pass for the second, even if the stream now goes idle.
+    if (frame->producer && ready_.NeedsNextPass()) {
+      registrar_->MarkTextureFrameAvailable(texture_id_);
     }
-    return displayed_ ? &descriptor_ : nullptr;
+    lock.unlock();
+
+    // Only the raster thread writes the stable ANGLE texture. Keep the GPU
+    // fence wait out of the publication lock so the worker can hand off N+1.
+    HANDLE handle = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    const bool stable = presenter_->PresentToStable(*frame, &handle, &format);
+    lock.lock();
+    if (!active_) return nullptr;
+    descriptor_.struct_size = sizeof(descriptor_);
+    descriptor_.visible_width = descriptor_.width = frame->width;
+    descriptor_.visible_height = descriptor_.height = frame->height;
+    // A completed stable copy no longer needs the decoder slot. Only direct
+    // handles need pinning through ANGLE's rebind on the next acquisition.
+    previous_direct_ = std::move(direct_);
+    direct_.reset();
+    if (!stable) {
+      handle = frame->handle;
+      format = frame->upload ? frame->upload->format : DXGI_FORMAT_B8G8R8A8_UNORM;
+      direct_ = std::move(frame);
+    }
+    descriptor_.handle = handle;
+    descriptor_.format = format == DXGI_FORMAT_R8G8B8A8_UNORM
+        ? kFlutterDesktopPixelFormatRGBA8888 : kFlutterDesktopPixelFormatBGRA8888;
+    RecordAcquisition();
+    return &descriptor_;
   }
 
   int32_t RasterFps(const char* remote_id) {
@@ -239,7 +244,7 @@ class VideoTextureState final {
   void PublishSurface(DxgiSurface surface) {
     std::lock_guard lock(mutex_);
     if (!active_ || !registrar_) return;
-    published_ = std::move(surface);
+    ready_.Publish(std::move(surface), Clock::now());
     published_once_ = true;
     registrar_->MarkTextureFrameAvailable(texture_id_);
   }
@@ -328,7 +333,8 @@ class VideoTextureState final {
   std::array<std::shared_ptr<NativePixelFrame>, 4> frame_pool_{};
   std::shared_ptr<NativePixelFrame> latest_frame_;
   std::unique_ptr<DxgiPresenter> presenter_;
-  std::optional<DxgiSurface> published_, displayed_, previous_;
+  farlink::windows_runner::RasterMailbox<DxgiSurface> ready_;
+  std::optional<DxgiSurface> direct_, previous_direct_;
   FlutterDesktopGpuSurfaceDescriptor descriptor_{};
   Clock::time_point window_start_{}, last_acquired_{};
   int32_t fps_ = -1;
