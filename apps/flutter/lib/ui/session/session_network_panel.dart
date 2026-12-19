@@ -22,6 +22,9 @@ typedef _NetworkReadout = ({
   int width,
   int height,
   int fps,
+  int? receiveFps,
+  int? rasterFps,
+  double? playoutWaitMs,
   int qualityPreset,
   int bitrateCapBps,
   String videoFormat,
@@ -60,6 +63,9 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     width: session.width,
     height: session.height,
     fps: session.fps,
+    receiveFps: session.network.receiveFps,
+    rasterFps: session.network.rasterFps,
+    playoutWaitMs: session.network.playoutWaitMs,
     qualityPreset: session.qualityPreset,
     bitrateCapBps: session.bitrateCapBps,
     videoFormat: session.media.videoFormatLabel,
@@ -211,7 +217,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       if (s.turnDetail case final turn?) '单次中转: $turn',
       '输出格式: ${s.videoFormat}',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax',
-      '帧率: ${s.fps > 0 ? '${s.fps} fps' : '未知'} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${formatBitrateBps(s.videoBitrateBps, empty: '未知')}',
+      '帧率: ${formatVideoRates(s.receiveFps, s.fps, s.rasterFps, s.playoutWaitMs)} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${formatBitrateBps(s.videoBitrateBps, empty: '未知')}',
     ].join('\n');
     Clipboard.setData(ClipboardData(text: lines));
   }
@@ -492,7 +498,15 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                             ),
                           ),
                           divider(),
-                          metricRow('帧率', s.fps > 0 ? '${s.fps} fps' : '—'),
+                          if (s.receiveFps case final fps?)
+                            metricRow('接收帧率', '$fps fps'),
+                          metricRow('解码输出', s.fps > 0 || s.receiveFps != null
+                              ? '${s.fps} fps' : '—'),
+                          if (s.rasterFps case final fps?)
+                            metricRow('渲染取帧', '$fps fps'),
+                          if (s.playoutWaitMs case final wait?)
+                            metricRow('解码前排队', '${wait.toStringAsFixed(1)} ms',
+                                valueColor: latencyWarning(wait)),
                           metricRow(
                             '丢包率',
                             s.videoLoss != null
@@ -689,7 +703,7 @@ class _SessionNetworkHudOverlayState
       final rows = <(String, String, Color?)>[
         ('时长', _formatHudClock(elapsed), null),
         ('通道', _uuChannelTag(s), null),
-        ('帧率', '${s.fps} fps', null),
+        (s.rasterFps == null ? '解码输出' : '渲染取帧', '${s.rasterFps ?? s.fps} fps', null),
         ('带宽', formatBitrateBps(s.videoBitrateBps),
           bitrateWarning(s.videoBitrateBps, s.fps, s.qualityPreset, s.bitrateCapBps)),
         ('延迟', _formatRtt(s.rttMs), latencyWarning(s.rttMs)),

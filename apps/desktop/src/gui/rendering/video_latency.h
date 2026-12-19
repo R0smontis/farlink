@@ -410,6 +410,15 @@ class VideoLatencyStats
       double max_ms = -1;
     };
 
+    double MeanMs() const {
+      std::lock_guard lock(mutex_);
+      if (size_ == 0) return -1;
+      double total = 0;
+      // Only a full ring can have a nonzero head.
+      for (size_t i = 0; i < size_; ++i) total += ring_[i].ms;
+      return total / size_;
+    }
+
     Snapshot Get() const {
       std::lock_guard lock(mutex_);
       Snapshot result;
@@ -476,6 +485,9 @@ class VideoLatencyStats
     StageWindow::Snapshot decode;
     StageWindow::Snapshot render;
   };
+
+  double PlayoutWaitMeanMs() const { return playout_wait_window_.MeanMs(); }
+  double DecodeMeanMs() const { return decode_window_.MeanMs(); }
 
   StageSnapshot TakeStageSnapshot() const {
     StageSnapshot result;

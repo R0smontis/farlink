@@ -66,6 +66,7 @@ class NetTrafficStatsCache {
           strnlen(stats.video_decoder, sizeof(stats.video_decoder)));
     }
     video_inbound_stats_.Store(stats.video_inbound_stats);
+    received_fps_.store(stats.video_received_fps, std::memory_order_relaxed);
     video_outbound_stats_.Store(stats.video_outbound_stats);
     audio_inbound_stats_.Store(stats.audio_inbound_stats);
     audio_outbound_stats_.Store(stats.audio_outbound_stats);
@@ -104,6 +105,7 @@ class NetTrafficStatsCache {
       codecs_.local_decoder.copy(stats.video_decoder, sizeof(stats.video_decoder) - 1);
     }
     stats.video_inbound_stats = video_inbound_stats_.Load();
+    stats.video_received_fps = received_fps_.load(std::memory_order_relaxed);
     stats.video_outbound_stats = video_outbound_stats_.Load();
     stats.audio_inbound_stats = audio_inbound_stats_.Load();
     stats.audio_outbound_stats = audio_outbound_stats_.Load();
@@ -280,6 +282,7 @@ class NetTrafficStatsCache {
   std::atomic<bool> audio_data_srtp_active_{false};
   std::atomic<uint8_t> turn_transports_{0}, selected_forced_turn_{0};
   std::atomic<double> rtt_ms_{-1};
+  std::atomic<int32_t> received_fps_{-1};
   std::atomic<int64_t> last_report_ms_{0};
   std::atomic<uint32_t> last_inbound_packets_{0};
   std::atomic<int64_t> last_inbound_traffic_ms_{0};

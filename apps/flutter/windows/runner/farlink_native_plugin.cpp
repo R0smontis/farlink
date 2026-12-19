@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "farlink_core.h"
+#include "farlink_dxgi_surface.h"
 #include "farlink_native_pixel_frame.h"
 #include "resource.h"
 
@@ -47,7 +49,8 @@ using VideoCallbackSetter =
     void(__cdecl*)(FarlinkCore*, FarlinkVideoFrameCallback, void*);
 using ShellDragCommand = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
 
-using farlink::windows_runner::FindWritablePixelFrameSlot;
+using farlink::windows_runner::DxgiPresenter;
+using farlink::windows_runner::DxgiSurface;
 using farlink::windows_runner::NativePixelFrame;
 
 struct PixelBufferLease {
@@ -66,6 +69,54 @@ class VideoTextureState final {
 
   ~VideoTextureState() { Deactivate(); }
 
+  bool EnableDxgi(IDXGIAdapter* adapter) {
+    auto presenter = std::make_unique<DxgiPresenter>();
+    if (!presenter->Initialize(adapter)) return false;
+    presenter_ = std::move(presenter);
+    return true;
+  }
+
+  void DisableDxgi() { presenter_.reset(); }
+
+  bool SubmitGpu(const char* remote_id, const FarlinkD3D11Frame& frame) {
+    if (!presenter_ || !remote_id || remote_id_ != remote_id) return false;
+    std::lock_guard lock(pending_mutex_);
+    if (stop_worker_) return false;
+    DxgiSurface surface;
+    if (!presenter_->Import(frame, surface)) return false;
+    pending_surface_ = std::move(surface);
+    QueueLocked();
+    return true;
+  }
+
+  const FlutterDesktopGpuSurfaceDescriptor* AcquireSurface() {
+    std::lock_guard lock(mutex_);
+    if (!active_) return nullptr;
+    if (published_) {
+      // Flutter opens the handle after this callback. Its release callback
+      // means opened, not drawn. Keep the previous binding for one more turn.
+      previous_ = std::move(displayed_);
+      displayed_ = std::move(published_);
+      published_.reset();
+      descriptor_.struct_size = sizeof(descriptor_);
+      descriptor_.handle = displayed_->handle;
+      descriptor_.visible_width = descriptor_.width = displayed_->width;
+      descriptor_.visible_height = descriptor_.height = displayed_->height;
+      descriptor_.format = displayed_->upload &&
+          displayed_->upload->format == DXGI_FORMAT_R8G8B8A8_UNORM
+          ? kFlutterDesktopPixelFormatRGBA8888 : kFlutterDesktopPixelFormatBGRA8888;
+      RecordAcquisition();
+    }
+    return displayed_ ? &descriptor_ : nullptr;
+  }
+
+  int32_t RasterFps(const char* remote_id) {
+    if (!remote_id || remote_id_ != remote_id) return -1;
+    std::lock_guard lock(mutex_);
+    if (!active_ || !published_once_) return -1;
+    return Clock::now() - last_acquired_ >= std::chrono::seconds(1) ? 0 : fps_;
+  }
+
   void SetTextureId(int64_t texture_id) {
     std::lock_guard lock(mutex_);
     texture_id_ = texture_id;
@@ -76,6 +127,7 @@ class VideoTextureState final {
       std::lock_guard lock(pending_mutex_);
       stop_worker_ = true;
       pending_ready_ = false;
+      pending_surface_.reset();
     }
     pending_cv_.notify_all();
     if (worker_.joinable()) {
@@ -92,6 +144,10 @@ class VideoTextureState final {
     auto* lease = new (std::nothrow) PixelBufferLease;
     if (!lease) return nullptr;
     lease->frame = latest_frame_;
+    if (pixel_updated_) {
+      RecordAcquisition();
+      pixel_updated_ = false;
+    }
     lease->buffer.buffer = lease->frame->pixels();
     lease->buffer.width = lease->frame->width;
     lease->buffer.height = lease->frame->height;
@@ -130,34 +186,80 @@ class VideoTextureState final {
     {
       std::lock_guard lock(pending_mutex_);
       if (stop_worker_) return;
-      if (!worker_.joinable()) {
-        worker_ = std::thread([this] { WorkerLoop(); });
-      }
+      pending_surface_.reset();
       pending_buf_.resize(copy_bytes);
       std::memcpy(pending_buf_.data(), nv12, copy_bytes);
       pending_w_ = w;
       pending_h_ = h;
       pending_is_bgra_ = is_bgra;
-      pending_ready_ = true;
+      QueueLocked();
     }
-    pending_cv_.notify_one();
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
+
+  void RecordAcquisition() {
+    const auto now = Clock::now();
+    if (last_acquired_ == Clock::time_point{} || now - last_acquired_ >= std::chrono::seconds(1)) {
+      window_start_ = now;
+      acquired_ = 0;
+      fps_ = -1;
+    } else {
+      ++acquired_;
+      const double elapsed = std::chrono::duration<double>(now - window_start_).count();
+      if (elapsed >= 1.0) {
+        fps_ = static_cast<int32_t>(std::lround(acquired_ / elapsed));
+        acquired_ = 0;
+        window_start_ = now;
+      }
+    }
+    last_acquired_ = now;
+  }
+
+  void QueueLocked() {
+    if (!worker_.joinable()) worker_ = std::thread([this] { WorkerLoop(); });
+    pending_ready_ = true;
+    pending_cv_.notify_one();
+  }
+
+  void PublishSurface(DxgiSurface surface) {
+    std::lock_guard lock(mutex_);
+    if (!active_ || !registrar_) return;
+    published_ = std::move(surface);
+    published_once_ = true;
+    registrar_->MarkTextureFrameAvailable(texture_id_);
+  }
+
   void WorkerLoop() {
     std::vector<uint8_t> working_buf;
     while (true) {
       size_t w = 0, h = 0;
       bool is_bgra = false;
+      std::optional<DxgiSurface> surface;
       {
         std::unique_lock lock(pending_mutex_);
         pending_cv_.wait(lock, [this] { return pending_ready_ || stop_worker_; });
         if (stop_worker_) return;
-        working_buf.swap(pending_buf_);
-        w = pending_w_;
-        h = pending_h_;
-        is_bgra = pending_is_bgra_;
+        if (pending_surface_) {
+          surface.swap(pending_surface_);
+        } else {
+          working_buf.swap(pending_buf_);
+          w = pending_w_;
+          h = pending_h_;
+          is_bgra = pending_is_bgra_;
+        }
         pending_ready_ = false;
+      }
+      if (surface) {
+        if (presenter_->Finish(*surface)) PublishSurface(std::move(*surface));
+        continue;
+      }
+      if (presenter_ && is_bgra) {
+        DxgiSurface upload;
+        if (presenter_->Upload(working_buf.data(), static_cast<UINT>(w), static_cast<UINT>(h),
+                               true, upload)) PublishSurface(std::move(upload));
+        continue;
       }
       const size_t rgba_size = w * h * 4;
       std::shared_ptr<NativePixelFrame> writable;
@@ -189,10 +291,17 @@ class VideoTextureState final {
           ? writable->WriteBgra(working_buf.data(), w, h)
           : writable->WriteNv12(working_buf.data(), w, h);
       if (!ok) continue;
+      if (presenter_) {
+        DxgiSurface upload;
+        if (presenter_->Upload(writable->pixels(), static_cast<UINT>(w), static_cast<UINT>(h),
+                               false, upload)) PublishSurface(std::move(upload));
+        continue;
+      }
       {
         std::lock_guard lock(mutex_);
         if (!active_ || !registrar_) return;
         latest_frame_ = std::move(writable);
+        pixel_updated_ = published_once_ = true;
         registrar_->MarkTextureFrameAvailable(texture_id_);
       }
     }
@@ -205,8 +314,16 @@ class VideoTextureState final {
   bool active_ = true;
   std::array<std::shared_ptr<NativePixelFrame>, 4> frame_pool_{};
   std::shared_ptr<NativePixelFrame> latest_frame_;
+  std::unique_ptr<DxgiPresenter> presenter_;
+  std::optional<DxgiSurface> published_, displayed_, previous_;
+  FlutterDesktopGpuSurfaceDescriptor descriptor_{};
+  Clock::time_point window_start_{}, last_acquired_{};
+  int32_t fps_ = -1;
+  int acquired_ = 0;
+  bool pixel_updated_ = false, published_once_ = false;
 
   std::mutex pending_mutex_;
+  std::optional<DxgiSurface> pending_surface_;
   std::condition_variable pending_cv_;
   std::thread worker_;
   std::vector<uint8_t> pending_buf_;
@@ -247,6 +364,16 @@ class VideoRegistrationRegistry final {
   uintptr_t last_token_ = 0;
   std::unordered_map<uintptr_t, std::shared_ptr<VideoTextureState>> states_;
 };
+
+int32_t OnGpuFrame(void* user_data, const char* remote_id, const FarlinkD3D11Frame* frame) {
+  auto state = VideoRegistrationRegistry::Instance().Find(reinterpret_cast<uintptr_t>(user_data));
+  return state && frame && state->SubmitGpu(remote_id, *frame) ? 1 : 0;
+}
+
+int32_t RasterFps(void* user_data, const char* remote_id) {
+  auto state = VideoRegistrationRegistry::Instance().Find(reinterpret_cast<uintptr_t>(user_data));
+  return state ? state->RasterFps(remote_id) : -1;
+}
 
 void __cdecl OnVideoFrame(void* user_data, const char* remote_id,
                           int32_t width, int32_t height,
@@ -1485,7 +1612,7 @@ struct FarlinkNativePlugin::VideoRegistration {
 };
 
 FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
-                                         void* view) : view_(view) {
+                                         void* view) : engine_(engine), view_(view) {
   if (!engine) return;
   const auto registrar_ref = engine->GetRegistrarForPlugin("FarlinkNativePlugin");
   auto* registrar = flutter::PluginRegistrarManager::GetInstance()
@@ -2011,19 +2138,34 @@ int64_t FarlinkNativePlugin::RegisterVideoTexture(
   registration->core = core;
   registration->setter = setter;
   registration->state = std::make_shared<VideoTextureState>(texture_registrar_, remote_id);
-  registration->texture = std::make_shared<flutter::TextureVariant>(
-      std::in_place_type<flutter::PixelBufferTexture>,
-      [state = registration->state](size_t /* width */, size_t /* height */) {
-        return state->CopyPixelBuffer();
-      });
-  registration->texture_id = texture_registrar_->RegisterTexture(
-      registration->texture.get());
-  if (registration->texture_id < 0) return -1;
+  const bool native_core = setter == &farlink_core_set_video_callback;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  if (native_core && engine_->GetGraphicsAdapter(&adapter) &&
+      registration->state->EnableDxgi(adapter.Get())) {
+    registration->texture = std::make_shared<flutter::TextureVariant>(
+        std::in_place_type<flutter::GpuSurfaceTexture>,
+        kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle,
+        [state = registration->state](size_t, size_t) { return state->AcquireSurface(); });
+    registration->texture_id = texture_registrar_->RegisterTexture(registration->texture.get());
+  }
+  if (registration->texture_id < 0) {
+    registration->state->DisableDxgi();
+    registration->texture = std::make_shared<flutter::TextureVariant>(
+        std::in_place_type<flutter::PixelBufferTexture>,
+        [state = registration->state](size_t, size_t) { return state->CopyPixelBuffer(); });
+    registration->texture_id = texture_registrar_->RegisterTexture(registration->texture.get());
+    if (registration->texture_id < 0) return -1;
+  }
 
   registration->state->SetTextureId(registration->texture_id);
   registration->token = VideoRegistrationRegistry::Instance().Insert(registration->state);
   registrations_.emplace(remote_id, registration);
-  setter(core, OnVideoFrame, reinterpret_cast<void*>(registration->token));
+  auto* token = reinterpret_cast<void*>(registration->token);
+  if (native_core) {
+    farlink_core_set_windows_video_sink(core, OnVideoFrame, token, {OnGpuFrame, RasterFps});
+  } else {
+    setter(core, OnVideoFrame, token);
+  }
   return registration->texture_id;
 }
 

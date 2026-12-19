@@ -29,6 +29,9 @@ void main() {
     final afterStats = afterHostInfo.mergeFromJson({
       'rtt_ms': 9.4,
       'frame_latency_ms': 18.2,
+      'receive_fps': 115,
+      'raster_fps': 94,
+      'playout_wait_ms': 108.17,
       'video_bitrate_bps': 420000,
       'video_loss': 0.0,
       'encrypted': true,
@@ -41,6 +44,11 @@ void main() {
     expect(afterStats.remoteVersion, '1.8.0-beta.8');
     expect(afterStats.captureMethod, 'ScreenCaptureKit');
     expect(afterStats.frameLatencyMs, 18.2);
+    final paused = afterStats.mergeFromJson({'raster_fps': 0});
+    expect(paused.rasterFps, 0);
+    expect(paused.receiveFps, 115);
+    expect(paused.playoutWaitMs, 108.17);
+    expect(paused.mergeFromJson({'playout_wait_ms': -1}).playoutWaitMs, isNull);
     expect(afterStats.videoBitrateBps, 420000);
     expect(afterStats.codecName, 'H.265');
     expect(afterStats.hardwareEncoder, isTrue);
@@ -107,6 +115,9 @@ void main() {
             network: SessionNetworkStats(
               rttMs: 8.5,
               frameLatencyMs: 14.3,
+              receiveFps: 115,
+              rasterFps: 54,
+              playoutWaitMs: 8.6,
               videoBitrateBps: 450000,
               videoLoss: 0.0,
               encrypted: true,
@@ -146,6 +157,11 @@ void main() {
     await tester.pump();
 
     expect(find.text('帧延时 14.3 ms'), findsOneWidget);
+    expect(find.text('115 fps'), findsOneWidget);
+    expect(find.text('60 fps'), findsOneWidget);
+    expect(find.text('54 fps'), findsOneWidget);
+    expect(find.text('8.6 ms'), findsOneWidget);
+    expect(ctrl.sessionNetworkSummary(), contains('接收 115 fps / 解码输出 60 fps / 渲染取帧 54 fps / 解码前排队 8.6 ms'));
     expect(find.text('450 Kbps'), findsOneWidget);
     expect(find.text('H.265 (硬编 / 硬解)'), findsOneWidget);
     expect(find.text('ScreenCaptureKit'), findsOneWidget);

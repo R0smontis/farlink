@@ -663,7 +663,20 @@ class FarlinkCoreEngine : public GuiRuntime {
     std::lock_guard lock(*video_cb_mutex_);
     *video_cb_fn_ = cb;
     *video_cb_user_data_ = user_data;
+#ifdef _WIN32
+    *windows_sink_ = {};
+#endif
   }
+
+#ifdef _WIN32
+  void SetWindowsVideoSink(FarlinkVideoFrameCallback cb, void* user_data,
+                           FarlinkWindowsVideoSink sink) {
+    std::lock_guard lock(*video_cb_mutex_);
+    *video_cb_fn_ = cb;
+    *video_cb_user_data_ = user_data;
+    *windows_sink_ = sink;
+  }
+#endif
 
   int ConnectDevice(const std::string& remote_id, const std::string& password,
                     bool remember_password, bool view_only,
@@ -3079,6 +3092,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["rtt_ms"] = stats.rtt_ms;
           sj["video_bitrate_bps"] = stats.video_inbound_stats.bitrate;
           sj["video_loss"] = stats.video_inbound_stats.loss_rate;
+          if (stats.video_received_fps >= 0) sj["receive_fps"] = stats.video_received_fps;
           sj["encrypted"] = stats.srtp_active;
           sj["client_ip"] = EndpointIp(stats.local_endpoint);
           sj["remote_ip"] = EndpointIp(stats.remote_endpoint);
@@ -3095,19 +3109,32 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["video_decoder"] = codecs.local_decoder;
           sj["hardware_decoder"] = HardwareCodec(codecs.local_decoder);
         }
+#ifdef _WIN32
+        if (has_frame) {
+          FarlinkWindowsVideoSink sink;
+          void* user;
+          {
+            std::lock_guard lock(*video_cb_mutex_);
+            sink = *windows_sink_;
+            user = *video_cb_user_data_;
+          }
+          if (sink.raster_fps) {
+            const auto fps = sink.raster_fps(user, id.c_str());
+            if (fps >= 0) sj["raster_fps"] = fps;
+          }
+        }
+#endif
+        const double wait_ms = s->video_latency_->PlayoutWaitMeanMs();
+        if (has_frame && wait_ms >= 0) sj["playout_wait_ms"] = wait_ms;
         // Get() only prunes expired samples; it does not consume the rolling window.
         const auto latency = s->video_latency_->Get();
         if (latency && latency->samples > 0 && std::isfinite(latency->average_ms) &&
             latency->average_ms >= 0) {
           sj["frame_latency_ms"] = latency->average_ms;
         } else {
-          const auto stage_snapshot = s->video_latency_->TakeStageSnapshot();
-          if (stage_snapshot.decode.samples > 0 &&
-              std::isfinite(stage_snapshot.decode.mean_ms) && stage_snapshot.decode.mean_ms >= 0 &&
-              std::isfinite(stage_snapshot.playout_wait.mean_ms)) {
-            sj["frame_latency_ms"] = stage_snapshot.decode.mean_ms +
-                std::max(0.0, stage_snapshot.playout_wait.mean_ms);
-          }
+          const double decode_ms = s->video_latency_->DecodeMeanMs();
+          if (decode_ms >= 0)
+            sj["frame_latency_ms"] = decode_ms + std::max(0.0, wait_ms);
         }
         {
           std::lock_guard metadata_lock(s->remote_version_mutex_);
@@ -4054,6 +4081,9 @@ class FarlinkCoreEngine : public GuiRuntime {
       auto bridge = std::make_shared<core_detail::CoreVideoBridge>(
           session.remote_id_, video_cb_mutex_, video_cb_fn_,
           video_cb_user_data_);
+#ifdef _WIN32
+      bridge->SetWindowsSink(windows_sink_);
+#endif
       session.SetVideoRenderer(std::move(bridge));
     }
   }
@@ -4529,6 +4559,10 @@ class FarlinkCoreEngine : public GuiRuntime {
   const char* microphone_input_error_ = nullptr;
 
   std::shared_ptr<std::mutex> video_cb_mutex_ = std::make_shared<std::mutex>();
+#ifdef _WIN32
+  std::shared_ptr<FarlinkWindowsVideoSink> windows_sink_ =
+      std::make_shared<FarlinkWindowsVideoSink>();
+#endif
   std::shared_ptr<FarlinkVideoFrameCallback> video_cb_fn_ =
       std::make_shared<FarlinkVideoFrameCallback>(nullptr);
   std::shared_ptr<void*> video_cb_user_data_ = std::make_shared<void*>(nullptr);
@@ -4798,6 +4832,13 @@ void farlink_core_set_video_callback(FarlinkCore* core,
                                      void* user_data) {
   if (core && core->engine) core->engine->SetVideoCallback(cb, user_data);
 }
+
+#ifdef _WIN32
+void farlink_core_set_windows_video_sink(FarlinkCore* core, FarlinkVideoFrameCallback fallback,
+                                         void* user_data, FarlinkWindowsVideoSink sink) {
+  if (core && core->engine) core->engine->SetWindowsVideoSink(fallback, user_data, sink);
+}
+#endif
 
 void farlink_core_send_mouse(FarlinkCore* core, const char* remote_id,
                              int32_t action_flag, float norm_x, float norm_y,

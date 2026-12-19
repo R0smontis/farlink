@@ -202,6 +202,28 @@ FARLINK_CORE_API char* farlink_core_session_tool_json(
 // Zero-copy video & fast-path input
 FARLINK_CORE_API void farlink_core_set_video_callback(
     FarlinkCore* core, FarlinkVideoFrameCallback cb, void* user_data);
+#if defined(_WIN32)
+// DXGI handles are borrowed (not CloseHandle-able). Hold the owner through
+// the last use of the surface, including while Flutter has it bound.
+typedef struct FarlinkD3D11Frame {
+  void* device;
+  void* shared_handle;
+  void* owner;
+  void (*retain)(void*);
+  void (*release)(void*);
+  uint32_t width;
+  uint32_t height;
+} FarlinkD3D11Frame;
+typedef struct FarlinkWindowsVideoSink {
+  // Return zero to request the packed CPU callback instead.
+  int32_t (*submit)(void*, const char*, const FarlinkD3D11Frame*);
+  // Unique frames acquired by Flutter's raster thread, -1 before measurement.
+  int32_t (*raster_fps)(void*, const char*);
+} FarlinkWindowsVideoSink;
+FARLINK_CORE_API void farlink_core_set_windows_video_sink(
+    FarlinkCore* core, FarlinkVideoFrameCallback fallback, void* user_data,
+    FarlinkWindowsVideoSink sink);
+#endif
 FARLINK_CORE_API void farlink_core_send_mouse(FarlinkCore* core,
                                               const char* remote_id,
                                               int32_t action_flag,

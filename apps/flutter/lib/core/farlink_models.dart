@@ -1000,6 +1000,9 @@ class SessionNetworkStats {
     this.videoLoss,
     this.encrypted,
     this.frameLatencyMs,
+    this.receiveFps,
+    this.rasterFps,
+    this.playoutWaitMs,
     this.codecName,
     this.hardwareEncoder,
     this.hardwareDecoder,
@@ -1027,6 +1030,9 @@ class SessionNetworkStats {
       videoLoss: loss != null && loss <= 1 ? loss : null,
       encrypted: json['encrypted'] as bool?,
       frameLatencyMs: nonNegative('frame_latency_ms'),
+      receiveFps: nonNegative('receive_fps')?.toInt(),
+      rasterFps: nonNegative('raster_fps')?.toInt(),
+      playoutWaitMs: nonNegative('playout_wait_ms'),
       codecName: nonEmptyStr('codec'),
       hardwareEncoder: json['hardware_encoder'] as bool?,
       hardwareDecoder: json['hardware_decoder'] as bool?,
@@ -1049,6 +1055,11 @@ class SessionNetworkStats {
       frameLatencyMs: json.containsKey('frame_latency_ms')
           ? parsed.frameLatencyMs
           : frameLatencyMs,
+      receiveFps: json.containsKey('receive_fps') ? parsed.receiveFps : receiveFps,
+      rasterFps: json.containsKey('raster_fps') ? parsed.rasterFps : rasterFps,
+      playoutWaitMs: json.containsKey('playout_wait_ms')
+          ? parsed.playoutWaitMs
+          : playoutWaitMs,
       codecName: parsed.codecName ?? codecName,
       hardwareEncoder: json.containsKey('hardware_encoder')
           ? parsed.hardwareEncoder
@@ -1069,6 +1080,9 @@ class SessionNetworkStats {
       json.containsKey('video_loss') ||
       json.containsKey('encrypted') ||
       json.containsKey('frame_latency_ms') ||
+      json.containsKey('receive_fps') ||
+      json.containsKey('raster_fps') ||
+      json.containsKey('playout_wait_ms') ||
       json.containsKey('codec') ||
       json.containsKey('hardware_encoder') ||
       json.containsKey('hardware_decoder') ||
@@ -1082,6 +1096,9 @@ class SessionNetworkStats {
   final double? videoLoss;
   final bool? encrypted;
   final double? frameLatencyMs;
+  final int? receiveFps;
+  final int? rasterFps;
+  final double? playoutWaitMs;
   final String? codecName;
   final bool? hardwareEncoder;
   final bool? hardwareDecoder;
@@ -1089,6 +1106,15 @@ class SessionNetworkStats {
   final String? clientIp;
   final String? remoteIp;
   final String? remoteVersion;
+}
+
+String formatVideoRates(int? receive, int decoded, int? raster, double? wait) {
+  return [
+    if (receive != null) '接收 $receive fps',
+    '解码输出 ${decoded > 0 || receive != null ? '$decoded fps' : '未知'}',
+    if (raster != null) '渲染取帧 $raster fps',
+    if (wait != null) '解码前排队 ${wait.toStringAsFixed(1)} ms',
+  ].join(' / ');
 }
 
 String formatBitrateBps(int? bps, {String empty = '—'}) {

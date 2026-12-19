@@ -5427,7 +5427,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       encrypted: audioDataEncrypted ?? s.network.encrypted,
     );
     final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '未知';
-    final frames = s.fps > 0 ? '${s.fps} fps' : '未知';
+    final frames = formatVideoRates(
+      s.network.receiveFps, s.fps, s.network.rasterFps, s.network.playoutWaitMs,
+    );
     final rttNow = s.network.rttMs != null
         ? '${s.network.rttMs!.toStringAsFixed(0)} ms'
         : '未知';

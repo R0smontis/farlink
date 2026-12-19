@@ -17,6 +17,7 @@
 #ifdef _WIN32
 #include <d3d11.h>
 #include <wrl/client.h>
+#include "platform/common/gui/native_video_frame_ref.h"
 #endif
 #ifdef __APPLE__
 #include "platform/macos/video_true_color.h"
@@ -34,7 +35,8 @@ namespace {  // Internal to the core implementation, not exported.
 // preview can independently pin an immutable snapshot without holding a lock
 // across a frame-sized copy or the callback.
 class CoreVideoBridge final : public VideoRenderer {
-  enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10, unsupported_hdr };
+  enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10,
+                      dxgi_444_8, dxgi_444_10, unsupported_hdr };
  public:
   CoreVideoBridge(std::string remote_id, std::shared_ptr<std::mutex> cb_mutex,
                   std::shared_ptr<FarlinkVideoFrameCallback> cb_fn,
@@ -43,6 +45,12 @@ class CoreVideoBridge final : public VideoRenderer {
         cb_mutex_(std::move(cb_mutex)),
         cb_fn_(std::move(cb_fn)),
         cb_user_data_(std::move(cb_user_data)) {}
+
+#ifdef _WIN32
+  void SetWindowsSink(std::shared_ptr<FarlinkWindowsVideoSink> sink) {
+    windows_sink_ = std::move(sink);
+  }
+#endif
 
   bool IsReady() const override { return true; }
   bool IsActive() const override { return true; }
@@ -66,6 +74,8 @@ class CoreVideoBridge final : public VideoRenderer {
       case Format::apple_nv12: return {"420", 8, "cv_nv12", false};
       case Format::true_color_8: return {"444", 8, "bgra8", false};
       case Format::true_color_10: return {"444", 10, "bgra8", false};
+      case Format::dxgi_444_8: return {"444", 8, "dxgi_bgra8", false};
+      case Format::dxgi_444_10: return {"444", 10, "dxgi_bgra8", false};
       case Format::unsupported_hdr: return {"unknown", 0, "unknown", true};
       default: return {"unknown", 0, "unknown", false};
     }
@@ -149,7 +159,38 @@ class CoreVideoBridge final : public VideoRenderer {
         frame.type == MiniRtcNativeVideoFrameD3D11Bgra &&
         frame.payload.d3d11_bgra.texture != nullptr &&
         frame.payload.d3d11_bgra.device != nullptr;
+    const auto bits = direct_d3d11_bgra ? frame.payload.d3d11_bgra.source_444_bits : 0;
+    if (bits && frame.payload.d3d11_bgra.shared_handle && windows_sink_ &&
+        frame.owner && frame.retain && frame.release && frame.copy_to_nv12) {
+      const auto generation = generation_.load();
+      std::shared_lock delivery_lock(delivery_mutex_);
+      if (!delivering_) return SubmitResult::dropped;
+      FarlinkWindowsVideoSink sink;
+      void* user;
+      {
+        std::lock_guard lock(*cb_mutex_);
+        sink = *windows_sink_;
+        user = *cb_user_data_;
+      }
+      if (sink.submit) {
+        const auto& gpu = frame.payload.d3d11_bgra;
+        const FarlinkD3D11Frame surface{gpu.device, gpu.shared_handle, frame.owner,
+                                        frame.retain, frame.release, frame.width, frame.height};
+        const std::string id(remote_id);
+        if (sink.submit(user, id.c_str(), &surface)) {
+          std::lock_guard lock(frame_mutex_);
+          if (generation != generation_) return SubmitResult::dropped;
+          latest_gpu_ = NativeVideoFrameRef(&frame);
+          latest_.reset();
+          spare_.reset();
+          media_output_ = bits == 10 ? Format::dxgi_444_10 : Format::dxgi_444_8;
+          timing.MarkSubmitted();
+          return SubmitResult::submitted;
+        }
+      }
+    }
 #else
+    constexpr int bits = 0;
     constexpr bool direct_d3d11_bgra = false;
 #endif
     if (!planar && !direct_d3d11_bgra && (!frame.owner || !frame.copy_to_nv12))
@@ -211,10 +252,14 @@ class CoreVideoBridge final : public VideoRenderer {
 #ifdef __APPLE__
       latest_native_.reset();
 #endif
+#ifdef _WIN32
+      latest_gpu_.Reset();
+#endif
       if (latest_.use_count() == 1) spare_ = std::move(latest_);
       latest_ = std::move(writable);
     }
-    const Format out_fmt = planar ? planar_format : Format::cpu_nv12;
+    const Format out_fmt = planar ? planar_format : bits == 10 ? Format::true_color_10
+                                    : bits == 8 ? Format::true_color_8 : Format::cpu_nv12;
     if (!Dispatch(remote_id, width, height, published->pixels.data(), size, nullptr,
                   out_fmt, generation))
       return SubmitResult::dropped;
@@ -234,6 +279,9 @@ class CoreVideoBridge final : public VideoRenderer {
       generation = generation_;
 #ifdef __APPLE__
       latest_native_.reset();
+#endif
+#ifdef _WIN32
+      latest_gpu_.Reset();
 #endif
       // Plain CPU input has no owner to retain; preserve the snapshot copy.
       // Reuse its single slot when no reader/callback still uses it.
@@ -260,18 +308,33 @@ class CoreVideoBridge final : public VideoRenderer {
   bool CopyLatestNv12(std::string_view, std::vector<unsigned char>* output,
                      int* width, int* height) const override {
     std::shared_ptr<const PackedFrame> snapshot;
+#ifdef _WIN32
+    NativeVideoFrameRef gpu;
+#endif
 #ifdef __APPLE__
     NativeBuffer native(nullptr, CVPixelBufferRelease);
 #endif
     {
       std::lock_guard lock(frame_mutex_);
       snapshot = latest_;
+#ifdef _WIN32
+      gpu = latest_gpu_;
+#endif
 #ifdef __APPLE__
       native.reset(CVPixelBufferRetain(latest_native_.get()));
 #endif
     }
 #ifdef __APPLE__
     if (native) return CopyNativePreview(native.get(), output, width, height);
+#endif
+#ifdef _WIN32
+    if (const auto* frame = gpu.Get()) {
+      if (width) *width = static_cast<int>(frame->width);
+      if (height) *height = static_cast<int>(frame->height);
+      if (!output) return true;
+      output->resize(static_cast<size_t>(frame->width) * frame->height * 3 / 2);
+      return frame->copy_to_nv12(frame->owner, output->data(), output->size()) == 0;
+    }
 #endif
     if (!snapshot || snapshot->pixels.empty()) return false;
     if (output && snapshot->bgra) {
@@ -450,6 +513,9 @@ class CoreVideoBridge final : public VideoRenderer {
   void ResetFrames() {
     media_output_ = Format::unknown;
     ++generation_;
+#ifdef _WIN32
+    latest_gpu_.Reset();
+#endif
 #ifdef __APPLE__
     latest_native_.reset();
 #endif
@@ -511,6 +577,8 @@ class CoreVideoBridge final : public VideoRenderer {
   bool delivering_ = true;  // Guarded by delivery_mutex_ (shared read, unique write).
   std::atomic<Format> media_output_{Format::unknown};
 #ifdef _WIN32
+  std::shared_ptr<FarlinkWindowsVideoSink> windows_sink_;
+  NativeVideoFrameRef latest_gpu_;
   Microsoft::WRL::ComPtr<ID3D11Device> d3d11_staging_device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d11_staging_ctx_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_staging_;

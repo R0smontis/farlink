@@ -52,6 +52,7 @@ class FarlinkNativePlugin final {
   void RestorePreSessionWindowFrame();
   void ApplySmallWindowMode(bool enabled, double opacity);
 
+  flutter::FlutterEngine* engine_;
   flutter::TextureRegistrar* texture_registrar_ = nullptr;
   void* view_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;

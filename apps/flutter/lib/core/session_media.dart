@@ -125,6 +125,7 @@ class SessionMediaState {
     if (decodedBits <= 0) return format;
     final output = switch (texture) {
       'bgra8' => 'BGRA 8 位',
+      'dxgi_bgra8' => 'BGRA 8 位 · DXGI',
       'rgba8' => 'RGBA 8 位',
       'cv_nv12' || 'nv12' => 'NV12 8 位',
       _ => null,
