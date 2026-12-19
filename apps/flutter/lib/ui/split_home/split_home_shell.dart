@@ -291,11 +291,14 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     // Launch application in parallel with opening the remote desktop session
-    // on both desktop and Android (08-06).
+    // on both desktop and Android. On mobile, switching to ControlDeviceView
+    // unmounts SplitHomeShell while _connectDevice awaits the native texture,
+    // so check ctrl.mounted rather than widget mounted (08-06).
+    final container = ProviderScope.containerOf(context, listen: false);
     final previous = appState.activeSessionId;
     await _connectDevice(device, viewOnly: false);
-    if (!mounted) return;
-    final remoteId = ref.read(farlinkControllerProvider).activeSessionId;
+    if (!ctrl.mounted) return;
+    final remoteId = container.read(farlinkControllerProvider).activeSessionId;
     if (remoteId == null ||
         (remoteId == previous && ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
       return;

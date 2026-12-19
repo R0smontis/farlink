@@ -1336,6 +1336,7 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
     }
   }
 
+  crossdesk::ScopedWindowsPhysicalCoordinates physical_coords;
   const bool is_button_down =
       request.flag == 1 || request.flag == 3 || request.flag == 5;
   HWND click_target_root = nullptr;
@@ -1351,6 +1352,7 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
       if ((ex_style & WS_EX_NOACTIVATE) == 0) {
         click_target_root = root;
         GetWindowThreadProcessId(root, &click_target_pid);
+        AllowSetForegroundWindow(ASFW_ANY);
         if (click_target_pid != 0) {
           AllowSetForegroundWindow(click_target_pid);
         }
@@ -1371,29 +1373,36 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
   // When an elevated launcher (e.g. Wuthering Waves Launcher) holds foreground,
   // Windows UIPI blocks a Medium-integrity target window from taking foreground
   // during injected WM_LBUTTONDOWN (unlike Shell_TrayWnd taskbar which holds
-  // the shell foreground exemption). Explicitly hand foreground to the clicked
-  // root window from our elevated helper when SendInput left focus on the old
-  // elevated window (06-03).
+  // the shell foreground exemption). IPC worker threads have no Win32 message
+  // queue by default, so create one before AttachThreadInput and use
+  // SwitchToThisWindow + SetForegroundWindow to hand focus reliably (06-03).
   if (click_target_root && IsWindow(click_target_root) &&
-      GetForegroundWindow() == pre_click_fg &&
       pre_click_fg != click_target_root) {
-    const DWORD helper_tid = GetCurrentThreadId();
-    const DWORD fg_tid =
-        pre_click_fg ? GetWindowThreadProcessId(pre_click_fg, nullptr) : 0;
-    const DWORD dst_tid = GetWindowThreadProcessId(click_target_root, nullptr);
-    const bool attached_fg =
-        fg_tid && fg_tid != helper_tid &&
-        AttachThreadInput(helper_tid, fg_tid, TRUE) != FALSE;
-    const bool attached_dst =
-        dst_tid && dst_tid != helper_tid && dst_tid != fg_tid &&
-        AttachThreadInput(helper_tid, dst_tid, TRUE) != FALSE;
-    if (IsIconic(click_target_root)) {
-      ShowWindowAsync(click_target_root, SW_RESTORE);
+    for (int wait = 0; wait < 3 && GetForegroundWindow() == pre_click_fg; ++wait) {
+      Sleep(5);
     }
-    SetForegroundWindow(click_target_root);
-    BringWindowToTop(click_target_root);
-    if (attached_dst) AttachThreadInput(helper_tid, dst_tid, FALSE);
-    if (attached_fg) AttachThreadInput(helper_tid, fg_tid, FALSE);
+    if (GetForegroundWindow() == pre_click_fg) {
+      EnsureSessionHelperMessageQueue();
+      const DWORD helper_tid = GetCurrentThreadId();
+      const DWORD fg_tid =
+          pre_click_fg ? GetWindowThreadProcessId(pre_click_fg, nullptr) : 0;
+      const DWORD dst_tid = GetWindowThreadProcessId(click_target_root, nullptr);
+      const bool attached_fg =
+          fg_tid && fg_tid != helper_tid &&
+          AttachThreadInput(helper_tid, fg_tid, TRUE) != FALSE;
+      const bool attached_dst =
+          dst_tid && dst_tid != helper_tid && dst_tid != fg_tid &&
+          AttachThreadInput(helper_tid, dst_tid, TRUE) != FALSE;
+      if (IsIconic(click_target_root)) {
+        ShowWindowAsync(click_target_root, SW_RESTORE);
+      }
+      AllowSetForegroundWindow(ASFW_ANY);
+      SwitchToThisWindow(click_target_root, TRUE);
+      SetForegroundWindow(click_target_root);
+      BringWindowToTop(click_target_root);
+      if (attached_dst) AttachThreadInput(helper_tid, dst_tid, FALSE);
+      if (attached_fg) AttachThreadInput(helper_tid, fg_tid, FALSE);
+    }
   }
 
   return BuildInputSuccess(std::move(desktop_switch));

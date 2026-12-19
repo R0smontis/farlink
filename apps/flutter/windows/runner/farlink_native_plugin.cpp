@@ -15,12 +15,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -62,12 +64,23 @@ class VideoTextureState final {
   VideoTextureState(flutter::TextureRegistrar* registrar, std::string remote_id)
       : registrar_(registrar), remote_id_(std::move(remote_id)) {}
 
+  ~VideoTextureState() { Deactivate(); }
+
   void SetTextureId(int64_t texture_id) {
     std::lock_guard lock(mutex_);
     texture_id_ = texture_id;
   }
 
   void Deactivate() {
+    {
+      std::lock_guard lock(pending_mutex_);
+      stop_worker_ = true;
+      pending_ready_ = false;
+    }
+    pending_cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
     std::lock_guard lock(mutex_);
     active_ = false;
     latest_frame_.reset();
@@ -109,36 +122,99 @@ class VideoTextureState final {
         rgba_size > kMaximumTextureBytes) {
       return;
     }
+    const size_t copy_bytes = is_bgra ? rgba_size : nv12_required;
 
-    std::lock_guard lock(mutex_);
-    if (!active_ || !registrar_) return;
-
-    const size_t slot =
-        FindWritablePixelFrameSlot(frame_pool_, latest_frame_, rgba_size);
-    if (slot == frame_pool_.size()) return;
-    auto& frame = frame_pool_[slot];
-    if (!frame) frame = std::make_shared<NativePixelFrame>();
-    auto writable = frame;
-    if (is_bgra) {
-      if (!writable->WriteBgra(nv12, w, h)) return;
-    } else {
-      if (!writable->WriteNv12(nv12, w, h)) return;
+    // Decouple MiniRTC's decode thread from 2K/4K RGBA conversion using a
+    // 1-slot latest-frame mailbox (drop-stale) so the decoder never builds
+    // backlog and CopyPixelBuffer() never waits behind conversion.
+    {
+      std::lock_guard lock(pending_mutex_);
+      if (stop_worker_) return;
+      if (!worker_.joinable()) {
+        worker_ = std::thread([this] { WorkerLoop(); });
+      }
+      pending_buf_.resize(copy_bytes);
+      std::memcpy(pending_buf_.data(), nv12, copy_bytes);
+      pending_w_ = w;
+      pending_h_ = h;
+      pending_is_bgra_ = is_bgra;
+      pending_ready_ = true;
     }
-    latest_frame_ = std::move(writable);
-
-    // Serialize against Deactivate(): after it returns no producer can touch
-    // the registrar, even if the core had already snapshotted our callback.
-    registrar_->MarkTextureFrameAvailable(texture_id_);
+    pending_cv_.notify_one();
   }
 
  private:
+  void WorkerLoop() {
+    std::vector<uint8_t> working_buf;
+    while (true) {
+      size_t w = 0, h = 0;
+      bool is_bgra = false;
+      {
+        std::unique_lock lock(pending_mutex_);
+        pending_cv_.wait(lock, [this] { return pending_ready_ || stop_worker_; });
+        if (stop_worker_) return;
+        working_buf.swap(pending_buf_);
+        w = pending_w_;
+        h = pending_h_;
+        is_bgra = pending_is_bgra_;
+        pending_ready_ = false;
+      }
+      const size_t rgba_size = w * h * 4;
+      std::shared_ptr<NativePixelFrame> writable;
+      {
+        std::lock_guard lock(mutex_);
+        if (!active_ || !registrar_) return;
+        // Pick a free pool slot that is NOT latest_frame_ and has no active
+        // Flutter raster lease, so we can safely convert completely outside
+        // mutex_ with zero contention against CopyPixelBuffer().
+        size_t chosen = frame_pool_.size();
+        for (size_t i = 0; i < frame_pool_.size(); ++i) {
+          const auto& candidate = frame_pool_[i];
+          if (candidate && (candidate == latest_frame_ || candidate.use_count() > 1)) {
+            continue;
+          }
+          if (chosen == frame_pool_.size()) chosen = i;
+          if (candidate && candidate->HasRgbaCapacity(rgba_size)) {
+            chosen = i;
+            break;
+          }
+        }
+        if (chosen == frame_pool_.size()) continue;
+        if (!frame_pool_[chosen]) {
+          frame_pool_[chosen] = std::make_shared<NativePixelFrame>();
+        }
+        writable = frame_pool_[chosen];
+      }
+      const bool ok = is_bgra
+          ? writable->WriteBgra(working_buf.data(), w, h)
+          : writable->WriteNv12(working_buf.data(), w, h);
+      if (!ok) continue;
+      {
+        std::lock_guard lock(mutex_);
+        if (!active_ || !registrar_) return;
+        latest_frame_ = std::move(writable);
+        registrar_->MarkTextureFrameAvailable(texture_id_);
+      }
+    }
+  }
+
   std::mutex mutex_;
   flutter::TextureRegistrar* registrar_ = nullptr;
   const std::string remote_id_;
   int64_t texture_id_ = -1;
   bool active_ = true;
-  std::array<std::shared_ptr<NativePixelFrame>, 3> frame_pool_{};
+  std::array<std::shared_ptr<NativePixelFrame>, 4> frame_pool_{};
   std::shared_ptr<NativePixelFrame> latest_frame_;
+
+  std::mutex pending_mutex_;
+  std::condition_variable pending_cv_;
+  std::thread worker_;
+  std::vector<uint8_t> pending_buf_;
+  size_t pending_w_ = 0;
+  size_t pending_h_ = 0;
+  bool pending_is_bgra_ = false;
+  bool pending_ready_ = false;
+  bool stop_worker_ = false;
 };
 
 class VideoRegistrationRegistry final {
@@ -640,8 +716,6 @@ class FarlinkNativePlugin::PointerState final {
     const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool win_key = vk == VK_LWIN || vk == VK_RWIN;
     const bool win_held = captured_keys_[VK_LWIN] || captured_keys_[VK_RWIN];
-    if (!captured_keys_[vk] && (!down || (!win_key && !win_held &&
-        vk != VK_TAB && vk != VK_ESCAPE && vk != VK_SNAPSHOT))) return false;
 
     // Flutter owns both edges of the ordinary modifiers. In particular, let
     // Ctrl+Alt through even during a Win chord so it can escape pointer lock.
@@ -650,12 +724,19 @@ class FarlinkNativePlugin::PointerState final {
         vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return false;
     const bool alt = (key.flags & LLKHF_ALTDOWN) || (GetAsyncKeyState(VK_MENU) & 0x8000);
     const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    // Intercept bare Alt+<key> (and Alt+Shift+<key>) at WH_KEYBOARD_LL so
+    // local overlays/shell hotkeys such as NVIDIA Overlay (Alt+R / Alt+Z),
+    // Alt+Tab, Alt+Space, and Alt+F4 are forwarded to the remote host instead
+    // of firing locally. Ctrl+Alt stays untouched for AltGr, Ctrl+Alt+Del,
+    // pointer-lock escape, and local Ctrl+Alt session shortcuts (07-02).
+    const bool alt_chord = alt && !ctrl;
     if (!captured_keys_[vk]) {
+      if (!down) return false;
       if (ctrl && alt && (pointer_locked_ || vk == VK_DELETE)) {
         return false;
       }
-      if (!win_key && !win_held && vk != VK_SNAPSHOT &&
-          !(vk == VK_TAB && alt) && !(vk == VK_ESCAPE && (alt || ctrl))) return false;
+      if (!win_key && !win_held && vk != VK_SNAPSHOT && !alt_chord &&
+          !(vk == VK_ESCAPE && ctrl)) return false;
       // Do not swallow a repeat/up whose initial down went to the local app.
       if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) return false;
     }

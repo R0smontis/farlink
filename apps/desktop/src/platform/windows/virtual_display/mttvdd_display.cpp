@@ -373,9 +373,17 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
     return false;
   }
   if (!SessionLayoutReady(desktop, session, refresh)) {
-    // Prefer CCD QDC_ALL_PATHS + SetDisplayConfig so attaching a newly created
-    // MttVDD target leaves every pre-existing physical monitor's active path
-    // and primary flag untouched on Windows 11 (05-06).
+    // On Windows 11, plugging in an MttVDD target can cause CCD to recall a
+    // single-display topology and temporarily turn OFF the pre-existing
+    // physical monitor (DISPLAY1). Explicitly restore ALL pre-existing desktop
+    // monitors alongside the new virtual monitor via SDC_TOPOLOGY_EXTEND /
+    // QDC_ALL_PATHS so physical + virtual coexist in Extend mode (05-06).
+    auto is_desired_source = [&](const wchar_t* gdi_name) -> bool {
+      if (_wcsicmp(gdi_name, session.name.c_str()) == 0) return true;
+      return std::any_of(desktop.begin(), desktop.end(), [&](const auto& d) {
+        return _wcsicmp(d.name.c_str(), gdi_name) == 0;
+      });
+    };
     UINT32 path_count = 0, mode_count = 0;
     if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) ==
         ERROR_SUCCESS) {
@@ -386,37 +394,57 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
         paths.resize(path_count);
         modes.resize(mode_count);
         std::vector<DISPLAYCONFIG_PATH_INFO> next_paths;
-        bool attached_via_ccd = false;
+        std::vector<std::wstring> covered_names;
+        auto already_covered = [&](const wchar_t* name) {
+          return std::any_of(covered_names.begin(), covered_names.end(),
+                             [&](const std::wstring& s) {
+                               return _wcsicmp(s.c_str(), name) == 0;
+                             });
+        };
+        auto source_taken = [&](const DISPLAYCONFIG_PATH_INFO& p) {
+          return std::any_of(
+              next_paths.begin(), next_paths.end(),
+              [&](const DISPLAYCONFIG_PATH_INFO& o) {
+                return o.sourceInfo.id == p.sourceInfo.id &&
+                       o.sourceInfo.adapterId.LowPart == p.sourceInfo.adapterId.LowPart &&
+                       o.sourceInfo.adapterId.HighPart == p.sourceInfo.adapterId.HighPart;
+              });
+        };
         for (const auto& p : paths) {
-          if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) {
-            next_paths.push_back(p);
+          if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+          DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+          src_name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                             sizeof(src_name), p.sourceInfo.adapterId,
+                             p.sourceInfo.id};
+          if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS) {
+            covered_names.emplace_back(src_name.viewGdiDeviceName);
+          }
+          next_paths.push_back(p);
+        }
+        bool added_any = false;
+        for (const auto& p : paths) {
+          if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) || !p.targetInfo.targetAvailable) {
             continue;
           }
-          if (attached_via_ccd || !p.targetInfo.targetAvailable) continue;
           DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
           src_name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
                              sizeof(src_name), p.sourceInfo.adapterId,
                              p.sourceInfo.id};
           if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS ||
-              _wcsicmp(src_name.viewGdiDeviceName, session.name.c_str()) != 0) {
+              !is_desired_source(src_name.viewGdiDeviceName) ||
+              already_covered(src_name.viewGdiDeviceName) ||
+              source_taken(p)) {
             continue;
           }
-          const bool source_busy = std::any_of(
-              paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& o) {
-                return (o.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
-                       o.sourceInfo.id == p.sourceInfo.id &&
-                       o.sourceInfo.adapterId.LowPart == p.sourceInfo.adapterId.LowPart &&
-                       o.sourceInfo.adapterId.HighPart == p.sourceInfo.adapterId.HighPart;
-              });
-          if (source_busy) continue;
           DISPLAYCONFIG_PATH_INFO activate = p;
           activate.flags |= DISPLAYCONFIG_PATH_ACTIVE;
           activate.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
           activate.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
           next_paths.push_back(activate);
-          attached_via_ccd = true;
+          covered_names.emplace_back(src_name.viewGdiDeviceName);
+          added_any = true;
         }
-        if (attached_via_ccd) {
+        if (added_any) {
           SetDisplayConfig(static_cast<UINT32>(next_paths.size()),
                            next_paths.data(),
                            static_cast<UINT32>(modes.size()), modes.data(),
@@ -424,6 +452,13 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
                                SDC_ALLOW_CHANGES);
         }
       }
+    }
+    if (!SessionLayoutReady(desktop, session, refresh)) {
+      // Fallback: ask Windows CCD directly for Extend across all available
+      // physical + virtual targets (restores any physical monitor Windows 11
+      // turned off when the virtual adapter arrived).
+      SetDisplayConfig(0, nullptr, 0, nullptr,
+                       SDC_APPLY | SDC_TOPOLOGY_EXTEND);
     }
   }
   if (!SessionLayoutReady(desktop, session, refresh)) {

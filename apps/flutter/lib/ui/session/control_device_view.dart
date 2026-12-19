@@ -727,6 +727,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         if (!mounted) return;
         if (down) {
           if (!_canFocusViewport || _focusedViewportId == null) return;
+          _resumeSuspendedModifiers();
+          if (alt &&
+              !_remoteKeys.values.any((c) => c == 0xA4 || c == 0xA5 || c == 0x12) &&
+              !_interceptedRemoteKeys.contains(0xA4)) {
+            _interceptedRemoteKeys.add(0xA4);
+            _controller.sendKey(keyCode: 0xA4, isDown: true);
+          }
           _interceptedRemoteKeys.add(vk);
         } else if (!_interceptedRemoteKeys.remove(vk)) {
           // Never forward an up whose down was not forwarded.
@@ -737,6 +744,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           return;
         }
         _controller.sendKey(keyCode: vk, isDown: down);
+        if (!down && !alt && _interceptedRemoteKeys.remove(0xA4)) {
+          _controller.sendKey(keyCode: 0xA4, isDown: false);
+        }
       });
     }
     _setClockRunning(

@@ -14,6 +14,10 @@
 #include "farlink_core.h"
 #include "i444_frame.h"
 #include "platform/video_renderer.h"
+#ifdef _WIN32
+#include <d3d11.h>
+#include <wrl/client.h>
+#endif
 #ifdef __APPLE__
 #include "platform/macos/video_true_color.h"
 #include "platform/macos/video_pixel_format.h"
@@ -140,7 +144,16 @@ class CoreVideoBridge final : public VideoRenderer {
 #endif
       return SubmitResult::dropped;
     }
-    if (!planar && (!frame.owner || !frame.copy_to_nv12)) return SubmitResult::failed;
+#ifdef _WIN32
+    const bool direct_d3d11_bgra =
+        frame.type == MiniRtcNativeVideoFrameD3D11Bgra &&
+        frame.payload.d3d11_bgra.texture != nullptr &&
+        frame.payload.d3d11_bgra.device != nullptr;
+#else
+    constexpr bool direct_d3d11_bgra = false;
+#endif
+    if (!planar && !direct_d3d11_bgra && (!frame.owner || !frame.copy_to_nv12))
+      return SubmitResult::failed;
 
     // Keep device readback and delivery ordered as before. As with the
     // original bridge, the packed/CPU-native and CVPixelBuffer paths do not
@@ -157,17 +170,32 @@ class CoreVideoBridge final : public VideoRenderer {
     }
     if (!writable) writable = std::make_shared<PackedFrame>();
     const size_t pixels = static_cast<size_t>(width) * height;
-    const size_t size = planar ? pixels * 4 : pixels * 3 / 2;
-    writable->bgra = planar;
+    const bool emit_bgra = planar || direct_d3d11_bgra;
+    const size_t size = emit_bgra ? pixels * 4 : pixels * 3 / 2;
+    writable->bgra = emit_bgra;
     writable->pixels.resize(size);
     writable->width = width;
     writable->height = height;
-    // One materialization for both the callback and snapshot. This covers
-    // padded CPU NV12 as well as native GPU readback without lending a decoder
-    // surface beyond its callback or assuming both source planes are packed.
+    // One materialization for both the callback and snapshot. On Windows,
+    // D3D11BgraFrame is already GPU-converted BGRA8: read it back directly as
+    // BGRA instead of doing a redundant CPU BGRA->NV12->RGBA roundtrip!
+    bool readback_ok = false;
     if (planar) {
       ConvertPlanar(frame, writable->pixels.data(), static_cast<size_t>(width) * 4);
-    } else if (frame.copy_to_nv12(frame.owner, writable->pixels.data(), size) != 0) {
+      readback_ok = true;
+    }
+#ifdef _WIN32
+    else if (direct_d3d11_bgra) {
+      readback_ok = ReadbackD3d11Bgra(
+          static_cast<ID3D11Device*>(frame.payload.d3d11_bgra.device),
+          static_cast<ID3D11Texture2D*>(frame.payload.d3d11_bgra.texture),
+          width, height, writable->pixels.data());
+    }
+#endif
+    else {
+      readback_ok = frame.copy_to_nv12(frame.owner, writable->pixels.data(), size) == 0;
+    }
+    if (!readback_ok) {
       std::lock_guard lock(frame_mutex_);
       if (generation_ == generation && !spare_) spare_ = std::move(writable);
       // The dispatcher retries CPU-native materialization only on failed.
@@ -186,8 +214,9 @@ class CoreVideoBridge final : public VideoRenderer {
       if (latest_.use_count() == 1) spare_ = std::move(latest_);
       latest_ = std::move(writable);
     }
+    const Format out_fmt = planar ? planar_format : Format::cpu_nv12;
     if (!Dispatch(remote_id, width, height, published->pixels.data(), size, nullptr,
-                  planar ? planar_format : Format::cpu_nv12, generation))
+                  out_fmt, generation))
       return SubmitResult::dropped;
     timing.MarkSubmitted();
     return SubmitResult::submitted;
@@ -317,6 +346,53 @@ class CoreVideoBridge final : public VideoRenderer {
   }
 #endif
 
+#ifdef _WIN32
+  bool ReadbackD3d11Bgra(ID3D11Device* device, ID3D11Texture2D* texture,
+                         int width, int height, uint8_t* dst) {
+    if (!device || !texture || !dst || width <= 0 || height <= 0) return false;
+    if (d3d11_staging_device_.Get() != device || !d3d11_staging_ ||
+        d3d11_staging_w_ != width || d3d11_staging_h_ != height) {
+      d3d11_staging_.Reset();
+      d3d11_staging_ctx_.Reset();
+      d3d11_staging_device_ = device;
+      device->GetImmediateContext(&d3d11_staging_ctx_);
+      if (!d3d11_staging_ctx_) return false;
+      D3D11_TEXTURE2D_DESC desc{};
+      texture->GetDesc(&desc);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.MiscFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &d3d11_staging_))) {
+        d3d11_staging_device_.Reset();
+        d3d11_staging_ctx_.Reset();
+        return false;
+      }
+      d3d11_staging_w_ = width;
+      d3d11_staging_h_ = height;
+    }
+    d3d11_staging_ctx_->CopyResource(d3d11_staging_.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(d3d11_staging_ctx_->Map(d3d11_staging_.Get(), 0, D3D11_MAP_READ,
+                                       0, &mapped))) {
+      return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    const size_t row_bytes = static_cast<size_t>(width) * 4;
+    if (mapped.RowPitch == row_bytes) {
+      std::memcpy(dst, src, row_bytes * static_cast<size_t>(height));
+    } else {
+      for (int row = 0; row < height; ++row) {
+        std::memcpy(dst + static_cast<size_t>(row) * row_bytes,
+                    src + static_cast<size_t>(row) * mapped.RowPitch,
+                    row_bytes);
+      }
+    }
+    d3d11_staging_ctx_->Unmap(d3d11_staging_.Get(), 0);
+    return true;
+  }
+#endif
+
   // BT.709 in Q14. Load one chroma sample per pixel even for 10-bit I410.
   template <int Bytes, bool Limited>
   static void ConvertPlanarRows(const MiniRtcNativeVideoFrame& frame, uint8_t* dst, size_t pitch) {
@@ -330,22 +406,26 @@ class CoreVideoBridge final : public VideoRenderer {
     const auto code = [](int n) {
       return static_cast<uint8_t>(std::clamp(n >> (14 + shift), 0, 255));
     };
-    for (uint32_t row = 0; row < frame.height; ++row) {
-      const auto* y = p.planes[0] + row * p.strides[0];
-      const auto* u = p.planes[1] + row * p.strides[1];
-      const auto* v = p.planes[2] + row * p.strides[2];
-      auto* out = dst + row * pitch;
-      for (uint32_t x = 0; x < frame.width; ++x, out += 4) {
-        const int luma = (sample(y, x) - (Limited ? 16 << shift : 0)) *
-                         (Limited ? 19077 : 16384) + bias;
-        const int cb = sample(u, x) - (128 << shift);
-        const int cr = sample(v, x) - (128 << shift);
-        out[0] = code(luma + (Limited ? 34610 : 30402) * cb);
-        out[1] = code(luma - (Limited ? 3494 : 3069) * cb - (Limited ? 8731 : 7670) * cr);
-        out[2] = code(luma + (Limited ? 29372 : 25802) * cr);
-        out[3] = 255;
-      }
-    }
+    minirtc::i444_detail::ForRows(
+        static_cast<int>(frame.width), static_cast<int>(frame.height),
+        [&](int row_begin, int row_end) {
+          for (int row = row_begin; row < row_end; ++row) {
+            const auto* y = p.planes[0] + static_cast<size_t>(row) * p.strides[0];
+            const auto* u = p.planes[1] + static_cast<size_t>(row) * p.strides[1];
+            const auto* v = p.planes[2] + static_cast<size_t>(row) * p.strides[2];
+            auto* out = dst + static_cast<size_t>(row) * pitch;
+            for (uint32_t x = 0; x < frame.width; ++x, out += 4) {
+              const int luma = (sample(y, x) - (Limited ? 16 << shift : 0)) *
+                               (Limited ? 19077 : 16384) + bias;
+              const int cb = sample(u, x) - (128 << shift);
+              const int cr = sample(v, x) - (128 << shift);
+              out[0] = code(luma + (Limited ? 34610 : 30402) * cb);
+              out[1] = code(luma - (Limited ? 3494 : 3069) * cb - (Limited ? 8731 : 7670) * cr);
+              out[2] = code(luma + (Limited ? 29372 : 25802) * cr);
+              out[3] = 255;
+            }
+          }
+        });
   }
 
   static void ConvertPlanar(const MiniRtcNativeVideoFrame& frame, uint8_t* dst, size_t pitch) {
@@ -430,6 +510,13 @@ class CoreVideoBridge final : public VideoRenderer {
   std::atomic<uint64_t> sequence_{0};
   bool delivering_ = true;  // Guarded by delivery_mutex_ (shared read, unique write).
   std::atomic<Format> media_output_{Format::unknown};
+#ifdef _WIN32
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d11_staging_device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d11_staging_ctx_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_staging_;
+  int d3d11_staging_w_ = 0;
+  int d3d11_staging_h_ = 0;
+#endif
 #ifdef __APPLE__
   NativeBuffer latest_native_{nullptr, CVPixelBufferRelease};
   MacTrueColorTexture true_color_texture_;

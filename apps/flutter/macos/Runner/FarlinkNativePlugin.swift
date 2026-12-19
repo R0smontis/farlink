@@ -651,6 +651,32 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
   ]
 
+  // Hardware macOS keycode -> Windows VK mapping for Option+<key> chords so
+  // global macOS hotkeys (PixPin Option+A, AltTab Option+Tab, NVIDIA Alt+R,
+  // macOS accent composition) never steal Option chords when controlling a
+  // remote host (07-02).
+  private static let optionChordVkMap: [Int: Int] = [
+    kVK_ANSI_A: 0x41, kVK_ANSI_B: 0x42, kVK_ANSI_C: 0x43, kVK_ANSI_D: 0x44,
+    kVK_ANSI_E: 0x45, kVK_ANSI_F: 0x46, kVK_ANSI_G: 0x47, kVK_ANSI_H: 0x48,
+    kVK_ANSI_I: 0x49, kVK_ANSI_J: 0x4A, kVK_ANSI_K: 0x4B, kVK_ANSI_L: 0x4C,
+    kVK_ANSI_M: 0x4D, kVK_ANSI_N: 0x4E, kVK_ANSI_O: 0x4F, kVK_ANSI_P: 0x50,
+    kVK_ANSI_Q: 0x51, kVK_ANSI_R: 0x52, kVK_ANSI_S: 0x53, kVK_ANSI_T: 0x54,
+    kVK_ANSI_U: 0x55, kVK_ANSI_V: 0x56, kVK_ANSI_W: 0x57, kVK_ANSI_X: 0x58,
+    kVK_ANSI_Y: 0x59, kVK_ANSI_Z: 0x5A,
+    kVK_ANSI_0: 0x30, kVK_ANSI_1: 0x31, kVK_ANSI_2: 0x32, kVK_ANSI_3: 0x33,
+    kVK_ANSI_4: 0x34, kVK_ANSI_5: 0x35, kVK_ANSI_6: 0x36, kVK_ANSI_7: 0x37,
+    kVK_ANSI_8: 0x38, kVK_ANSI_9: 0x39,
+    kVK_Tab: 0x09, kVK_Return: 0x0D, kVK_Space: 0x20, kVK_Escape: 0x1B,
+    kVK_Delete: 0x08, kVK_ForwardDelete: 0x2E,
+    kVK_ANSI_Minus: 0xBD, kVK_ANSI_Equal: 0xBB,
+    kVK_ANSI_LeftBracket: 0xDB, kVK_ANSI_RightBracket: 0xDD,
+    kVK_ANSI_Backslash: 0xDC, kVK_ANSI_Semicolon: 0xBA,
+    kVK_ANSI_Quote: 0xDE, kVK_ANSI_Grave: 0xC0,
+    kVK_ANSI_Comma: 0xBC, kVK_ANSI_Period: 0xBE, kVK_ANSI_Slash: 0xBF,
+    kVK_LeftArrow: 0x25, kVK_UpArrow: 0x26, kVK_RightArrow: 0x27, kVK_DownArrow: 0x28,
+    kVK_Home: 0x24, kVK_End: 0x23, kVK_PageUp: 0x21, kVK_PageDown: 0x22,
+  ]
+
   private func interceptSystemKey(_ type: CGEventType, event: CGEvent) -> Bool {
     guard captureSystemKeys, sessionHasFocus, type == .keyDown || type == .keyUp else {
       return false
@@ -669,10 +695,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     let vk: Int
     if let existing = interceptedKeys[key] {
       vk = existing
-    } else if captureOptionTab, key == kVK_Tab, flags.contains(.maskAlternate) {
-      vk = 0x09
     } else if captureFunctionKeys, let index = Self.functionKeyCodes.firstIndex(of: key) {
       vk = 0x70 + index // VK_F1 ... VK_F20
+    } else if captureOptionTab, flags.contains(.maskAlternate), !flags.contains(.maskControl),
+              let mapped = Self.optionChordVkMap[key] {
+      vk = mapped
     } else {
       return false
     }

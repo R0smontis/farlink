@@ -214,8 +214,19 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
     return;
   try {
+    bool used_saved_password = false;
+    if (password.empty() && !saved_device_id.empty()) {
+      const auto lan_key = Thumbnail::LanRecordId(std::string(saved_device_id));
+      for (const auto& [key, recent] : recent_connections_) {
+        if (key == lan_key && recent.remember_password && !recent.password.empty()) {
+          password = recent.password;
+          used_saved_password = true;
+          break;
+        }
+      }
+    }
     auto props = std::make_shared<RemoteSession>();
-    props->remember_password_ = remember_password;
+    props->remember_password_ = remember_password || used_saved_password;
     props->true_color_444_ = true_color ? *true_color : config_center_->IsVideoTrueColor444();
     if (lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());

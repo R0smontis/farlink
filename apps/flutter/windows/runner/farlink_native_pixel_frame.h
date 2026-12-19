@@ -59,13 +59,7 @@ struct NativePixelFrame {
       pixels_ = std::move(grown);
       capacity_ = bytes;
     }
-    uint8_t* dst = pixels_.get();
-    for (size_t i = 0; i < bytes; i += 4) {
-      dst[i + 0] = src[i + 2];
-      dst[i + 1] = src[i + 1];
-      dst[i + 2] = src[i + 0];
-      dst[i + 3] = 255;
-    }
+    ConvertBgraToRgba(src, w, h, pixels_.get());
     width = w;
     height = h;
     return true;

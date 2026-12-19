@@ -654,8 +654,14 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
   connection.auto_paired = false;
   connection.public_key.clear();
   connection.introduced_by.clear();
-  connection.password = password;
-  connection.remember_password = !connection.password.empty();
+  if (!password.empty()) {
+    connection.password = password;
+    connection.remember_password = true;
+  } else {
+    // Preserve an already-saved password across subsequent metadata/preview
+    // saves (02-04). Explicit removal uses ForgetPassword().
+    connection.remember_password = !connection.password.empty();
+  }
   if (platform != HostPlatform::Unknown) connection.platform = platform;
   if (!wake_mac_address.empty()) {
     const auto wake_mac = lan::ParseMacAddress(wake_mac_address);

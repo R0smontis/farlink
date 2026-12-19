@@ -914,7 +914,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         int selectedDisplay, buttons;
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
-        boolean watchOnly, ready, desiredPrivacy;
+        boolean watchOnly, ready, desiredPrivacy, usedSavedPassword;
         boolean audioEnabled = true;
         boolean shareClipboard = true;
         private final ClipboardManager clipboardManager = context.getSystemService(ClipboardManager.class);
@@ -1175,14 +1175,17 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             event(mapOf("status", "connecting", "qualityPreset", videoSettings.requestedPreset,
                     "targetFps", videoSettings.requestedFps));
             credentials.execute(() -> {
+                final boolean fromStore = password.isEmpty();
                 String resolved;
-                try { resolved = password.isEmpty() ? secrets.get(credentialScope) : password; }
+                try { resolved = fromStore ? secrets.get(credentialScope) : password; }
                 catch (Exception error) {
                     main.post(() -> { if (current()) finish("failed", "credential_store", false); });
                     return;
                 }
+                final boolean savedUsed = fromStore && !resolved.isEmpty();
                 main.post(() -> {
                     if (!current()) return;
+                    usedSavedPassword = savedUsed;
                     password = resolved;
                     try {
                         producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
@@ -1240,8 +1243,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             session.control(2, foreground && audioEnabled ? 1 : 0);
             credentials.execute(() -> {
                 try {
-                    if (remember) { if (!password.isEmpty()) secrets.put(credentialScope, password); }
-                    else secrets.remove(credentialScope);
+                    if (remember) {
+                        if (!password.isEmpty()) secrets.put(credentialScope, password);
+                    } else if (!usedSavedPassword) {
+                        secrets.remove(credentialScope);
+                    }
                 } catch (Exception error) {
                     main.post(() -> { if (current()) finish("failed", "credential_store", false); });
                     return;
@@ -1785,7 +1791,6 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     return;
                 }
                 case "superScreenDisconnect": {
-
                     if (!canInput) { result.success(false); return; }
                     boolean keep = bool(args, "keep");
                     long reqId = ++nextControlRequestId;
@@ -1805,7 +1810,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 case "virtualDisplay": {
                     if (!canInput || !supportsSessionVirtualDisplay) { result.success(false); return; }
                     boolean create = bool(args, "create");
-                    String displayKey = string(args, "displayKey");
+                    String displayKey = string(args, "display_key");
+                    if (displayKey.isEmpty()) displayKey = string(args, "displayKey");
                     if (!create && displayKey.isEmpty() && !ownedVirtualKeys.isEmpty()) {
                         displayKey = ownedVirtualKeys.get(ownedVirtualKeys.size() - 1);
                     }

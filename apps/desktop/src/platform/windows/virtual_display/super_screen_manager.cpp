@@ -570,10 +570,14 @@ void SuperScreenManager::StartEnable(const PendingRequest& request) {
         return SetWorkerResult(kCancelled);
       }
     }
+    // On Windows 11, plugging in MttVDD can immediately switch CCD into
+    // virtual-only mode (turning off the physical monitor before
+    // ConfigureVirtualPrimaryDisplay runs). Do not treat an already-disabled
+    // physical monitor as a provisioning failure since original_topology_ is
+    // already backed up and virtual-only is the target state (05-06).
     if (!ApplyDisplayMode(display_device_, requested_mode_, &applied_mode_, &error) ||
         !ConfigureVirtualPrimaryDisplay(display_device_, applied_mode_, &virtual_topology_, &error) ||
-        !CurrentMode(display_device_, applied_mode_) ||
-        (!reconfigure && !HasActivePhysicalDisplay()))
+        !CurrentMode(display_device_, applied_mode_))
       return SetWorkerResult(error.empty() ? kVirtualFailed : error);
     recovery_record_.driver_id = driver_id_;
     recovery_record_.display_device = Ascii(display_device_);
@@ -873,10 +877,13 @@ void SuperScreenManager::Update(
       phase_ = Phase::switching_virtual_only;
       LaunchWorker([this] {
         std::string error;
-        if (!IsActivePrimaryDisplay(display_device_) || !CurrentMode(display_device_, applied_mode_) ||
-            !ConfigureVirtualOnlyTopology(virtual_topology_, &error) ||
-            !CurrentMode(display_device_, applied_mode_) || HasActivePhysicalDisplay())
-          return SetWorkerResult(error.empty() ? kTopologyFailed : error);
+        if (!IsActivePrimaryDisplay(display_device_) || !CurrentMode(display_device_, applied_mode_))
+          return SetWorkerResult(kTopologyFailed);
+        if (HasActivePhysicalDisplay()) {
+          if (!ConfigureVirtualOnlyTopology(virtual_topology_, &error) ||
+              !CurrentMode(display_device_, applied_mode_) || HasActivePhysicalDisplay())
+            return SetWorkerResult(error.empty() ? kTopologyFailed : error);
+        }
         // At this point capture and CCD both refer to the replacement. The
         // original physical snapshot is unchanged across every reconfiguration.
         if (driver_ == kSudoVda && !recovery_record_.previous_driver_id.empty()) {

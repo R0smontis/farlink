@@ -678,16 +678,21 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (const auto session = FindRemoteSession(remote_id))
       ClearSessionCredentialRejection(*session);
     const char* credential = password.c_str();
+    bool used_saved_password = false;
     if (password.empty()) {
       const auto saved = std::find_if(recent_connections_.begin(), recent_connections_.end(),
           [&](const auto& entry) {
             const auto& recent = entry.second;
             return recent.remote_id == remote_id && recent.lan.device_id.empty() && recent.remember_password;
           });
-      if (saved != recent_connections_.end()) credential = saved->second.password.c_str();
+      if (saved != recent_connections_.end() && !saved->second.password.empty()) {
+        credential = saved->second.password.c_str();
+        used_saved_password = true;
+      }
     }
     if (!*credential && !trusted_devices_) return -1;
-    const int rc = ConnectTo(remote_id, credential, remember_password, true);
+    const int rc = ConnectTo(remote_id, credential,
+                             remember_password || used_saved_password, true);
     if (rc == 0) cloud_watch_requests_[remote_id] = view_only;
     if (auto session = FindRemoteSession(remote_id)) {
       if (!session->closing_) ApplyWatchRequest(*session, view_only);
@@ -2724,8 +2729,14 @@ class FarlinkCoreEngine : public GuiRuntime {
       const auto device_id = ql->value("device_id", std::string{});
       const auto ql_json = ql->value("quick_launch_json", std::string{});
       if (!device_id.empty()) {
-        std::string err;
-        AccountRuntime(*this).UpdateDeviceQuickLaunch(device_id, ql_json, &err);
+        // Dispatch off the Flutter UI thread: AccountRuntime::Perform waits on
+        // account_busy_ and performs a blocking HTTPS PUT (08-03).
+        PushAccountTask(std::async(
+            std::launch::async,
+            [this, device_id, ql_json]() {
+              std::string err;
+              AccountRuntime(*this).UpdateDeviceQuickLaunch(device_id, ql_json, &err);
+            }));
       }
     }
     BumpVersion();
