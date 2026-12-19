@@ -31,6 +31,7 @@ inline std::string VideoSettingsMessage(int quality, int frame_rate, int prefere
   RemoteAction action{};
   action.type = video_settings;
   action.vs = {quality, frame_rate, preference, request_id, false};
+  action.vs.adaptive_resolution = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
   return action.to_json();
 }
 

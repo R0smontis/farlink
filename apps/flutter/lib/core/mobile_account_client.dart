@@ -439,11 +439,6 @@ class MobileAccountClient {
     required String deviceId,
     String? alias,
     String? hostName,
-    String? preferredConnectionMode,
-    String? preferredLanAddress,
-    int? preferredLanPort,
-    int? preferredQualityPreset,
-    int? preferredFps,
     String? quickLaunchJson,
     String trustedPem = '',
     String trustedFingerprint = '',
@@ -452,21 +447,6 @@ class MobileAccountClient {
     if (alias != null) body['alias'] = alias.trim();
     if (hostName != null && !isGenericPlaceholderDeviceName(hostName)) {
       body['host_name'] = hostName.trim();
-    }
-    if (preferredConnectionMode != null) {
-      body['preferred_connection_mode'] = preferredConnectionMode.trim();
-    }
-    if (preferredLanAddress != null) {
-      body['preferred_lan_address'] = preferredLanAddress.trim();
-    }
-    if (preferredLanPort != null) {
-      body['preferred_lan_port'] = preferredLanPort;
-    }
-    if (preferredQualityPreset != null) {
-      body['preferred_quality_preset'] = preferredQualityPreset;
-    }
-    if (preferredFps != null) {
-      body['preferred_fps'] = preferredFps;
     }
     if (quickLaunchJson != null) {
       body['quick_launch_json'] = quickLaunchJson;

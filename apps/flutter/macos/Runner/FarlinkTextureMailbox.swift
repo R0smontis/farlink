@@ -7,6 +7,7 @@ final class FarlinkTextureMailbox<Frame> {
   private let lock = NSLock()
   private var textureID: Int64?
   private var latest: Frame?
+  private var retired: Frame?
   private var wakeQueued = false
 
   var registeredID: Int64? {
@@ -51,13 +52,22 @@ final class FarlinkTextureMailbox<Frame> {
 
   // Called on the platform thread before unregistering. A decode callback
   // already in flight may finish, but it cannot publish into an old texture.
+  // Retains the last frame in `retired` until `releaseRetired()` runs after
+  // the raster thread has finished any in-flight Paint() pass (fixes 12-09).
   func deactivate() -> Int64? {
     lock.lock()
     defer { lock.unlock() }
     let id = textureID
     textureID = nil
+    retired = latest
     latest = nil
     wakeQueued = false
     return id
+  }
+
+  func releaseRetired() {
+    lock.lock()
+    defer { lock.unlock() }
+    retired = nil
   }
 }

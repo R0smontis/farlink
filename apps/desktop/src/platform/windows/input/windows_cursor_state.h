@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "windows_cursor_shape.h"
+#include "../windows_thread_dpi.h"
 
 namespace crossdesk {
 
@@ -52,20 +53,61 @@ class WindowsCursorState {
     state->image_scale = 1.0f;
     state->hidden_reason = CursorHiddenReason::unspecified;
     if (!showing) {
-      // Distinguish real game pointer capture (which confines the cursor via
-      // ClipCursor or locks it inside a window) from web video players that
-      // merely call ShowCursor(FALSE) while idle without confining it.
+      // Distinguish real foreground game pointer capture from:
+      //  1) Web/desktop video players that hide the cursor without confining it
+      //     (must evaluate GetClipCursor vs SM_CXVIRTUALSCREEN under Per-Monitor
+      //     DPI awareness so 150%/200% 4K scaling never falsely marks unconfined
+      //     desktops as clipped!), and
+      //  2) Background game windows underneath a normal foreground window that
+      //     call SetCursor(NULL) on hover WM_SETCURSOR before the user clicks
+      //     into the game window (06-04).
       bool confined = false;
+      ScopedWindowsPhysicalCoordinates physical_coords;
+      const HWND fg = GetForegroundWindow();
+      const HWND fg_root = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+      const HWND hit = WindowFromPoint(info.ptScreenPos);
+      const HWND hit_root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+      const bool cursor_over_foreground =
+          fg_root != nullptr && hit_root == fg_root;
       RECT clip{};
-      if (GetClipCursor(&clip)) {
+      if (cursor_over_foreground && GetClipCursor(&clip)) {
         const int v_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         const int v_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         const int c_w = clip.right - clip.left;
         const int c_h = clip.bottom - clip.top;
         if (v_w > 0 && v_h > 0 && c_w > 0 && c_h > 0 &&
-            (c_w < v_w - 4 || c_h < v_h - 4)) {
+            (c_w < v_w - 4 || c_h < v_h - 4) &&
+            PtInRect(&clip, info.ptScreenPos)) {
           confined = true;
         }
+      }
+      if (!confined && cursor_over_foreground) {
+        RECT fg_rect{};
+        if (GetWindowRect(fg_root, &fg_rect)) {
+          const int cx = (fg_rect.left + fg_rect.right) / 2;
+          const int cy = (fg_rect.top + fg_rect.bottom) / 2;
+          const bool near_center =
+              std::abs(info.ptScreenPos.x - cx) <= 20 &&
+              std::abs(info.ptScreenPos.y - cy) <= 20;
+          if (fg_root != center_watch_hwnd_) {
+            center_watch_hwnd_ = fg_root;
+            center_snap_hits_ = 0;
+            saw_away_from_center_ = false;
+          }
+          if (!near_center) {
+            saw_away_from_center_ = true;
+          } else if (saw_away_from_center_) {
+            saw_away_from_center_ = false;
+            if (center_snap_hits_ < 4) ++center_snap_hits_;
+          }
+          if (center_snap_hits_ >= 2 && near_center) {
+            confined = true;
+          }
+        }
+      } else if (!cursor_over_foreground) {
+        center_watch_hwnd_ = nullptr;
+        center_snap_hits_ = 0;
+        saw_away_from_center_ = false;
       }
       state->hidden_reason = (info.flags & CURSOR_SUPPRESSED)
                                  ? CursorHiddenReason::system_suppressed
@@ -74,6 +116,10 @@ class WindowsCursorState {
                              : confined
                                  ? CursorHiddenReason::system_hidden
                                  : CursorHiddenReason::unspecified;
+    } else {
+      center_watch_hwnd_ = nullptr;
+      center_snap_hits_ = 0;
+      saw_away_from_center_ = false;
     }
     // Keep the semantic fallback even when sending the host's system artwork.
     // In custom-only mode, distinguish IDC_ARROW from unmapped application art.
@@ -125,6 +171,9 @@ class WindowsCursorState {
   bool absent_before_ = false;
   bool absence_confirmed_ = false;
   std::chrono::steady_clock::time_point next_device_check_{};
+  HWND center_watch_hwnd_ = nullptr;
+  int center_snap_hits_ = 0;
+  bool saw_away_from_center_ = false;
   struct CachedCursorBitmap {
     uint64_t hash = 0;
     uint16_t width = 0;

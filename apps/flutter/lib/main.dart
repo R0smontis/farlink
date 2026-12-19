@@ -189,7 +189,7 @@ void _scheduleToastDisplay(BuildContext context, ToastMessage toast) {
     final horizontalOffset = isMobile ? 14.0 : 0.0;
     final duration = toast.isError
         ? const Duration(seconds: 5)
-        : const Duration(milliseconds: 900);
+        : const Duration(seconds: 2);
     toaster.show(
       toast.isError
           ? ShadToast.destructive(
@@ -410,7 +410,7 @@ class _FarlinkRootHostState extends ConsumerState<_FarlinkRootHost> {
     setState(() => _mobileActiveToast = toast);
     final duration = toast.isError
         ? const Duration(seconds: 5)
-        : const Duration(milliseconds: 1000);
+        : const Duration(seconds: 2);
     _mobileToastTimer = Timer(duration, () {
       if (mounted && _mobileActiveToast?.id == toast.id) {
         setState(() => _mobileActiveToast = null);

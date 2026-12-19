@@ -376,10 +376,9 @@ struct RemoteSession {
   std::atomic<int> video_bitrate_cap_bps_{0};
   std::atomic<bool> custom_bitrate_enabled_{false};
   std::atomic<int> custom_bitrate_mbps_{50};
-  // Anchored quality preset (VideoQualityPreset: 0=Original..4=480p) and
-  // explicit adaptive-resolution toggle (default false = locked resolution).
   std::atomic<int> video_quality_preset_{0};
-  std::atomic<bool> adaptive_resolution_{false};
+  // Until the controller loads the relay profile, use the economical default.
+  std::atomic<bool> relay_profile_applied_{false};
   std::mutex privacy_status_mutex_;
   PrivacyStatus privacy_status_{};
   bool privacy_status_received_ = false;

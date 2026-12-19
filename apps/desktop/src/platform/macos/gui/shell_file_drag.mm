@@ -186,27 +186,57 @@ bool FinderAutomationAllowed(bool allow_prompt) {
   return permission == noErr;
 }
 
-std::string FinderWindowDirectory(CGWindowID window_id, bool allow_prompt) {
-  if (window_id == kCGNullWindowID || !FinderAutomationAllowed(allow_prompt)) return {};
+std::string FinderWindowDirectory(CGWindowID window_id, CGRect window_bounds, bool allow_prompt) {
+  if ((window_id == kCGNullWindowID && CGRectIsEmpty(window_bounds)) ||
+      !FinderAutomationAllowed(allow_prompt)) {
+    return {};
+  }
   if (!NSThread.isMainThread) {
     auto result = std::make_shared<std::string>();
     dispatch_semaphore_t completed = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
-      *result = FinderWindowDirectory(window_id, false);
+      *result = FinderWindowDirectory(window_id, window_bounds, allow_prompt);
       dispatch_semaphore_signal(completed);
     });
     if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return {};
     return *result;
   }
-  // Finder's scripting window ID is the WindowServer ID. Its URL is UTF-8
-  // percent-encoded even on systems where coercing an alias to text loses Unicode.
+  // Match by WindowServer ID first; if macOS Finder's scripting window ID
+  // diverges (e.g. tabbed Finder windows on macOS 15/26), fall back to matching
+  // window bounds {left, top, right, bottom}.
+  const int bx1 = static_cast<int>(std::lround(CGRectGetMinX(window_bounds)));
+  const int by1 = static_cast<int>(std::lround(CGRectGetMinY(window_bounds)));
+  const int bx2 = static_cast<int>(std::lround(CGRectGetMaxX(window_bounds)));
+  const int by2 = static_cast<int>(std::lround(CGRectGetMaxY(window_bounds)));
   NSString* source = [NSString stringWithFormat:
-      @"tell application id \"com.apple.finder\" to get URL of target of Finder window id %u", window_id];
+      @"tell application id \"com.apple.finder\"\n"
+       "  try\n"
+       "    return URL of target of Finder window id %u\n"
+       "  end try\n"
+       "  repeat with w in Finder windows\n"
+       "    try\n"
+       "      set b to bounds of w\n"
+       "      set dx1 to (item 1 of b) - %d\n"
+       "      if dx1 < 0 then set dx1 to -dx1\n"
+       "      set dy1 to (item 2 of b) - %d\n"
+       "      if dy1 < 0 then set dy1 to -dy1\n"
+       "      set dx2 to (item 3 of b) - %d\n"
+       "      if dx2 < 0 then set dx2 to -dx2\n"
+       "      set dy2 to (item 4 of b) - %d\n"
+       "      if dy2 < 0 then set dy2 to -dy2\n"
+       "      if dx1 <= 24 and dy1 <= 48 and dx2 <= 24 and dy2 <= 48 then\n"
+       "        return URL of target of w\n"
+       "      end if\n"
+       "    end try\n"
+       "  end repeat\n"
+       "  return \"\"\n"
+       "end tell",
+      window_id, bx1, by1, bx2, by2];
   NSAppleScript* script = [[NSAppleScript alloc] initWithSource:source];
   NSDictionary* error = nil;
   NSString* url = [script executeAndReturnError:&error].stringValue;
   std::string path;
-  if (!error && url) CFValueToFilePath((__bridge CFStringRef)url, &path);
+  if (!error && url.length > 0) CFValueToFilePath((__bridge CFStringRef)url, &path);
   return path;
 }
 
@@ -309,7 +339,29 @@ struct TopWindow {
   // other system surfaces. The list is ordered front to back.
   NSInteger layer = 0;
   CGWindowID id = kCGNullWindowID;
+  CGRect bounds = CGRectZero;
 };
+
+bool IsNonOccludingSystemOverlay(pid_t pid, NSInteger layer, CGRect rect, NSString* owner_name) {
+  // Tiny 1x1-4x4 helper/hot-corner windows (e.g. screenshot tools) never occlude Finder.
+  if (rect.size.width <= 4.0 || rect.size.height <= 4.0) return true;
+  if (layer <= 0) return false;
+  // Ignore our own floating click-through overlays (e.g. HostAnnotationOverlay).
+  if (pid == getpid()) return true;
+  if ([owner_name isEqualToString:@"Window Server"]) return true;
+  NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  NSString* bundle = app.bundleIdentifier ?: @"";
+  if ([bundle isEqualToString:@"com.apple.dock"] ||
+      [bundle isEqualToString:@"com.apple.notificationcenterui"] ||
+      [bundle isEqualToString:@"com.apple.controlcenter"] ||
+      [bundle isEqualToString:@"com.apple.WindowManager"] ||
+      [bundle isEqualToString:@"com.apple.universalcontrol"] ||
+      [bundle isEqualToString:@"com.apple.CursorUIViewService"] ||
+      [bundle isEqualToString:@"com.apple.ScreenCaptureUI"]) {
+    return true;
+  }
+  return false;
+}
 
 TopWindow TopmostWindowAt(ShellPoint point) {
   if (!std::isfinite(point.x) || !std::isfinite(point.y)) return {};
@@ -328,13 +380,19 @@ TopWindow TopmostWindowAt(ShellPoint point) {
     }
     NSNumber* owner = window[(__bridge NSString*)kCGWindowOwnerPID];
     NSNumber* layer = window[(__bridge NSString*)kCGWindowLayer];
+    NSString* owner_name = window[(__bridge NSString*)kCGWindowOwnerName] ?: @"";
     // The hardware cursor and the drag image are windows at the release point.
     // Neither is hit-testable. Menus and normal application windows still occlude Finder.
     if (layer.integerValue == CGWindowLevelForKey(kCGCursorWindowLevelKey) ||
         layer.integerValue == CGWindowLevelForKey(kCGDraggingWindowLevelKey)) continue;
     if (!owner) continue;
+    if (IsNonOccludingSystemOverlay(static_cast<pid_t>(owner.intValue), layer.integerValue,
+                                    rect, owner_name)) {
+      continue;
+    }
     return {true, static_cast<pid_t>(owner.intValue),
-            layer.integerValue, [window[(__bridge NSString*)kCGWindowNumber] unsignedIntValue]};
+            layer.integerValue, [window[(__bridge NSString*)kCGWindowNumber] unsignedIntValue],
+            rect};
   }
   return {};
 }
@@ -383,6 +441,117 @@ PathInfo InspectPath(const std::string& path) {
 }
 
 bool IsDirectory(const PathInfo& info) { return info.exists && info.directory && !info.package; }
+
+std::string ParentDirectoryPath(const std::string& path) {
+  if (path.empty() || path == "/") return {};
+  @autoreleasepool {
+    NSString* ns = [NSString stringWithUTF8String:path.c_str()];
+    if (!ns.length) return {};
+    NSString* parent = [ns stringByDeletingLastPathComponent];
+    if (!parent.length) return {};
+    const char* utf8 = parent.UTF8String;
+    return utf8 ? std::string(utf8) : std::string{};
+  }
+}
+
+// Searches up to 3 levels inside a hit AXRow / AXCell / AXGroup for a child
+// (such as ListView's Name-column AXTextField or IconView's AXImage) carrying AXURL.
+bool FindDescendantURLPath(AXUIElementRef element, int depth, std::string* out_path) {
+  if (!element || !out_path || depth > 3) return false;
+  if (depth > 0 && AccessibilityURLPath(element, kAXURLAttribute, out_path)) {
+    return true;
+  }
+  CFAuto children(CopyAccessibilityAttribute(element, kAXChildrenAttribute));
+  if (!children || CFGetTypeID(children.get()) != CFArrayGetTypeID()) return false;
+  CFArrayRef arr = static_cast<CFArrayRef>(children.get());
+  const CFIndex count = std::min<CFIndex>(CFArrayGetCount(arr), 16);
+  for (CFIndex i = 0; i < count; ++i) {
+    CFTypeRef raw = CFArrayGetValueAtIndex(arr, i);
+    if (!raw || CFGetTypeID(raw) != AXUIElementGetTypeID()) continue;
+    AXUIElementRef child = static_cast<AXUIElementRef>(const_cast<void*>(raw));
+    AXUIElementSetMessagingTimeout(child, kAccessibilityTimeout);
+    if (FindDescendantURLPath(child, depth + 1, out_path)) return true;
+  }
+  return false;
+}
+
+// Resolves a macOS 15/26 Finder AXWindow's active folder directly from AX when
+// AXDocument/AXURL/AXProxy are nil on the window itself:
+//  1) Path bar (`AXList` whose last child carries the current directory's `AXURL`),
+//  2) Main content view (`ListView` / `IconView` / `AXBrowser` after `AXSplitter`)
+//     by taking the parent directory of the first visible item's `AXURL`.
+std::string ResolveFinderWindowDirectoryFromAX(AXUIElementRef window_el, int depth = 0,
+                                               bool in_content_pane = false) {
+  if (!window_el || depth > 8) return {};
+  const std::string role = AccessibilityString(window_el, kAXRoleAttribute);
+  const std::string ident = AccessibilityString(window_el, kAXIdentifierAttribute);
+  const std::string desc = AccessibilityString(window_el, kAXDescriptionAttribute);
+  // Never inspect Finder's left Favorites/Sidebar outline (`_NS:8` / `边栏` / `Sidebar`).
+  if (ident == "_NS:8" || ident.find("Sidebar") != std::string::npos ||
+      desc == "边栏" || desc == "Sidebar") {
+    return {};
+  }
+  if (role == "AXList" && (desc == "路径" || desc == "Path" || ident.find("Path") != std::string::npos)) {
+    CFAuto children(CopyAccessibilityAttribute(window_el, kAXChildrenAttribute));
+    if (children && CFGetTypeID(children.get()) == CFArrayGetTypeID()) {
+      CFArrayRef arr = static_cast<CFArrayRef>(children.get());
+      for (CFIndex i = CFArrayGetCount(arr) - 1; i >= 0; --i) {
+        CFTypeRef raw = CFArrayGetValueAtIndex(arr, i);
+        if (!raw || CFGetTypeID(raw) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef child = static_cast<AXUIElementRef>(const_cast<void*>(raw));
+        std::string p;
+        if (AccessibilityURLPath(child, kAXURLAttribute, &p) && IsDirectory(InspectPath(p))) {
+          return p;
+        }
+      }
+    }
+  }
+  if (in_content_pane && role != "AXWindow") {
+    std::string item_url;
+    if (AccessibilityURLPath(window_el, kAXURLAttribute, &item_url)) {
+      const std::string parent = ParentDirectoryPath(item_url);
+      if (!parent.empty() && IsDirectory(InspectPath(parent))) return parent;
+    }
+  }
+  const bool next_in_content =
+      in_content_pane || ident == "ListView" || ident == "IconView" ||
+      role == "AXBrowser" || desc == "列表视图" || desc == "图标视图";
+
+  for (CFStringRef attr : {kAXChildrenAttribute, kAXVisibleChildrenAttribute, kAXRowsAttribute}) {
+    CFAuto children(CopyAccessibilityAttribute(window_el, attr));
+    if (!children || CFGetTypeID(children.get()) != CFArrayGetTypeID()) continue;
+    CFArrayRef arr = static_cast<CFArrayRef>(children.get());
+    const CFIndex count = std::min<CFIndex>(CFArrayGetCount(arr), 16);
+    bool passed_splitter = false;
+    // In a two-pane AXSplitGroup (Sidebar | Splitter | Content), prefer children
+    // after AXSplitter first so Path Bar & Content win immediately.
+    if (role == "AXSplitGroup") {
+      for (CFIndex i = 0; i < count; ++i) {
+        CFTypeRef raw = CFArrayGetValueAtIndex(arr, i);
+        if (!raw || CFGetTypeID(raw) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef child = static_cast<AXUIElementRef>(const_cast<void*>(raw));
+        if (AccessibilityString(child, kAXRoleAttribute) == "AXSplitter") {
+          passed_splitter = true;
+          continue;
+        }
+        if (!passed_splitter) continue;
+        AXUIElementSetMessagingTimeout(child, kAccessibilityTimeout);
+        std::string found = ResolveFinderWindowDirectoryFromAX(child, depth + 1, true);
+        if (!found.empty()) return found;
+      }
+    }
+    for (CFIndex i = 0; i < count; ++i) {
+      CFTypeRef raw = CFArrayGetValueAtIndex(arr, i);
+      if (!raw || CFGetTypeID(raw) != AXUIElementGetTypeID()) continue;
+      AXUIElementRef child = static_cast<AXUIElementRef>(const_cast<void*>(raw));
+      if (AccessibilityString(child, kAXRoleAttribute) == "AXSplitter") continue;
+      AXUIElementSetMessagingTimeout(child, kAccessibilityTimeout);
+      std::string found = ResolveFinderWindowDirectoryFromAX(child, depth + 1, next_in_content);
+      if (!found.empty()) return found;
+    }
+  }
+  return {};
+}
 
 bool IsContentAccessibilityRole(const std::string& role) {
   return role == "AXScrollArea" || role == "AXOutline" || role == "AXList" ||
@@ -474,12 +643,21 @@ ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_pr
         if (hit.window_document.empty()) {
           AccessibilityProxyPath(current, &hit.window_document);
         }
+        if (hit.window_document.empty()) {
+          hit.window_document = ResolveFinderWindowDirectoryFromAX(current);
+        }
       }
     }
 
     if (!hit.item_path_present && role != "AXWindow" && role != "AXApplication") {
       std::string item;
       if (AccessibilityURLPath(current, kAXURLAttribute, &item)) {
+        hit.item_path = item;
+        hit.item_path_present = true;
+        hit.item = InspectPath(item);
+      } else if ((role == "AXRow" || role == "AXCell" || role == "AXGroup") &&
+                 AccessibilityString(current, kAXDescriptionAttribute) != "边栏" &&
+                 FindDescendantURLPath(current, 0, &item)) {
         hit.item_path = item;
         hit.item_path_present = true;
         hit.item = InspectPath(item);
@@ -507,8 +685,14 @@ ShellHit ResolveShellHit(ShellPoint point, bool resolve_directory, bool allow_pr
     hit.window_document = crossdesk::shell_drag::UserFolderPath(
         crossdesk::shell_drag::UserFolder::Desktop);
   }
+  if (hit.window_document.empty() && hit.item_path_present && !hit.desktop) {
+    const std::string parent_dir = ParentDirectoryPath(hit.item_path);
+    if (!parent_dir.empty() && IsDirectory(InspectPath(parent_dir))) {
+      hit.window_document = parent_dir;
+    }
+  }
   if (resolve_directory && hit.window_document.empty() && !hit.blocked && !hit.desktop) {
-    hit.window_document = FinderWindowDirectory(top.id, allow_prompt);
+    hit.window_document = FinderWindowDirectory(top.id, top.bounds, allow_prompt);
   }
   if (!hit.window_document.empty()) {
     hit.window_document_info = InspectPath(hit.window_document);

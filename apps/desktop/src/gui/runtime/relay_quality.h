@@ -8,17 +8,14 @@
 
 namespace crossdesk {
 
-// Smart mode uses the metered relay only when no direct path exists. The
-// controller then demands an economical stream from the host. The saved
-// preset, frame rate and bitrate cap are never rewritten, so the next
-// subscription on a direct path requests them again.
+// Bootstrap a metered relay while its per-device profile is loading.
 struct RelayQuality {
   static constexpr VideoQualityPreset kPreset = VideoQualityPreset::kSmooth;
   static constexpr int kFrameRate = 30;
   static constexpr int kBitrateCapBps = 3'000'000;
 
   static bool Throttled(const gui_detail::RemoteSession& session) {
-    return session.requested_connection_mode_ == "auto" &&
+    return !session.relay_profile_applied_.load() &&
            session.traversal_mode_.load() == MiniRtcTraversalMode::MiniRtcTraversalRelay;
   }
 

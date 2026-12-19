@@ -490,10 +490,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
                        bound_peer, wire_id.data(), wire_id.size(),
                        static_cast<MiniRtcVideoQuality>(subscription->quality),
                        subscription->frame_rate,
-                       static_cast<MiniRtcVideoDegradationPreference>(
-                           crossdesk::EffectiveDegradationPreference(
-                               subscription->frame_rate,
-                               subscription->adaptive_resolution))) == 0;
+                       MiniRtcVideoDegradationPreference::MaintainResolution) == 0;
       if (accepted && (!previous || previous->max_bitrate_bps.value_or(0) !=
                                        subscription->max_bitrate_bps.value_or(0)))
         accepted = MiniRtcUpdateVideoBitrateLimit(
@@ -628,7 +625,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // Host-side only: an authorized controller may draw over the host's
       // own desktop, never the other way around.
       if (!viewer && source_id == runtime->control_data_label_ &&
+#ifdef _WIN32
+          (!runtime->unattended_host_ || IsCurrentSessionUserDesktopActive()) &&
+#else
           !runtime->unattended_host_ &&
+#endif
           runtime->IsAuthorizedController(remote_id)) {
         const auto action_it = annotation.find("action");
         if (action_it != annotation.end() && action_it->is_string()) {
@@ -733,8 +734,14 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   }
   if (remote_action.type == ControlType::session_virtual_display) {
+    const bool host_ready =
+#ifdef _WIN32
+        !runtime->unattended_host_ || IsCurrentSessionUserDesktopActive();
+#else
+        !runtime->unattended_host_;
+#endif
     if (!viewer && source_id == runtime->control_data_label_ &&
-        (!runtime->managed_host_frontend_ || handler->IsDirect()) && !runtime->unattended_host_)
+        (!runtime->managed_host_frontend_ || handler->IsDirect()) && host_ready)
       runtime->QueueSessionVirtualDisplay(remote_id, handler, remote_action.virtual_display);
     return;
   }
@@ -754,7 +761,13 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (remote_action.type == ControlType::super_screen_disconnect) {
 #if defined(_WIN32) || defined(__APPLE__)
-    if (viewer || source_id != runtime->control_data_label_ || runtime->unattended_host_ ||
+    const bool host_ready =
+#ifdef _WIN32
+        !runtime->unattended_host_ || IsCurrentSessionUserDesktopActive();
+#else
+        !runtime->unattended_host_;
+#endif
+    if (viewer || source_id != runtime->control_data_label_ || !host_ready ||
         (runtime->managed_host_frontend_ && !handler->IsDirect()) ||
         runtime->ControllerEvents(remote_id).get() != handler ||
         !runtime->IsAuthorizedController(remote_id)) return;
@@ -807,9 +820,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (remote_action.type == ControlType::display_resolution ||
       remote_action.type == ControlType::display_scale ||
       remote_action.type == ControlType::restore_display_resolution) {
+    const bool host_ready =
+#ifdef _WIN32
+        !runtime->unattended_host_ || IsCurrentSessionUserDesktopActive();
+#else
+        !runtime->unattended_host_;
+#endif
     if (!viewer && (source_id == runtime->control_data_label_ ||
         (remote_action.type == ControlType::display_resolution && source_id == kWebControlStream)) &&
-        (remote_action.type == ControlType::display_resolution || (!runtime->unattended_host_ &&
+        (remote_action.type == ControlType::display_resolution || (host_ready &&
          (!runtime->managed_host_frontend_ || handler->IsDirect()))))
       runtime->QueueDisplayResolutionChange(remote_id, handler, remote_action.resolution_change);
     return;
@@ -858,12 +877,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
     }
     if (sync_local_peer && target_peer != nullptr) {
-      const int effective_preference = crossdesk::EffectiveDegradationPreference(
-          applied.frame_rate, applied.adaptive_resolution);
       MiniRtcUpdateVideoSettings(
           target_peer, wire_id.data(), wire_id.size(),
           static_cast<MiniRtcVideoQuality>(applied.quality), applied.frame_rate,
-          static_cast<MiniRtcVideoDegradationPreference>(effective_preference));
+          MiniRtcVideoDegradationPreference::MaintainResolution);
     }
     return;
   }
@@ -874,9 +891,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
          source_id != kWebControlStream) ||
         !runtime->IsAuthorizedController(remote_id))
       return;
-    const auto& settings = remote_action.vs;
-    const int effective_preference = crossdesk::EffectiveDegradationPreference(
-        settings.frame_rate, settings.adaptive_resolution);
+    auto& settings = remote_action.vs;
+    settings.adaptive_resolution = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
+    const int effective_preference = settings.preference =
+        static_cast<int>(MiniRtcVideoDegradationPreference::MaintainResolution);
     remote_action.vs.accepted =
         MiniRtcUpdateVideoSettings(
             bound_peer, wire_id.data(), wire_id.size(),
@@ -1210,10 +1228,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
                   : NegotiatedVideoFrameRate(
                         props->requested_video_frame_rate_,
                         remote_action.i.supports_high_fps);
-          const uint8_t adaptive_wire = static_cast<uint8_t>(
-              props->adaptive_resolution_.load()
-                  ? VideoAdaptiveResolutionMode::kEnabled
-                  : VideoAdaptiveResolutionMode::kDisabled);
+          constexpr auto adaptive_wire = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
           props->video_settings_.adaptive_resolution = adaptive_wire;
           props->video_settings_.preference = EffectiveDegradationPreference(
               props->video_settings_.frame_rate, adaptive_wire);

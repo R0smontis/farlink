@@ -80,6 +80,25 @@ int main() {
   mac.Observe(Sample(Mode::hidden, Shape::none, CursorHiddenReason::system_hidden), 200);
   ok &= Expect(mac.Resolve(2000, HostPlatform::MacOS), Shape::text,
                "The existing Mac locator survives system-hidden samples");
+
+  // 06-04 regression: unconfined hidden cursors (web/desktop video players and
+  // background game windows hovering under another foreground window) report
+  // CursorHiddenReason::unspecified and must NEVER trigger pointer lock.
+  if (crossdesk::CursorHiddenByHost(
+          Sample(Mode::hidden, Shape::none, CursorHiddenReason::unspecified))) {
+    std::cerr << "Unconfined hidden cursor must not trigger pointer lock\n";
+    ok = false;
+  }
+  if (crossdesk::CursorHiddenByHost(
+          Sample(Mode::hidden, Shape::none, CursorHiddenReason::system_suppressed))) {
+    std::cerr << "Touch-suppressed cursor must not trigger pointer lock\n";
+    ok = false;
+  }
+  if (!crossdesk::CursorHiddenByHost(
+          Sample(Mode::hidden, Shape::none, CursorHiddenReason::system_hidden))) {
+    std::cerr << "Confined foreground game cursor must trigger pointer lock\n";
+    ok = false;
+  }
   if (!ok) return 1;
   std::cout << "Cursor presentation handoff and expiry passed.\n";
 }

@@ -10,6 +10,23 @@ class _AnnotationStroke {
   Path? cachedPath;
 }
 
+List<Offset> _decimateNormalizedStroke(List<Offset> points, {int maxPoints = 360}) {
+  if (points.length <= maxPoints) return points;
+  final out = <Offset>[points.first];
+  final inner = points.length - 2;
+  final budget = maxPoints - 2;
+  for (var i = 1; i <= budget; i++) {
+    final idx = 1 + ((i * inner) ~/ (budget + 1));
+    final candidate = points[idx];
+    if ((candidate - out.last).distanceSquared >= 1e-8) {
+      out.add(candidate);
+    }
+  }
+  if ((points.last - out.last).distanceSquared >= 1e-8 || out.length == 1) {
+    out.add(points.last);
+  }
+  return List<Offset>.unmodifiable(out);
+}
 /// Completed strokes belong to the viewed frame, not the remote input stream.
 class ViewAnnotations extends ChangeNotifier {
   final List<_AnnotationStroke> _strokes = [];
@@ -138,7 +155,7 @@ class _ViewAnnotationSurfaceState extends State<ViewAnnotationSurface> {
     _pointer = null;
     final strokes = widget.model._strokes;
     if (strokes.isNotEmpty && widget.onStrokeCompleted != null) {
-      final pts = List<Offset>.unmodifiable(strokes.last.points);
+      final pts = _decimateNormalizedStroke(strokes.last.points);
       if (pts.isNotEmpty) {
         final color = FarlinkTokens.of(context).brandBlue;
         widget.onStrokeCompleted!(pts, color, 3.5);

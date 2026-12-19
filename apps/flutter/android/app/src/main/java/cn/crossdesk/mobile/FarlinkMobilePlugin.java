@@ -56,6 +56,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private SecretStore secrets;
     private NativeSession signaling;
     private Viewer viewer;
+    private Probe probe;
+    private long lastProbeAttempt;
     private String host = "", deviceId = "", signalStatus = "closed", caCertPath = "", trustedCertFingerprint = "";
     private int port = DEFAULT_SIGNAL_PORT;
     private long signalGeneration, lastAttempt;
@@ -326,6 +328,24 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     result.success(null);
                     break;
                 }
+                case "mobileProbeConnect":
+                    requireStarted();
+                    probeConnect(arguments(call), result);
+                    break;
+                case "mobileProbeDisconnect": {
+                    long attempt = whole(arguments(call), "attempt", 1, Long.MAX_VALUE);
+                    if (probe != null && probe.attempt == attempt) probe.close();
+                    lastProbeAttempt = Math.max(lastProbeAttempt, attempt);
+                    result.success(null);
+                    break;
+                }
+                case "mobileProbeCommand": {
+                    Map<?, ?> args = arguments(call);
+                    long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
+                    if (probe == null || probe.attempt != attempt) result.success(false);
+                    else probe.command(string(args, "action"), args, result);
+                    break;
+                }
                 case "mobileStop":
                     stop();
                     result.success(null);
@@ -429,6 +449,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         Map<String, Object> state = previewState(settings);
         state.put("qualityPreset", settings.get("qualityPreset"));
         state.put("targetFps", settings.get("targetFps"));
+        state.put("uiPreferencesDirectory", context.getNoBackupFilesDir().getAbsolutePath());
         state.put("host", host);
         state.put("port", port);
         state.put("trustedCertFingerprint", trustedCertFingerprint);
@@ -517,9 +538,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
     public void stop() {
         if (viewer != null) viewer.finish("closed", "cancelled", false);
+        if (probe != null) probe.close();
         stopSignaling();
         started = false;
         lastAttempt = 0;
+        lastProbeAttempt = 0;
     }
 
     private void emit(String method, Map<String, Object> args) {
@@ -564,6 +587,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 publishSignal(status, id);
                 if (state == 1 && viewer != null && !viewer.direct && viewer.session != null)
                     viewer.join();
+                if (state == 1 && probe != null && !probe.direct && probe.session != null)
+                    probe.join();
             }
             @Override public void signalingEnded(String reason) {
                 if (generation != signalGeneration || !started) return;
@@ -571,6 +596,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 publishSignal(tlsError ? "tls_cert_error" : "failed", deviceId);
                 if (viewer != null && !viewer.direct && !viewer.ready)
                     viewer.finish("failed", tlsError ? "tls_cert_error" : "signaling_failed", false, reason);
+                if (probe != null && !probe.direct && !probe.ready)
+                    probe.fail(reason);
             }
         });
         signaling.start();
@@ -606,10 +633,254 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         boolean viewOnly = bool(args, "viewOnly");
         boolean remember = bool(args, "rememberPassword");
         if (viewer != null) viewer.finish("closed", "superseded", false);
+        if (probe != null && probe.remote.equals(remote)) probe.close();
         lastAttempt = attempt;
         String savedDeviceId = direct && args.get("savedDeviceId") instanceof String id ? id.trim() : "";
         viewer = new Viewer(attempt, direct, remote, savedDeviceId, password, viewOnly, remember, result);
+        viewer.connectionMode = direct ? "direct" : string(args, "connectionMode");
+        viewer.videoSettings.requestedPreset = integer(args, "preset", 0, 4);
+        viewer.videoSettings.requestedFps = integer(args, "fps", 30, 144);
         viewer.begin();
+    }
+
+    private void probeConnect(Map<?, ?> args, MethodChannel.Result result) {
+        long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
+        if (attempt <= lastProbeAttempt) {
+            result.success(false);
+            return;
+        }
+        String address = string(args, "host").trim();
+        String remote = string(args, "remoteId").replace(" ", "");
+        boolean direct = !address.isEmpty();
+        if (direct == !remote.isEmpty()) throw new IllegalArgumentException("Supply either a LAN address or a device ID");
+        if (direct) {
+            int directPort = integer(args, "port", 1, 65535);
+            if (address.startsWith("[") && address.endsWith("]")) address = address.substring(1, address.length() - 1);
+            remote = NativeSession.directEndpoint((address.contains(":") ? "[" + address + "]" : address) + ":" + directPort);
+            if (remote.isEmpty()) throw new IllegalArgumentException("Invalid LAN endpoint");
+        } else {
+            if (host.isEmpty() || remote.length() > 128 || remote.contains(":") || remote.contains("@") ||
+                    remote.chars().anyMatch(ch -> ch <= 32 || ch == 127)) {
+                result.success(false);
+                return;
+            }
+        }
+        String password = string(args, "password");
+        boolean remember = bool(args, "rememberPassword");
+        if (probe != null) probe.close();
+        lastProbeAttempt = attempt;
+        probe = new Probe(attempt, direct, remote, password, remember, result);
+        probe.connectionMode = direct ? "direct" : string(args, "connectionMode");
+        probe.begin();
+    }
+
+    private final class Probe extends Listener {
+        final long attempt;
+        final boolean direct, remember;
+        final String remote, credentialScope;
+        String password;
+        NativeSession session;
+        MethodChannel.Result connectResult;
+        boolean joining, ready, hostInfoReceived;
+        String connectionMode;
+        long nextControlRequestId = 1;
+
+        Probe(long attempt, boolean direct, String remote, String password,
+              boolean remember, MethodChannel.Result result) {
+            this.attempt = attempt;
+            this.direct = direct;
+            this.remote = remote;
+            this.password = password;
+            this.remember = remember;
+            this.connectResult = result;
+            this.credentialScope = "remote-password:" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port + ":" + remote;
+        }
+
+        boolean current() { return probe == this; }
+
+        void begin() {
+            credentials.execute(() -> {
+                String resolved;
+                try { resolved = password.isEmpty() ? secrets.get(credentialScope) : password; }
+                catch (Exception error) {
+                    main.post(() -> { if (current()) fail("credential_store"); });
+                    return;
+                }
+                main.post(() -> {
+                    if (!current()) return;
+                    password = resolved;
+                    try {
+                        session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
+                        session.setConnectionMode(connectionMode);
+                        if (direct) session.setLocalDeviceId(deviceId);
+                        session.start();
+                        if (!direct) {
+                            ensureSignaling();
+                            if (signalStatus.equals("connected")) join();
+                        }
+                    } catch (RuntimeException | LinkageError error) {
+                        fail("native_unavailable");
+                    }
+                });
+            });
+        }
+
+        void join() {
+            if (joining || deviceId.isEmpty() || session == null) return;
+            joining = true;
+            session.connectAs(deviceId);
+        }
+
+        @Override public void connected() {
+            if (!current() || ready) return;
+            // Mute audio and pause video stream so headless discovery uses zero media bandwidth.
+            session.control(2, 0);
+            try {
+                JSONObject previewOff = new JSONObject();
+                previewOff.put("type", "deskhub_preview");
+                previewOff.put("version", 2);
+                previewOff.put("request_id", 1);
+                previewOff.put("width", 640);
+                previewOff.put("height", 360);
+                previewOff.put("fps", 0);
+                previewOff.put("quality", 0);
+                previewOff.put("frame_rate", 30);
+                previewOff.put("preference", 1);
+                previewOff.put("adaptive_resolution", false);
+                previewOff.put("audio", false);
+                session.sendControlJson(previewOff.toString());
+            } catch (Exception ignored) { }
+            credentials.execute(() -> {
+                try {
+                    if (remember && !password.isEmpty()) secrets.put(credentialScope, password);
+                } catch (Exception ignored) {
+                } finally { password = ""; }
+                main.post(() -> {
+                    if (!current()) return;
+                    ready = true;
+                    completeProbe();
+                });
+            });
+        }
+
+        void completeProbe() {
+            if (ready && hostInfoReceived && connectResult != null) {
+                connectResult.success(true);
+                connectResult = null;
+            }
+        }
+
+        @Override public void data(JSONObject message) {
+            if (!current()) return;
+            if (message.optJSONObject("host_info") != null) {
+                hostInfoReceived = true;
+                completeProbe();
+            }
+            if ("automation_result".equals(message.optString("type"))) {
+                emit("mobileEvent", mapOf("automation_result", message.toString()));
+            }
+        }
+
+        @Override public void ended(String reason) {
+            if (current()) fail(reason);
+        }
+
+        @Override public void passwordRejected(String reason) {
+            if (current()) fail(reason);
+        }
+
+        void command(String action, Map<?, ?> args, MethodChannel.Result result) {
+            if (!ready || session == null || session.isClosed()) { result.success(false); return; }
+            switch (action) {
+                case "listInstalledApps": {
+                    long reqId = args.get("request_id") instanceof Number ? integer(args, "request_id", 1, Integer.MAX_VALUE) : ++nextControlRequestId;
+                    int offset = integer(args, "offset", 0, 100000);
+                    int limit = integer(args, "limit", 1, 500);
+                    boolean includeIcons = bool(args, "include_icons");
+                    int iconSize = integer(args, "icon_size", 16, 128);
+                    try {
+                        JSONObject arguments = new JSONObject();
+                        arguments.put("operation", "list_installed_apps");
+                        arguments.put("offset", offset);
+                        arguments.put("limit", limit);
+                        arguments.put("include_icons", includeIcons);
+                        if (includeIcons) arguments.put("icon_size", iconSize);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", "automation");
+                        msg.put("version", 1);
+                        msg.put("id", reqId);
+                        msg.put("method", "desktop");
+                        msg.put("arguments", arguments);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "launchApp": {
+                    String app = string(args, "application").trim();
+                    if (app.isEmpty()) { result.success(false); return; }
+                    long reqId = args.get("request_id") instanceof Number ? integer(args, "request_id", 1, Integer.MAX_VALUE) : ++nextControlRequestId;
+                    try {
+                        JSONObject arguments = new JSONObject();
+                        arguments.put("operation", "launch");
+                        arguments.put("application", app);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", "automation");
+                        msg.put("version", 1);
+                        msg.put("id", reqId);
+                        msg.put("method", "desktop");
+                        msg.put("arguments", arguments);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                case "power": {
+                    String op = string(args, "op");
+                    if (op.isEmpty()) op = string(args, "action");
+                    int flag = "lock".equals(op) ? 1 : "shutdown".equals(op) ? 2 : "reboot".equals(op) ? 3 : -1;
+                    if (flag < 0) { result.success(false); return; }
+                    try {
+                        JSONObject sc = new JSONObject();
+                        sc.put("flag", flag);
+                        JSONObject msg = new JSONObject();
+                        msg.put("type", 6);
+                        msg.put("service_command", sc);
+                        result.success(session.sendControlJson(msg.toString()));
+                    } catch (Exception e) {
+                        result.success(false);
+                    }
+                    return;
+                }
+                default:
+                    result.success(false);
+            }
+        }
+
+        void fail(String reason) {
+            if (!current()) return;
+            if (connectResult != null) {
+                connectResult.success(false);
+                connectResult = null;
+            }
+            close();
+        }
+
+        void close() {
+            if (!current()) return;
+            probe = null;
+            password = "";
+            if (connectResult != null) {
+                connectResult.success(false);
+                connectResult = null;
+            }
+            if (session != null) {
+                session.close();
+                session = null;
+            }
+        }
     }
 
     private final class Viewer extends Listener implements TextureRegistry.SurfaceProducer.Callback {
@@ -618,6 +889,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         final String remote, credentialScope;
         final Set<Integer> keys = new HashSet<>();
         final RemoteVideoSettings videoSettings = new RemoteVideoSettings(preferences);
+        String connectionMode;
+        boolean supportsSubscription;
         NativeSession session;
         TextureRegistry.SurfaceProducer producer;
         MethodChannel.Result connectionResult, qualityResult, privacyResult;
@@ -677,7 +950,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 record.put("lan_device_id", savedDeviceId);
             }
             this.password = password;
-            this.watchOnly = this.viewOnlyLocked = viewOnly;
+            this.watchOnly = viewOnly;
+            this.viewOnlyLocked = false;
             this.remember = remember;
             connectionResult = result;
             credentialScope = "remote-password:" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port + ":" + remote;
@@ -696,6 +970,23 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         void publishVideoSettingsState() { event(videoSettingsState()); }
+
+        void sendVideoSettings(RemoteVideoSettings.Values target, long request) {
+            if (!supportsSubscription) {
+                session.videoSettings(target, request);
+                return;
+            }
+            JSONObject display = displays.optJSONObject(selectedDisplay);
+            int width = display == null ? 0 : display.optInt("right") - display.optInt("left");
+            int height = display == null ? 0 : display.optInt("bottom") - display.optInt("top");
+            try {
+                JSONObject demand = RemoteVideoSettings.subscription(videoSettings.selectedPreset(),
+                        target.frameRate, request, width, height, foreground && audioEnabled, watchOnly);
+                session.sendControlJson(demand.toString());
+            } catch (org.json.JSONException e) {
+                throw new IllegalArgumentException("Invalid video subscription", e);
+            }
+        }
 
         void cancelInitialSettingsTimeout() {
             if (initialSettingsTimeout != null) main.removeCallbacks(initialSettingsTimeout);
@@ -716,7 +1007,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             }
             initialSettingsPending = true;
             cancelInitialSettingsTimeout();
-            session.videoSettings(target, request);
+            sendVideoSettings(target, request);
             publishVideoSettingsState();
             initialSettingsTimeout = () -> {
                 videoSettings.expire(request);
@@ -732,7 +1023,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         void reconcileInitialVideoSettings() {
             if (!ready || !videoSettings.supported || initialSettingsResolved || initialSettingsPending) return;
             RemoteVideoSettings.Values target = videoSettings.requestedTarget();
-            if (videoSettings.observed && videoSettings.applied.frameRate == target.frameRate &&
+            if (!supportsSubscription && videoSettings.observed && videoSettings.applied.frameRate == target.frameRate &&
                     videoSettings.applied.quality == target.quality &&
                     videoSettings.applied.preference == target.preference) {
                 initialSettingsResolved = true;
@@ -770,7 +1061,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         }
 
         @Override public void wallpaperPreview(byte[] jpeg) {
-            if (!current() || !savePreviews || wallpaper != null) return;
+            if (!current() || !savePreviews || jpeg == null || jpeg.length == 0) return;
             wallpaper = jpeg;
             if (ready && previewSource.equals("wallpaper")) refreshPreview();
         }
@@ -814,9 +1105,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 }
                 // Keep a fallback in memory until disconnect. A slow wallpaper
                 // transfer must never cause a screenshot to be written first.
-                if (finishing || previewSource.equals("screenshot")) saveCapturedFrame();
+                // Match desktop behavior (12-08): when previewSource is "wallpaper",
+                // never overwrite the device card with a live video screenshot.
+                if (previewSource.equals("screenshot")) saveCapturedFrame();
             });
-            if (finishing && !copyPending) saveCapturedFrame();
+            if (finishing && !copyPending && previewSource.equals("screenshot")) saveCapturedFrame();
         }
 
         void saveCapturedFrame() {
@@ -894,6 +1187,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     try {
                         producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
                         session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
+                        session.setConnectionMode(connectionMode);
                         session.setWatchOnly(watchOnly);
                         if (direct) session.setLocalDeviceId(deviceId);
                         session.detachSurfaceSync();
@@ -1059,6 +1353,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 supportsSuperScreen = info.optBoolean("supports_super_screen", false);
                 supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
                 supportsPowerActions = info.optBoolean("supports_power_actions", false);
+                supportsSubscription = info.optBoolean("supports_deskhub_preview", false) &&
+                        info.optBoolean("supports_deskhub_resolution", false);
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false),
                         info.optBoolean("supports_high_fps", false));
                 if (!videoSettings.pending) {
@@ -1081,7 +1377,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             }
             int msgType = message.optInt("type", -1);
             if ("automation_result".equals(message.optString("type"))) {
-                event(mapOf("automation_result", message.toString()));
+                emit("mobileEvent", mapOf("automation_result", message.toString()));
                 return;
             }
             if (msgType == 16 || msgType == 31 || msgType == 37) {
@@ -1091,7 +1387,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     event(displayCapabilitiesState());
                 }
             }
-            if (msgType == 39) {
+            if (msgType == 40) {
                 JSONObject ss = message.optJSONObject("super_screen");
                 if (ss != null) {
                     boolean accepted = ss.optBoolean("accepted", false);
@@ -1129,6 +1425,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     }
                     event(displayCapabilitiesState());
                 }
+            }
+            if (supportsSubscription && "deskhub_preview_status".equals(message.optString("type"))) {
+                long response = message.optLong("request_id", -1);
+                if (!videoSettings.pending || response != videoSettings.requestId) return;
+                message = videoSettings.selection.status(response, message.optBoolean("accepted"));
+                msgType = 12;
             }
             if (msgType == 12) {
                 JSONObject settings = message.optJSONObject("video_settings");
@@ -1256,6 +1558,35 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 result.success(true);
                 return;
             }
+            if (action.equals("annotation")) {
+                String op = string(args, "action");
+                int displayId = args.get("display_id") instanceof Number n ? n.intValue() : selectedDisplay;
+                try {
+                    JSONObject msg = new JSONObject();
+                    msg.put("type", 43);
+                    msg.put("action", op);
+                    msg.put("display_id", Math.max(0, displayId));
+                    if (args.get("color") instanceof Number c) msg.put("color", c.longValue() & 0xFFFFFFFFL);
+                    if (args.get("width") instanceof Number w) msg.put("width", w.doubleValue());
+                    if (args.get("points") instanceof List<?> pts) {
+                        JSONArray arr = new JSONArray();
+                        for (Object item : pts) {
+                            if (item instanceof List<?> pair && pair.size() == 2 &&
+                                    pair.get(0) instanceof Number px && pair.get(1) instanceof Number py) {
+                                JSONArray p = new JSONArray();
+                                p.put(px.doubleValue());
+                                p.put(py.doubleValue());
+                                arr.put(p);
+                            }
+                        }
+                        msg.put("points", arr);
+                    }
+                    result.success(session.sendControlJson(msg.toString()));
+                } catch (Exception e) {
+                    result.success(false);
+                }
+                return;
+            }
             boolean canInput = !watchOnly && !viewOnlyLocked && foreground;
             switch (action) {
                 case "mouse": {
@@ -1321,6 +1652,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     releaseInput();
                     selectedDisplay = index;
                     session.control(4, index);
+                    if (supportsSubscription && !videoSettings.pending) {
+                        initialSettingsResolved = false;
+                        reconcileInitialVideoSettings();
+                    }
                     JSONObject display = displays.optJSONObject(index);
                     String name = display == null ? displays.optString(index, "") : display.optString("name", "");
                     event(mapOf("displayName", name));
@@ -1348,7 +1683,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         completeQuality(false);
                     };
                     main.postDelayed(qualityTimeout, 5000);
-                    session.videoSettings(videoSettings.selection, request);
+                    sendVideoSettings(videoSettings.selection, request);
                     return;
                 }
                 case "audio":
@@ -1385,7 +1720,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                         ss.put("fps", fps);
                         if (enabled) ss.put("refresh_hz", fps);
                         JSONObject msg = new JSONObject();
-                        msg.put("type", 38);
+                        msg.put("type", 39);
                         msg.put("super_screen", ss);
                         boolean ok = session.sendControlJson(msg.toString());
                         if (ok) {
@@ -1400,10 +1735,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     return;
                 }
                 case "launchApp": {
-                    if (!canInput) { result.success(false); return; }
+                    if (viewOnlyLocked) { result.success(false); return; }
                     String app = string(args, "application").trim();
                     if (app.isEmpty()) { result.success(false); return; }
-                    long reqId = ++nextControlRequestId;
+                    long reqId = args.get("request_id") instanceof Number
+                            ? integer(args, "request_id", 1, Integer.MAX_VALUE)
+                            : ++nextControlRequestId;
                     try {
                         JSONObject arguments = new JSONObject();
                         arguments.put("operation", "launch");
@@ -1421,7 +1758,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     return;
                 }
                 case "listInstalledApps": {
-                    if (!canInput) { result.success(false); return; }
+                    if (viewOnlyLocked) { result.success(false); return; }
                     long reqId = integer(args, "request_id", 1, Integer.MAX_VALUE);
                     if (reqId <= 0) reqId = ++nextControlRequestId;
                     int offset = integer(args, "offset", 0, 100000);
@@ -1496,13 +1833,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 case "power": {
                     if (!canInput) { result.success(false); return; }
                     String op = string(args, "op");
-                    int flag = "shutdown".equals(op) ? 2 : "reboot".equals(op) ? 3 : -1;
+                    if (op.isEmpty()) op = string(args, "action");
+                    int flag = "lock".equals(op) ? 1 : "shutdown".equals(op) ? 2 : "reboot".equals(op) ? 3 : -1;
                     if (flag < 0) { result.success(false); return; }
                     try {
                         JSONObject sc = new JSONObject();
                         sc.put("flag", flag);
                         JSONObject msg = new JSONObject();
-                        msg.put("type", 5);
+                        msg.put("type", 6);
                         msg.put("service_command", sc);
                         result.success(session.sendControlJson(msg.toString()));
                     } catch (Exception e) {

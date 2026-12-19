@@ -1144,8 +1144,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         ],
         _Group.quality => [
-          if (session.relayQualityThrottled)
-            section('智能选线当前走中继：已自动使用 省流 480P / 30 帧，后台持续尝试 P2P 打洞，打通后自动恢复您的画质设置。'),
+          if (session.traversal == 'relay' && session.connectionMode == 'auto')
+            section('当前使用中继画质，后台持续尝试打洞。直连成功后切换到对应线路的画质。'),
           for (final (index, label, tag, capMbps, desc) in const [
             (0, '原画', '30M', 60, '原始分辨率 · 码率上限 60Mbps'),
             (1, '超清', '14M', 30, '2K 分辨率 · 码率上限 30Mbps'),
@@ -1274,7 +1274,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 : '选择后将重新建立连接',
           ),
           for (final (mode, label, desc) in const [
-            ('auto', '自动（推荐）', '优先直连或打洞，不通时自动回退中继'),
+            ('auto', '自动（推荐）', '局域网优先直连，跨网先中继并持续尝试打洞'),
             ('direct', '直连', '使用局域网地址直接建立连接'),
             ('p2p', '打洞（P2P）', '仅使用 P2P 打洞连接，不走中继服务器'),
             ('relay', '中继', '强制通过安全中继服务器转发连接'),

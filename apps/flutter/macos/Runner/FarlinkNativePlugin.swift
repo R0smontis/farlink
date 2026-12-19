@@ -113,6 +113,10 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     mailbox.deactivate()
   }
 
+  func releaseRetired() {
+    mailbox.releaseRetired()
+  }
+
   private func publish(_ buffer: CVPixelBuffer) {
     guard mailbox.publish(buffer) else { return }
     DispatchQueue.main.async { [weak self] in
@@ -960,8 +964,15 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     texturesLock.lock()
     let removed = textures.removeValue(forKey: remoteId)
     texturesLock.unlock()
-    guard let tid = removed?.deactivate() else { return }
-    textureRegistry.unregisterTexture(tid)
+    guard let tex = removed, let tid = tex.deactivate() else { return }
+    // Defer native texture unregistration & IOSurface/MTLTexture teardown so an
+    // in-flight io.flutter.raster Paint() pass (wrapRGBATexture:aiksContext:)
+    // never dereferences a deallocated texture wrapper during session teardown.
+    let registry = textureRegistry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+      registry.unregisterTexture(tid)
+      tex.releaseRetired()
+    }
   }
 
   private func notifyEngineWindowKey(viewIdentifier: Int64, becameKey: Bool) {
@@ -1113,20 +1124,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       let sw = FarlinkSessionWindow(
         contentRect: initialRect, styleMask: style, backing: .buffered, defer: false
       )
-      sw.onToggleFullScreenOverride = { [weak self] in
-        guard let self else { return false }
-        let screen = sw.screen ?? NSScreen.main
-        let hasNotch = (screen?.safeAreaInsets.top ?? 0) > 0
-        if self.notchFullscreenActive {
-          self.setSessionFullscreen(enabled: false)
-          return true
-        }
-        if hasNotch && !sw.styleMask.contains(.fullScreen) {
-          self.setSessionFullscreen(enabled: true)
-          return true
-        }
-        return false
-      }
       win = sw
     } else {
       win = NSWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
@@ -1134,9 +1131,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
     win.isReleasedWhenClosed = false
     win.tabbingMode = .disallowed
     win.title = title
+    win.acceptsMouseMovedEvents = true
     if forSession {
       win.titlebarAppearsTransparent = true
       win.titleVisibility = .hidden
+      win.toolbar = nil
     }
     win.isMovableByWindowBackground = false
     win.backgroundColor = darkBg
@@ -1247,25 +1246,71 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   private func focusWindow(_ win: NSWindow) {
     if win.isMiniaturized { win.deminiaturize(nil) }
+    win.acceptsMouseMovedEvents = true
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    if win.isKeyWindow, let vc = win.contentViewController as? FlutterViewController, vc.attached() {
-      notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+    if let vc = win.contentViewController as? FlutterViewController {
+      win.makeFirstResponder(vc.view)
+      refreshMouseTrackingRecursive(vc.view)
+      if win.isKeyWindow, vc.attached() {
+        notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+      }
     }
+  }
+
+  private func refreshMouseTrackingRecursive(_ root: NSView) {
+    root.updateTrackingAreas()
+    root.window?.invalidateCursorRects(for: root)
+    for sub in root.subviews {
+      refreshMouseTrackingRecursive(sub)
+    }
+  }
+
+  private func rearmSessionHoverTracking() {
+    guard let win = sessionWindow else { return }
+    win.acceptsMouseMovedEvents = true
+    if let vc = sessionViewController {
+      if win.firstResponder !== vc.view {
+        win.makeFirstResponder(vc.view)
+      }
+      refreshMouseTrackingRecursive(vc.view)
+      if win.isKeyWindow, vc.attached() {
+        notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
+      }
+    }
+  }
+
+  private func fullscreenNotchPayload(for win: NSWindow, fullscreen: Bool) -> [String: Any] {
+    guard fullscreen, let screen = win.screen ?? NSScreen.main else {
+      return ["fullscreen": fullscreen, "notchHeight": 0.0, "notchWidth": 0.0]
+    }
+    let safeTop = Double(screen.safeAreaInsets.top)
+    var notchWidth = 0.0
+    if safeTop > 0 {
+      notchWidth = 200.0
+      if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+        let gap = Double(right.minX - left.maxX)
+        if gap > 40 && gap < Double(screen.frame.width) * 0.6 {
+          notchWidth = gap
+        }
+      }
+    }
+    return [
+      "fullscreen": true,
+      "notchHeight": safeTop,
+      "notchWidth": notchWidth,
+    ]
   }
 
   func windowDidBecomeKey(_ notification: Notification) {
     guard let win = notification.object as? NSWindow else { return }
+    win.acceptsMouseMovedEvents = true
     if let vc = win.contentViewController as? FlutterViewController, vc.attached() {
+      win.makeFirstResponder(vc.view)
+      refreshMouseTrackingRecursive(vc.view)
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }
     if win === sessionWindow {
-      if notchFullscreenActive {
-        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
-        if let screen = win.screen ?? NSScreen.main, win.frame != screen.frame {
-          win.setFrame(screen.frame, display: false)
-        }
-      }
       startSystemKeyTap()
       channel.invokeMethod("onSessionWindowFocusChanged", arguments: ["focused": true])
     }
@@ -1295,64 +1340,27 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
   private func setSessionFullscreen(enabled: Bool) {
     guard let win = sessionWindow else { return }
-    let screen = win.screen ?? NSScreen.main
-    let safeTop = Double(screen?.safeAreaInsets.top ?? 0)
-    if enabled {
-      if notchFullscreenActive || win.styleMask.contains(.fullScreen) { return }
-      if safeTop > 0, let screen {
-        // On notched MacBooks, macOS native Spaces fullscreen black-bars the
-        // notch strip by default. Use a borderless window covering the full
-        // screen.frame so the info-only top bar renders inside the notch ears.
-        preFullscreenFrame = win.frame
-        preFullscreenStyleMask = win.styleMask
-        notchFullscreenActive = true
-        win.styleMask = [.borderless, .fullSizeContentView]
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
-        win.setFrame(screen.frame, display: true)
-        win.makeKeyAndOrderFront(nil)
-        var notchWidth = 200.0
-        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-          let gap = Double(right.minX - left.maxX)
-          if gap > 40 && gap < Double(screen.frame.width) * 0.6 {
-            notchWidth = gap
-          }
-        }
-        channel.invokeMethod("onSessionFullscreenChanged", arguments: [
-          "fullscreen": true,
-          "notchHeight": safeTop,
-          "notchWidth": notchWidth,
-        ])
-        return
-      }
+    let isFull = win.styleMask.contains(.fullScreen)
+    if isFull != enabled {
       win.toggleFullScreen(nil)
-    } else {
-      if notchFullscreenActive {
-        notchFullscreenActive = false
-        NSApp.presentationOptions = []
-        let restoredStyle = preFullscreenStyleMask ??
-          [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        preFullscreenStyleMask = nil
-        win.styleMask = restoredStyle
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        if let frame = preFullscreenFrame {
-          win.setFrame(frame, display: true)
-          preFullscreenFrame = nil
-        }
-        win.makeKeyAndOrderFront(nil)
-        channel.invokeMethod("onSessionFullscreenChanged", arguments: [
-          "fullscreen": false,
-          "notchHeight": 0.0,
-          "notchWidth": 0.0,
-        ])
-        return
-      }
-      if win.styleMask.contains(.fullScreen) {
-        win.toggleFullScreen(nil)
-      }
     }
+  }
+
+  func window(
+    _ window: NSWindow,
+    willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+  ) -> NSApplication.PresentationOptions {
+    if window === sessionWindow {
+      return [.fullScreen, .autoHideMenuBar, .autoHideDock]
+    }
+    return proposedOptions
+  }
+
+  func window(_ window: NSWindow, willUseFullScreenContentSize proposedSize: NSSize) -> NSSize {
+    if window === sessionWindow, let screen = window.screen ?? NSScreen.main {
+      return screen.frame.size
+    }
+    return proposedSize
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1374,15 +1382,40 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   func windowDidEnterFullScreen(_ notification: Notification) {
-    if (notification.object as? NSWindow) === sessionWindow {
-      channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": true])
+    if let win = notification.object as? NSWindow, win === sessionWindow {
+      if let screen = win.screen ?? NSScreen.main, win.frame.size != screen.frame.size {
+        win.setFrame(screen.frame, display: true)
+      }
+      NSApp.activate(ignoringOtherApps: true)
+      win.makeKeyAndOrderFront(nil)
+      rearmSessionHoverTracking()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+        self?.rearmSessionHoverTracking()
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        self?.rearmSessionHoverTracking()
+      }
+      channel.invokeMethod(
+        "onSessionFullscreenChanged",
+        arguments: fullscreenNotchPayload(for: win, fullscreen: true)
+      )
     }
   }
 
   func windowDidExitFullScreen(_ notification: Notification) {
-    if (notification.object as? NSWindow) === sessionWindow {
+    if let win = notification.object as? NSWindow, win === sessionWindow {
       preFullscreenFrame = nil
-      channel.invokeMethod("onSessionFullscreenChanged", arguments: ["fullscreen": false])
+      rearmSessionHoverTracking()
+      channel.invokeMethod(
+        "onSessionFullscreenChanged",
+        arguments: fullscreenNotchPayload(for: win, fullscreen: false)
+      )
+    }
+  }
+
+  func windowDidResize(_ notification: Notification) {
+    if let win = notification.object as? NSWindow, win === sessionWindow, win.styleMask.contains(.fullScreen) {
+      rearmSessionHoverTracking()
     }
   }
 

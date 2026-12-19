@@ -316,6 +316,37 @@ int main() {
                loaded->devices[0].wake_mac == dev.wake_mac && !loaded->router_state.router_online &&
                loaded->groups.size() == 1 && loaded->groups[0].name == "Office",
            "AccountSessionStore::Load must roundtrip session, devices, and groups");
+
+    // 4b. Regression for 02-02: >64 KiB quick_launch_json icons must persist
+    // across restarts, and >2 MiB icon bloat must degrade gracefully without
+    // dropping account login tokens.
+    s.devices[0].quick_launch_json =
+        nlohmann::json::array({{{"id", "1"},
+                                {"title", "App1"},
+                                {"command", "/Applications/App1.app"},
+                                {"icon_b64", std::string(180 * 1024, 'A')}}})
+            .dump();
+    Expect(store.Save(s), "AccountSessionStore::Save must accept >64 KiB quick_launch_json");
+    const auto loaded_large = store.Load();
+    Expect(loaded_large.has_value() && loaded_large->username == "alice" &&
+               loaded_large->devices.size() == 1 &&
+               loaded_large->devices[0].quick_launch_json.size() > 180 * 1024,
+           "AccountSessionStore::Load must roundtrip >64 KiB quick_launch_json");
+
+    s.devices[0].quick_launch_json =
+        nlohmann::json::array({{{"id", "1"},
+                                {"title", "HugeApp"},
+                                {"command", "/Applications/HugeApp.app"},
+                                {"icon_b64", std::string(2200 * 1024, 'B')}}})
+            .dump();
+    Expect(store.Save(s), "AccountSessionStore::Save must strip oversize icons when >2 MiB");
+    const auto loaded_trimmed = store.Load();
+    Expect(loaded_trimmed.has_value() && loaded_trimmed->username == "alice" &&
+               loaded_trimmed->devices.size() == 1 &&
+               loaded_trimmed->devices[0].quick_launch_json.find("HugeApp") != std::string::npos &&
+               loaded_trimmed->devices[0].quick_launch_json.find("icon_b64") == std::string::npos,
+           "AccountSessionStore::Load must preserve login & commands when oversize icons are stripped");
+
     Expect(store.Clear(), "AccountSessionStore::Clear must succeed");
     Expect(!store.Load().has_value(), "cleared store returns nullopt");
     std::error_code ec;

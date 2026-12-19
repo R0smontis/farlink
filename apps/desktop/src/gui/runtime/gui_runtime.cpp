@@ -599,14 +599,10 @@ void GuiRuntime::SeedSessionDevicePreferences(RemoteSession& props,
     std::lock_guard settings_lock(props.video_settings_mutex_);
     const int preferred = config_center_->GetDeviceVideoFrameRatePreference(key);
     const int preset = config_center_->GetVideoQualityPreset(key);
-    const bool adaptive = config_center_->IsAdaptiveResolutionEnabled(key);
     props.video_quality_preset_.store(preset);
-    props.adaptive_resolution_.store(adaptive);
     props.quality_preset_seeded_.store(true);
     const int quality = VideoQualityPresetWireQuality(ClampVideoQualityPreset(preset));
-    const uint8_t adaptive_wire = static_cast<uint8_t>(
-        adaptive ? VideoAdaptiveResolutionMode::kEnabled
-                 : VideoAdaptiveResolutionMode::kDisabled);
+    constexpr auto adaptive_wire = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
     const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
     props.video_settings_.quality = quality;
     props.video_settings_.frame_rate = preferred;
@@ -630,8 +626,7 @@ void GuiRuntime::SeedSessionDevicePreferences(RemoteSession& props,
     props.custom_bitrate_mbps_.store(custom_mbps);
     props.video_bitrate_cap_bps_.store(cap_bps);
     props.bitrate_cap_seeded_.store(true);
-    if (cap_bps > 0 || props.video_quality_preset_.load() != 0 ||
-        props.adaptive_resolution_.load()) {
+    if (cap_bps > 0 || props.video_quality_preset_.load() != 0) {
       props.preview_needs_sync_ = true;
     }
   }
@@ -816,14 +811,7 @@ int GuiRuntime::CreateConnectionPeer() {
   // from the authorized controller and apply to its connection on this host.
   params_.video_quality = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
   params_.video_frame_rate = 60;
-  // Degradation behaviour is a pure function of the negotiated frame rate:
-  // high-frame-rate streams sacrifice resolution before frames, streams at or
-  // below 60 fps sacrifice frames before resolution. Derived here so the
-  // bootstrap default stays consistent with whatever renegotiation later
-  // applies through the same function.
-  params_.video_degradation_preference =
-      static_cast<MiniRtcVideoDegradationPreference>(
-          crossdesk::DegradationPreferenceForFrameRate(params_.video_frame_rate));
+  params_.video_degradation_preference = MiniRtcVideoDegradationPreference::MaintainResolution;
   params_.on_receive_video_buffer = nullptr;
   params_.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
   params_.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;

@@ -144,6 +144,7 @@ class SuperScreenManager {
   HANDLE sudo_vda_handle_ = INVALID_HANDLE_VALUE;
   uint64_t sudo_vda_next_ping_ = 0;
   uint64_t sudo_vda_ping_interval_ms_ = 0;
+  int active_health_failures_ = 0;
   MttVddDisplay mttvdd_;
   VirtualDisplayProvisioner usbmmidd_;
 };

@@ -373,6 +373,60 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
     return false;
   }
   if (!SessionLayoutReady(desktop, session, refresh)) {
+    // Prefer CCD QDC_ALL_PATHS + SetDisplayConfig so attaching a newly created
+    // MttVDD target leaves every pre-existing physical monitor's active path
+    // and primary flag untouched on Windows 11 (05-06).
+    UINT32 path_count = 0, mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &path_count, &mode_count) ==
+        ERROR_SUCCESS) {
+      std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+      std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+      if (QueryDisplayConfig(QDC_ALL_PATHS, &path_count, paths.data(),
+                             &mode_count, modes.data(), nullptr) == ERROR_SUCCESS) {
+        paths.resize(path_count);
+        modes.resize(mode_count);
+        std::vector<DISPLAYCONFIG_PATH_INFO> next_paths;
+        bool attached_via_ccd = false;
+        for (const auto& p : paths) {
+          if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) {
+            next_paths.push_back(p);
+            continue;
+          }
+          if (attached_via_ccd || !p.targetInfo.targetAvailable) continue;
+          DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+          src_name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                             sizeof(src_name), p.sourceInfo.adapterId,
+                             p.sourceInfo.id};
+          if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS ||
+              _wcsicmp(src_name.viewGdiDeviceName, session.name.c_str()) != 0) {
+            continue;
+          }
+          const bool source_busy = std::any_of(
+              paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& o) {
+                return (o.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                       o.sourceInfo.id == p.sourceInfo.id &&
+                       o.sourceInfo.adapterId.LowPart == p.sourceInfo.adapterId.LowPart &&
+                       o.sourceInfo.adapterId.HighPart == p.sourceInfo.adapterId.HighPart;
+              });
+          if (source_busy) continue;
+          DISPLAYCONFIG_PATH_INFO activate = p;
+          activate.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+          activate.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+          activate.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+          next_paths.push_back(activate);
+          attached_via_ccd = true;
+        }
+        if (attached_via_ccd) {
+          SetDisplayConfig(static_cast<UINT32>(next_paths.size()),
+                           next_paths.data(),
+                           static_cast<UINT32>(modes.size()), modes.data(),
+                           SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG |
+                               SDC_ALLOW_CHANGES);
+        }
+      }
+    }
+  }
+  if (!SessionLayoutReady(desktop, session, refresh)) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT |

@@ -24,7 +24,7 @@ inline bool SameCursorAppearance(const CursorState& a, const CursorState& b) {
 
 inline bool CursorHiddenByHost(const CursorState& state) {
   return state.render_mode == CursorRenderMode::hidden &&
-         state.hidden_reason != CursorHiddenReason::no_pointing_device;
+         state.hidden_reason == CursorHiddenReason::system_hidden;
 }
 
 // All times use one monotonic millisecond clock. The owning session's cursor

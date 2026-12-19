@@ -75,6 +75,8 @@ final class NativeSession implements AutoCloseable {
     private final Object surfaceLock = new Object();
     private long surfaceGeneration;
     private boolean signalReady, joining, started;
+    private String connectionMode = "auto";
+    void setConnectionMode(String mode) { connectionMode = mode; }
     private volatile boolean connected, supportsTextInput;
     private volatile boolean watchOnly;
     final RemotePrivacyScreen privacyScreen = new RemotePrivacyScreen();
@@ -335,7 +337,7 @@ final class NativeSession implements AutoCloseable {
         if (handle == 0 || joining) return;
         joining = true;
         refreshLocalInterfaces();
-        if (!nConnect(handle, deviceId, remote, password)) fail(L10n.tr("无法发起远程连接"));
+        if (!nConnect(handle, deviceId, remote, password, connectionMode)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -495,12 +497,13 @@ final class NativeSession implements AutoCloseable {
         if (!"image/jpeg".equals(event.optString("mime"))) return null;
         int width = event.optInt("width"), height = event.optInt("height");
         String encoded = event.optString("data_b64");
-        if (width < 1 || width > 640 || height < 1 || height > 360 ||
-                encoded.isEmpty() || encoded.length() > 4 * ((80 * 1024 + 2) / 3)) return null;
+        final int maxJpegBytes = 2 * 1024 * 1024;
+        if (width < 1 || width > 4096 || height < 1 || height > 4096 ||
+                encoded.isEmpty() || encoded.length() > 4 * ((maxJpegBytes + 2) / 3)) return null;
         byte[] jpeg;
         try { jpeg = Base64.decode(encoded, Base64.NO_WRAP); }
         catch (IllegalArgumentException malformed) { return null; }
-        if (jpeg.length < 4 || jpeg.length > 80 * 1024 ||
+        if (jpeg.length < 4 || jpeg.length > maxJpegBytes ||
                 jpeg[jpeg.length - 2] != (byte)0xff || jpeg[jpeg.length - 1] != (byte)0xd9) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -519,7 +522,7 @@ final class NativeSession implements AutoCloseable {
         if (width <= 0 || height <= 0 || closed || !connected) return false;
         synchronized (surfaceLock) {
             if (surface == null || !surface.isValid()) return false;
-            double scale = Math.min(1.0, Math.min(640.0 / width, 360.0 / height));
+            double scale = Math.min(1.0, Math.min(1280.0 / width, 720.0 / height));
             Bitmap bitmap = Bitmap.createBitmap(Math.max(1, (int)Math.round(width * scale)),
                     Math.max(1, (int)Math.round(height * scale)), Bitmap.Config.ARGB_8888);
             try {
@@ -663,7 +666,7 @@ final class NativeSession implements AutoCloseable {
     private static native String nTrustInfo(String seed, String deviceId);
     private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
-    private static native boolean nConnect(long handle, String identity, String remote, String password);
+    private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode);
     private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel);
     private static native void nKey(long handle, int code, boolean down);

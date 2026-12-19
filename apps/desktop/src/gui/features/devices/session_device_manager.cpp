@@ -69,9 +69,24 @@ constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioMonoFrameBytes = 960;    // 10 ms s16 mono
 constexpr int kAudioStereoFrameBytes = 1920;  // 10 ms s16 stereo
 constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
-// Capture cadence counters are consumed only by the LOG_DEBUG report. Skip
-// their capture-thread synchronization and timing when that report is absent.
-constexpr bool kLogCaptureCadence = SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG;
+// The Windows collector owns the event only while a sample is requested.
+// Avoid both per-frame kernel calls and per-frame locks outside diagnostics.
+bool CaptureMetricsEnabled(std::chrono::steady_clock::time_point now) {
+#ifdef _WIN32
+  static thread_local std::chrono::steady_clock::time_point next;
+  static thread_local bool enabled = false;
+  if (now >= next) {
+    next = now + std::chrono::seconds(1);
+    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\FarlinkCaptureMetrics");
+    enabled = event != nullptr;
+    if (event) CloseHandle(event);
+  }
+  return enabled;
+#else
+  (void)now;
+  return SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG;
+#endif
+}
 
 // Decoded audio frame channel count: exactly one frame is pushed per
 // callback, so 1920 bytes is unambiguously stereo (two batched mono frames
@@ -189,7 +204,11 @@ uint64_t SessionDeviceManager::RecordCaptureCadence(
                            : capture_secure_callbacks_ == capture_callbacks_
                                ? "secure_desktop"
                                : "mixed";
+#ifdef _WIN32
+      LOG_INFO(
+#else
       LOG_DEBUG(
+#endif
           "Capture delivery: source={} normal_callbacks={} secure_callbacks={} "
           "target_fps={} input_fps={:.2f} "
           "forwarded_fps={:.2f} callbacks={} rate_dropped={} "
@@ -240,7 +259,7 @@ void SessionDeviceManager::SetSuperScreenRecoveryPath(
 }
 
 bool SessionDeviceManager::SuperScreenSupported() const {
-  return !owner_.unattended_host_ && super_screen_manager_.Supported();
+  return super_screen_manager_.Supported();
 }
 
 void SessionDeviceManager::SetSuperScreenTopologyOwned(bool owned) {
@@ -396,7 +415,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 
   last_frame_time_ = {};
   next_frame_deadline_ = {};
-  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
+  ResetCaptureMetrics();
   // Capture at the highest supported frame-rate tier so high-rate viewers are
   // never starved. ScreenCaptureKit only produces frames up to the display's
   // actual refresh and content changes, and MiniRTC admits frames per viewer
@@ -417,8 +436,9 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #ifdef _WIN32
         owner_.host_capture_tick_ = SDL_GetTicks();
 #endif
+        const bool log_cadence = CaptureMetricsEnabled(now_time);
         uint64_t capture_generation = 0;
-        if constexpr (kLogCaptureCadence) {
+        if (log_cadence) {
           bool from_secure_desktop = false;
 #ifdef _WIN32
           from_secure_desktop =
@@ -433,7 +453,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         if (host_screen_locked_.load(std::memory_order_relaxed)) return;
 #endif
         if (!ShouldSendCapturedFrame(now_time, fps)) {
-          if constexpr (kLogCaptureCadence) {
+          if (log_cadence) {
             std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
             if (capture_generation == capture_metrics_generation_)
               ++capture_rate_drops_;
@@ -491,7 +511,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 
         frame.native_frame = native_frame;
         std::chrono::steady_clock::time_point send_started;
-        if constexpr (kLogCaptureCadence)
+        if (log_cadence)
           send_started = std::chrono::steady_clock::now();
         uint64_t send_errors = 0;
         for (const std::string &remote_id : connected_remote_ids) {
@@ -508,10 +528,10 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                     return PeerSendVideoFrameToPeer(peer, &frame, stream_id.c_str(),
                                                 wire.data(), wire.size());
                   });
-          if constexpr (kLogCaptureCadence)
+          if (log_cadence)
             send_errors += send_result != 0;
         }
-        if constexpr (kLogCaptureCadence) {
+        if (log_cadence) {
           const auto send_us =
               std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - send_started)
@@ -641,7 +661,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   screen_sharing_power_.SetSharing(owner_.config_center_->GetFrontendPreferences().capture_prevent_sleep);
   // Start may reuse the initialized backend after a disconnected interval.
   // Begin a new measurement window before it can deliver its first callback.
-  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
+  ResetCaptureMetrics();
 #ifdef _WIN32
   capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
   RefreshCaptureChroma(owner_.ConnectedControllers());
@@ -680,7 +700,7 @@ int SessionDeviceManager::StopScreenCapturer() {
   }
   // Discard the final partial window and callback timestamp after stopping the
   // backend; a late completion cannot contribute to the next generation.
-  if constexpr (kLogCaptureCadence) ResetCaptureMetrics();
+  ResetCaptureMetrics();
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);
   return 0;

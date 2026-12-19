@@ -75,7 +75,13 @@ void GuiRuntime::QueueSessionVirtualDisplay(const std::string& id,
 
 bool GuiRuntime::SessionVirtualControllerActive(const PendingSessionVirtualDisplay& request) {
   const auto source = request.source.lock();
-  if (stopping_ || unattended_host_ ||
+  const bool host_blocked =
+#ifdef _WIN32
+      unattended_host_ && !IsCurrentSessionUserDesktopActive();
+#else
+      unattended_host_;
+#endif
+  if (stopping_ || host_blocked ||
       !source || !source->IsActive() || !source->DataAllowed() ||
       (managed_host_frontend_ && !source->IsDirect()) ||
       source != ControllerEvents(request.remote_id) || !IsAuthorizedController(request.remote_id)) return false;

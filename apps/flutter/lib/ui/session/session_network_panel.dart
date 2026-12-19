@@ -11,6 +11,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/session_media.dart';
 import '../../theme/farlink_theme.dart';
+import 'network_warnings.dart';
 
 typedef _NetworkReadout = ({
   String remoteId,
@@ -497,10 +498,13 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                             s.videoLoss != null
                                 ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%'
                                 : '0.0%',
+                            valueColor: lossWarning(s.videoLoss),
                           ),
                           metricRow(
                             '带宽占用',
                             formatBitrateBps(s.videoBitrateBps),
+                            valueColor: bitrateWarning(s.videoBitrateBps, s.fps,
+                                s.qualityPreset, s.bitrateCapBps),
                           ),
                           divider(),
                           metricRow(
@@ -682,15 +686,16 @@ class _SessionNetworkHudOverlayState
     final resText = _shortResolutionLabel(s.width, s.height);
 
     Widget buildColumn(Duration elapsed) {
-      final rows = <(String, String)>[
-        ('时长', _formatHudClock(elapsed)),
-        ('通道', _uuChannelTag(s)),
-        ('帧率', s.fps > 0 ? '${s.fps} fps' : '0 fps'),
-        ('带宽', formatBitrateBps(s.videoBitrateBps)),
-        ('延迟', _formatRtt(s.rttMs)),
-        if (frmText != null) ('帧延迟', frmText),
-        ('丢包', lossText),
-        if (resText != '—') ('画质', resText),
+      final rows = <(String, String, Color?)>[
+        ('时长', _formatHudClock(elapsed), null),
+        ('通道', _uuChannelTag(s), null),
+        ('帧率', '${s.fps} fps', null),
+        ('带宽', formatBitrateBps(s.videoBitrateBps),
+          bitrateWarning(s.videoBitrateBps, s.fps, s.qualityPreset, s.bitrateCapBps)),
+        ('延迟', _formatRtt(s.rttMs), latencyWarning(s.rttMs)),
+        if (frmText != null) ('帧延迟', frmText, latencyWarning(s.frameLatencyMs)),
+        ('丢包', lossText, lossWarning(s.videoLoss)),
+        if (resText != '—') ('画质', resText, null),
       ];
       return DefaultTextStyle(
         style: const TextStyle(
@@ -703,7 +708,7 @@ class _SessionNetworkHudOverlayState
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            for (final (label, val) in rows)
+            for (final (label, val, warning) in rows)
               Text.rich(
                 TextSpan(
                   children: [
@@ -712,7 +717,7 @@ class _SessionNetworkHudOverlayState
                         text: '$label ',
                         style: const TextStyle(color: muted, fontSize: 10.5),
                       ),
-                    TextSpan(text: val),
+                    TextSpan(text: val, style: warning == null ? null : TextStyle(color: warning)),
                   ],
                 ),
                 maxLines: 1,

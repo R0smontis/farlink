@@ -314,10 +314,14 @@ bool RunTrackpadGestureOnCurrentDesktop(int screen_x, int screen_y,
     return true;
   }
   constexpr double kUnitsPerPixel = 2.2;
+  // Win32 MOUSEEVENTF_HWHEEL defines positive deltas as scrolling the viewport
+  // RIGHT (moving content LEFT), opposite to MOUSEEVENTF_WHEEL and macOS
+  // natural pan deltaX (06-07).
+  const double hwheel_dx = -dx;
   if (st.scroll_rem_y * dy < 0.0) st.scroll_rem_y = 0.0;
-  if (st.scroll_rem_x * dx < 0.0) st.scroll_rem_x = 0.0;
+  if (st.scroll_rem_x * hwheel_dx < 0.0) st.scroll_rem_x = 0.0;
   st.scroll_rem_y += dy * kUnitsPerPixel;
-  st.scroll_rem_x += dx * kUnitsPerPixel;
+  st.scroll_rem_x += hwheel_dx * kUnitsPerPixel;
   const int uy = static_cast<int>(st.scroll_rem_y);
   const int ux = static_cast<int>(st.scroll_rem_x);
   st.scroll_rem_y -= uy;

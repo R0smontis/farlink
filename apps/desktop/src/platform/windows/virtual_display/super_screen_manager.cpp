@@ -679,6 +679,7 @@ void SuperScreenManager::Complete(const PendingRequest& request, bool accepted,
 
 void SuperScreenManager::FinishEnable() {
   phase_ = Phase::active;
+  active_health_failures_ = 0;
   phase_started_tick_ = GetTickCount64();
   Complete(in_flight_, true);
   in_flight_ = {};
@@ -894,8 +895,14 @@ void SuperScreenManager::Update(
     case Phase::active:
       if (GetTickCount64() - phase_started_tick_ >= 1000) {
         phase_started_tick_ = GetTickCount64();
-        if (!IsActivePrimaryDisplay(display_device_) || !CurrentMode(display_device_, applied_mode_))
-          StartRollback(kVirtualFailed, true);
+        if (!IsActivePrimaryDisplay(display_device_) || !CurrentMode(display_device_, applied_mode_)) {
+          if (++active_health_failures_ >= 3) {
+            active_health_failures_ = 0;
+            StartRollback(kVirtualFailed, true);
+          }
+        } else {
+          active_health_failures_ = 0;
+        }
       }
       return;
     case Phase::restoring_topology:

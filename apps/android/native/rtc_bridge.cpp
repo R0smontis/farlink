@@ -96,7 +96,7 @@ struct Session {
       }};
 
   void Event(int type, const char* data, size_t size) {
-    if (stopping || !owner || !event_method || !data || size > 2 * 1024 * 1024) return;
+    if (stopping || !owner || !event_method || !data || size > 4 * 1024 * 1024) return;
     Environment scope;
     if (!scope.env) return;
     jbyteArray bytes = scope.env->NewByteArray(static_cast<jsize>(size));
@@ -236,7 +236,8 @@ void Data(const char* data, size_t size, const char*, size_t,
       ctx->owner->Event(4, data, size);
       return;
     }
-    if (message.is_object() && message.value("type", json{}) == "automation_result") {
+    if (message.is_object() && (message.value("type", json{}) == "automation_result" ||
+                                message.value("type", json{}) == "deskhub_preview_status")) {
       if (size <= 131072) {
         ctx->owner->Event(4, data, size);
       }
@@ -249,7 +250,7 @@ void Data(const char* data, size_t size, const char*, size_t,
       const int w = message.value("width", 0);
       const int h = message.value("height", 0);
       const std::string piece = message.value("data", std::string{});
-      if (id && total > 0 && total <= 32 && idx < total && w > 0 && h > 0 && !piece.empty()) {
+      if (id && total > 0 && total <= 64 && idx < total && w > 0 && h > 0 && !piece.empty()) {
         std::string completed;
         {
           std::lock_guard<std::mutex> lock(ctx->owner->wallpaper_chunk_mutex);
@@ -389,7 +390,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
   p.video_quality = MiniRtcVideoQualityMedium;
   p.video_frame_rate = 60;
-  p.video_degradation_preference = MiniRtcVideoDegradationPreference::Balanced;
+  p.video_degradation_preference = MiniRtcVideoDegradationPreference::MaintainResolution;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
   p.on_signal_exchange = SignalExchange;
@@ -530,12 +531,17 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(directEndpoint)(JNIEnv* env, jcl
   return env->NewStringUTF(endpoint.c_str());
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
-    JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password) {
+    JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password,
+    jstring connection_mode) {
   auto* s = From(handle);
   if (!s || s->stopping || s->controller) return false;
   s->controller_login = "C-" + String(env, identity);
   s->remote = String(env, remote);
   auto params = Parameters(s, true);
+  const auto mode = String(env, connection_mode);
+  if (mode == "p2p" || mode == "direct") params.turn_mode = MiniRtcTurnDisabled;
+  else if (mode == "relay") params.turn_mode = MiniRtcTurnForceUdp;
+  else if (mode != "auto") return false;
   s->controller = MiniRtcCreatePeer(&params);
   if (!s->controller) return false;
   MiniRtcAddAudioStream(s->controller, kAudioStream);

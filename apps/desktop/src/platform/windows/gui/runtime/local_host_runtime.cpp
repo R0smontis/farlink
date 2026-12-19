@@ -57,7 +57,6 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
       type == "automation" && action.value("method", std::string{}) == "desktop";
   const bool user_control = type == "file_browser" || type == "shell_drag" ||
       desktop_automation ||
-      type == static_cast<int>(ControlType::remote_annotation) ||
       type == static_cast<int>(ControlType::privacy_command);
   if (!local_gui_file_transfer_.load() &&
       (stream == file_label_ || stream == file_feedback_label_ ||

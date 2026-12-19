@@ -346,6 +346,12 @@ class FarlinkTokens {
     final brightness = ShadTheme.of(context).brightness;
     return forPalette(brightness, FarlinkAccent.glacierBlue);
   }
+
+  static FarlinkAccent accentOf(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<FarlinkThemeScope>();
+    return scope?.accent ?? FarlinkAccent.glacierBlue;
+  }
 }
 
 class FarlinkThemeScope extends InheritedWidget {

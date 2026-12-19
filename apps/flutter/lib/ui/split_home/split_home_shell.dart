@@ -275,8 +275,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final active = appState.activeSession;
     if (active != null &&
         active.isConnected &&
-        (appState.mobileViewer ||
-            ctrl.sessionForDevice(device)?.remoteId == active.remoteId)) {
+        ctrl.sessionForDevice(device)?.remoteId == active.remoteId) {
       if (appState.mobileViewer) {
         unawaited(
           ctrl.launchRemoteAppWhenReady(
@@ -298,9 +297,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     if (!mounted) return;
     final remoteId = ref.read(farlinkControllerProvider).activeSessionId;
     if (remoteId == null ||
-        (!appState.mobileViewer &&
-            remoteId == previous &&
-            ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
+        (remoteId == previous && ctrl.sessionForDevice(device)?.remoteId != remoteId)) {
       return;
     }
     unawaited(
@@ -323,13 +320,10 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final snapshot = appState.snapshot;
     final trusted = _isTrustedDevice(snapshot, device);
 
-    final preferDirect = device.preferredConnectionMode == 'direct';
-    final lanAddr = device.preferredLanAddress.isNotEmpty
-        ? device.preferredLanAddress
-        : device.lanAddress;
-    final lanPort = device.preferredLanAddress.isNotEmpty
-        ? device.preferredLanPort
-        : device.lanPort;
+    final preference = ctrl.connectionPreference(device);
+    final preferDirect = preference.mode == 'direct';
+    final lanAddr = preference.address;
+    final lanPort = preference.port;
 
     if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
       if (trusted || device.hasSavedPassword) {

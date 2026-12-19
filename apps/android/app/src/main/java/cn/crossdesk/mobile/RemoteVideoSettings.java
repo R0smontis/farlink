@@ -16,8 +16,25 @@ final class RemoteVideoSettings {
         return validFrameRate(fps) ? fps : 60;
     }
     static boolean validFrameRate(int frameRate){return frameRate==30||frameRate==60||frameRate==90||frameRate==120||frameRate==144;}
-    static int wireQualityForPreset(int preset){return preset<=2?2:preset==3?1:0;}
-    static int presetForWireQuality(int quality){return quality>=2?0:quality==1?3:4;}
+    static int wireQualityForPreset(int preset){return preset<=1?2:preset==2?1:0;}
+    static int presetForWireQuality(int quality){return quality>=2?0:quality==1?2:3;}
+    private static final int[] SHORT_EDGE = {0, 1440, 1080, 720, 480};
+    private static final int[] CAP_MBPS = {60, 30, 16, 6, 3};
+
+    static JSONObject subscription(int preset, int fps, long id, int width, int height,
+                                   boolean audio, boolean watchOnly) throws org.json.JSONException {
+        int edge = SHORT_EDGE[preset];
+        if (width < 2 || height < 2) { width = 3840; height = 2160; }
+        double scale = edge == 0 || Math.min(width, height) <= edge
+                ? 0 : (double) edge / Math.min(width, height);
+        return new JSONObject().put("type", "deskhub_preview").put("version", 2)
+                .put("request_id", id).put("fps", 60).put("frame_rate", fps)
+                .put("quality", wireQualityForPreset(preset)).put("preference", 1)
+                .put("adaptive_resolution", false).put("watch_only", watchOnly).put("audio", audio)
+                .put("width", 2 * Math.round(width * scale / 2))
+                .put("height", 2 * Math.round(height * scale / 2))
+                .put("max_bitrate_bps", CAP_MBPS[preset] * 1000000);
+    }
     static String[] preferences(){return new String[]{L10n.tr("帧率优先"),L10n.tr("画质优先"),L10n.tr("平衡")};}
     static String[] details(){return new String[]{
         L10n.tr("优先保持画面流畅，带宽或编码压力较大时会更积极地降低分辨率。"),
@@ -36,11 +53,12 @@ final class RemoteVideoSettings {
     Values selection,applied;
     long requestId,appliedRequestId;
 
-    // Flutter presets 0, 1 and 2 share a wire value. Keep the original choice
+    // Several Flutter presets share a wire quality. Keep the exact choice
     // and desired cadence independent of the host's acknowledged values.
     private final SharedPreferences settings;
     int requestedPreset, requestedFps;
     private int pendingPreset = -1, pendingFps;
+    int selectedPreset() { return pendingPreset >= 0 ? pendingPreset : requestedPreset; }
 
     RemoteVideoSettings(SharedPreferences settings) { this(1, 1920, settings); }
     Values requestedTarget() {
@@ -56,7 +74,7 @@ final class RemoteVideoSettings {
         int nextPreset = preset != null ? preset : editing ? pendingPreset : requestedPreset;
         int nextFps = fps != null ? fps : editing ? pendingFps : requestedFps;
         if (nextPreset < 0 || nextPreset > 4 || !validFrameRate(nextFps)) return -1;
-        long id = begin(new Values(wireQualityForPreset(nextPreset), Math.min(nextFps, maxFps()), selection.preference));
+        long id = begin(new Values(wireQualityForPreset(nextPreset), Math.min(nextFps, maxFps()), 1));
         if (id >= 0) {
             pendingPreset = nextPreset;
             pendingFps = nextFps;

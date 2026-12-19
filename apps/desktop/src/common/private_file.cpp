@@ -26,7 +26,7 @@ namespace {
 void Require(bool ok, const char* error) {
   if (!ok) throw std::runtime_error(error);
 }
-constexpr size_t kMaxPrivateFileSize = 64 * 1024;
+constexpr size_t kMaxPrivateFileSize = 2 * 1024 * 1024;
 #ifndef _WIN32
 struct FileDescriptor {
   int value;
@@ -78,6 +78,7 @@ PSECURITY_DESCRIPTOR PrivateSecurityDescriptor(bool directory) {
 }  // namespace
 
 void Write(const std::filesystem::path& path, const std::string& text) {
+  Require(text.size() <= kMaxPrivateFileSize, "private file too large");
   const auto temporary = path.parent_path() / (".write-" + RandomSuffix());
 #ifdef _WIN32
   auto descriptor = PrivateSecurityDescriptor(false);

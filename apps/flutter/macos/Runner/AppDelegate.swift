@@ -5,9 +5,16 @@ import FlutterMacOS
 class AppDelegate: FlutterAppDelegate {
   private var statusItem: NSStatusItem?
   private let statusMenu = NSMenu()
+  private var backgroundActivity: NSObjectProtocol?
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
     super.applicationDidFinishLaunching(notification)
+    // Keep signaling, P2P hole punching, and headless Quick Launch / automation
+    // responsive when the main window is closed to the menu-bar tray (no App Nap).
+    backgroundActivity = ProcessInfo.processInfo.beginActivity(
+      options: [.userInitiatedAllowingIdleSystemSleep],
+      reason: "Farlink remote desktop host and signaling service"
+    )
     installStatusItem()
   }
 

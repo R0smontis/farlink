@@ -4,6 +4,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/route_preferences.dart';
 import '../../theme/farlink_theme.dart';
 
 /// 设备偏好设置编辑弹窗（预设连接方式：自动 / 直连 / 打洞 / 中继，及默认画质与帧率）。
@@ -22,12 +23,13 @@ class _DevicePreferencesDialogState
   late String _connectionMode;
   late TextEditingController _lanAddrCtrl;
   late TextEditingController _lanPortCtrl;
-  late int _qualityPreset;
-  late int _targetFps;
+  late String _route;
+  late final Map<String, RouteQuality> _profiles;
+  RouteQuality get _quality => _profiles[_route]!;
   String? _errorText;
 
   static const _modes = [
-    ('auto', '自动', '优先尝试直连与 P2P 打洞，失败时自动回退中继'),
+    ('auto', '自动', '局域网优先直连，跨网先中继并持续尝试 P2P 打洞'),
     ('direct', '直连', '直接连接目标局域网 IP 与端口'),
     ('p2p', '打洞', '仅通过 P2P 打洞建立连接，不使用中继'),
     ('relay', '中继', '强制通过安全中继服务器转发流量'),
@@ -41,26 +43,20 @@ class _DevicePreferencesDialogState
     (4, '省流'),
   ];
 
-  static const _fpsOptions = [30, 60, 120, 144];
+  static const _fpsOptions = routeFrameRates;
 
   @override
   void initState() {
     super.initState();
     final d = widget.device;
-    _connectionMode = d.preferredConnectionMode.isNotEmpty
-        ? d.preferredConnectionMode
-        : (d.lan ? 'direct' : 'auto');
-    _lanAddrCtrl = TextEditingController(
-      text: d.preferredLanAddress.isNotEmpty
-          ? d.preferredLanAddress
-          : d.lanAddress,
-    );
-    final initialPort = d.preferredLanAddress.isNotEmpty
-        ? d.preferredLanPort
-        : (d.lanPort > 0 ? d.lanPort : 52888);
-    _lanPortCtrl = TextEditingController(text: '$initialPort');
-    _qualityPreset = d.preferredQualityPreset;
-    _targetFps = _fpsOptions.contains(d.preferredFps) ? d.preferredFps : 60;
+    final controller = ref.read(farlinkControllerProvider.notifier);
+    final pref = controller.connectionPreference(d);
+    _connectionMode = _modes.any((e) => e.$1 == pref.mode) ? pref.mode : 'auto';
+    _lanAddrCtrl = TextEditingController(text: pref.address);
+    _lanPortCtrl = TextEditingController(text: '${pref.port}');
+    _route = d.lan || _connectionMode == 'direct' ? 'lan'
+        : _connectionMode == 'relay' ? 'relay' : 'direct';
+    _profiles = {for (final route in routeNames.keys) route: controller.deviceQuality(d, route)};
   }
 
   @override
@@ -82,17 +78,17 @@ class _DevicePreferencesDialogState
       setState(() => _errorText = '直连模式请填写目标局域网地址');
       return;
     }
-    final ok = ref
-        .read(farlinkControllerProvider.notifier)
-        .updateDevicePreferences(
-          device: widget.device,
-          connectionMode: _connectionMode,
-          lanAddress: addr,
-          lanPort: port,
-          qualityPreset: _qualityPreset,
-          targetFps: _targetFps,
-        );
+    final controller = ref.read(farlinkControllerProvider.notifier);
+    final ok = controller.updateDevicePreferences(
+      device: widget.device,
+      connectionMode: _connectionMode,
+      lanAddress: addr,
+      lanPort: port,
+      qualityPreset: _profiles[widget.device.lan ? 'lan' : 'direct']!.preset,
+      targetFps: _profiles[widget.device.lan ? 'lan' : 'direct']!.fps,
+    );
     if (ok && mounted) {
+      controller.saveRouteProfiles(widget.device, _profiles);
       Navigator.of(context).pop(true);
     }
   }
@@ -116,7 +112,7 @@ class _DevicePreferencesDialogState
       ],
       child: SizedBox(
         width: 420,
-        child: Column(
+        child: SingleChildScrollView(child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -138,6 +134,12 @@ class _DevicePreferencesDialogState
                       selected: _connectionMode == mode,
                       onTap: () => setState(() {
                         _connectionMode = mode;
+                        _route = switch (mode) {
+                          'direct' => 'lan',
+                          'relay' => 'relay',
+                          'p2p' => 'direct',
+                          _ => _route,
+                        };
                         _errorText = null;
                       }),
                     ),
@@ -199,6 +201,19 @@ class _DevicePreferencesDialogState
               ),
             ],
             const SizedBox(height: 14),
+            const Text('按线路分别记忆画质和帧率'),
+            const SizedBox(height: 8),
+            Row(children: [
+              for (final entry in routeNames.entries) ...[
+                if (entry.key != 'lan') const SizedBox(width: 6),
+                Expanded(child: _ChoiceChip(
+                  label: '${entry.value}画质',
+                  selected: _route == entry.key,
+                  onTap: () => setState(() => _route = entry.key),
+                )),
+              ],
+            ]),
+            const SizedBox(height: 14),
             Text(
               '预设画质档位',
               style: TextStyle(
@@ -214,8 +229,8 @@ class _DevicePreferencesDialogState
                   Expanded(
                     child: _ChoiceChip(
                       label: label,
-                      selected: _qualityPreset == preset,
-                      onTap: () => setState(() => _qualityPreset = preset),
+                      selected: _quality.preset == preset,
+                      onTap: () => setState(() => _profiles[_route] = RouteQuality(preset, _quality.fps)),
                     ),
                   ),
                   if (preset != 4) const SizedBox(width: 6),
@@ -238,8 +253,9 @@ class _DevicePreferencesDialogState
                   Expanded(
                     child: _ChoiceChip(
                       label: '$fps fps',
-                      selected: _targetFps == fps,
-                      onTap: () => setState(() => _targetFps = fps),
+                      selected: _quality.fps == fps,
+                      onTap: () => setState(() => _profiles[_route] =
+                          RouteQuality(_quality.preset, fps, customBps: _quality.customBps)),
                     ),
                   ),
                   if (fps != _fpsOptions.last) const SizedBox(width: 6),
@@ -254,7 +270,7 @@ class _DevicePreferencesDialogState
               ),
             ],
           ],
-        ),
+        )),
       ),
     );
   }
@@ -288,14 +304,14 @@ class _ChoiceChip extends StatelessWidget {
               color: selected ? tokens.brandBlue : tokens.border,
             ),
           ),
-          child: Text(
+          child: FittedBox(fit: BoxFit.scaleDown, child: Text(
             label,
             style: TextStyle(
               fontSize: 12,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
               color: selected ? tokens.keycapText : tokens.textPrimary,
             ),
-          ),
+          )),
         ),
       ),
     );

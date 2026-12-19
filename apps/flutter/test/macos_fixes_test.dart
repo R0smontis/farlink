@@ -269,7 +269,9 @@ void main() {
 
     expect(ctrl.prefUpdates.single.deviceId, '300000003');
     expect(ctrl.prefUpdates.single.connectionMode, 'relay');
-    expect(ctrl.prefUpdates.single.targetFps, 120);
+    expect(ctrl.deviceQuality(device, 'relay').fps, 120);
+    expect(ctrl.deviceQuality(device, 'direct').fps, 60);
+    expect(ctrl.deviceQuality(device, 'lan').fps, 60);
   });
 
   testWidgets(

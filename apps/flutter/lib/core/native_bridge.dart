@@ -251,9 +251,15 @@ class FarlinkNativeBridge {
     required String password,
     required bool viewOnly,
     required bool rememberPassword,
+    required String connectionMode,
+    required int preset,
+    required int fps,
     String savedDeviceId = '',
   }) async =>
       (await _channel.invokeMethod<int>('mobileConnect', {
+        'connectionMode': connectionMode,
+        'preset': preset,
+        'fps': fps,
         'attempt': attempt,
         'host': host,
         'port': port,
@@ -322,6 +328,67 @@ class FarlinkNativeBridge {
 
   static Future<void> disconnectMobile(int attempt) =>
       _channel.invokeMethod<void>('mobileDisconnect', {'attempt': attempt});
+
+  static Future<bool> connectMobileProbe({
+    required String connectionMode,
+    required int attempt,
+    required String host,
+    required int port,
+    required String remoteId,
+    required String password,
+    required bool rememberPassword,
+  }) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileProbeConnect', {
+            'connectionMode': connectionMode,
+            'attempt': attempt,
+            'host': host,
+            'port': port,
+            'remoteId': remoteId,
+            'password': password,
+            'rememberPassword': rememberPassword,
+          }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  static Future<void> disconnectMobileProbe(int attempt) async {
+    if (!isMobile) return;
+    try {
+      await _channel.invokeMethod<void>('mobileProbeDisconnect', {
+        'attempt': attempt,
+      });
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  static Future<bool> mobileProbeCommand(
+    int attempt,
+    String action, [
+    Map<String, dynamic> args = const {},
+  ]) async {
+    if (!isMobile) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileProbeCommand', {
+            'attempt': attempt,
+            'action': action,
+            ...args,
+          }) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   static Future<void> stopMobile() => _channel.invokeMethod<void>('mobileStop');
 

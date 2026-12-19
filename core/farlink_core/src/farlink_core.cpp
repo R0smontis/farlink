@@ -926,32 +926,41 @@ class FarlinkCoreEngine : public GuiRuntime {
         (target_fps > 0 && !IsValidVideoFrameRate(target_fps))) return -2;
     // Chroma is negotiated when the peer is created, not a live encoder setting.
     if (true_color >= 0 && session->true_color_444_ != (true_color != 0)) return -2;
+    // The legacy signal preference seeds P2P only. Applying a relay or
+    // same-subnet profile must not overwrite that seed on the next connection.
+    const auto route = session->traversal_mode_.load();
+    const bool persist = route != MiniRtcTraversalMode::MiniRtcTraversalRelay &&
+        (route != MiniRtcTraversalMode::MiniRtcTraversalLan || session->lan_session_);
     const auto& key = session->device_preference_key_;
     if (quality_preset >= 0) {
       session->video_quality_preset_.store(quality_preset,
                                            std::memory_order_relaxed);
-      if (!key.empty()) config_center_->SetVideoQualityPreset(key, quality_preset);
+      if (persist && !key.empty()) config_center_->SetVideoQualityPreset(key, quality_preset);
+      std::lock_guard lock(session->video_settings_mutex_);
+      session->video_settings_.quality = VideoQualityPresetWireQuality(ClampVideoQualityPreset(quality_preset));
     }
     if (target_fps > 0) {
       std::lock_guard lock(session->video_settings_mutex_);
       session->requested_video_frame_rate_ = target_fps;
       session->video_settings_.frame_rate = target_fps;
-      if (!key.empty()) config_center_->SetDeviceVideoFrameRatePreference(key, target_fps);
+      if (persist && !key.empty()) config_center_->SetDeviceVideoFrameRatePreference(key, target_fps);
     }
     if (bitrate_cap_bps >= 0) {
       session->video_bitrate_cap_bps_.store(bitrate_cap_bps,
                                             std::memory_order_relaxed);
-      session->custom_bitrate_enabled_.store(bitrate_cap_bps > 0,
+      session->custom_bitrate_enabled_.store(quality_preset < 0 && bitrate_cap_bps > 0,
                                              std::memory_order_relaxed);
       if (bitrate_cap_bps > 0) {
         session->custom_bitrate_mbps_.store(
             std::max(1, bitrate_cap_bps / 1000000), std::memory_order_relaxed);
       }
-      if (!key.empty()) {
+      if (persist && !key.empty()) {
         config_center_->SetVideoBitrateCapBps(key, bitrate_cap_bps);
-        config_center_->SetCustomBitrateEnabled(key, false);
+        config_center_->SetCustomBitrateEnabled(key, quality_preset < 0 && bitrate_cap_bps > 0);
       }
     }
+    if (route == MiniRtcTraversalMode::MiniRtcTraversalRelay && quality_preset >= 0)
+      session->relay_profile_applied_ = true;
     SuperScreenCommand active_super_screen;
     bool refresh_super_screen = false;
     {
@@ -1229,11 +1238,15 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto reply = [](bool ok, const std::string& error = {}) {
       return Json{{"ok", ok}, {"error", error}}.dump();
     };
-    if (request.size() > 4096) return reply(false, "invalid_request");
+    // Annotation strokes carry up to hundreds of normalized [x, y] pairs;
+    // non-annotation control commands stay bounded at 4 KiB below.
+    if (request.size() > 65536) return reply(false, "invalid_request");
     const auto command = Json::parse(request, nullptr, false);
     if (!command.is_object() || !command.contains("op") || !command["op"].is_string())
       return reply(false, "invalid_request");
     const auto& op = command["op"].get_ref<const std::string&>();
+    if (op != "send_annotation" && request.size() > 4096)
+      return reply(false, "invalid_request");
     if (LocalClientLocked() && op != "disconnect_incoming" &&
         !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
       return reply(false, "app_locked");
@@ -1567,28 +1580,24 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
       return Json{{"ok", true}}.dump();
     }
-    if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
-    if (op == "trackpad_gesture") {
-      const auto kind_it = command.find("kind");
-      if (kind_it == command.end() || !kind_it->is_string()) {
-        return reply(false, "invalid_request");
-      }
-      Json payload{
-          {"type", static_cast<int>(ControlType::trackpad_gesture)},
-          {"kind", kind_it->get<std::string>()},
-          {"phase", command.value("phase", 1)},
-          {"display_id", command.value("display_id", session->selected_display_)},
-          {"x", command.value("x", 0.5)},
-          {"y", command.value("y", 0.5)},
-          {"delta", command.value("delta", 0.0)},
-          {"dx", command.value("dx", 0.0)},
-          {"dy", command.value("dy", 0.0)},
-      };
-      return SendSessionControl(*session, payload.dump()) == 0
-                 ? Json{{"ok", true}}.dump()
-                 : reply(false, "send_failed");
-    }
     if (op == "list_installed_apps" || op == "launch_app") {
+      // Headless data-only connections (08-03, 08-04, 08-06) may query installed
+      // apps and launch apps as soon as the reliable control channel is ready,
+      // without requiring interactive mouse/video readiness or !watch_only_.
+      if (!session || session->closing_ ||
+          session->connection_status_ != MiniRtcConnectionConnected ||
+          !session->peer_ || !session->peer_events_ ||
+          !session->peer_events_->IsActive() ||
+          !session->peer_events_->DataAllowed() ||
+          session->view_only_locked_.load()) {
+        return reply(false, "session_not_allowed");
+      }
+      // ICE connected can precede host admission. Wait for that host's
+      // capability announcement before sending a non-idempotent launch.
+      {
+        std::lock_guard lock(session->remote_version_mutex_);
+        if (!session->remote_host_info_received_) return reply(false, "host_not_ready");
+      }
       Json arguments;
       if (op == "launch_app") {
         const auto application = command.find("application");
@@ -1611,12 +1620,31 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
       if (!++next_automation_request_) ++next_automation_request_;
       const auto id = next_automation_request_;
-      // The host runs this through its desktop automation and answers with an
-      // automation_result that carries the same id.
       const auto message = Json{{"type", "automation"}, {"version", 1}, {"id", id},
           {"method", "desktop"}, {"arguments", std::move(arguments)}}.dump();
       if (SendSessionControl(*session, message) != 0) return reply(false, "send_failed");
       return Json{{"ok", true}, {"request_id", id}}.dump();
+    }
+    if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "trackpad_gesture") {
+      const auto kind_it = command.find("kind");
+      if (kind_it == command.end() || !kind_it->is_string()) {
+        return reply(false, "invalid_request");
+      }
+      Json payload{
+          {"type", static_cast<int>(ControlType::trackpad_gesture)},
+          {"kind", kind_it->get<std::string>()},
+          {"phase", command.value("phase", 1)},
+          {"display_id", command.value("display_id", session->selected_display_)},
+          {"x", command.value("x", 0.5)},
+          {"y", command.value("y", 0.5)},
+          {"delta", command.value("delta", 0.0)},
+          {"dx", command.value("dx", 0.0)},
+          {"dy", command.value("dy", 0.0)},
+      };
+      return SendSessionControl(*session, payload.dump()) == 0
+                 ? Json{{"ok", true}}.dump()
+                 : reply(false, "send_failed");
     }
 
     if (op == "create_virtual_display" || op == "release_virtual_display") {
@@ -4023,7 +4051,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!watch_only) return;
     session.RevokeClipboardFileOffer();
     session.watch_only_.store(true);
-    session.view_only_locked_.store(true);
+    session.view_only_locked_.store(false);
     session.control_mouse_ = false;
     session.enable_mouse_control_ = false;
   }
@@ -4308,7 +4336,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       const bool relay_throttled = RelayQuality::Throttled(*s);
       const auto preset = relay_throttled ? RelayQuality::kPreset
           : ClampVideoQualityPreset(s->video_quality_preset_.load());
-      const bool adaptive = s->adaptive_resolution_.load();
+      constexpr bool adaptive = false;
       int fps;
       {
         std::lock_guard settings_lock(s->video_settings_mutex_);

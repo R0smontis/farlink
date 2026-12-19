@@ -25,9 +25,10 @@ json DesktopAutomation::ListInstalledApps(const json& request) {
   // A Start menu holds several hundred shortcuts, and names outside ASCII sort
   // last. The bound only keeps a broken profile off the control channel.
   constexpr size_t kMaxApps = 2000;
-  // Keep every response safely below KCP's 127-fragment cap (~139 KiB at 1150 B MTU)
-  // and kMaxClipboardBytes (128 KiB), otherwise ikcp_send returns -2 and drops the page.
-  constexpr size_t kPageBudgetBytes = 92 * 1024;
+  // Keep every response safely below RtpDataSender's 64-packet ring buffer
+  // (~24 KiB = ~20 KCP segments at 1150 B MTU); 92 KiB (~84 segments) burst-dropped
+  // tail segments in RtpDataSender and stalled Mac icon loading after page 0 (08-04).
+  constexpr size_t kPageBudgetBytes = 24 * 1024;
 
   const auto offset = request.value("offset", size_t{0});
   const auto limit = request.value("limit", kMaxApps);

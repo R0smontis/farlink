@@ -8,6 +8,9 @@
 
 #include <stream_names.h>
 
+#ifdef _WIN32
+#include "interactive_desktop.h"
+#endif
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -84,9 +87,13 @@ void GuiRuntime::HandleSuperScreenAction(const std::string& remote_id,
   }
   if (action.type != ControlType::super_screen || !source ||
       (source_id != control_data_label_ && source_id != kWebControlStream) ||
-      !IsAuthorizedController(remote_id) || unattended_host_ ||
-      (managed_host_frontend_ && !source->IsDirect()))
+      !IsAuthorizedController(remote_id) || (managed_host_frontend_ && !source->IsDirect()))
     return;
+#ifdef _WIN32
+  if (unattended_host_ && !IsCurrentSessionUserDesktopActive()) return;
+#else
+  if (unattended_host_) return;
+#endif
   const auto events = ControllerEvents(remote_id);
   if (events.get() != source || !source->DataAllowed()) return;
   const auto controllers = ConnectedControllers();
@@ -131,7 +138,8 @@ void GuiRuntime::HandleSuperScreenChanges() {
     if (stopping_ || !source || !source->IsActive() || !source->DataAllowed() ||
         source != ControllerEvents(request.remote_id) ||
         !IsAuthorizedController(request.remote_id) ||
-        (managed_host_frontend_ && !source->IsDirect()) || unattended_host_)
+        (managed_host_frontend_ && !source->IsDirect()) ||
+        (unattended_host_ && !IsCurrentSessionUserDesktopActive()))
       continue;
     // Both features rewrite the desktop topology. Retire the session output
     // first and apply this request once Windows has removed it.
@@ -150,7 +158,8 @@ void GuiRuntime::HandleSuperScreenChanges() {
   }
 
   const auto owner_active = [this](const std::string& remote_id) {
-    if (stopping_ || unattended_host_ || !IsAuthorizedController(remote_id))
+    if (stopping_ || (unattended_host_ && !IsCurrentSessionUserDesktopActive()) ||
+        !IsAuthorizedController(remote_id))
       return false;
     const auto events = ControllerEvents(remote_id);
     if (!events || !events->IsActive() || !events->DataAllowed() ||

@@ -184,17 +184,26 @@ bool RestorePhysicalDisplayTopology(const DisplayTopologySnapshot& topology,
     SetError(error, "super_screen_topology_backup_empty");
     return false;
   }
+  const auto wait_for_physical = [] {
+    for (int i = 0; i < 16; ++i) {
+      if (HasActivePhysicalDisplay()) return true;
+      Sleep(125);
+    }
+    return HasActivePhysicalDisplay();
+  };
   const LONG rc = SetDisplayConfig(
       static_cast<UINT32>(topology.paths.size()),
       const_cast<DISPLAYCONFIG_PATH_INFO*>(topology.paths.data()),
       static_cast<UINT32>(topology.modes.size()),
       const_cast<DISPLAYCONFIG_MODE_INFO*>(topology.modes.data()),
       SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-  if (rc == ERROR_SUCCESS && HasActivePhysicalDisplay()) return true;
+  if (rc == ERROR_SUCCESS && wait_for_physical()) return true;
   // After a reboot or GPU re-enumeration the recorded adapter LUIDs may no
   // longer exist. Our temporary layout was never saved to the CCD database.
   if (SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT) ==
-          ERROR_SUCCESS && HasActivePhysicalDisplay()) return true;
+          ERROR_SUCCESS && wait_for_physical()) return true;
+  if (SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND) ==
+          ERROR_SUCCESS && wait_for_physical()) return true;
   SetError(error, rc == ERROR_SUCCESS ? "super_screen_physical_display_not_restored"
       : "super_screen_topology_restore_failed:" + std::to_string(rc));
   return false;

@@ -32,6 +32,7 @@
 #endif
 
 #if _WIN32
+#include "interactive_desktop.h"
 #include "interactive_state.h"
 #include "service_host.h"
 #endif
@@ -850,9 +851,8 @@ void PeerEventHandler::OnNetStatusReport(
   }
   if (props->traversal_mode_ != mode) {
     props->net_traffic_stats_.ResetLatency();
+    props->relay_profile_applied_ = false;
     props->traversal_mode_ = mode;
-    // Smart mode demands an economical stream on a relay and the saved
-    // quality on a direct path.
     props->preview_needs_sync_ = true;
     LOG_INFO("Net mode: [{}]", int(props->traversal_mode_.load()));
   }
@@ -923,12 +923,20 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.display_resolutions = QueryHostDisplayResolutions();
   const bool owns_capture = !managed_host_frontend_ || direct_controller;
   if (!owns_capture) OmitDisplaySourceCapabilities(action.display_resolutions);
-  action.i.supports_session_virtual_display = owns_capture && !unattended_host_ && devices_.SessionVirtualSupported();
+  const bool interactive_desktop_ready =
+#ifdef _WIN32
+      !unattended_host_ || IsCurrentSessionUserDesktopActive();
+#else
+      !unattended_host_;
+#endif
+  action.i.supports_session_virtual_display =
+      owns_capture && interactive_desktop_ready && devices_.SessionVirtualSupported();
 #ifdef _WIN32
   action.i.supports_super_screen =
-      owns_capture && !unattended_host_ && devices_.SuperScreenSupported();
+      owns_capture && interactive_desktop_ready && devices_.SuperScreenSupported();
 #endif
-  action.i.supports_display_mode_restore = owns_capture && !unattended_host_ && !action.display_resolutions.empty();
+  action.i.supports_display_mode_restore =
+      owns_capture && interactive_desktop_ready && !action.display_resolutions.empty();
   action.i.supports_microphone_playback = owns_capture && MicrophonePlaybackSupported();
   action.i.microphone_playback_allowed = action.i.supports_microphone_playback &&
       microphone_playback_allowed_.load();

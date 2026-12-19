@@ -203,7 +203,7 @@ void main() {
     expect(mobile.disconnected, isEmpty);
   });
 
-  testWidgets('watch-only lock and rejected credentials never enable input', (
+  testWidgets('watch-only can return to control unless locked and rejected credentials block input', (
     tester,
   ) async {
     final mobile = _Mobile(tester);
@@ -211,15 +211,20 @@ void main() {
     await mobile.connect('read-only', viewOnly: true);
     await tester.pumpAndSettle();
     final center = mobile.center;
-    mobile.controller.setWatchOnly(false);
-    await tester.pumpAndSettle();
+    // Direct entry into watch-only mode starts read-only (05-07): input is blocked
+    // until the user explicitly returns to control.
     final touch = TestPointer(61, PointerDeviceKind.touch);
     final mouse = TestPointer(62, PointerDeviceKind.mouse);
     await mobile.send(mouse.hover(center));
     await mobile.send(touch.down(center));
-    await mobile.send(touch.move(center + const Offset(5, 0)));
     await mobile.send(touch.up());
     expect(mobile.commands, isEmpty);
+
+    // Exiting watch-only mode via setWatchOnly(false) transitions back to control.
+    await mobile.watchOnly(false);
+    await tester.pumpAndSettle();
+    expect(mobile.controller.state.activeSession?.watchOnly, isFalse);
+    mobile.commands.clear();
 
     await mobile.notice({'status': 'failed', 'credentialRejected': true});
     await tester.pumpAndSettle();

@@ -3002,6 +3002,74 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   // 0 = undecided, 1 = scroll, 2 = pinch (strictly mutually exclusive per gesture)
   int _panZoomMode = 0;
   bool _pinchModifierHeld = false;
+  Duration? _lastPanZoomStamp;
+  Duration? _lastPanMoveStamp;
+  double _panVelX = 0.0;
+  double _panVelY = 0.0;
+  Offset _inertiaPosition = Offset.zero;
+  Timer? _inertiaTimer;
+  DateTime? _lastInertiaTickAt;
+
+  void _stopTrackpadInertia({bool emitPhaseEnd = true}) {
+    final timer = _inertiaTimer;
+    if (timer == null) return;
+    timer.cancel();
+    _inertiaTimer = null;
+    _lastInertiaTickAt = null;
+    if (emitPhaseEnd && mounted && widget.onTrackpadScroll != null) {
+      widget.onTrackpadScroll!(_inertiaPosition, 0, 0, 2);
+    }
+  }
+
+  void _startTrackpadInertia(Offset position) {
+    final speed = Offset(_panVelX, _panVelY).distance;
+    if (!speed.isFinite || speed < 90.0) {
+      widget.onTrackpadScroll?.call(position, 0, 0, 2);
+      return;
+    }
+    _inertiaTimer?.cancel();
+    _inertiaPosition = position;
+    _lastInertiaTickAt = DateTime.now();
+    _inertiaTimer = Timer.periodic(const Duration(milliseconds: 8), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        _inertiaTimer = null;
+        return;
+      }
+      final now = DateTime.now();
+      final prev = _lastInertiaTickAt ?? now;
+      _lastInertiaTickAt = now;
+      final dtSec =
+          (now.difference(prev).inMicroseconds / 1000000.0).clamp(0.002, 0.05);
+      final stepX = _panVelX * dtSec;
+      final stepY = _panVelY * dtSec;
+      // Native macOS NSScrollView momentum time constant (~325 ms).
+      final decay = math.exp(-dtSec / 0.325);
+      _panVelX *= decay;
+      _panVelY *= decay;
+      if (widget.onTrackpadScroll != null) {
+        if (stepX.abs() >= 0.08 || stepY.abs() >= 0.08) {
+          widget.onTrackpadScroll!(
+            _inertiaPosition,
+            stepX * 1.8,
+            stepY * 1.8,
+            1,
+          );
+        }
+      } else {
+        const trackpadGain = 2.4;
+        if (stepY.abs() >= 0.08) {
+          _send(7, _inertiaPosition, stepY * trackpadGain);
+        }
+        if (stepX.abs() >= 0.08) {
+          _send(8, _inertiaPosition, stepX * trackpadGain);
+        }
+      }
+      if (Offset(_panVelX, _panVelY).distance < 18.0) {
+        _stopTrackpadInertia(emitPhaseEnd: true);
+      }
+    });
+  }
 
 
   Future<bool> _shellCommand(String op, [Map<String, Object> fields = const {}]) async {
@@ -3074,6 +3142,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
 
   @override
   void dispose() {
+    _stopTrackpadInertia(emitPhaseEnd: false);
     if (_pinchModifierHeld) {
       _pinchModifierHeld = false;
       widget.onPinchZoom?.call(Offset.zero, 0, 2);
@@ -3263,6 +3332,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           _send(0, event.localPosition);
         },
       onPointerDown: (event) {
+        _stopTrackpadInertia();
         final location = _capturedLocation(event);
         if (location == null) return;
         if (event.kind == PointerDeviceKind.touch) {
@@ -3357,6 +3427,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       onPointerUp: _finish,
       onPointerCancel: _finish,
       onPointerSignal: (event) {
+        _stopTrackpadInertia();
         if (event is PointerScrollEvent) {
           if (event.scrollDelta.dy != 0) {
             _send(7, event.localPosition, -event.scrollDelta.dy * 1.4);
@@ -3367,37 +3438,67 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         }
       },
       onPointerPanZoomStart: (_) {
+        _stopTrackpadInertia();
         _lastPanZoomScale = 1.0;
         _pinchZoomAccum = 0.0;
         _panZoomAccum = Offset.zero;
         _panZoomMode = 0;
+        _lastPanZoomStamp = null;
+        _lastPanMoveStamp = null;
+        _panVelX = 0.0;
+        _panVelY = 0.0;
       },
       onPointerPanZoomEnd: (event) {
         if (_pinchModifierHeld) {
           _pinchModifierHeld = false;
           widget.onPinchZoom?.call(event.localPosition, 0, 2);
-        } else if (_panZoomMode == 1 && widget.onTrackpadScroll != null) {
-          widget.onTrackpadScroll!(event.localPosition, 0, 0, 2);
+        } else if (_panZoomMode == 1) {
+          final pausedMs = _lastPanMoveStamp != null
+              ? (event.timeStamp - _lastPanMoveStamp!).inMilliseconds
+              : 999;
+          if (pausedMs <= 55 && Offset(_panVelX, _panVelY).distance >= 90.0) {
+            _startTrackpadInertia(event.localPosition);
+          } else {
+            _panVelX = 0.0;
+            _panVelY = 0.0;
+            widget.onTrackpadScroll?.call(event.localPosition, 0, 0, 2);
+          }
         }
         _lastPanZoomScale = 1.0;
         _pinchZoomAccum = 0.0;
         _panZoomAccum = Offset.zero;
         _panZoomMode = 0;
+        _lastPanZoomStamp = null;
+        _lastPanMoveStamp = null;
       },
       onPointerPanZoomUpdate: (event) {
-        // Strictly lock each trackpad gesture into either two-finger scroll OR
-        // pinch-to-zoom so the two never fire simultaneously.
+        // Allow two-finger pinch-in (缩小) to preempt an early micro-scroll
+        // lock: spread fingers naturally shift their midpoint >= 4px before
+        // NSMagnification crosses 2%, which previously trapped pinch-out in
+        // scroll mode until pinch-in was triggered first (06-07).
         final scaleDelta = event.scale - _lastPanZoomScale;
         _lastPanZoomScale = event.scale;
+        if (_panZoomMode != 2 && (event.scale - 1.0).abs() >= 0.018) {
+          if (_panZoomMode == 1) {
+            widget.onTrackpadScroll?.call(event.localPosition, 0, 0, 2);
+          }
+          _panZoomMode = 2;
+          _panVelX = 0.0;
+          _panVelY = 0.0;
+          if (!_pinchModifierHeld) {
+            _pinchModifierHeld = true;
+            widget.onPinchZoom?.call(event.localPosition, 0, 0);
+          }
+          final initialDelta = (event.scale - 1.0).clamp(-0.5, 0.5);
+          if (initialDelta.abs() >= 0.004) {
+            _pinchZoomAccum = 0.0;
+            widget.onPinchZoom?.call(event.localPosition, initialDelta, 1);
+          }
+          return;
+        }
         if (_panZoomMode == 0) {
           _panZoomAccum += event.localPanDelta;
-          if ((event.scale - 1.0).abs() >= 0.03) {
-            _panZoomMode = 2;
-            if (!_pinchModifierHeld) {
-              _pinchModifierHeld = true;
-              widget.onPinchZoom?.call(event.localPosition, 0, 0);
-            }
-          } else if (_panZoomAccum.distance >= 4.0) {
+          if (_panZoomAccum.distance >= 4.0) {
             _panZoomMode = 1;
             widget.onTrackpadScroll?.call(event.localPosition, 0, 0, 0);
           } else {
@@ -3405,15 +3506,28 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           }
         }
         if (_panZoomMode == 2) {
-          if (scaleDelta.abs() > 0.0005) {
+          if (scaleDelta.abs() > 0.0003) {
             _pinchZoomAccum += scaleDelta;
-            if (_pinchZoomAccum.abs() >= 0.008) {
+            if (_pinchZoomAccum.abs() >= 0.004) {
               final mag = _pinchZoomAccum.clamp(-0.5, 0.5);
               _pinchZoomAccum = 0.0;
               widget.onPinchZoom?.call(event.localPosition, mag, 1);
             }
           }
           return;
+        }
+        final prevStamp = _lastPanZoomStamp;
+        _lastPanZoomStamp = event.timeStamp;
+        if (event.localPanDelta.dx != 0 || event.localPanDelta.dy != 0) {
+          _lastPanMoveStamp = event.timeStamp;
+          final dtSec = prevStamp != null
+              ? ((event.timeStamp - prevStamp).inMicroseconds / 1000000.0)
+                  .clamp(0.003, 0.08)
+              : (1.0 / 60.0);
+          final instVx = (event.localPanDelta.dx / dtSec).clamp(-4800.0, 4800.0);
+          final instVy = (event.localPanDelta.dy / dtSec).clamp(-4800.0, 4800.0);
+          _panVelX = _panVelX == 0.0 ? instVx : (_panVelX * 0.45 + instVx * 0.55);
+          _panVelY = _panVelY == 0.0 ? instVy : (_panVelY * 0.45 + instVy * 0.55);
         }
         if (widget.onTrackpadScroll != null) {
           if (event.localPanDelta.dx != 0 || event.localPanDelta.dy != 0) {
@@ -3557,7 +3671,14 @@ class _SessionTopBar extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(builder: _buildBar);
 
   Widget _buildBar(BuildContext context, BoxConstraints constraints) {
-    final tokens = FarlinkTokens.of(context);
+    final macPureBlackBar =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS && fullscreen;
+    final tokens = macPureBlackBar
+        ? FarlinkTokens.forPalette(
+            Brightness.dark,
+            FarlinkTokens.accentOf(context),
+          )
+        : FarlinkTokens.of(context);
     final rightInset = windowsTitleBar ? 0.0 : 12.0;
     // An asynchronous window restore can briefly put the normal bar at 440 px.
     // Larger type also needs more height than the fixed title bar provides.
@@ -3670,8 +3791,14 @@ class _SessionTopBar extends StatelessWidget {
       height: height,
       padding: EdgeInsets.only(left: leadingInset, right: rightInset),
       decoration: BoxDecoration(
-        color: tokens.workspaceBg.withValues(alpha: 0.94),
-        border: Border(bottom: BorderSide(color: tokens.border)),
+        color: macPureBlackBar
+            ? const Color(0xFF000000)
+            : tokens.workspaceBg.withValues(alpha: 0.94),
+        border: Border(
+          bottom: BorderSide(
+            color: macPureBlackBar ? const Color(0x16FFFFFF) : tokens.border,
+          ),
+        ),
       ),
       child: Row(
         children: [
@@ -4018,7 +4145,12 @@ class _MacFullscreenNotchTopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
+    // Pure black background with dark-mode contrast tokens so the MacBook
+    // camera notch blends invisibly into the top bar even in Light theme.
+    final tokens = FarlinkTokens.forPalette(
+      Brightness.dark,
+      FarlinkTokens.accentOf(context),
+    );
     final routeLabel = switch (status) {
       'connected' when traversal == 'lan' => '局域网',
       'connected' when traversal == 'direct' => 'P2P 直连',
@@ -4032,8 +4164,10 @@ class _MacFullscreenNotchTopBar extends StatelessWidget {
         height: height,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         decoration: BoxDecoration(
-          color: tokens.workspaceBg.withValues(alpha: 0.94),
-          border: Border(bottom: BorderSide(color: tokens.border)),
+          color: const Color(0xFF000000),
+          border: const Border(
+            bottom: BorderSide(color: Color(0x16FFFFFF)),
+          ),
         ),
         child: Row(
           children: [

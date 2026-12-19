@@ -13,7 +13,50 @@
 namespace crossdesk {
 
 namespace {
-constexpr size_t kMaxSessionFileBytes = 512 * 1024;
+constexpr size_t kMaxSessionFileBytes = 2 * 1024 * 1024;
+
+std::string StripQuickLaunchIcons(const std::string& quick_launch_json) {
+  if (quick_launch_json.empty()) return {};
+  auto parsed = nlohmann::json::parse(quick_launch_json, nullptr, false);
+  if (!parsed.is_array()) return {};
+  for (auto& entry : parsed) {
+    if (entry.is_object()) entry.erase("icon_b64");
+  }
+  return parsed.dump();
+}
+
+nlohmann::json BuildSessionJson(const AccountSession& session,
+                                bool strip_icons) {
+  nlohmann::json devices = nlohmann::json::array();
+  for (const auto& d : session.devices) {
+    if (!strip_icons || d.quick_launch_json.empty()) {
+      devices.push_back(AccountDeviceToJson(d));
+    } else {
+      AccountDevice trimmed = d;
+      trimmed.quick_launch_json = StripQuickLaunchIcons(d.quick_launch_json);
+      devices.push_back(AccountDeviceToJson(trimmed));
+    }
+  }
+  nlohmann::json groups = nlohmann::json::array();
+  for (const auto& g : session.groups) {
+    groups.push_back(AccountGroupToJson(g));
+  }
+  return {
+      {"version", 1},
+      {"username", session.username},
+      {"role", session.role},
+      {"totp_enabled", session.totp_enabled},
+      {"server_host", session.server_host},
+      {"server_port", session.server_port},
+      {"access_token", session.access_token},
+      {"refresh_token", session.refresh_token},
+      {"access_expires_at", session.access_expires_at},
+      {"refresh_expires_at", session.refresh_expires_at},
+      {"bound_device_id", session.bound_device_id},
+      {"devices", std::move(devices)},
+      {"groups", std::move(groups)},
+  };
+}
 }  // namespace
 
 AccountSessionStore::AccountSessionStore(const std::filesystem::path& directory)
@@ -63,30 +106,14 @@ std::optional<AccountSession> AccountSessionStore::Load(
 
 bool AccountSessionStore::Save(const AccountSession& session) const {
   try {
-    nlohmann::json devices = nlohmann::json::array();
-    for (const auto& d : session.devices) {
-      devices.push_back(AccountDeviceToJson(d));
+    nlohmann::json j = BuildSessionJson(session, /*strip_icons=*/false);
+    std::string text = j.dump(2);
+    if (text.size() > kMaxSessionFileBytes) {
+      text = j.dump();
     }
-    nlohmann::json groups = nlohmann::json::array();
-    for (const auto& g : session.groups) {
-      groups.push_back(AccountGroupToJson(g));
+    if (text.size() > kMaxSessionFileBytes) {
+      text = BuildSessionJson(session, /*strip_icons=*/true).dump();
     }
-    nlohmann::json j = {
-        {"version", 1},
-        {"username", session.username},
-        {"role", session.role},
-        {"totp_enabled", session.totp_enabled},
-        {"server_host", session.server_host},
-        {"server_port", session.server_port},
-        {"access_token", session.access_token},
-        {"refresh_token", session.refresh_token},
-        {"access_expires_at", session.access_expires_at},
-        {"refresh_expires_at", session.refresh_expires_at},
-        {"bound_device_id", session.bound_device_id},
-        {"devices", std::move(devices)},
-        {"groups", std::move(groups)},
-    };
-    const std::string text = j.dump(2);
     if (text.size() > kMaxSessionFileBytes) return false;
     private_file::Write(path_, text);
     return true;

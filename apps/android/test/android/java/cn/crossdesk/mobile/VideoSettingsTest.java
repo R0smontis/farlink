@@ -46,7 +46,7 @@ public class VideoSettingsTest {
             state.receive(state.selection, original, true);
             assertEquals(0, new RemoteVideoSettings(settings).reportedPreset());
 
-            // HD has the same wire quality as Original, and changes only the preset.
+            // HD must lower the ceiling without losing the requested cadence.
             long hd = state.beginSelection(2, null);
             state.receive(state.selection, hd, true);
             assertEquals(2, state.reportedPreset());
@@ -56,7 +56,7 @@ public class VideoSettingsTest {
             RemoteVideoSettings capped = new RemoteVideoSettings(settings);
             capped.setSupported(true, false);
             RemoteVideoSettings.Values target = capped.requestedTarget();
-            same(new RemoteVideoSettings.Values(2, 60, 1), target);
+            same(new RemoteVideoSettings.Values(1, 60, 1), target);
             capped.receive(target, capped.begin(target), true);
             assertEquals(2, capped.reportedPreset());
             assertEquals(144, capped.requestedFps);
@@ -74,6 +74,19 @@ public class VideoSettingsTest {
         }
     }
 
+    @Test public void anchoredPresetsPreserveAspectAndNeverAdapt() throws Exception {
+        int[] shortEdges = {0, 1440, 1080, 720, 480};
+        for (int i = 0; i < shortEdges.length; ++i) {
+            var request = RemoteVideoSettings.subscription(i, 144, 7, 2400, 3840, true, false);
+            assertFalse(request.getBoolean("adaptive_resolution"));
+            assertEquals(shortEdges[i], request.getInt("width"));
+            assertEquals(shortEdges[i] * 8 / 5, request.getInt("height"));
+            assertEquals(144, request.getInt("frame_rate"));
+        }
+        var small = RemoteVideoSettings.subscription(2, 120, 1, 1280, 720, false, true);
+        assertEquals(0, small.getInt("width"));
+        assertEquals(0, small.getInt("height"));
+    }
     @Test public void highFrameRateTiersRequirePeerCapability(){
         RemoteVideoSettings state=new RemoteVideoSettings(1);
         state.setSupported(true,false);

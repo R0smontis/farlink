@@ -14,6 +14,7 @@ import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
 import 'mobile_uu_keyboard.dart';
 import 'mobile_virtual_mouse.dart';
+import 'network_warnings.dart';
 
 enum _MobilePanelPage { root, display, network, more }
 
@@ -243,10 +244,13 @@ class _MobileRemoteControlOverlayState
                           Text(_formatClock(d)),
                           Text(chan),
                           Text('${session.fps}fps'),
-                          Text(_formatBitrate(net.videoBitrateBps)),
-                          Text(rtt),
-                          if (frm != null) Text(frm),
-                          Text('$loss loss'),
+                          Text(_formatBitrate(net.videoBitrateBps),
+                            style: TextStyle(color: bitrateWarning(net.videoBitrateBps,
+                                session.fps, session.qualityPreset, session.bitrateCapBps))),
+                          Text(rtt, style: TextStyle(color: latencyWarning(net.rttMs))),
+                          if (frm != null) Text(frm,
+                              style: TextStyle(color: latencyWarning(net.frameLatencyMs))),
+                          Text('$loss loss', style: TextStyle(color: lossWarning(net.videoLoss))),
                           if (shortRes != '—') Text(shortRes),
                         ],
                       ),

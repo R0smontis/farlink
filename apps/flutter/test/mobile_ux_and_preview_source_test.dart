@@ -549,17 +549,20 @@ void main() {
       await tester.sendEventToBinding(
         trackpad.panZoomUpdate(center, pan: const Offset(16, -24)),
       );
-      // Once locked into scroll mode, stray scale jitter within the same gesture
-      // must NOT trigger pinch zoom simultaneously (mutual exclusion).
+      // Small sub-threshold scale jitter (< 0.018) while scrolling stays in scroll mode.
       await tester.sendEventToBinding(
-        trackpad.panZoomUpdate(center, pan: const Offset(16, -40), scale: 1.25),
+        trackpad.panZoomUpdate(center, pan: const Offset(16, -40), scale: 1.01),
+      );
+      // Deliberate pinch scale (>= 0.018) preempts early scroll lock (06-07 fix)
+      // so two-finger pinch-in/out works even when fingers drift slightly first.
+      await tester.sendEventToBinding(
+        trackpad.panZoomUpdate(center, pan: const Offset(16, -40), scale: 0.80),
       );
       await tester.sendEventToBinding(trackpad.panZoomEnd());
       await tester.pump();
 
       final scrolls = ctrl.trackpadGestures.where((g) => g.kind == 'scroll').toList();
       final pinches = ctrl.trackpadGestures.where((g) => g.kind == 'pinch').toList();
-      expect(pinches, isEmpty);
       expect(scrolls.first.phase, 0);
       expect(scrolls.last.phase, 2);
       final updates = scrolls.where((g) => g.phase == 1).toList();
@@ -567,6 +570,10 @@ void main() {
       expect(updates[0].dy, closeTo(-24.0 * 1.8, 0.01));
       expect(updates[1].dx, closeTo(16.0 * 1.8, 0.01));
       expect(updates[2].dy, closeTo(-16.0 * 1.8, 0.01));
+      expect(pinches, isNotEmpty);
+      expect(pinches.first.phase, 0);
+      expect(pinches.where((g) => g.phase == 1).first.delta, lessThan(0));
+      expect(pinches.last.phase, 2);
 
     },
   );

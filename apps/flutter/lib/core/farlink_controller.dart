@@ -20,6 +20,7 @@ import 'session_media.dart';
 import 'session_safety_capabilities.dart';
 import 'mobile_account_client.dart';
 import 'native_bridge.dart';
+import 'route_preferences.dart';
 import 'server_certificate.dart';
 import 'signaling_binding.dart';
 
@@ -590,8 +591,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _sessionClosePromptHandler = handler;
   }
 
+  final _routes = RoutePreferences();
+  File? _androidPreferences;
+  (String, int?, String)? _appliedRoute;
+  String? _profileKey;
+  RouteQuality? _initialQuality;
+
   File? _localUiPrefsFile() {
     try {
+      if (_mobilePlatform == 'android') return _androidPreferences;
       final home = Platform.environment['HOME'] ??
           Platform.environment['LOCALAPPDATA'] ??
           Platform.environment['APPDATA'];
@@ -613,6 +621,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     try {
       final raw = jsonDecode(file.readAsStringSync());
       if (raw is! Map) return;
+      _routes.load(raw['route_preferences']);
       final skipClose = raw['skip_close_session_confirm'] == true;
       final closeToTray = raw['close_to_tray'] is bool
           ? raw['close_to_tray'] as bool
@@ -706,6 +715,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'hud_show_labels': state.statsOverlayShowLabels,
           'hud_opacity': state.statsOverlayOpacity,
           'window_frames': frames,
+          'route_preferences': _routes,
           'quick_launch_by_device': quick,
           'file_transfer_view_mode': state.fileTransferViewMode,
           'file_transfer_default_dir': state.fileTransferDefaultDir,
@@ -896,6 +906,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     try {
       final settings = await FarlinkNativeBridge.startMobile();
       if (!mounted) return;
+      if (settings['uiPreferencesDirectory'] case final String directory) {
+        _androidPreferences = File('$directory/flutter_ui_prefs.json');
+        _loadLocalUiPrefs();
+      }
       _mobileHost = settings['host'] as String? ?? '';
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
       _mobileTrustedCertFingerprint =
@@ -1197,6 +1211,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             : null,
       ),
     );
+    if (args.containsKey('traversal') || args.containsKey('supportsVideoSettings') || status != null) {
+      _syncRouteQuality(state.activeSession);
+    }
   }
 
   Future<void> _connectMobile({
@@ -1212,6 +1229,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final attempt = ++_nextAttempt;
     _mobileAttempt = attempt;
     final id = host.isEmpty ? remoteId : 'lan/$attempt';
+    final device = _deviceForSession(remoteId, savedDeviceId, host, port);
+    final key = _routeKey(device?.id ?? (host.isEmpty ? remoteId : 'lan:$host:$port'));
+    final mode = host.isNotEmpty ? 'direct' : device != null
+        ? connectionPreference(device).mode : _routes.connection(key)?.mode ?? 'auto';
+    final fallback = RouteQuality(_mobileSavedQualityPreset, _mobileSavedTargetFps);
+    final firstRoute = host.isNotEmpty ? 'lan' : mode == 'p2p' ? 'direct' : 'relay';
+    final profile = _routes.quality(key, firstRoute, fallback);
+    _profileKey = key;
+    _initialQuality = fallback;
+    _appliedRoute = null;
     final fallbackTitle = host.isEmpty
         ? remoteId
         : host.contains(':')
@@ -1231,9 +1258,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       lanPort: port,
       lanDeviceId: savedDeviceId,
       watchOnly: viewOnly,
-      viewOnlyLocked: viewOnly,
-      qualityPreset: _mobileSavedQualityPreset,
-      targetFps: _mobileSavedTargetFps,
+      viewOnlyLocked: false,
+      connectionMode: mode,
+      qualityPreset: profile.preset,
+      targetFps: profile.fps,
+      supportsVideoSettings: false,
       audioMuted: false,
     );
     state = state.copyWith(
@@ -1244,6 +1273,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     try {
       final texture = await FarlinkNativeBridge.connectMobile(
+        connectionMode: mode,
+        preset: profile.preset,
+        fps: profile.fps,
         attempt: attempt,
         host: host,
         port: port,
@@ -1407,6 +1439,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         state = updated;
       }
       final activeNext = updated.activeSession;
+      _syncRouteQuality(activeNext);
       if (activeNext != null) {
         final clipState = activeNext.clipboardFileState;
         if (clipState != _lastClipboardFileState) {
@@ -1733,6 +1766,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   final _toolConnections = <String, int>{};
   int _mobileAutomationReqSeq = 1000;
   final Map<int, Completer<Map<String, dynamic>?>> _mobileAutomationWaiters = {};
+  int _mobileProbeSeq = 0;
 
   Map<String, List<QuickLaunchItem>> _mergeAccountQuickLaunch(
     Map<String, List<QuickLaunchItem>> current,
@@ -1965,6 +1999,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   /// The session of [device], whichever route its connection took.
   RemoteSessionState? sessionForDevice(DeviceEntry device) {
+    if (state.mobileViewer) {
+      final active = state.activeSession;
+      if (active != null && (active.remoteId == device.id ||
+          (active.lanDeviceId.isNotEmpty && active.lanDeviceId == device.lanDeviceId) ||
+          (active.lanAddress.isNotEmpty && active.lanAddress == device.lanAddress &&
+              active.lanPort == device.lanPort))) {
+        return active;
+      }
+    }
     for (final s in state.snapshot.sessions) {
       if (s.remoteId == device.id) return s;
       final lan = s.lanDeviceId;
@@ -2250,14 +2293,20 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     int attempt,
     String command,
     Map<String, Object?> args,
+    {bool probe = false}
   ) async {
     final reqId = ++_mobileAutomationReqSeq;
     final completer = Completer<Map<String, dynamic>?>();
     _mobileAutomationWaiters[reqId] = completer;
-    final ok = await FarlinkNativeBridge.mobileCommand(attempt, command, {
-      ...args,
-      'request_id': reqId,
-    });
+    final ok = probe
+        ? await FarlinkNativeBridge.mobileProbeCommand(attempt, command, {
+            ...args,
+            'request_id': reqId,
+          })
+        : await FarlinkNativeBridge.mobileCommand(attempt, command, {
+            ...args,
+            'request_id': reqId,
+          });
     if (!ok) {
       _mobileAutomationWaiters.remove(reqId);
       return null;
@@ -2280,57 +2329,50 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     var cancelled = false;
     updates.onCancel = () => cancelled = true;
     unawaited(() async {
-      var openedTemp = false;
+      int? probeAttempt;
       try {
-        var attempt = _mobileAttempt;
-        if (attempt == null) {
-          openedTemp = true;
-          final lanAddr = device.preferredLanAddress.isNotEmpty
-              ? device.preferredLanAddress
-              : device.lanAddress;
-          final lanPort = device.preferredLanAddress.isNotEmpty
-              ? device.preferredLanPort
-              : device.lanPort;
-          if ((device.lan || device.preferredConnectionMode == 'direct') &&
-              lanAddr.isNotEmpty) {
-            await _connectMobile(
-              host: lanAddr,
-              port: lanPort > 0 ? lanPort : 52888,
-              savedDeviceId: device.lanDeviceId,
-              password: password,
-              rememberPassword: rememberPassword,
-              viewOnly: false,
-            );
-          } else {
-            await _connectMobile(
-              remoteId: device.id.replaceAll(RegExp(r'\s+'), ''),
-              password: password,
-              rememberPassword: rememberPassword,
-              viewOnly: false,
-            );
-          }
-          attempt = _mobileAttempt;
+        // Reuse an already-connected viewer session only if it belongs to this
+        // exact device; otherwise open a headless probe session so Android
+        // stays on the portrait Home screen without launching a control view (08-05).
+        final active = state.activeSession;
+        final reuseViewer = _mobileAttempt != null &&
+            active != null &&
+            active.isConnected &&
+            (active.remoteId == device.id ||
+                (device.lanDeviceId.isNotEmpty &&
+                    active.lanDeviceId == device.lanDeviceId));
+        final int attempt;
+        if (reuseViewer) {
+          attempt = _mobileAttempt!;
+        } else {
+          probeAttempt = ++_mobileProbeSeq;
+          final preference = connectionPreference(device);
+          final lanAddr = preference.address;
+          final lanPort = preference.port;
+          final useLan = (device.lan || preference.mode == 'direct') && lanAddr.isNotEmpty;
+          final ok = await FarlinkNativeBridge.connectMobileProbe(
+            connectionMode: preference.mode,
+            attempt: probeAttempt,
+            host: useLan ? lanAddr : '',
+            port: useLan ? (lanPort > 0 ? lanPort : 52888) : 0,
+            remoteId: useLan ? '' : device.id.replaceAll(RegExp(r'\s+'), ''),
+            password: password,
+            rememberPassword: rememberPassword,
+          );
+          if (!ok || !mounted || cancelled) return;
+          attempt = probeAttempt;
         }
-        if (attempt == null) return;
-        final deadline = DateTime.now().add(const Duration(seconds: 15));
-        while (mounted && !cancelled && DateTime.now().isBefore(deadline)) {
-          if (_mobileAttempt != attempt) return;
-          final s = state.activeSession;
-          if (s != null && s.isConnected) break;
-          if (s != null && s.isFailed) return;
-          await Future<void>.delayed(const Duration(milliseconds: 120));
-        }
-        if (!mounted || cancelled || _mobileAttempt != attempt) return;
-        if (state.activeSession?.isConnected != true) return;
         await Future<void>.delayed(const Duration(milliseconds: 250));
 
         final apps = <RemoteInstalledApp>[];
         final index = <String, int>{};
         Future<void> fetchPass({required bool icons}) async {
           var offset = 0;
-          while (mounted && !cancelled && _mobileAttempt == attempt) {
+          while (mounted && !cancelled) {
+            if (!reuseViewer && probeAttempt == null) return;
+            if (reuseViewer && _mobileAttempt != attempt) return;
             final reply = await _mobileAutomationRequest(
-              attempt!,
+              attempt,
               'listInstalledApps',
               {
                 'offset': offset,
@@ -2338,6 +2380,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
                 'include_icons': icons,
                 'icon_size': 96,
               },
+              probe: !reuseViewer,
             );
             if (reply == null || reply['ok'] != true) return;
             if (reply['apps'] case final List rows) {
@@ -2371,8 +2414,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         updates.add(List.of(apps));
         await fetchPass(icons: true);
       } finally {
-        if (openedTemp && mounted) {
-          await disconnectActiveSession();
+        if (probeAttempt != null) {
+          unawaited(FarlinkNativeBridge.disconnectMobileProbe(probeAttempt));
         }
         await updates.close();
       }
@@ -2569,17 +2612,36 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     List<Offset> points = const [],
   }) {
     final s = state.activeSession;
-    if (s == null || !s.isConnected || state.mobileViewer) return;
+    if (s == null || !s.isConnected) return;
+    final targetDisplay = displayId ?? s.displays.received ?? s.selectedDisplay;
+    final wirePoints = [
+      for (final p in points)
+        [
+          (p.dx * 10000).round() / 10000.0,
+          (p.dy * 10000).round() / 10000.0,
+        ],
+    ];
+    if (state.mobileViewer) {
+      final attempt = _mobileAttempt;
+      if (attempt == null) return;
+      unawaited(
+        _runMobileCommand(attempt, 'annotation', {
+          'action': action,
+          'display_id': targetDisplay,
+          'color': color,
+          'width': width,
+          if (wirePoints.isNotEmpty) 'points': wirePoints,
+        }),
+      );
+      return;
+    }
     _ffi?.sessionTool(s.remoteId, {
       'op': 'send_annotation',
       'action': action,
-      'display_id': displayId ?? s.displays.received ?? s.selectedDisplay,
+      'display_id': targetDisplay,
       'color': color,
       'width': width,
-      if (points.isNotEmpty)
-        'points': [
-          for (final p in points) [p.dx, p.dy],
-        ],
+      if (wirePoints.isNotEmpty) 'points': wirePoints,
     });
   }
 
@@ -2600,21 +2662,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       while (mounted && DateTime.now().isBefore(deadline)) {
         final session = state.activeSession;
         final attempt = _mobileAttempt;
-        if (session == null || attempt == null) return;
-        if (session.isFailed) return;
-        if (session.isConnected) {
-          // Give the control channel a brief moment to settle right after connect.
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-          if (!mounted || _mobileAttempt != attempt) return;
-          final ok = await FarlinkNativeBridge.mobileCommand(
+        if (session == null || session.remoteId != remoteId || attempt == null || session.isFailed) return;
+        if (session.isConnected && session.platform.isNotEmpty && session.platform != 'unknown') {
+          final reply = await _mobileAutomationRequest(
             attempt,
             'launchApp',
             {'application': trimmed},
           );
-          if (ok) {
-            emitToast('已请求启动应用', detail: label);
-            return;
-          }
+          if (!mounted || _mobileAttempt != attempt) return;
+          // A missing acknowledgement does not mean the launch was not executed.
+          final ok = reply?['ok'] == true;
+          emitToast(ok ? '已启动应用' : '未能确认应用启动', detail: label, isError: !ok);
+          return;
         }
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
@@ -3087,7 +3146,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       cleaned,
       displayName: resolvedTitle,
       watchOnly: viewOnly,
-      viewOnlyLocked: viewOnly,
+      viewOnlyLocked: false,
     );
     if (mounted && state.activeSessionId == cleaned) {
       emitToast('正在连接 $resolvedTitle');
@@ -3145,6 +3204,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final overrides = Map<String, RemoteSessionState>.from(
       state.sessionOverrides,
     );
+    _appliedRoute = null;
+    _initialQuality = null;
+    _profileKey = null;
     overrides[sessionId] = RemoteSessionState(
       remoteId: sessionId,
       displayName: displayName,
@@ -3251,7 +3313,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       sessionId,
       displayName: resolvedTitle,
       watchOnly: viewOnly,
-      viewOnlyLocked: viewOnly,
+      viewOnlyLocked: false,
       lanDeviceId: savedDeviceId,
     );
   }
@@ -3610,10 +3672,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         'reboot_remote_bound' => 'reboot',
         _ => 'lock',
       };
+      if (state.activeSession?.remoteId != remoteId) return false;
       final ok = await FarlinkNativeBridge.mobileCommand(
         attempt,
         'power',
-        {'action': action},
+        {'op': action},
       );
       emitToast(
         ok
@@ -4215,72 +4278,113 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     return null;
   }
 
-  Future<void> _mobileUpdateDevicePreferences({
-    required DeviceEntry device,
-    required String connectionMode,
-    required String lanAddress,
-    required int lanPort,
-    int? qualityPreset,
-    int? targetFps,
-  }) async {
-    var session = _mobileAccountSession;
-    if (session == null || session.accessToken.isEmpty) {
-      emitToast('请先登录账号以同步设备偏好设置', isError: true);
-      return;
-    }
-    var res = await MobileAccountClient.updateDevice(
-      session: session,
-      deviceId: device.id,
-      preferredConnectionMode: connectionMode,
-      preferredLanAddress: lanAddress.trim(),
-      preferredLanPort: lanPort,
-      preferredQualityPreset: qualityPreset,
-      preferredFps: targetFps,
-      trustedPem: _mobileTrustedCertPem,
-      trustedFingerprint: _mobileTrustedCertFingerprint,
+  String _routeKey(String id) => RoutePreferences.key(state.snapshot.local, id);
+
+  ConnectionPreference connectionPreference(DeviceEntry device) {
+    final saved = _routes.connection(_routeKey(device.id));
+    if (saved != null) return saved;
+    final hasPreferred = device.preferredLanAddress.isNotEmpty;
+    return (
+      mode: device.preferredConnectionMode,
+      address: hasPreferred ? device.preferredLanAddress : device.lanAddress,
+      port: hasPreferred ? device.preferredLanPort : device.lanPort,
     );
-    if (!mounted) return;
-    if (!res.ok &&
-        (res.errorCode == 'http_401' ||
-            res.errorCode == 'unauthorized' ||
-            res.errorCode == 'invalid_token') &&
-        session.refreshToken.isNotEmpty) {
-      final refreshed = await MobileAccountClient.refreshSession(
-        session: session,
-        trustedPem: _mobileTrustedCertPem,
-        trustedFingerprint: _mobileTrustedCertFingerprint,
-      );
-      if (!mounted) return;
-      if (refreshed.ok && refreshed.data != null) {
-        session = refreshed.data!;
-        _mobileAccountSession = session;
-        unawaited(
-          FarlinkNativeBridge.saveMobileAccountSession(session.toJsonString()),
-        );
-        res = await MobileAccountClient.updateDevice(
-          session: session,
-          deviceId: device.id,
-          preferredConnectionMode: connectionMode,
-          preferredLanAddress: lanAddress.trim(),
-          preferredLanPort: lanPort,
-          preferredQualityPreset: qualityPreset,
-          preferredFps: targetFps,
-          trustedPem: _mobileTrustedCertPem,
-          trustedFingerprint: _mobileTrustedCertFingerprint,
-        );
-        if (!mounted) return;
+  }
+
+  DeviceEntry? _deviceForSession(String id, String lanId, String host, int port) {
+    for (final d in state.snapshot.unifiedDevices) {
+      if (id.isNotEmpty && d.id == id) return d;
+      if (lanId.isNotEmpty && (d.lanDeviceId == lanId || d.id == lanId)) return d;
+      if (host.isNotEmpty) {
+        final pref = connectionPreference(d);
+        if (pref.address == host && pref.port == port) return d;
       }
     }
-    if (res.ok) {
-      emitToast('设备偏好设置已保存');
-      await _mobileAccountSync(silent: true);
-    } else {
-      emitToast(
-        '保存设备偏好设置失败',
-        detail: res.error.isNotEmpty ? res.error : res.errorCode,
-        isError: true,
-      );
+    return null;
+  }
+
+  RouteQuality deviceQuality(DeviceEntry device, String route) {
+    final preset = state.mobileViewer ? _mobileSavedQualityPreset : device.preferredQualityPreset;
+    final fps = state.mobileViewer ? _mobileSavedTargetFps : device.preferredFps;
+    return _routes.quality(_routeKey(device.id), route,
+        RouteQuality(preset.clamp(0, 4), routeFrameRates.contains(fps) ? fps : 60));
+  }
+
+  void saveRouteProfiles(DeviceEntry device, Map<String, RouteQuality> profiles) {
+    final key = _routeKey(device.id);
+    for (final entry in profiles.entries) {
+      _routes.save(key, entry.key, entry.value);
     }
+    if (_ffi != null || _androidPreferences != null) _saveLocalUiPrefs();
+    if (_profileKey == key) {
+      _appliedRoute = null;
+      _syncRouteQuality(state.activeSession);
+    }
+  }
+
+  void _syncRouteQuality(RemoteSessionState? s) {
+    if (s == null || !s.isConnected) {
+      _appliedRoute = null;
+      return;
+    }
+    if (state.mobileViewer && (!s.supportsVideoSettings || _mobilePlatform != 'android')) return;
+    final route = s.lanAddress.isNotEmpty ? 'lan' : s.traversal;
+    if (!routeNames.containsKey(route)) return;
+    final binding = (s.remoteId, s.media.binding, route);
+    if (binding == _appliedRoute) return;
+    final device = _deviceForSession(s.remoteId, s.lanDeviceId, s.lanAddress, s.lanPort);
+    final key = _routeKey(device?.id ?? (s.lanAddress.isEmpty ? s.remoteId : 'lan:${s.lanAddress}:${s.lanPort}'));
+    if (key != _profileKey) _initialQuality = null;
+    _profileKey = key;
+    _initialQuality ??= RouteQuality(s.qualityPreset.clamp(0, 4), s.targetFps,
+        customBps: s.customBitrateEnabled && s.bitrateCapBps > 0 ? s.bitrateCapBps : null);
+    final target = _routes.quality(key, route, _initialQuality!);
+    _appliedRoute = binding;
+    if (state.mobileViewer) {
+      final currentBps = s.bitrateCapBps > 0 ? s.bitrateCapBps : presetBitrates[s.qualityPreset.clamp(0, 4)];
+      if (s.qualityPreset == target.preset && s.targetFps == target.fps && currentBps == target.bitrate) return;
+      unawaited(_applyMobileQuality(s, target, remember: false));
+    } else {
+      if (!s.relayQualityThrottled && s.qualityPreset == target.preset &&
+          s.targetFps == target.fps && s.bitrateCapBps == target.bitrate &&
+          s.customBitrateEnabled == (target.customBps != null)) {
+        return;
+      }
+      final rc = sendSessionQualityRequest(remoteId: s.remoteId, qualityPreset: target.preset,
+          targetFps: target.fps, bitrateCapBps: target.bitrate);
+      if (rc != 0) {
+        emitToast('无法应用线路画质', isError: true);
+      } else if (target.customBps != null) {
+        _ffi?.sessionTool(s.remoteId, {'op': 'set_bitrate', 'bps': target.bitrate, 'custom': true});
+      }
+    }
+  }
+
+  void _rememberQuality(RouteQuality value) {
+    final key = _profileKey;
+    final route = _appliedRoute?.$3;
+    if (key == null || route == null) return;
+    _routes.save(key, route, value);
+    _saveLocalUiPrefs();
+  }
+
+  int _qualitySequence = 0;
+  Future<void> _applyMobileQuality(RemoteSessionState s, RouteQuality target, {required bool remember}) async {
+    final attempt = _mobileAttempt;
+    if (attempt == null || !s.isConnected) return;
+    final sequence = ++_qualitySequence;
+    final binding = _appliedRoute;
+    final ok = await _runMobileCommand(attempt, 'quality', {
+      'preset': target.preset, 'fps': target.fps,
+    });
+    if (!mounted || attempt != _mobileAttempt || sequence != _qualitySequence || binding != _appliedRoute) return;
+    if (!ok) {
+      emitToast('无法应用此会话设置', isError: true);
+      return;
+    }
+    if (remember) _rememberQuality(target);
+    _updateSessionOverride(s.remoteId, (cur) => cur.copyWith(
+        qualityPreset: target.preset, targetFps: target.fps, bitrateCapBps: target.bitrate));
   }
 
   bool updateDevicePreferences({
@@ -4292,16 +4396,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     int? targetFps,
   }) {
     if (state.mobileViewer) {
-      unawaited(
-        _mobileUpdateDevicePreferences(
-          device: device,
-          connectionMode: connectionMode,
-          lanAddress: lanAddress,
-          lanPort: lanPort,
-          qualityPreset: qualityPreset,
-          targetFps: targetFps,
-        ),
-      );
+      _routes.setConnection(_routeKey(device.id),
+          (mode: connectionMode, address: lanAddress.trim(), port: lanPort));
+      if (_androidPreferences != null) _saveLocalUiPrefs();
+      emitToast('设备偏好设置已保存');
       return true;
     }
     final ffi = _ffi;
@@ -4669,26 +4767,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }) {
     final s = state.activeSession;
     if (s == null) return;
+    final profile = RouteQuality(qualityPreset ?? s.qualityPreset, targetFps ?? s.targetFps,
+        customBps: (customBitrate ?? (qualityPreset == null && s.customBitrateEnabled))
+            ? bitrateCapBps ?? s.bitrateCapBps : null);
     if (state.mobileViewer) {
-      if (qualityPreset != null) {
-        _mobileSavedQualityPreset = qualityPreset.clamp(0, 4);
-      }
-      if (targetFps != null && targetFps >= 30 && targetFps <= 144) {
-        _mobileSavedTargetFps = targetFps;
-      }
-      unawaited(
-        _mobileSetting(
-          s,
-          'quality',
-          {
-            if (qualityPreset != null) 'preset': qualityPreset,
-            if (targetFps != null) 'fps': targetFps,
-            if (bitrateCapBps != null) 'bitrate': bitrateCapBps,
-          },
-          (cur) =>
-              cur.copyWith(qualityPreset: qualityPreset, targetFps: targetFps),
-        ),
-      );
+      unawaited(_applyMobileQuality(s, profile, remember: true));
       return;
     }
     final rc = sendSessionQualityRequest(
@@ -4701,6 +4784,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       emitToast('无法应用画质设置', isError: true);
       return;
     }
+    _rememberQuality(profile);
     _updateSessionOverride(
       s.remoteId,
       (cur) => cur.copyWith(
@@ -4751,6 +4835,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       emitToast('无法应用此会话的码率上限', isError: true);
       return;
     }
+    _rememberQuality(RouteQuality(session.qualityPreset, session.targetFps,
+        customBps: custom && mbps > 0 ? mbps * 1000000 : null));
     _pullSnapshot(force: true);
   }
 
