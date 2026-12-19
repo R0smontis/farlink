@@ -441,6 +441,9 @@ AccountSingleDeviceResult AccountSyncClient::UpdateDevice(
   if (patch.quick_launch_json.has_value()) {
     body["quick_launch_json"] = *patch.quick_launch_json;
   }
+  if (patch.device_info_json.has_value()) {
+    body["device_info_json"] = *patch.device_info_json;
+  }
   if (patch.platform.has_value()) body["platform"] = *patch.platform;
   if (patch.auto_trust_enabled.has_value()) {
     body["auto_trust_enabled"] = *patch.auto_trust_enabled;

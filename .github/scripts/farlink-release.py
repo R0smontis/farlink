@@ -151,7 +151,7 @@ def release_plan(
     if unknown_platforms:
         raise ValueError(f"Unsupported platforms: {', '.join(unknown_platforms)}")
 
-    if event_name == "push":
+    if event_name == "push" and ref_name.startswith("v"):
         expected_tag = f"v{version}"
         if ref_name != expected_tag:
             raise ValueError(f"Release tag {ref_name!r} does not match client version {expected_tag!r}")
@@ -161,6 +161,18 @@ def release_plan(
         prerelease = "-" in version
         asset_version = version
         tag = ref_name
+    elif event_name == "push":
+        if not run_number.isdigit() or int(run_number) <= 0:
+            raise ValueError(f"Invalid positive run_number for prerelease tag: {run_number!r}")
+        if not run_attempt.isdigit() or int(run_attempt) <= 0:
+            raise ValueError(f"Invalid positive run_attempt for prerelease tag: {run_attempt!r}")
+        selections = {platform: (platform in CORE_PLATFORMS) for platform in ALL_PLATFORMS}
+        effective_stack = "flutter"
+        publish = True
+        prerelease = True
+        separator = "." if "-" in version else "-"
+        asset_version = f"{version}{separator}pre.{int(run_number)}.{int(run_attempt)}"
+        tag = f"v{asset_version}"
     else:
         selections = {platform: bool(selected.get(platform, False)) for platform in ALL_PLATFORMS}
         if not any(selections.values()):

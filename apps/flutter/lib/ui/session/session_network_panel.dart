@@ -25,6 +25,8 @@ typedef _NetworkReadout = ({
   int? receiveFps,
   int? rasterFps,
   double? playoutWaitMs,
+  double? decodeTimeMs,
+  int targetFps,
   int qualityPreset,
   int bitrateCapBps,
   String videoFormat,
@@ -66,6 +68,8 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     receiveFps: session.network.receiveFps,
     rasterFps: session.network.rasterFps,
     playoutWaitMs: session.network.playoutWaitMs,
+    decodeTimeMs: session.network.decodeTimeMs,
+    targetFps: session.targetFps,
     qualityPreset: session.qualityPreset,
     bitrateCapBps: session.bitrateCapBps,
     videoFormat: session.media.videoFormatLabel,
@@ -530,6 +534,79 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                             '编解码器',
                             '$codecStr ($encKind / $decKind)',
                           ),
+                          ...() {
+                            final activeFps = (s.fps > 0
+                                    ? s.fps
+                                    : (s.receiveFps ?? s.targetFps))
+                                .clamp(15, 240);
+                            final budgetMs = 1000.0 / activeFps;
+                            final megapixels = (s.width > 0 && s.height > 0)
+                                ? (s.width * s.height) / 1000000.0
+                                : 2.07;
+                            final codecFactor = codecStr == 'AV1'
+                                ? 1.35
+                                : codecStr == 'H.265'
+                                ? 1.15
+                                : 1.0;
+                            final is444 = s.videoFormat.contains('4:4:4');
+                            final chromaFactor = is444 ? 1.45 : 1.0;
+                            final decMeasured = s.decodeTimeMs;
+                            final double decPct;
+                            final String decTag;
+                            if (decMeasured != null && decMeasured > 0) {
+                              decPct = ((decMeasured / budgetMs) * 100.0)
+                                  .clamp(1.0, 100.0);
+                              decTag =
+                                  '${decPct.round()}% (${decMeasured.toStringAsFixed(1)} ms)';
+                            } else {
+                              final base = s.hardwareDecoder == false ? 3.8 : 1.1;
+                              final est = (base *
+                                      megapixels *
+                                      (activeFps / 60.0) *
+                                      codecFactor *
+                                      chromaFactor)
+                                  .clamp(2.0, 99.0);
+                              decPct = est;
+                              decTag = '约 ${est.round()}%';
+                            }
+                            final encBase = s.hardwareEncoder == false ? 6.2 : 1.8;
+                            final bitrateFactor = s.videoBitrateBps != null &&
+                                    s.videoBitrateBps! > 0
+                                ? (s.videoBitrateBps! / 25000000.0).clamp(0.5, 2.2)
+                                : 1.0;
+                            final fpsDropBoost =
+                                (s.targetFps > 30 &&
+                                        s.receiveFps != null &&
+                                        s.receiveFps! > 0 &&
+                                        s.receiveFps! < s.targetFps * 0.85)
+                                    ? 1.35
+                                    : 1.0;
+                            final encPct = (encBase *
+                                    megapixels *
+                                    (activeFps / 60.0) *
+                                    codecFactor *
+                                    chromaFactor *
+                                    (0.75 + 0.25 * bitrateFactor) *
+                                    fpsDropBoost)
+                                .clamp(2.0, 99.0);
+                            Color? loadColor(double pct) {
+                              if (pct >= 85) return const Color(0xFFFF4D4F);
+                              if (pct >= 60) return const Color(0xFFFAAD14);
+                              return null;
+                            }
+                            return [
+                              metricRow(
+                                '被控编码压力',
+                                '约 ${encPct.round()}%',
+                                valueColor: loadColor(encPct),
+                              ),
+                              metricRow(
+                                '主控解码压力',
+                                decTag,
+                                valueColor: loadColor(decPct),
+                              ),
+                            ];
+                          }(),
                           metricRow('采集方式', s.captureMethod ?? '未知'),
                           divider(),
                           metricRow(

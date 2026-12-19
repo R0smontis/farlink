@@ -521,6 +521,19 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     reply.resolution_change = command.change;
     reply.resolution_change.accepted = ApplyHostDisplayResolution(command.change);
     reply.display_resolutions = QueryHostDisplayResolutions();
+    if (reply.resolution_change.accepted &&
+        (command.change.scale_percent > 0 || command.change.refresh_hz > 0)) {
+      const auto reflected = [&] {
+        return std::any_of(reply.display_resolutions.begin(),
+            reply.display_resolutions.end(), [&](const auto& d) {
+              return DisplayChangeApplied(d, command.change);
+            });
+      };
+      for (int attempt = 0; attempt < 4 && !reflected(); ++attempt) {
+        SDL_Delay(40);
+        reply.display_resolutions = QueryHostDisplayResolutions();
+      }
+    }
     if (managed_host_frontend_ && !source->IsDirect())
       OmitDisplaySourceCapabilities(reply.display_resolutions);
     const auto message = reply.to_json();

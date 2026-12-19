@@ -305,9 +305,10 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('原画'), findsOneWidget);
+      expect(find.text('自定义帧率'), findsOneWidget);
       expect(find.text('真彩'), findsOneWidget);
       expect(find.text('HDR'), findsOneWidget);
-      expect(find.text('使用安全中转连接'), findsOneWidget);
+      expect(find.text('使用安全中转连接'), findsNothing);
       expect(find.text('连接方式'), findsOneWidget);
       expect(find.text('窗口'), findsOneWidget);
       final main = tester.getRect(find.text('画质'));
@@ -407,7 +408,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       expect(ctrl.state, same(beforeVirtualClick));
       expect(find.text('缩放 100%（推荐）'), findsNothing);
-      expect(find.text('不可用'), findsNWidgets(2));
+      expect(find.text('显示器刷新率'), findsOneWidget);
+      expect(find.text('不可用'), findsNWidgets(3));
       await tester.tap(find.text('主机显示缩放'));
       await tester.pump(const Duration(milliseconds: 200));
       expect(ctrl.state, same(beforeVirtualClick));

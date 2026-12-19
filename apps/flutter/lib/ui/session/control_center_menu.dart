@@ -35,8 +35,10 @@ enum _Group {
 
 enum _SubGroup {
   displayResolution,
+  displayRefreshRate,
   displayScale,
   customBitrate,
+  customFps,
   opacity,
   privacyMode,
   mouseMode,
@@ -65,8 +67,10 @@ double _submenuWidth(_Group group) => switch (group) {
 
 double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
   _SubGroup.displayResolution => 244,
+  _SubGroup.displayRefreshRate => 204,
   _SubGroup.displayScale => 204,
   _SubGroup.customBitrate => 268,
+  _SubGroup.customFps => 244,
   _SubGroup.opacity => 218,
   _SubGroup.privacyMode => 196,
   _SubGroup.mouseMode => 286,
@@ -300,6 +304,45 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   Map<String, dynamic>? _inlineDisplayModes;
   String? _inlineDisplayModesKey;
   String? _inlineDisplayError;
+  Timer? _inlineDisplayPollTimer;
+
+  void _scheduleInlineDisplayPoll(
+    RemoteSessionState session,
+    SessionDisplaySource target,
+  ) {
+    _inlineDisplayPollTimer?.cancel();
+    _inlineDisplayPollTimer = Timer.periodic(
+      const Duration(milliseconds: 220),
+      (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        final latestSession = ref.read(farlinkControllerProvider).activeSession;
+        if (latestSession == null || latestSession.remoteId != session.remoteId) {
+          timer.cancel();
+          return;
+        }
+        final latestTarget = latestSession.displays.sources
+            .where((s) => s.id == target.id)
+            .firstOrNull;
+        if (latestTarget == null) {
+          timer.cancel();
+          return;
+        }
+        final fresh = _ensureInlineDisplayModes(
+          latestSession,
+          latestTarget,
+          force: true,
+        );
+        setState(() {});
+        if (fresh == null || fresh['pending'] != true) {
+          timer.cancel();
+          _inlineDisplayPollTimer = null;
+        }
+      },
+    );
+  }
 
   Map<String, dynamic>? _ensureInlineDisplayModes(
     RemoteSessionState session,
@@ -312,7 +355,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       return null;
     }
     final cacheKey =
-        '${session.remoteId}:${displays.binding}:${displays.revision}:${activeDisplay.id}:$key';
+        '${session.remoteId}:${displays.binding}:${displays.revision}:${activeDisplay.id}:$key:${activeDisplay.scalePercent}:${activeDisplay.refreshHz}:${displays.modePending}';
     if (!force && _inlineDisplayModesKey == cacheKey && _inlineDisplayModes != null) {
       return _inlineDisplayModes;
     }
@@ -320,6 +363,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final resp = displays.readModes(activeDisplay, (req) => tool(session.remoteId, req));
     _inlineDisplayModesKey = cacheKey;
     _inlineDisplayModes = resp;
+    if (resp?['pending'] == true && _inlineDisplayPollTimer == null) {
+      _scheduleInlineDisplayPoll(session, activeDisplay);
+    }
     return resp;
   }
 
@@ -349,7 +395,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       _inlineDisplayModes = null;
       _inlineDisplayModesKey = null;
     });
-    _ensureInlineDisplayModes(session, target, force: true);
+    final fresh = _ensureInlineDisplayModes(session, target, force: true);
+    if (fresh?['pending'] == true) {
+      _scheduleInlineDisplayPoll(session, target);
+    }
   }
 
   @override
@@ -369,6 +418,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
   @override
   void dispose() {
+    _inlineDisplayPollTimer?.cancel();
     _menuFocus.dispose();
     super.dispose();
   }
@@ -462,7 +512,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final mediaBound = desktopCoreLoaded && media.hasControls;
     final colorBlock = mediaBound ? media.colorSwitchUnavailable : 'unsupported';
     final trueColorBlock = colorBlock ?? media.trueColorUnavailable;
-    final turnBlock = mediaBound ? media.turnUnavailable : 'unsupported';
     final displays = session.displays;
     final activeDisplay = displays.active;
     final canChangeDisplay = interactive && coreLoaded && !displays.busy;
@@ -830,6 +879,44 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ];
             return list;
           }(),
+          _SubGroup.displayRefreshRate => () {
+            final target = activeDisplay;
+            final data = _ensureInlineDisplayModes(session, target);
+            if (target == null || data == null || data['ok'] != true) {
+              return <Widget>[
+                section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
+              ];
+            }
+            final curHz = data['refresh_hz'] is int
+                ? data['refresh_hz'] as int
+                : target.refreshHz;
+            final rawRates =
+                data['refresh_rates'] is List ? data['refresh_rates'] as List : const [];
+            final rates = <int>[
+              for (final item in rawRates)
+                if (item is int && item >= 24 && item <= 1000) item,
+            ];
+            final pending = data['pending'] == true;
+            if (rates.isEmpty) {
+              return <Widget>[
+                section('当前显示屏未报告可选刷新率'),
+              ];
+            }
+            return <Widget>[
+              section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
+              for (final hz in rates)
+                row(
+                  '${hz}Hz',
+                  pending || curHz == hz
+                      ? null
+                      : () => _applyInlineDisplayOp(session, target, 'set_display_refresh', {
+                            'refresh_hz': hz,
+                          }),
+                  checked: curHz == hz,
+                ),
+              if (_inlineDisplayError != null) section(_inlineDisplayError!),
+            ];
+          }(),
           _SubGroup.displayScale => () {
             final target = activeDisplay;
             final data = _ensureInlineDisplayModes(session, target);
@@ -846,7 +933,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               for (final item in rawScales)
                 if (item is int && item >= 25 && item <= 500) item,
             ];
-            final pending = data['pending'] == true || displays.modePending;
+            final pending = data['pending'] == true;
             if (scales.isEmpty) {
               return <Widget>[
                 section('当前显示屏未报告可选缩放比例'),
@@ -868,6 +955,24 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               if (_inlineDisplayError != null) section(_inlineDisplayError!),
             ];
           }(),
+          _SubGroup.customFps => [
+            slider(
+              '自定义帧率',
+              session.targetFps.clamp(15, 240).toDouble(),
+              15,
+              240,
+              (v) => ctrl.setSessionQuality(targetFps: v.round()),
+              ' fps',
+            ),
+            choices([
+              for (final fps in const [24, 45, 75, 100, 165, 240])
+                (
+                  '$fps',
+                  session.targetFps == fps,
+                  () => ctrl.setSessionQuality(targetFps: fps),
+                ),
+            ], 44),
+          ],
           _SubGroup.customBitrate => [
             row(
               '启用自定义码率',
@@ -1025,6 +1130,25 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               icon: LucideIcons.monitor,
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
+          if (canManageModes)
+            subGroupRow(
+              '显示器刷新率',
+              _SubGroup.displayRefreshRate,
+              inlineTag: switch (activeDisplay?.refreshHz) {
+                final int hz when hz > 0 => '${hz}Hz',
+                _ => null,
+              },
+            )
+          else
+            row(
+              '显示器刷新率',
+              null,
+              inlineTag: switch (activeDisplay?.refreshHz) {
+                final int hz when hz > 0 => '${hz}Hz',
+                _ => '不可用',
+              },
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           if (canManageScale)
             subGroupRow(
               '主机显示缩放',
@@ -1146,12 +1270,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         _Group.quality => [
           if (session.traversal == 'relay' && session.connectionMode == 'auto')
             section('当前使用中继画质，后台持续尝试打洞。直连成功后切换到对应线路的画质。'),
-          for (final (index, label, tag, capMbps, desc) in const [
-            (0, '原画', '30M', 60, '原始分辨率 · 码率上限 60Mbps'),
-            (1, '超清', '14M', 30, '2K 分辨率 · 码率上限 30Mbps'),
-            (2, '高清', '8M', 16, '1080P 分辨率 · 码率上限 16Mbps'),
-            (3, '标清', '4M', 6, '720P 分辨率 · 码率上限 6Mbps'),
-            (4, '省流', '2M', 3, '480P 分辨率 · 码率上限 3Mbps'),
+          for (final (index, label, tag, capMbps) in const [
+            (0, '原画', '原始·60M', 60),
+            (1, '超清', '2K·30M', 30),
+            (2, '高清', '1080P·16M', 16),
+            (3, '标清', '720P·6M', 6),
+            (4, '省流', '480P·3M', 3),
           ])
             row(
               label,
@@ -1161,7 +1285,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 customBitrate: false,
               ),
               inlineTag: tag,
-              subtitle: mobile ? null : desc,
               checked:
                   !session.customBitrateEnabled &&
                   session.qualityPreset == index,
@@ -1190,6 +1313,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               () => ctrl.setSessionQuality(targetFps: fps),
               checked: session.targetFps == fps,
               onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+          if (!mobile)
+            subGroupRow(
+              '自定义帧率',
+              _SubGroup.customFps,
+              checked:
+                  !const [30, 60, 90, 120, 144].contains(session.targetFps)
+                  ? true
+                  : null,
+              inlineTag:
+                  !const [30, 60, 90, 120, 144].contains(session.targetFps)
+                  ? '${session.targetFps} fps'
+                  : '15–240',
             ),
           if (!mobile) ...[
             divider(),
@@ -1220,47 +1356,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             divider(),
             row(
               'HDR',
-              null,
-              subtitle: media.hdrInput
-                  ? media.videoFormatLabel
-                  : sessionMediaReason(media.hdrUnavailable ?? 'unsupported'),
+              media.hasControls
+                  ? () => ctrl.setSessionHdr(session, !media.hdrRequested)
+                  : null,
+              checked: media.hdrRequested,
+              inlineTag: media.hdrActive
+                  ? '10-bit'
+                  : media.hdrRequested
+                  ? '已请求'
+                  : null,
+              subtitle: media.hdrActive
+                  ? '已启用 10-bit HDR 输出'
+                  : media.hdrRequested
+                  ? '已向被控端请求 HDR，开启被控系统 HDR 后生效'
+                  : '启用高动态范围（10-bit）画面采集与输出',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
-            divider(),
-            if (media.turnState == 'relay' && colorBlock == null)
-              row(
-                '恢复默认连接方式',
-                () => ctrl.useSessionTurnOnce(session, 'default'),
-                subtitle: media.turnDetail,
-                onHover: sideBySide ? _dismissSubGroup : null,
-              )
-            else if (media.turnState == 'failed' || media.turnState == 'connecting')
-              row(
-                '结束本次中转连接',
-                () => ctrl.disconnectActiveSession(),
-                subtitle: media.turnDetail,
-                onHover: sideBySide ? _dismissSubGroup : null,
-              )
-            else if (turnBlock case final reason?)
-              row(
-                '使用安全中转连接',
-                null,
-                subtitle: media.turnDetail ?? sessionMediaReason(reason),
-                onHover: sideBySide ? _dismissSubGroup : null,
-              )
-            else ...[
-              section('使用安全中转连接'),
-              for (final transport in [
-                if ((media.turnTransports & 1) != 0) 'udp',
-                if ((media.turnTransports & 2) != 0) 'tcp',
-              ])
-                row(
-                  'TURN/${transport.toUpperCase()}',
-                  () => ctrl.useSessionTurnOnce(session, transport),
-                  subtitle: '仅本次重连使用。',
-                  onHover: sideBySide ? _dismissSubGroup : null,
-                ),
-            ],
           ],
         ],
         _Group.connection => [

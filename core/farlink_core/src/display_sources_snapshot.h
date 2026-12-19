@@ -66,6 +66,7 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
       item["current_mode"] = {mode->current.width, mode->current.height};
       if (mode->is_virtual.has_value()) item["is_virtual"] = *mode->is_virtual;
       if (mode->scale_percent > 0) item["scale_percent"] = mode->scale_percent;
+      if (mode->refresh_hz > 0) item["refresh_hz"] = mode->refresh_hz;
     }
     if (received.display_index == slot && received.decoded_at >= modes.topology_changed_at) {
       out["received_display"] = slot;

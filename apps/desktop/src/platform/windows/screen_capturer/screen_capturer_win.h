@@ -74,6 +74,15 @@ class ScreenCapturerWin : public ScreenCapturer {
   std::vector<DisplayInfo> GetDisplayInfoList() override;
   int GetCurrentMonitorIndex() const override;
   const char* CaptureBackendLabel() const override;
+  void SetHdrEnabled(bool enabled) override {
+    hdr_enabled_.store(enabled, std::memory_order_relaxed);
+    std::lock_guard lock(impl_mutex_);
+    if (impl_) impl_->SetHdrEnabled(enabled);
+  }
+  bool IsHdrOutputActive() const override {
+    std::lock_guard lock(impl_mutex_);
+    return impl_ && impl_->IsHdrOutputActive();
+  }
   bool OwnsNativeCursor() const { return native_cursor_owned_.load(); }
   void SetNativeCursorPolicy(bool default_enabled, bool current_enabled) {
     native_cursor_default_.store(default_enabled);
@@ -97,6 +106,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   static bool CurrentFrameIsFromSecureDesktop();
 
  private:
+  std::atomic<bool> hdr_enabled_{false};
   std::unique_ptr<ScreenCapturer> impl_;
   // Serializes backend replacement (secure-desktop recovery runs on the
   // management thread) against the public entry points that dereference it.

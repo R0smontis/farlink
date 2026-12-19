@@ -2,6 +2,8 @@ name: Release Farlink Clients
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
       - '!v*-pre.*'

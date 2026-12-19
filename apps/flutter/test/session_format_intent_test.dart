@@ -104,7 +104,7 @@ void main() {
     expect(output.videoFormatLabel, '真彩 4:4:4 · 解码 10 位 · BGRA 8 位');
   });
 
-  testWidgets('desktop requests true color without enabling unsupported HDR', (
+  testWidgets('desktop requests true color and toggles HDR', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1200, 900);
@@ -135,19 +135,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('4:4:4'), findsOneWidget);
     expect(find.text('切换时会重新连接。'), findsOneWidget);
-    expect(find.text('当前渲染路径不支持 HDR 输出。'), findsOneWidget);
 
     await tester.ensureVisible(find.text('HDR'));
     await tester.tap(find.text('HDR'));
     await tester.pumpAndSettle();
-    expect(ctrl.requests, isEmpty);
-    expect(ctrl.current.latestToast, isNull);
+    expect(ctrl.requests, [
+      {'op': 'set_hdr', 'enabled': true, 'media_binding': 17},
+    ]);
     expect(ctrl.current.activeSession?.media.chroma, 'unknown');
 
     await tester.ensureVisible(find.text('真彩'));
     await tester.tap(find.text('真彩'));
     await tester.pumpAndSettle();
-    expect(ctrl.requests.single, {'op': 'set_true_color', 'enabled': true, 'media_binding': 17});
+    expect(ctrl.requests.last, {'op': 'set_true_color', 'enabled': true, 'media_binding': 17});
     expect(ctrl.current.activeSession?.media.chroma, 'unknown');
     expect(ctrl.current.activeSession?.media.trueColorRequested, isFalse);
     expect(ctrl.current.sessionOverrides, isEmpty);

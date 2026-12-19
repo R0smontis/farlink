@@ -36,7 +36,7 @@ namespace {  // Internal to the core implementation, not exported.
 // across a frame-sized copy or the callback.
 class CoreVideoBridge final : public VideoRenderer {
   enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10,
-                      dxgi_444_8, dxgi_444_10, unsupported_hdr };
+                      dxgi_444_8, dxgi_444_10, hdr_10, unsupported_hdr };
  public:
   CoreVideoBridge(std::string remote_id, std::shared_ptr<std::mutex> cb_mutex,
                   std::shared_ptr<FarlinkVideoFrameCallback> cb_fn,
@@ -55,6 +55,10 @@ class CoreVideoBridge final : public VideoRenderer {
   bool IsReady() const override { return true; }
   bool IsActive() const override { return true; }
   bool PresentsIndependently() const override { return true; }
+
+  void SetHdrOutputEnabled(bool enabled) {
+    hdr_output_enabled_.store(enabled, std::memory_order_relaxed);
+  }
 
   struct Output {
     const char* chroma;
@@ -76,6 +80,7 @@ class CoreVideoBridge final : public VideoRenderer {
       case Format::true_color_10: return {"444", 10, "bgra8", false};
       case Format::dxgi_444_8: return {"444", 8, "dxgi_bgra8", false};
       case Format::dxgi_444_10: return {"444", 10, "dxgi_bgra8", false};
+      case Format::hdr_10: return {"420", 10, "hdr10", true};
       case Format::unsupported_hdr: return {"unknown", 0, "unknown", true};
       default: return {"unknown", 0, "unknown", false};
     }
@@ -131,8 +136,15 @@ class CoreVideoBridge final : public VideoRenderer {
       const auto pixel_buffer = static_cast<CVPixelBufferRef>(buffer);
       const auto generation = generation_.load();
       if (MacPixelBufferHdr(pixel_buffer)) {
-        std::lock_guard lock(frame_mutex_);
-        if (generation_ == generation) media_output_ = Format::unsupported_hdr;
+        if (!hdr_output_enabled_.load(std::memory_order_relaxed)) {
+          std::lock_guard lock(frame_mutex_);
+          if (generation_ == generation) media_output_ = Format::unsupported_hdr;
+          return SubmitResult::dropped;
+        }
+        if (Dispatch(remote_id, width, height, nullptr, 0, buffer, Format::hdr_10, generation)) {
+          timing.MarkSubmitted();
+          return SubmitResult::submitted;
+        }
         return SubmitResult::dropped;
       }
       const auto format = CVPixelBufferGetPixelFormatType(pixel_buffer);
@@ -576,6 +588,7 @@ class CoreVideoBridge final : public VideoRenderer {
   std::atomic<uint64_t> sequence_{0};
   bool delivering_ = true;  // Guarded by delivery_mutex_ (shared read, unique write).
   std::atomic<Format> media_output_{Format::unknown};
+  std::atomic<bool> hdr_output_enabled_{false};
 #ifdef _WIN32
   std::shared_ptr<FarlinkWindowsVideoSink> windows_sink_;
   NativeVideoFrameRef latest_gpu_;

@@ -58,6 +58,7 @@ struct AccountDevice {
   std::string wake_mac;
   bool wake_mac_inferred = false;
   std::string quick_launch_json;
+  std::string device_info_json;
   std::string platform;
   std::vector<std::string> groups;
   bool auto_trust_enabled = false;
@@ -77,6 +78,7 @@ struct AccountDevice {
            alias == other.alias && host_name == other.host_name &&
            wake_mac == other.wake_mac && wake_mac_inferred == other.wake_mac_inferred &&
            quick_launch_json == other.quick_launch_json &&
+           device_info_json == other.device_info_json &&
            platform == other.platform && groups == other.groups &&
            auto_trust_enabled == other.auto_trust_enabled &&
            online == other.online && last_seen == other.last_seen &&
@@ -288,6 +290,7 @@ inline AccountDevice AccountDeviceFromJson(const nlohmann::json& j) {
   d.wake_mac = JsonString(j, "wake_mac");
   d.wake_mac_inferred = JsonBool(j, "wake_mac_inferred");
   d.quick_launch_json = JsonString(j, "quick_launch_json");
+  d.device_info_json = JsonString(j, "device_info_json");
   d.platform = JsonString(j, "platform");
   if (j.contains("groups") && j["groups"].is_array()) {
     for (const auto& g : j["groups"]) {
@@ -313,6 +316,7 @@ inline nlohmann::json AccountDeviceToJson(const AccountDevice& d) {
       {"wake_mac", d.wake_mac},
       {"wake_mac_inferred", d.wake_mac_inferred},
       {"quick_launch_json", d.quick_launch_json},
+      {"device_info_json", d.device_info_json},
       {"platform", d.platform},
       {"groups", d.groups},
       {"auto_trust_enabled", d.auto_trust_enabled},

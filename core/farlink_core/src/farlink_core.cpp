@@ -941,7 +941,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
     if ((quality_preset >= kVideoQualityPresetCount) ||
-        (target_fps > 0 && !IsValidVideoFrameRate(target_fps))) return -2;
+        (target_fps > 0 && !IsValidCustomVideoFrameRate(target_fps))) return -2;
     // Chroma is negotiated when the peer is created, not a live encoder setting.
     if (true_color >= 0 && session->true_color_444_ != (true_color != 0)) return -2;
     // The legacy signal preference seeds P2P only. Applying a relay or
@@ -960,8 +960,13 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (target_fps > 0) {
       std::lock_guard lock(session->video_settings_mutex_);
       session->requested_video_frame_rate_ = target_fps;
-      session->video_settings_.frame_rate = target_fps;
-      if (persist && !key.empty()) config_center_->SetDeviceVideoFrameRatePreference(key, target_fps);
+      const int wire_tier = IsValidVideoFrameRate(target_fps)
+          ? target_fps
+          : NearestVideoFrameRateTier(target_fps);
+      session->video_settings_.frame_rate = wire_tier;
+      if (persist && !key.empty() && IsValidVideoFrameRate(target_fps)) {
+        config_center_->SetDeviceVideoFrameRatePreference(key, target_fps);
+      }
     }
     if (bitrate_cap_bps >= 0) {
       session->video_bitrate_cap_bps_.store(bitrate_cap_bps,
@@ -1367,8 +1372,17 @@ class FarlinkCoreEngine : public GuiRuntime {
       const auto enabled = command.find("enabled");
       if (enabled == command.end() || !enabled->is_boolean())
         return reply(false, "invalid_request");
-      if (op == "set_hdr") return reply(false, "hdr_output_unavailable");
       const bool on = enabled->get<bool>();
+      if (op == "set_hdr") {
+        session->hdr_enabled_.store(on, std::memory_order_relaxed);
+        if (const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(
+                session->GetVideoRenderer())) {
+          renderer->SetHdrOutputEnabled(on);
+        }
+        session->preview_needs_sync_.store(true);
+        BumpVersion();
+        return reply(true);
+      }
       if (op == "set_microphone") {
         if (on) {
           if (const auto* error = MicrophoneBlock(*session)) return reply(false, error);
@@ -1761,9 +1775,10 @@ class FarlinkCoreEngine : public GuiRuntime {
     const bool sync_follow = op == "sync_display_mode";
     const bool follow = op == "follow_display_mode" || sync_follow;
     const bool scale = op == "set_display_scale";
+    const bool refresh = op == "set_display_refresh";
     const bool restore = op == "follow_host_mode";
     const bool stop_following = op == "stop_display_follow";
-    if (op != "display_modes" && op != "set_display_mode" && !follow && !scale && !restore && !stop_following)
+    if (op != "display_modes" && op != "set_display_mode" && !follow && !scale && !refresh && !restore && !stop_following)
       return reply(false, "unsupported");
     RemoteAction action{};
     action.type = restore ? ControlType::restore_display_resolution :
@@ -1807,6 +1822,7 @@ class FarlinkCoreEngine : public GuiRuntime {
             {"display_revision", resolution.revision},
             {"display_id", display->display_id}, {"display_key", display->display_key},
             {"scale_percent", display->scale_percent}, {"scales", display->scales},
+            {"refresh_hz", display->refresh_hz}, {"refresh_rates", display->refresh_rates},
             {"following", following},
             {"follow_local_size", following ? Json::array({resolution.follow_local_size.width,
                                       resolution.follow_local_size.height}) : Json{}},
@@ -1829,7 +1845,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (restore && !resolution.mode_restore_supported) return reply(false, "unsupported");
       if (follow && (!received_this_screen() || (sync_follow && !following)))
         return reply(false, "display_replaced");
-      DisplayResolution target = scale || restore ? display->current :
+      DisplayResolution target = (scale || refresh || restore) ? display->current :
           DisplayResolution{integer("width", 32768), integer("height", 32768)};
       DisplayResolution local;
       std::optional<DisplayResolution> pixels;
@@ -1851,6 +1867,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       change.restore = restore;
       if (scale && !(change.scale_percent = integer("scale_percent", 500)))
         return reply(false, "invalid_display_scale");
+      if (refresh && !(change.refresh_hz = integer("refresh_hz", 1000)))
+        return reply(false, "invalid_display_mode");
       if (!restore && !SupportsDisplayResolution(*display, change))
         return reply(false, scale ? "invalid_display_scale" : "invalid_display_mode");
       if (follow) {
@@ -1858,10 +1876,10 @@ class FarlinkCoreEngine : public GuiRuntime {
         resolution.follow = change;
         resolution.follow_local_size = local;
         resolution.restored_modes.erase(display_id);
-      } else if (!scale && following) {
+      } else if (!scale && !refresh && following) {
         resolution.StopFollowing();
       }
-      if (!scale && !follow) resolution.follow_error = "";
+      if (!scale && !refresh && !follow) resolution.follow_error = "";
       if (!restore && DisplayChangeApplied(*display, change)) {
         resolution.failed = false;
         BumpVersion();
@@ -2896,6 +2914,13 @@ class FarlinkCoreEngine : public GuiRuntime {
           CaptureSleepProtectionCode(devices_.SystemSleepProtection());
     }
     local["fingerprint"] = trusted_devices_ ? trusted_devices_->Fingerprint() : "";
+    {
+      auto info = nlohmann::json::parse(GetLocalDeviceInfoJson(), nullptr, false);
+      if (!info.is_object()) info = nlohmann::json::object();
+      info["app_version"] = CROSSDESK_VERSION;
+      if (!lan_address.empty()) info["lan_ip"] = lan_address;
+      local["device_info_json"] = info.dump();
+    }
     root["local"] = std::move(local);
 
     // Permissions
@@ -2956,6 +2981,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"preferred_fps",
            config_center_ ? config_center_->GetDeviceVideoFrameRatePreference(pref_key) : 60},
           {"quick_launch_json", d.quick_launch_json},
+          {"device_info_json", d.device_info_json},
       });
     }
     acct["devices"] = std::move(acct_devices);
@@ -3125,16 +3151,16 @@ class FarlinkCoreEngine : public GuiRuntime {
         }
 #endif
         const double wait_ms = s->video_latency_->PlayoutWaitMeanMs();
+        const double decode_ms = s->video_latency_->DecodeMeanMs();
         if (has_frame && wait_ms >= 0) sj["playout_wait_ms"] = wait_ms;
+        if (has_frame && decode_ms >= 0) sj["decode_time_ms"] = decode_ms;
         // Get() only prunes expired samples; it does not consume the rolling window.
         const auto latency = s->video_latency_->Get();
         if (latency && latency->samples > 0 && std::isfinite(latency->average_ms) &&
             latency->average_ms >= 0) {
           sj["frame_latency_ms"] = latency->average_ms;
-        } else {
-          const double decode_ms = s->video_latency_->DecodeMeanMs();
-          if (decode_ms >= 0)
-            sj["frame_latency_ms"] = decode_ms + std::max(0.0, wait_ms);
+        } else if (decode_ms >= 0) {
+          sj["frame_latency_ms"] = decode_ms + std::max(0.0, wait_ms);
         }
         {
           std::lock_guard metadata_lock(s->remote_version_mutex_);
@@ -3492,7 +3518,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     media["decoded_bits"] = video.decoded_bits;
     media["texture"] = video.texture ? video.texture : "unknown";
     media["hdr_input"] = video.hdr_input;
-    media["hdr_unavailable"] = "hdr_output_unavailable";
+    media["hdr_requested"] = session.hdr_enabled_.load(std::memory_order_relaxed);
+    media["hdr_active"] = session.hdr_enabled_.load(std::memory_order_relaxed) &&
+                          (video.hdr_input || video.decoded_bits >= 10);
     if (const auto* code = TrueColorBlock(session)) media["true_color_unavailable"] = code;
     if (const auto* code = ColorSwitchBlock(session)) media["color_switch_unavailable"] = code;
     if (connected && session.true_color_444_ && video.chroma && std::string_view(video.chroma) == "420")
@@ -4378,16 +4406,28 @@ class FarlinkCoreEngine : public GuiRuntime {
       const auto preset = relay_throttled ? RelayQuality::kPreset
           : ClampVideoQualityPreset(s->video_quality_preset_.load());
       constexpr bool adaptive = false;
+      int raw_fps;
       int fps;
       {
         std::lock_guard settings_lock(s->video_settings_mutex_);
-        fps = NegotiatedVideoFrameRate(s->requested_video_frame_rate_, s->high_fps_supported_);
+        raw_fps = s->requested_video_frame_rate_;
+        const int tier = IsValidVideoFrameRate(raw_fps)
+            ? raw_fps : NearestVideoFrameRateTier(raw_fps);
+        fps = NegotiatedVideoFrameRate(tier, s->high_fps_supported_);
       }
-      if (relay_throttled) fps = std::min(fps, RelayQuality::kFrameRate);
+      if (relay_throttled) {
+        fps = std::min(fps, RelayQuality::kFrameRate);
+        raw_fps = std::min(raw_fps, RelayQuality::kFrameRate);
+      }
       auto demand = PreviewSubscription::Interactive(VideoQualityPresetWireQuality(preset), fps,
           EffectiveDegradationPreference(fps, std::optional<bool>(adaptive)),
           s->audio_capture_button_pressed_);
       demand.adaptive_resolution = adaptive;
+      if (s->high_fps_supported_ && IsValidCustomVideoFrameRate(raw_fps) &&
+          raw_fps != fps) {
+        demand.custom_frame_rate = raw_fps;
+      }
+      demand.hdr = s->hdr_enabled_.load(std::memory_order_relaxed);
       if (s->preview_bandwidth_supported_) {
         const int cap = s->video_bitrate_cap_bps_.load();
         demand.max_bitrate_bps = BitrateCapPreset::WireCapBpsForPeer(

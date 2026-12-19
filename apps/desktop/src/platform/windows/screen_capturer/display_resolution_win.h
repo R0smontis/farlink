@@ -78,6 +78,90 @@ WindowsResolutionModes(const wchar_t *device, const DEVMODEW &current,
   return result;
 }
 
+inline int NormalizeNominalRefreshHz(int raw_hz) {
+  if (raw_hz <= 1) return 0;
+  // Windows reports 59 for 59.94Hz, 119 for 119.88Hz, 143 for 143.85Hz, 159 for 159.84Hz.
+  for (int nominal : {60, 75, 100, 120, 144, 160, 165, 180, 240, 360}) {
+    if (raw_hz == nominal - 1) return nominal;
+  }
+  return raw_hz;
+}
+
+inline std::vector<int> WindowsRefreshRatesForResolution(
+    const wchar_t *device, const DEVMODEW &current,
+    const WindowsResolutionApi &api = {}) {
+  std::vector<int> rates;
+  for (DWORD index = 0; index < 16384; ++index) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!api.enumerate(device, index, &mode)) break;
+    if (mode.dmBitsPerPel != current.dmBitsPerPel ||
+        (mode.dmDisplayFlags & DM_INTERLACED) ||
+        mode.dmPelsWidth != current.dmPelsWidth ||
+        mode.dmPelsHeight != current.dmPelsHeight)
+      continue;
+    const int hz = NormalizeNominalRefreshHz(static_cast<int>(mode.dmDisplayFrequency));
+    if (hz >= 24 && hz <= 1000 &&
+        std::find(rates.begin(), rates.end(), hz) == rates.end()) {
+      rates.push_back(hz);
+    }
+  }
+  std::sort(rates.begin(), rates.end(), std::greater<int>());
+  return rates;
+}
+
+inline bool ApplyWindowsRefreshRate(const wchar_t *device, int requested_hz,
+                                    const WindowsResolutionApi &api = {}) {
+  if (requested_hz < 24 || requested_hz > 1000) return false;
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  if (!api.enumerate(device, ENUM_CURRENT_SETTINGS, &current)) return false;
+  if (NormalizeNominalRefreshHz(static_cast<int>(current.dmDisplayFrequency)) ==
+      requested_hz) {
+    return true;
+  }
+  std::optional<DEVMODEW> best;
+  int best_diff = 10000;
+  for (DWORD index = 0; index < 16384; ++index) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!api.enumerate(device, index, &mode)) break;
+    if (mode.dmBitsPerPel != current.dmBitsPerPel ||
+        (mode.dmDisplayFlags & DM_INTERLACED) ||
+        mode.dmPelsWidth != current.dmPelsWidth ||
+        mode.dmPelsHeight != current.dmPelsHeight)
+      continue;
+    const int norm = NormalizeNominalRefreshHz(static_cast<int>(mode.dmDisplayFrequency));
+    if (norm != requested_hz) continue;
+    const int diff = std::abs(static_cast<int>(mode.dmDisplayFrequency) - requested_hz);
+    if (!best || diff < best_diff) {
+      mode.dmPosition = current.dmPosition;
+      mode.dmDisplayOrientation = current.dmDisplayOrientation;
+      mode.dmDisplayFixedOutput = current.dmDisplayFixedOutput;
+      mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                      DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY |
+                      (current.dmFields & (DM_POSITION | DM_DISPLAYORIENTATION |
+                                           DM_DISPLAYFIXEDOUTPUT));
+      best = mode;
+      best_diff = diff;
+    }
+  }
+  if (!best) return false;
+  DEVMODEW target = *best;
+  if (api.change(device, &target, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL ||
+      api.change(device, &target, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+    return false;
+  }
+  DEVMODEW applied{};
+  applied.dmSize = sizeof(applied);
+  if (api.enumerate(device, ENUM_CURRENT_SETTINGS, &applied) &&
+      NormalizeNominalRefreshHz(static_cast<int>(applied.dmDisplayFrequency)) == requested_hz) {
+    return true;
+  }
+  api.change(device, &current, nullptr, 0, nullptr);
+  return false;
+}
+
 inline bool ApplyWindowsResolutionMode(const wchar_t *device,
                                        DisplayResolution requested,
                                        const WindowsResolutionApi &api = {}) {
@@ -266,16 +350,20 @@ struct WindowsDpiScaleCacheEntry {
   std::chrono::steady_clock::time_point expires;
 };
 
-inline std::pair<std::mutex&, std::unordered_map<std::wstring, WindowsDpiScaleCacheEntry>&>
-WindowsDpiScaleCache() {
+inline std::mutex& WindowsDpiScaleCacheMutex() {
   static std::mutex mutex;
+  return mutex;
+}
+
+inline std::unordered_map<std::wstring, WindowsDpiScaleCacheEntry>&
+WindowsDpiScaleCacheMap() {
   static std::unordered_map<std::wstring, WindowsDpiScaleCacheEntry> entries;
-  return {mutex, entries};
+  return entries;
 }
 
 inline void InvalidateWindowsDpiScaleCache(const wchar_t *device = nullptr) {
-  auto [mutex, entries] = WindowsDpiScaleCache();
-  std::lock_guard lock(mutex);
+  std::lock_guard lock(WindowsDpiScaleCacheMutex());
+  auto& entries = WindowsDpiScaleCacheMap();
   if (device && device[0]) entries.erase(device);
   else entries.clear();
 }
@@ -285,8 +373,8 @@ inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
   if (!device || !device[0]) return false;
   const auto now = std::chrono::steady_clock::now();
   {
-    auto [mutex, entries] = WindowsDpiScaleCache();
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(WindowsDpiScaleCacheMutex());
+    auto& entries = WindowsDpiScaleCacheMap();
     const auto it = entries.find(device);
     if (it != entries.end() && now < it->second.expires) {
       if (current_percent) *current_percent = it->second.current_percent;
@@ -321,9 +409,8 @@ inline bool QueryWindowsDpiScale(const wchar_t *device, int *current_percent,
   if (current_percent) *current_percent = cached.current_percent;
   if (available_scales) *available_scales = cached.available_scales;
   {
-    auto [mutex, entries] = WindowsDpiScaleCache();
-    std::lock_guard lock(mutex);
-    entries[device] = std::move(cached);
+    std::lock_guard lock(WindowsDpiScaleCacheMutex());
+    WindowsDpiScaleCacheMap()[device] = std::move(cached);
   }
   return true;
 }
@@ -398,6 +485,14 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     info.current = {int(current.dmPelsWidth), int(current.dmPelsHeight)};
     if (!ValidDisplayResolution(info.current))
       continue;
+    info.refresh_hz = NormalizeNominalRefreshHz(static_cast<int>(current.dmDisplayFrequency));
+    auto rates = WindowsRefreshRatesForResolution(device.c_str(), current);
+    if (info.refresh_hz > 0 &&
+        std::find(rates.begin(), rates.end(), info.refresh_hz) == rates.end()) {
+      rates.push_back(info.refresh_hz);
+      std::sort(rates.begin(), rates.end(), std::greater<int>());
+    }
+    if (rates.size() > 1) info.refresh_rates = std::move(rates);
     MONITORINFOEXW monitor{};
     monitor.cbSize = sizeof(monitor);
     if (displays[index].handle &&
@@ -439,6 +534,9 @@ ApplyWindowsDisplayResolution(const std::vector<DisplayInfo> &displays,
     return false;
   if (change.scale_percent > 0) {
     return ApplyWindowsDisplayScale(device.c_str(), change.scale_percent);
+  }
+  if (change.refresh_hz > 0) {
+    return ApplyWindowsRefreshRate(device.c_str(), change.refresh_hz);
   }
   return ApplyWindowsResolutionMode(device.c_str(), change.resolution);
 }

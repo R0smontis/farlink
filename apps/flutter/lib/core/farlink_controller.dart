@@ -5135,6 +5135,26 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _reconnectSessionMedia(expected, {'op': 'set_true_color', 'enabled': enabled});
   }
 
+  void setSessionHdr(RemoteSessionState expected, bool enabled) {
+    final remoteId = expected.remoteId;
+    final binding = expected.media.binding;
+    if (!_isSameMediaSession(remoteId, binding)) {
+      emitToast(sessionMediaReason('session_replaced'), isError: true);
+      return;
+    }
+    final response = sendSessionMediaRequest(remoteId, {
+      'op': 'set_hdr',
+      'enabled': enabled,
+      'media_binding': binding,
+    });
+    _pullSnapshot(force: true);
+    if (response?['ok'] != true) {
+      emitToast(sessionMediaReason(response?['error']), isError: true);
+    } else {
+      emitToast(enabled ? '已开启 HDR 模式' : '已关闭 HDR 模式');
+    }
+  }
+
   void useSessionTurnOnce(RemoteSessionState expected, String transport) {
     _reconnectSessionMedia(expected, {'op': 'turn_once', 'transport': transport});
   }

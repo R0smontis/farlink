@@ -111,6 +111,34 @@ public:
     return result;
   }
 
+  static int NominalRefreshHz(CGDisplayModeRef mode) {
+    if (!mode) return 0;
+    const double hz = CGDisplayModeGetRefreshRate(mode);
+    if (!(hz > 0.0) || hz > 1000.0) return 0;
+    return static_cast<int>(std::lround(hz));
+  }
+
+  std::map<int, CGDisplayModeRef, std::greater<int>> RefreshChoices() const {
+    std::map<int, CGDisplayModeRef, std::greater<int>> result;
+    if (!modes_ || !current) return result;
+    const auto cur_size = MacDisplayResolution(current);
+    const size_t cur_pw = CGDisplayModeGetPixelWidth(current);
+    const size_t cur_ph = CGDisplayModeGetPixelHeight(current);
+    if (const int cur_hz = NominalRefreshHz(current)) result.emplace(cur_hz, current);
+    for (CFIndex i = 0; i < CFArrayGetCount(modes_); ++i) {
+      auto mode = static_cast<CGDisplayModeRef>(
+          const_cast<void*>(CFArrayGetValueAtIndex(modes_, i)));
+      if (!(MacDisplayResolution(mode) == cur_size) ||
+          CGDisplayModeGetPixelWidth(mode) != cur_pw ||
+          CGDisplayModeGetPixelHeight(mode) != cur_ph ||
+          !CGDisplayModeIsUsableForDesktopGUI(mode) ||
+          (CGDisplayModeGetIOFlags(mode) & (kDisplayModeInterlacedFlag | kDisplayModeStretchedFlag)))
+        continue;
+      if (const int hz = NominalRefreshHz(mode)) result.emplace(hz, mode);
+    }
+    return result;
+  }
+
   std::vector<CGDisplayModeRef> Choices() const {
     std::vector<CGDisplayModeRef> result;
     const auto current_size = MacDisplayResolution(current);
@@ -184,6 +212,10 @@ QueryMacDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     const auto densities = modes.DensityChoices();
     if (densities.size() > 1)
       for (const auto& item : densities) info.scales.push_back(item.first);
+    info.refresh_hz = MacResolutionModes::NominalRefreshHz(modes.current);
+    const auto refresh_choices = modes.RefreshChoices();
+    if (refresh_choices.size() > 1)
+      for (const auto& item : refresh_choices) info.refresh_rates.push_back(item.first);
     if (CGDisplayIsBuiltin(id)) {
       info.is_virtual = false;
     } else if (CGDisplayVendorNumber(id) == mac_virtual_display_policy::kFarlinkVendorID &&
@@ -227,6 +259,20 @@ inline bool ApplyMacDisplayResolution(const std::vector<DisplayInfo> &displays,
     const bool ok = applied &&
         CGDisplayModeGetIODisplayModeID(applied) == CGDisplayModeGetIODisplayModeID(found->second) &&
         MacResolutionModes::Density(applied) == change.scale_percent;
+    if (applied) CGDisplayModeRelease(applied);
+    if (!ok) CGDisplaySetDisplayMode(id, modes.current, nullptr);
+    return ok;
+  }
+  if (change.refresh_hz) {
+    if (!(MacDisplayResolution(modes.current) == change.resolution)) return false;
+    const auto refreshes = modes.RefreshChoices();
+    const auto found = refreshes.find(change.refresh_hz);
+    if (found == refreshes.end()) return false;
+    if (MacResolutionModes::NominalRefreshHz(modes.current) == change.refresh_hz) return true;
+    if (CGDisplaySetDisplayMode(id, found->second, nullptr) != kCGErrorSuccess) return false;
+    auto applied = CGDisplayCopyDisplayMode(id);
+    const bool ok = applied &&
+        MacResolutionModes::NominalRefreshHz(applied) == change.refresh_hz;
     if (applied) CGDisplayModeRelease(applied);
     if (!ok) CGDisplaySetDisplayMode(id, modes.current, nullptr);
     return ok;

@@ -125,13 +125,14 @@ void main() {
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
     expect(find.text('原画'), findsOneWidget);
-    expect(find.text('30M'), findsOneWidget);
+    expect(find.text('原始·60M'), findsOneWidget);
     expect(find.text('超清'), findsOneWidget);
-    expect(find.text('14M'), findsOneWidget);
+    expect(find.text('2K·30M'), findsOneWidget);
     expect(find.text('高清'), findsOneWidget);
-    expect(find.text('8M'), findsOneWidget);
+    expect(find.text('1080P·16M'), findsOneWidget);
     expect(find.text('标清'), findsOneWidget);
     expect(find.text('省流'), findsOneWidget);
+    expect(find.text('自定义帧率'), findsOneWidget);
     expect(find.text('编辑档位码率'), findsNothing);
   });
 

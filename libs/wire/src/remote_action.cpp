@@ -38,6 +38,8 @@ json DisplayResolutionsJson(const std::vector<DisplayResolutionInfo>& displays) 
     if (display.source_selectable) result.back()["source_selectable"] = true;
     if (display.scale_percent > 0) result.back()["scale_percent"] = display.scale_percent;
     if (!display.scales.empty()) result.back()["scales"] = display.scales;
+    if (display.refresh_hz > 0) result.back()["refresh_hz"] = display.refresh_hz;
+    if (!display.refresh_rates.empty()) result.back()["refresh_rates"] = display.refresh_rates;
   }
   return result;
 }
@@ -98,6 +100,18 @@ bool ReadDisplayResolutions(const json& values,
       for (const auto& scale : *scales) {
         if (!scale.is_number_integer() || scale < 25 || scale > 500) return false;
         display.scales.push_back(scale.get<int>());
+      }
+    }
+    if (value.contains("refresh_hz")) {
+      int64_t hz = 0;
+      if (!ReadInteger(value, "refresh_hz", 1, 1000, hz)) return false;
+      display.refresh_hz = static_cast<int>(hz);
+    }
+    if (const auto rates = value.find("refresh_rates"); rates != value.end()) {
+      if (!rates->is_array() || rates->size() > 64) return false;
+      for (const auto& hz : *rates) {
+        if (!hz.is_number_integer() || hz < 1 || hz > 1000) return false;
+        display.refresh_rates.push_back(hz.get<int>());
       }
     }
     const auto& modes = value.at("modes");
@@ -448,6 +462,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         if (change.scale_percent < 25 || change.scale_percent > 500) return {};
         object["display_resolution"]["scale_percent"] = change.scale_percent;
       }
+      if ((action.type == ControlType::display_resolution ||
+           action.type == ControlType::display_resolution_status) &&
+          change.refresh_hz > 0) {
+        if (change.refresh_hz > 1000) return {};
+        object["display_resolution"]["refresh_hz"] = change.refresh_hz;
+      }
       if (action.type == ControlType::display_resolution_status ||
           action.type == ControlType::display_scale_status ||
           action.type == ControlType::restore_display_resolution_status)
@@ -733,12 +753,20 @@ bool RemoteAction::FromJson(const std::string& json_string,
         change.request_id = uint32_t(request_id);
         change.accepted = false;
         change.scale_percent = 0;
+        change.refresh_hz = 0;
         change.restore = output.type == ControlType::restore_display_resolution ||
                          output.type == ControlType::restore_display_resolution_status;
         if (output.type == ControlType::display_scale || output.type == ControlType::display_scale_status) {
           int64_t percent = 0;
           if (!ReadInteger(value, "scale_percent", 25, 500, percent)) return false;
           change.scale_percent = static_cast<int>(percent);
+        }
+        if ((output.type == ControlType::display_resolution ||
+             output.type == ControlType::display_resolution_status) &&
+            value.contains("refresh_hz")) {
+          int64_t hz = 0;
+          if (!ReadInteger(value, "refresh_hz", 1, 1000, hz)) return false;
+          change.refresh_hz = static_cast<int>(hz);
         }
         if (output.type == ControlType::display_resolution_status ||
             output.type == ControlType::display_scale_status ||

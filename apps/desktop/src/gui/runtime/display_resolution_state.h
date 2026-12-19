@@ -175,8 +175,10 @@ struct DisplayResolutionState {
         return false;
       const auto next = NextRequestId();
       requested = {display.display_id, display.display_key,
-                   selection.resolution, next, false, selection.scale_percent, selection.restore};
-      remember_requested = !selection.restore && !selection.scale_percent && display.is_virtual != true;
+                   selection.resolution, next, false, selection.scale_percent,
+                   selection.refresh_hz, selection.restore};
+      remember_requested = !selection.restore && !selection.scale_percent &&
+                           !selection.refresh_hz && display.is_virtual != true;
       requested_follow_pixels.reset();
       pending = true;
       failed = false;
@@ -192,6 +194,7 @@ struct DisplayResolutionState {
         response.display_id != requested.display_id ||
         response.display_key != requested.display_key ||
         response.scale_percent != requested.scale_percent ||
+        response.refresh_hz != requested.refresh_hz ||
         response.restore != requested.restore ||
         !(response.resolution == requested.resolution))
       return false;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -826,8 +827,74 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   void _showDeviceInfoDialog(DeviceEntry device, bool isLocal) {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    final appState = ref.read(farlinkControllerProvider);
+    final local = appState.snapshot.local;
     final name = device.displayName.isNotEmpty ? device.displayName : device.id;
-    if (ref.read(farlinkControllerProvider).mobileViewer) {
+    final rawInfo = isLocal
+        ? (local.deviceInfoJson.isNotEmpty
+            ? local.deviceInfoJson
+            : device.deviceInfoJson)
+        : device.deviceInfoJson;
+    Map<String, dynamic> info = const {};
+    if (rawInfo.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawInfo);
+        if (decoded is Map<String, dynamic>) info = decoded;
+      } catch (_) {}
+    }
+    String strField(String key) {
+      final v = info[key];
+      return v is String ? v.trim() : '';
+    }
+    final osVersion = strField('os_version');
+    final deviceModel = strField('device_model');
+    final cpu = strField('cpu');
+    final gpu = strField('gpu');
+    final memGb = (info['memory_gb'] as num?)?.toInt();
+    final appVersion = strField('app_version').isNotEmpty
+        ? strField('app_version')
+        : (isLocal ? local.version : '');
+    final lanIp = strField('lan_ip').isNotEmpty
+        ? strField('lan_ip')
+        : (isLocal
+            ? local.lanAddress
+            : (device.lanAddress.isNotEmpty
+                ? device.lanAddress
+                : device.preferredLanAddress));
+    final platformLabel = switch (device.platform.toLowerCase()) {
+      'windows' => 'Windows',
+      'macos' => 'macOS',
+      'linux' => 'Linux',
+      'android' => 'Android',
+      'ios' => 'iOS',
+      final other => other,
+    };
+    final systemLine = osVersion.isNotEmpty ? osVersion : platformLabel;
+    final hardwareParts = <String>[
+      if (deviceModel.isNotEmpty) deviceModel,
+      if (cpu.isNotEmpty) cpu,
+      if (memGb != null && memGb > 0) '${memGb}GB 内存',
+    ];
+    List<Widget> detailLines() => [
+          _InfoLine('设备系统', systemLine, tokens),
+          if (hardwareParts.isNotEmpty)
+            _InfoLine('设备配置', hardwareParts.join(' · '), tokens),
+          if (gpu.isNotEmpty) _InfoLine('显卡', gpu, tokens),
+          if (lanIp.isNotEmpty) _InfoLine('局域网 IP', lanIp, tokens),
+          if (device.endpoint.isNotEmpty && device.endpoint != lanIp)
+            _InfoLine('直连端点', device.endpoint, tokens),
+          if (appVersion.isNotEmpty) _InfoLine('客户端版本', appVersion, tokens),
+          _InfoLine('设备 ID', device.id, tokens),
+          if (device.wakeMac.isNotEmpty)
+            _InfoLine('唤醒 MAC', device.wakeMac, tokens),
+          _InfoLine(
+            '连接类型',
+            isLocal ? '本机' : (device.lan ? '局域网' : '远端'),
+            tokens,
+          ),
+        ];
+
+    if (appState.mobileViewer) {
       unawaited(
         pushMobileSecondaryPage<void>(
           context,
@@ -847,9 +914,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                   child: Row(
                     children: [
                       SizedBox(
-                        width: 72,
+                        width: 78,
                         child: Text(
-                          '名称',
+                          '设备名称',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: tokens.textMuted,
@@ -885,17 +952,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                   ),
                 ),
                 Container(height: 1, color: tokens.separator),
-                _InfoLine('标识', device.id, tokens),
-                _InfoLine('平台', device.platform, tokens),
-                if (device.endpoint.isNotEmpty)
-                  _InfoLine('直连端点', device.endpoint, tokens),
-                if (device.wakeMac.isNotEmpty)
-                  _InfoLine('唤醒 MAC', device.wakeMac, tokens),
-                _InfoLine(
-                  '类型',
-                  isLocal ? '本机' : (device.lan ? '局域网' : '远端'),
-                  tokens,
-                ),
+                ...detailLines(),
               ],
             ),
           ),
@@ -954,9 +1011,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                 child: Row(
                   children: [
                     SizedBox(
-                      width: 72,
+                      width: 78,
                       child: Text(
-                        '名称',
+                        '设备名称',
                         style: TextStyle(fontSize: 12, color: tokens.textMuted),
                       ),
                     ),
@@ -986,17 +1043,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                 ),
               ),
               Container(height: 1, color: tokens.separator),
-              _InfoLine('标识', device.id, tokens),
-              _InfoLine('平台', device.platform, tokens),
-              if (device.endpoint.isNotEmpty)
-                _InfoLine('直连端点', device.endpoint, tokens),
-              if (device.wakeMac.isNotEmpty)
-                _InfoLine('唤醒 MAC', device.wakeMac, tokens),
-              _InfoLine(
-                '类型',
-                isLocal ? '本机' : (device.lan ? '局域网' : '远端'),
-                tokens,
-              ),
+              ...detailLines(),
             ],
           ),
         ),

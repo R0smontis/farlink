@@ -94,6 +94,8 @@ public:
   // last completed configuration, never the requested one.
   bool CaptureCursorEmbedded();
   const char* CaptureBackendLabel() const;
+  void SetHdrEnabled(bool enabled);
+  bool IsHdrOutputActive() const;
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
                                  unsigned mask = 7);

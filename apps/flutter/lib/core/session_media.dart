@@ -6,6 +6,8 @@ class SessionMediaState {
     this.decodedBits = 0,
     this.texture = 'unknown',
     this.hdrInput = false,
+    this.hdrRequested = false,
+    this.hdrActive = false,
     this.hdrUnavailable,
     this.trueColorUnavailable,
     this.colorSwitchUnavailable,
@@ -35,6 +37,8 @@ class SessionMediaState {
       decodedBits: (value['decoded_bits'] as num?)?.toInt() ?? 0,
       texture: text('texture') ?? 'unknown',
       hdrInput: value['hdr_input'] == true,
+      hdrRequested: value['hdr_requested'] == true,
+      hdrActive: value['hdr_active'] == true,
       hdrUnavailable: text('hdr_unavailable'),
       trueColorUnavailable: text('true_color_unavailable'),
       colorSwitchUnavailable: text('color_switch_unavailable'),
@@ -58,6 +62,8 @@ class SessionMediaState {
   final int decodedBits;
   final String texture;
   final bool hdrInput;
+  final bool hdrRequested;
+  final bool hdrActive;
   final String? hdrUnavailable;
   final String? trueColorUnavailable;
   final String? colorSwitchUnavailable;
@@ -86,6 +92,8 @@ class SessionMediaState {
     decodedBits: decodedBits ?? this.decodedBits,
     texture: texture ?? this.texture,
     hdrInput: hdrInput ?? this.hdrInput,
+    hdrRequested: hdrRequested,
+    hdrActive: hdrActive,
     hdrUnavailable: hdrUnavailable,
     trueColorUnavailable: trueColorUnavailable,
     colorSwitchUnavailable: colorSwitchUnavailable,
@@ -116,14 +124,15 @@ class SessionMediaState {
   }
 
   String get videoFormatLabel {
-    if (hdrInput) return '收到 HDR，无法输出';
+    if (hdrInput && !hdrActive) return '收到 HDR，未启用 HDR 输出';
     final format = switch (chroma) {
       '444' => '真彩 4:4:4',
-      '420' => '常规色彩 4:2:0',
-      _ => '未确认',
+      '420' => hdrActive ? 'HDR 4:2:0' : '常规色彩 4:2:0',
+      _ => hdrActive ? 'HDR' : '未确认',
     };
     if (decodedBits <= 0) return format;
     final output = switch (texture) {
+      'hdr10' => 'HDR 10 位',
       'bgra8' => 'BGRA 8 位',
       'dxgi_bgra8' => 'BGRA 8 位 · DXGI',
       'rgba8' => 'RGBA 8 位',

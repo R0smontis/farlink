@@ -60,7 +60,7 @@ List<SessionDisplayMode>? parseSessionDisplayModes(Map<String, dynamic> response
 /// alongside every action so stale menus cannot target a different screen.
 class SessionDisplaySource {
   const SessionDisplaySource(this.id, this.name, this.key, this.isVirtual,
-      this.modeKey, this.scalePercent);
+      this.modeKey, this.scalePercent, [this.refreshHz]);
 
   final int id;
   final String name;
@@ -68,6 +68,7 @@ class SessionDisplaySource {
   final bool? isVirtual;
   final String? modeKey;
   final int? scalePercent;
+  final int? refreshHz;
 
   String get label => '显示屏 ${id + 1}';
 
@@ -183,6 +184,7 @@ class SessionDisplays {
       final modeKey = _key(row['mode_key']);
       final kind = row['is_virtual'];
       final scale = row['scale_percent'];
+      final refresh = row['refresh_hz'];
       if (id is! int || id < 0 || id >= 32 || !ids.add(id) || name is! String ||
           (row['display_key'] != null && key == null) ||
           (row['mode_key'] != null && modeKey == null) ||
@@ -190,7 +192,8 @@ class SessionDisplays {
         return unavailable;
       }
       sources.add(SessionDisplaySource(id, name, key, kind as bool?, modeKey,
-          scale is int && scale >= 25 && scale <= 500 ? scale : null));
+          scale is int && scale >= 25 && scale <= 500 ? scale : null,
+          refresh is int && refresh >= 24 && refresh <= 1000 ? refresh : null));
     }
     final received = json['received_display'];
     final pending = json['pending_display'];

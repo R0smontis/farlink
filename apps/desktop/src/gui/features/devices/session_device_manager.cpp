@@ -633,6 +633,14 @@ const char* SessionDeviceManager::CaptureBackendLabel() const {
   return screen_capturer_ ? screen_capturer_->CaptureBackendLabel() : "";
 }
 
+void SessionDeviceManager::SetHdrEnabled(bool enabled) {
+  if (screen_capturer_) screen_capturer_->SetHdrEnabled(enabled);
+}
+
+bool SessionDeviceManager::IsHdrOutputActive() const {
+  return screen_capturer_ && screen_capturer_->IsHdrOutputActive();
+}
+
 void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
 #ifdef _WIN32
   // A local viewer preference is independent of the format accepted by

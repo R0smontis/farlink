@@ -34,6 +34,14 @@ struct PreviewSubscription {
   // false locks the anchored resolution (MaintainResolution); true permits
   // adaptive scaling; absent preserves legacy frame-rate-derived behavior.
   std::optional<bool> adaptive_resolution;
+  // Optional custom frame rate (15..240) when not matching a fixed tier.
+  std::optional<int> custom_frame_rate;
+  // Optional HDR output request.
+  std::optional<bool> hdr;
+
+  int EffectiveFrameRate() const {
+    return custom_frame_rate.value_or(frame_rate);
+  }
 
   static bool ValidResolution(int width, int height) {
     return (width == 0 && height == 0) ||
@@ -56,7 +64,9 @@ struct PreviewSubscription {
            audio == other.audio && width == other.width &&
            height == other.height && version == other.version &&
            max_bitrate_bps == other.max_bitrate_bps &&
-           adaptive_resolution == other.adaptive_resolution;
+           adaptive_resolution == other.adaptive_resolution &&
+           custom_frame_rate == other.custom_frame_rate &&
+           hdr == other.hdr;
   }
 
   int EncoderPreference() const {
@@ -76,6 +86,8 @@ struct PreviewSubscription {
     }
     if (max_bitrate_bps) json["max_bitrate_bps"] = *max_bitrate_bps;
     if (adaptive_resolution) json["adaptive_resolution"] = *adaptive_resolution;
+    if (custom_frame_rate) json["custom_fps"] = *custom_frame_rate;
+    if (hdr) json["hdr"] = *hdr;
     return json;
   }
   static std::optional<PreviewSubscription> Parse(const nlohmann::json &json) {
@@ -130,6 +142,16 @@ struct PreviewSubscription {
       if (json.contains("adaptive_resolution")) {
         if (!json.at("adaptive_resolution").is_boolean()) return {};
         result.adaptive_resolution = json.at("adaptive_resolution").get<bool>();
+      }
+      if (json.contains("custom_fps")) {
+        if (!json.at("custom_fps").is_number_integer()) return {};
+        const auto cfps = json.at("custom_fps").get<int64_t>();
+        if (!IsValidCustomVideoFrameRate(static_cast<int>(cfps))) return {};
+        result.custom_frame_rate = static_cast<int>(cfps);
+      }
+      if (json.contains("hdr")) {
+        if (!json.at("hdr").is_boolean()) return {};
+        result.hdr = json.at("hdr").get<bool>();
       }
       return result;
     } catch (...) {

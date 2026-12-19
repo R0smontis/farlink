@@ -140,6 +140,7 @@ struct RemoteSession {
   std::atomic<bool> host_mute_requested_{false};
   std::atomic<bool> supports_power_actions_{false};
   std::atomic<bool> supports_super_screen_{false};
+  std::atomic<bool> hdr_enabled_{false};
   std::atomic<bool> super_screen_pending_{false};
   std::mutex super_screen_mutex_;
   SuperScreenCommand super_screen_state_;

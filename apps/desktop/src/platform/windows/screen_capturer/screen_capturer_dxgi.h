@@ -74,6 +74,10 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int GetCurrentMonitorIndex() const override {
     return monitor_index_.load(std::memory_order_relaxed);
   }
+  void SetHdrEnabled(bool enabled) override {
+    hdr_enabled_.store(enabled, std::memory_order_relaxed);
+  }
+  bool IsHdrOutputActive() const override { return color_state_.hdr10; }
 
  private:
   int SwitchToLocked(int monitor_index);
@@ -130,6 +134,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<bool> show_cursor_{true};
   std::thread thread_;
   std::atomic<bool> true_color_{false};
+  std::atomic<bool> hdr_enabled_{false};
   minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;

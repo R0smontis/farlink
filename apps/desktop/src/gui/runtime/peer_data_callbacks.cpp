@@ -483,14 +483,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
       const bool video_settings_changed =
           !previous || previous->fps == 0 ||
           previous->quality != subscription->quality ||
-          previous->frame_rate != subscription->frame_rate ||
+          previous->EffectiveFrameRate() != subscription->EffectiveFrameRate() ||
           previous->adaptive_resolution != subscription->adaptive_resolution;
       if (accepted && subscription->fps > 0 && video_settings_changed)
         accepted = MiniRtcUpdateVideoSettings(
                        bound_peer, wire_id.data(), wire_id.size(),
                        static_cast<MiniRtcVideoQuality>(subscription->quality),
-                       subscription->frame_rate,
+                       subscription->EffectiveFrameRate(),
                        MiniRtcVideoDegradationPreference::MaintainResolution) == 0;
+      if (subscription->hdr.has_value() &&
+          (!previous || previous->hdr != subscription->hdr)) {
+        runtime->devices_.SetHdrEnabled(*subscription->hdr);
+      }
       if (accepted && (!previous || previous->max_bitrate_bps.value_or(0) !=
                                        subscription->max_bitrate_bps.value_or(0)))
         accepted = MiniRtcUpdateVideoBitrateLimit(

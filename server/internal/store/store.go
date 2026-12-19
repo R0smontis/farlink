@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS account_devices (
 	host_name TEXT NOT NULL DEFAULT '',
 	wake_mac TEXT NOT NULL DEFAULT '',
 	quick_launch_json TEXT NOT NULL DEFAULT '',
+	device_info_json TEXT NOT NULL DEFAULT '',
 	alias TEXT NOT NULL DEFAULT '',
 	groups_json TEXT NOT NULL DEFAULT '[]',
 	platform TEXT NOT NULL DEFAULT '',
@@ -198,6 +199,16 @@ CREATE TABLE IF NOT EXISTS router_lan_hosts (
 		if _, err := s.db.Exec(`ALTER TABLE account_devices ADD COLUMN quick_launch_json TEXT NOT NULL DEFAULT ''`); err != nil &&
 			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			return fmt.Errorf("migrate account_devices.quick_launch_json: %w", err)
+		}
+	}
+	var hasDeviceInfoJSON bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('account_devices') WHERE name = 'device_info_json')`).Scan(&hasDeviceInfoJSON); err != nil {
+		return fmt.Errorf("inspect account_devices: %w", err)
+	}
+	if !hasDeviceInfoJSON {
+		if _, err := s.db.Exec(`ALTER TABLE account_devices ADD COLUMN device_info_json TEXT NOT NULL DEFAULT ''`); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("migrate account_devices.device_info_json: %w", err)
 		}
 	}
 	return nil

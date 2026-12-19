@@ -100,6 +100,8 @@ class MobileAccountSession {
           'preferred_lan_port': d.preferredLanPort,
           'preferred_quality_preset': d.preferredQualityPreset,
           'preferred_fps': d.preferredFps,
+          'quick_launch_json': d.quickLaunchJson,
+          'device_info_json': d.deviceInfoJson,
         },
     ],
   });

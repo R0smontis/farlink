@@ -52,6 +52,10 @@ struct DisplayResolutionInfo {
   // means the host cannot report it. Choices are real reversible OS modes.
   int scale_percent = 0;
   std::vector<int> scales;
+  // Active refresh rate in Hz (rounded) and available refresh rates at the
+  // current desktop resolution. Zero/empty when unreported by the host.
+  int refresh_hz = 0;
+  std::vector<int> refresh_rates;
   // Backing dimensions aligned with modes when they differ from desktop size.
   std::vector<DisplayResolution> pixel_modes;
   bool operator==(const DisplayResolutionInfo &other) const {
@@ -59,6 +63,7 @@ struct DisplayResolutionInfo {
            current == other.current && modes == other.modes &&
            is_virtual == other.is_virtual && source_selectable == other.source_selectable &&
            scale_percent == other.scale_percent && scales == other.scales &&
+           refresh_hz == other.refresh_hz && refresh_rates == other.refresh_rates &&
            pixel_modes == other.pixel_modes;
   }
 };
@@ -97,6 +102,8 @@ inline void OmitDisplaySourceCapabilities(std::vector<DisplayResolutionInfo>& di
     display.is_virtual.reset();
     display.scale_percent = 0;
     display.scales.clear();
+    display.refresh_hz = 0;
+    display.refresh_rates.clear();
   }
 }
 
@@ -107,6 +114,7 @@ struct DisplayResolutionChange {
   uint32_t request_id = 0;
   bool accepted = false;
   int scale_percent = 0; // Non-zero requests density at the current desktop mode.
+  int refresh_hz = 0;    // Non-zero requests refresh rate at the current desktop mode.
   bool restore = false;
 };
 
@@ -135,12 +143,18 @@ inline bool SupportsDisplayResolution(const DisplayResolutionInfo &display,
   if (change.scale_percent)
     return display.current == change.resolution && display.scale_percent > 0 &&
            std::find(display.scales.begin(), display.scales.end(), change.scale_percent) != display.scales.end();
+  if (change.refresh_hz)
+    return display.current == change.resolution && change.refresh_hz > 0 &&
+           std::find(display.refresh_rates.begin(), display.refresh_rates.end(), change.refresh_hz) != display.refresh_rates.end();
   return std::find(display.modes.begin(), display.modes.end(), change.resolution) != display.modes.end();
 }
 
 inline bool DisplayChangeApplied(const DisplayResolutionInfo& info, const DisplayResolutionChange& change) {
-  return info.display_id == change.display_id && info.display_key == change.display_key &&
-         (change.scale_percent ? info.scale_percent == change.scale_percent : info.current == change.resolution);
+  if (info.display_id != change.display_id || info.display_key != change.display_key)
+    return false;
+  if (change.scale_percent) return info.scale_percent == change.scale_percent;
+  if (change.refresh_hz) return std::abs(info.refresh_hz - change.refresh_hz) <= 1;
+  return info.current == change.resolution;
 }
 
 } // namespace crossdesk

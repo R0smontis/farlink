@@ -54,16 +54,21 @@ struct AccountDevicePatch {
   std::optional<std::string> host_name;
   std::optional<std::string> wake_mac;
   std::optional<std::string> quick_launch_json;
+  std::optional<std::string> device_info_json;
   std::optional<std::string> platform;
   std::optional<bool> auto_trust_enabled;
 
   static AccountDevicePatch LocalChanges(const AccountDevice& current,
-                                         std::string_view host, std::string_view mac) {
+                                         std::string_view host, std::string_view mac,
+                                         std::string_view device_info = {}) {
     AccountDevicePatch patch;
     auto name = AccountHostName(host);
     if (!name.empty() && name != current.host_name) patch.host_name = std::move(name);
     if (!mac.empty() && (current.wake_mac_inferred || LowerAscii(current.wake_mac) != LowerAscii(mac))) {
       patch.wake_mac = mac;
+    }
+    if (!device_info.empty() && device_info != current.device_info_json) {
+      patch.device_info_json = std::string(device_info);
     }
     return patch;
   }

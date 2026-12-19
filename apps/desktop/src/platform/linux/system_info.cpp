@@ -6,9 +6,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <sys/sysinfo.h>
+
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 #include "rd_log.h"
 
@@ -76,6 +81,48 @@ bool IsWaylandSession() {
   }
   const char* display = std::getenv("WAYLAND_DISPLAY");
   return display && display[0] != '\0';
+}
+
+std::string GetLocalDeviceInfoJson() {
+  static const std::string cached = []() {
+    nlohmann::json info = nlohmann::json::object();
+    std::ifstream os_release("/etc/os-release");
+    std::string line;
+    while (std::getline(os_release, line)) {
+      if (line.rfind("PRETTY_NAME=", 0) == 0) {
+        std::string val = line.substr(12);
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+          val = val.substr(1, val.size() - 2);
+        }
+        if (!val.empty()) info["os_version"] = val;
+        break;
+      }
+    }
+    std::ifstream model_file("/sys/class/dmi/id/product_name");
+    if (std::getline(model_file, line) && !line.empty()) {
+      info["device_model"] = line;
+    }
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    while (std::getline(cpuinfo, line)) {
+      if (line.rfind("model name", 0) == 0) {
+        const auto pos = line.find(':');
+        if (pos != std::string::npos) {
+          std::string cpu = line.substr(pos + 1);
+          while (!cpu.empty() && (cpu.front() == ' ' || cpu.front() == '\t')) cpu.erase(cpu.begin());
+          if (!cpu.empty()) info["cpu"] = cpu;
+        }
+        break;
+      }
+    }
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0 && si.totalram > 0) {
+      const double bytes = static_cast<double>(si.totalram) * static_cast<double>(si.mem_unit);
+      const auto gb = static_cast<int>(std::llround(bytes / (1024.0 * 1024.0 * 1024.0)));
+      if (gb > 0) info["memory_gb"] = gb;
+    }
+    return info.dump();
+  }();
+  return cached;
 }
 
 }  // namespace crossdesk

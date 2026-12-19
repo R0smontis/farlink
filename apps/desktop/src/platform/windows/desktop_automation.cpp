@@ -4,8 +4,10 @@
 #include <UIAutomation.h>
 #include <commctrl.h>
 #include <commoncontrols.h>
+#include <propkey.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
@@ -152,9 +154,87 @@ DesktopSnapshot WindowTree(HWND window, int limit, int depth) {
   return Tree(root, limit, depth);
 }
 namespace fs = std::filesystem;
+constexpr wchar_t kAppsFolderPrefix[] = L"shell:AppsFolder\\";
+std::string WideToUtf8(std::wstring_view value) {
+  if (value.empty()) return {};
+  const int size = WideCharToMultiByte(
+      CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+      nullptr, 0, nullptr, nullptr);
+  std::string text(size > 0 ? size : 0, '\0');
+  if (size > 0) {
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                        text.data(), size, nullptr, nullptr);
+  }
+  return DesktopText(std::move(text));
+}
 std::string PathText(const fs::path& path) {
   const auto text = path.u8string();
   return {text.begin(), text.end()};
+}
+bool IsAppsFolderLaunchSpec(std::wstring_view spec) {
+  constexpr size_t kPrefixLen = sizeof(kAppsFolderPrefix) / sizeof(wchar_t) - 1;
+  return spec.size() > kPrefixLen &&
+         _wcsnicmp(spec.data(), kAppsFolderPrefix, kPrefixLen) == 0 &&
+         spec.find(L'\0') == std::wstring_view::npos;
+}
+std::string ShellLocalizedDisplayName(const fs::path& path) {
+  ComPtr<IShellItem> item;
+  if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
+                                            IID_PPV_ARGS(&item))) &&
+      item) {
+    PWSTR raw_name = nullptr;
+    if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &raw_name)) &&
+        raw_name) {
+      std::wstring display(raw_name);
+      CoTaskMemFree(raw_name);
+      if (display.size() > 4) {
+        const auto ext = display.substr(display.size() - 4);
+        if (_wcsicmp(ext.c_str(), L".lnk") == 0 ||
+            _wcsicmp(ext.c_str(), L".url") == 0 ||
+            _wcsicmp(ext.c_str(), L".exe") == 0) {
+          display.resize(display.size() - 4);
+        }
+      }
+      auto utf8 = WideToUtf8(display);
+      if (!utf8.empty()) return utf8;
+    }
+  }
+  SHFILEINFOW sfi{};
+  if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) &&
+      sfi.szDisplayName[0] != L'\0') {
+    std::wstring display(sfi.szDisplayName);
+    if (display.size() > 4) {
+      const auto ext = display.substr(display.size() - 4);
+      if (_wcsicmp(ext.c_str(), L".lnk") == 0 ||
+          _wcsicmp(ext.c_str(), L".url") == 0 ||
+          _wcsicmp(ext.c_str(), L".exe") == 0) {
+        display.resize(display.size() - 4);
+      }
+    }
+    auto utf8 = WideToUtf8(display);
+    if (!utf8.empty()) return utf8;
+  }
+  return PathText(path.stem());
+}
+HBITMAP ShellItemThumbnailBitmap(const std::wstring& parsing_name, UINT size) {
+  ComPtr<IShellItemImageFactory> image_factory;
+  if (FAILED(SHCreateItemFromParsingName(parsing_name.c_str(), nullptr,
+                                         IID_PPV_ARGS(&image_factory))) ||
+      !image_factory) {
+    return nullptr;
+  }
+  HBITMAP hbmp = nullptr;
+  const SIZE desired{static_cast<LONG>(size), static_cast<LONG>(size)};
+  if (SUCCEEDED(image_factory->GetImage(
+          desired, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &hbmp)) &&
+      hbmp) {
+    return hbmp;
+  }
+  if (SUCCEEDED(image_factory->GetImage(desired, SIIGBF_BIGGERSIZEOK, &hbmp)) &&
+      hbmp) {
+    return hbmp;
+  }
+  return nullptr;
 }
 bool LocalFile(const fs::path& path) {
   const auto& name = path.native();
@@ -238,6 +318,11 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
   InitializeApartment();
   std::vector<DesktopApplication> apps;
   std::set<std::pair<std::wstring, std::wstring>> seen;
+  std::set<std::string> seen_names;
+  auto norm_lower = [](std::wstring s) {
+    if (!s.empty()) CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    return s;
+  };
   for (const auto* folder : {&FOLDERID_Programs, &FOLDERID_CommonPrograms, &FOLDERID_Desktop, &FOLDERID_PublicDesktop}) {
     PWSTR raw = nullptr;
     if (FAILED(SHGetKnownFolderPath(*folder, KF_FLAG_DEFAULT, nullptr, &raw))) continue;
@@ -252,8 +337,9 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
       const bool shortcut = _wcsicmp(extension.c_str(), L".lnk") == 0;
       const bool protocol = _wcsicmp(extension.c_str(), L".url") == 0;
       if ((!shortcut && !protocol && _wcsicmp(extension.c_str(), L".exe") != 0) || !LocalFile(path)) continue;
-      auto name = PathText(path.stem());
-      if (name.empty() || DesktopUninstaller(name)) continue;
+      auto stem_name = PathText(path.stem());
+      auto name = ShellLocalizedDisplayName(path);
+      if (name.empty() || DesktopUninstaller(name) || DesktopUninstaller(stem_name)) continue;
       fs::path target = path;
       std::wstring arguments;
       if (protocol ? !ProtocolShortcut(path, arguments)
@@ -262,10 +348,90 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
       auto text = PathText(path);
       if (text.size() > 4096) continue;
       // Two shortcuts to one URL are one application, whatever they are named.
-      auto key = protocol ? std::wstring() : target.native();
-      CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-      if (!seen.emplace(std::move(key), std::move(arguments)).second) continue;
+      auto key = protocol ? std::wstring() : norm_lower(target.native());
+      if (!seen.emplace(key, arguments).second) continue;
+      if (arguments.empty() && !target.filename().empty()) {
+        seen.emplace(norm_lower(target.filename().native()), std::wstring{});
+      }
+      seen_names.insert(name);
       apps.push_back({std::move(name), std::move(text), {}});
+    }
+  }
+
+  // Enumerate FOLDERID_AppsFolder (shell:AppsFolder) to include UWP / MSIX /
+  // Store / packaged system apps (Settings, Microsoft Store, ChatGPT, Snipping
+  // Tool, Notepad, Calculator) and localized Chinese system tools (Registry
+  // Editor, Resource Monitor, Task Manager) that have no .lnk->.exe target.
+  ComPtr<IShellItem> apps_folder;
+  ComPtr<IEnumShellItems> enum_items;
+  if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT,
+                                     nullptr, IID_PPV_ARGS(&apps_folder))) &&
+      apps_folder &&
+      SUCCEEDED(apps_folder->BindToHandler(nullptr, BHID_EnumItems,
+                                           IID_PPV_ARGS(&enum_items))) &&
+      enum_items) {
+    while (apps.size() < 512) {
+      ComPtr<IShellItem> child;
+      ULONG fetched = 0;
+      if (enum_items->Next(1, &child, &fetched) != S_OK || !fetched || !child) {
+        break;
+      }
+      PWSTR raw_disp = nullptr;
+      if (FAILED(child->GetDisplayName(SIGDN_NORMALDISPLAY, &raw_disp)) || !raw_disp) {
+        continue;
+      }
+      std::wstring wname(raw_disp);
+      CoTaskMemFree(raw_disp);
+      auto name = WideToUtf8(wname);
+      if (name.empty() || DesktopUninstaller(name)) continue;
+
+      std::wstring aumid;
+      ComPtr<IShellItem2> item2;
+      if (SUCCEEDED(child.As(&item2)) && item2) {
+        PWSTR prop_aumid = nullptr;
+        if (SUCCEEDED(item2->GetString(PKEY_AppUserModel_ID, &prop_aumid)) &&
+            prop_aumid) {
+          aumid = prop_aumid;
+          CoTaskMemFree(prop_aumid);
+        }
+      }
+      if (aumid.empty()) {
+        PWSTR rel = nullptr;
+        if (SUCCEEDED(child->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &rel)) &&
+            rel) {
+          aumid = rel;
+          CoTaskMemFree(rel);
+        }
+      }
+      if (aumid.empty() || aumid.size() > 1024) continue;
+      // Filter out web/help/documentation links inside AppsFolder.
+      if (_wcsnicmp(aumid.c_str(), L"http://", 7) == 0 ||
+          _wcsnicmp(aumid.c_str(), L"https://", 8) == 0) {
+        continue;
+      }
+      const auto lower_aumid = norm_lower(aumid);
+      if (lower_aumid.size() > 4) {
+        const auto tail4 = lower_aumid.substr(lower_aumid.size() - 4);
+        if (tail4 == L".chm" || tail4 == L".url" || tail4 == L".txt" ||
+            tail4 == L".htm" || tail4 == L".pdf") {
+          continue;
+        }
+      }
+      if (!seen.emplace(lower_aumid, std::wstring{}).second) continue;
+      const auto slash = lower_aumid.find_last_of(L"\\/");
+      const auto leaf = slash == std::wstring::npos
+          ? lower_aumid
+          : lower_aumid.substr(slash + 1);
+      if (leaf.size() > 4 && leaf.substr(leaf.size() - 4) == L".exe" &&
+          seen.count({leaf, std::wstring{}}) > 0 &&
+          seen_names.count(name) > 0) {
+        continue;
+      }
+      std::wstring launch_spec = std::wstring(kAppsFolderPrefix) + aumid;
+      auto launch_utf8 = WideToUtf8(launch_spec);
+      if (launch_utf8.empty() || launch_utf8.size() > 4096) continue;
+      seen_names.insert(name);
+      apps.push_back({std::move(name), std::move(launch_utf8), {}});
     }
   }
   return apps;
@@ -273,15 +439,29 @@ std::vector<DesktopApplication> DesktopInstalledApps() {
 std::string DesktopApplicationIcon(const DesktopApplication& app, int size) {
   InitializeApartment();
   const int target = std::max(16, std::min(size, kDesktopIconEdge));
-  const HICON icon = ApplicationIcon(fs::path(Wide(app.path)), static_cast<UINT>(target));
-  if (!icon) return {};
-  // WIC handles the icon mask and alpha channel, including high-DPI icons.
+  const std::wstring wpath = Wide(app.path);
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmap> bitmap;
   const HRESULT created = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                             IID_PPV_ARGS(&factory));
-  if (SUCCEEDED(created)) factory->CreateBitmapFromHICON(icon, &bitmap);
-  DestroyIcon(icon);
+  if (FAILED(created) || !factory) return {};
+  if (IsAppsFolderLaunchSpec(wpath)) {
+    if (HBITMAP hbmp = ShellItemThumbnailBitmap(wpath, static_cast<UINT>(target))) {
+      factory->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUsePremultipliedAlpha, &bitmap);
+      DeleteObject(hbmp);
+    }
+  } else {
+    if (const HICON icon = ApplicationIcon(fs::path(wpath), static_cast<UINT>(target))) {
+      factory->CreateBitmapFromHICON(icon, &bitmap);
+      DestroyIcon(icon);
+    }
+    if (!bitmap) {
+      if (HBITMAP hbmp = ShellItemThumbnailBitmap(wpath, static_cast<UINT>(target))) {
+        factory->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUsePremultipliedAlpha, &bitmap);
+        DeleteObject(hbmp);
+      }
+    }
+  }
   if (!bitmap) return {};
   std::vector<BYTE> png(kDesktopIconBase64 / 4 * 3);
   // The stream ends where the base64 bound does. A detailed icon that does
@@ -361,7 +541,18 @@ DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
 }
 nlohmann::json DesktopLaunch(const std::string& application) {
   InitializeApartment();
-  const fs::path path(Wide(application));
+  const std::wstring wapp = Wide(application);
+  if (IsAppsFolderLaunchSpec(wapp)) {
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = static_cast<DWORD>(sizeof(info));
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpVerb = L"open";
+    info.lpFile = wapp.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) throw std::runtime_error("UI_ACTION_FAILED");
+    return {{"ok", true}, {"accepted", true}};
+  }
+  const fs::path path(wapp);
   fs::path target;
   std::wstring arguments;
   const bool shortcut = _wcsicmp(path.extension().c_str(), L".lnk") == 0;

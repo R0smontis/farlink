@@ -14,6 +14,7 @@ namespace crossdesk {
 std::string GetMac();
 std::string GetHostName();
 bool IsWaylandSession();
+std::string GetLocalDeviceInfoJson();
 
 }  // namespace crossdesk
 #endif

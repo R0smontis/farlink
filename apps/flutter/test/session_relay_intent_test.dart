@@ -89,16 +89,10 @@ void main() {
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
 
-    final relay = find.text('使用安全中转连接');
-    await tester.ensureVisible(relay);
-    expect(find.text('需要已确认加密的会话。'), findsOneWidget);
+    // Duplicate TURN section removed from Quality menu; relay routing lives in 连接方式.
+    expect(find.text('使用安全中转连接'), findsNothing);
     expect(find.text('TURN/UDP'), findsNothing);
     expect(find.text('TURN/TCP'), findsNothing);
-    final gesture = tester
-        .element(relay)
-        .findAncestorWidgetOfExactType<GestureDetector>();
-    expect(gesture, isNotNull);
-    expect(gesture!.onTap, isNull);
   });
 
   testWidgets('connection mode submenu switches and reconnects mode', (

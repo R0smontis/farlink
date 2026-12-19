@@ -21,12 +21,33 @@ inline constexpr int kVideoFrameRateTierCount =
     sizeof(kVideoFrameRateTiers) / sizeof(kVideoFrameRateTiers[0]);
 inline constexpr int kMaxVideoFrameRate =
     kVideoFrameRateTiers[kVideoFrameRateTierCount - 1];
+inline constexpr int kMinCustomVideoFrameRate = 15;
+inline constexpr int kMaxCustomVideoFrameRate = 240;
 
 // True when the frame rate is one of the supported tiers.
 inline bool IsValidVideoFrameRate(int frame_rate) {
   for (int index = 0; index < kVideoFrameRateTierCount; ++index)
     if (kVideoFrameRateTiers[index] == frame_rate) return true;
   return false;
+}
+
+inline bool IsValidCustomVideoFrameRate(int frame_rate) {
+  return frame_rate >= kMinCustomVideoFrameRate &&
+         frame_rate <= kMaxCustomVideoFrameRate;
+}
+
+inline int NearestVideoFrameRateTier(int frame_rate) {
+  int best = kVideoFrameRateTiers[0];
+  int best_diff = frame_rate > best ? frame_rate - best : best - frame_rate;
+  for (int index = 1; index < kVideoFrameRateTierCount; ++index) {
+    const int tier = kVideoFrameRateTiers[index];
+    const int diff = frame_rate > tier ? frame_rate - tier : tier - frame_rate;
+    if (diff < best_diff || (diff == best_diff && tier > best)) {
+      best = tier;
+      best_diff = diff;
+    }
+  }
+  return best;
 }
 
 // Highest tier the connection may use. Without the peer's high-frame-rate

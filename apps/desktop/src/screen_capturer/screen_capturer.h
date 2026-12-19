@@ -71,6 +71,8 @@ class ScreenCapturer {
   // Unsupported backends must never fall back to an unchecked slot switch.
   virtual int SwitchToKeyed(int, const std::string&) { return -1; }
   virtual const char* CaptureBackendLabel() const { return ""; }
+  virtual void SetHdrEnabled(bool enabled) { (void)enabled; }
+  virtual bool IsHdrOutputActive() const { return false; }
 };
 }  // namespace crossdesk
 #endif

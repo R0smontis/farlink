@@ -91,6 +91,31 @@ class FarlinkReleaseTests(unittest.TestCase):
         self.assertEqual(plan["publish"], "true")
         self.assertEqual(plan["tag"], "v1.8.0")
 
+    def test_branch_push_main_builds_prerelease_draft(self) -> None:
+        plan = FR.release_plan(
+            event_name="push",
+            ref_name="main",
+            commit="a" * 40,
+            minirtc_commit="b" * 40,
+            version="1.8.1",
+            base_version="1.8.1",
+            android_build="9",
+            ios_build="9",
+            client_stack="flutter",
+            channel="prerelease",
+            build_only=False,
+            selected=_all_false(),
+            run_number="45",
+            run_attempt="1",
+            timestamp="2026-12-19T00:00:00Z",
+        )
+        self.assertEqual(plan["prerelease"], "true")
+        self.assertEqual(plan["publish"], "true")
+        self.assertEqual(plan["asset_version"], "1.8.1-pre.45.1")
+        self.assertEqual(plan["tag"], "v1.8.1-pre.45.1")
+        for platform in FR.ALL_PLATFORMS:
+            self.assertEqual(plan[platform], "true")
+
     def test_tag_push_mismatch_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "does not match"):
             FR.release_plan(

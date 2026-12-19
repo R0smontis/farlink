@@ -13,6 +13,7 @@ type updateDeviceRequest struct {
 	HostName         *string   `json:"host_name,omitempty"`
 	WakeMAC          *string   `json:"wake_mac,omitempty"`
 	QuickLaunchJSON  *string   `json:"quick_launch_json,omitempty"`
+	DeviceInfoJSON   *string   `json:"device_info_json,omitempty"`
 	Alias            *string   `json:"alias,omitempty"`
 	Platform         *string   `json:"platform,omitempty"`
 	Groups           *[]string `json:"groups,omitempty"`
@@ -105,6 +106,7 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		HostName:         req.HostName,
 		WakeMAC:          req.WakeMAC,
 		QuickLaunchJSON:  req.QuickLaunchJSON,
+		DeviceInfoJSON:   req.DeviceInfoJSON,
 		Alias:            req.Alias,
 		Platform:         req.Platform,
 		Groups:           req.Groups,

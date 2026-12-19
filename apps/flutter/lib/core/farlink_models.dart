@@ -64,6 +64,7 @@ class LocalDeviceState {
     this.shareLanWakeMac,
     this.foregroundShortcuts,
     this.fingerprint = '',
+    this.deviceInfoJson = '',
     this.captureSleepProtection = CaptureSleepProtection.unsupported,
     this.preferences = const LocalPreferences(),
   }) : reportedRemoteAssist = allowRemoteAssist,
@@ -77,6 +78,7 @@ class LocalDeviceState {
   final String passwordChangeError;
   final String platform;
   final String version;
+  final String deviceInfoJson;
   final bool signalConnected;
   final String signalStatus;
   final String signalStatusText;
@@ -203,6 +205,7 @@ class LocalDeviceState {
         _ => null,
       },
       fingerprint: j['fingerprint'] as String? ?? '',
+      deviceInfoJson: j['device_info_json'] as String? ?? '',
       preferences: LocalPreferences.fromCore(j['preferences']),
       captureSleepProtection: CaptureSleepProtection.fromCore(
         j['capture_sleep_protection'],
@@ -265,6 +268,7 @@ class AccountDeviceEntry {
     this.preferredQualityPreset = 0,
     this.preferredFps = 60,
     this.quickLaunchJson = '',
+    this.deviceInfoJson = '',
   });
 
   final String deviceId;
@@ -283,6 +287,7 @@ class AccountDeviceEntry {
   final int preferredQualityPreset;
   final int preferredFps;
   final String quickLaunchJson;
+  final String deviceInfoJson;
 
   factory AccountDeviceEntry.fromJson(Map<String, dynamic> j) {
     final alias = (j['alias'] as String? ?? '').trim();
@@ -314,6 +319,7 @@ class AccountDeviceEntry {
           (j['preferred_quality_preset'] as num?)?.toInt() ?? 0,
       preferredFps: (j['preferred_fps'] as num?)?.toInt() ?? 60,
       quickLaunchJson: j['quick_launch_json'] as String? ?? '',
+      deviceInfoJson: j['device_info_json'] as String? ?? '',
     );
   }
 }
@@ -445,6 +451,7 @@ class DeviceEntry {
     this.preferredLanPort = 52888,
     this.preferredQualityPreset = 0,
     this.preferredFps = 60,
+    this.deviceInfoJson = '',
   });
 
   final String id;
@@ -470,6 +477,7 @@ class DeviceEntry {
   final int preferredLanPort;
   final int preferredQualityPreset;
   final int preferredFps;
+  final String deviceInfoJson;
 
   factory DeviceEntry.fromJson(Map<String, dynamic> j) {
     return DeviceEntry(
@@ -497,6 +505,7 @@ class DeviceEntry {
       preferredQualityPreset:
           (j['preferred_quality_preset'] as num?)?.toInt() ?? 0,
       preferredFps: (j['preferred_fps'] as num?)?.toInt() ?? 60,
+      deviceInfoJson: j['device_info_json'] as String? ?? '',
     );
   }
 }
@@ -1003,6 +1012,7 @@ class SessionNetworkStats {
     this.receiveFps,
     this.rasterFps,
     this.playoutWaitMs,
+    this.decodeTimeMs,
     this.codecName,
     this.hardwareEncoder,
     this.hardwareDecoder,
@@ -1033,6 +1043,7 @@ class SessionNetworkStats {
       receiveFps: nonNegative('receive_fps')?.toInt(),
       rasterFps: nonNegative('raster_fps')?.toInt(),
       playoutWaitMs: nonNegative('playout_wait_ms'),
+      decodeTimeMs: nonNegative('decode_time_ms'),
       codecName: nonEmptyStr('codec'),
       hardwareEncoder: json['hardware_encoder'] as bool?,
       hardwareDecoder: json['hardware_decoder'] as bool?,
@@ -1060,6 +1071,9 @@ class SessionNetworkStats {
       playoutWaitMs: json.containsKey('playout_wait_ms')
           ? parsed.playoutWaitMs
           : playoutWaitMs,
+      decodeTimeMs: json.containsKey('decode_time_ms')
+          ? parsed.decodeTimeMs
+          : decodeTimeMs,
       codecName: parsed.codecName ?? codecName,
       hardwareEncoder: json.containsKey('hardware_encoder')
           ? parsed.hardwareEncoder
@@ -1083,6 +1097,7 @@ class SessionNetworkStats {
       json.containsKey('receive_fps') ||
       json.containsKey('raster_fps') ||
       json.containsKey('playout_wait_ms') ||
+      json.containsKey('decode_time_ms') ||
       json.containsKey('codec') ||
       json.containsKey('hardware_encoder') ||
       json.containsKey('hardware_decoder') ||
@@ -1099,6 +1114,7 @@ class SessionNetworkStats {
   final int? receiveFps;
   final int? rasterFps;
   final double? playoutWaitMs;
+  final double? decodeTimeMs;
   final String? codecName;
   final bool? hardwareEncoder;
   final bool? hardwareDecoder;
@@ -1299,6 +1315,9 @@ class CoreSnapshot {
       preferredFps: primary.preferredFps != 0
           ? primary.preferredFps
           : secondary.preferredFps,
+      deviceInfoJson: primary.deviceInfoJson.isNotEmpty
+          ? primary.deviceInfoJson
+          : secondary.deviceInfoJson,
     );
   }
 
@@ -1369,6 +1388,9 @@ class CoreSnapshot {
           preferredLanPort: existing.preferredLanPort,
           preferredQualityPreset: existing.preferredQualityPreset,
           preferredFps: existing.preferredFps,
+          deviceInfoJson: ad.deviceInfoJson.isNotEmpty
+              ? ad.deviceInfoJson
+              : existing.deviceInfoJson,
         );
       } else {
         byId[ad.deviceId] = DeviceEntry(
@@ -1387,6 +1409,7 @@ class CoreSnapshot {
           preferredLanPort: ad.preferredLanPort,
           preferredQualityPreset: ad.preferredQualityPreset,
           preferredFps: ad.preferredFps,
+          deviceInfoJson: ad.deviceInfoJson,
         );
       }
     }

@@ -17,6 +17,7 @@ type AccountDevice struct {
 	WakeMAC          string   `json:"wake_mac"`
 	WakeMACInferred  bool     `json:"wake_mac_inferred,omitempty"`
 	QuickLaunchJSON  string   `json:"quick_launch_json,omitempty"`
+	DeviceInfoJSON   string   `json:"device_info_json,omitempty"`
 	Alias            string   `json:"alias"`
 	Groups           []string `json:"groups"`
 	Platform         string   `json:"platform"`
@@ -37,11 +38,11 @@ type AccountGroup struct {
 }
 
 const boundDevices = `SELECT a.user_id, a.device_id, a.public_key, a.fingerprint, a.host_name,
-	a.wake_mac, a.quick_launch_json, a.alias, a.groups_json, a.platform, a.auto_trust_enabled, a.last_seen, a.created_at, a.updated_at
+	a.wake_mac, a.quick_launch_json, a.device_info_json, a.alias, a.groups_json, a.platform, a.auto_trust_enabled, a.last_seen, a.created_at, a.updated_at
 	FROM account_devices a JOIN signal_devices d USING (device_id, public_key)`
 
 const returningDevice = ` RETURNING user_id, device_id, public_key, fingerprint, host_name, wake_mac,
-	quick_launch_json, alias, groups_json, platform, auto_trust_enabled, last_seen, created_at, updated_at`
+	quick_launch_json, device_info_json, alias, groups_json, platform, auto_trust_enabled, last_seen, created_at, updated_at`
 
 type AccountBindingChange struct {
 	Device  *AccountDevice
@@ -121,9 +122,9 @@ func (s *Store) UpsertAccountDevice(d AccountDevice, now time.Time) (*AccountBin
 		return nil, err
 	}
 	var previous AccountDevice
-	err = tx.QueryRow(`SELECT host_name, wake_mac, quick_launch_json, alias, platform, auto_trust_enabled FROM account_devices
+	err = tx.QueryRow(`SELECT host_name, wake_mac, quick_launch_json, device_info_json, alias, platform, auto_trust_enabled FROM account_devices
 		WHERE user_id = ? AND device_id = ?`, d.UserID, d.DeviceID).Scan(
-		&previous.HostName, &previous.WakeMAC, &previous.QuickLaunchJSON, &previous.Alias, &previous.Platform, &previous.AutoTrustEnabled)
+		&previous.HostName, &previous.WakeMAC, &previous.QuickLaunchJSON, &previous.DeviceInfoJSON, &previous.Alias, &previous.Platform, &previous.AutoTrustEnabled)
 	joined := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !joined {
 		return nil, err
@@ -131,18 +132,19 @@ func (s *Store) UpsertAccountDevice(d AccountDevice, now time.Time) (*AccountBin
 	// Honor a local opt-out at login. Re-enabling an existing opt-out uses the device setting.
 	ts := now.Unix()
 	device, err := scanAccountDevice(tx.QueryRow(`INSERT INTO account_devices
-		(user_id, device_id, public_key, fingerprint, host_name, wake_mac, quick_launch_json, alias, platform, auto_trust_enabled, last_seen, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(user_id, device_id, public_key, fingerprint, host_name, wake_mac, quick_launch_json, device_info_json, alias, platform, auto_trust_enabled, last_seen, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, device_id) DO UPDATE SET
 			host_name = COALESCE(NULLIF(excluded.host_name, ''), host_name),
 			wake_mac = COALESCE(NULLIF(excluded.wake_mac, ''), wake_mac),
 			quick_launch_json = COALESCE(NULLIF(excluded.quick_launch_json, ''), quick_launch_json),
+			device_info_json = COALESCE(NULLIF(excluded.device_info_json, ''), device_info_json),
 			alias = COALESCE(NULLIF(excluded.alias, ''), alias),
 			platform = COALESCE(NULLIF(excluded.platform, ''), platform),
 			auto_trust_enabled = auto_trust_enabled AND excluded.auto_trust_enabled,
 			last_seen = excluded.last_seen, updated_at = excluded.updated_at`+returningDevice,
 		d.UserID, d.DeviceID, d.PublicKey, d.Fingerprint, accountHostName(d.HostName), wakeMAC,
-		d.QuickLaunchJSON, strings.TrimSpace(d.Alias), d.Platform, d.AutoTrustEnabled, ts, ts, ts))
+		d.QuickLaunchJSON, d.DeviceInfoJSON, strings.TrimSpace(d.Alias), d.Platform, d.AutoTrustEnabled, ts, ts, ts))
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +152,7 @@ func (s *Store) UpsertAccountDevice(d AccountDevice, now time.Time) (*AccountBin
 		return nil, err
 	}
 	updated := !joined && (previous.HostName != device.HostName || previous.WakeMAC != device.WakeMAC ||
-		previous.QuickLaunchJSON != device.QuickLaunchJSON ||
+		previous.QuickLaunchJSON != device.QuickLaunchJSON || previous.DeviceInfoJSON != device.DeviceInfoJSON ||
 		previous.Alias != device.Alias || previous.Platform != device.Platform || previous.AutoTrustEnabled != device.AutoTrustEnabled)
 	return &AccountBindingChange{Device: device, Joined: joined, Updated: updated, Revoked: removed}, nil
 }
@@ -187,7 +189,7 @@ func scanAccountDevice(scanner interface{ Scan(dest ...any) error }) (*AccountDe
 	var groupsRaw string
 	var autoInt int
 	if err := scanner.Scan(&d.UserID, &d.DeviceID, &d.PublicKey, &d.Fingerprint,
-		&d.HostName, &d.WakeMAC, &d.QuickLaunchJSON, &d.Alias, &groupsRaw, &d.Platform, &autoInt,
+		&d.HostName, &d.WakeMAC, &d.QuickLaunchJSON, &d.DeviceInfoJSON, &d.Alias, &groupsRaw, &d.Platform, &autoInt,
 		&d.LastSeen, &d.CreatedAt, &d.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -227,6 +229,7 @@ type AccountDevicePatch struct {
 	HostName         *string
 	WakeMAC          *string
 	QuickLaunchJSON  *string
+	DeviceInfoJSON   *string
 	Alias            *string
 	Platform         *string
 	Groups           *[]string
@@ -245,10 +248,16 @@ func (s *Store) UpdateAccountDevice(userID int64, deviceID string, patch Account
 			return nil, err
 		}
 	}
-	var quickLaunchJSON, alias, platform, groups *string
+	var quickLaunchJSON, deviceInfoJSON, alias, platform, groups *string
 	if patch.QuickLaunchJSON != nil {
 		value := *patch.QuickLaunchJSON
 		quickLaunchJSON = &value
+	}
+	if patch.DeviceInfoJSON != nil {
+		value := strings.TrimSpace(*patch.DeviceInfoJSON)
+		if len(value) <= 4096 {
+			deviceInfoJSON = &value
+		}
 	}
 	if patch.Alias != nil {
 		value := strings.TrimSpace(*patch.Alias)
@@ -282,11 +291,12 @@ func (s *Store) UpdateAccountDevice(userID int64, deviceID string, patch Account
 	row := s.db.QueryRow(`UPDATE account_devices SET
 		host_name = COALESCE(NULLIF(?, ''), host_name), wake_mac = COALESCE(NULLIF(?, ''), wake_mac),
 		quick_launch_json = COALESCE(?, quick_launch_json),
+		device_info_json = COALESCE(?, device_info_json),
 		alias = COALESCE(?, alias), groups_json = COALESCE(?, groups_json), platform = COALESCE(?, platform),
 		auto_trust_enabled = COALESCE(?, auto_trust_enabled), updated_at = ?
 		WHERE user_id = ? AND device_id = ? AND EXISTS (SELECT 1 FROM signal_devices d
 			WHERE d.device_id = account_devices.device_id AND d.public_key = account_devices.public_key)`+returningDevice,
-		hostName, wakeMAC, quickLaunchJSON, alias, groups, platform, patch.AutoTrustEnabled, now.Unix(), userID, deviceID)
+		hostName, wakeMAC, quickLaunchJSON, deviceInfoJSON, alias, groups, platform, patch.AutoTrustEnabled, now.Unix(), userID, deviceID)
 	return scanAccountDevice(row)
 }
 

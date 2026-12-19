@@ -67,9 +67,16 @@ std::optional<AccountApiError> SyncLocalMetadata(const AccountEndpoint& endpoint
     if (device.device_id != session.bound_device_id || device.public_key != local_key) continue;
     // The account binding is authenticated. LAN peer advertising is separately
     // gated by ShareLanWakeMac() in the peer event handler.
+    std::string local_device_info = GetLocalDeviceInfoJson();
+    if (auto parsed = nlohmann::json::parse(local_device_info, nullptr, false);
+        parsed.is_object()) {
+      parsed["app_version"] = CROSSDESK_VERSION;
+      local_device_info = parsed.dump();
+    }
     const auto patch = AccountDevicePatch::LocalChanges(
-        device, GetHostName(), supports_wake_mac ? lan::GetLocalLanWakeMac() : std::string{});
-    if (!patch.host_name && !patch.wake_mac) return std::nullopt;
+        device, GetHostName(), supports_wake_mac ? lan::GetLocalLanWakeMac() : std::string{},
+        local_device_info);
+    if (!patch.host_name && !patch.wake_mac && !patch.device_info_json) return std::nullopt;
     auto update = AccountSyncClient::UpdateDevice(endpoint, session.access_token,
                                                    device.device_id, patch);
     if (!update.error.Ok()) return std::move(update.error);
@@ -78,6 +85,9 @@ std::optional<AccountApiError> SyncLocalMetadata(const AccountEndpoint& endpoint
     if (patch.wake_mac) {
       device.wake_mac = std::move(update.device.wake_mac);
       device.wake_mac_inferred = false;
+    }
+    if (patch.device_info_json) {
+      device.device_info_json = std::move(update.device.device_info_json);
     }
     device.updated_at = update.device.updated_at;
     break;
