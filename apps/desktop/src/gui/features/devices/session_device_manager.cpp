@@ -204,11 +204,10 @@ uint64_t SessionDeviceManager::RecordCaptureCadence(
                            : capture_secure_callbacks_ == capture_callbacks_
                                ? "secure_desktop"
                                : "mixed";
+      (void)source;
+      (void)fps;
 #ifdef _WIN32
       LOG_INFO(
-#else
-      LOG_DEBUG(
-#endif
           "Capture delivery: source={} normal_callbacks={} secure_callbacks={} "
           "target_fps={} input_fps={:.2f} "
           "forwarded_fps={:.2f} callbacks={} rate_dropped={} "
@@ -221,6 +220,21 @@ uint64_t SessionDeviceManager::RecordCaptureCadence(
           capture_rate_drops_, capture_forwarded_, capture_send_errors_,
           capture_max_gap_us_, capture_send_us_ / capture_forwarded_,
           capture_max_send_us_, elapsed_us / 1000);
+#else
+      LOG_DEBUG(
+          "Capture delivery: source={} normal_callbacks={} secure_callbacks={} "
+          "target_fps={} input_fps={:.2f} "
+          "forwarded_fps={:.2f} callbacks={} rate_dropped={} "
+          "forwarded={} send_errors={} max_callback_gap_us={} "
+          "send_avg_us={} send_max_us={} window_ms={}",
+          source, capture_callbacks_ - capture_secure_callbacks_,
+          capture_secure_callbacks_, fps,
+          capture_callbacks_ * 1000000.0 / elapsed_us,
+          capture_forwarded_ * 1000000.0 / elapsed_us, capture_callbacks_,
+          capture_rate_drops_, capture_forwarded_, capture_send_errors_,
+          capture_max_gap_us_, capture_send_us_ / capture_forwarded_,
+          capture_max_send_us_, elapsed_us / 1000);
+#endif
     }
     capture_metrics_started_ = now;
     capture_callbacks_ = capture_rate_drops_ = capture_forwarded_ = 0;
