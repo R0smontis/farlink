@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "pointer_capture_evidence.h"
 #include "windows_cursor_shape.h"
 #include "../windows_thread_dpi.h"
 
@@ -81,45 +82,22 @@ class WindowsCursorState {
           confined = true;
         }
       }
-      if (!confined && cursor_over_foreground) {
-        RECT fg_rect{};
-        if (GetWindowRect(fg_root, &fg_rect)) {
-          const int cx = (fg_rect.left + fg_rect.right) / 2;
-          const int cy = (fg_rect.top + fg_rect.bottom) / 2;
-          const bool near_center =
-              std::abs(info.ptScreenPos.x - cx) <= 20 &&
-              std::abs(info.ptScreenPos.y - cy) <= 20;
-          if (fg_root != center_watch_hwnd_) {
-            center_watch_hwnd_ = fg_root;
-            center_snap_hits_ = 0;
-            saw_away_from_center_ = false;
-          }
-          if (!near_center) {
-            saw_away_from_center_ = true;
-          } else if (saw_away_from_center_) {
-            saw_away_from_center_ = false;
-            if (center_snap_hits_ < 4) ++center_snap_hits_;
-          }
-          if (center_snap_hits_ >= 2 && near_center) {
-            confined = true;
-          }
-        }
-      } else if (!cursor_over_foreground) {
-        center_watch_hwnd_ = nullptr;
-        center_snap_hits_ = 0;
-        saw_away_from_center_ = false;
-      }
-      state->hidden_reason = (info.flags & CURSOR_SUPPRESSED)
-                                 ? CursorHiddenReason::system_suppressed
-                             : NoPointingDevice()
-                                 ? CursorHiddenReason::no_pointing_device
-                             : confined
-                                 ? CursorHiddenReason::system_hidden
-                                 : CursorHiddenReason::unspecified;
+      const bool suppressed = (info.flags & CURSOR_SUPPRESSED) != 0;
+      RECT client{};
+      const bool eligible = !suppressed && cursor_over_foreground &&
+          GetClientRect(fg_root, &client) && !IsRectEmpty(&client);
+      POINT center{client.right / 2, client.bottom / 2};
+      const bool located = eligible && ClientToScreen(fg_root, &center);
+      const bool captured = evidence_.Observe(
+          located ? reinterpret_cast<uintptr_t>(fg_root) : 0,
+          confined, info.ptScreenPos.x, info.ptScreenPos.y, center.x, center.y,
+          GetTickCount64(), RemotePointerDestinations().Latest());
+      state->hidden_reason = suppressed ? CursorHiddenReason::system_suppressed
+                             : captured ? CursorHiddenReason::system_hidden
+                             : NoPointingDevice() ? CursorHiddenReason::no_pointing_device
+                                                  : CursorHiddenReason::unspecified;
     } else {
-      center_watch_hwnd_ = nullptr;
-      center_snap_hits_ = 0;
-      saw_away_from_center_ = false;
+      evidence_ = {};
     }
     // Keep the semantic fallback even when sending the host's system artwork.
     // In custom-only mode, distinguish IDC_ARROW from unmapped application art.
@@ -171,9 +149,7 @@ class WindowsCursorState {
   bool absent_before_ = false;
   bool absence_confirmed_ = false;
   std::chrono::steady_clock::time_point next_device_check_{};
-  HWND center_watch_hwnd_ = nullptr;
-  int center_snap_hits_ = 0;
-  bool saw_away_from_center_ = false;
+  PointerCaptureEvidence evidence_;
   struct CachedCursorBitmap {
     uint64_t hash = 0;
     uint16_t width = 0;

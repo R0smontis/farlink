@@ -82,6 +82,12 @@ class WgcPluginCapturer final : public ScreenCapturer {
   void SetTrueColorEnabled(bool enabled) override {
     if (set_color_fn_) set_color_fn_(impl_, enabled);
   }
+  void SetHdrEnabled(bool enabled) override {
+    if (set_hdr_fn_) set_hdr_fn_(impl_, enabled);
+  }
+  bool IsHdrOutputActive() const override {
+    return hdr_source_fn_ && hdr_source_fn_(impl_);
+  }
   int SetCursorCapture(bool enabled) override {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
@@ -115,6 +121,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskSwitchWgcKeyed"));
     set_color_fn_ = reinterpret_cast<decltype(set_color_fn_)>(
         GetProcAddress(module, "CrossDeskSetWgcTrueColor"));
+    set_hdr_fn_ = reinterpret_cast<decltype(set_hdr_fn_)>(GetProcAddress(module, "CrossDeskSetWgcHdr"));
+    hdr_source_fn_ = reinterpret_cast<decltype(hdr_source_fn_)>(GetProcAddress(module, "CrossDeskWgcHdrSource"));
     set_cursor_fn_ = reinterpret_cast<SetCursorFn>(
         GetProcAddress(module, "CrossDeskSetWgcCursorCapture"));
     frame_cursor_fn_ = reinterpret_cast<FrameCursorFn>(
@@ -128,6 +136,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
   DestroyFn destroy_fn_;
   decltype(&CrossDeskSwitchWgcKeyed) switch_keyed_ = nullptr;
   decltype(&CrossDeskSetWgcTrueColor) set_color_fn_ = nullptr;
+  decltype(&CrossDeskSetWgcHdr) set_hdr_fn_ = nullptr;
+  decltype(&CrossDeskWgcHdrSource) hdr_source_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};

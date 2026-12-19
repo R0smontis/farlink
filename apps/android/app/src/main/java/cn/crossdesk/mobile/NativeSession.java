@@ -624,25 +624,28 @@ final class NativeSession implements AutoCloseable {
     });}
     boolean sendControlJson(String json) {
         if (closed || !connected || json == null || json.isEmpty()) return false;
-        execute(() -> { if (connected) nSendControlJson(handle, json); });
+        execute(() -> { if (connected) nSendControlJson(handle, json.getBytes(StandardCharsets.UTF_8)); });
         return true;
     }
-    void sendFile(android.net.Uri uri){
+    void expectFile(long id) {
+        execute(() -> { if (connected) nExpectFile(handle, id); });
+    }
+    void sendFile(android.net.Uri uri, long id){
         if(closed)return;
         if(sendingFile){listener.controlFeedback(L10n.tr("请等待当前文件发送完成"));return;}
         sendingFile=true;listener.fileTransfer(L10n.tr("正在读取所选文件…"),0,true,null);
         documents.prepare(uri,new SessionDocuments.Prepared(){
             public void ready(File file,String name){execute(()->{
-                if(!connected||!nSendFile(handle,file.getAbsolutePath(),name.getBytes(StandardCharsets.UTF_8))){
+                if(!connected||watchOnly||!nSendFile(handle,file.getAbsolutePath(),name.getBytes(StandardCharsets.UTF_8),id)){
                     file.delete();ui(()->{sendingFile=false;listener.fileTransfer(name,-1,true,null);});
                 }
             });}
             public void failed(){ui(()->{sendingFile=false;listener.fileTransfer(L10n.tr("所选文件（无法读取或空间不足）"),-1,true,null);});}
         });
     }
-    void saveFile(File file,android.net.Uri destination){
+    void saveFile(File file,android.net.Uri destination, Consumer<Boolean> completion){
         if(closed)return;
-        documents.save(file,destination,success->ui(()->listener.controlFeedback(success?L10n.tr("文件已保存"):L10n.tr("文件保存失败，请重试"))));
+        documents.save(file,destination,success->ui(()->completion.accept(success)));
     }
     @Override public void close() {
         if (closed) return;
@@ -679,9 +682,10 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
-    private static native boolean nSendControlJson(long handle, String payload);
+    private static native boolean nSendControlJson(long handle, byte[] payload);
+    private static native void nExpectFile(long handle, long id);
     private static native void nFileDirectory(long handle,String directory);
-    private static native boolean nSendFile(long handle,String path,byte[] name);
+    private static native boolean nSendFile(long handle,String path,byte[] name,long id);
     private static native boolean nPumpFiles(long handle);
     private static native void nSurface(long handle, Surface surface);
     private static native void nDetachSurface(long handle);

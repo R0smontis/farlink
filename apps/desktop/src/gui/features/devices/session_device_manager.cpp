@@ -68,7 +68,6 @@ constexpr uint64_t kCaptureResumeKeyFrameGapMs = 500;
 constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioMonoFrameBytes = 960;    // 10 ms s16 mono
 constexpr int kAudioStereoFrameBytes = 1920;  // 10 ms s16 stereo
-constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
 // The Windows collector owns the event only while a sample is requested.
 // Avoid both per-frame kernel calls and per-frame locks outside diagnostics.
 bool CaptureMetricsEnabled(std::chrono::steady_clock::time_point now) {
@@ -162,28 +161,11 @@ void SessionDeviceManager::SetNativeCursorPolicy(bool default_enabled, bool curr
 }
 #endif
 
-bool SessionDeviceManager::ShouldSendCapturedFrame(
-    std::chrono::steady_clock::time_point now, int fps) {
-  const auto interval =
-      std::chrono::nanoseconds(std::chrono::seconds(1)) / (fps > 0 ? fps : 1);
-  if (next_frame_deadline_ == std::chrono::steady_clock::time_point{}) {
-    next_frame_deadline_ = now;
-  }
-  if (now + kFrameDeadlineTolerance < next_frame_deadline_) {
-    return false;
-  }
-  next_frame_deadline_ += interval;
-  if (next_frame_deadline_ <= now) {
-    next_frame_deadline_ = now + interval;
-  }
-  return true;
-}
-
 void SessionDeviceManager::ResetCaptureMetrics() {
   std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
   ++capture_metrics_generation_;
   capture_metrics_started_ = last_capture_callback_ = {};
-  capture_callbacks_ = capture_rate_drops_ = capture_forwarded_ = 0;
+  capture_callbacks_ = capture_forwarded_ = 0;
   capture_secure_callbacks_ = 0;
   capture_send_errors_ = 0;
   capture_max_gap_us_ = capture_send_us_ = capture_max_send_us_ = 0;
@@ -210,34 +192,34 @@ uint64_t SessionDeviceManager::RecordCaptureCadence(
       LOG_INFO(
           "Capture delivery: source={} normal_callbacks={} secure_callbacks={} "
           "target_fps={} input_fps={:.2f} "
-          "forwarded_fps={:.2f} callbacks={} rate_dropped={} "
+          "forwarded_fps={:.2f} callbacks={} "
           "forwarded={} send_errors={} max_callback_gap_us={} "
           "send_avg_us={} send_max_us={} window_ms={}",
           source, capture_callbacks_ - capture_secure_callbacks_,
           capture_secure_callbacks_, fps,
           capture_callbacks_ * 1000000.0 / elapsed_us,
           capture_forwarded_ * 1000000.0 / elapsed_us, capture_callbacks_,
-          capture_rate_drops_, capture_forwarded_, capture_send_errors_,
+          capture_forwarded_, capture_send_errors_,
           capture_max_gap_us_, capture_send_us_ / capture_forwarded_,
           capture_max_send_us_, elapsed_us / 1000);
 #else
       LOG_DEBUG(
           "Capture delivery: source={} normal_callbacks={} secure_callbacks={} "
           "target_fps={} input_fps={:.2f} "
-          "forwarded_fps={:.2f} callbacks={} rate_dropped={} "
+          "forwarded_fps={:.2f} callbacks={} "
           "forwarded={} send_errors={} max_callback_gap_us={} "
           "send_avg_us={} send_max_us={} window_ms={}",
           source, capture_callbacks_ - capture_secure_callbacks_,
           capture_secure_callbacks_, fps,
           capture_callbacks_ * 1000000.0 / elapsed_us,
           capture_forwarded_ * 1000000.0 / elapsed_us, capture_callbacks_,
-          capture_rate_drops_, capture_forwarded_, capture_send_errors_,
+          capture_forwarded_, capture_send_errors_,
           capture_max_gap_us_, capture_send_us_ / capture_forwarded_,
           capture_max_send_us_, elapsed_us / 1000);
 #endif
     }
     capture_metrics_started_ = now;
-    capture_callbacks_ = capture_rate_drops_ = capture_forwarded_ = 0;
+    capture_callbacks_ = capture_forwarded_ = 0;
     capture_secure_callbacks_ = 0;
     capture_send_errors_ = 0;
     capture_max_gap_us_ = capture_send_us_ = capture_max_send_us_ = 0;
@@ -333,7 +315,6 @@ bool SessionDeviceManager::RouteSuperScreenCapture(
   windows->SetSuperScreenDisplay(device, mode);
   // No physical frame is needed after the final controller disconnects.
   if (device.empty() && owner_.ConnectedControllers().empty()) return true;
-  next_frame_deadline_ = {};
   force_keyframe_on_next_frame_.store(true, std::memory_order_release);
   if (StartScreenCapturer() != 0) return false;
   owner_.screen_capturer_is_started_ = true;
@@ -437,7 +418,6 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #endif
 
   last_frame_time_ = {};
-  next_frame_deadline_ = {};
   ResetCaptureMetrics();
   // Capture at the highest supported frame-rate tier so high-rate viewers are
   // never starved. ScreenCaptureKit only produces frames up to the display's
@@ -475,15 +455,9 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         // supplies the lock UI through the existing screen capture stream.
         if (host_screen_locked_.load(std::memory_order_relaxed)) return;
 #endif
-        if (!ShouldSendCapturedFrame(now_time, fps)) {
-          if (log_cadence) {
-            std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
-            if (capture_generation == capture_metrics_generation_)
-              ++capture_rate_drops_;
-          }
-          return;
-        }
-
+        // MiniRTC admits each stream at its negotiated cadence. A second
+        // gate here discards short DXGI intervals after a delayed readback,
+        // even when the source is already slower than the viewer.
         const bool has_previous_frame =
             last_frame_time_.time_since_epoch().count() != 0;
         const auto duration_ms =
@@ -633,8 +607,10 @@ const char* SessionDeviceManager::CaptureBackendLabel() const {
   return screen_capturer_ ? screen_capturer_->CaptureBackendLabel() : "";
 }
 
-void SessionDeviceManager::SetHdrEnabled(bool enabled) {
-  if (screen_capturer_) screen_capturer_->SetHdrEnabled(enabled);
+void SessionDeviceManager::OnCaptureSubscriptionChanged() {
+#ifdef _WIN32
+  capture_chroma_dirty_.store(true, std::memory_order_release);
+#endif
 }
 
 bool SessionDeviceManager::IsHdrOutputActive() const {
@@ -656,13 +632,21 @@ void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
 void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& controllers) {
   // Recheck after codec fallback even if the connection list stays unchanged.
   next_capture_chroma_probe_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  const bool planar = std::any_of(controllers.begin(), controllers.end(), [&](const auto& id) {
-    if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) return false;
-    return owner_.WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
+  // Capture is shared. A paused file-only peer has no video demand; an
+  // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
+  bool planar = false, hdr = true;
+  for (const auto& id : controllers) {
+    if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
+    const auto sub = owner_.preview_subscriptions_.Get(id);
+    if (sub && sub->fps == 0) continue;
+    const bool supports444 = owner_.WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
       return MiniRtcIsVideo444Enabled(peer, wire.c_str()) ? 1 : 0;
     }) == 1;
-  });
+    planar |= supports444;
+    hdr &= supports444 && sub && sub->hdr.value_or(false);
+  }
   screen_capturer_->SetTrueColorEnabled(planar);
+  screen_capturer_->SetHdrEnabled(planar && hdr);
 }
 #endif
 

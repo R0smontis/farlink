@@ -24,6 +24,11 @@ import 'route_preferences.dart';
 import 'server_certificate.dart';
 import 'signaling_binding.dart';
 
+typedef AndroidFileLink = ({
+  Future<bool> Function(String, Map<String, dynamic>) command,
+  Future<void> Function() close,
+});
+
 typedef SessionDisplayTool = Map<String, dynamic>? Function(
   String remoteId, Map<String, dynamic> request,
 );
@@ -847,6 +852,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   bool _mobileReady = false;
   int _nextAttempt = 0;
   int? _mobileAttempt;
+  int _fileBinding = 0;
+  ValueChanged<Map<String, dynamic>>? _onFiles;
+  bool get supportsAndroidFiles => _mobilePlatform == 'android';
   int? _mobileFailureNotifiedAttempt;
   String _mobileHost = '';
   int _mobilePort = 0;
@@ -1037,6 +1045,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void _onMobileEvent(String method, Map<String, dynamic> args) {
     if (!mounted) return;
+    if (method == 'mobileFiles') {
+      if (args['binding'] == _fileBinding) _onFiles?.call(args);
+      return;
+    }
     if (method == 'mobileEvent' && args['automation_result'] is String) {
       try {
         final decoded = jsonDecode(args['automation_result'] as String);
@@ -2768,6 +2780,63 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       'op': 'set_media_paused',
       'paused': paused,
     });
+  }
+
+  Future<AndroidFileLink?> openAndroidFiles({
+    DeviceEntry? device,
+    RemoteSessionState? session,
+    required String password,
+    required bool remember,
+    required ValueChanged<Map<String, dynamic>> onEvent,
+  }) async {
+    if (!supportsAndroidFiles || !_mobileReady || _onFiles != null) return null;
+    final active = device == null ? state.activeSession : sessionForDevice(device);
+    if (session != null && active?.remoteId != session.remoteId) return null;
+    final reuse = active != null && active.isConnected &&
+        active.remoteId == state.activeSessionId && _mobileAttempt != null;
+    if (reuse && (active.watchOnly || active.viewOnlyLocked)) return null;
+    if (!reuse && device == null) return null;
+    final attempt = reuse ? _mobileAttempt! : ++_mobileProbeSeq;
+    final binding = ++_fileBinding;
+    _onFiles = onEvent;
+    Future<bool> send(String action, Map<String, dynamic> args) async {
+      if (binding != _fileBinding || _onFiles == null) return false;
+      final command = reuse ? FarlinkNativeBridge.mobileCommand : FarlinkNativeBridge.mobileProbeCommand;
+      try {
+        return await command(attempt, action, {...args, 'binding': binding});
+      } on PlatformException {
+        return false;
+      }
+    }
+    Future<void> close() async {
+      if (binding != _fileBinding || _onFiles == null) return;
+      final closing = send('filesClose', const {});
+      _onFiles = null;
+      await closing;
+      if (!reuse) await FarlinkNativeBridge.disconnectMobileProbe(attempt);
+    }
+    if (!reuse) {
+      final route = connectionPreference(device!);
+      final lan = (device.lan || route.mode == 'direct') && route.address.isNotEmpty;
+      final ok = await FarlinkNativeBridge.connectMobileProbe(
+        attempt: attempt,
+        connectionMode: route.mode,
+        host: lan ? route.address : '',
+        port: lan ? (route.port > 0 ? route.port : 52888) : 0,
+        remoteId: lan ? '' : device.id.replaceAll(RegExp(r'\s+'), ''),
+        password: password,
+        rememberPassword: remember,
+      ).timeout(const Duration(seconds: 30), onTimeout: () => false);
+      if (!ok || !mounted) {
+        await close();
+        return null;
+      }
+    }
+    if (!await send('filesOpen', const {})) {
+      await close();
+      return null;
+    }
+    return (command: send, close: close);
   }
 
   /// The independent native window exists only in the macOS/Windows runners.
@@ -5136,23 +5205,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void setSessionHdr(RemoteSessionState expected, bool enabled) {
-    final remoteId = expected.remoteId;
-    final binding = expected.media.binding;
-    if (!_isSameMediaSession(remoteId, binding)) {
-      emitToast(sessionMediaReason('session_replaced'), isError: true);
-      return;
-    }
-    final response = sendSessionMediaRequest(remoteId, {
-      'op': 'set_hdr',
-      'enabled': enabled,
-      'media_binding': binding,
+    _reconnectSessionMedia(expected, {'op': 'set_hdr', 'enabled': enabled});
+  }
+
+  void reportHdrOutput(String id, int binding, bool presented) {
+    if (!_isSameMediaSession(id, binding) || state.activeSession?.media.hdrRequested != true) return;
+    sendSessionMediaRequest(id, {
+      'op': 'hdr_output', 'media_binding': binding, 'presented': presented,
     });
     _pullSnapshot(force: true);
-    if (response?['ok'] != true) {
-      emitToast(sessionMediaReason(response?['error']), isError: true);
-    } else {
-      emitToast(enabled ? '已开启 HDR 模式' : '已关闭 HDR 模式');
-    }
   }
 
   void useSessionTurnOnce(RemoteSessionState expected, String transport) {

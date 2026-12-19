@@ -77,7 +77,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   void SetHdrEnabled(bool enabled) override {
     hdr_enabled_.store(enabled, std::memory_order_relaxed);
   }
-  bool IsHdrOutputActive() const override { return color_state_.hdr10; }
+  bool IsHdrOutputActive() const override { return hdr_source_.load(); }
 
  private:
   int SwitchToLocked(int monitor_index);
@@ -89,7 +89,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool StageTexture(ID3D11Texture2D* texture,
                     const D3D11_TEXTURE2D_DESC& source_desc);
   ID3D11Texture2D* NormalizeScRgbFrame(int monitor_index,
-                                       ID3D11Texture2D* source);
+                                       ID3D11Texture2D* source, bool request_pq);
   void RefreshDisplayColorState(int monitor_index);
   OwnedCapturedNv12Frame ConvertFrame(int frame_monitor, const FrameCursor& cursor,
                                       bool* cursor_embedded,
@@ -135,6 +135,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::thread thread_;
   std::atomic<bool> true_color_{false};
   std::atomic<bool> hdr_enabled_{false};
+  std::atomic<bool> hdr_source_{false};
   minirtc::I444FramePool planar_frames_;
   int fps_ = 60;
   cb_desktop_data callback_ = nullptr;

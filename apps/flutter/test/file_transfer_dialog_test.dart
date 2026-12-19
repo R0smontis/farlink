@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/farlink_ffi.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/file_transfer_dialog.dart';
@@ -157,7 +161,69 @@ Future<void> _open(WidgetTester tester, _FileClient client) async {
   await tester.pump(const Duration(milliseconds: 250));
 }
 
+class _AndroidController extends FarlinkController {
+  _AndroidController() : super(autoStartCore: false, mobilePlatformForTesting: 'android');
+  late ValueChanged<Map<String, dynamic>> receive;
+  String destination = '';
+  String download = '';
+  bool closed = false;
+
+  @override
+  Future<AndroidFileLink?> openAndroidFiles({
+    DeviceEntry? device,
+    RemoteSessionState? session,
+    required String password,
+    required bool remember,
+    required ValueChanged<Map<String, dynamic>> onEvent,
+  }) async {
+    receive = onEvent;
+    return (command: (action, args) async {
+      if (action == 'filesDownload') download = args['path'] as String;
+      if (action == 'filesUpload') destination = args['path'] as String;
+      return true;
+    }, close: () async { closed = true; });
+  }
+}
+
 void main() {
+  testWidgets('Android opens a Windows directory, targets the current path and saves only completed files', (tester) async {
+    tester.view.physicalSize = const Size(360, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller = _AndroidController();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: Builder(builder: (context) => ShadButton(
+        onPressed: () => showAndroidFileTransfer(context, controller,
+            device: const DeviceEntry(id: 'windows', displayName: 'Windows')),
+        child: const Text('文件传输'),
+      )),
+    ));
+    await tester.tap(find.text('文件传输'));
+    await tester.pumpAndSettle();
+    controller.receive({'listing': jsonEncode({
+      'path': r'C:\Users\测试', 'parent': r'C:\Users', 'entries': [
+        {'name': '报告.pdf', 'directory': false, 'size': 1024},
+      ],
+    })});
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发送文件到此目录'));
+    expect(controller.destination, r'C:\Users\测试');
+    controller.receive({'message': '已取消选择'});
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('报告.pdf'));
+    expect(controller.download, r'C:\Users\测试\报告.pdf');
+    controller.receive({'name': '报告.pdf', 'progress': 0.5});
+    await tester.pump();
+    expect(find.text('保存到手机'), findsNothing);
+    controller.receive({'message': '已接收', 'readyToSave': true});
+    await tester.pumpAndSettle();
+    expect(find.text('保存到手机'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(controller.closed, isTrue);
+  });
   testWidgets('Thumbnails follow the rows on screen in chained batches, folders included', (
     tester,
   ) async {

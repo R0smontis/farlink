@@ -1362,11 +1362,20 @@ class FarlinkCoreEngine : public GuiRuntime {
       return reply(true);
     }
     auto session = FindRemoteSession(remote_id);
-    if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr" || op == "turn_once") {
+    if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr" ||
+        op == "hdr_output" || op == "turn_once") {
       if (!session) return reply(false, "session_not_connected");
       const auto binding = command.find("media_binding");
       if (binding == command.end() || *binding != session->media_binding_.load())
         return reply(false, "session_replaced");
+    }
+    if (op == "hdr_output") {
+      if (!session->hdr_enabled_) return reply(false, "session_replaced");
+      const bool presented = command.value("presented", false);
+      session->hdr_presented_ = presented;
+      if (!presented) SetHdr(*session, false, "hdr_output_unavailable");
+      BumpVersion();
+      return reply(true);
     }
     if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr") {
       const auto enabled = command.find("enabled");
@@ -1374,12 +1383,15 @@ class FarlinkCoreEngine : public GuiRuntime {
         return reply(false, "invalid_request");
       const bool on = enabled->get<bool>();
       if (op == "set_hdr") {
-        session->hdr_enabled_.store(on, std::memory_order_relaxed);
-        if (const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(
-                session->GetVideoRenderer())) {
-          renderer->SetHdrOutputEnabled(on);
+        if (on) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+          return reply(false, "hdr_output_unavailable");
+#endif
+          if (!session->preview_subscription_supported_) return reply(false, "hdr_host_unavailable");
+          if (const auto* reason = TrueColorBlock(*session)) return reply(false, reason);
+          if (!session->true_color_444_) return ReconnectSessionMedia(session, true, std::nullopt, true);
         }
-        session->preview_needs_sync_.store(true);
+        SetHdr(*session, on, nullptr);
         BumpVersion();
         return reply(true);
       }
@@ -1696,11 +1708,8 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (!create && command.contains("display_key") && command["display_key"].is_string()) {
           target_key = command["display_key"].get<std::string>();
         }
-        const bool key_is_virtual = !target_key.empty() && (
-            std::find(state.virtual_keys.begin(), state.virtual_keys.end(), target_key) != state.virtual_keys.end() ||
-            std::any_of(state.displays.begin(), state.displays.end(), [&](const auto& d) {
-              return d.display_key == target_key && d.is_virtual == true;
-            }));
+        const bool key_is_virtual = !target_key.empty() &&
+            std::find(state.virtual_keys.begin(), state.virtual_keys.end(), target_key) != state.virtual_keys.end();
         if (create ? !state.virtual_supported || state.virtual_keys.size() >= 4
                    : !key_is_virtual)
           return reply(false, "virtual_unavailable");
@@ -3440,8 +3449,19 @@ class FarlinkCoreEngine : public GuiRuntime {
     return nullptr;
   }
 
+  static void SetHdr(RemoteSession& session, bool enabled, const char* error) {
+    session.hdr_enabled_ = enabled;
+    session.hdr_presented_ = false;
+    session.hdr_status_ = error;
+    session.hdr_request_id_ = 0;
+    session.hdr_wait_since_ = {};
+    if (auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(session.GetVideoRenderer()))
+      renderer->SetHdrOutputEnabled(enabled);
+    session.preview_needs_sync_ = true;
+  }
+
   std::string ReconnectSessionMedia(const std::shared_ptr<RemoteSession>& session,
-      std::optional<bool> color, std::optional<MiniRtcTurnMode> relay) {
+      std::optional<bool> color, std::optional<MiniRtcTurnMode> relay, bool enable_hdr = false) {
     using Json = nlohmann::json;
     const auto fail = [](const char* code) { return Json{{"ok", false}, {"error", code}}.dump(); };
     if (!session) return fail("session_not_connected");
@@ -3457,6 +3477,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     if (color && *color == session->true_color_444_)
       return Json{{"ok", true}}.dump();
+    const bool hdr = enable_hdr || (!color && session->hdr_enabled_.load());
     ClearSessionCredentialRejection(*session);
     const auto& id = session->remote_id_;
     if (session->lan_session_) {
@@ -3479,6 +3500,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         return fail("lan_reconnect_failed");
       if (auto next = FindRemoteSession(lan_connecting_->key)) {
         next->media_paused_for_file_only_ = session->media_paused_for_file_only_.load();
+        SetHdr(*next, hdr, nullptr);
         if (watching) {
           next->watch_only_ = true;
           next->control_mouse_ = false;
@@ -3493,7 +3515,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     pending_reconnects_[id] = {session->remote_password_, session->remember_password_,
         false, true, {color.value_or(session->true_color_444_), relay,
                       session->watch_only_.load(), session->view_only_locked_.load(),
-                      session->media_paused_for_file_only_.load()}};
+                      session->media_paused_for_file_only_.load(), hdr}};
     if (controlled_remote_id_ == id) RetireInputTarget();
     session->media_reconnect_queued_ = true;
     StopSessionMicrophone(*session, true);
@@ -3519,8 +3541,11 @@ class FarlinkCoreEngine : public GuiRuntime {
     media["texture"] = video.texture ? video.texture : "unknown";
     media["hdr_input"] = video.hdr_input;
     media["hdr_requested"] = session.hdr_enabled_.load(std::memory_order_relaxed);
-    media["hdr_active"] = session.hdr_enabled_.load(std::memory_order_relaxed) &&
-                          (video.hdr_input || video.decoded_bits >= 10);
+    media["hdr_active"] = session.hdr_enabled_ && session.hdr_presented_ &&
+                          video.hdr_input && video.decoded_bits == 10;
+    if (!session.hdr_enabled_) {
+      if (const auto* status = session.hdr_status_.load()) media["hdr_unavailable"] = status;
+    }
     if (const auto* code = TrueColorBlock(session)) media["true_color_unavailable"] = code;
     if (const auto* code = ColorSwitchBlock(session)) media["color_switch_unavailable"] = code;
     if (connected && session.true_color_444_ && video.chroma && std::string_view(video.chroma) == "420")
@@ -4112,6 +4137,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef _WIN32
       bridge->SetWindowsSink(windows_sink_);
 #endif
+      bridge->SetHdrOutputEnabled(session.hdr_enabled_);
       session.SetVideoRenderer(std::move(bridge));
     }
   }
@@ -4301,10 +4327,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
     nlohmann::json ToJson() const {
       nlohmann::json cursor;
-      // Always prefer the remote host's own cursor bitmap whenever available
-      // so Mac->Win shows real Windows cursors (arrow/hand/I-beam/spinner) and
-      // Win->Mac shows real macOS cursors, falling back to semantic shapes only
-      // when no bitmap is attached.
+      // A custom bitmap supplements shapes that have no local equivalent.
       cursor["shape"] = state.image_hash ? "custom" : CursorShapeName(state.shape);
 
       cursor["visible"] = state.visible;
@@ -4397,6 +4420,20 @@ class FarlinkCoreEngine : public GuiRuntime {
     for (const auto& [_, s] : remote_sessions_) {
       if (!s->peer_ || s->closing_ || !s->preview_subscription_supported_ ||
           s->connection_status_ != MiniRtcConnectionConnected) continue;
+      if (s->hdr_enabled_ && s->hdr_request_id_ && !s->media_paused_for_file_only_) {
+        const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(s->GetVideoRenderer());
+        const auto video = renderer ? renderer->MediaOutput() : core_detail::CoreVideoBridge::Output{};
+        if (video.hdr_input && video.decoded_bits == 10 && s->hdr_presented_) {
+          s->hdr_wait_since_ = {};
+        } else if (s->hdr_wait_since_ == std::chrono::steady_clock::time_point{}) {
+          s->hdr_wait_since_ = now;
+        } else if (now - s->hdr_wait_since_ > std::chrono::seconds(6)) {
+          const auto* status = s->hdr_status_.load();
+          SetHdr(*s, false, video.hdr_input ? "hdr_output_unavailable" :
+              status ? status : "hdr_stream_unavailable");
+          BumpVersion();
+        }
+      }
       const bool dirty = s->preview_needs_sync_.exchange(false);
       const bool acknowledged = s->preview_ack_.load() == s->preview_request_ && s->preview_accepted_;
       if (!dirty && (acknowledged || now - s->preview_request_at_ < std::chrono::seconds(5))) continue;
@@ -4455,6 +4492,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
       demand.request_id = ++s->preview_request_;
       if (!demand.request_id) demand.request_id = ++s->preview_request_;
+      s->hdr_request_id_ = demand.hdr.value_or(false) ? demand.request_id : 0;
       auto fields = demand.ToJson();
       fields["watch_only"] = s->watch_only_.load(std::memory_order_relaxed) ||
                              s->view_only_locked_.load(std::memory_order_relaxed);

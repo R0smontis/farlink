@@ -428,6 +428,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   const bool fp16_desktop =
       desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   color_state_ = QueryDisplayColorState(outputs_[monitor_index].Get());
+  hdr_source_.store(fp16_desktop && color_state_.hdr10);
   next_color_query_tick_ = GetTickCount64() + 1000;
   if (color_state_.hdr10 && !fp16_desktop) {
     LOG_WARN(
@@ -508,7 +509,8 @@ bool ScreenCapturerDxgi::StageTexture(
     ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& source_desc) {
   // Both the planar and NV12 CPU converters consume four bytes per pixel.
   // Never issue a raw FP16 readback, including for pointer-only replays.
-  if (source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return false;
+  if (source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+      source_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM) return false;
   if (!staging_ || staging_desc_.Width != source_desc.Width ||
       staging_desc_.Height != source_desc.Height ||
       staging_desc_.Format != source_desc.Format ||
@@ -552,7 +554,7 @@ void ScreenCapturerDxgi::RefreshDisplayColorState(int monitor_index) {
 }
 
 ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
-    int monitor_index, ID3D11Texture2D* source) {
+    int monitor_index, ID3D11Texture2D* source, bool request_pq) {
   if (!source || !d3d_device_) return nullptr;
   RefreshDisplayColorState(monitor_index);
   if (!scrgb_normalizer_) {
@@ -564,7 +566,8 @@ ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
   const bool hdr10 = color_state_.queried && color_state_.hdr10;
   const auto plan =
       PlanSdrNormalization(true, hdr10, color_state_.sdr_white_level);
-  return scrgb_normalizer_->Convert(source, plan);
+  hdr_source_.store(hdr10);
+  return scrgb_normalizer_->Convert(source, plan, hdr10 && request_pq);
 }
 
 OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
@@ -622,6 +625,13 @@ OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(
   }
 
   *cursor_embedded = cursor.already_embedded;
+  if (staging_desc_.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    // The GDI cursor compositor accepts BGRA8 only. Keep the separate
+    // pointer rather than mixing sRGB bytes into packed PQ code values.
+    planar = planar_frames_.UnpackPq(pixels, stride, even_width, even_height);
+    d3d_context_->Unmap(staging_.Get(), 0);
+    return {};
+  }
   if (cursor.draw) {
     const auto& display = display_info_list_[frame_monitor];
     if (const auto* composited =
@@ -687,6 +697,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
   auto next_topology_check = started + kTopologyCheckInterval;
   auto request_present_at = started + kFirstPresentTimeout;
   unsigned acquire_failures = 0;
+  bool last_pq_request = false;
   auto cursor_revision = SharedDxgiCursorState().CursorVisibilityRevision();
   // Elevate capture thread priority and register with MMCSS ("Games") so DWM
   // desktop acquisition is scheduled ahead of background work under heavy GPU/CPU load.
@@ -779,6 +790,12 @@ void ScreenCapturerDxgi::CaptureLoop() {
                          show_cursor_.load(std::memory_order_relaxed));
     };
     const bool true_color = true_color_.load();
+    const bool request_pq = true_color && hdr_enabled_.load();
+    if (request_pq != last_pq_request) {
+      last_pq_request = request_pq;
+      cached_frame_valid = staging_current = false;
+      request_present_at = std::chrono::steady_clock::now();
+    }
     const auto deliver_cached = [&](bool pointer_shape_changed) {
       if (!cached_frame_valid) {
         // Timeouts and pointer-only updates carry no desktop image. Ask for
@@ -953,12 +970,12 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     // The acquisition and the normalizer each own their texture throughout
-    // conversion. Both paths below consume only the GPU's BGRA8 result.
+    // conversion. HDR stays at ten bits and never enters a BGRA converter.
     auto* desktop_bgra = acquired_tex.Get();
     D3D11_TEXTURE2D_DESC desktop_bgra_desc{};
     acquired_tex->GetDesc(&desktop_bgra_desc);
     if (desktop_bgra_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      auto* normalized = NormalizeScRgbFrame(frame_monitor, acquired_tex.Get());
+      auto* normalized = NormalizeScRgbFrame(frame_monitor, acquired_tex.Get(), request_pq);
       if (!normalized) {
         if (!logged_fp16_failure_) {
           LOG_WARN(

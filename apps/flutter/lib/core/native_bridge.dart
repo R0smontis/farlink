@@ -450,6 +450,19 @@ class FarlinkNativeBridge {
       !Platform.isMacOS ||
       await _channel.invokeMethod<bool>('requestMicrophonePermission') == true;
 
+  static Future<int> hdrViewport(int texture, int x, int y, int width, int height, bool visible) async {
+    if (!Platform.isMacOS && !Platform.isWindows) return -1;
+    try {
+      return await _channel.invokeMethod<int>('hdrViewport', {
+        'texture': texture, 'x': x, 'y': y, 'width': width, 'height': height, 'visible': visible,
+      }) ?? -1;
+    } on MissingPluginException {
+      return -1;
+    } on PlatformException {
+      return -1;
+    }
+  }
+
   static Future<int?> registerVideoTexture({
     required String remoteId,
     required int coreHandleAddress,

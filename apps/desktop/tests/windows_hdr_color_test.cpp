@@ -183,7 +183,7 @@ void RunWarpChecks() {
   // midtone, diffuse white (~240), increasing highlights, saturated color,
   // out-of-gamut input and distinct BGRA channels.
   constexpr UINT kHdrWidth = 4;
-  constexpr UINT kHdrHeight = 4;
+  constexpr UINT kHdrHeight = 3;
   const std::vector<HalfRgba> hdr_pixels = {
       HalfPixel(0.0f, 0.0f, 0.0f),          // 0 black
       HalfPixel(0.25f, 0.25f, 0.25f),       // 1 mid-gray
@@ -243,6 +243,25 @@ void RunWarpChecks() {
     }
     previous = red;
   }
+
+  auto* packed = normalizer.Convert(hdr_source.Get(), hdr_plan, true);
+  Expect(packed != nullptr, "failed to select PQ output");
+  const auto pq = ReadBgra(device.Get(), context.Get(), packed, kHdrWidth, kHdrHeight);
+  Expect(pq.size() == hdr.size(), "PQ readback failed");
+  for (const int i : {0, 1, 2, 3, 4, 5, 6}) {
+    uint32_t word;
+    std::memcpy(&word, pq.data() + 4 * i, sizeof(word));
+    const double nits[] = {0, 20, 200, 300, 400, 800, 2000};
+    const double p = std::pow(nits[i] / 10000.0, 2610.0 / 16384);
+    const double code = 1023.0 * std::pow((3424 + 2413 * 32 * p) / (4096 + 2392 * 32 * p), 2523.0 / 32);
+    Expect(std::abs(static_cast<int>(word & 1023) - code) < 2 &&
+           std::abs(static_cast<int>((word >> 10) & 1023) - 512) <= 1 &&
+           std::abs(static_cast<int>((word >> 20) & 1023) - 512) <= 1,
+           "scRGB light level did not survive the ST 2084 conversion");
+  }
+  auto* restored = normalizer.Convert(hdr_source.Get(), hdr_plan);
+  Expect(restored && ReadBgra(device.Get(), context.Get(), restored, kHdrWidth, kHdrHeight) == hdr,
+         "switching HDR off must restore the original SDR image at unchanged geometry");
 
   // FP16 Advanced Color SDR (or WCG): plain sRGB transfer, no HDR shoulder.
   const std::vector<HalfRgba> sdr_pixels = {

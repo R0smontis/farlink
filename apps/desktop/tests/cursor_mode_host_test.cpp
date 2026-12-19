@@ -50,19 +50,13 @@ int main() {
     CursorModeHost policy;
     ok &= Expect(!policy.DesiredEmbedded() && !policy.capture_embedded(),
                  "empty policy must not request or report embedding");
-    ok &= Expect(policy.Resolve(CursorMode::controller) == CursorMode::controller &&
-                     policy.Resolve(CursorMode::host) == CursorMode::host &&
-                     policy.Resolve(CursorMode::smart) == CursorMode::controller,
-                 "explicit modes must not be rewritten");
   }
 
   {
-    // Ordinary desktop: smart resolves to controller-side drawing. Fullscreen
-    // flips only the smart requester to host-side embedded capture.
+    // Smart mode keeps the local cursor until actual capture forces embedding.
     CursorModeHost policy;
     ok &= Expect(policy.SetControllerRequest("A", CursorMode::smart),
                  "smart request rejected");
-    ok &= Expect(policy.HasSmartRequest(), "smart request not reported");
     ok &= Expect(!policy.DesiredEmbedded(),
                  "smart desktop must not request embedded capture");
     ApplyActual(policy, false);
@@ -75,9 +69,8 @@ int main() {
     ok &= Expect(policy.PendingTransitions().empty(),
                  "acknowledged state still pending");
 
-    policy.SetSmartFullscreen(true);
-    ok &= Expect(policy.DesiredEmbedded(),
-                 "fullscreen smart policy must request embedding");
+    policy.SetWebCaptureForced(true);
+    ok &= Expect(policy.DesiredEmbedded(), "web viewer needs an embedded cursor");
     // Until the backend completes, the acknowledgement must keep reporting
     // the actual (old) state rather than the requested one.
     pending = policy.PendingTransitions();
@@ -87,7 +80,7 @@ int main() {
     pending = policy.PendingTransitions();
     ok &= Expect(pending.size() == 1 &&
                      Contains(pending, "A", CursorMode::smart, true),
-                 "completed fullscreen transition not reported with echo");
+                 "forced embedding not reported to smart controller");
 
     // A stale acknowledgement (old embedded bit) must not clear the pending
     // transition or be stored as the current state.
@@ -102,14 +95,11 @@ int main() {
   }
 
   {
-    // Explicit controller mode never flips with fullscreen; explicit host mode
-    // requests embedded capture.
     CursorModeHost policy;
-    policy.SetSmartFullscreen(true);
     ok &= Expect(policy.SetControllerRequest("B", CursorMode::controller),
                  "controller request rejected");
     ok &= Expect(!policy.DesiredEmbedded(),
-                 "controller mode must not embed even when fullscreen");
+                 "controller mode must not embed");
     ok &= Expect(policy.SetControllerRequest("C", CursorMode::host),
                  "host request rejected");
     ok &= Expect(policy.DesiredEmbedded(),

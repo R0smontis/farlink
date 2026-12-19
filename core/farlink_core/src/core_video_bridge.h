@@ -36,7 +36,7 @@ namespace {  // Internal to the core implementation, not exported.
 // across a frame-sized copy or the callback.
 class CoreVideoBridge final : public VideoRenderer {
   enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10,
-                      dxgi_444_8, dxgi_444_10, hdr_10, unsupported_hdr };
+                      dxgi_444_8, dxgi_444_10, hdr_10, hdr_444, unsupported_hdr };
  public:
   CoreVideoBridge(std::string remote_id, std::shared_ptr<std::mutex> cb_mutex,
                   std::shared_ptr<FarlinkVideoFrameCallback> cb_fn,
@@ -81,6 +81,7 @@ class CoreVideoBridge final : public VideoRenderer {
       case Format::dxgi_444_8: return {"444", 8, "dxgi_bgra8", false};
       case Format::dxgi_444_10: return {"444", 10, "dxgi_bgra8", false};
       case Format::hdr_10: return {"420", 10, "hdr10", true};
+      case Format::hdr_444: return {"444", 10, "hdr10", true};
       case Format::unsupported_hdr: return {"unknown", 0, "unknown", true};
       default: return {"unknown", 0, "unknown", false};
     }
@@ -111,6 +112,21 @@ class CoreVideoBridge final : public VideoRenderer {
     const int height = static_cast<int>(frame.height);
     const bool planar = frame.type == MiniRtcNativeVideoFrameCpuI444;
     if (planar && !minirtc::ValidI444(frame)) return SubmitResult::failed;
+    if (planar && frame.payload.cpu_i444.hdr10) {
+#ifdef __APPLE__
+      if (hdr_output_enabled_.load(std::memory_order_relaxed)) {
+        const auto generation = generation_.load();
+        const NativeBuffer buffer(PackMacHdr(frame), CVPixelBufferRelease);
+        if (buffer && Dispatch(remote_id, width, height, nullptr, 0, buffer.get(), Format::hdr_444, generation)) {
+          timing.MarkSubmitted();
+          return SubmitResult::submitted;
+        }
+      }
+#endif
+      // Never pass PQ through the SDR BT.709 converter on decoder fallback.
+      media_output_ = Format::unsupported_hdr;
+      return SubmitResult::dropped;
+    }
     const auto planar_format = planar && frame.payload.cpu_i444.bit_depth == 10
         ? Format::true_color_10 : Format::true_color_8;
 #ifdef __APPLE__
@@ -141,7 +157,15 @@ class CoreVideoBridge final : public VideoRenderer {
           if (generation_ == generation) media_output_ = Format::unsupported_hdr;
           return SubmitResult::dropped;
         }
-        if (Dispatch(remote_id, width, height, nullptr, 0, buffer, Format::hdr_10, generation)) {
+        const auto format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+        const bool full_chroma = MacTrueColorBitDepth(format) == 10;
+        if (!full_chroma && format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+            format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+          media_output_ = Format::unsupported_hdr;
+          return SubmitResult::dropped;
+        }
+        if (Dispatch(remote_id, width, height, nullptr, 0, buffer,
+                     full_chroma ? Format::hdr_444 : Format::hdr_10, generation)) {
           timing.MarkSubmitted();
           return SubmitResult::submitted;
         }
@@ -187,7 +211,8 @@ class CoreVideoBridge final : public VideoRenderer {
       if (sink.submit) {
         const auto& gpu = frame.payload.d3d11_bgra;
         const FarlinkD3D11Frame surface{gpu.device, gpu.shared_handle, frame.owner,
-                                        frame.retain, frame.release, frame.width, frame.height};
+                                        frame.retain, frame.release, frame.width, frame.height,
+                                        hdr_output_enabled_.load() ? gpu.hdr10_texture : nullptr};
         const std::string id(remote_id);
         if (sink.submit(user, id.c_str(), &surface)) {
           std::lock_guard lock(frame_mutex_);
@@ -195,7 +220,8 @@ class CoreVideoBridge final : public VideoRenderer {
           latest_gpu_ = NativeVideoFrameRef(&frame);
           latest_.reset();
           spare_.reset();
-          media_output_ = bits == 10 ? Format::dxgi_444_10 : Format::dxgi_444_8;
+          media_output_ = surface.hdr10_texture ? Format::hdr_444 :
+                          bits == 10 ? Format::dxgi_444_10 : Format::dxgi_444_8;
           timing.MarkSubmitted();
           return SubmitResult::submitted;
         }
@@ -465,6 +491,48 @@ class CoreVideoBridge final : public VideoRenderer {
     }
     d3d11_staging_ctx_->Unmap(d3d11_staging_.Get(), 0);
     return true;
+  }
+#endif
+
+#ifdef __APPLE__
+  static CVPixelBufferRef PackMacHdr(const MiniRtcNativeVideoFrame& frame) {
+    const auto& p = frame.payload.cpu_i444;
+    CVPixelBufferRef buffer = nullptr;
+    const auto format = p.video_range ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+                                      : kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+    if (CVPixelBufferCreate(nullptr, frame.width, frame.height, format, nullptr, &buffer) != kCVReturnSuccess)
+      return nullptr;
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+      CVPixelBufferRelease(buffer);
+      return nullptr;
+    }
+    auto* y = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
+    auto* uv = static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, 1));
+    const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    const size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+    const unsigned shift = p.msb_aligned ? 0 : 6;
+    minirtc::i444_detail::ForRows(frame.width, frame.height, [&](int first, int end) {
+      for (int row = first; row < end; ++row) {
+        auto* dst_y = reinterpret_cast<uint16_t*>(y + row * ys);
+        auto* dst_uv = reinterpret_cast<uint16_t*>(uv + row * uvs);
+        const auto* src_y = reinterpret_cast<const uint16_t*>(p.planes[0] + row * p.strides[0]);
+        const auto* src_u = reinterpret_cast<const uint16_t*>(p.planes[1] + row * p.strides[1]);
+        const auto* src_v = reinterpret_cast<const uint16_t*>(p.planes[2] + row * p.strides[2]);
+        for (unsigned x = 0; x < frame.width; ++x) {
+          dst_y[x] = src_y[x] << shift;
+          dst_uv[2*x] = src_u[x] << shift;
+          dst_uv[2*x + 1] = src_v[x] << shift;
+        }
+      }
+    });
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey,
+        kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey,
+        kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+    return buffer;
   }
 #endif
 

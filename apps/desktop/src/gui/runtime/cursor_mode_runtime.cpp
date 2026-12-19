@@ -18,10 +18,6 @@
 namespace crossdesk {
 namespace {
 
-// Smart mode samples the host foreground at most once per second. Ordinary
-// desktop applications resolve to controller-side cursor drawing; only a
-// frontmost full-screen application resolves to host-side embedded capture.
-constexpr auto kSmartCursorProbeInterval = std::chrono::seconds(1);
 // A failed reliable send is retried on the next tick, bounded so a stalled
 // transport cannot make the host spin on the same acknowledgement.
 constexpr auto kCursorModeAckRetryInterval = std::chrono::milliseconds(500);
@@ -44,9 +40,6 @@ void GuiRuntime::RequestHostCursorMode(const std::string& remote_id,
   // Even an unchanged repeated request cleared the acknowledged state inside
   // SetControllerRequest, so the tick below re-sends the current policy.
   if (!changed) return;
-  // A new smart request must not inherit a probe result from an idle period.
-  // Only the flag crosses threads; the probe timestamp stays UI-owned.
-  cursor_mode_smart_probe_pending_.store(true, std::memory_order_relaxed);
   LOG_INFO("Host cursor mode requested: controller={} mode={}", remote_id, raw);
 }
 
@@ -79,20 +72,6 @@ void GuiRuntime::HandleCursorModes() {
   cursor_modes_.SetUnnegotiatedControllersPresent(unnegotiated_controller_present);
 
   const bool supported = HostCursorModeCaptureSupported();
-  const bool force_probe =
-      cursor_mode_smart_probe_pending_.exchange(false, std::memory_order_relaxed);
-  if (supported && cursor_modes_.HasSmartRequest()) {
-    const auto now = std::chrono::steady_clock::now();
-    if (force_probe ||
-        next_smart_cursor_probe_ == std::chrono::steady_clock::time_point{} ||
-        now >= next_smart_cursor_probe_) {
-      next_smart_cursor_probe_ = now + kSmartCursorProbeInterval;
-      cursor_modes_.SetSmartFullscreen(HostForegroundAppIsFullscreen());
-    }
-  } else {
-    next_smart_cursor_probe_ = {};
-  }
-
   devices_.SetCaptureCursorRequested(cursor_modes_.DesiredEmbedded());
   // Acknowledge only what the capture backend actually completed. This lags
   // the request while ScreenCaptureKit reconfigures or a backend applies the

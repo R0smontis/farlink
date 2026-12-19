@@ -698,10 +698,6 @@ class GuiRuntime : protected gui_detail::GuiState {
   // its own mutex because requests arrive on transport callbacks while the
   // tick resolves and acknowledges them.
   CursorModeHost cursor_modes_;
-  // Set by the transport callback when a smart request arrives; consumed by
-  // the UI tick. Probe timing itself stays UI-thread only.
-  std::atomic<bool> cursor_mode_smart_probe_pending_{false};
-  std::chrono::steady_clock::time_point next_smart_cursor_probe_{};
   std::chrono::steady_clock::time_point next_cursor_mode_ack_retry_{};
   // Controllers whose next cursor state must carry a fresh position despite
   // the short input-echo suppression window. Inserted by the UI tick, consumed
@@ -747,12 +743,12 @@ class GuiRuntime : protected gui_detail::GuiState {
     DisplayResolutionState::Clock::time_point deadline;
     DisplayResolutionState::Clock::time_point next_probe;
     bool releasing = false;
-    bool keep_on_disconnect = false;
+    std::string retain_for_key;
     bool detached = false;
   };
   std::vector<SessionVirtualLease> session_virtual_leases_;
-  std::mutex session_virtual_keep_mutex_;
-  std::unordered_map<std::string, bool> session_virtual_keep_intent_;
+  // Shared by all leases of one connection, even if it closes before the next tick.
+  std::unordered_map<uint64_t, std::string> session_virtual_keep_intent_;
   std::optional<PendingSessionVirtualDisplay> last_session_virtual_release_;
   void BeginSessionVirtualRelease(SessionVirtualLease& lease);
 #endif

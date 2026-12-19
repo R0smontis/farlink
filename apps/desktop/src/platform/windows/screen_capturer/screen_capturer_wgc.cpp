@@ -385,9 +385,11 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
 
     const std::string stream_id = MakeDisplayStreamId(id);
     CapturedCursorFrameScope cursor_scope(frame.cursor_captured);
-    if (true_color_.load()) {
-      const auto* planar = planar_frames_.Convert(reinterpret_cast<const uint8_t*>(frame.data),
-          static_cast<int>(frame.row_pitch), even_width, even_height);
+    hdr_source_.store(frame.hdr_source);
+    if (frame.hdr10 || true_color_.load()) {
+      const auto* planar = frame.hdr10
+          ? planar_frames_.UnpackPq(frame.data, frame.row_pitch, even_width, even_height)
+          : planar_frames_.Convert(frame.data, frame.row_pitch, even_width, even_height);
       if (planar)
         on_data_(nullptr, static_cast<int>(minirtc::I444Size(*planar)), even_width,
                  even_height, stream_id.c_str(), planar);

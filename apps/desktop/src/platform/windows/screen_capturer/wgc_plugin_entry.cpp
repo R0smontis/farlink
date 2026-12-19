@@ -34,6 +34,14 @@ void CrossDeskSetWgcTrueColor(crossdesk::ScreenCapturer* capturer, bool enabled)
   capturer->SetTrueColorEnabled(enabled);
 }
 
+void CrossDeskSetWgcHdr(crossdesk::ScreenCapturer* capturer, bool enabled) {
+  capturer->SetHdrEnabled(enabled);
+}
+
+bool CrossDeskWgcHdrSource(crossdesk::ScreenCapturer* capturer) {
+  return capturer->IsHdrOutputActive();
+}
+
 int CrossDeskSetWgcCursorCapture(crossdesk::ScreenCapturer* capturer, bool enabled) {
   return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)->SetCursorCapture(enabled);
 }

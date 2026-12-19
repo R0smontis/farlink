@@ -528,6 +528,14 @@ int main() {
                parsed_select.virtual_display.accepted &&
                parsed_select.virtual_display.display_key == "display/7",
                "confirmed create lost the opaque owner key");
+  virtual_screen.virtual_display = {0, true, true, "display/7"};
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
+               !parsed_select.virtual_display.request_id &&
+               parsed_select.virtual_display.display_key == "display/7",
+               "retained display was not announced on reconnect");
+  ok &= Expect(!parsed_select.from_json(
+      R"({"type":32,"virtual_display":{"request_id":0,"create":true,"restored":true,"display_key":""}})"),
+      "a controller cannot claim restoration");
   virtual_screen.virtual_display = {5, false, false, "display/7"};
   ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
                !parsed_select.virtual_display.accepted &&

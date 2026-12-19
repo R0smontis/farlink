@@ -30,6 +30,7 @@
 
 #include "farlink_core.h"
 #include "farlink_dxgi_surface.h"
+#include "farlink_hdr_presenter.h"
 #include "farlink_native_pixel_frame.h"
 #include "farlink_raster_mailbox.h"
 #include "resource.h"
@@ -79,12 +80,20 @@ class VideoTextureState final {
 
   void DisableDxgi() { presenter_.reset(); }
 
+  int LayoutHdr(HWND window, RECT bounds, bool visible) {
+    return presenter_ ? hdr_.Layout(window, bounds, visible) : -1;
+  }
+
   bool SubmitGpu(const char* remote_id, const FarlinkD3D11Frame& frame) {
     if (!presenter_ || !remote_id || remote_id_ != remote_id) return false;
     std::lock_guard lock(pending_mutex_);
     if (stop_worker_) return false;
     DxgiSurface surface;
     if (!presenter_->Import(frame, surface)) return false;
+    if (frame.hdr10_texture) {
+      hdr_.Present(static_cast<ID3D11Device*>(frame.device),
+                   static_cast<ID3D11Texture2D*>(frame.hdr10_texture), frame.width, frame.height);
+    }
     pending_surface_ = std::move(surface);
     QueueLocked();
     return true;
@@ -147,6 +156,7 @@ class VideoTextureState final {
       pending_ready_ = false;
       pending_surface_.reset();
     }
+    hdr_.Clear();
     pending_cv_.notify_all();
     if (worker_.joinable()) {
       worker_.join();
@@ -333,6 +343,7 @@ class VideoTextureState final {
   std::array<std::shared_ptr<NativePixelFrame>, 4> frame_pool_{};
   std::shared_ptr<NativePixelFrame> latest_frame_;
   std::unique_ptr<DxgiPresenter> presenter_;
+  farlink::windows_runner::HdrPresenter hdr_;
   farlink::windows_runner::RasterMailbox<DxgiSurface> ready_;
   std::optional<DxgiSurface> direct_, previous_direct_;
   FlutterDesktopGpuSurfaceDescriptor descriptor_{};
@@ -2102,6 +2113,25 @@ void FarlinkNativePlugin::HandleMethodCall(
   if (call.method_name() == "restorePreSessionWindowFrame") {
     RestorePreSessionWindowFrame();
     result->Success();
+    return;
+  }
+  if (call.method_name() == "hdrViewport") {
+    int64_t texture = -1, x = 0, y = 0, width = 0, height = 0;
+    bool visible = false;
+    int status = -1;
+    if (map && ReadInt64(*map, "texture", &texture) && ReadBool(*map, "visible", &visible) &&
+        ReadInt64(*map, "x", &x) && ReadInt64(*map, "y", &y) &&
+        ReadInt64(*map, "width", &width) && ReadInt64(*map, "height", &height)) {
+      const RECT bounds{static_cast<LONG>(x), static_cast<LONG>(y),
+                        static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
+      for (const auto& entry : registrations_) {
+        if (entry.second->texture_id != texture) continue;
+        status = entry.second->state->LayoutHdr(width && height ? ActiveTargetWindow() : nullptr,
+                                                 bounds, visible);
+        break;
+      }
+    }
+    result->Success(flutter::EncodableValue(status));
     return;
   }
   if (call.method_name() == "registerVideoTexture") {

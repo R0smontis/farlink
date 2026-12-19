@@ -436,9 +436,14 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
     case ControlType::session_virtual_display:
     case ControlType::session_virtual_display_status: {
       const auto& v = action.virtual_display;
-      if (!v.request_id || v.display_key.size() > 1024) return {};
+      // Zero identifies a host-initiated lease restoration, never a command
+      // or the completion of a locally pending create/release.
+      if ((!v.request_id && (action.type != ControlType::session_virtual_display_status ||
+                             !v.create || !v.accepted || v.display_key.empty())) ||
+          v.display_key.size() > 1024) return {};
       object["virtual_display"] = {{"request_id", v.request_id}, {"create", v.create},
                                    {"display_key", v.display_key}};
+      if (!v.request_id) object["virtual_display"]["restored"] = true;
       if (action.type == ControlType::session_virtual_display_status)
         object["virtual_display"]["accepted"] = v.accepted;
       break;
@@ -727,12 +732,13 @@ bool RemoteAction::FromJson(const std::string& json_string,
       case ControlType::session_virtual_display_status: {
         const auto& value = object.at("virtual_display");
         int64_t id = 0;
-        if (!ReadInteger(value, "request_id", 1, UINT32_MAX, id)) return false;
+        if (!ReadInteger(value, "request_id", 0, UINT32_MAX, id)) return false;
         auto& v = output.virtual_display;
         v.request_id = uint32_t(id);
         v.create = value.at("create").get<bool>();
         v.display_key = value.at("display_key").get<std::string>();
         v.accepted = output.type == ControlType::session_virtual_display_status && value.at("accepted").get<bool>();
+        if (!id && (!v.create || !v.accepted || !value.value("restored", false))) return false;
         if (v.display_key.size() > 1024 || v.display_key.find('\0') != std::string::npos ||
             (!v.create && v.display_key.empty()) ||
             (v.create && (v.accepted == v.display_key.empty()))) return false;

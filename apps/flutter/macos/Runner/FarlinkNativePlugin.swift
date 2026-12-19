@@ -5,6 +5,7 @@ import Cocoa
 import CoreGraphics
 import CoreVideo
 import FlutterMacOS
+import VideoToolbox
 import IOKit.hid
 
 // MARK: - Zero-Copy CVPixelBuffer FlutterTexture
@@ -321,6 +322,105 @@ final class FarlinkSessionWindow: NSWindow {
 
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
+  // Flutter's texture registrar cannot interpret the decoder's 10-bit
+  // bi-planar formats. AVFoundation consumes the tagged image directly.
+  private let hdrLock = NSLock()
+  private var hdrPending: CVPixelBuffer?
+  private var hdrLayer: AVSampleBufferDisplayLayer?
+  private var hdrVisible = false
+  private var hdrFormat: CMVideoFormatDescription?
+  private var previewPool: CVPixelBufferPool?
+  private var previewSize = CGSize.zero
+  private var previewTransfer: VTPixelTransferSession?
+
+  func layoutHdr(in view: NSView?, rect: CGRect, visible: Bool) -> Int {
+    guard !rect.isEmpty, let view, let parent = view.layer, let screen = view.window?.screen,
+          screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 else {
+      removeHdr()
+      return -1
+    }
+    let layer = hdrLayer ?? AVSampleBufferDisplayLayer()
+    hdrLayer = layer
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if layer.superlayer !== parent {
+      layer.removeFromSuperlayer()
+      layer.zPosition = 1000
+      parent.addSublayer(layer)
+    }
+    let scale = view.window?.backingScaleFactor ?? screen.backingScaleFactor
+    let bounds = rect.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+    layer.frame = CGRect(x: bounds.minX, y: parent.isGeometryFlipped ? bounds.minY : parent.bounds.height - bounds.maxY,
+                         width: bounds.width, height: bounds.height)
+    layer.isHidden = !visible
+    CATransaction.commit()
+    hdrLock.lock()
+    hdrVisible = visible
+    hdrLock.unlock()
+    if layer.status == .failed { return -1 }
+    return layer.status == .rendering ? 1 : 0
+  }
+
+  private func removeHdr() {
+    hdrLock.lock()
+    hdrPending = nil
+    hdrVisible = false
+    hdrLock.unlock()
+    hdrLayer?.flushAndRemoveImage()
+    hdrLayer?.removeFromSuperlayer()
+    hdrLayer = nil
+    hdrFormat = nil
+  }
+
+  private func displayHdr() {
+    hdrLock.lock()
+    let image = hdrPending
+    hdrPending = nil
+    hdrLock.unlock()
+    guard let image, let layer = hdrLayer, layer.isReadyForMoreMediaData else { return }
+    if hdrFormat.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: image) }) != true {
+      guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
+              formatDescriptionOut: &hdrFormat) == noErr else { return }
+    }
+    guard let format = hdrFormat else { return }
+    var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                     decodeTimeStamp: .invalid)
+    var sample: CMSampleBuffer?
+    guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
+            formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+          let sample else { return }
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
+      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+    }
+    layer.enqueue(sample)
+  }
+
+  private func submitHdr(_ image: CVPixelBuffer) {
+    hdrLock.lock()
+    let schedule = hdrPending == nil
+    hdrPending = image
+    let preview = !hdrVisible
+    hdrLock.unlock()
+    if schedule { DispatchQueue.main.async { [weak self] in self?.displayHdr() } }
+    // A Flutter menu must stay above the video. While the native plane is
+    // hidden supply the registrar with a compatible preview, never xf44.
+    guard preview else { return }
+    let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+    let size = CGSize(width: width, height: height)
+    if previewPool == nil || size != previewSize {
+      let attributes: [CFString: Any] = [kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferIOSurfacePropertiesKey: [:],
+        kCVPixelBufferMetalCompatibilityKey: true]
+      guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &previewPool) == kCVReturnSuccess else { return }
+      previewSize = size
+    }
+    if previewTransfer == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &previewTransfer) }
+    var output: CVPixelBuffer?
+    guard let previewPool, let previewTransfer,
+          CVPixelBufferPoolCreatePixelBuffer(nil, previewPool, &output) == kCVReturnSuccess, let output,
+          VTPixelTransferSessionTransferImage(previewTransfer, from: image, to: output) == noErr else { return }
+    publish(output)
+  }
   private weak var registry: FlutterTextureRegistry?
 
   var textureId: Int64? { mailbox.registeredID }
@@ -332,7 +432,13 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
   func submitNativePixelBuffer(_ rawPtr: UnsafeMutableRawPointer) {
     let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeUnretainedValue()
-    publish(pixelBuffer)
+    switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+    case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+         kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+      submitHdr(pixelBuffer)
+    default:
+      publish(pixelBuffer)
+    }
   }
 
   func submitNv12(data: UnsafePointer<UInt8>, size: Int, width: Int, height: Int) {
@@ -380,7 +486,8 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   }
 
   func deactivate() -> Int64? {
-    mailbox.deactivate()
+    removeHdr()
+    return mailbox.deactivate()
   }
 
   func releaseRetired() {
@@ -572,6 +679,19 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       if forSession && accepted { sessionDrag = (core, invoke) }
       result(accepted)
 
+    case "hdrViewport":
+      guard let tid = (args["texture"] as? NSNumber)?.int64Value,
+            let x = args["x"] as? Int, let y = args["y"] as? Int,
+            let w = args["width"] as? Int, let h = args["height"] as? Int else {
+        result(-1)
+        return
+      }
+      texturesLock.lock()
+      let texture = textures.values.first { $0.textureId == tid }
+      texturesLock.unlock()
+      let host = sessionViewController?.view ?? view ?? mainViewController?.view
+      result(texture?.layoutHdr(in: host, rect: CGRect(x: x, y: y, width: w, height: h),
+                                visible: args["visible"] as? Bool == true) ?? -1)
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,

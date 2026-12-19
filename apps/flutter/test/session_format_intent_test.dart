@@ -104,6 +104,17 @@ void main() {
     expect(output.videoFormatLabel, '真彩 4:4:4 · 解码 10 位 · BGRA 8 位');
   });
 
+  test('HDR is not reported for a request or a ten-bit SDR decode', () {
+    final waiting = SessionMediaState.fromCore({
+      'chroma': '444', 'decoded_bits': 10, 'texture': 'bgra8', 'hdr_requested': true,
+    });
+    expect(waiting.videoFormatLabel, isNot(contains('HDR')));
+    final pq = SessionMediaState.fromCore({
+      'chroma': '444', 'decoded_bits': 10, 'texture': 'hdr10',
+      'hdr_requested': true, 'hdr_input': true, 'hdr_active': true,
+    });
+    expect(pq.videoFormatLabel, startsWith('HDR 4:4:4'));
+  });
   testWidgets('desktop requests true color and toggles HDR', (
     tester,
   ) async {

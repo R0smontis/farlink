@@ -64,13 +64,25 @@ Texture2D<float4> source : register(t0);
 cbuffer Params : register(b0) {
   float inverse_sdr_white;
   float highlight_rolloff;
-  float2 padding;
+  float hdr10;
+  float padding;
 };
 static const float knee = 0.75;
 float4 main(float4 position : SV_Position) : SV_Target {
-  float3 rgb =
-      max(source.Load(int3(position.xy, 0)).rgb * inverse_sdr_white,
-          float3(0.0, 0.0, 0.0));
+  float3 sc = source.Load(int3(position.xy, 0)).rgb;
+  if (hdr10 > 0.5) {
+    // scRGB is linear BT.709 at 80 nit/unit, including negative components
+    // for wide-gamut colors. Change primaries before clamping or applying PQ.
+    float3 wide = mul(float3x3(0.627404, 0.329283, 0.043313,
+                               0.069097, 0.919540, 0.011363,
+                               0.016391, 0.088013, 0.895596), sc);
+    float3 lm = pow(saturate(wide * (80.0 / 10000.0)), 0.1593017578125);
+    float3 pq = pow((0.8359375 + 18.8515625 * lm) / (1.0 + 18.6875 * lm), 78.84375);
+    float y = dot(pq, float3(0.2627, 0.6780, 0.0593));
+    return float4(y, (pq.b - y) / 1.8814 + 512.0 / 1023.0,
+                     (pq.r - y) / 1.4746 + 512.0 / 1023.0, 1.0);
+  }
+  float3 rgb = max(sc * inverse_sdr_white, 0.0);
   if (highlight_rolloff > 0.5) {
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     if (peak > knee) {
@@ -89,13 +101,14 @@ float4 main(float4 position : SV_Position) : SV_Target {
 struct ShaderConstants {
   float inverse_sdr_white;
   float highlight_rolloff;
-  float padding[2];
+  float hdr10;
+  float padding;
 };
 static_assert(sizeof(ShaderConstants) == 16, "constant buffer layout");
 
 }  // namespace hdr_detail
 
-// Converts an FP16 scRGB frame to an SDR BGRA8 texture on the capture device.
+// Convert on the capture device to SDR BGRA8 or packed HDR10 Y/Cb/Cr.
 // The returned texture stays valid until the next Convert() call and is owned
 // by this object. Both inputs and output are the same size.
 class ScRgbNormalizer {
@@ -150,7 +163,7 @@ class ScRgbNormalizer {
   bool available() const { return initialized_; }
 
   ID3D11Texture2D* Convert(ID3D11Texture2D* source,
-                           const SdrNormalization& normalization) {
+                           const SdrNormalization& normalization, bool hdr10 = false) {
     if (!source || !normalization.normalize || !Initialize()) return nullptr;
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
@@ -158,11 +171,13 @@ class ScRgbNormalizer {
         desc.SampleDesc.Count != 1) {
       return nullptr;
     }
-    if (!EnsureTarget(desc.Width, desc.Height) || !EnsureSource(source)) {
+    const auto format = hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!EnsureTarget(desc.Width, desc.Height, format) || !EnsureSource(source)) {
       return nullptr;
     }
 
     hdr_detail::ShaderConstants constants{};
+    constants.hdr10 = hdr10 ? 1.0f : 0.0f;
     constants.inverse_sdr_white =
         1.0f / (normalization.sdr_white_scale > 0.0f
                     ? normalization.sdr_white_scale
@@ -217,8 +232,8 @@ class ScRgbNormalizer {
     return true;
   }
 
-  bool EnsureTarget(UINT width, UINT height) {
-    if (target_ && target_width_ == width && target_height_ == height) {
+  bool EnsureTarget(UINT width, UINT height, DXGI_FORMAT format) {
+    if (target_ && target_width_ == width && target_height_ == height && target_format_ == format) {
       return true;
     }
     target_.Reset();
@@ -228,7 +243,7 @@ class ScRgbNormalizer {
     desc.Height = height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = format;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -236,10 +251,11 @@ class ScRgbNormalizer {
                                         target_.GetAddressOf())) ||
         FAILED(device_->CreateRenderTargetView(target_.Get(), nullptr,
                                                rtv_.GetAddressOf()))) {
-      Disable("BGRA render target creation failed");
+      Disable("capture render target creation failed");
       return false;
     }
     target_width_ = width;
+    target_format_ = format;
     target_height_ = height;
     return true;
   }
@@ -303,6 +319,7 @@ class ScRgbNormalizer {
   // private copy in that case and cache the copy's view.
   Microsoft::WRL::ComPtr<ID3D11Texture2D> source_copy_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> copy_view_;
+  DXGI_FORMAT target_format_ = DXGI_FORMAT_UNKNOWN;
   UINT target_width_ = 0;
   UINT target_height_ = 0;
   hdr_detail::D3DCompileFn compile_ = nullptr;

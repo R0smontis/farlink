@@ -32,6 +32,7 @@
 #include "platform/host_annotation_overlay.h"
 #ifdef _WIN32
 #include "platform/windows/input/windows_input_injector.h"
+#include "platform/windows/input/pointer_capture_evidence.h"
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
 #endif
@@ -491,10 +492,6 @@ void PeerEventHandler::OnReceiveDataBuffer(
                        static_cast<MiniRtcVideoQuality>(subscription->quality),
                        subscription->EffectiveFrameRate(),
                        MiniRtcVideoDegradationPreference::MaintainResolution) == 0;
-      if (subscription->hdr.has_value() &&
-          (!previous || previous->hdr != subscription->hdr)) {
-        runtime->devices_.SetHdrEnabled(*subscription->hdr);
-      }
       if (accepted && (!previous || previous->max_bitrate_bps.value_or(0) !=
                                        subscription->max_bitrate_bps.value_or(0)))
         accepted = MiniRtcUpdateVideoBitrateLimit(
@@ -511,13 +508,21 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (accepted && subscription->audio)
         runtime->devices_.StartSpeakerCapturer();
     }
-    if (accepted) runtime->preview_subscriptions_.Set(remote_id, *subscription);
-    const auto reply = nlohmann::json{
-        {"type", "deskhub_preview_status"},
-        {"version", subscription->version},
-        {"request_id", subscription->request_id},
-        {"accepted",
-         accepted}}.dump();
+    if (accepted && (!previous || subscription->IsNewerThan(*previous))) {
+      runtime->preview_subscriptions_.Set(remote_id, *subscription);
+      if (!previous || previous->hdr != subscription->hdr || previous->fps != subscription->fps)
+        runtime->devices_.OnCaptureSubscriptionChanged();
+    }
+    auto status = nlohmann::json{{"type", "deskhub_preview_status"},
+        {"version", subscription->version}, {"request_id", subscription->request_id},
+        {"accepted", accepted}};
+#ifdef _WIN32
+    if (subscription->hdr.value_or(false)) {
+      status["hdr_source"] = runtime->devices_.IsHdrOutputActive();
+      status["hdr_444"] = MiniRtcIsVideo444Enabled(bound_peer, wire_id.c_str());
+    }
+#endif
+    const auto reply = status.dump();
     PeerSendReliableDataFrameToPeer(bound_peer, reply.data(), reply.size(),
                                 runtime->control_data_label_.c_str(),
                                 wire_id.data(), wire_id.size());
@@ -535,6 +540,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
             preview_json.at("request_id").get<uint64_t>() > 0 &&
             preview_json.at("request_id").get<uint64_t>() <= UINT32_MAX &&
             preview_json.at("accepted").is_boolean()) {
+          if (props->hdr_request_id_.load() == preview_json.at("request_id").get<uint32_t>()) {
+            props->hdr_status_.store(!preview_json.contains("hdr_444") ? "hdr_host_unavailable" :
+                preview_json.at("hdr_444") != true ? "hdr_requires_444" :
+                preview_json.at("hdr_source") != true ? "hdr_source_unavailable" : "hdr_stream_unavailable");
+          }
           props->preview_accepted_ = preview_json.at("accepted").get<bool>();
           props->preview_ack_ = preview_json.at("request_id").get<uint32_t>();
         }
@@ -1514,6 +1524,8 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
               remote_action.m.dy);
           auto json = nlohmann::json::parse(response, nullptr, false);
           const bool sent = json.is_object() && json.value("ok", false);
+          if (sent && mouse.flag == MouseFlag::move && target_pt)
+            RemotePointerDestinations().Sent(GetTickCount64(), service_x, service_y);
           static thread_local bool logged_service_input = false;
           if (sent && !logged_service_input) {
             logged_service_input = true;

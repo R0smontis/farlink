@@ -14,6 +14,9 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/mobile_page_route.dart';
+
+part 'mobile_file_transfer.dart';
 
 final _visibleFileTransfers = <String>{};
 final _dismissedTasksBySession = <String, Set<int>>{};
@@ -35,6 +38,11 @@ Future<void> showFileTransferDialog(
   required FarlinkController controller,
   required RemoteSessionState session,
 }) async {
+  if (controller.supportsAndroidFiles && session.isConnected &&
+      !session.watchOnly && !session.viewOnlyLocked) {
+    await showAndroidFileTransfer(context, controller, session: session);
+    return;
+  }
   final client = FarlinkCoreFfi.activeInstance?.fileTransfers(session.remoteId);
   final String? unavailable;
   if (!session.isConnected) {

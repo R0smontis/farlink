@@ -286,7 +286,8 @@ void GuiRuntime::HandleP2pRetries() {
     ConnectTo(session->remote_id_, "", session->remember_password_, true,
               session->wall_managed_.load(),
               {session->true_color_444_, std::nullopt, session->watch_only_.load(),
-               session->view_only_locked_.load(), session->media_paused_for_file_only_.load()});
+               session->view_only_locked_.load(), session->media_paused_for_file_only_.load(),
+               session->hdr_enabled_.load()});
   }
 }
 
@@ -1094,6 +1095,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           }
         }
         props->media_paused_for_file_only_ = media.media_paused;
+        props->hdr_enabled_ = media.hdr;
         if (media.watch_only || media.view_only_locked) {
           props->watch_only_ = true;
           props->view_only_locked_ = media.view_only_locked;

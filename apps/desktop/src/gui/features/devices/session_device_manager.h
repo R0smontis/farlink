@@ -94,7 +94,7 @@ public:
   // last completed configuration, never the requested one.
   bool CaptureCursorEmbedded();
   const char* CaptureBackendLabel() const;
-  void SetHdrEnabled(bool enabled);
+  void OnCaptureSubscriptionChanged();
   bool IsHdrOutputActive() const;
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
@@ -219,8 +219,6 @@ private:
   std::atomic<bool> game_mode_exit_requested_{false};
   void ServiceGameModeExit();
 #endif
-  bool ShouldSendCapturedFrame(std::chrono::steady_clock::time_point now,
-                               int fps);
   bool ShouldCaptureCursor() const;
   bool SyncDisplayInfo();
   void SetDisplayInfoList(std::vector<DisplayInfo> displays);
@@ -322,14 +320,13 @@ private:
   int service_mouse_x_ = 0, service_mouse_y_ = 0;
 #endif
   std::chrono::steady_clock::time_point last_frame_time_{};
-  std::chrono::steady_clock::time_point next_frame_deadline_{};
   std::chrono::steady_clock::time_point next_capture_start_retry_{};
   std::chrono::steady_clock::time_point next_display_info_sync_{};
   std::mutex capture_metrics_mutex_;
   uint64_t capture_metrics_generation_ = 0;
   std::chrono::steady_clock::time_point capture_metrics_started_{};
   std::chrono::steady_clock::time_point last_capture_callback_{};
-  uint64_t capture_callbacks_ = 0, capture_rate_drops_ = 0;
+  uint64_t capture_callbacks_ = 0;
   uint64_t capture_secure_callbacks_ = 0;
   uint64_t capture_forwarded_ = 0, capture_send_errors_ = 0;
   int64_t capture_max_gap_us_ = 0;

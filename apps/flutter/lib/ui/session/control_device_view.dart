@@ -156,8 +156,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       // of pointer inactivity without confining it. Suppress auto pointer-lock
       // when the host hides the cursor while the local pointer has been idle.
       final idleMs = now.difference(_lastLocalPointerActiveAt).inMilliseconds;
-      _idleAutoHideSuppressed =
-          (session?.gameMouseActive != true) && idleMs > 1200;
+      // Windows distinguishes plain hiding from proven confinement/warps.
+      // Applying the idle heuristic twice prevents a game entered from a
+      // cutscene from acquiring the pointer until the user hits a screen edge.
+      _idleAutoHideSuppressed = session?.platform != 'windows' &&
+          session?.gameMouseActive != true && idleMs > 1200;
       _hiddenDuringActiveMotionSince = null;
     }
     _wasCursorHiddenByHost = cursor.hiddenByHost;
@@ -1361,6 +1364,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
                   ),
+                  hdrBinding: s.media.hdrRequested ? s.media.binding : null,
+                  hdrInput: s.media.hdrInput,
+                  hdrUnavailable: s.media.hdrUnavailable,
                   microphoneBinding: s.media.binding,
                   microphoneActive: s.media.microphoneActive,
                   microphoneRequested: s.media.microphoneRequested,
@@ -1540,6 +1546,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ? MediaQuery.paddingOf(context)
         : null;
 
+    final videoTop = state.mobileViewer || hasNativeNotchBar ||
+        (state.fullscreen && !isMacFullscreen && !(session.hdrBinding != null && showTopBar))
+        ? 0.0 : barHeight;
     final viewportStack = LayoutBuilder(
       builder: (context, constraints) => Stack(
         key: _surfaceKey,
@@ -1548,17 +1557,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           // Video surface with zoom/pan & pointer dispatch
           Positioned.fill(
             child: Padding(
-              padding: EdgeInsets.only(
-                top: state.mobileViewer
-                    ? 0
-                    : hasNativeNotchBar
-                    ? 0
-                    : isMacFullscreen
-                    ? barHeight
-                    : state.fullscreen
-                    ? 0
-                    : barHeight,
-              ),
+              padding: EdgeInsets.only(top: videoTop),
 
               child: _VideoViewport(
                 textureId: state.activeTextureId,
@@ -1681,6 +1680,28 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               ),
             ),
           ),
+
+          if (!state.mobileViewer && session.hdrBinding != null && state.activeTextureId != null &&
+              session.width > 0 && session.height > 0)
+            Positioned.fill(
+              top: videoTop,
+              child: IgnorePointer(
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: session.width / session.height,
+                    child: _HdrViewport(
+                      key: ValueKey((session.hdrBinding, state.activeTextureId)),
+                      texture: state.activeTextureId!,
+                      visible: session.hdrInput && !_localDialogOpen && !_annotating &&
+                          _menuAnchor == null && _networkAnchor == null && _safetyAnchor == null &&
+                          !state.showStatsOverlay && !_actualSize && _zoomScale == 1 &&
+                          ModalRoute.isCurrentOf(context) != false,
+                      onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, session.hdrBinding!, shown),
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           // Mobile landscape immersive overlay (right-side toolbar + drawer + HUD)
           if (state.mobileViewer)
@@ -2060,6 +2081,58 @@ typedef _RemotePointerDispatch = void Function(
   double wheel,
   bool isHover,
 );
+
+// A native HDR plane is not a Flutter texture. Publish its physical bounds
+// after layout, and confirm output only after the platform presented a frame.
+class _HdrViewport extends StatefulWidget {
+  const _HdrViewport({super.key, required this.texture, required this.visible, required this.onResult});
+  final int texture;
+  final bool visible;
+  final ValueChanged<bool> onResult;
+
+  @override
+  State<_HdrViewport> createState() => _HdrViewportState();
+}
+
+class _HdrViewportState extends State<_HdrViewport> {
+  Timer? _probe;
+  int _revision = 0;
+  int _reported = 0;
+
+  Future<void> _sync() async {
+    if (!mounted) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.isEmpty) return;
+    final origin = box.localToGlobal(Offset.zero);
+    final ratio = View.of(context).devicePixelRatio;
+    final revision = ++_revision;
+    final status = await FarlinkNativeBridge.hdrViewport(
+      widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
+      (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible,
+    );
+    if (!mounted || revision != _revision) return;
+    if (status != 0 && status != _reported) {
+      _reported = status;
+      widget.onResult(status > 0);
+    }
+    _probe?.cancel();
+    if (status >= 0) _probe = Timer(Duration(milliseconds: status == 0 ? 300 : 1500), _sync);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    MediaQuery.sizeOf(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+    return const SizedBox.expand();
+  }
+
+  @override
+  void dispose() {
+    _probe?.cancel();
+    unawaited(FarlinkNativeBridge.hdrViewport(widget.texture, 0, 0, 0, 0, false));
+    super.dispose();
+  }
+}
 
 class _VideoViewport extends StatelessWidget {
   const _VideoViewport({

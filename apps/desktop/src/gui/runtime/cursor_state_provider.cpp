@@ -63,7 +63,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       (SharedCapturedCursorState().IsEmbedded(cursor_monitor) ||
        !SharedDxgiCursorState().ShouldDrawCursor(true, cursor_monitor));
   impl_->cursor.Sample(info, embedded, state, encoded_image_b64,
-                       /*custom_images_only=*/false);
+                       /*custom_images_only=*/true);
   return true;
 }
 

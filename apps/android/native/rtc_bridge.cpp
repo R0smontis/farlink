@@ -62,6 +62,7 @@ struct Session {
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust;
   int port;
   std::atomic<bool> stopping{false};
+  std::atomic<uint32_t> expected_file{0};
   std::atomic<uint64_t> signal_generation{0};
   std::atomic<int> signal_status{-1};
   std::atomic<int> display{0};
@@ -222,7 +223,10 @@ void Data(const char* data, size_t size, const char*, size_t,
   const std::string name(stream, stream_size);
   if (name == kFileStream) {
     if (size > kMaxClipboardBytes) return;
-    ctx->owner->files.Receive(data, size);
+    const auto expected = ctx->owner->expected_file.load();
+    FileChunkView chunk;
+    if (expected && DecodeFileChunk(data, size, &chunk) && chunk.header.file_id == expected)
+      ctx->owner->files.Receive(data, size);
     return;
   }
   if (name == kFileFeedbackStream) {
@@ -237,6 +241,7 @@ void Data(const char* data, size_t size, const char*, size_t,
       return;
     }
     if (message.is_object() && (message.value("type", json{}) == "automation_result" ||
+                                message.value("type", json{}) == "file_browser" ||
                                 message.value("type", json{}) == "deskhub_preview_status")) {
       if (size <= 131072) {
         ctx->owner->Event(4, data, size);
@@ -665,24 +670,32 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
       MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendControlJson)(
-    JNIEnv* env, jclass, jlong handle, jstring payload) {
+    JNIEnv* env, jclass, jlong handle, jbyteArray payload) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping || !payload) return false;
-  const auto data = String(env, payload);
-  if (data.empty()) return false;
+  const auto size = env->GetArrayLength(payload);
+  if (!size) return false;
+  std::string data(size, '\0');
+  env->GetByteArrayRegion(payload, 0, size, reinterpret_cast<jbyte*>(data.data()));
+  if (env->ExceptionCheck()) return false;
   return MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nFileDirectory)(JNIEnv* env, jclass, jlong handle, jstring directory) {
   auto* s = From(handle); if (s && !s->stopping) s->files.SetDirectory(String(env, directory));
 }
-extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass, jlong handle, jstring path, jbyteArray name) {
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nExpectFile)(JNIEnv*, jclass, jlong handle, jlong id) {
+  auto* s = From(handle);
+  if (s && !s->stopping) s->expected_file = static_cast<uint32_t>(id);
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass, jlong handle, jstring path, jbyteArray name, jlong id) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping || !name) return false;
   const auto size = env->GetArrayLength(name);
   if (!size || size > UINT16_MAX) return false;
   std::string label(size, '\0');
   env->GetByteArrayRegion(name, 0, size, reinterpret_cast<jbyte*>(label.data()));
-  return !env->ExceptionCheck() && s->files.Start(String(env, path), label);
+  return !env->ExceptionCheck() && s->files.Start(String(env, path), label,
+      android_controller::FileTransferSession::Clock::now(), static_cast<uint32_t>(id));
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPumpFiles)(JNIEnv*, jclass, jlong handle) {
   auto* s = From(handle);

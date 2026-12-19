@@ -13,6 +13,8 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.AtomicFile;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityAware;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.view.TextureRegistry;
@@ -33,7 +35,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Flutter presentation over the production Android outgoing-session implementation. */
-public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
+public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
     private static final int DEFAULT_SIGNAL_PORT = 9092;
     private static final String ACCOUNT_SESSION_KEY = "mobile_account_session";
     private static final String SKIP_CLOSE_SESSION_CONFIRM = "skip_close_session_confirm";
@@ -47,6 +49,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private String deviceName;
     private long previewGeneration;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final MobileFileTransfer files = new MobileFileTransfer(main, value -> emit("mobileFiles", value));
     private final ExecutorService credentials = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink credentials"));
     private Context context;
     private TextureRegistry textures;
@@ -62,6 +65,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
     private int port = DEFAULT_SIGNAL_PORT;
     private long signalGeneration, lastAttempt;
     private boolean started, foreground = true, focused = true;
+
+    @Override public void onAttachedToActivity(ActivityPluginBinding binding) { files.attach(binding); }
+    @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) { files.attach(binding); }
+    @Override public void onDetachedFromActivityForConfigChanges() { files.attach(null); }
+    @Override public void onDetachedFromActivity() { files.attach(null); }
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
@@ -674,6 +682,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
         probe.begin();
     }
 
+    private boolean fileCommand(NativeSession session, String action, Map<?, ?> args) {
+        return files.command(session, whole(args, "binding", 1, Long.MAX_VALUE), action, args);
+    }
+
     private final class Probe extends Listener {
         final long attempt;
         final boolean direct, remember;
@@ -770,8 +782,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             }
         }
 
+        @Override public void fileTransfer(String name, double progress, boolean sending, File received) {
+            if (current()) files.progress(session, name, progress, sending, received);
+        }
+
         @Override public void data(JSONObject message) {
             if (!current()) return;
+            files.data(session, message);
             if (message.optJSONObject("host_info") != null) {
                 hostInfoReceived = true;
                 completeProbe();
@@ -791,6 +808,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
         void command(String action, Map<?, ?> args, MethodChannel.Result result) {
             if (!ready || session == null || session.isClosed()) { result.success(false); return; }
+            if (action.startsWith("files")) { result.success(fileCommand(session, action, args)); return; }
             switch (action) {
                 case "listInstalledApps": {
                     long reqId = args.get("request_id") instanceof Number ? integer(args, "request_id", 1, Integer.MAX_VALUE) : ++nextControlRequestId;
@@ -870,6 +888,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
 
         void close() {
             if (!current()) return;
+            files.close(session);
             probe = null;
             password = "";
             if (connectResult != null) {
@@ -1340,8 +1359,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             }
             event(stats);
         }
+        @Override public void fileTransfer(String name, double progress, boolean sending, File received) {
+            if (current()) files.progress(session, name, progress, sending, received);
+        }
+
         @Override public void data(JSONObject message) {
             if (!current()) return;
+            files.data(session, message);
             JSONObject info = message.optJSONObject("host_info");
             if (info != null) {
                 String name = info.optString("host_name", "");
@@ -1418,6 +1442,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                     boolean accepted = vd.optBoolean("accepted", false);
                     boolean create = vd.optBoolean("create", false);
                     String key = vd.optString("display_key", "");
+                    if (vd.optBoolean("restored") && vd.optLong("request_id", -1) == 0) {
+                        if (accepted && create && !key.isEmpty() && ownedVirtualKeys.size() < 4 &&
+                                !ownedVirtualKeys.contains(key)) {
+                            ownedVirtualKeys.add(key);
+                            event(displayCapabilitiesState());
+                        }
+                        return;
+                    }
                     virtualDisplayPending = false;
                     if (accepted) {
                         virtualDisplayError = "";
@@ -1546,6 +1578,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 boolean enabled = bool(args, "enabled");
                 if (!enabled && viewOnlyLocked) { result.success(false); return; }
                 if (enabled) releaseInput();
+                if (enabled) files.close(session);
                 watchOnly = enabled;
                 if (session != null) session.setWatchOnly(enabled);
                 updateClipboardMonitor();
@@ -1553,6 +1586,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
                 return;
             }
             if (!ready || session == null || session.isClosed()) { result.success(false); return; }
+            if (action.startsWith("files")) {
+                result.success(!watchOnly && !viewOnlyLocked && fileCommand(session, action, args));
+                return;
+            }
             if (action.equals("shareClipboard")) {
                 boolean enabled = bool(args, "enabled");
                 if (enabled && (watchOnly || viewOnlyLocked || clipboardManager == null)) {
@@ -1930,6 +1967,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, MethodChannel.M
             main.removeCallbacks(previewTick);
             cancelInitialSettingsTimeout();
             finishing = true;
+            files.close(session);
             updateClipboardMonitor();
             capturePreview();
             releaseInput();

@@ -148,12 +148,14 @@ class MobileSecondaryPageScaffold extends StatelessWidget {
     required this.child,
     this.actions = const [],
     this.footer,
+    this.scrollable = true,
   });
 
   final String title;
   final Widget child;
   final List<Widget> actions;
   final Widget? footer;
+  final bool scrollable;
 
   @override
   Widget build(BuildContext context) {
@@ -212,10 +214,12 @@ class MobileSecondaryPageScaffold extends StatelessWidget {
               ),
             ),
             Expanded(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(16, 16, 16, 20 + bottomInset),
-                child: child,
-              ),
+              child: scrollable
+                  ? SingleChildScrollView(
+                      padding: EdgeInsets.fromLTRB(16, 16, 16, 20 + bottomInset),
+                      child: child,
+                    )
+                  : child,
             ),
             if (footer != null)
               Container(

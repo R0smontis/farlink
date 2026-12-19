@@ -402,6 +402,7 @@ void WgcSessionImpl::OnFrame(
     }
 
     ID3D11Texture2D* content = frame_captured.get();
+    const bool pq = fp16_frame && display_hdr_ && observer_ && observer_->WantsHdr10();
     if (fp16_frame) {
       if (!EnsureHdrNormalizerLocked()) {
         LOG_WARN(
@@ -421,7 +422,7 @@ void WgcSessionImpl::OnFrame(
       }
       const auto plan =
           PlanSdrNormalization(true, display_hdr_, sdr_white_level_);
-      content = scrgb_normalizer_->Convert(frame_captured.get(), plan);
+      content = scrgb_normalizer_->Convert(frame_captured.get(), plan, pq);
       if (!content) {
         LOG_WARN(
             "WGC: scRGB normalization failed; falling back to 8-bit BGRA");
@@ -441,9 +442,15 @@ void WgcSessionImpl::OnFrame(
 
     auto& staging = d3d11_texture_mapped_[staging_slot_index_];
     staging_slot_index_ = (staging_slot_index_ + 1) % kStagingSlotCount;
+    const auto format = pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (staging) {
+      D3D11_TEXTURE2D_DESC previous{};
+      staging->GetDesc(&previous);
+      if (previous.Format != format) staging = nullptr;
+    }
     if (!staging) {
       HRESULT tex_hr = CreateMappedTexture(
-          content, DXGI_FORMAT_B8G8R8A8_UNORM, staging,
+          content, format, staging,
           static_cast<unsigned int>(frame_size.Width),
           static_cast<unsigned int>(frame_size.Height));
       if (FAILED(tex_hr)) {
@@ -490,7 +497,7 @@ void WgcSessionImpl::OnFrame(
                               map_result.RowPitch,
                               const_cast<const unsigned char*>(
                                   (unsigned char*)map_result.pData),
-                              cursor_captured},
+                              cursor_captured, pq, fp16_frame && display_hdr_},
             id_);
         frame_failure_reported_ = false;
       }

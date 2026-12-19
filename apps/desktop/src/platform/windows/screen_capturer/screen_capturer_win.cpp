@@ -931,6 +931,7 @@ bool ScreenCapturerWin::TryStartBackend(
     UpdateNativeCursor(candidate.get());
     std::lock_guard impl_lock(impl_mutex_);
     candidate->SetTrueColorEnabled(true_color_);
+    candidate->SetHdrEnabled(hdr_enabled_.load());
     std::lock_guard alias_lock(alias_mutex_);
     ret = session_gen == session_virtual_generation_ ? candidate->Start(show_cursor) : -1;
     if (ret == 0) {

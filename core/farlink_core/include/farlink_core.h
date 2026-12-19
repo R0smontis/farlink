@@ -213,6 +213,7 @@ typedef struct FarlinkD3D11Frame {
   void (*release)(void*);
   uint32_t width;
   uint32_t height;
+  void* hdr10_texture;  // Borrowed RGB10A2 PQ companion; never import as Flutter BGRA.
 } FarlinkD3D11Frame;
 typedef struct FarlinkWindowsVideoSink {
   // Return zero to request the packed CPU callback instead.

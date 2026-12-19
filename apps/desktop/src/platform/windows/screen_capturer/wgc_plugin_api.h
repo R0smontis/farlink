@@ -27,6 +27,9 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskDestroyWgcCapturer(
 // Optional extensions; they do not change ScreenCapturer's virtual ABI.
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcTrueColor(
     crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcHdr(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcHdrSource(crossdesk::ScreenCapturer* capturer);
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcCursorCapture(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSwitchWgcKeyed(

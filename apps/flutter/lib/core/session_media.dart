@@ -126,7 +126,7 @@ class SessionMediaState {
   String get videoFormatLabel {
     if (hdrInput && !hdrActive) return '收到 HDR，未启用 HDR 输出';
     final format = switch (chroma) {
-      '444' => '真彩 4:4:4',
+      '444' => hdrActive ? 'HDR 4:4:4' : '真彩 4:4:4',
       '420' => hdrActive ? 'HDR 4:2:0' : '常规色彩 4:2:0',
       _ => hdrActive ? 'HDR' : '未确认',
     };
@@ -192,7 +192,11 @@ String sessionMediaReason(Object? reason) => switch (reason) {
   'microphone_no_audio' => '被控端未确认收到麦克风声音，采集已停止。',
   'microphone_send_failed' => '麦克风声音发送失败，采集已停止。',
   'send_failed' => '会话未能发送媒体控制请求。',
-  'hdr_output_unavailable' => '当前渲染路径不支持 HDR 输出。',
+  'hdr_output_unavailable' => '主控显示器未启用 HDR 或渲染器不支持 HDR，已恢复 SDR。',
+  'hdr_host_unavailable' => '被控端不支持 HDR 传输，请更新 Windows 被控端。',
+  'hdr_source_unavailable' => '被控端未采集到 HDR，请检查当前屏幕及 DXGI / WGC 采集。',
+  'hdr_requires_444' => '未协商到 HEVC 4:4:4，无法启用 HDR。',
+  'hdr_stream_unavailable' => '未收到 10 位 PQ 视频，已恢复 SDR。请检查编码能力及其他观看连接。',
   'local_true_color_unavailable' => '控制端没有可用的 HEVC 4:4:4 解码和显示路径。',
   'host_true_color_unavailable' => '被控端尚未启用可用的 HEVC 4:4:4 编码。',
   'host_true_color_codec' => '被控端当前编码器不支持 HEVC 4:4:4。',

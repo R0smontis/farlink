@@ -9,6 +9,7 @@
 #include "rd_log.h"
 #include "windows_input_injector.h"
 #include "windows_input_marker.h"
+#include "../pointer_capture_evidence.h"
 #include "windows_thread_dpi.h"
 
 namespace crossdesk {
@@ -289,6 +290,14 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
              static_cast<int>(remote_action.m.flag), error);
     SetLastError(error);
     return -1;
+  }
+  if (remote_action.m.flag == MouseFlag::move && (ip.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) {
+    const auto pixel = [](float value, int origin, int extent) {
+      return origin + static_cast<int>(std::lround(std::clamp(value, 0.0f, 1.0f) * (extent - 1)));
+    };
+    RemotePointerDestinations().Sent(GetTickCount64(),
+        pixel(remote_action.m.x, display.left, display.width),
+        pixel(remote_action.m.y, display.top, display.height));
   }
   if (ip.mi.dwFlags & MOUSEEVENTF_LEFTDOWN) pressed_buttons_.fetch_or(1);
   if (ip.mi.dwFlags & MOUSEEVENTF_RIGHTDOWN) pressed_buttons_.fetch_or(2);

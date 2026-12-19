@@ -4,6 +4,7 @@
  */
 
 #include "runtime/cursor_presentation.h"
+#include "../src/platform/windows/input/pointer_capture_evidence.h"
 
 #include <iostream>
 
@@ -42,6 +43,33 @@ int main() {
     return cursor.ResolveForWindowsStream(now, HostPlatform::Windows);
   };
   bool ok = true;
+  crossdesk::PointerCaptureEvidence evidence;
+  crossdesk::PointerDestinations moves;
+  const auto hidden = [&](uint64_t ms, int x, uintptr_t window = 1, bool clip = false) {
+    return evidence.Observe(window, clip, x, 540, 960, 540, ms, moves.Latest());
+  };
+  // A player can idle at center indefinitely and stay hidden during the
+  // first few moves. No actual warp occurred.
+  ok &= !hidden(10, 960) && !hidden(5000, 960);
+  for (int i = 0; i < 6; ++i) {
+    moves.Sent(5100 + 80 * i, 1000 + i * 5, 540);
+    ok &= !hidden(5110 + 80 * i, 1000 + i * 5);
+  }
+  ok &= !hidden(5600, 960, 0, true);
+  // An immediate recenter can hide every away position between two samples.
+  ok &= !hidden(5700, 960);
+  moves.Sent(5720, 1020, 540);
+  ok &= !hidden(5730, 960) && !hidden(5740, 960);
+  moves.Sent(5750, 1050, 540);
+  ok &= hidden(5760, 960) && hidden(5770, 1020) && !hidden(5780, 960, 2);
+  ok &= hidden(5790, 1020, 2, true) && !hidden(5800, 960, 0);
+  // A raw-input game can let the system pointer move without ever warping.
+  for (int i = 0; i <= 10; ++i) {
+    moves.Sent(6000 + i * 100, 1320 + i, 540);
+    const bool locked = hidden(6010 + i * 100, 1320 + i);
+    if (i == 10) ok &= locked;
+  }
+  if (!ok) std::cerr << "hidden cursor evidence confused player idle and game input\n";
   ok &= Expect(resolve(0), Shape::default_cursor, "Startup must have a locator");
   cursor.Observe(Sample(Mode::separate, Shape::text), 100);
   ok &= Expect(resolve(100), Shape::text, "Fresh separate frames use the current shape");

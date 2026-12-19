@@ -116,9 +116,14 @@ void GuiRuntime::BeginSessionVirtualRelease(SessionVirtualLease& lease) {
 bool GuiRuntime::SetSessionVirtualKeepOnDisconnect(const std::string& remote_id,
                                                    bool keep) {
 #if defined(__APPLE__) || defined(_WIN32)
-  if (remote_id.empty()) return false;
-  std::lock_guard lock(session_virtual_keep_mutex_);
-  session_virtual_keep_intent_[remote_id] = keep;
+  const auto identity = VerifiedController(remote_id);
+  if (keep && (!identity || identity->public_key.empty())) return false;
+  std::lock_guard lock(display_resolution_commands_mutex_);
+  const auto current = initial_display_resolutions_.find(remote_id);
+  if (current == initial_display_resolutions_.end() || !current->second.state.connected)
+    return false;
+  session_virtual_keep_intent_[current->second.generation] =
+      keep ? identity->public_key : std::string{};
   return true;
 #else
   (void)remote_id;
@@ -153,20 +158,11 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   const auto same_owner = [](const auto& a, const auto& b) {
     return a.remote_id == b.remote_id && a.generation == b.generation;
   };
-  const auto take_keep_intent = [this](const std::string& remote_id) {
-    std::lock_guard lock(session_virtual_keep_mutex_);
-    auto it = session_virtual_keep_intent_.find(remote_id);
-    if (it == session_virtual_keep_intent_.end()) return false;
-    const bool keep = it->second;
-    session_virtual_keep_intent_.erase(it);
-    return keep;
-  };
-  const auto peek_keep_intent = [this](const std::string& remote_id) -> std::optional<bool> {
-    std::lock_guard lock(session_virtual_keep_mutex_);
-    auto it = session_virtual_keep_intent_.find(remote_id);
-    if (it == session_virtual_keep_intent_.end()) return std::nullopt;
-    return it->second;
-  };
+  decltype(session_virtual_keep_intent_) keep_intents;
+  {
+    std::lock_guard lock(display_resolution_commands_mutex_);
+    keep_intents.swap(session_virtual_keep_intent_);
+  }
   // Privacy covers own the desktop exclusively; Super Screen (slots 0..1) can
   // coexist with additional extended session virtual displays (slots 2..5).
   const auto blocked = [&] {
@@ -177,9 +173,8 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   for (auto& lease : session_virtual_leases_) {
     if (lease.releasing) continue;
     if (!lease.detached) {
-      if (const auto intent = peek_keep_intent(lease.owner.remote_id)) {
-        lease.keep_on_disconnect = *intent;
-      }
+      const auto intent = keep_intents.find(lease.owner.generation);
+      if (intent != keep_intents.end()) lease.retain_for_key = intent->second;
     }
     const bool active_owner = !lease.detached && SessionVirtualControllerActive(lease.owner);
     if (retire) {
@@ -187,14 +182,48 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
       lease.pending.reset();
       BeginSessionVirtualRelease(lease);
     } else if (!lease.detached && !active_owner) {
-      const bool keep = lease.keep_on_disconnect || take_keep_intent(lease.owner.remote_id);
-      if (keep && !lease.key.empty()) {
+      if (!lease.retain_for_key.empty() && !lease.key.empty()) {
         lease.detached = true;
         lease.pending.reset();
       } else {
         if (lease.pending) SendSessionVirtualResult(*lease.pending, false);
         lease.pending.reset();
         BeginSessionVirtualRelease(lease);
+      }
+    }
+  }
+  // A LAN route gets a fresh transient ID on every join. Rebind only to the
+  // same signed device on an admitted interactive connection, never a probe.
+  if (!shutdown && std::any_of(session_virtual_leases_.begin(), session_virtual_leases_.end(),
+                               [](const auto& l) { return l.detached && !l.releasing; })) {
+    for (const auto& id : ConnectedControllers()) {
+      const auto subscription = preview_subscriptions_.Get(id);
+      if (!subscription || subscription->fps != 60) continue;
+      {
+        std::shared_lock lock(connection_status_mutex_);
+        if (incoming_sessions_.WatchOnly(id)) continue;
+      }
+      PendingSessionVirtualDisplay current{};
+      {
+        std::lock_guard lock(display_resolution_commands_mutex_);
+        const auto it = initial_display_resolutions_.find(id);
+        if (it == initial_display_resolutions_.end() || !it->second.state.connected) continue;
+        current = {id, it->second.source, it->second.generation, {0, true, true, {}}};
+      }
+      const auto verified = VerifiedController(id);
+      if (!verified || !SessionVirtualControllerActive(current)) continue;
+      for (auto& lease : session_virtual_leases_) {
+        if (!lease.detached || lease.releasing || lease.retain_for_key != verified->public_key)
+          continue;
+        RemoteAction resumed{};
+        resumed.type = ControlType::session_virtual_display_status;
+        resumed.virtual_display = {0, true, true, lease.key};
+        const auto message = resumed.to_json();
+        if (SendControllerData(id, message.data(), message.size(), control_data_label_.c_str()) != 0)
+          continue;
+        lease.owner = current;
+        lease.detached = false;
+        lease.retain_for_key.clear();
       }
     }
   }
@@ -221,7 +250,7 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
           const auto now = Clock::now();
           session_virtual_leases_.push_back(SessionVirtualLease{
               id, request, {}, std::move(request),
-              now + kSessionVirtualCreateTimeout, now, false, false, false});
+              now + kSessionVirtualCreateTimeout, now, false, {}, false});
           last_session_virtual_release_.reset();
           continue;
         }
@@ -232,12 +261,12 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
                                return !l.key.empty() &&
                                       l.key == request.command.display_key &&
                                       !l.pending &&
-                                      (l.detached || same_owner(l.owner, request));
+                                      !l.detached && same_owner(l.owner, request);
                              });
       if (it != session_virtual_leases_.end()) {
         it->owner = request;
         it->detached = false;
-        it->keep_on_disconnect = false;
+        it->retain_for_key.clear();
         it->pending = std::move(request);
         if (!it->releasing) BeginSessionVirtualRelease(*it);
         else it->deadline = Clock::now() + kSessionVirtualReleaseTimeout;

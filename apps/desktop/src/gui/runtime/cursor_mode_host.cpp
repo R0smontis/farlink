@@ -46,20 +46,12 @@ bool CursorModeHost::HasController(const std::string& remote_id) const {
   return requests_.find(remote_id) != requests_.end();
 }
 
-bool CursorModeHost::HasSmartRequest() const {
-  std::lock_guard lock(mutex_);
-  return std::any_of(requests_.begin(), requests_.end(), [](const auto& entry) {
-    return entry.second == CursorMode::smart;
-  });
-}
-
 void CursorModeHost::Clear() {
   std::lock_guard lock(mutex_);
   requests_.clear();
   acknowledged_.clear();
   web_capture_forced_ = false;
   unnegotiated_controllers_present_ = false;
-  smart_fullscreen_ = false;
   capture_embedded_ = false;
 }
 
@@ -83,29 +75,11 @@ bool CursorModeHost::unnegotiated_controllers_present() const {
   return unnegotiated_controllers_present_;
 }
 
-void CursorModeHost::SetSmartFullscreen(bool fullscreen) {
-  std::lock_guard lock(mutex_);
-  smart_fullscreen_ = fullscreen;
-}
-
-bool CursorModeHost::smart_fullscreen() const {
-  std::lock_guard lock(mutex_);
-  return smart_fullscreen_;
-}
-
-CursorMode CursorModeHost::Resolve(CursorMode mode) const {
-  std::lock_guard lock(mutex_);
-  if (mode != CursorMode::smart) return mode;
-  return smart_fullscreen_ ? CursorMode::host : CursorMode::controller;
-}
-
 bool CursorModeHost::AnyControllerWantsEmbeddedLocked() const {
-  return std::any_of(requests_.begin(), requests_.end(), [this](const auto& entry) {
-    const CursorMode resolved =
-        entry.second == CursorMode::smart
-            ? (smart_fullscreen_ ? CursorMode::host : CursorMode::controller)
-            : entry.second;
-    return resolved == CursorMode::host;
+  // Fullscreen is not evidence that the pointer is in the captured pixels.
+  // Smart mode follows frame metadata; only an explicit host request burns it in.
+  return std::any_of(requests_.begin(), requests_.end(), [](const auto& entry) {
+    return entry.second == CursorMode::host;
   });
 }
 

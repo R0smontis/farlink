@@ -19,11 +19,6 @@ namespace crossdesk {
 // the host side of cursor-mode negotiation (Windows and macOS today).
 bool HostCursorModeCaptureSupported();
 
-// Truthful, bounded probe of the host's frontmost application. True only when
-// a normal application window covers an entire active display. Callers
-// throttle this; it is never a per-frame query.
-bool HostForegroundAppIsFullscreen();
-
 // Resolves the cursor policy of one shared capture for every connected
 // controller. The capture is a single pipeline, so the effective policy is
 // the union of all requests: if any controller (or a web viewer that requires
@@ -57,7 +52,6 @@ class CursorModeHost {
   bool SetControllerRequest(const std::string& remote_id, CursorMode mode);
   void RemoveController(const std::string& remote_id);
   bool HasController(const std::string& remote_id) const;
-  bool HasSmartRequest() const;
   void Clear();
 
   // Web viewers cannot negotiate: their video must carry the cursor. This is
@@ -72,12 +66,6 @@ class CursorModeHost {
   void SetUnnegotiatedControllersPresent(bool present);
   bool unnegotiated_controllers_present() const;
 
-  // Frontmost full-screen signal used only to resolve smart mode. Ordinary
-  // desktop applications stay in controller (locally drawn) mode.
-  void SetSmartFullscreen(bool fullscreen);
-  bool smart_fullscreen() const;
-
-  CursorMode Resolve(CursorMode mode) const;
   // Requested policy for the shared capture pipeline. The tick feeds this to
   // the backend; acknowledgements never report it directly.
   bool DesiredEmbedded() const;
@@ -106,7 +94,6 @@ class CursorModeHost {
   std::map<std::string, State> acknowledged_;
   bool web_capture_forced_ = false;
   bool unnegotiated_controllers_present_ = false;
-  bool smart_fullscreen_ = false;
   bool capture_embedded_ = false;
 };
 

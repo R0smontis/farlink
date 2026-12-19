@@ -16,6 +16,7 @@ import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
 import '../dialogs/device_preferences_dialog.dart';
+import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
 import '../dialogs/quick_launch_picker_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
@@ -151,6 +152,18 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   Future<void> _connectTool(DeviceEntry device, SessionToolIntent tool) async {
     final state = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
+    if (tool == SessionToolIntent.files && ctrl.supportsAndroidFiles) {
+      final session = ctrl.sessionForDevice(device);
+      if (session != null && (session.watchOnly || session.viewOnlyLocked)) {
+        ctrl.emitToast('仅观看连接不能传输文件', isError: true);
+        return;
+      }
+      final credentials = await _toolCredentials(device);
+      if (credentials == null || !mounted) return;
+      await showAndroidFileTransfer(context, ctrl, device: device,
+          password: credentials.password, remember: credentials.remember);
+      return;
+    }
     if (state.mobileViewer) {
       ctrl.emitToast('此工具仅支持桌面端', isError: true);
       return;
@@ -212,6 +225,18 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         _isTrustedDevice(appState.snapshot, device) ||
         device.hasSavedPassword) {
       return (password: '', remember: device.hasSavedPassword);
+    }
+    if (appState.mobileViewer) {
+      final result = await _pushMobilePasswordPage(
+        targetLabel: device.displayName.isEmpty ? device.id : device.displayName,
+        initialViewOnly: false,
+      );
+      if (result == null || !mounted) return null;
+      if (result.viewOnly) {
+        ctrl.emitToast('此操作需要控制权限', isError: true);
+        return null;
+      }
+      return (password: result.password, remember: result.remember);
     }
     final res = await showShadDialog<
       ({String password, bool remember, bool viewOnly})

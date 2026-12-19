@@ -370,6 +370,24 @@ void TestTrueColorTexture() {
   Check(std::string_view(report.chroma) == "444" && report.decoded_bits == 10 &&
         std::string_view(report.texture) == "bgra8" && !report.hdr_input,
         "report decoder precision separately from the SDR output texture");
+  test.bridge.SetHdrOutputEnabled(true);
+  minirtc::I444FramePool capture;
+  std::vector<uint32_t> pq(64 * 64, 769u | (512u << 10) | (512u << 20));
+  const auto* source = capture.UnpackPq(reinterpret_cast<const uint8_t*>(pq.data()), 64 * 4, 64, 64);
+  delivered = false;
+  test.callback = [&](void*, const char*, int32_t, int32_t, const uint8_t*, size_t, void* image, uint64_t) {
+    auto buffer = static_cast<CVPixelBufferRef>(image);
+    Check(buffer && crossdesk::MacPixelBufferHdr(buffer) &&
+          CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+          "PQ frame lost its transfer function or chroma");
+    CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    const auto code = *static_cast<uint16_t*>(CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    Check(code == (769 << 6), "10-bit code shifted or clipped before EDR presentation");
+    delivered = true;
+  };
+  Check(source && test.bridge.SubmitNativeFrame("apple", *source, {}) == SubmitResult::submitted &&
+        delivered && test.bridge.MediaOutput().hdr_input, "deliver genuine PQ video");
 }
 #endif
 

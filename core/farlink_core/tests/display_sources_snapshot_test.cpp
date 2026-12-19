@@ -118,6 +118,18 @@ void CheckModesAndOwnership() {
   state.virtual_request = Request{5, false, now + 11s, "owned"};
   state.CompleteVirtual(5, false, true, "owned", now + 12s);
   Check(state.virtual_key.empty(), "verified release did not remove ownership");
+  DisplayResolutionState reconnected;
+  reconnected.virtual_request = Request{6, true, now, {}};
+  reconnected.CompleteVirtual(0, true, true, "kept", now + 1ms);
+  reconnected.CompleteVirtual(0, true, true, "kept", now + 2ms);
+  Check(reconnected.virtual_keys == std::vector<std::string>{"kept"} &&
+        reconnected.virtual_request && reconnected.virtual_request->id == 6,
+        "restored ownership duplicated a key or completed an unrelated request");
+  reconnected.CompleteVirtual(6, true, true, "new", now + 3ms);
+  reconnected.virtual_request = Request{7, false, now, "kept"};
+  reconnected.CompleteVirtual(7, false, true, "kept", now + 4ms);
+  Check(reconnected.virtual_keys == std::vector<std::string>{"new"},
+        "releasing a retained monitor removed a different lease");
 }
 
 void CheckSnapshot() {

@@ -232,14 +232,19 @@ struct DisplayResolutionState {
   void CompleteVirtual(uint32_t id, bool create, bool accepted, const std::string& key,
                        Clock::time_point now) {
     ExpireVirtual(now);
-    if (!virtual_request || virtual_request->id != id || virtual_request->create != create ||
-        (!create && key != virtual_request->key)) return;
-    virtual_request.reset();
     const bool confirmed = accepted && (!create || !key.empty());
-    virtual_error = confirmed ? "" : "virtual_rejected";
+    if (id == 0) {
+      if (!create || !confirmed) return;
+    } else {
+      if (!virtual_request || virtual_request->id != id || virtual_request->create != create ||
+          (!create && key != virtual_request->key)) return;
+      virtual_request.reset();
+      virtual_error = confirmed ? "" : "virtual_rejected";
+    }
     if (confirmed) {
       if (create) {
         if (std::find(virtual_keys.begin(), virtual_keys.end(), key) == virtual_keys.end()) {
+          if (virtual_keys.size() >= 4) return;
           virtual_keys.push_back(key);
         }
         virtual_key = key;

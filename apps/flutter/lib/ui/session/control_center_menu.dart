@@ -1040,7 +1040,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               '智能鼠标',
               watch ? null : () => ctrl.setCursorMode(0),
               checked: session.cursorMode == 0,
-              subtitle: '自适应软件使用场景，特定游戏下可关闭此功能。',
+              subtitle: '优先在主控端绘制，画面已包含鼠标时不重复显示。',
             ),
             row(
               '使用被控端鼠标',
@@ -1359,17 +1359,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               media.hasControls
                   ? () => ctrl.setSessionHdr(session, !media.hdrRequested)
                   : null,
-              checked: media.hdrRequested,
-              inlineTag: media.hdrActive
-                  ? '10-bit'
-                  : media.hdrRequested
-                  ? '已请求'
-                  : null,
+              checked: media.hdrActive,
+              inlineTag: media.hdrActive ? '10-bit' : media.hdrRequested ? '确认中' : null,
               subtitle: media.hdrActive
-                  ? '已启用 10-bit HDR 输出'
+                  ? '已启用 HDR 输出 · BT.2020 / PQ'
                   : media.hdrRequested
-                  ? '已向被控端请求 HDR，开启被控系统 HDR 后生效'
-                  : '启用高动态范围（10-bit）画面采集与输出',
+                  ? (media.hdrInput ? '已收到 HDR，正在确认本机输出' : '等待被控端返回 10 位 PQ 视频')
+                  : media.hdrUnavailable != null
+                  ? sessionMediaReason(media.hdrUnavailable)
+                  : '启用 HDR 采集与输出。切换到 HEVC 4:4:4 时会重新连接。',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
           ],
