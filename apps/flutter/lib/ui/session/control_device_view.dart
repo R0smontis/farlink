@@ -4,6 +4,7 @@ import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1365,6 +1366,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     coreLoaded: value.snapshot.coreLoaded,
                   ),
                   hdrBinding: s.media.hdrRequested ? s.media.binding : null,
+                  mobileHdr: value.mobileViewer && s.media.hdrRequested,
                   hdrInput: s.media.hdrInput,
                   hdrUnavailable: s.media.hdrUnavailable,
                   microphoneBinding: s.media.binding,
@@ -1561,6 +1563,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
               child: _VideoViewport(
                 textureId: state.activeTextureId,
+                mobileHdr: session.mobileHdr,
                 status: session.status,
                 connectionPhase: session.connectionPhase,
                 connectionDetail: session.connectionDetail,
@@ -2134,9 +2137,35 @@ class _HdrViewportState extends State<_HdrViewport> {
   }
 }
 
+class _AndroidHdrSurface extends StatelessWidget {
+  const _AndroidHdrSurface(this.textureId);
+  final int textureId;
+
+  @override
+  Widget build(BuildContext context) => PlatformViewLink(
+    key: ValueKey(textureId),
+    viewType: 'cn.farlink.app/hdr',
+    surfaceFactory: (_, controller) => AndroidViewSurface(
+      controller: controller as AndroidViewController,
+      hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      gestureRecognizers: const {},
+    ),
+    onCreatePlatformView: (params) => PlatformViewsService.initExpensiveAndroidView(
+      id: params.id,
+      viewType: params.viewType,
+      layoutDirection: TextDirection.ltr,
+      creationParamsCodec: const StandardMessageCodec(),
+      creationParams: textureId,
+    )
+      ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+      ..create(),
+  );
+}
+
 class _VideoViewport extends StatelessWidget {
   const _VideoViewport({
     required this.textureId,
+    required this.mobileHdr,
     required this.status,
     this.connectionPhase = '',
     this.connectionDetail = '',
@@ -2180,6 +2209,7 @@ class _VideoViewport extends StatelessWidget {
   });
 
   final int? textureId;
+  final bool mobileHdr;
   final String status;
   final String connectionPhase;
   final String connectionDetail;
@@ -2324,6 +2354,7 @@ class _VideoViewport extends StatelessWidget {
             child: _MobileZoomPointerViewport(
               key: ValueKey(pointerEpoch),
               textureId: textureId!,
+              hdr: mobileHdr,
               viewportSize: constraints.biggest,
               fittedSize: fitted,
               insets: insets,
@@ -2345,10 +2376,10 @@ class _VideoViewport extends StatelessWidget {
                 ? Stack(
                     fit: StackFit.expand,
                     children: [
-                      Texture(
-                        textureId: textureId!,
-                        filterQuality: FilterQuality.medium,
-                      ),
+                      if (mobileHdr)
+                        _AndroidHdrSurface(textureId!)
+                      else
+                        Texture(textureId: textureId!, filterQuality: FilterQuality.medium),
                       ViewAnnotationSurface(
                         model: annotations,
                         enabled: annotating,
@@ -2442,6 +2473,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
   const _MobileZoomPointerViewport({
     super.key,
     required this.textureId,
+    required this.hdr,
     required this.viewportSize,
     required this.fittedSize,
     required this.insets,
@@ -2456,6 +2488,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
   });
 
   final int textureId;
+  final bool hdr;
   final Size viewportSize;
   final Size fittedSize;
   final EdgeInsets insets;
@@ -3085,10 +3118,10 @@ class _MobileZoomPointerViewportState
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Texture(
-                      textureId: widget.textureId,
-                      filterQuality: FilterQuality.medium,
-                    ),
+                    if (widget.hdr)
+                      _AndroidHdrSurface(widget.textureId)
+                    else
+                      Texture(textureId: widget.textureId, filterQuality: FilterQuality.medium),
                     if (widget.showVirtualCursor)
                       Positioned(
                         left:

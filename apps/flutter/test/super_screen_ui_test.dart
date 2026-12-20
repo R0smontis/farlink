@@ -1,6 +1,7 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/session_displays.dart';
+import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
 import 'package:farlink_app/ui/session/mobile_control_overlay.dart';
@@ -24,6 +25,12 @@ class _SuperScreenTestController extends FarlinkController {
   }
 
   final List<_SuperScreenCall> superScreenCalls = <_SuperScreenCall>[];
+
+  @override
+  void setSessionHdr(RemoteSessionState expected, bool enabled) {
+    final updated = expected.copyWith(media: expected.media.copyWith(hdrRequested: enabled));
+    state = state.copyWith(sessionOverrides: {expected.remoteId: updated});
+  }
 
   @override
   void setSuperScreen({
@@ -141,6 +148,7 @@ void main() {
 
     const session = RemoteSessionState(
       remoteId: 'win-2',
+      media: SessionMediaState(hdrUnavailable: ''),
       displayName: 'WinHost',
       status: 'connected',
       platform: 'windows',
@@ -163,7 +171,6 @@ void main() {
         snapshot: CoreSnapshot(
           coreLoaded: true,
           local: LocalDeviceState(platform: 'android'),
-          sessions: [session],
         ),
         activeSessionId: 'win-2',
         sessionOverrides: {'win-2': session},
@@ -199,8 +206,18 @@ void main() {
     await tester.tap(find.text('显示与画质'));
     await tester.pumpAndSettle();
 
+    final hdr = find.byKey(const ValueKey('mobile-hdr'));
+    await tester.ensureVisible(hdr);
+    await tester.tap(hdr);
+    await tester.pumpAndSettle();
+    expect(find.text('等待 10 位 PQ 画面…'), findsOneWidget);
+    expect(find.text('HDR10 · HEVC 4:2:0'), findsNothing);
+    await tester.tap(hdr);
+    await tester.pumpAndSettle();
+    expect(find.text('HEVC Main10 · 4:2:0'), findsOneWidget);
     final toggle = find.textContaining('关闭超级屏');
     expect(toggle, findsOneWidget);
+    await tester.ensureVisible(toggle);
     await tester.tap(toggle);
     await tester.pump();
 

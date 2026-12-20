@@ -336,6 +336,22 @@ int main() {
                  "Legacy VideoSettings without adaptive_resolution must deserialize as unset");
   }
 
+  {
+    auto sub = SubscriptionJson(120);
+    sub["version"] = 2;
+    sub["width"] = 0;
+    sub["height"] = 0;
+    sub["hdr_main10"] = true;
+    ok &= Expect(!crossdesk::PreviewSubscription::Parse(sub), "Main10 cannot imply HDR for an SDR request");
+    sub["hdr"] = true;
+    const auto hdr = crossdesk::PreviewSubscription::Parse(sub);
+    sub.erase("hdr_main10");
+    const auto desktop = crossdesk::PreviewSubscription::Parse(sub);
+    ok &= Expect(hdr && desktop && !hdr->SameSettings(*desktop) && hdr->ToJson().at("hdr_main10") == true,
+                 "Android Main10 and desktop RExt must be distinct subscriptions");
+    sub["hdr_main10"] = 1;
+    ok &= Expect(!crossdesk::PreviewSubscription::Parse(sub), "reject non-boolean Main10 opt-in");
+  }
   // PreviewSubscription adaptive_resolution wire round-trip.
   {
     auto sub = SubscriptionJson(60);

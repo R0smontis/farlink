@@ -377,7 +377,7 @@ void TestTrueColorTexture() {
   delivered = false;
   test.callback = [&](void*, const char*, int32_t, int32_t, const uint8_t*, size_t, void* image, uint64_t) {
     auto buffer = static_cast<CVPixelBufferRef>(image);
-    Check(buffer && crossdesk::MacPixelBufferHdr(buffer) &&
+    Check(buffer && CVPixelBufferGetIOSurface(buffer) && crossdesk::MacPixelBufferHdr(buffer) &&
           CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
           "PQ frame lost its transfer function or chroma");
     CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);

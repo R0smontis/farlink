@@ -510,7 +510,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     if (accepted && (!previous || subscription->IsNewerThan(*previous))) {
       runtime->preview_subscriptions_.Set(remote_id, *subscription);
-      if (!previous || previous->hdr != subscription->hdr || previous->fps != subscription->fps ||
+      if (!previous || previous->hdr != subscription->hdr || previous->hdr_main10 != subscription->hdr_main10 ||
+          previous->fps != subscription->fps ||
           previous->width != subscription->width || previous->height != subscription->height)
         runtime->devices_.OnCaptureSubscriptionChanged();
     }
@@ -521,6 +522,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (subscription->hdr.value_or(false)) {
       status["hdr_source"] = runtime->devices_.IsHdrOutputActive();
       status["hdr_444"] = MiniRtcIsVideo444Enabled(bound_peer, wire_id.c_str());
+      if (subscription->hdr_main10)
+        status["hdr_main10"] = accepted && MiniRtcIsHevc420Enabled(bound_peer, wire_id.c_str());
     }
 #endif
     const auto reply = status.dump();

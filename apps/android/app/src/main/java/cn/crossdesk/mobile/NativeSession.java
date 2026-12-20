@@ -43,7 +43,7 @@ final class NativeSession implements AutoCloseable {
         void connected();
         void ended(String reason);
         void data(JSONObject message);
-        void videoSize(int width, int height);
+        void videoSize(int width, int height, boolean hdr);
         default void wallpaperPreview(byte[] jpeg) { }
         void clipboard(String text);
         void statistics(RemoteNetworkStatistics.Snapshot value);
@@ -442,7 +442,8 @@ final class NativeSession implements AutoCloseable {
                 }
                 else if (type == 5) {
                     int width = event.getInt("width"), height = event.getInt("height");
-                    ui(() -> listener.videoSize(width, height));
+                    boolean hdr = event.optBoolean("hdr");
+                    ui(() -> listener.videoSize(width, height, hdr));
                 } else if (type == 7) {
                     RemoteNetworkStatistics.Report report = new RemoteNetworkStatistics.Report(event);
                     double now = RemoteNetworkStatistics.now();

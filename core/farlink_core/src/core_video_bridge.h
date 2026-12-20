@@ -500,7 +500,17 @@ class CoreVideoBridge final : public VideoRenderer {
     CVPixelBufferRef buffer = nullptr;
     const auto format = p.video_range ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
                                       : kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
-    if (CVPixelBufferCreate(nullptr, frame.width, frame.height, format, nullptr, &buffer) != kCVReturnSuccess)
+    static const auto attrs = [] {
+      const void* keys[] = {kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferIOSurfacePropertiesKey};
+      auto surface = CFDictionaryCreate(nullptr, nullptr, nullptr, 0,
+                                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      const void* values[] = {kCFBooleanTrue, surface};
+      auto options = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+      CFRelease(surface);
+      return options;
+    }();
+    if (CVPixelBufferCreate(nullptr, frame.width, frame.height, format, attrs, &buffer) != kCVReturnSuccess)
       return nullptr;
     if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
       CVPixelBufferRelease(buffer);

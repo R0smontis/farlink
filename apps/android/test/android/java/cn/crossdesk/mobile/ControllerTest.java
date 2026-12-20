@@ -20,7 +20,7 @@ public class ControllerTest {
         var delivered=new java.util.concurrent.atomic.AtomicInteger();
         NativeSession.Listener listener=new NativeSession.Listener(){
             public void status(String value){}public void connected(){}public void ended(String reason){}
-            public void data(JSONObject value){}public void videoSize(int width,int height){}public void clipboard(String value){}public void statistics(RemoteNetworkStatistics.Snapshot value){}
+            public void data(JSONObject value){}public void videoSize(int width,int height,boolean hdr){}public void clipboard(String value){}public void statistics(RemoteNetworkStatistics.Snapshot value){}
             public void presence(JSONObject value){delivered.incrementAndGet();}
         };
         NativeSession session=new NativeSession(instrumentation.getTargetContext(),"127.0.0.1",1,"","",listener);
@@ -52,7 +52,7 @@ public class ControllerTest {
         var notifications=new java.util.concurrent.atomic.AtomicInteger();
         NativeSession.Listener listener=new NativeSession.Listener(){
             public void status(String value){}public void connected(){notifications.incrementAndGet();}public void ended(String reason){}
-            public void data(JSONObject value){}public void videoSize(int width,int height){}public void clipboard(String value){}public void statistics(RemoteNetworkStatistics.Snapshot value){}
+            public void data(JSONObject value){}public void videoSize(int width,int height,boolean hdr){}public void clipboard(String value){}public void statistics(RemoteNetworkStatistics.Snapshot value){}
         };
         NativeSession session=new NativeSession(instrumentation.getTargetContext(),"127.0.0.1",1,"123456789","test",listener);
         Field workerField=NativeSession.class.getDeclaredField("RTC"),audioField=NativeSession.class.getDeclaredField("audio");workerField.setAccessible(true);audioField.setAccessible(true);
@@ -103,7 +103,7 @@ public class ControllerTest {
             public void connected() { fail("Loopback port 1 must not establish a session"); }
             public void ended(String reason) { }
             public void data(JSONObject data) { }
-            public void videoSize(int width, int height) { }
+            public void videoSize(int width, int height, boolean hdr) { }
             public void clipboard(String value) { }
             public void statistics(RemoteNetworkStatistics.Snapshot value) { }
         };

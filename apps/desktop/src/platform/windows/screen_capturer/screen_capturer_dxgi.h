@@ -84,6 +84,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int SwitchToLocked(int monitor_index);
   struct FrameCursor;
   bool EnumerateDisplays();
+  bool TopologyCurrent() const;
   bool CreateDuplicationForMonitor(int monitor_index);
   void CaptureLoop();
   bool StageTexture(ID3D11Texture2D* texture);
@@ -104,6 +105,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
  private:
   std::vector<DisplayInfo> display_info_list_;
   std::vector<Microsoft::WRL::ComPtr<IDXGIOutput>> outputs_;
+  Microsoft::WRL::ComPtr<IDXGIFactory1> topology_factory_;
   StableDisplaySlots display_slots_;
   std::atomic<bool> topology_refresh_requested_{false};
 

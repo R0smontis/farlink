@@ -223,6 +223,25 @@ int ScreenCapturerDxgi::ResetToInitialMonitor() {
   return SwitchTo(0);
 }
 
+// Stable topology needs neither a fresh adapter snapshot nor device-name
+// lookups on the capture thread. A mode change can preserve the factory.
+bool ScreenCapturerDxgi::TopologyCurrent() const {
+  if (!topology_factory_ || !topology_factory_->IsCurrent()) return false;
+  ScopedWindowsPhysicalCoordinates physical_coordinates;
+  int attached = 0;
+  for (const auto& display : display_info_list_) {
+    if (!display.handle) continue;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfo(static_cast<HMONITOR>(display.handle), &info) ||
+        display.left != info.rcMonitor.left || display.top != info.rcMonitor.top ||
+        display.right != info.rcMonitor.right || display.bottom != info.rcMonitor.bottom ||
+        display.is_primary != ((info.dwFlags & MONITORINFOF_PRIMARY) != 0)) return false;
+    ++attached;
+  }
+  return attached == GetSystemMetrics(SM_CMONITORS);
+}
+
 bool ScreenCapturerDxgi::EnumerateDisplays() {
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   // Factories cache adapter topology. Refresh the factory as well as outputs.
@@ -294,6 +313,7 @@ bool ScreenCapturerDxgi::EnumerateDisplays() {
   }
   display_info_list_ = std::move(displays);
   outputs_ = std::move(outputs);
+  topology_factory_ = std::move(factory);
   if (changed) {
     for (size_t slot = 0; slot < display_info_list_.size(); ++slot) {
       const auto& display = display_info_list_[slot];
@@ -557,7 +577,6 @@ void ScreenCapturerDxgi::RefreshDisplayColorState(int monitor_index) {
 ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
     int monitor_index, ID3D11Texture2D* source, bool request_pq, int short_edge) {
   if (!source || !d3d_device_) return nullptr;
-  RefreshDisplayColorState(monitor_index);
   if (!scrgb_normalizer_) {
     scrgb_normalizer_ = std::make_unique<ScRgbNormalizer>(d3d_device_.Get());
   }
@@ -677,9 +696,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
   // True while staging_ holds the latest desktop present, which happens after
   // a CPU conversion. A GPU-only present leaves only source_ current.
   bool staging_current = false;
-  // When DWM has already coalesced presents, overlap the oldest planar
-  // readback with acquisition of the next desktop. At most one outstanding
-  // copy survives a loop iteration. No extra frame is held on a quiet GPU.
+  // A long Map can itself cause the first coalesced present. Keep probing
+  // nonblocking for a short burst after pressure, not just that one frame.
+  // At most one outstanding copy survives a loop iteration.
+  std::chrono::steady_clock::time_point overlap_until{};
   bool pending = false;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> spare;
   D3D11_TEXTURE2D_DESC spare_desc{};
@@ -759,11 +779,12 @@ void ScreenCapturerDxgi::CaptureLoop() {
     auto capture_lock = capture_gate_.LockForCapture();
     if (paused_ || !running_) continue;
     const auto now = std::chrono::steady_clock::now();
-    const bool measuring = metrics.Tick(now);
+    metrics.Tick(now);
     if (cached_generation != duplication_generation_) {
       // A switched or lost output may never deliver another present.
       cached_generation = duplication_generation_;
       pending = false;
+      overlap_until = {};
       spare.Reset();
       request_present_at = now + kFirstPresentTimeout;
       cached_gpu.Reset();
@@ -781,7 +802,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     cursor_revision = revision;
     if (refresh || now >= next_topology_check) {
       next_topology_check = now + kTopologyCheckInterval;
-      const bool changed = EnumerateDisplays();
+      const bool changed = (refresh || !duplication_ || !TopologyCurrent()) && EnumerateDisplays();
       if (changed || refresh || !duplication_) {
         cached_frame_valid = false;
         staging_current = false;
@@ -803,6 +824,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     const int frame_monitor = monitor_index_.load();
+    // Never run display configuration queries while holding a DWM frame.
+    if (scrgb_normalizer_ && !pending) RefreshDisplayColorState(frame_monitor);
     const bool draw_cursor = show_cursor_.load(std::memory_order_relaxed);
     const auto read_cursor = [&] {
       return FrameCursor(display_info_list_[frame_monitor], draw_cursor);
@@ -824,17 +847,18 @@ void ScreenCapturerDxgi::CaptureLoop() {
       request_present_at = std::chrono::steady_clock::now();
     }
     const auto readback = [&](const FrameCursor& cursor, bool* embedded, bool* busy = nullptr) {
-      const auto start = measuring ? DxgiCaptureMetrics::Clock::now() : now;
+      const auto start = DxgiCaptureMetrics::Clock::now();
       cached_cpu = ConvertFrame(frame_monitor, cursor, embedded, cursor_compositor,
                                 true_color, cached_planar, busy);
-      if (measuring && (!busy || !*busy)) {
-        const auto us = DxgiCaptureMetrics::Micros(DxgiCaptureMetrics::Clock::now() - start);
-        ++metrics.readbacks;
-        metrics.readback_us += us;
-        metrics.max_readback_us = (std::max)(metrics.max_readback_us, us);
-        metrics.width = staging_desc_.Width;
-        metrics.height = staging_desc_.Height;
-      }
+      if (busy && *busy) return;
+      const auto finish = DxgiCaptureMetrics::Clock::now();
+      const auto us = DxgiCaptureMetrics::Micros(finish - start);
+      if (pipelined && us >= 4000) overlap_until = finish + std::chrono::milliseconds(500);
+      ++metrics.readbacks;
+      metrics.readback_us += us;
+      metrics.max_readback_us = (std::max)(metrics.max_readback_us, us);
+      metrics.width = staging_desc_.Width;
+      metrics.height = staging_desc_.Height;
     };
     if (pending) {
       bool busy = false;
@@ -955,11 +979,11 @@ void ScreenCapturerDxgi::CaptureLoop() {
     };
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     Microsoft::WRL::ComPtr<IDXGIResource> desktop_resource;
-    const auto acquire_start = measuring ? DxgiCaptureMetrics::Clock::now() : now;
+    const auto acquire_start = DxgiCaptureMetrics::Clock::now();
     HRESULT hr = duplication_->AcquireNextFrame(
         pending ? 1 : (cached_frame_valid ? timeout_ms : (std::min)(timeout_ms, 16)),
         &frame_info, desktop_resource.GetAddressOf());
-    if (measuring) {
+    {
       const auto us = DxgiCaptureMetrics::Micros(DxgiCaptureMetrics::Clock::now() - acquire_start);
       metrics.acquire_us += us;
       metrics.max_acquire_us = (std::max)(metrics.max_acquire_us, us);
@@ -1110,7 +1134,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
         }
       }
     }
-    if (measuring && cached_gpu) {
+    if (cached_gpu) {
       metrics.width = cached_gpu->Descriptor()->width;
       metrics.height = cached_gpu->Descriptor()->height;
     }
@@ -1133,13 +1157,15 @@ void ScreenCapturerDxgi::CaptureLoop() {
       next_topology_check = std::chrono::steady_clock::now();
       continue;
     }
-    if (needs_cpu_convert && pipelined && (pending || frame_info.AccumulatedFrames > 1)) {
+    if (pipelined && frame_info.AccumulatedFrames > 1)
+      overlap_until = now + std::chrono::milliseconds(500);
+    if (needs_cpu_convert && pipelined && (pending || now < overlap_until)) {
       // If a new present arrived first, its copy is already on the GPU.
       // Drain the previous one before accepting any more work. Both are
       // upright, separate-cursor frames from this duplication generation.
       if (pending) {
         swap_stages();
-        if (measuring) ++metrics.overlapped;
+        ++metrics.overlapped;
         readback({}, &cursor_embedded);
         swap_stages();
         if (cached_planar) {

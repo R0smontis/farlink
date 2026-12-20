@@ -1159,7 +1159,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       );
     }
     final hasNetworkUpdate = SessionNetworkStats.hasAnyKey(args);
+    final hdrError = args['hdrError'] as String?;
+    if (hdrError != null && hdrError.isNotEmpty) {
+      emitToast(sessionMediaReason(hdrError), isError: true);
+    }
     final hasMediaUpdate =
+        args.containsKey('hdrUnavailable') || args.containsKey('hdrRequested') ||
         args.containsKey('audio_data_encrypted') ||
         args.containsKey('video_chroma') ||
         args.containsKey('video_decoded_bits') ||
@@ -1218,6 +1223,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
                 chroma: args['video_chroma'] as String?,
                 decodedBits: (args['video_decoded_bits'] as num?)?.toInt(),
                 texture: args['video_texture'] as String?,
+                hdrRequested: args['hdrRequested'] as bool?,
+                hdrActive: args['hdrActive'] as bool?,
+                hdrInput: args['hdrInput'] as bool?,
+                hdrUnavailable: args['hdrUnavailable'] as String?,
                 audioDataEncrypted: args['audio_data_encrypted'] as bool?,
               )
             : null,
@@ -5205,6 +5214,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void setSessionHdr(RemoteSessionState expected, bool enabled) {
+    if (_mobilePlatform == 'android') {
+      if (expected.remoteId != state.activeSessionId) return;
+      unawaited(_mobileSetting(expected, 'hdr', {'enabled': enabled}, (s) => s));
+      return;
+    }
     _reconnectSessionMedia(expected, {'op': 'set_hdr', 'enabled': enabled});
   }
 

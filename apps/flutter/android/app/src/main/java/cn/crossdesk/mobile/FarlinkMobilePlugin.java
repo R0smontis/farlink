@@ -1,5 +1,7 @@
 package cn.crossdesk.mobile;
 
+import android.app.Activity;
+import android.view.Surface;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
@@ -17,6 +19,9 @@ import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
+import io.flutter.plugin.common.StandardMessageCodec;
+import io.flutter.plugin.platform.PlatformView;
+import io.flutter.plugin.platform.PlatformViewFactory;
 import io.flutter.view.TextureRegistry;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -66,14 +71,27 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     private long signalGeneration, lastAttempt;
     private boolean started, foreground = true, focused = true;
 
-    @Override public void onAttachedToActivity(ActivityPluginBinding binding) { files.attach(binding); }
-    @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) { files.attach(binding); }
-    @Override public void onDetachedFromActivityForConfigChanges() { files.attach(null); }
-    @Override public void onDetachedFromActivity() { files.attach(null); }
+    private Activity activity;
+    @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
+        activity = binding.getActivity();
+        files.attach(binding);
+    }
+    @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) { onAttachedToActivity(binding); }
+    @Override public void onDetachedFromActivityForConfigChanges() { onDetachedFromActivity(); }
+    @Override public void onDetachedFromActivity() { activity = null; files.attach(null); }
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
         textures = binding.getTextureRegistry();
+        binding.getPlatformViewRegistry().registerViewFactory("cn.farlink.app/hdr",
+                new PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+                    @Override public PlatformView create(Context context, int id, Object args) {
+                        Viewer v = viewer;
+                        boolean live = v != null && v.hdrRequested && v.producer != null &&
+                                args instanceof Number texture && texture.longValue() == v.producer.id();
+                        return new AndroidHdrView(context, activity, live ? v : null);
+                    }
+                });
         preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE);
         previewDirectory = new File(context.getNoBackupFilesDir(), "RecentConnectionThumbnails");
         loadPreviews();
@@ -902,7 +920,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
     }
 
-    private final class Viewer extends Listener implements TextureRegistry.SurfaceProducer.Callback {
+    private final class Viewer extends Listener implements TextureRegistry.SurfaceProducer.Callback, AndroidHdrView.Sink {
         final long attempt;
         final boolean direct, viewOnlyLocked, remember;
         final String remote, credentialScope;
@@ -978,6 +996,68 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
         boolean current() { return viewer == this; }
 
+        private AndroidHdrView hdrView;
+        private Surface hdrSurface;
+        private boolean hdrRequested, hdrAccepted, hdrFrame;
+        private String hdrUnavailable = "hdr_host_unavailable";
+        private String hdrTimeoutReason = "hdr_stream_unavailable";
+        private final Runnable hdrTimeout = () -> {
+            if (current() && hdrRequested && !hdrActive()) changeHdr(false, hdrTimeoutReason);
+        };
+
+        boolean hdrActive() {
+            return hdrRequested && hdrAccepted && hdrFrame && hdrSurface != null;
+        }
+
+        void publishHdr(String error) {
+            if (hdrActive()) main.removeCallbacks(hdrTimeout);
+            event(mapOf("hdrRequested", hdrRequested, "hdrActive", hdrActive(),
+                    "hdrInput", hdrFrame, "hdrUnavailable", hdrUnavailable, "hdrError", error,
+                    "video_chroma", "420", "video_decoded_bits", hdrFrame ? 10 : 8,
+                    "video_texture", hdrActive() ? "hdr10" : "nv12"));
+        }
+
+        void changeHdr(boolean enabled, String error) {
+            main.removeCallbacks(hdrTimeout);
+            hdrRequested = enabled;
+            hdrFrame = hdrAccepted = false;
+            session.detachSurfaceSync();
+            if (hdrView != null) hdrView.setHdr(false);
+            hdrView = null;
+            hdrSurface = null;
+            if (enabled) {
+                hdrTimeoutReason = "hdr_stream_unavailable";
+                main.postDelayed(hdrTimeout, 8000);
+            } else {
+                attachSurface();
+            }
+            publishHdr(error);
+            if (qualityResult != null) completeQuality(false);
+            sendInitialVideoSettings(videoSettings.requestedTarget());
+        }
+
+        @Override public void attachHdr(AndroidHdrView view, Surface surface) {
+            if (!current() || !hdrRequested || session == null) return;
+            if (hdrView != null && hdrView != view) detachHdr(hdrView);
+            hdrView = view;
+            hdrSurface = surface;
+            view.setHdr(true);
+            attachSurface();
+        }
+
+        @Override public void detachHdr(AndroidHdrView view) {
+            if (hdrView != view) return;
+            view.setHdr(false);
+            hdrView = null;
+            hdrSurface = null;
+            hdrFrame = false;
+            if (current() && session != null) {
+                session.detachSurfaceSync();
+                publishHdr("");
+            }
+        }
+
+
         Map<String, Object> videoSettingsState() {
             return mapOf("targetFps", videoSettings.requestedFps,
                     "qualityPreset", initialSettingsResolved ? videoSettings.reportedPreset() : videoSettings.requestedPreset,
@@ -1001,6 +1081,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             try {
                 JSONObject demand = RemoteVideoSettings.subscription(videoSettings.selectedPreset(),
                         target.frameRate, request, width, height, foreground && audioEnabled, watchOnly);
+                if (hdrRequested) demand.put("hdr", true).put("hdr_main10", true);
                 session.sendControlJson(demand.toString());
             } catch (org.json.JSONException e) {
                 throw new IllegalArgumentException("Invalid video subscription", e);
@@ -1236,11 +1317,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
 
         void attachSurface() {
-            if (current() && foreground && producer != null && session != null)
-                session.surface(producer.getSurface());
+            if (!current() || !foreground || producer == null || session == null) return;
+            if (!hdrRequested) session.surface(producer.getSurface());
+            else if (hdrSurface != null && hdrSurface.isValid()) session.surface(hdrSurface);
         }
-        @Override public void onSurfaceAvailable() { attachSurface(); }
+        @Override public void onSurfaceAvailable() { if (!hdrRequested) attachSurface(); }
         @Override public void onSurfaceCleanup() {
+            if (hdrRequested) return;
             releaseInput();
             if (session != null) session.detachSurfaceSync();
         }
@@ -1295,9 +1378,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             credentials.execute(() -> secrets.remove(credentialScope));
             finish("failed", "credential_rejected", true, reason);
         }
-        @Override public void videoSize(int width, int height) {
+        @Override public void videoSize(int width, int height, boolean hdr) {
             if (!current() || producer == null || width <= 0 || height <= 0) return;
-            if (producer.getWidth() != width || producer.getHeight() != height) {
+            if (hdrRequested && hdrSurface != null && hdrFrame != hdr) {
+                hdrFrame = hdr;
+                if (!hdr) main.postDelayed(hdrTimeout, 8000);
+                publishHdr("");
+            }
+            if (!hdrRequested && (producer.getWidth() != width || producer.getHeight() != height)) {
                 if (session != null) session.detachSurfaceSync();
                 producer.setSize(width, height);
                 attachSurface();
@@ -1342,8 +1430,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
             if (value.width > 0 && value.height > 0) {
                 stats.put("video_chroma", "420");
-                stats.put("video_decoded_bits", 8);
-                stats.put("video_texture", "nv12");
+                stats.put("video_decoded_bits", hdrFrame ? 10 : 8);
+                stats.put("video_texture", hdrActive() ? "hdr10" : "nv12");
             }
             if (value.report != null) {
                 stats.put("client_ip", endpointIp(value.report.localEndpoint));
@@ -1400,6 +1488,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         "remote_version", info.optString("app_version", ""),
                         "capture_method", info.optString("capture_method", ""),
                         "supports_power_actions", supportsPowerActions);
+                hdrUnavailable = supportsSubscription && videoSettings.supported &&
+                        "windows".equalsIgnoreCase(info.optString("platform"))
+                        ? AndroidHdrView.unavailable(activity) : "hdr_host_unavailable";
+                hostEvent.put("hdrUnavailable", hdrUnavailable);
                 hostEvent.putAll(videoSettingsState());
                 hostEvent.putAll(displayCapabilitiesState());
                 event(hostEvent);
@@ -1467,6 +1559,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (supportsSubscription && "deskhub_preview_status".equals(message.optString("type"))) {
                 long response = message.optLong("request_id", -1);
                 if (!videoSettings.pending || response != videoSettings.requestId) return;
+                if (hdrRequested) {
+                    if (!message.optBoolean("accepted") || !message.optBoolean("hdr_main10")) {
+                        changeHdr(false, message.has("hdr_main10") ? "hdr_requires_main10" : "hdr_host_unavailable");
+                        return;
+                    }
+                    hdrAccepted = true;
+                    hdrTimeoutReason = message.optBoolean("hdr_source") ? "hdr_stream_unavailable" : "hdr_source_unavailable";
+                    publishHdr("");
+                }
                 message = videoSettings.selection.status(response, message.optBoolean("accepted"));
                 msgType = 12;
             }
@@ -1702,6 +1803,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     JSONObject display = displays.optJSONObject(index);
                     String name = display == null ? displays.optString(index, "") : display.optString("name", "");
                     event(mapOf("displayName", name));
+                    result.success(true);
+                    return;
+                }
+                case "hdr": {
+                    boolean enabled = bool(args, "enabled");
+                    if (enabled && !hdrUnavailable.isEmpty()) { result.success(false); return; }
+                    if (enabled != hdrRequested) changeHdr(enabled, "");
                     result.success(true);
                     return;
                 }
@@ -1967,6 +2075,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             main.removeCallbacks(previewTick);
             cancelInitialSettingsTimeout();
             finishing = true;
+            main.removeCallbacks(hdrTimeout);
+            if (hdrView != null) hdrView.setHdr(false);
+            hdrView = null;
+            hdrSurface = null;
             files.close(session);
             updateClipboardMonitor();
             capturePreview();
@@ -2007,7 +2119,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         @Override public void connected() { }
         @Override public void ended(String reason) { }
         @Override public void data(JSONObject message) { }
-        @Override public void videoSize(int width, int height) { }
+        @Override public void videoSize(int width, int height, boolean hdr) { }
         @Override public void clipboard(String text) { }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) { }
     }

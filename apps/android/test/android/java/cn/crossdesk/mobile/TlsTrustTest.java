@@ -38,7 +38,7 @@ public class TlsTrustTest {
         ExecutorService serverWorker=Executors.newSingleThreadExecutor();
         NativeSession session=new NativeSession(context,"127.0.0.1",1,"unused","unused",new NativeSession.Listener(){
             public void status(String value){} public void connected(){fail("Test server never opens a desktop session");}
-            public void ended(String value){} public void data(JSONObject value){}public void videoSize(int w,int h){}
+            public void ended(String value){} public void data(JSONObject value){}public void videoSize(int w,int h,boolean hdr){}
             public void clipboard(String value){}public void statistics(RemoteNetworkStatistics.Snapshot value){}
         });
         File roots=File.createTempFile("tls-test-roots-", ".pem", context.getCacheDir());

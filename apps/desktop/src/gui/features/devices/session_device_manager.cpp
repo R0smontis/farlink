@@ -627,27 +627,31 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
   next_capture_chroma_probe_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   // Capture is shared. A paused file-only peer has no video demand; an
   // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
-  bool planar = false, hdr = true;
+  bool planar = false, hdr = true, has_viewer = false;
   int short_edge = 0;
   bool native_size = false;
   for (const auto& id : controllers) {
     if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
     const auto sub = owner_.preview_subscriptions_.Get(id);
     if (sub && sub->fps == 0) continue;
+    has_viewer = true;
     // Only explicit bounds constrain a shared capture. The largest active
     // viewer wins; an original-quality or legacy viewer needs native pixels.
     if (!sub || !sub->width || !sub->height) native_size = true;
     else short_edge = (std::max)(short_edge, (std::min)(sub->width, sub->height));
-    const bool supports444 = owner_.WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
-      return MiniRtcIsVideo444Enabled(peer, wire.c_str()) ? 1 : 0;
-    }) == 1;
-    planar |= supports444;
-    hdr &= supports444 && sub && sub->hdr.value_or(false);
+    const bool main10 = sub && sub->hdr_main10;
+    const int mode = owner_.WithController(id, [main10](MiniRtcPeerPtr* peer, const std::string& wire) {
+      if (MiniRtcIsVideo444Enabled(peer, wire.c_str())) return 444;
+      return main10 && MiniRtcIsHevc420Enabled(peer, wire.c_str()) ? 420 : 0;
+    });
+    planar |= mode == 444;
+    hdr &= sub && sub->hdr.value_or(false) && mode == (main10 ? 420 : 444);
   }
   if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
     windows->SetCaptureShortEdge(native_size ? 0 : short_edge);
-  screen_capturer_->SetTrueColorEnabled(planar);
-  screen_capturer_->SetHdrEnabled(planar && hdr);
+  hdr &= has_viewer;
+  screen_capturer_->SetTrueColorEnabled(planar || hdr);
+  screen_capturer_->SetHdrEnabled(hdr);
 }
 #endif
 

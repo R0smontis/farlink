@@ -72,6 +72,7 @@ struct Session {
   std::mutex render_mutex;
   ANativeWindow* window = nullptr;
   uint32_t width = 0, height = 0;
+  bool surface_hdr = false;
   uint64_t frame_id = 0;
   std::optional<VideoPicture> surface_picture;
   void DetachDecoderSurface() {
@@ -352,6 +353,7 @@ void RenderVideo(Session* s, VideoPicture picture) {
   std::lock_guard<std::mutex> lock(s->render_mutex);
   if (s->stopping || !s->window || picture.generation != s->video_generation) return;
   const bool size_changed = s->width != w || s->height != h;
+  const bool hdr = picture.IsSurface() && picture.media_codec.hdr10;
   if (picture.IsSurface()) {
     if (picture.RenderSurface(s->window) != 0) return;
     // Keep a consumed token to detach the codec before Surface destruction,
@@ -369,9 +371,10 @@ void RenderVideo(Session* s, VideoPicture picture) {
                        static_cast<uint8_t*>(buffer.bits), buffer.stride * 4, w, h) == 0;
     if (ANativeWindow_unlockAndPost(s->window) != 0 || !rendered) return;
   }
-  if (size_changed) {
+  if (size_changed || s->surface_hdr != hdr) {
     s->width = w; s->height = h;
-    s->Event(5, {{"width", w}, {"height", h}});
+    s->surface_hdr = hdr;
+    s->Event(5, {{"width", w}, {"height", h}, {"hdr", hdr}});
   }
   // Measure through display submission, using MiniRTC's calibrated capture clock.
   const auto now = MiniRtcGetSystemTimeMicros(s->controller);
@@ -550,7 +553,9 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   if (mode == "p2p" || mode == "direct") params.turn_mode = MiniRtcTurnDisabled;
   else if (mode == "relay") params.turn_mode = MiniRtcTurnForceUdp;
   else if (mode != "auto") return false;
-  s->controller = MiniRtcCreatePeer(&params);
+  // The default factory only considers the legacy AV1 flag. Explicitly
+  // prefer HEVC; SDP still falls back when either end lacks a decoder/encoder.
+  s->controller = MiniRtcCreatePeerWithVideoCodec(&params, nullptr, MiniRtcVideoCodec::H265);
   if (!s->controller) return false;
   MiniRtcAddAudioStream(s->controller, kAudioStream);
   MiniRtcAddDataStream(s->controller, kDataStream, false);

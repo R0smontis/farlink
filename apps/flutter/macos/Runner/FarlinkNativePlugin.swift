@@ -5,7 +5,7 @@ import Cocoa
 import CoreGraphics
 import CoreVideo
 import FlutterMacOS
-import VideoToolbox
+import Metal
 import IOKit.hid
 
 // MARK: - Zero-Copy CVPixelBuffer FlutterTexture
@@ -320,31 +320,151 @@ final class FarlinkSessionWindow: NSWindow {
   }
 }
 
+// Decode the transport's BT.2020 NCL / ST 2084 explicitly. In particular,
+// xf44 is full-range, MSB-aligned, and cannot be handed to an SDR texture.
+private final class FarlinkPQRenderer {
+  private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Vertex { float4 pos [[position]]; float2 uv; };
+    vertex Vertex fullScreen(uint id [[vertex_id]]) {
+      float2 uv = float2((id << 1) & 2, id & 2);
+      return {float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv};
+    }
+    fragment half4 decodePQ(Vertex v [[stage_in]], texture2d<float> y [[texture(0)]],
+                            texture2d<float> uv [[texture(1)]], constant float2 &params [[buffer(0)]]) {
+      constexpr sampler filter(coord::normalized, address::clamp_to_edge, filter::linear);
+      float3 code = float3(y.sample(filter, v.uv).r, uv.sample(filter, v.uv).rg) * (65535.0 / 64.0);
+      float luma = params.x > 0 ? code.x / 1023.0 : (code.x - 64.0) / 876.0;
+      float2 c = (code.yz - 512.0) / (params.x > 0 ? 1023.0 : 896.0);
+      float3 pq = luma + float3(1.4746*c.y, -0.164553*c.x - 0.571353*c.y, 1.8814*c.x);
+      float3 p = pow(saturate(pq), float3(1.0 / 78.84375));
+      float3 wide = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875*p),
+                        float3(1.0 / 0.1593017578125)) * (10000.0 / 203.0);
+      float3 rgb = float3(dot(wide, float3(1.660491,-0.587641,-0.072850)),
+                          dot(wide, float3(-0.124550,1.132899,-0.008349)),
+                          dot(wide, float3(-0.018151,-0.100579,1.118730)));
+      // Stay linear through diffuse tones. Compress only highlights, with
+      // one multiplier per pixel to preserve hue as EDR headroom changes.
+      float peak = max(max(rgb.r, rgb.g), rgb.b);
+      float knee = 0.75 * params.y;
+      if (peak > knee) {
+        float over = peak - knee;
+        rgb *= (knee + over / (1.0 + over / (params.y - knee))) / peak;
+      }
+      return half4(half3(rgb), 1);
+    }
+    """
+  private let queue: MTLCommandQueue
+  private let hdr, preview: MTLRenderPipelineState
+  private let cache: CVMetalTextureCache
+  private var pool: CVPixelBufferPool?
+  private var poolSize = CGSize.zero
+
+  init?() {
+    guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue(),
+          let library = try? gpu.makeLibrary(source: Self.shader, options: nil) else { return nil }
+    var textures: CVMetalTextureCache?
+    guard CVMetalTextureCacheCreate(nil, nil, gpu, nil, &textures) == kCVReturnSuccess, let textures else { return nil }
+    let desc = MTLRenderPipelineDescriptor()
+    desc.vertexFunction = library.makeFunction(name: "fullScreen")
+    desc.fragmentFunction = library.makeFunction(name: "decodePQ")
+    desc.colorAttachments[0].pixelFormat = .rgba16Float
+    guard let linear = try? gpu.makeRenderPipelineState(descriptor: desc) else { return nil }
+    desc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+    guard let sdr = try? gpu.makeRenderPipelineState(descriptor: desc) else { return nil }
+    self.queue = queue
+    cache = textures
+    hdr = linear
+    preview = sdr
+  }
+
+  private func plane(_ image: CVPixelBuffer, _ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
+    var ref: CVMetalTexture?
+    let planar = CVPixelBufferIsPlanar(image)
+    let width = planar ? CVPixelBufferGetWidthOfPlane(image, index) : CVPixelBufferGetWidth(image)
+    let height = planar ? CVPixelBufferGetHeightOfPlane(image, index) : CVPixelBufferGetHeight(image)
+    CVMetalTextureCacheCreateTextureFromImage(nil, cache, image, nil, format, width, height, index, &ref)
+    return ref
+  }
+
+  private func previewBuffer(_ width: Int, _ height: Int) -> CVPixelBuffer? {
+    let size = CGSize(width: width, height: height)
+    if pool == nil || poolSize != size {
+      let attributes: [CFString: Any] = [kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferIOSurfacePropertiesKey: [:],
+        kCVPixelBufferMetalCompatibilityKey: true]
+      guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
+      poolSize = size
+    }
+    var output: CVPixelBuffer?
+    if let pool { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) }
+    return output
+  }
+
+  func draw(_ image: CVPixelBuffer, layer: CAMetalLayer?, headroom: Float,
+            presented: @escaping () -> Void, finished: @escaping (Bool, CVPixelBuffer?) -> Void) {
+    let output = layer == nil ? previewBuffer(CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)) : nil
+    let target = output.flatMap { plane($0, 0, .bgra8Unorm_srgb) }
+    let drawable = layer?.nextDrawable()
+    guard let texture = drawable?.texture ?? target.flatMap({ CVMetalTextureGetTexture($0) }),
+          let yRef = plane(image, 0, .r16Unorm), let uvRef = plane(image, 1, .rg16Unorm),
+          let y = CVMetalTextureGetTexture(yRef), let uv = CVMetalTextureGetTexture(uvRef),
+          let buffer = queue.makeCommandBuffer() else { finished(false, nil); return }
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = texture
+    pass.colorAttachments[0].loadAction = .dontCare
+    pass.colorAttachments[0].storeAction = .store
+    guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { finished(false, nil); return }
+    let format = CVPixelBufferGetPixelFormatType(image)
+    let full = format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+               format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+    var params = SIMD2<Float>(full ? 1 : 0, drawable == nil ? 1 : max(1, headroom))
+    encoder.setRenderPipelineState(drawable == nil ? preview : hdr)
+    encoder.setFragmentTexture(y, index: 0)
+    encoder.setFragmentTexture(uv, index: 1)
+    encoder.setFragmentBytes(&params, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    encoder.endEncoding()
+    if let drawable {
+      drawable.addPresentedHandler { d in if d.presentedTime > 0 { presented() } }
+      buffer.present(drawable)
+    }
+    buffer.addCompletedHandler { command in
+      withExtendedLifetime((image, yRef, uvRef, target)) { finished(command.status == .completed, output) }
+    }
+    buffer.commit()
+  }
+}
+
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
-  // Flutter's texture registrar cannot interpret the decoder's 10-bit
-  // bi-planar formats. AVFoundation consumes the tagged image directly.
   private let hdrLock = NSLock()
+  private let hdrQueue = DispatchQueue(label: "cn.farlink.video.pq", qos: .userInteractive)
   private var hdrPending: CVPixelBuffer?
-  private var hdrLayer: AVSampleBufferDisplayLayer?
+  private var hdrLayer: CAMetalLayer?
   private var hdrVisible = false
-  private var hdrFormat: CMVideoFormatDescription?
-  private var previewPool: CVPixelBufferPool?
-  private var previewSize = CGSize.zero
-  private var previewTransfer: VTPixelTransferSession?
+  private var hdrHeadroom: Float = 1
+  private var hdrStatus = 0
+  private lazy var renderer = FarlinkPQRenderer()
+  private let hdrSlots = DispatchSemaphore(value: 2)
 
   func layoutHdr(in view: NSView?, rect: CGRect, visible: Bool) -> Int {
     guard !rect.isEmpty, let view, let parent = view.layer, let screen = view.window?.screen,
-          screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 else {
+          screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1,
+          let gpu = MTLCreateSystemDefaultDevice() else {
       removeHdr()
       return -1
     }
-    let layer = hdrLayer ?? AVSampleBufferDisplayLayer()
-    hdrLayer = layer
+    let layer = hdrLayer ?? CAMetalLayer()
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     if layer.superlayer !== parent {
       layer.removeFromSuperlayer()
+      layer.device = gpu
+      layer.pixelFormat = .rgba16Float
+      layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+      layer.wantsExtendedDynamicRangeContent = true
       layer.zPosition = 1000
       parent.addSublayer(layer)
     }
@@ -352,74 +472,65 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     let bounds = rect.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
     layer.frame = CGRect(x: bounds.minX, y: parent.isGeometryFlipped ? bounds.minY : parent.bounds.height - bounds.maxY,
                          width: bounds.width, height: bounds.height)
+    layer.drawableSize = rect.size
     layer.isHidden = !visible
     CATransaction.commit()
     hdrLock.lock()
+    defer { hdrLock.unlock() }
+    hdrLayer = layer
     hdrVisible = visible
-    hdrLock.unlock()
-    if layer.status == .failed { return -1 }
-    return layer.status == .rendering ? 1 : 0
+    hdrHeadroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
+    return hdrStatus
   }
 
   private func removeHdr() {
     hdrLock.lock()
+    let old = hdrLayer
+    hdrLayer = nil
     hdrPending = nil
     hdrVisible = false
+    hdrStatus = 0
     hdrLock.unlock()
-    hdrLayer?.flushAndRemoveImage()
-    hdrLayer?.removeFromSuperlayer()
-    hdrLayer = nil
-    hdrFormat = nil
-  }
-
-  private func displayHdr() {
-    hdrLock.lock()
-    let image = hdrPending
-    hdrPending = nil
-    hdrLock.unlock()
-    guard let image, let layer = hdrLayer, layer.isReadyForMoreMediaData else { return }
-    if hdrFormat.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: image) }) != true {
-      guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
-              formatDescriptionOut: &hdrFormat) == noErr else { return }
-    }
-    guard let format = hdrFormat else { return }
-    var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-                                     decodeTimeStamp: .invalid)
-    var sample: CMSampleBuffer?
-    guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: image,
-            formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
-          let sample else { return }
-    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
-      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
-    }
-    layer.enqueue(sample)
+    old?.removeFromSuperlayer()
   }
 
   private func submitHdr(_ image: CVPixelBuffer) {
     hdrLock.lock()
     let schedule = hdrPending == nil
     hdrPending = image
-    let preview = !hdrVisible
     hdrLock.unlock()
-    if schedule { DispatchQueue.main.async { [weak self] in self?.displayHdr() } }
-    // A Flutter menu must stay above the video. While the native plane is
-    // hidden supply the registrar with a compatible preview, never xf44.
-    guard preview else { return }
-    let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
-    let size = CGSize(width: width, height: height)
-    if previewPool == nil || size != previewSize {
-      let attributes: [CFString: Any] = [kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
-        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferIOSurfacePropertiesKey: [:],
-        kCVPixelBufferMetalCompatibilityKey: true]
-      guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &previewPool) == kCVReturnSuccess else { return }
-      previewSize = size
+    if schedule { hdrQueue.async { [weak self] in self?.displayHdr() } }
+  }
+
+  // Keep only the latest waiting frame. No drawable waits or shader compilation
+  // on either the decode thread or the Flutter platform thread.
+  private func displayHdr() {
+    hdrSlots.wait()
+    hdrLock.lock()
+    let image = hdrPending
+    hdrPending = nil
+    let layer = hdrVisible ? hdrLayer : nil
+    let headroom = hdrHeadroom
+    hdrLock.unlock()
+    guard let image else { hdrSlots.signal(); return }
+    guard let renderer else {
+      hdrLock.lock(); hdrStatus = -1; hdrLock.unlock()
+      hdrSlots.signal()
+      return
     }
-    if previewTransfer == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &previewTransfer) }
-    var output: CVPixelBuffer?
-    guard let previewPool, let previewTransfer,
-          CVPixelBufferPoolCreatePixelBuffer(nil, previewPool, &output) == kCVReturnSuccess, let output,
-          VTPixelTransferSessionTransferImage(previewTransfer, from: image, to: output) == noErr else { return }
-    publish(output)
+    renderer.draw(image, layer: layer, headroom: headroom, presented: { [weak self, weak layer] in
+      guard let self, let layer else { return }
+      self.hdrLock.lock()
+      if self.hdrLayer === layer && self.hdrVisible { self.hdrStatus = 1 }
+      self.hdrLock.unlock()
+    }, finished: { [self] success, preview in
+      hdrSlots.signal()
+      hdrLock.lock()
+      if !success && layer != nil && hdrLayer === layer && hdrVisible { hdrStatus = -1 }
+      let publishPreview = !hdrVisible
+      hdrLock.unlock()
+      if success && publishPreview, let preview { publish(preview) }
+    })
   }
   private weak var registry: FlutterTextureRegistry?
 

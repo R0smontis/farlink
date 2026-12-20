@@ -865,6 +865,35 @@ class _MobileRemoteControlOverlayState
                   ),
                 ),
                 const SizedBox(height: 12),
+                if (ref.read(farlinkControllerProvider).snapshot.local.platform == 'android') ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('HDR 画质', style: TextStyle(fontSize: 12, color: _textPrimary)),
+                            Text(
+                              session.media.hdrActive ? 'HDR10 · HEVC 4:2:0' :
+                              session.media.hdrRequested ? '等待 10 位 PQ 画面…' :
+                              (session.media.hdrUnavailable ?? '').isNotEmpty
+                                  ? sessionMediaReason(session.media.hdrUnavailable)
+                                  : 'HEVC Main10 · 4:2:0',
+                              style: const TextStyle(fontSize: 11.5, color: _textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ShadSwitch(
+                        key: const ValueKey('mobile-hdr'),
+                        value: session.media.hdrRequested,
+                        enabled: session.media.hdrRequested || session.media.hdrUnavailable == '',
+                        onChanged: (on) => ctrl.setSessionHdr(session, on),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 const Text(
                   '超级屏与虚拟显示器',
                   style: TextStyle(fontSize: 11.5, color: _textSecondary),

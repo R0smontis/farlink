@@ -35,13 +35,10 @@ struct DxgiCaptureMetrics {
     return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
   }
 
-  bool Tick(Clock::time_point now) {
-    if (!WindowsCaptureMetricsEnabled(now)) {
-      if (start != Clock::time_point{}) *this = {};
-      return false;
-    }
+  void Tick(Clock::time_point now) {
+    const int seconds = WindowsCaptureMetricsEnabled(now) ? 2 : 10;
     if (start == Clock::time_point{}) start = now;
-    if (now - start >= std::chrono::seconds(2)) {
+    if (now - start >= std::chrono::seconds(seconds)) {
       LOG_INFO("Capture stages: width={} height={} presents={} coalesced={} timeouts={} "
                "acquire_us={} max_acquire_us={} readbacks={} readback_us={} "
                "max_readback_us={} overlapped={} window_ms={}",
@@ -50,7 +47,6 @@ struct DxgiCaptureMetrics {
       *this = {};
       start = now;
     }
-    return true;
   }
 };
 

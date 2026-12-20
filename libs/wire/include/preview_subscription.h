@@ -38,6 +38,8 @@ struct PreviewSubscription {
   std::optional<int> custom_frame_rate;
   // Optional HDR output request.
   std::optional<bool> hdr;
+  // Explicit compatibility opt-in; an ordinary 4:2:0 decoder cannot take PQ.
+  bool hdr_main10 = false;
 
   int EffectiveFrameRate() const {
     return custom_frame_rate.value_or(frame_rate);
@@ -66,7 +68,7 @@ struct PreviewSubscription {
            max_bitrate_bps == other.max_bitrate_bps &&
            adaptive_resolution == other.adaptive_resolution &&
            custom_frame_rate == other.custom_frame_rate &&
-           hdr == other.hdr;
+           hdr == other.hdr && hdr_main10 == other.hdr_main10;
   }
 
   int EncoderPreference() const {
@@ -88,6 +90,7 @@ struct PreviewSubscription {
     if (adaptive_resolution) json["adaptive_resolution"] = *adaptive_resolution;
     if (custom_frame_rate) json["custom_fps"] = *custom_frame_rate;
     if (hdr) json["hdr"] = *hdr;
+    if (hdr_main10) json["hdr_main10"] = true;
     return json;
   }
   static std::optional<PreviewSubscription> Parse(const nlohmann::json &json) {
@@ -152,6 +155,11 @@ struct PreviewSubscription {
       if (json.contains("hdr")) {
         if (!json.at("hdr").is_boolean()) return {};
         result.hdr = json.at("hdr").get<bool>();
+      }
+      if (json.contains("hdr_main10")) {
+        if (!json.at("hdr_main10").is_boolean()) return {};
+        result.hdr_main10 = json.at("hdr_main10").get<bool>();
+        if (result.hdr_main10 && (!result.hdr.value_or(false) || result.version < 2)) return {};
       }
       return result;
     } catch (...) {
