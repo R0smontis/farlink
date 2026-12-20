@@ -32,8 +32,7 @@ namespace crossdesk {
 class WindowsCursorState {
  public:
   void Sample(const CURSORINFO& info, bool embedded, CursorState* state,
-              std::string* encoded_image_b64 = nullptr,
-              bool custom_images_only = false) {
+              std::string* encoded_image_b64 = nullptr) {
     if (encoded_image_b64) encoded_image_b64->clear();
     const bool showing = (info.flags & CURSOR_SHOWING) != 0;
     // A frame can still advertise the previous cursor when a game hides it.
@@ -99,10 +98,9 @@ class WindowsCursorState {
     } else {
       evidence_ = {};
     }
-    // Keep the semantic fallback even when sending the host's system artwork.
-    // In custom-only mode, distinguish IDC_ARROW from unmapped application art.
-    if (state->visible && info.hCursor && encoded_image_b64 &&
-        (!custom_images_only || (!arrow && state->shape == RemoteCursorShape::default_cursor))) {
+    // The controller owns position, not appearance. Even stock shapes can
+    // be themed; keep the semantic shape as fallback for older viewers.
+    if (state->visible && info.hCursor && encoded_image_b64) {
       PopulateCursorBitmap(info.hCursor, state, encoded_image_b64);
     }
   }

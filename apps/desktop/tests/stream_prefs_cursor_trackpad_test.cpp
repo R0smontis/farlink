@@ -325,7 +325,7 @@ void TestWindowsCursorBitmapExtraction() {
 
     std::vector<uint8_t> rgba;
     const size_t pixels = static_cast<size_t>(state.image_width) * state.image_height;
-    assert(DecodeCursorRgbaRleBase64(b64, pixels, &rgba));
+    assert(DecodeCursorRgbaRleBase64(b64, state.image_width, state.image_height, &rgba));
     assert(rgba.size() == pixels * 4);
     bool has_visible_pixel = false;
     for (size_t i = 3; i < rgba.size(); i += 4) {
@@ -336,12 +336,17 @@ void TestWindowsCursorBitmapExtraction() {
     }
     assert(has_visible_pixel);
 
-    // Second sample must hit the 64-entry HCURSOR cache with identical hash & payload.
+    // Position is local. Moving the host pointer must not change its artwork
+    // or hotspot, and a baked-in pointer must not produce a second image.
+    ci.ptScreenPos = {913, 517};
     CursorState cached{};
     std::string cached_b64;
     sampler.Sample(ci, false, &cached, &cached_b64);
     assert(cached.image_hash == state.image_hash);
     assert(cached_b64 == b64);
+    assert(cached.hotspot_x == state.hotspot_x && cached.hotspot_y == state.hotspot_y);
+    sampler.Sample(ci, true, &cached, &cached_b64);
+    assert(!cached.visible && !cached.image_hash && cached_b64.empty());
     ++extracted;
   }
   assert(extracted == 4);
