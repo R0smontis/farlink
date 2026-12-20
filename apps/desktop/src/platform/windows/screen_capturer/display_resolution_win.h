@@ -36,9 +36,19 @@ struct WindowsResolutionApi {
   decltype(&ChangeDisplaySettingsExW) change = &ChangeDisplaySettingsExW;
 };
 
+inline int NormalizeNominalRefreshHz(int raw_hz) {
+  if (raw_hz <= 1) return 0;
+  // Windows reports 59 for 59.94Hz, 119 for 119.88Hz, 143 for 143.85Hz, 159 for 159.84Hz.
+  for (int nominal : {60, 75, 100, 120, 144, 160, 165, 180, 240, 360}) {
+    if (raw_hz == nominal - 1) return nominal;
+  }
+  return raw_hz;
+}
+
 inline std::vector<DEVMODEW>
 WindowsResolutionModes(const wchar_t *device, const DEVMODEW &current,
-                       const WindowsResolutionApi &api = {}) {
+                       const WindowsResolutionApi &api = {},
+                       std::vector<int>* rates = nullptr) {
   std::map<std::pair<int, int>, DEVMODEW> modes;
   for (DWORD index = 0; index < 16384; ++index) {
     DEVMODEW mode{};
@@ -51,6 +61,15 @@ WindowsResolutionModes(const wchar_t *device, const DEVMODEW &current,
         !ValidDisplayResolution(
             {int(mode.dmPelsWidth), int(mode.dmPelsHeight)}))
       continue;
+    // Collect rates before coalescing modes by resolution. Each call into
+    // EnumDisplaySettingsW crosses the window manager and display driver.
+    if (rates && mode.dmPelsWidth == current.dmPelsWidth &&
+        mode.dmPelsHeight == current.dmPelsHeight) {
+      const int hz = NormalizeNominalRefreshHz(static_cast<int>(mode.dmDisplayFrequency));
+      if (hz >= 24 && hz <= 1000 &&
+          std::find(rates->begin(), rates->end(), hz) == rates->end())
+        rates->push_back(hz);
+    }
     // Keep orientation, placement and scaling while choosing the nearest
     // supported refresh rate to the existing desktop mode.
     mode.dmPosition = current.dmPosition;
@@ -76,38 +95,6 @@ WindowsResolutionModes(const wchar_t *device, const DEVMODEW &current,
       break;
   }
   return result;
-}
-
-inline int NormalizeNominalRefreshHz(int raw_hz) {
-  if (raw_hz <= 1) return 0;
-  // Windows reports 59 for 59.94Hz, 119 for 119.88Hz, 143 for 143.85Hz, 159 for 159.84Hz.
-  for (int nominal : {60, 75, 100, 120, 144, 160, 165, 180, 240, 360}) {
-    if (raw_hz == nominal - 1) return nominal;
-  }
-  return raw_hz;
-}
-
-inline std::vector<int> WindowsRefreshRatesForResolution(
-    const wchar_t *device, const DEVMODEW &current,
-    const WindowsResolutionApi &api = {}) {
-  std::vector<int> rates;
-  for (DWORD index = 0; index < 16384; ++index) {
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    if (!api.enumerate(device, index, &mode)) break;
-    if (mode.dmBitsPerPel != current.dmBitsPerPel ||
-        (mode.dmDisplayFlags & DM_INTERLACED) ||
-        mode.dmPelsWidth != current.dmPelsWidth ||
-        mode.dmPelsHeight != current.dmPelsHeight)
-      continue;
-    const int hz = NormalizeNominalRefreshHz(static_cast<int>(mode.dmDisplayFrequency));
-    if (hz >= 24 && hz <= 1000 &&
-        std::find(rates.begin(), rates.end(), hz) == rates.end()) {
-      rates.push_back(hz);
-    }
-  }
-  std::sort(rates.begin(), rates.end(), std::greater<int>());
-  return rates;
 }
 
 inline bool ApplyWindowsRefreshRate(const wchar_t *device, int requested_hz,
@@ -486,13 +473,16 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
     if (!ValidDisplayResolution(info.current))
       continue;
     info.refresh_hz = NormalizeNominalRefreshHz(static_cast<int>(current.dmDisplayFrequency));
-    auto rates = WindowsRefreshRatesForResolution(device.c_str(), current);
+    std::vector<int> rates;
+    for (const auto &mode : WindowsResolutionModes(device.c_str(), current, {}, &rates))
+      info.modes.push_back({int(mode.dmPelsWidth), int(mode.dmPelsHeight)});
     if (info.refresh_hz > 0 &&
-        std::find(rates.begin(), rates.end(), info.refresh_hz) == rates.end()) {
+        std::find(rates.begin(), rates.end(), info.refresh_hz) == rates.end())
       rates.push_back(info.refresh_hz);
+    if (rates.size() > 1) {
       std::sort(rates.begin(), rates.end(), std::greater<int>());
+      info.refresh_rates = std::move(rates);
     }
-    if (rates.size() > 1) info.refresh_rates = std::move(rates);
     MONITORINFOEXW monitor{};
     monitor.cbSize = sizeof(monitor);
     if (displays[index].handle &&
@@ -514,8 +504,6 @@ QueryWindowsDisplayResolutions(const std::vector<DisplayInfo> &displays) {
         }
       }
     }
-    for (const auto &mode : WindowsResolutionModes(device.c_str(), current))
-      info.modes.push_back({int(mode.dmPelsWidth), int(mode.dmPelsHeight)});
     result.push_back(std::move(info));
   }
   return result;

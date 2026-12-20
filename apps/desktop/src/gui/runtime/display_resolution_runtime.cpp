@@ -20,8 +20,8 @@
 
 namespace crossdesk {
 namespace {
-// Serialize native queries on transport threads with mode changes on the
-// application thread (EnumDisplaySettings also caches its enumeration).
+// Serialize transport and background queries with native mode changes:
+// EnumDisplaySettings caches the current enumeration.
 std::mutex native_display_resolution_mutex;
 
 #ifdef _WIN32
@@ -580,30 +580,50 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   // in progress. Restore that change on this tick as well.
   RestoreHostDisplayResolutions();
   const auto now = SDL_GetTicks();
-  if (now < next_display_resolution_poll_)
+#ifdef _WIN32
+  // Flutter calls Tick on its window thread. Never run a periodic mode
+  // enumeration there, or enqueue work behind a still-running probe.
+  if (!display_poll_.valid()) {
+    if (now < next_display_resolution_poll_) return;
+    next_display_resolution_poll_ = now + 2000;
+    if (ConnectedControllers().empty()) return;
+    display_poll_epoch_ = display_resolution_epoch_.load();
+    display_poll_ = std::async(std::launch::async, [displays = devices_.display_info_list()] {
+      std::lock_guard lock(native_display_resolution_mutex);
+      return QueryWindowsDisplayResolutions(displays);
+    });
     return;
+  }
+  if (display_poll_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+  auto current = display_poll_.get();
+  // A mode command, virtual-output change or disconnect invalidates a
+  // poll even if the old and new displays occupy the same slot.
+  if (!next_display_resolution_poll_ || display_poll_epoch_ != display_resolution_epoch_.load()) {
+    next_display_resolution_poll_ = 0;
+    return;
+  }
+  const auto controllers = ConnectedControllers();
+  if (controllers.empty()) return;
+#else
+  if (now < next_display_resolution_poll_) return;
   next_display_resolution_poll_ = now + 2000;
   const auto controllers = ConnectedControllers();
-  if (controllers.empty())
-    return;
+  if (controllers.empty()) return;
   auto current = QueryHostDisplayResolutions();
+#endif
   if (current == last_display_resolutions_)
     return;
   last_display_resolutions_ = std::move(current);
   // Re-advertise after local changes/hotplug as well as remote requests. The
   // optional host-info extension is harmless to pre-feature controllers. The
   // wake station address is attached per direct LAN controller only.
-  const auto cloud_message = BuildHostInformation();
-  const auto lan_message =
-      std::any_of(controllers.begin(), controllers.end(), [](const auto& id) {
-        return id.rfind("lan/", 0) == 0;
-      })
-          ? BuildHostInformation(false, {}, true)
-          : std::string{};
+  std::string cloud_message, lan_message;
   for (const auto &id : controllers) {
     if (!IsAuthorizedController(id)) continue;
     const bool direct_controller = id.rfind("lan/", 0) == 0;
-    const auto& message = direct_controller ? lan_message : cloud_message;
+    auto& message = direct_controller ? lan_message : cloud_message;
+    if (message.empty())
+      message = BuildHostInformation(false, {}, direct_controller, &last_display_resolutions_);
     if (message.empty()) continue;
     SendControllerData(id, message.data(), message.size(),
                        control_data_label_.c_str());

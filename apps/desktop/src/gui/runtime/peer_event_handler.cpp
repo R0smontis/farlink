@@ -906,7 +906,7 @@ void PeerEventHandler::OnNetStatusReport(
 }
 std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     const std::vector<DisplayResolutionPreference>& preferences,
-    bool direct_controller) {
+    bool direct_controller, const std::vector<DisplayResolutionInfo>* resolutions) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
   std::snprintf(action.i.capture_method, sizeof(action.i.capture_method), "%s",
@@ -920,7 +920,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
       std::memcpy(action.i.mac_address, formatted.c_str(), formatted.size() + 1);
     }
   }
-  action.display_resolutions = QueryHostDisplayResolutions();
+  action.display_resolutions = resolutions ? *resolutions : QueryHostDisplayResolutions();
   const bool owns_capture = !managed_host_frontend_ || direct_controller;
   if (!owns_capture) OmitDisplaySourceCapabilities(action.display_resolutions);
   const bool interactive_desktop_ready =

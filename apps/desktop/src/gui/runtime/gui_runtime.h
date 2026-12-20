@@ -653,7 +653,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   // must not advertise capture capabilities on the service's mirrored route.
   std::string BuildHostInformation(bool advertise_trust = false,
       const std::vector<DisplayResolutionPreference>& preferences = {},
-      bool direct_controller = false);
+      bool direct_controller = false,
+      const std::vector<DisplayResolutionInfo>* resolutions = nullptr);
   void AnnounceHostCapabilities(const std::string& id);
   bool ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
                             shell_drag::Point& point);
@@ -766,6 +767,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   uint64_t next_display_resolution_startup_ = 0;
   std::vector<DisplayResolutionInfo> last_display_resolutions_;
   uint64_t next_display_resolution_poll_ = 0;
+#ifdef _WIN32
+  std::future<std::vector<DisplayResolutionInfo>> display_poll_;
+  uint64_t display_poll_epoch_ = 0;
+#endif
   // Incremented when the last incoming controller disconnects. Keep the
   // boundary even if a new connection arrives before the application tick.
   std::atomic<uint64_t> display_resolution_epoch_{0};
