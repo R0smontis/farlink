@@ -3,6 +3,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 
 #include "rd_log.h"
@@ -158,6 +159,20 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   const auto same_owner = [](const auto& a, const auto& b) {
     return a.remote_id == b.remote_id && a.generation == b.generation;
   };
+#ifdef _WIN32
+  constexpr size_t kMaxLeases = 4;
+#else
+  constexpr size_t kMaxLeases = 1;
+#endif
+  // The transport acknowledges keep before removing a generation. Check
+  // liveness first: a disconnect racing this tick either leaves the lease
+  // active for one more tick, or its intent is already visible below.
+  std::array<bool, kMaxLeases> active{};
+  for (size_t i = 0; i < session_virtual_leases_.size(); ++i) {
+    const auto& lease = session_virtual_leases_[i];
+    active[i] = !shutdown && !lease.releasing && !lease.detached &&
+                SessionVirtualControllerActive(lease.owner);
+  }
   decltype(session_virtual_keep_intent_) keep_intents;
   {
     std::lock_guard lock(display_resolution_commands_mutex_);
@@ -168,20 +183,17 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   const auto blocked = [&] {
     return privacy_.Requested() || privacy_.Engaged();
   };
-  bool retire = shutdown;
-
-  for (auto& lease : session_virtual_leases_) {
+  for (size_t i = 0; i < session_virtual_leases_.size(); ++i) {
+    auto& lease = session_virtual_leases_[i];
     if (lease.releasing) continue;
     if (!lease.detached) {
       const auto intent = keep_intents.find(lease.owner.generation);
       if (intent != keep_intents.end()) lease.retain_for_key = intent->second;
     }
-    const bool active_owner = !lease.detached && SessionVirtualControllerActive(lease.owner);
-    if (retire) {
-      if (lease.pending && !shutdown) SendSessionVirtualResult(*lease.pending, false);
+    if (shutdown) {
       lease.pending.reset();
       BeginSessionVirtualRelease(lease);
-    } else if (!lease.detached && !active_owner) {
+    } else if (!lease.detached && !active[i]) {
       if (!lease.retain_for_key.empty() && !lease.key.empty()) {
         lease.detached = true;
         lease.pending.reset();
@@ -238,12 +250,6 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
     if (!SessionVirtualControllerActive(request)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
     if (request.command.create && !blocked()) {
-#ifdef _WIN32
-      constexpr size_t kMaxLeases = 4;
-#else
-      constexpr size_t kMaxLeases = 1;
-#endif
-      // Allow creating additional virtual displays up to kMaxLeases.
       if (session_virtual_leases_.size() < kMaxLeases) {
         const auto id = devices_.CreateSessionVirtualDisplay();
         if (id) {

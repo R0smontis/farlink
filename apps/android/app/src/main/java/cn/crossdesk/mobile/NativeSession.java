@@ -87,7 +87,8 @@ final class NativeSession implements AutoCloseable {
     private Surface surface;
     private volatile AudioPlayer audio;
     private final SessionDocuments documents;
-    private boolean sendingFile;
+    private volatile long sendingFileId;
+    private long receivingFileId;
     private final Runnable fileTick=new Runnable(){public void run(){
         execute(()->{boolean sending=connected&&handle!=0&&nPumpFiles(handle);if(!closed)main.postDelayed(this,sending?10:1000);});
     }};
@@ -456,8 +457,12 @@ final class NativeSession implements AutoCloseable {
                 } else if(type==10){
                     String name=event.getString("name"),path=event.optString("path");
                     double progress=event.getDouble("progress");boolean sending=event.getBoolean("sending");
-                    ui(()->{if(sending&&(progress<0||progress>=1))sendingFile=false;
-                        listener.fileTransfer(name,progress,sending,path.isEmpty()?null:new File(path));});
+                    long id = event.getLong("file_id");
+                    ui(() -> {
+                        if (id != (sending ? sendingFileId : receivingFileId)) return;
+                        if (sending && (progress < 0 || progress >= 1)) sendingFileId = 0;
+                        listener.fileTransfer(name, progress, sending, path.isEmpty() ? null : new File(path));
+                    });
                 }
             } catch (Exception error) {
                 if (type == 3) fail(L10n.tr("设备身份保存失败，请检查安全存储"));
@@ -628,19 +633,34 @@ final class NativeSession implements AutoCloseable {
         return true;
     }
     void expectFile(long id) {
+        receivingFileId = id;
         execute(() -> { if (connected) nExpectFile(handle, id); });
     }
-    void sendFile(android.net.Uri uri, long id){
-        if(closed)return;
-        if(sendingFile){listener.controlFeedback(L10n.tr("请等待当前文件发送完成"));return;}
-        sendingFile=true;listener.fileTransfer(L10n.tr("正在读取所选文件…"),0,true,null);
-        documents.prepare(uri,new SessionDocuments.Prepared(){
-            public void ready(File file,String name){execute(()->{
-                if(!connected||watchOnly||!nSendFile(handle,file.getAbsolutePath(),name.getBytes(StandardCharsets.UTF_8),id)){
-                    file.delete();ui(()->{sendingFile=false;listener.fileTransfer(name,-1,true,null);});
-                }
-            });}
-            public void failed(){ui(()->{sendingFile=false;listener.fileTransfer(L10n.tr("所选文件（无法读取或空间不足）"),-1,true,null);});}
+    void cancelFiles() {
+        // The viewer can outlive the file page, including a slow document provider.
+        sendingFileId = receivingFileId = 0;
+        execute(() -> nCancelFiles(handle));
+    }
+    void sendFile(android.net.Uri uri, long id) {
+        sendingFileId = id;
+        listener.fileTransfer(L10n.tr("正在读取所选文件…"), 0, true, null);
+        documents.prepare(uri, new SessionDocuments.Prepared() {
+            public void ready(File file, String name) {
+                execute(() -> {
+                    if (sendingFileId == id && connected && !watchOnly &&
+                            nSendFile(handle, file.getAbsolutePath(), name.getBytes(StandardCharsets.UTF_8), id)) return;
+                    file.delete();
+                    reportFailure(name);
+                });
+            }
+            public void failed() { reportFailure(L10n.tr("所选文件（无法读取或空间不足）")); }
+            private void reportFailure(String name) {
+                ui(() -> {
+                    if (sendingFileId != id) return;
+                    sendingFileId = 0;
+                    listener.fileTransfer(name, -1, true, null);
+                });
+            }
         });
     }
     void saveFile(File file,android.net.Uri destination, Consumer<Boolean> completion){
@@ -684,6 +704,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
     private static native boolean nSendControlJson(long handle, byte[] payload);
     private static native void nExpectFile(long handle, long id);
+    private static native void nCancelFiles(long handle);
     private static native void nFileDirectory(long handle,String directory);
     private static native boolean nSendFile(long handle,String path,byte[] name,long id);
     private static native boolean nPumpFiles(long handle);

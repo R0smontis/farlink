@@ -50,7 +50,7 @@ final class MobileFileTransfer implements PluginRegistry.ActivityResultListener 
     void close(NativeSession owner) {
         if (session == null || session != owner) return;
         main.removeCallbacks(timeout);
-        session.expectFile(0);
+        session.cancelFiles();
         event(mapOf("closed", true));
         session = null;
         operation = transfer = "";
@@ -61,7 +61,10 @@ final class MobileFileTransfer implements PluginRegistry.ActivityResultListener 
 
     private void finish(String message) {
         main.removeCallbacks(timeout);
-        if (operation.equals("copy")) session.expectFile(0);
+        if (operation.equals("copy")) {
+            if (received == null) session.cancelFiles();
+            else session.expectFile(0);
+        }
         pending = 0;
         operation = transfer = "";
         selected = null;

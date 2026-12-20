@@ -63,6 +63,7 @@ struct Session {
   int port;
   std::atomic<bool> stopping{false};
   std::atomic<uint32_t> expected_file{0};
+  std::atomic<uint32_t> sending_file{0};
   std::atomic<uint64_t> signal_generation{0};
   std::atomic<int> signal_status{-1};
   std::atomic<int> display{0};
@@ -93,7 +94,9 @@ struct Session {
             ? MiniRtcSendReliableDataFrame(controller, data, size, stream) : -1;
       },
       [this](const std::string& name, double progress, bool sending, const std::string& path) {
-        Event(10, {{"name", name}, {"progress", progress}, {"sending", sending}, {"path", path}});
+        const auto id = sending ? sending_file.load() : expected_file.load();
+        if (id) Event(10, {{"file_id", id}, {"name", name}, {"progress", progress},
+                          {"sending", sending}, {"path", path}});
       }};
 
   void Event(int type, const char* data, size_t size) {
@@ -687,6 +690,14 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nExpectFile)(JNIEnv*, jclass, jlong
   auto* s = From(handle);
   if (s && !s->stopping) s->expected_file = static_cast<uint32_t>(id);
 }
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nCancelFiles)(JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return;
+  const auto receiving = s->expected_file.exchange(0);
+  if (receiving) s->files.CancelReceive(receiving);
+  s->sending_file = 0;
+  s->files.CancelSend();
+}
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass, jlong handle, jstring path, jbyteArray name, jlong id) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping || !name) return false;
@@ -694,6 +705,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass,
   if (!size || size > UINT16_MAX) return false;
   std::string label(size, '\0');
   env->GetByteArrayRegion(name, 0, size, reinterpret_cast<jbyte*>(label.data()));
+  s->sending_file = static_cast<uint32_t>(id);
   return !env->ExceptionCheck() && s->files.Start(String(env, path), label,
       android_controller::FileTransferSession::Clock::now(), static_cast<uint32_t>(id));
 }
