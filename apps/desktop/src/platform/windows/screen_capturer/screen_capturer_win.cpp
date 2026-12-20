@@ -389,6 +389,10 @@ void ScreenCapturerWin::SetSuperScreenDisplay(
     const std::wstring& device_name, super_screen_policy::Mode mode) {
   super_screen_width_.store(mode.width, std::memory_order_relaxed);
   super_screen_height_.store(mode.height, std::memory_order_relaxed);
+  // Super Screen verifies the exact native extent before accepting a frame.
+  std::lock_guard impl_lock(impl_mutex_);
+  if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get()))
+    dxgi->SetCaptureShortEdge(device_name.empty() ? capture_short_edge_ : 0);
   std::lock_guard lock(alias_mutex_);
   super_screen_device_name_ = device_name;
   super_screen_requested_.store(!device_name.empty(), std::memory_order_release);
@@ -882,6 +886,13 @@ void ScreenCapturerWin::EmitCapturedFrame(
   owned_frame->Release();
 }
 
+void ScreenCapturerWin::SetCaptureShortEdge(int pixels) {
+  std::lock_guard lock(impl_mutex_);
+  capture_short_edge_ = pixels;
+  if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get()))
+    dxgi->SetCaptureShortEdge(super_screen_requested_.load() ? 0 : pixels);
+}
+
 bool ScreenCapturerWin::TryStartBackend(
     std::unique_ptr<ScreenCapturer> candidate, int monitor_index) {
   if (!candidate) {
@@ -930,6 +941,8 @@ bool ScreenCapturerWin::TryStartBackend(
   if (ret == 0) {
     UpdateNativeCursor(candidate.get());
     std::lock_guard impl_lock(impl_mutex_);
+    if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(candidate.get()))
+      dxgi->SetCaptureShortEdge(super_screen_requested_.load() ? 0 : capture_short_edge_);
     candidate->SetTrueColorEnabled(true_color_);
     candidate->SetHdrEnabled(hdr_enabled_.load());
     std::lock_guard alias_lock(alias_mutex_);

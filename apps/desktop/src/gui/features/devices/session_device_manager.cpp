@@ -39,6 +39,7 @@
 #endif
 #ifdef _WIN32
 #include <nlohmann/json.hpp>
+#include "platform/windows/screen_capturer/capture_metrics.h"
 #include "platform/windows/screen_capturer/display_label.h"
 #include "platform/windows/screen_capturer/screen_capturer_win.h"
 #include "service_host.h"
@@ -72,15 +73,7 @@ constexpr int kAudioStereoFrameBytes = 1920;  // 10 ms s16 stereo
 // Avoid both per-frame kernel calls and per-frame locks outside diagnostics.
 bool CaptureMetricsEnabled(std::chrono::steady_clock::time_point now) {
 #ifdef _WIN32
-  static thread_local std::chrono::steady_clock::time_point next;
-  static thread_local bool enabled = false;
-  if (now >= next) {
-    next = now + std::chrono::seconds(1);
-    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\FarlinkCaptureMetrics");
-    enabled = event != nullptr;
-    if (event) CloseHandle(event);
-  }
-  return enabled;
+  return WindowsCaptureMetricsEnabled(now);
 #else
   (void)now;
   return SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG;
@@ -635,16 +628,24 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
   // Capture is shared. A paused file-only peer has no video demand; an
   // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
   bool planar = false, hdr = true;
+  int short_edge = 0;
+  bool native_size = false;
   for (const auto& id : controllers) {
     if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
     const auto sub = owner_.preview_subscriptions_.Get(id);
     if (sub && sub->fps == 0) continue;
+    // Only explicit bounds constrain a shared capture. The largest active
+    // viewer wins; an original-quality or legacy viewer needs native pixels.
+    if (!sub || !sub->width || !sub->height) native_size = true;
+    else short_edge = (std::max)(short_edge, (std::min)(sub->width, sub->height));
     const bool supports444 = owner_.WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
       return MiniRtcIsVideo444Enabled(peer, wire.c_str()) ? 1 : 0;
     }) == 1;
     planar |= supports444;
     hdr &= supports444 && sub && sub->hdr.value_or(false);
   }
+  if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
+    windows->SetCaptureShortEdge(native_size ? 0 : short_edge);
   screen_capturer_->SetTrueColorEnabled(planar);
   screen_capturer_->SetHdrEnabled(planar && hdr);
 }

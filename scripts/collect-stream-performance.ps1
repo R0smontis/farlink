@@ -48,7 +48,9 @@ try {
     $cutoff = $start.ToString('yyyy-MM-dd HH:mm:ss.fff')
     $logs = @($LogDirectory, "$env:LOCALAPPDATA\Farlink\logs", "$env:APPDATA\Farlink\logs") | Select-Object -Unique
     $samples = foreach ($dir in $logs) {
-        Get-ChildItem -LiteralPath $dir -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $start | ForEach-Object {
+        # The active file can retain its open-time LastWriteTime until the
+        # logger closes it. Filter on each record's timestamp instead.
+        Get-ChildItem -LiteralPath $dir -Filter '*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
             Get-Content -LiteralPath $_.FullName -Tail 12000 | ForEach-Object {
                 if ($_ -match '^\[([\d-]+ [\d:.]+)\].*? (Capture (?:delivery|stages): [a-z0-9_=. ]+)$' -and $Matches[1] -ge $cutoff) { "$($Matches[1]) $($Matches[2])" }
             }

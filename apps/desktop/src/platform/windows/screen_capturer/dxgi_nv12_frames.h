@@ -58,7 +58,8 @@ class DxgiNv12Frames {
   explicit DxgiNv12Frames(ID3D11Device* device) : device_(device) {}
   // |desktop_desc| is the description already read from this capture texture.
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(
-      ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc);
+      ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc,
+      int short_edge = 0);
   // Draws the live pointer into a private device-side copy of the desktop,
   // then converts that copy. The clean desktop returned by CleanDesktop() is
   // never modified, so later cursor-only updates can reuse it. |cursor_drawn|
@@ -84,13 +85,14 @@ class DxgiNv12Frames {
   Microsoft::WRL::ComPtr<DxgiNv12Frame> ConvertFrom(
       ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC* desktop_desc,
       const CURSORINFO* cursor, int display_left,
-      int display_top, bool* cursor_drawn);
+      int display_top, bool* cursor_drawn, int short_edge = 0);
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Blit(
       ID3D11VideoProcessorInputView* view, UINT width, UINT height);
   bool Init(const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height);
   bool EnsureComposed();
   std::shared_ptr<DxgiNv12Scaler> scaler_;
   UINT source_width_ = 0, source_height_ = 0;
+  UINT output_width_ = 0, output_height_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_;

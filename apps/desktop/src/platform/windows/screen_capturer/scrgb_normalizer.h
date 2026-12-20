@@ -40,8 +40,8 @@ inline D3DCompileFn LoadD3DCompile() {
 }
 
 constexpr char kVertexShaderSource[] = R"(
-float4 main(uint id : SV_VertexID) : SV_Position {
-  float2 uv = float2((id << 1) & 2, id & 2);
+float4 main(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
+  uv = float2((id << 1) & 2, id & 2);
   return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 )";
@@ -61,15 +61,19 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 // SDR keeps the plain sRGB transfer with normal clipping.
 constexpr char kPixelShaderSource[] = R"(
 Texture2D<float4> source : register(t0);
+SamplerState linear_clamp : register(s0);
 cbuffer Params : register(b0) {
   float inverse_sdr_white;
   float highlight_rolloff;
   float hdr10;
-  float padding;
+  float resized;
 };
 static const float knee = 0.75;
-float4 main(float4 position : SV_Position) : SV_Target {
-  float3 sc = source.Load(int3(position.xy, 0)).rgb;
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+  // Interpolate linear light, before the nonlinear shoulder and transfer.
+  float3 sc;
+  [branch] if (resized > 0.5) sc = source.SampleLevel(linear_clamp, uv, 0).rgb;
+  else sc = source.Load(int3(position.xy, 0)).rgb;
   if (hdr10 > 0.5) {
     // scRGB is linear BT.709 at 80 nit/unit, including negative components
     // for wide-gamut colors. Change primaries before clamping or applying PQ.
@@ -102,7 +106,7 @@ struct ShaderConstants {
   float inverse_sdr_white;
   float highlight_rolloff;
   float hdr10;
-  float padding;
+  float resized;
 };
 static_assert(sizeof(ShaderConstants) == 16, "constant buffer layout");
 
@@ -110,7 +114,7 @@ static_assert(sizeof(ShaderConstants) == 16, "constant buffer layout");
 
 // Convert on the capture device to SDR BGRA8 or packed HDR10 Y/Cb/Cr.
 // The returned texture stays valid until the next Convert() call and is owned
-// by this object. Both inputs and output are the same size.
+// by this object. Bound the render target before tone mapping and readback.
 class ScRgbNormalizer {
  public:
   explicit ScRgbNormalizer(ID3D11Device* device) : device_(device) {
@@ -147,6 +151,15 @@ class ScRgbNormalizer {
       Disable("shader creation failed");
       return false;
     }
+    D3D11_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampler.MaxAnisotropy = 1;
+    if (FAILED(device_->CreateSamplerState(&sampler, &sampler_))) {
+      Disable("linear sampler creation failed");
+      return false;
+    }
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = sizeof(hdr_detail::ShaderConstants);
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -163,7 +176,8 @@ class ScRgbNormalizer {
   bool available() const { return initialized_; }
 
   ID3D11Texture2D* Convert(ID3D11Texture2D* source,
-                           const SdrNormalization& normalization, bool hdr10 = false) {
+                           const SdrNormalization& normalization, bool hdr10 = false,
+                           int short_edge = 0) {
     if (!source || !normalization.normalize || !Initialize()) return nullptr;
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
@@ -172,12 +186,14 @@ class ScRgbNormalizer {
       return nullptr;
     }
     const auto format = hdr10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-    if (!EnsureTarget(desc.Width, desc.Height, format) || !EnsureSource(source)) {
+    const auto [width, height] = CaptureExtentForShortEdge(desc.Width, desc.Height, short_edge);
+    if (!EnsureTarget(width, height, format) || !EnsureSource(source)) {
       return nullptr;
     }
 
     hdr_detail::ShaderConstants constants{};
     constants.hdr10 = hdr10 ? 1.0f : 0.0f;
+    constants.resized = width != desc.Width || height != desc.Height ? 1.0f : 0.0f;
     constants.inverse_sdr_white =
         1.0f / (normalization.sdr_white_scale > 0.0f
                     ? normalization.sdr_white_scale
@@ -187,13 +203,14 @@ class ScRgbNormalizer {
     context_->UpdateSubresource(constants_.Get(), 0, nullptr, &constants, 0, 0);
 
     const D3D11_VIEWPORT viewport{
-        0.0f, 0.0f, static_cast<float>(desc.Width),
-        static_cast<float>(desc.Height), 0.0f, 1.0f};
+        0.0f, 0.0f, static_cast<float>(width),
+        static_cast<float>(height), 0.0f, 1.0f};
     context_->IASetInputLayout(nullptr);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
     context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
     context_->PSSetConstantBuffers(0, 1, constants_.GetAddressOf());
+    context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     context_->PSSetShaderResources(0, 1, source_view_.GetAddressOf());
     context_->RSSetViewports(1, &viewport);
     context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
@@ -310,6 +327,7 @@ class ScRgbNormalizer {
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
   Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
+  Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> target_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
   // View for the current draw only; releasing it drops any frame-pool

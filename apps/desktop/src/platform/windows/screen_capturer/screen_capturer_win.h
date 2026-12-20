@@ -44,6 +44,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  void SetCaptureShortEdge(int pixels);
   void SetTrueColorEnabled(bool enabled) override {
     std::lock_guard<std::mutex> lock(impl_mutex_);
     true_color_ = enabled;
@@ -113,6 +114,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Lock order: impl_mutex_ before alias_mutex_; never the reverse.
   mutable std::mutex impl_mutex_;
   bool true_color_ = false;
+  int capture_short_edge_ = 0;
   bool unattended_host_ = false;
   bool PrepareUnattendedDisplay();
   void UpdateNativeCursor(ScreenCapturer* backend);

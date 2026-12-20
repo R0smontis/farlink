@@ -6,6 +6,7 @@
 #define CROSSDESK_HDR_COLOR_H_
 
 #include <cstdint>
+#include <utility>
 
 namespace crossdesk {
 
@@ -14,6 +15,18 @@ namespace crossdesk {
 // is reported by DISPLAYCONFIG_SDR_WHITE_LEVEL in units of 80 nits / 1000, so
 // 1000 is scRGB 1.0 and 2500 is scRGB 2.5.
 constexpr uint32_t kSdrWhiteLevelUnity = 1000;
+
+// Match the orientation-independent quality ceiling. Never enlarge a
+// desktop or round the native size when no scaling was requested.
+inline std::pair<uint32_t, uint32_t> CaptureExtentForShortEdge(
+    uint32_t width, uint32_t height, int limit) {
+  const uint32_t edge = width < height ? width : height;
+  if (limit < 2 || edge <= static_cast<uint32_t>(limit)) return {width, height};
+  const auto even = [edge, limit](uint32_t n) {
+    return ((n * static_cast<uint32_t>(limit) + edge) / (2 * edge)) * 2;
+  };
+  return {even(width), even(height)};
+}
 
 struct SdrNormalization {
   // FP16 surfaces carry linear scRGB and need the sRGB transfer function.

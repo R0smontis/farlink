@@ -263,6 +263,27 @@ void RunWarpChecks() {
   Expect(restored && ReadBgra(device.Get(), context.Get(), restored, kHdrWidth, kHdrHeight) == hdr,
          "switching HDR off must restore the original SDR image at unchanged geometry");
 
+  // A 2x reduction samples the centre of each 2x2 block in linear light.
+  // Black/white columns must therefore produce sRGB 188, not 128 or an edge.
+  std::vector<HalfRgba> checks(16);
+  for (size_t i = 0; i < checks.size(); ++i) {
+    const float level = static_cast<float>(i % 2);
+    checks[i] = HalfPixel(level, level, level);
+  }
+  auto source4 = CreateScRgbTexture(device.Get(), 4, 4, checks, true);
+  const auto linear = crossdesk::PlanSdrNormalization(true, false, 0);
+  auto* scaled = normalizer.Convert(source4.Get(), linear, false, 2);
+  Expect(scaled != nullptr, "reduced capture failed");
+  D3D11_TEXTURE2D_DESC extent{};
+  scaled->GetDesc(&extent);
+  Expect(extent.Width == 2 && extent.Height == 2, "capture ignored explicit ceiling");
+  const auto small = ReadBgra(device.Get(), context.Get(), scaled, 2, 2);
+  ExpectPixel(small, 2, 1, 1, 188, 188, 188, "downscale before SDR transfer");
+  auto* full = normalizer.Convert(source4.Get(), linear);
+  Expect(full != nullptr, "full resolution restore failed");
+  full->GetDesc(&extent);
+  Expect(extent.Width == 4 && extent.Height == 4, "native viewer inherited the ceiling");
+
   // FP16 Advanced Color SDR (or WCG): plain sRGB transfer, no HDR shoulder.
   const std::vector<HalfRgba> sdr_pixels = {
       HalfPixel(0.1f, 0.1f, 0.1f),
@@ -315,6 +336,13 @@ void RunWarpChecks() {
 int main() {
   using namespace crossdesk;
 
+  Expect(CaptureExtentForShortEdge(3840, 2160, 1080) == std::make_pair(1920u, 1080u) &&
+         CaptureExtentForShortEdge(2160, 3840, 1080) == std::make_pair(1080u, 1920u) &&
+         CaptureExtentForShortEdge(3440, 1440, 1080) == std::make_pair(2580u, 1080u),
+         "capture ceiling must preserve desktop aspect and orientation");
+  Expect(CaptureExtentForShortEdge(3840, 2160, 0) == std::make_pair(3840u, 2160u) &&
+         CaptureExtentForShortEdge(1280, 720, 1080) == std::make_pair(1280u, 720u),
+         "do not change native or smaller sources");
   // DISPLAYCONFIG_SDR_WHITE_LEVEL units: 1000 == scRGB 1.0 / 80 nits.
   Expect(SdrWhiteScale(0) == 1.0f,
          "unreadable SDR white must use the nominal white");

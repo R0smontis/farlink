@@ -510,7 +510,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     if (accepted && (!previous || subscription->IsNewerThan(*previous))) {
       runtime->preview_subscriptions_.Set(remote_id, *subscription);
-      if (!previous || previous->hdr != subscription->hdr || previous->fps != subscription->fps)
+      if (!previous || previous->hdr != subscription->hdr || previous->fps != subscription->fps ||
+          previous->width != subscription->width || previous->height != subscription->height)
         runtime->devices_.OnCaptureSubscriptionChanged();
     }
     auto status = nlohmann::json{{"type", "deskhub_preview_status"},

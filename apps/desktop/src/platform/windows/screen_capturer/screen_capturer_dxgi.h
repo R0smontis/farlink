@@ -43,6 +43,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int Destroy() override;
   int Start(bool show_cursor) override;
   void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
+  void SetCaptureShortEdge(int pixels) { capture_short_edge_.store(pixels); }
   int Stop() override;
   int SetCursorCapture(bool enabled) override {
     show_cursor_.store(enabled, std::memory_order_relaxed);
@@ -89,12 +90,14 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool StageTexture(ID3D11Texture2D* texture,
                     const D3D11_TEXTURE2D_DESC& source_desc);
   ID3D11Texture2D* NormalizeScRgbFrame(int monitor_index,
-                                       ID3D11Texture2D* source, bool request_pq);
+                                       ID3D11Texture2D* source, bool request_pq,
+                                       int short_edge);
   void RefreshDisplayColorState(int monitor_index);
   OwnedCapturedNv12Frame ConvertFrame(int frame_monitor, const FrameCursor& cursor,
                                       bool* cursor_embedded,
                                       CursorFrameCompositor& compositor, bool true_color,
-                                      const MiniRtcNativeVideoFrame*& planar);
+                                      const MiniRtcNativeVideoFrame*& planar,
+                                      bool* still_drawing = nullptr);
   void ReleaseDuplication();
   HRESULT ReleaseAcquiredFrame();
 
@@ -134,6 +137,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<bool> show_cursor_{true};
   std::thread thread_;
   std::atomic<bool> true_color_{false};
+  std::atomic<int> capture_short_edge_{0};
   std::atomic<bool> hdr_enabled_{false};
   std::atomic<bool> hdr_source_{false};
   minirtc::I444FramePool planar_frames_;

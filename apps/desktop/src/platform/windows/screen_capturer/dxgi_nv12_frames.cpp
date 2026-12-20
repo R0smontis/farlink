@@ -4,6 +4,7 @@
 #include <libyuv.h>
 
 #include "dxgi_cursor_compositor.h"
+#include "hdr_color.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -155,6 +156,8 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 
   source_width_ = desc.Width;
   source_height_ = desc.Height;
+  output_width_ = width;
+  output_height_ = height;
   if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
     auto source_desc = desc;
     source_desc.Usage = D3D11_USAGE_DEFAULT;
@@ -192,8 +195,9 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(
-    ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc) {
-  return ConvertFrom(desktop, &desktop_desc, nullptr, 0, 0, nullptr);
+    ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC& desktop_desc,
+    int short_edge) {
+  return ConvertFrom(desktop, &desktop_desc, nullptr, 0, 0, nullptr, short_edge);
 }
 
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertWithCursor(
@@ -218,7 +222,7 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::RecaptureWithCursor(
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
     ID3D11Texture2D* desktop, const D3D11_TEXTURE2D_DESC* desktop_desc,
     const CURSORINFO* cursor, int display_left, int display_top,
-    bool* cursor_drawn) {
+    bool* cursor_drawn, int short_edge) {
   if (cursor_drawn) *cursor_drawn = false;
   if (disabled_ || !device_) return {};
   D3D11_TEXTURE2D_DESC desc{};
@@ -239,13 +243,18 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
       source_->GetDesc(&desc);
     }
   }
-  if (processor_ &&
-      (source_width_ != desc.Width || source_height_ != desc.Height)) {
+  // Fuse SDR downscaling with the video processor's color conversion.
+  // Pointer-only updates retain the size negotiated for the clean desktop.
+  const auto [width, height] = desktop
+      ? CaptureExtentForShortEdge(desc.Width, desc.Height, short_edge)
+      : std::make_pair(output_width_, output_height_);
+  if (processor_ && (source_width_ != desc.Width || source_height_ != desc.Height ||
+                     output_width_ != width || output_height_ != height)) {
     // A pointer-only update has no desktop to seed rebuilt resources.
     if (!desktop) return {};
     *this = DxgiNv12Frames(device_.Get());
   }
-  if (!processor_ && !Init(desc, desc.Width, desc.Height)) {
+  if (!processor_ && !Init(desc, width, height)) {
     disabled_ = true;
     LOG_WARN(
         "DXGI: BGRA to NV12 video processing unavailable; using CPU "
@@ -280,7 +289,7 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertFrom(
       if (cursor_drawn) *cursor_drawn = true;
     }
   }
-  return Blit(view, desc.Width, desc.Height);
+  return Blit(view, width, height);
 }
 
 bool DxgiNv12Frames::EnsureComposed() {
