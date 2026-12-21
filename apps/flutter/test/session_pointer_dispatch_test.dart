@@ -77,6 +77,32 @@ class _PointerController extends FarlinkController {
 
   void hideTexture() => state = state.copyWith(clearTextureId: true);
 
+  final outputs = <(String, int, bool)>[];
+
+  @override
+  void reportHdrOutput(String id, int binding, bool presented) {
+    outputs.add((id, binding, presented));
+  }
+
+  void showPq({bool watch = false}) {
+    state = state.copyWith(
+      showStatsOverlay: true,
+      snapshot: CoreSnapshot(
+        local: const LocalDeviceState(platform: 'macos'),
+        sessions: [
+          _screen(watchOnly: watch).copyWith(
+            media: const SessionMediaState(
+              binding: 17,
+              hdrRequested: true,
+              hdrInput: true,
+              decodedBits: 10,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void sendMouse({
     required int actionFlag,
@@ -162,6 +188,58 @@ void main() {
     }
   });
 
+  testWidgets(
+    'Mac PQ output stays under the HUD and passes input through the picture',
+    variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+    (tester) async {
+      tester.view.physicalSize = const Size(1000, 740);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const native = MethodChannel('cn.farlink.app/native');
+      int? viewId;
+      var presented = false;
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+        if (call.method == 'create') viewId = call.arguments['id'] as int;
+        return null;
+      });
+      messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method == 'hdrViewport') {
+          return presented && viewId != null && call.arguments['viewId'] == viewId ? 1 : 0;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        messenger.setMockMethodCallHandler(native, null);
+      });
+      final controller = _PointerController(false)..showPq();
+      await tester.pumpWidget(ProviderScope(
+        overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+        child: const FarlinkApp(),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('0.0% loss'), findsOneWidget);
+      expect(controller.outputs, isEmpty);
+      presented = true;
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(controller.outputs, [('screen', 17, true)]);
+      final center = tester.getCenter(find.byType(AppKitView));
+      final mouse = TestPointer(42, PointerDeviceKind.mouse);
+      await tester.sendEventToBinding(mouse.hover(center));
+      expect(controller.pointer.last.$2, closeTo(0.5, 0.001));
+      expect(controller.pointer.last.$3, closeTo(0.5, 0.001));
+      controller.showPq(watch: true);
+      await tester.pumpAndSettle();
+      expect(find.byType(AppKitView), findsOneWidget);
+      expect(find.textContaining('0.0% loss'), findsOneWidget);
+      controller.show();
+      await tester.pumpAndSettle();
+      expect(find.byType(AppKitView), findsNothing);
+      expect(find.byType(Texture), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
   testWidgets(
     'pointer bursts, drag buttons, wheel and key routes preserve all events',
     variant: const TargetPlatformVariant({

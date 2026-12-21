@@ -23,14 +23,16 @@ class IncomingSessions {
     bool data_only = false;
   };
 
-  void Connected(const std::string& id, uint64_t transport) {
+  // Zero means the same transport became ready again, not a new admission.
+  uint64_t Connected(const std::string& id, uint64_t transport) {
     const auto it = rows_.find(id);
-    if (it != rows_.end() && it->second.transport == transport) return;
+    if (it != rows_.end() && it->second.transport == transport) return 0;
     // One fresh generation for this admission. Repeated Connected notifications
     // must keep both the ticket and any explicit clipboard opt-out intact.
     const auto ticket = ++next_;
     rows_.insert_or_assign(id, Entry{ticket, transport, Clock::now(),
                                     std::chrono::system_clock::now(), ticket});
+    return ticket;
   }
   // Leave no admission available while the runtime drains the old file work.
   bool RetireReplaced(const std::string& id, uint64_t transport) {
@@ -78,7 +80,6 @@ class IncomingSessions {
         ? it->second.ticket : 0;
   }
   void RevokeFileTransfers() { last_file_revocation_ = next_; }
-  uint64_t LastIssuedTicket() const { return next_; }
 
   const auto& rows() const { return rows_; }
 

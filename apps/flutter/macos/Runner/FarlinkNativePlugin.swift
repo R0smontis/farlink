@@ -356,10 +356,8 @@ private final class FarlinkPQRenderer {
     }
     """
   private let queue: MTLCommandQueue
-  private let hdr, preview: MTLRenderPipelineState
+  private let hdr: MTLRenderPipelineState
   private let cache: CVMetalTextureCache
-  private var pool: CVPixelBufferPool?
-  private var poolSize = CGSize.zero
 
   init?() {
     guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue(),
@@ -371,12 +369,9 @@ private final class FarlinkPQRenderer {
     desc.fragmentFunction = library.makeFunction(name: "decodePQ")
     desc.colorAttachments[0].pixelFormat = .rgba16Float
     guard let linear = try? gpu.makeRenderPipelineState(descriptor: desc) else { return nil }
-    desc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
-    guard let sdr = try? gpu.makeRenderPipelineState(descriptor: desc) else { return nil }
     self.queue = queue
     cache = textures
     hdr = linear
-    preview = sdr
   }
 
   private func plane(_ image: CVPixelBuffer, _ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
@@ -388,52 +383,71 @@ private final class FarlinkPQRenderer {
     return ref
   }
 
-  private func previewBuffer(_ width: Int, _ height: Int) -> CVPixelBuffer? {
-    let size = CGSize(width: width, height: height)
-    if pool == nil || poolSize != size {
-      let attributes: [CFString: Any] = [kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
-        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferIOSurfacePropertiesKey: [:],
-        kCVPixelBufferMetalCompatibilityKey: true]
-      guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
-      poolSize = size
-    }
-    var output: CVPixelBuffer?
-    if let pool { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) }
-    return output
-  }
-
-  func draw(_ image: CVPixelBuffer, layer: CAMetalLayer?, headroom: Float,
-            presented: @escaping () -> Void, finished: @escaping (Bool, CVPixelBuffer?) -> Void) {
-    let output = layer == nil ? previewBuffer(CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)) : nil
-    let target = output.flatMap { plane($0, 0, .bgra8Unorm_srgb) }
-    let drawable = layer?.nextDrawable()
-    guard let texture = drawable?.texture ?? target.flatMap({ CVMetalTextureGetTexture($0) }),
+  func draw(_ image: CVPixelBuffer, layer: CAMetalLayer, headroom: Float,
+            finished: @escaping (Bool) -> Void) {
+    guard let drawable = layer.nextDrawable(),
           let yRef = plane(image, 0, .r16Unorm), let uvRef = plane(image, 1, .rg16Unorm),
           let y = CVMetalTextureGetTexture(yRef), let uv = CVMetalTextureGetTexture(uvRef),
-          let buffer = queue.makeCommandBuffer() else { finished(false, nil); return }
+          let buffer = queue.makeCommandBuffer() else { finished(false); return }
     let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = texture
+    pass.colorAttachments[0].texture = drawable.texture
     pass.colorAttachments[0].loadAction = .dontCare
     pass.colorAttachments[0].storeAction = .store
-    guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { finished(false, nil); return }
+    guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { finished(false); return }
     let format = CVPixelBufferGetPixelFormatType(image)
     let full = format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
                format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-    var params = SIMD2<Float>(full ? 1 : 0, drawable == nil ? 1 : max(1, headroom))
-    encoder.setRenderPipelineState(drawable == nil ? preview : hdr)
+    var params = SIMD2<Float>(full ? 1 : 0, max(1, headroom))
+    encoder.setRenderPipelineState(hdr)
     encoder.setFragmentTexture(y, index: 0)
     encoder.setFragmentTexture(uv, index: 1)
     encoder.setFragmentBytes(&params, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     encoder.endEncoding()
-    if let drawable {
-      drawable.addPresentedHandler { _ in presented() }
-      buffer.present(drawable)
-    }
+    buffer.present(drawable)
     buffer.addCompletedHandler { command in
-      withExtendedLifetime((image, yRef, uvRef, target)) { finished(command.status == .completed, output) }
+      withExtendedLifetime((image, yRef, uvRef)) { finished(command.status == .completed) }
     }
     buffer.commit()
+  }
+}
+
+// Flutter owns the view's placement and z-order, including in auxiliary
+// windows. Clipping, zoom, annotations and the stats HUD stay in one scene.
+private final class FarlinkHdrView: NSView {
+  let id: Int64
+  let output = CAMetalLayer()
+  private weak var texture: FarlinkVideoTexture?
+
+  init(id: Int64, texture: FarlinkVideoTexture?) {
+    self.id = id
+    self.texture = texture
+    super.init(frame: .zero)
+    output.device = MTLCreateSystemDefaultDevice()
+    output.pixelFormat = .rgba16Float
+    output.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+    output.wantsExtendedDynamicRangeContent = true
+    layer = output
+    wantsLayer = true
+  }
+
+  required init?(coder: NSCoder) { return nil }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil { texture?.detachHdr(self) }
+    else { texture?.attachHdr(self) }
+  }
+
+  override func layout() {
+    super.layout()
+    _ = texture?.syncHdr(viewID: id)
+  }
+
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    _ = texture?.syncHdr(viewID: id)
   }
 }
 
@@ -444,114 +458,99 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private var hdrPending: CVPixelBuffer?
   private var lastHdrImage: CVPixelBuffer?
   private var hdrLayer: CAMetalLayer?
-  private var hdrVisible = false
+  private weak var hdrView: FarlinkHdrView?
   private var hdrHeadroom: Float = 1
   private var hdrStatus = 0
   private var hdrFailures = 0
   private lazy var renderer = FarlinkPQRenderer()
   private let hdrSlots = DispatchSemaphore(value: 2)
 
-  func layoutHdr(in view: NSView?, rect: CGRect, visible: Bool) -> Int {
-    guard !rect.isEmpty, let view, let parent = view.layer, let screen = view.window?.screen,
-          screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1,
-          let gpu = MTLCreateSystemDefaultDevice() else {
-      removeHdr()
-      return -1
-    }
-    let layer = hdrLayer ?? CAMetalLayer()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    if layer.superlayer !== parent {
-      layer.removeFromSuperlayer()
-      layer.device = gpu
-      layer.pixelFormat = .rgba16Float
-      layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-      layer.wantsExtendedDynamicRangeContent = true
-      layer.zPosition = 1000
-      parent.addSublayer(layer)
-    }
-    let scale = view.window?.backingScaleFactor ?? screen.backingScaleFactor
-    let bounds = rect.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-    layer.frame = CGRect(x: bounds.minX, y: parent.isGeometryFlipped ? bounds.minY : parent.bounds.height - bounds.maxY,
-                         width: bounds.width, height: bounds.height)
-    layer.drawableSize = rect.size
-    layer.isHidden = !visible
-    CATransaction.commit()
-    hdrLock.lock()
-    defer { hdrLock.unlock() }
-    let headroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
-    // Static desktops may send no further frames after a menu closes or
-    // the display gains EDR headroom. Reuse the last buffer, not a copy.
-    if (visible != hdrVisible || (visible && headroom != hdrHeadroom)),
-       hdrPending == nil, let image = lastHdrImage {
-      hdrPending = image
-      hdrQueue.async { [weak self] in self?.displayHdr() }
-    }
-    hdrLayer = layer
-    hdrVisible = visible
-    hdrHeadroom = headroom
-    return hdrStatus
+  fileprivate func attachHdr(_ view: FarlinkHdrView) {
+    hdrView = view
+    _ = syncHdr(viewID: view.id)
   }
 
-  private func removeHdr() {
+  fileprivate func detachHdr(_ view: FarlinkHdrView) {
+    guard hdrView === view else { return }
+    hdrView = nil
     hdrLock.lock()
-    let old = hdrLayer
     hdrLayer = nil
-    hdrPending = nil
-    lastHdrImage = nil
-    hdrVisible = false
     hdrStatus = 0
-    hdrFailures = 0
     hdrLock.unlock()
-    old?.removeFromSuperlayer()
+  }
+
+  // Main thread only. Platform-view creation precedes attachment and layout.
+  // Never acknowledge an old view while its replacement is mounting.
+  func syncHdr(viewID: Int64) -> Int {
+    guard let view = hdrView, view.id == viewID, let window = view.window,
+          let screen = window.screen, !view.bounds.isEmpty else { return 0 }
+    let layer = view.output
+    guard layer.device != nil, screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 else {
+      return -1
+    }
+    let size = view.convertToBacking(view.bounds).integral.size
+    let resized = layer.drawableSize != size
+    if resized { layer.drawableSize = size }
+    let headroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
+    hdrLock.lock()
+    defer { hdrLock.unlock() }
+    let replaced = hdrLayer !== layer
+    if replaced {
+      hdrLayer = layer
+      hdrStatus = 0
+      hdrFailures = 0
+    }
+    // A static desktop may have submitted its only PQ frame before AppKit
+    // attached, or before EDR headroom became available.
+    let redraw = replaced || resized || headroom != hdrHeadroom || hdrStatus == 0
+    hdrHeadroom = headroom
+    if redraw, hdrPending == nil, let image = lastHdrImage { enqueueHdr(image) }
+    return hdrStatus
   }
 
   private func submitHdr(_ image: CVPixelBuffer) {
     hdrLock.lock()
+    lastHdrImage = image
+    if hdrLayer != nil { enqueueHdr(image) }
+    hdrLock.unlock()
+  }
+
+  // Called under hdrLock. Coalesce queued frames, never wait for a drawable
+  // or compile shaders on the decode or Flutter platform thread.
+  private func enqueueHdr(_ image: CVPixelBuffer) {
     let schedule = hdrPending == nil
     hdrPending = image
-    lastHdrImage = image
-    hdrLock.unlock()
     if schedule { hdrQueue.async { [weak self] in self?.displayHdr() } }
   }
 
-  // Keep only the latest waiting frame. No drawable waits or shader compilation
-  // on either the decode thread or the Flutter platform thread.
   private func displayHdr() {
     hdrSlots.wait()
     hdrLock.lock()
     let image = hdrPending
     hdrPending = nil
-    let layer = hdrVisible ? hdrLayer : nil
+    let layer = hdrLayer
     let headroom = hdrHeadroom
     hdrLock.unlock()
-    guard let image else { hdrSlots.signal(); return }
+    guard let image, let layer else { hdrSlots.signal(); return }
     guard let renderer else {
       hdrLock.lock(); hdrStatus = -1; hdrLock.unlock()
       hdrSlots.signal()
       return
     }
-    renderer.draw(image, layer: layer, headroom: headroom, presented: { [weak self, weak layer] in
-      guard let self, let layer else { return }
-      self.hdrLock.lock()
-      if self.hdrLayer === layer && self.hdrVisible { self.hdrStatus = 1 }
-      self.hdrLock.unlock()
-    }, finished: { [self] success, preview in
-      hdrSlots.signal()
+    renderer.draw(image, layer: layer, headroom: headroom) { [self] success in
       hdrLock.lock()
-      // Composited CAMetalLayers need not provide presentation timestamps.
-      // A completed command containing present() is also a valid submission.
-      // A resize or transient drawable shortage is not a display failure.
-      if let layer, hdrLayer === layer && hdrVisible {
+      // A completed present on the currently attached layer is authoritative;
+      // composited drawables need not provide a presentation timestamp.
+      if hdrLayer === layer {
         hdrFailures = success ? 0 : hdrFailures + 1
         if success { hdrStatus = 1 }
         else if hdrFailures >= 3 { hdrStatus = -1 }
       }
-      let publishPreview = !hdrVisible && lastHdrImage != nil
       hdrLock.unlock()
-      if success && publishPreview, let preview { publish(preview) }
-    })
+      hdrSlots.signal()
+    }
   }
+
   private weak var registry: FlutterTextureRegistry?
 
   var textureId: Int64? { mailbox.registeredID }
@@ -617,7 +616,11 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   }
 
   func deactivate() -> Int64? {
-    removeHdr()
+    if let hdrView { detachHdr(hdrView) }
+    hdrLock.lock()
+    hdrPending = nil
+    lastHdrImage = nil
+    hdrLock.unlock()
     return mailbox.deactivate()
   }
 
@@ -626,6 +629,10 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   }
 
   private func publish(_ buffer: CVPixelBuffer) {
+    hdrLock.lock()
+    lastHdrImage = nil
+    hdrPending = nil
+    hdrLock.unlock()
     guard mailbox.publish(buffer) else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self, let tid = self.mailbox.takeQueuedWake() else { return }
@@ -641,7 +648,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
 // MARK: - FarlinkNativePlugin
 
-final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
+final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, FlutterPlatformViewFactory {
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
   private weak var view: NSView?
@@ -759,7 +766,23 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       registry: registrar.textures
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
+    registrar.register(instance, withId: "cn.farlink.app/hdr")
     return instance
+  }
+
+  private func videoTexture(_ id: Int64) -> FarlinkVideoTexture? {
+    texturesLock.lock()
+    defer { texturesLock.unlock() }
+    return textures.values.first { $0.textureId == id }
+  }
+
+  func createArgsCodec() -> (FlutterMessageCodec & NSObjectProtocol)? {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withViewIdentifier id: Int64, arguments args: Any?) -> NSView {
+    let texture = (args as? NSNumber).flatMap { videoTexture($0.int64Value) }
+    return FarlinkHdrView(id: id, texture: texture)
   }
 
   func attachMainViewController(_ controller: FlutterViewController) {
@@ -813,17 +836,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
 
     case "hdrViewport":
       guard let tid = (args["texture"] as? NSNumber)?.int64Value,
-            let x = args["x"] as? Int, let y = args["y"] as? Int,
-            let w = args["width"] as? Int, let h = args["height"] as? Int else {
+            let viewID = (args["viewId"] as? NSNumber)?.int64Value else {
         result(-1)
         return
       }
-      texturesLock.lock()
-      let texture = textures.values.first { $0.textureId == tid }
-      texturesLock.unlock()
-      let host = sessionViewController?.view ?? view ?? mainViewController?.view
-      result(texture?.layoutHdr(in: host, rect: CGRect(x: x, y: y, width: w, height: h),
-                                visible: args["visible"] as? Bool == true) ?? -1)
+      result(videoTexture(tid)?.syncHdr(viewID: viewID) ?? -1)
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,

@@ -1548,6 +1548,21 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ? MediaQuery.paddingOf(context)
         : null;
 
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    final hdrBinding = session.hdrBinding;
+    final texture = state.activeTextureId;
+    final desktopHdr = !state.mobileViewer && hdrBinding != null && texture != null &&
+        session.width > 0 && session.height > 0
+        ? _HdrViewport(
+            key: ValueKey((hdrBinding, texture)),
+            texture: texture,
+            visible: session.hdrInput && (mac ||
+                (!_localDialogOpen && !_annotating && _menuAnchor == null &&
+                 _networkAnchor == null && _safetyAnchor == null && !state.showStatsOverlay &&
+                 !_actualSize && _zoomScale == 1 && ModalRoute.isCurrentOf(context) != false)),
+            onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, hdrBinding, shown),
+          )
+        : null;
     final videoTop = state.mobileViewer || hasNativeNotchBar ||
         (state.fullscreen && !isMacFullscreen && !(session.hdrBinding != null && showTopBar))
         ? 0.0 : barHeight;
@@ -1564,6 +1579,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               child: _VideoViewport(
                 textureId: state.activeTextureId,
                 mobileHdr: session.mobileHdr,
+                macHdr: mac && session.hdrInput ? desktopHdr : null,
                 status: session.status,
                 connectionPhase: session.connectionPhase,
                 connectionDetail: session.connectionDetail,
@@ -1684,23 +1700,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             ),
           ),
 
-          if (!state.mobileViewer && session.hdrBinding != null && state.activeTextureId != null &&
-              session.width > 0 && session.height > 0)
+          // DirectComposition is a separate window. AppKit is composited in
+          // the picture itself so Flutter overlays never suppress its output.
+          if (!mac && desktopHdr != null)
             Positioned.fill(
               top: videoTop,
               child: IgnorePointer(
                 child: Center(
                   child: AspectRatio(
                     aspectRatio: session.width / session.height,
-                    child: _HdrViewport(
-                      key: ValueKey((session.hdrBinding, state.activeTextureId)),
-                      texture: state.activeTextureId!,
-                      visible: session.hdrInput && !_localDialogOpen && !_annotating &&
-                          _menuAnchor == null && _networkAnchor == null && _safetyAnchor == null &&
-                          !state.showStatsOverlay && !_actualSize && _zoomScale == 1 &&
-                          ModalRoute.isCurrentOf(context) != false,
-                      onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, session.hdrBinding!, shown),
-                    ),
+                    child: desktopHdr,
                   ),
                 ),
               ),
@@ -2102,18 +2111,25 @@ class _HdrViewportState extends State<_HdrViewport> {
   int _revision = 0;
   int _reported = 0;
   final _waitingForOutput = Stopwatch();
+  int? _appKitViewId;
 
   Future<void> _sync() async {
     if (!mounted) return;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize || box.size.isEmpty) return;
-    final origin = box.localToGlobal(Offset.zero);
-    final ratio = View.of(context).devicePixelRatio;
     final revision = ++_revision;
-    var status = await FarlinkNativeBridge.hdrViewport(
-      widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
-      (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible,
-    );
+    int status;
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      final id = _appKitViewId;
+      status = id == null ? 0 : await FarlinkNativeBridge.macHdrStatus(widget.texture, id);
+    } else {
+      final origin = box.localToGlobal(Offset.zero);
+      final ratio = View.of(context).devicePixelRatio;
+      status = await FarlinkNativeBridge.hdrViewport(
+        widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
+        (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible,
+      );
+    }
     if (!mounted || revision != _revision) return;
     // Count only continuous visible PQ time. Hidden planes intentionally
     // have no presentation ACK while menus or statistics cover the video.
@@ -2137,13 +2153,27 @@ class _HdrViewportState extends State<_HdrViewport> {
   Widget build(BuildContext context) {
     MediaQuery.sizeOf(context);
     WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      return AppKitView(
+        viewType: 'cn.farlink.app/hdr',
+        creationParams: widget.texture,
+        creationParamsCodec: const StandardMessageCodec(),
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        onPlatformViewCreated: (id) {
+          _appKitViewId = id;
+          WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+        },
+      );
+    }
     return const SizedBox.expand();
   }
 
   @override
   void dispose() {
     _probe?.cancel();
-    unawaited(FarlinkNativeBridge.hdrViewport(widget.texture, 0, 0, 0, 0, false));
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      unawaited(FarlinkNativeBridge.hdrViewport(widget.texture, 0, 0, 0, 0, false));
+    }
     super.dispose();
   }
 }
@@ -2177,6 +2207,7 @@ class _VideoViewport extends StatelessWidget {
   const _VideoViewport({
     required this.textureId,
     required this.mobileHdr,
+    required this.macHdr,
     required this.status,
     this.connectionPhase = '',
     this.connectionDetail = '',
@@ -2221,6 +2252,7 @@ class _VideoViewport extends StatelessWidget {
 
   final int? textureId;
   final bool mobileHdr;
+  final Widget? macHdr;
   final String status;
   final String connectionPhase;
   final String connectionDetail;
@@ -2380,6 +2412,9 @@ class _VideoViewport extends StatelessWidget {
             ),
           );
         }
+        final video = mobileHdr
+            ? _AndroidHdrSurface(textureId!)
+            : macHdr ?? Texture(textureId: textureId!, filterQuality: FilterQuality.medium);
         final picture = Center(
           child: SizedBox.fromSize(
             size: fitted,
@@ -2387,10 +2422,7 @@ class _VideoViewport extends StatelessWidget {
                 ? Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (mobileHdr)
-                        _AndroidHdrSurface(textureId!)
-                      else
-                        Texture(textureId: textureId!, filterQuality: FilterQuality.medium),
+                      video,
                       ViewAnnotationSurface(
                         model: annotations,
                         enabled: annotating,
@@ -2400,7 +2432,7 @@ class _VideoViewport extends StatelessWidget {
                   )
                 : _RemotePointerSurface(
                     key: ValueKey(pointerEpoch),
-                    textureId: textureId!,
+                    video: video,
                     size: fitted,
                     shellRemote: shellRemote,
                     shellClipKey: shellClipKey,
@@ -3178,7 +3210,7 @@ typedef _MobilePictureLayout = ({
 class _RemotePointerSurface extends StatefulWidget {
   const _RemotePointerSurface({
     super.key,
-    required this.textureId,
+    required this.video,
     required this.size,
     required this.mobileLayout,
     required this.send,
@@ -3193,7 +3225,7 @@ class _RemotePointerSurface extends StatefulWidget {
     this.onPinchZoom,
     this.onTrackpadScroll,
   });
-  final int textureId;
+  final Widget video;
   final Size size;
   final _MobilePictureLayout? mobileLayout;
   final _RemotePointerDispatch send;
@@ -3784,10 +3816,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
           _send(8, event.localPosition, event.localPanDelta.dx * trackpadGain);
         }
       },
-        child: Texture(
-          textureId: widget.textureId,
-          filterQuality: FilterQuality.medium,
-        ),
+        child: widget.video,
       ),
     );
   }

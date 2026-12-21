@@ -83,9 +83,10 @@ int main() {
   if (TestIncomingConfirmation() != EXIT_SUCCESS) return EXIT_FAILURE;
 
   crossdesk::IncomingSessions sessions;
-  sessions.Connected("a", 12);
+  const auto admission = sessions.Connected("a", 12);
   sessions.Connected("b", 27);
   const auto first = sessions.rows().at("a");
+  if (!admission || admission != first.ticket) return EXIT_FAILURE;
   const auto first_grant = sessions.ClipboardGrant("a");
   const auto other_grant = sessions.ClipboardGrant("b");
   if (!first_grant || !other_grant || first_grant == other_grant ||
@@ -106,7 +107,7 @@ int main() {
   if (!sessions.SetClipboard("a", first.ticket, true)) return EXIT_FAILURE;
   const auto grant = sessions.ClipboardGrant("a");
   if (!grant || grant == first_grant) return EXIT_FAILURE;
-  sessions.Connected("a", 12);
+  if (sessions.Connected("a", 12) != 0) return EXIT_FAILURE;
   const auto* unchanged = sessions.Find("a", first.ticket);
   if (!unchanged || unchanged->connected != first.connected || unchanged->started != first.started ||
       unchanged->clipboard_grant != grant) return EXIT_FAILURE;
@@ -121,7 +122,7 @@ int main() {
 
   if (sessions.RetireReplaced("a", 12) || !sessions.RetireReplaced("a", 13) ||
       sessions.FileTransferTicket("a") || sessions.Find("a", first.ticket)) return EXIT_FAILURE;
-  sessions.Connected("a", 13);
+  if (!sessions.Connected("a", 13)) return EXIT_FAILURE;
   if (sessions.SetClipboard("a", first.ticket, false) || !sessions.ClipboardGrant("a") ||
       sessions.ClipboardGrant("a") == grant) return EXIT_FAILURE;
   if (sessions.Find("a", first.ticket) || !sessions.Find("b", second)) return EXIT_FAILURE;

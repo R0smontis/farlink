@@ -720,11 +720,10 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-        const auto previous = runtime->incoming_sessions_.LastIssuedTicket();
-        runtime->incoming_sessions_.Connected(remote_id, controller_instance);
-        if (runtime->incoming_sessions_.LastIssuedTicket() != previous)
-          new_ticket = runtime->incoming_sessions_.LastIssuedTicket();
-        runtime->preview_subscriptions_.Remove(remote_id);
+        new_ticket = runtime->incoming_sessions_.Connected(remote_id, controller_instance);
+        // ICE can report readiness again on the same transport. The viewer
+        // still owns its acknowledged Main10, quality and pause requests.
+        if (new_ticket) runtime->preview_subscriptions_.Remove(remote_id);
         // Local privacy requires explicit desktop capability. Host info may
         // arrive before Connected; consume that saved capability here.
         const bool automatic_enable = runtime->privacy_sessions_.Connected(
