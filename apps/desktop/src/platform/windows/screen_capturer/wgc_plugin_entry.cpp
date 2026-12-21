@@ -38,6 +38,10 @@ void CrossDeskSetWgcHdr(crossdesk::ScreenCapturer* capturer, bool enabled) {
   capturer->SetHdrEnabled(enabled);
 }
 
+void CrossDeskSetWgcDesktopHdrMapping(crossdesk::ScreenCapturer* capturer, bool enabled) {
+  capturer->SetDesktopHdrMapping(enabled);
+}
+
 bool CrossDeskWgcHdrSource(crossdesk::ScreenCapturer* capturer) {
   return capturer->IsHdrOutputActive();
 }

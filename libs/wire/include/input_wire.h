@@ -596,7 +596,7 @@ class Encoder {
 };
 
 // ---------------------------------------------------------------------------
-// Receiver-side stateful decoder. Tracks per-kind sequence numbers and the
+// Receiver-side stateful decoder. Tracks a shared pointer sequence and the
 // last applied cumulative counters, so reordered packets never move the
 // cursor backwards and dropped packets are recovered exactly by the next
 // cumulative update.
@@ -614,17 +614,10 @@ class Decoder {
     double dy = 0;
   };
 
-  // Sequence gate for absolute moves: returns true when this frame is newer
-  // than every move_abs applied so far. The first frame is always accepted.
-  bool AcceptMoveAbs(uint32_t seq) {
-    if (!seen_move_abs_ ||
-        static_cast<int32_t>(seq - last_move_abs_seq_) > 0) {
-      last_move_abs_seq_ = seq;
-      seen_move_abs_ = true;
-      return true;
-    }
-    return false;
-  }
+  // One sender sequence covers absolute coordinates, relative counters and
+  // clicks. A delayed packet from before a mode change must not move the
+  // cursor after a newer position has already been applied.
+  bool AcceptMoveAbs(uint32_t seq) { return AdvancePointer(seq); }
 
   // Consumes one cumulative relative frame. Frames at or behind the last
   // applied sequence are dropped as duplicates/reorders. An epoch change
@@ -632,10 +625,7 @@ class Decoder {
   RelativeDelta ConsumeRelative(uint32_t seq, int32_t cum_dx, int32_t cum_dy,
                                 uint32_t epoch) {
     RelativeDelta result;
-    if (seen_rel_ && static_cast<int32_t>(seq - last_rel_seq_) <= 0) {
-      return result;  // stale or duplicate
-    }
-    last_rel_seq_ = seq;
+    if (!AdvancePointer(seq)) return result;
     if (!seen_rel_ || epoch != last_epoch_) {
       // First contact or a sender restart: adopt the counters as the new
       // baseline. Injecting the full cumulative displacement here would
@@ -656,8 +646,8 @@ class Decoder {
       result.dy = static_cast<double>(clamped_dy) / kCumulativeScale;
       return result;
     }
-    const int32_t delta_dx = cum_dx - last_cum_dx_;
-    const int32_t delta_dy = cum_dy - last_cum_dy_;
+    const int32_t delta_dx = static_cast<int32_t>(uint32_t(cum_dx) - uint32_t(last_cum_dx_));
+    const int32_t delta_dy = static_cast<int32_t>(uint32_t(cum_dy) - uint32_t(last_cum_dy_));
     last_cum_dx_ = cum_dx;
     last_cum_dy_ = cum_dy;
     result.accepted = true;
@@ -683,10 +673,15 @@ class Decoder {
   }
 
  private:
-  bool seen_move_abs_ = false;
+  bool AdvancePointer(uint32_t seq) {
+    if (seen_pointer_ && static_cast<int32_t>(seq - pointer_seq_) <= 0) return false;
+    seen_pointer_ = true;
+    pointer_seq_ = seq;
+    return true;
+  }
+  bool seen_pointer_ = false;
   bool seen_rel_ = false;
-  uint32_t last_move_abs_seq_ = 0;
-  uint32_t last_rel_seq_ = 0;
+  uint32_t pointer_seq_ = 0;
   uint32_t last_epoch_ = 0;
   int32_t last_cum_dx_ = 0;
   int32_t last_cum_dy_ = 0;

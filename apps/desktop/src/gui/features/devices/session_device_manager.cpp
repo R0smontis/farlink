@@ -601,7 +601,7 @@ const char* SessionDeviceManager::CaptureBackendLabel() const {
 }
 
 void SessionDeviceManager::OnCaptureSubscriptionChanged() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   capture_chroma_dirty_.store(true, std::memory_order_release);
 #endif
 }
@@ -611,7 +611,7 @@ bool SessionDeviceManager::IsHdrOutputActive() const {
 }
 
 void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   // A local viewer preference is independent of the format accepted by
   // incoming viewers. Resolve the latter on the device thread.
   (void)enabled;
@@ -621,24 +621,29 @@ void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
 #endif
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& controllers) {
   // Recheck after codec fallback even if the connection list stays unchanged.
   next_capture_chroma_probe_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   // Capture is shared. A paused file-only peer has no video demand; an
   // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
   bool planar = false, hdr = true, has_viewer = false;
+#ifdef _WIN32
   int short_edge = 0;
-  bool native_size = false;
+  bool native_size = false, mobile_hdr = false;
+#endif
   for (const auto& id : controllers) {
     if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
     const auto sub = owner_.preview_subscriptions_.Get(id);
     if (sub && sub->fps == 0) continue;
     has_viewer = true;
+#ifdef _WIN32
     // Only explicit bounds constrain a shared capture. The largest active
     // viewer wins; an original-quality or legacy viewer needs native pixels.
+    mobile_hdr |= sub && sub->hdr_main10;
     if (!sub || !sub->width || !sub->height) native_size = true;
     else short_edge = (std::max)(short_edge, (std::min)(sub->width, sub->height));
+#endif
     const bool main10 = sub && sub->hdr_main10;
     const int mode = owner_.WithController(id, [main10](MiniRtcPeerPtr* peer, const std::string& wire) {
       if (MiniRtcIsVideo444Enabled(peer, wire.c_str())) return 444;
@@ -647,8 +652,11 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
     planar |= mode == 444;
     hdr &= sub && sub->hdr.value_or(false) && mode == (main10 ? 420 : 444);
   }
+#ifdef _WIN32
   if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
     windows->SetCaptureShortEdge(native_size ? 0 : short_edge);
+  screen_capturer_->SetDesktopHdrMapping(!mobile_hdr);
+#endif
   hdr &= has_viewer;
   screen_capturer_->SetTrueColorEnabled(planar || hdr);
   screen_capturer_->SetHdrEnabled(hdr);
@@ -682,7 +690,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   // Start may reuse the initialized backend after a disconnected interval.
   // Begin a new measurement window before it can deliver its first callback.
   ResetCaptureMetrics();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
   RefreshCaptureChroma(owner_.ConnectedControllers());
 #else
@@ -1182,7 +1190,7 @@ void SessionDeviceManager::UpdateInteractions() {
   }
   // Decide on the device thread from the current controllers. Never hold
   // the connection lock across Stop(): the last frame callback also takes it.
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   // Consume before sampling so a concurrent connection change stays pending.
   const bool chroma_changed = capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
 #endif
@@ -1193,10 +1201,12 @@ void SessionDeviceManager::UpdateInteractions() {
         [](const auto& id) { return id.rfind("lan/", 0) != 0; }), controllers.end());
   }
   bool capture_needed = !controllers.empty();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   if (owner_.screen_capturer_is_started_ && capture_needed &&
       (chroma_changed || std::chrono::steady_clock::now() >= next_capture_chroma_probe_))
     RefreshCaptureChroma(controllers);
+#endif
+#ifdef _WIN32
   const bool allow_auto_start = !super_screen_transitioning_;
 #else
   constexpr bool allow_auto_start = true;

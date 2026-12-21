@@ -73,7 +73,7 @@ final class NativeSession implements AutoCloseable {
     private long handle;
     private volatile long activeHandle;
     private final Object surfaceLock = new Object();
-    private long surfaceGeneration;
+    private volatile long surfaceGeneration;
     private boolean signalReady, joining, started;
     private String connectionMode = "auto";
     void setConnectionMode(String mode) { connectionMode = mode; }
@@ -343,6 +343,9 @@ final class NativeSession implements AutoCloseable {
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
     @SuppressWarnings("unused") private void onNativeEvent(int type, byte[] bytes) {
+        // Capture the surface identity on the render callback, before this
+        // event can queue behind a Surface replacement on the RTC executor.
+        final long renderGeneration = type == 5 ? surfaceGeneration : 0;
         execute(() -> {
             String value = new String(bytes, StandardCharsets.UTF_8);
             try {
@@ -443,7 +446,9 @@ final class NativeSession implements AutoCloseable {
                 else if (type == 5) {
                     int width = event.getInt("width"), height = event.getInt("height");
                     boolean hdr = event.optBoolean("hdr");
-                    ui(() -> listener.videoSize(width, height, hdr));
+                    ui(() -> {
+                        if (renderGeneration == surfaceGeneration) listener.videoSize(width, height, hdr);
+                    });
                 } else if (type == 7) {
                     RemoteNetworkStatistics.Report report = new RemoteNetworkStatistics.Report(event);
                     double now = RemoteNetworkStatistics.now();

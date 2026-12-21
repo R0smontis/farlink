@@ -323,6 +323,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   int Init(const int fps, cb_desktop_data cb) override;
   void SetPrivacyController(PrivacyController* privacy) override { privacy_ = privacy; }
   void SetTrueColorEnabled(bool enabled) override;
+  void SetHdrEnabled(bool enabled) override;
+  bool IsHdrOutputActive() const override { return hdr_source_.load(); }
 
   int Start(bool show_cursor) override;
   int SetCursorCapture(bool show_cursor) override;
@@ -396,6 +398,8 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   bool reconfigure_pending_ = false;
   SCStreamConfiguration* __strong applied_configuration_ = nil;
   bool true_color_enabled_ = false;
+  bool hdr_enabled_ = false;
+  std::atomic<bool> hdr_source_{false};
   std::mutex planar_frames_mutex_;
   minirtc::I444FramePool planar_frames_;
 
@@ -890,6 +894,21 @@ void ScreenCapturerSckImpl::SetTrueColorEnabled(bool enabled) {
   StartOrReconfigureCapturer();
 }
 
+void ScreenCapturerSckImpl::SetHdrEnabled(bool enabled) {
+#if defined(__arm64__) || defined(__aarch64__)
+  if (@available(macOS 15.0, *)) {
+    {
+      std::lock_guard<std::mutex> lock(lock_);
+      if (hdr_enabled_ == enabled) return;
+      hdr_enabled_ = enabled;
+      hdr_source_.store(false);
+      if (!capture_requested_) return;
+    }
+    StartOrReconfigureCapturer();
+  }
+#endif
+}
+
 int ScreenCapturerSckImpl::Destroy() {
   Stop();
   SckHelper *helper_to_release = nil;
@@ -1156,6 +1175,16 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   config.pixelFormat = true_color_enabled_ ? kCVPixelFormatType_32BGRA
                                            : ResolveSck420PixelFormat();
 #endif
+  // Canonical HDR is for a different display, not the local panel's EDR
+  // headroom. xf44 carries the same PQ samples to both HEVC profiles.
+  if (@available(macOS 15.0, *)) {
+    if (hdr_enabled_) {
+      config.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
+      config.pixelFormat = kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+      config.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
+      config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+    }
+  }
   if (GetMacPrivacyCaptureState().revision != revision) {
     lock.unlock();
     RetryPrivacyFilter();
@@ -1182,6 +1211,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
         applied_configuration_.height == config.height &&
         applied_configuration_.showsCursor == config.showsCursor &&
         applied_configuration_.pixelFormat == config.pixelFormat &&
+        CFEqual(applied_configuration_.colorSpaceName, config.colorSpaceName) &&
         applied_configuration_.queueDepth == config.queueDepth &&
         CMTimeCompare(applied_configuration_.minimumFrameInterval, config.minimumFrameInterval) == 0;
     if (same_config) {
@@ -1474,6 +1504,16 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     }
     // Snapshot under the lock for delivery after unlock, when a concurrent
     // switch can change active_stream_id_. No per-frame ID lookup is needed.
+    bool pq = false;
+    if (pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) {
+      if (const auto transfer = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nullptr)) {
+        pq = CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
+        CFRelease(transfer);
+      }
+    }
+    // A reconfiguration can leave one or more old frames in the SCK pool.
+    if (hdr_enabled_ != pq) return;
+    hdr_source_.store(pq);
     stream_id = active_stream_id_;
     invalid_stream_id_logged_ = false;
     if (!received_frame_ && startup_timing_.Pending())

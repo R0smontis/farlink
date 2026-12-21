@@ -80,6 +80,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 wide = mul(float3x3(0.627404, 0.329283, 0.043313,
                                0.069097, 0.919540, 0.011363,
                                0.016391, 0.088013, 0.895596), sc);
+    // The host's SDR brightness slider is already baked into scRGB. For
+    // desktop viewers scale the entire diffuse range together, then return
+    // smoothly to the original HDR peaks. Never clamp channels separately.
+    if (hdr10 > 1.5) {
+      float gain = min(1.0, (203.0 / 80.0) * inverse_sdr_white);
+      float peak = max(sc.r, max(sc.g, sc.b));
+      float diffuse = 1.0 / inverse_sdr_white;
+      wide *= lerp(gain, 1.0, smoothstep(diffuse, max(12.5, diffuse * 2.0), peak));
+    }
     float3 lm = pow(saturate(wide * (80.0 / 10000.0)), 0.1593017578125);
     float3 pq = pow((0.8359375 + 18.8515625 * lm) / (1.0 + 18.6875 * lm), 78.84375);
     float y = dot(pq, float3(0.2627, 0.6780, 0.0593));
@@ -177,7 +186,7 @@ class ScRgbNormalizer {
 
   ID3D11Texture2D* Convert(ID3D11Texture2D* source,
                            const SdrNormalization& normalization, bool hdr10 = false,
-                           int short_edge = 0) {
+                           int short_edge = 0, bool desktop_hdr_mapping = false) {
     if (!source || !normalization.normalize || !Initialize()) return nullptr;
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
@@ -192,7 +201,7 @@ class ScRgbNormalizer {
     }
 
     hdr_detail::ShaderConstants constants{};
-    constants.hdr10 = hdr10 ? 1.0f : 0.0f;
+    constants.hdr10 = hdr10 ? (desktop_hdr_mapping ? 2.0f : 1.0f) : 0.0f;
     constants.resized = width != desc.Width || height != desc.Height ? 1.0f : 0.0f;
     constants.inverse_sdr_white =
         1.0f / (normalization.sdr_white_scale > 0.0f

@@ -427,7 +427,7 @@ private final class FarlinkPQRenderer {
     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     encoder.endEncoding()
     if let drawable {
-      drawable.addPresentedHandler { d in if d.presentedTime > 0 { presented() } }
+      drawable.addPresentedHandler { _ in presented() }
       buffer.present(drawable)
     }
     buffer.addCompletedHandler { command in
@@ -442,10 +442,12 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let hdrLock = NSLock()
   private let hdrQueue = DispatchQueue(label: "cn.farlink.video.pq", qos: .userInteractive)
   private var hdrPending: CVPixelBuffer?
+  private var lastHdrImage: CVPixelBuffer?
   private var hdrLayer: CAMetalLayer?
   private var hdrVisible = false
   private var hdrHeadroom: Float = 1
   private var hdrStatus = 0
+  private var hdrFailures = 0
   private lazy var renderer = FarlinkPQRenderer()
   private let hdrSlots = DispatchSemaphore(value: 2)
 
@@ -477,9 +479,17 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     CATransaction.commit()
     hdrLock.lock()
     defer { hdrLock.unlock() }
+    let headroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
+    // Static desktops may send no further frames after a menu closes or
+    // the display gains EDR headroom. Reuse the last buffer, not a copy.
+    if (visible != hdrVisible || (visible && headroom != hdrHeadroom)),
+       hdrPending == nil, let image = lastHdrImage {
+      hdrPending = image
+      hdrQueue.async { [weak self] in self?.displayHdr() }
+    }
     hdrLayer = layer
     hdrVisible = visible
-    hdrHeadroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
+    hdrHeadroom = headroom
     return hdrStatus
   }
 
@@ -488,8 +498,10 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     let old = hdrLayer
     hdrLayer = nil
     hdrPending = nil
+    lastHdrImage = nil
     hdrVisible = false
     hdrStatus = 0
+    hdrFailures = 0
     hdrLock.unlock()
     old?.removeFromSuperlayer()
   }
@@ -498,6 +510,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     hdrLock.lock()
     let schedule = hdrPending == nil
     hdrPending = image
+    lastHdrImage = image
     hdrLock.unlock()
     if schedule { hdrQueue.async { [weak self] in self?.displayHdr() } }
   }
@@ -526,8 +539,15 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     }, finished: { [self] success, preview in
       hdrSlots.signal()
       hdrLock.lock()
-      if !success && layer != nil && hdrLayer === layer && hdrVisible { hdrStatus = -1 }
-      let publishPreview = !hdrVisible
+      // Composited CAMetalLayers need not provide presentation timestamps.
+      // A completed command containing present() is also a valid submission.
+      // A resize or transient drawable shortage is not a display failure.
+      if let layer, hdrLayer === layer && hdrVisible {
+        hdrFailures = success ? 0 : hdrFailures + 1
+        if success { hdrStatus = 1 }
+        else if hdrFailures >= 3 { hdrStatus = -1 }
+      }
+      let publishPreview = !hdrVisible && lastHdrImage != nil
       hdrLock.unlock()
       if success && publishPreview, let preview { publish(preview) }
     })
@@ -659,6 +679,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   private var pointerLocked = false
   private var cursorHiddenForLock = false
   private var pointerLockMonitor: Any?
+  private var savedMouseCoalescing: Bool?
   private var pointerEscapeMonitor: Any?
   private var pointerLockObservers: [NSObjectProtocol] = []
   private var remoteCursor: NSCursor?
@@ -1064,6 +1085,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
       return false
     }
     guard sessionHasFocus, systemKeyTap == nil else { return true }
+    if savedMouseCoalescing == nil {
+      savedMouseCoalescing = NSEvent.isMouseCoalescingEnabled
+      NSEvent.isMouseCoalescingEnabled = false
+    }
     let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
       | (CGEventMask(1) << CGEventType.keyUp.rawValue)
     let callback: CGEventTapCallBack = { _, type, event, context in
@@ -1154,6 +1179,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
   }
 
   private func stopSystemKeyTap() {
+    if let saved = savedMouseCoalescing {
+      NSEvent.isMouseCoalescingEnabled = saved
+      savedMouseCoalescing = nil
+    }
     stopCapsLockHidMonitor()
     if let tap = systemKeyTap {
       CGEvent.tapEnable(tap: tap, enable: false)
@@ -1273,10 +1302,16 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate {
             event.window == nil || event.window === win else {
         return event
       }
-      if event.deltaX != 0 || event.deltaY != 0 {
-        self.channel.invokeMethod("onRelativeMouseDelta", arguments: [
-          "dx": Double(event.deltaX), "dy": Double(event.deltaY),
-        ])
+      // Send device counts while locked, not the local desktop's velocity
+      // curve. Trackpads and synthetic events may lack the raw fields.
+      let cg = event.cgEvent
+      let rawX = CGEventField(rawValue: 170).flatMap { cg?.getDoubleValueField($0) } ?? 0
+      let rawY = CGEventField(rawValue: 171).flatMap { cg?.getDoubleValueField($0) } ?? 0
+      let raw = rawX != 0 || rawY != 0
+      let dx = raw ? rawX : Double(event.deltaX)
+      let dy = raw ? rawY : Double(event.deltaY)
+      if dx != 0 || dy != 0 {
+        self.channel.invokeMethod("onRelativeMouseDelta", arguments: ["dx": dx, "dy": dy])
       }
       return event
     }) else {

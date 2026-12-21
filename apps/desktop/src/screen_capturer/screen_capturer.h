@@ -73,6 +73,9 @@ class ScreenCapturer {
   virtual const char* CaptureBackendLabel() const { return ""; }
   virtual void SetHdrEnabled(bool enabled) { (void)enabled; }
   virtual bool IsHdrOutputActive() const { return false; }
+  // Appended after existing plugin slots. Main10 surfaces own their display
+  // mapping, whereas desktop PQ output targets 203-nit diffuse white.
+  virtual void SetDesktopHdrMapping(bool enabled) { (void)enabled; }
 };
 }  // namespace crossdesk
 #endif

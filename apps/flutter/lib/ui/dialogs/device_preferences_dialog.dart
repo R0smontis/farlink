@@ -201,7 +201,7 @@ class _DevicePreferencesDialogState
               ),
             ],
             const SizedBox(height: 14),
-            const Text('按线路分别记忆画质和帧率'),
+            const Text('按线路分别记忆画质、帧率和 HDR'),
             const SizedBox(height: 8),
             Row(children: [
               for (final entry in routeNames.entries) ...[
@@ -230,7 +230,8 @@ class _DevicePreferencesDialogState
                     child: _ChoiceChip(
                       label: label,
                       selected: _quality.preset == preset,
-                      onTap: () => setState(() => _profiles[_route] = RouteQuality(preset, _quality.fps)),
+                      onTap: () => setState(() => _profiles[_route] =
+                          RouteQuality(preset, _quality.fps, hdr: _quality.hdr)),
                     ),
                   ),
                   if (preset != 4) const SizedBox(width: 6),
@@ -255,13 +256,26 @@ class _DevicePreferencesDialogState
                       label: '$fps fps',
                       selected: _quality.fps == fps,
                       onTap: () => setState(() => _profiles[_route] =
-                          RouteQuality(_quality.preset, fps, customBps: _quality.customBps)),
+                          RouteQuality(_quality.preset, fps, customBps: _quality.customBps, hdr: _quality.hdr)),
                     ),
                   ),
                   if (fps != _fpsOptions.last) const SizedBox(width: 6),
                 ],
               ],
             ),
+            const SizedBox(height: 14),
+            Row(children: [
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('HDR 画质', style: TextStyle(fontSize: 12.5,
+                    fontWeight: FontWeight.w600, color: tokens.textPrimary)),
+                const Text('连接时自动请求 HDR，不支持时使用 SDR。', style: TextStyle(fontSize: 12)),
+              ])),
+              ShadSwitch(
+                key: const ValueKey('route-hdr'),
+                value: _quality.hdr ?? false,
+                onChanged: (enabled) => setState(() => _profiles[_route] = _quality.withHdr(enabled)),
+              ),
+            ]),
             if (_errorText != null) ...[
               const SizedBox(height: 10),
               Text(

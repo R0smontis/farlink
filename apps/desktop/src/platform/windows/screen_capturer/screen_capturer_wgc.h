@@ -31,6 +31,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
   void SetHdrEnabled(bool enabled) override { hdr_enabled_.store(enabled); }
   bool WantsHdr10() const override { return hdr_enabled_.load() && true_color_.load(); }
+  void SetDesktopHdrMapping(bool enabled) override { desktop_hdr_mapping_.store(enabled); }
+  bool DesktopHdrMapping() const override { return desktop_hdr_mapping_.load(); }
   bool IsHdrOutputActive() const override { return hdr_source_.load(); }
   int Stop() override;
   int SetCursorCapture(bool enabled) override;
@@ -72,6 +74,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
 
   std::atomic<bool> true_color_{false};
   std::atomic<bool> hdr_enabled_{false};
+  std::atomic<bool> desktop_hdr_mapping_{false};
   std::atomic<bool> hdr_source_{false};
   minirtc::I444FramePool planar_frames_;
   int fps_ = 60;

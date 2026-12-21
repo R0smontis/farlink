@@ -29,6 +29,15 @@ void ScreenCapturerSck::SetTrueColorEnabled(bool enabled) {
     screen_capturer_sck_impl_->SetTrueColorEnabled(enabled);
 }
 
+void ScreenCapturerSck::SetHdrEnabled(bool enabled) {
+  hdr_enabled_ = enabled;
+  if (screen_capturer_sck_impl_) screen_capturer_sck_impl_->SetHdrEnabled(enabled);
+}
+
+bool ScreenCapturerSck::IsHdrOutputActive() const {
+  return screen_capturer_sck_impl_ && screen_capturer_sck_impl_->IsHdrOutputActive();
+}
+
 int ScreenCapturerSck::Init(const int fps, cb_desktop_data cb) {
   if (cb) {
     on_data_ = cb;
@@ -40,6 +49,7 @@ int ScreenCapturerSck::Init(const int fps, cb_desktop_data cb) {
   screen_capturer_sck_impl_ = CreateScreenCapturerSck();
   screen_capturer_sck_impl_->SetPrivacyController(privacy_);
   screen_capturer_sck_impl_->SetTrueColorEnabled(true_color_enabled_);
+  screen_capturer_sck_impl_->SetHdrEnabled(hdr_enabled_);
   const int ret = screen_capturer_sck_impl_->Init(fps, on_data_);
   if (ret != 0) {
     screen_capturer_sck_impl_.reset();

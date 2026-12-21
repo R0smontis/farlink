@@ -79,6 +79,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
     hdr_enabled_.store(enabled, std::memory_order_relaxed);
   }
   bool IsHdrOutputActive() const override { return hdr_source_.load(); }
+  void SetDesktopHdrMapping(bool enabled) override { desktop_hdr_mapping_.store(enabled); }
 
  private:
   int SwitchToLocked(int monitor_index);
@@ -141,6 +142,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<bool> true_color_{false};
   std::atomic<int> capture_short_edge_{0};
   std::atomic<bool> hdr_enabled_{false};
+  std::atomic<bool> desktop_hdr_mapping_{false};
   std::atomic<bool> hdr_source_{false};
   minirtc::I444FramePool planar_frames_;
   int fps_ = 60;

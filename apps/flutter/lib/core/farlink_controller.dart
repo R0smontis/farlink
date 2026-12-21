@@ -599,6 +599,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   final _routes = RoutePreferences();
   File? _androidPreferences;
   (String, int?, String)? _appliedRoute;
+  (String, int?, String)? _appliedHdrRoute;
   String? _profileKey;
   RouteQuality? _initialQuality;
 
@@ -1260,6 +1261,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _profileKey = key;
     _initialQuality = fallback;
     _appliedRoute = null;
+    _appliedHdrRoute = null;
     final fallbackTitle = host.isEmpty
         ? remoteId
         : host.contains(':')
@@ -3283,6 +3285,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       state.sessionOverrides,
     );
     _appliedRoute = null;
+    _appliedHdrRoute = null;
     _initialQuality = null;
     _profileKey = null;
     overrides[sessionId] = RemoteSessionState(
@@ -4396,6 +4399,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (_ffi != null || _androidPreferences != null) _saveLocalUiPrefs();
     if (_profileKey == key) {
       _appliedRoute = null;
+      _appliedHdrRoute = null;
       _syncRouteQuality(state.activeSession);
     }
   }
@@ -4403,13 +4407,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void _syncRouteQuality(RemoteSessionState? s) {
     if (s == null || !s.isConnected) {
       _appliedRoute = null;
+      _appliedHdrRoute = null;
       return;
     }
     if (state.mobileViewer && (!s.supportsVideoSettings || _mobilePlatform != 'android')) return;
     final route = s.lanAddress.isNotEmpty ? 'lan' : s.traversal;
     if (!routeNames.containsKey(route)) return;
     final binding = (s.remoteId, s.media.binding, route);
-    if (binding == _appliedRoute) return;
+    if (binding == _appliedRoute) {
+      if (_profileKey != null) _restoreRouteHdr(s, binding, _profileKey!);
+      return;
+    }
     final device = _deviceForSession(s.remoteId, s.lanDeviceId, s.lanAddress, s.lanPort);
     final key = _routeKey(device?.id ?? (s.lanAddress.isEmpty ? s.remoteId : 'lan:${s.lanAddress}:${s.lanPort}'));
     if (key != _profileKey) _initialQuality = null;
@@ -4420,9 +4428,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _appliedRoute = binding;
     if (state.mobileViewer) {
       final currentBps = s.bitrateCapBps > 0 ? s.bitrateCapBps : presetBitrates[s.qualityPreset.clamp(0, 4)];
-      if (s.qualityPreset == target.preset && s.targetFps == target.fps && currentBps == target.bitrate) return;
-      unawaited(_applyMobileQuality(s, target, remember: false));
+      if (s.qualityPreset == target.preset && s.targetFps == target.fps && currentBps == target.bitrate) {
+        _restoreRouteHdr(s, binding, key);
+      } else {
+        unawaited(_applyMobileQuality(s, target, remember: false).then((_) {
+          if (!mounted || binding != _appliedRoute) return;
+          final current = state.activeSession;
+          if (current != null) _restoreRouteHdr(current, binding, key);
+        }));
+      }
     } else {
+      _restoreRouteHdr(s, binding, key);
       if (!s.relayQualityThrottled && s.qualityPreset == target.preset &&
           s.targetFps == target.fps && s.bitrateCapBps == target.bitrate &&
           s.customBitrateEnabled == (target.customBps != null)) {
@@ -4438,11 +4454,40 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
+  void _restoreRouteHdr(RemoteSessionState session, (String, int?, String) binding, String key) {
+    if (_appliedHdrRoute == binding || !session.isConnected) return;
+    if (state.mobileViewer) {
+      if (session.media.hdrUnavailable == null) return;
+    } else if (session.media.binding == null || !session.supportsVideoSettings) {
+      return;
+    }
+    final profile = _initialQuality;
+    if (profile == null) return;
+    final desired = _routes.quality(key, binding.$3, profile).hdr;
+    if (desired == true && !state.mobileViewer && session.media.trueColorUnavailable != null) return;
+    _appliedHdrRoute = binding;
+    if (desired == null || desired == session.media.hdrRequested ||
+        (desired && state.mobileViewer && session.media.hdrUnavailable != '')) {
+      return;
+    }
+    // Never retry a rejected display automatically on every snapshot.
+    scheduleMicrotask(() {
+      if (!mounted || binding != _appliedRoute || binding != _appliedHdrRoute) return;
+      final current = state.activeSession;
+      if (current == null || !current.isConnected || current.remoteId != binding.$1 ||
+          current.media.binding != binding.$2 || current.media.hdrRequested == desired ||
+          _profileKey != key || _routes.quality(key, binding.$3, profile).hdr != desired) {
+        return;
+      }
+      _requestHdr(current, desired);
+    });
+  }
+
   void _rememberQuality(RouteQuality value) {
     final key = _profileKey;
     final route = _appliedRoute?.$3;
     if (key == null || route == null) return;
-    _routes.save(key, route, value);
+    _routes.save(key, route, value.withHdr(value.hdr ?? _routes.quality(key, route, value).hdr));
     _saveLocalUiPrefs();
   }
 
@@ -5210,10 +5255,25 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   void setSessionTrueColor(RemoteSessionState expected, bool enabled) {
+    if (!enabled && expected.media.hdrRequested) _rememberHdr(expected, false);
     _reconnectSessionMedia(expected, {'op': 'set_true_color', 'enabled': enabled});
   }
 
+  void _rememberHdr(RemoteSessionState session, bool enabled) {
+    final route = _appliedRoute;
+    final key = _profileKey;
+    if (key == null || route == null || route.$1 != session.remoteId || route.$2 != session.media.binding) return;
+    _appliedHdrRoute = route;
+    final quality = _routes.quality(key, route.$3, _initialQuality!);
+    _rememberQuality(quality.withHdr(enabled));
+  }
+
   void setSessionHdr(RemoteSessionState expected, bool enabled) {
+    _rememberHdr(expected, enabled);
+    _requestHdr(expected, enabled);
+  }
+
+  void _requestHdr(RemoteSessionState expected, bool enabled) {
     if (_mobilePlatform == 'android') {
       if (expected.remoteId != state.activeSessionId) return;
       unawaited(_mobileSetting(expected, 'hdr', {'enabled': enabled}, (s) => s));

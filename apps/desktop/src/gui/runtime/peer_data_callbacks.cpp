@@ -518,7 +518,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     auto status = nlohmann::json{{"type", "deskhub_preview_status"},
         {"version", subscription->version}, {"request_id", subscription->request_id},
         {"accepted", accepted}};
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
     if (subscription->hdr.value_or(false)) {
       status["hdr_source"] = runtime->devices_.IsHdrOutputActive();
       status["hdr_444"] = MiniRtcIsVideo444Enabled(bound_peer, wire_id.c_str());
@@ -1467,6 +1467,7 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
     ScopedWindowsPhysicalCoordinates physical_coordinates;
     std::optional<POINT> target_pt;
     const auto& mouse = remote_action.m;
+    const bool motion = mouse.flag == MouseFlag::move || mouse.flag == MouseFlag::move_relative;
     if (mouse.flag != MouseFlag::move_relative && mouse.position != MousePosition::current) {
       const auto bounds = devices_.DisplayBoundsAt(display);
       int x = 0, y = 0;
@@ -1484,8 +1485,12 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
         [&] {
           const bool active = IsCurrentSessionUserDesktopActive();
           const bool consent = windows_consent_ui_.load();
+          // A move must never wait for the game's window procedure. Keep
+          // full point hit-testing for clicks/scroll, and preserve UIPI's
+          // explicit zero-insertion fallback and secure-desktop checks.
           return PreferUserDesktopInput(active, consent,
-              active && !consent && MouseTargetNeedsElevatedInput(target_pt));
+              active && !consent && (motion ? ForegroundWindowNeedsElevatedInput()
+                                            : MouseTargetNeedsElevatedInput(target_pt)));
         },
         [&] {
           return SendUserDesktopEvent([&] {
@@ -1586,7 +1591,12 @@ bool GuiRuntime::DecodeBinaryInput(const std::string& remote_id,
       break;
     }
     case input_wire::Kind::mouse_button: {
-      if (!decoded.button_has_cumulative) break;
+      if (!decoded.button_has_cumulative) {
+        // Button edges are reliable, positions are not. Deliver an older
+        // edge without rewinding a newer motion sample from the other lane.
+        if (!decoder.AcceptMoveAbs(decoded.seq)) decoded.action.m.position = MousePosition::current;
+        break;
+      }
       // Click batch boundary: flush any motion still missing from the
       // unreliable stream before the click. The flush advances the relative
       // sequence gate past the click's own sequence, which also makes

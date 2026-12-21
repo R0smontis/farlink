@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <utility>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace crossdesk {
 
@@ -400,6 +403,9 @@ InputOutcome RemoteInputDispatcher::Execute(const Item& item) {
 }
 
 void RemoteInputDispatcher::Run() {
+#ifdef _WIN32
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
   std::unique_lock lock(mutex_);
   for (;;) {
     auto next = NextLocked();

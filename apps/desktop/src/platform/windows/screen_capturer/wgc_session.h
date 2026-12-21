@@ -23,6 +23,7 @@ class WgcSession {
     virtual ~wgc_session_observer() {}
     virtual void OnFrame(const wgc_session_frame& frame, int id) = 0;
     virtual bool WantsHdr10() const = 0;
+    virtual bool DesktopHdrMapping() const = 0;
   };
 
  public:

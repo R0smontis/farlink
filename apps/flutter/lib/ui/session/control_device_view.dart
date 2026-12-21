@@ -2101,6 +2101,7 @@ class _HdrViewportState extends State<_HdrViewport> {
   Timer? _probe;
   int _revision = 0;
   int _reported = 0;
+  final _waitingForOutput = Stopwatch();
 
   Future<void> _sync() async {
     if (!mounted) return;
@@ -2109,11 +2110,21 @@ class _HdrViewportState extends State<_HdrViewport> {
     final origin = box.localToGlobal(Offset.zero);
     final ratio = View.of(context).devicePixelRatio;
     final revision = ++_revision;
-    final status = await FarlinkNativeBridge.hdrViewport(
+    var status = await FarlinkNativeBridge.hdrViewport(
       widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
       (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible,
     );
     if (!mounted || revision != _revision) return;
+    // Count only continuous visible PQ time. Hidden planes intentionally
+    // have no presentation ACK while menus or statistics cover the video.
+    if (widget.visible && status == 0) {
+      _waitingForOutput.start();
+      if (_waitingForOutput.elapsed >= const Duration(seconds: 6)) status = -1;
+    } else {
+      _waitingForOutput
+        ..stop()
+        ..reset();
+    }
     if (status != 0 && status != _reported) {
       _reported = status;
       widget.onResult(status > 0);

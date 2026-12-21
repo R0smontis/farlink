@@ -8,6 +8,7 @@
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
 #include <windows.h>
+#include <imm.h>
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
@@ -831,6 +832,10 @@ class FarlinkNativePlugin::PointerState final {
     key_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandleW(nullptr), 0);
     if (!key_hook_) return false;
     hook_owner_ = this;
+    // Only the focused remote viewport bypasses local composition. Restore
+    // each window's original input context on blur, dialogs and teardown.
+    root_ime_ = ImmAssociateContext(root_, nullptr);
+    if (view_ != root_) view_ime_ = ImmAssociateContext(view_, nullptr);
     ++capture_generation_;
     return true;
   }
@@ -840,6 +845,9 @@ class FarlinkNativePlugin::PointerState final {
     hook_owner_ = nullptr;
     UnhookWindowsHookEx(key_hook_);
     key_hook_ = nullptr;
+    if (root_ime_ && IsWindow(root_)) ImmAssociateContext(root_, root_ime_);
+    if (view_ime_ && IsWindow(view_)) ImmAssociateContext(view_, view_ime_);
+    root_ime_ = view_ime_ = nullptr;
     captured_keys_.fill(false);
     // A pending down can be discarded. A down already sent to Dart needs an up
     // even if the physical release now goes to a different window.
@@ -892,7 +900,14 @@ class FarlinkNativePlugin::PointerState final {
       if (ctrl && alt && (pointer_locked_ || vk == VK_DELETE)) {
         return false;
       }
-      if (!win_key && !win_held && vk != VK_SNAPSHOT && !alt_chord &&
+      // TSF IMEs can process printable keys before Flutter even when the
+      // IMM context is detached. Own both edges here, but leave Ctrl/AltGr
+      // chords to the session shortcut resolver.
+      const bool text_key = !ctrl && !alt &&
+          ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
+           (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) || (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
+           (vk >= VK_OEM_4 && vk <= VK_OEM_8) || vk == VK_OEM_102 || vk == VK_SPACE);
+      if (!text_key && !win_key && !win_held && vk != VK_SNAPSHOT && !alt_chord &&
           !(vk == VK_ESCAPE && ctrl)) return false;
       // Do not swallow a repeat/up whose initial down went to the local app.
       if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) return false;
@@ -1077,6 +1092,8 @@ class FarlinkNativePlugin::PointerState final {
   HWND locked_hwnd_ = nullptr;
   inline static thread_local PointerState* hook_owner_ = nullptr;
   HHOOK key_hook_ = nullptr;
+  HIMC root_ime_ = nullptr;
+  HIMC view_ime_ = nullptr;
   bool capture_system_keys_ = false;
   WPARAM capture_generation_ = 0;
   std::array<bool, 256> captured_keys_{};

@@ -4423,14 +4423,16 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (s->hdr_enabled_ && s->hdr_request_id_ && !s->media_paused_for_file_only_) {
         const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(s->GetVideoRenderer());
         const auto video = renderer ? renderer->MediaOutput() : core_detail::CoreVideoBridge::Output{};
-        if (video.hdr_input && video.decoded_bits == 10 && s->hdr_presented_) {
+        // The stream deadline measures negotiation, not visibility. The
+        // native plane is intentionally hidden while menus or stats cover
+        // it. Only a renderer failure may reject an established PQ input.
+        if (video.hdr_input && video.decoded_bits == 10) {
           s->hdr_wait_since_ = {};
         } else if (s->hdr_wait_since_ == std::chrono::steady_clock::time_point{}) {
           s->hdr_wait_since_ = now;
         } else if (now - s->hdr_wait_since_ > std::chrono::seconds(6)) {
           const auto* status = s->hdr_status_.load();
-          SetHdr(*s, false, video.hdr_input ? "hdr_output_unavailable" :
-              status ? status : "hdr_stream_unavailable");
+          SetHdr(*s, false, status ? status : "hdr_stream_unavailable");
           BumpVersion();
         }
       }

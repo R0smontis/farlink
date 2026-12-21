@@ -1261,7 +1261,7 @@ INPUT BuildAbsoluteMouseMoveInput(int x, int y) {
   input.mi.dy =
       NormalizeAbsoluteMouseCoordinate(y, virtual_top, virtual_height);
   input.mi.dwFlags =
-      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
   return input;
 }
 
@@ -1285,7 +1285,7 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
     rel_input.type = INPUT_MOUSE;
     rel_input.mi.dx = static_cast<LONG>(request.x);
     rel_input.mi.dy = static_cast<LONG>(request.y);
-    rel_input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    rel_input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
     rel_input.mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
     inputs.push_back(rel_input);
   } else {

@@ -1,5 +1,6 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/route_preferences.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/connect_dialogs.dart';
@@ -87,6 +88,17 @@ Widget _wrap(Widget child, _FixesTestController ctrl) {
 }
 
 void main() {
+  test('HDR route intent survives restart without changing legacy profiles or other devices', () {
+    final prefs = RoutePreferences();
+    const fallback = RouteQuality(0, 120);
+    prefs.save('host-a', 'lan', const RouteQuality(0, 120, hdr: true));
+    prefs.save('host-a', 'relay', const RouteQuality(3, 30, hdr: false));
+    final restored = RoutePreferences()..load(prefs.toJson());
+    expect(restored.quality('host-a', 'lan', fallback).hdr, isTrue);
+    expect(restored.quality('host-a', 'relay', fallback).hdr, isFalse);
+    expect(restored.quality('host-b', 'lan', fallback).hdr, isNull);
+    expect(RouteQuality.parse({'preset': 0, 'fps': 120})?.hdr, isNull);
+  });
   testWidgets(
     'PermissionGuideBar hides when all permissions granted and supports dismiss',
     (tester) async {
@@ -262,6 +274,10 @@ void main() {
 
     await tester.tap(find.text('中继'));
     await tester.pump();
+    final hdrSwitch = find.byKey(const ValueKey('route-hdr'));
+    await tester.ensureVisible(hdrSwitch);
+    await tester.tap(hdrSwitch);
+    await tester.pump();
     await tester.tap(find.text('120 fps'));
     await tester.pump();
     await tester.tap(find.text('保存'));
@@ -270,6 +286,9 @@ void main() {
     expect(ctrl.prefUpdates.single.deviceId, '300000003');
     expect(ctrl.prefUpdates.single.connectionMode, 'relay');
     expect(ctrl.deviceQuality(device, 'relay').fps, 120);
+    expect(ctrl.deviceQuality(device, 'relay').hdr, isTrue);
+    expect(ctrl.deviceQuality(device, 'lan').hdr, isNot(isTrue));
+    expect(ctrl.deviceQuality(device, 'direct').hdr, isNot(isTrue));
     expect(ctrl.deviceQuality(device, 'direct').fps, 60);
     expect(ctrl.deviceQuality(device, 'lan').fps, 60);
   });

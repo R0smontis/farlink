@@ -945,6 +945,7 @@ bool ScreenCapturerWin::TryStartBackend(
       dxgi->SetCaptureShortEdge(super_screen_requested_.load() ? 0 : capture_short_edge_);
     candidate->SetTrueColorEnabled(true_color_);
     candidate->SetHdrEnabled(hdr_enabled_.load());
+    candidate->SetDesktopHdrMapping(desktop_hdr_mapping_);
     std::lock_guard alias_lock(alias_mutex_);
     ret = session_gen == session_virtual_generation_ ? candidate->Start(show_cursor) : -1;
     if (ret == 0) {

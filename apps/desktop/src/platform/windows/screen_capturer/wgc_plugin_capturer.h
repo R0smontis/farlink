@@ -85,6 +85,9 @@ class WgcPluginCapturer final : public ScreenCapturer {
   void SetHdrEnabled(bool enabled) override {
     if (set_hdr_fn_) set_hdr_fn_(impl_, enabled);
   }
+  void SetDesktopHdrMapping(bool enabled) override {
+    if (set_mapping_fn_) set_mapping_fn_(impl_, enabled);
+  }
   bool IsHdrOutputActive() const override {
     return hdr_source_fn_ && hdr_source_fn_(impl_);
   }
@@ -122,6 +125,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
     set_color_fn_ = reinterpret_cast<decltype(set_color_fn_)>(
         GetProcAddress(module, "CrossDeskSetWgcTrueColor"));
     set_hdr_fn_ = reinterpret_cast<decltype(set_hdr_fn_)>(GetProcAddress(module, "CrossDeskSetWgcHdr"));
+    set_mapping_fn_ = reinterpret_cast<decltype(set_mapping_fn_)>(
+        GetProcAddress(module, "CrossDeskSetWgcDesktopHdrMapping"));
     hdr_source_fn_ = reinterpret_cast<decltype(hdr_source_fn_)>(GetProcAddress(module, "CrossDeskWgcHdrSource"));
     set_cursor_fn_ = reinterpret_cast<SetCursorFn>(
         GetProcAddress(module, "CrossDeskSetWgcCursorCapture"));
@@ -137,6 +142,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   decltype(&CrossDeskSwitchWgcKeyed) switch_keyed_ = nullptr;
   decltype(&CrossDeskSetWgcTrueColor) set_color_fn_ = nullptr;
   decltype(&CrossDeskSetWgcHdr) set_hdr_fn_ = nullptr;
+  decltype(&CrossDeskSetWgcDesktopHdrMapping) set_mapping_fn_ = nullptr;
   decltype(&CrossDeskWgcHdrSource) hdr_source_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;

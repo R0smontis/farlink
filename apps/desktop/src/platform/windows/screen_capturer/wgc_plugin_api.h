@@ -30,6 +30,8 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcTrueColor(
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcHdr(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcHdrSource(crossdesk::ScreenCapturer* capturer);
+CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcDesktopHdrMapping(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcCursorCapture(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSwitchWgcKeyed(

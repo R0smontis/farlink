@@ -259,6 +259,20 @@ void RunWarpChecks() {
            std::abs(static_cast<int>((word >> 20) & 1023) - 512) <= 1,
            "scRGB light level did not survive the ST 2084 conversion");
   }
+  // Host SDR white at 480 nits should not wash out desktop HDR controls.
+  // Main10 keeps the absolute code path tested above.
+  auto* mapped = normalizer.Convert(hdr_source.Get(),
+      crossdesk::PlanSdrNormalization(true, true, 6000), true, 0, true);
+  Expect(mapped != nullptr, "desktop PQ reference mapping failed");
+  const auto desktop = ReadBgra(device.Get(), context.Get(), mapped, kHdrWidth, kHdrHeight);
+  auto y_code = [&](const auto& bytes, int i) {
+    uint32_t word;
+    std::memcpy(&word, bytes.data() + 4 * i, sizeof(word));
+    return static_cast<int>(word & 1023);
+  };
+  Expect(y_code(desktop, 0) == 0 && y_code(desktop, 2) < y_code(desktop, 3) &&
+         y_code(desktop, 3) < y_code(desktop, 4) && y_code(desktop, 4) < 590 &&
+         y_code(desktop, 6) == y_code(pq, 6), "desktop mapping lost SDR detail or HDR peaks");
   auto* restored = normalizer.Convert(hdr_source.Get(), hdr_plan);
   Expect(restored && ReadBgra(device.Get(), context.Get(), restored, kHdrWidth, kHdrHeight) == hdr,
          "switching HDR off must restore the original SDR image at unchanged geometry");

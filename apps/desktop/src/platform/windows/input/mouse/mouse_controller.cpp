@@ -172,7 +172,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     // read the same relative motion through the HID path; the desktop
     // cursor moves by the same amount and is clamped by Windows itself at
     // the virtual screen edge, exactly like a physical mouse.
-    ip.mi.dwFlags = MOUSEEVENTF_MOVE;
+    ip.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
     ip.mi.dwExtraInfo = kInjectedMouseInputMarker;
     const UINT rel_sent = SendInputOnUserDesktop(ip);
     if (rel_sent != 1) {
@@ -279,7 +279,8 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     };
     ip.mi.dx = to_absolute(remote_action.m.x, display.width, display.left, virtual_left, virtual_width);
     ip.mi.dy = to_absolute(remote_action.m.y, display.height, display.top, virtual_top, virtual_height);
-    ip.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    ip.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK |
+                     MOUSEEVENTF_MOVE_NOCOALESCE;
   }
   ip.mi.dwExtraInfo = kInjectedMouseInputMarker;
   const UINT sent = SendInputOnUserDesktop(ip);

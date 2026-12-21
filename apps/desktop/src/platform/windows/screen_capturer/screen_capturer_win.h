@@ -80,6 +80,11 @@ class ScreenCapturerWin : public ScreenCapturer {
     std::lock_guard lock(impl_mutex_);
     if (impl_) impl_->SetHdrEnabled(enabled);
   }
+  void SetDesktopHdrMapping(bool enabled) override {
+    std::lock_guard lock(impl_mutex_);
+    desktop_hdr_mapping_ = enabled;
+    if (impl_) impl_->SetDesktopHdrMapping(enabled);
+  }
   bool IsHdrOutputActive() const override {
     std::lock_guard lock(impl_mutex_);
     return impl_ && impl_->IsHdrOutputActive();
@@ -114,6 +119,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Lock order: impl_mutex_ before alias_mutex_; never the reverse.
   mutable std::mutex impl_mutex_;
   bool true_color_ = false;
+  bool desktop_hdr_mapping_ = false;
   int capture_short_edge_ = 0;
   bool unattended_host_ = false;
   bool PrepareUnattendedDisplay();

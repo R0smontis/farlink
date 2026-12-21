@@ -187,6 +187,11 @@ void TestMoveAbsOutOfOrder() {
   Check(wrap.AcceptMoveAbs(0xFFFFFFFEu), "wrap baseline");
   Check(wrap.AcceptMoveAbs(1u), "wrap crossing accepted");
   Check(!wrap.AcceptMoveAbs(0xFFFFFFFFu), "wrap stale dropped");
+  Check(wrap.ConsumeRelative(4, 15, 0, 1).accepted, "start game motion");
+  Check(!wrap.AcceptMoveAbs(3), "delayed visible-cursor move cannot warp a locked game");
+  Check(wrap.AcceptMoveAbs(6), "unlock positions cursor");
+  Check(!wrap.ConsumeRelative(5, 30, 0, 1).accepted, "pre-unlock motion cannot leak onto desktop");
+  Check(!wrap.FlushRelativeForButton(5, 30, 0, 1).accepted, "stale click must not replay movement");
 }
 
 void TestMoveRelLossRecovery() {

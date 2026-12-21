@@ -69,7 +69,7 @@ public:
   // notification on the UI thread before reading the map under its mutex.
   void OnControllerConnectionsChanged() {
     cursor_capture_dirty_.store(true, std::memory_order_relaxed);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     capture_chroma_dirty_.store(true, std::memory_order_release);
 #endif
   }
@@ -304,9 +304,6 @@ private:
   uint32_t session_virtual_id_ = 0;
   // Set by the worker when it withdrew the stream that was being captured.
   std::atomic<bool> session_virtual_capture_reset_{false};
-  void RefreshCaptureChroma(const std::vector<std::string>& controllers);
-  std::atomic<bool> capture_chroma_dirty_{true};
-  std::chrono::steady_clock::time_point next_capture_chroma_probe_{};
   SuperScreenManager super_screen_manager_;
   std::atomic<bool> super_screen_owns_topology_{false};
   bool super_screen_transitioning_ = false;
@@ -318,6 +315,11 @@ private:
   WindowsPixelWheelAccumulator service_wheel_accumulator_;
   unsigned service_mouse_buttons_ = 0;
   int service_mouse_x_ = 0, service_mouse_y_ = 0;
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+  void RefreshCaptureChroma(const std::vector<std::string>& controllers);
+  std::atomic<bool> capture_chroma_dirty_{true};
+  std::chrono::steady_clock::time_point next_capture_chroma_probe_{};
 #endif
   std::chrono::steady_clock::time_point last_frame_time_{};
   std::chrono::steady_clock::time_point next_capture_start_retry_{};

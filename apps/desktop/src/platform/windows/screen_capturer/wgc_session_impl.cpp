@@ -422,7 +422,8 @@ void WgcSessionImpl::OnFrame(
       }
       const auto plan =
           PlanSdrNormalization(true, display_hdr_, sdr_white_level_);
-      content = scrgb_normalizer_->Convert(frame_captured.get(), plan, pq);
+      content = scrgb_normalizer_->Convert(frame_captured.get(), plan, pq, 0,
+                                            pq && observer_->DesktopHdrMapping());
       if (!content) {
         LOG_WARN(
             "WGC: scRGB normalization failed; falling back to 8-bit BGRA");

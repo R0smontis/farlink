@@ -587,7 +587,8 @@ ID3D11Texture2D* ScreenCapturerDxgi::NormalizeScRgbFrame(
   const auto plan =
       PlanSdrNormalization(true, hdr10, color_state_.sdr_white_level);
   hdr_source_.store(hdr10);
-  return scrgb_normalizer_->Convert(source, plan, hdr10 && request_pq, short_edge);
+  return scrgb_normalizer_->Convert(source, plan, hdr10 && request_pq, short_edge,
+                                    desktop_hdr_mapping_.load());
 }
 
 OwnedCapturedNv12Frame ScreenCapturerDxgi::ConvertFrame(

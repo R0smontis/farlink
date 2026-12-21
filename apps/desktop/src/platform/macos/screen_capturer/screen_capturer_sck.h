@@ -37,6 +37,8 @@ class ScreenCapturerSck : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   void SetPrivacyController(PrivacyController* privacy) override;
   void SetTrueColorEnabled(bool enabled) override;
+  void SetHdrEnabled(bool enabled) override;
+  bool IsHdrOutputActive() const override;
   int Destroy() override;
   int Start(bool show_cursor) override;
   int SetCursorCapture(bool show_cursor) override {
@@ -87,6 +89,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   std::unique_ptr<MacSessionCapture> screen_capturer_sck_impl_;
   PrivacyController* privacy_ = nullptr;
   bool true_color_enabled_ = false;
+  bool hdr_enabled_ = false;
 
  public:
   // ── Virtual display lifecycle (macOS 11+) ────────────────────────────
