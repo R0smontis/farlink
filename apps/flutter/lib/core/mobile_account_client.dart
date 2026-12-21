@@ -392,6 +392,54 @@ class MobileAccountClient {
     );
   }
 
+  static Future<MobileAccountResult<List<TrustedDeviceEntry>>> listTrustedPeers({
+    required MobileAccountSession session,
+    String trustedPem = '',
+    String trustedFingerprint = '',
+  }) async {
+    final res = await _request(
+      host: session.host,
+      port: session.port,
+      method: 'GET',
+      path: '/api/v1/devices/trust-mesh',
+      bearerToken: session.accessToken,
+      trustedPem: trustedPem,
+      trustedFingerprint: trustedFingerprint,
+    );
+    if (!res.ok || res.data == null) {
+      return MobileAccountResult(
+        error: res.error,
+        errorCode: res.errorCode,
+        tlsError: res.tlsError,
+      );
+    }
+    return MobileAccountResult(data: parseTrustedPeers(res.data!));
+  }
+
+  // Only the server's trust mesh is authoritative. Account membership alone
+  // does not imply that either device opted into same-account trust.
+  static List<TrustedDeviceEntry> parseTrustedPeers(Map<String, dynamic> json) {
+    if (json['self_auto_trust_enabled'] == false) return const [];
+    final peers = json['peers'];
+    if (json['self_auto_trust_enabled'] != true || peers is! List) {
+      throw const FormatException('Invalid trust mesh');
+    }
+    final devices = <TrustedDeviceEntry>[];
+    for (final peer in peers.whereType<Map<String, dynamic>>()) {
+      if (peer['auto_trust_enabled'] != true) continue;
+      final device = AccountDeviceEntry.fromJson(peer);
+      if (device.deviceId.isEmpty || device.publicKey.isEmpty) continue;
+      devices.add(TrustedDeviceEntry(
+        deviceId: device.deviceId,
+        name: device.name,
+        publicKey: device.publicKey,
+        fingerprint: peer['fingerprint'] as String? ?? '',
+        source: 'account',
+      ));
+    }
+    return devices;
+  }
+
   static Future<MobileAccountResult<MobileAccountDeviceSync>> listDevices({
     required MobileAccountSession session,
     String trustedPem = '',

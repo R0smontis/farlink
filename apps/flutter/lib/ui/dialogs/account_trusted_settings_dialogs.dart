@@ -594,71 +594,11 @@ class TrustedDevicesDialog extends ConsumerWidget {
                     separatorBuilder: (_, __) => const SizedBox(height: 6),
                     itemBuilder: (context, idx) {
                       final td = list[idx];
-                      return Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: tokens.cardBg,
-                          borderRadius: farlinkFieldRadius,
-                          border: Border.all(color: tokens.border),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          td.name.isNotEmpty
-                                              ? td.name
-                                              : td.deviceId,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: tokens.textPrimary,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      ShadBadge.secondary(
-                                        child: Text(
-                                          td.source == 'account' ? '账号' : '手动',
-                                          style: const TextStyle(fontSize: 10),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  Text(
-                                    td.fingerprint,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: tokens.textMuted,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (td.source != 'account')
-                              ShadButton.ghost(
-                                size: ShadButtonSize.sm,
-                                onPressed: () =>
-                                    ctrl.removeTrustedDevice(td.publicKey),
-                                child: Icon(
-                                  LucideIcons.trash2,
-                                  size: 14,
-                                  color: tokens.danger,
-                                ),
-                              ),
-                          ],
-                        ),
+                      return _TrustedDeviceTile(
+                        device: td,
+                        onRemove: td.source == 'account'
+                            ? null
+                            : () => ctrl.removeTrustedDevice(td.publicKey),
                       );
                     },
                   ),
@@ -666,6 +606,157 @@ class TrustedDevicesDialog extends ConsumerWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+// Mobile viewers have no incoming connections or local host allowlist.
+final _trustedPeersProvider = FutureProvider.autoDispose((ref) async {
+  final (signedIn, _, _, _) = ref.watch(
+    farlinkControllerProvider.select((state) {
+      final account = state.snapshot.account;
+      return (
+        account.signedIn,
+        account.username,
+        account.serverHost,
+        account.serverPort,
+      );
+    }),
+  );
+  if (!signedIn) return const <TrustedDeviceEntry>[];
+  return ref
+      .read(farlinkControllerProvider.notifier)
+      .loadMobileTrustedDevices();
+});
+
+class MobileTrustedDevices extends ConsumerWidget {
+  const MobileTrustedDevices({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final tokens = FarlinkTokens.of(context);
+    final signedIn = ref.watch(
+      farlinkControllerProvider.select((s) => s.snapshot.account.signedIn),
+    );
+    final peers = signedIn ? ref.watch(_trustedPeersProvider) : null;
+    Widget status(String text) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 13, color: tokens.textMuted),
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                LucideIcons.shieldCheck,
+                size: 18,
+                color: tokens.textPrimary,
+              ),
+              const SizedBox(width: 10),
+              const Expanded(child: Text('受信任设备')),
+              if (peers != null)
+                ShadButton.ghost(
+                  size: ShadButtonSize.sm,
+                  enabled: !peers.isLoading,
+                  onPressed: () => ref.invalidate(_trustedPeersProvider),
+                  child: const Text('刷新'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (peers == null)
+            status('登录后查看受信任设备')
+          else
+            peers.when(
+              skipLoadingOnRefresh: false,
+              loading: () => status('正在加载…'),
+              error: (_, _) => status('无法加载受信任设备'),
+              data: (list) => list.isEmpty
+                  ? status('暂无受信任设备')
+                  : Column(
+                      children: [
+                        for (final device in list)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: _TrustedDeviceTile(device: device),
+                          ),
+                      ],
+                    ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TrustedDeviceTile extends StatelessWidget {
+  const _TrustedDeviceTile({required this.device, this.onRemove});
+
+  final TrustedDeviceEntry device;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final td = device;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: tokens.cardBg,
+        borderRadius: farlinkFieldRadius,
+        border: Border.all(color: tokens.border),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        td.name.isNotEmpty ? td.name : td.deviceId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    ShadBadge.secondary(
+                      child: Text(
+                        td.source == 'account' ? '账号' : '手动',
+                        style: const TextStyle(fontSize: 10),
+                      ),
+                    ),
+                  ],
+                ),
+                Text(
+                  td.fingerprint.isEmpty ? td.deviceId : td.fingerprint,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: tokens.textMuted),
+                ),
+              ],
+            ),
+          ),
+          if (onRemove != null)
+            ShadButton.ghost(
+              size: ShadButtonSize.sm,
+              onPressed: onRemove,
+              child: Icon(LucideIcons.trash2, size: 14, color: tokens.danger),
+            ),
+        ],
       ),
     );
   }

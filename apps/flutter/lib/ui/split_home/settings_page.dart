@@ -19,7 +19,6 @@ import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
 import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
-import '../widgets/mobile_page_route.dart';
 import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
@@ -1019,16 +1018,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   void _openTrustedDialog() {
-    if (ref.read(farlinkControllerProvider).mobileViewer) {
-      unawaited(
-        pushMobileSecondaryPage<void>(
-          context,
-          title: '受信任设备',
-          bodyBuilder: (_) => const TrustedDevicesDialog(),
-        ),
-      );
-      return;
-    }
     showShadDialog<void>(
       context: context,
       builder: (_) => const TrustedDevicesDialog(),
@@ -1042,6 +1031,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    if (state.mobileViewer) {
+      return _WinCard(isDark: isDark, children: const [MobileTrustedDevices()]);
+    }
     final trustedDevices = _SettingsLinkRow(
       icon: LucideIcons.shieldCheck,
       title: '受信任设备',
@@ -1053,13 +1045,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       title: '仅允许受信任设备连接',
       subtitle: '开启后，未配对且未通过账号同步信任的设备无法接入本机',
       value: local.trustedDevicesOnly,
-      onChanged: state.mobileViewer
-          ? ctrl.setTrustedOnly
-          : (v) => ctrl.updateSettings({'trusted_devices_only': v}),
+      onChanged: (v) => ctrl.updateSettings({'trusted_devices_only': v}),
     );
-    if (state.mobileViewer) {
-      return _WinCard(isDark: isDark, children: [trustedOnly, trustedDevices]);
-    }
     final sameAccount = state.configuredSameAccountControl;
     final hostFileTransfer = state.configuredHostFileTransfer;
     final microphonePlayback = local.microphonePlaybackAllowed;

@@ -3993,6 +3993,38 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _publishMobileLocal();
   }
 
+  Future<List<TrustedDeviceEntry>> loadMobileTrustedDevices() async {
+    final session = _mobileAccountSession;
+    if (session == null || !state.mobileViewer) return const [];
+    Future<MobileAccountResult<List<TrustedDeviceEntry>>> fetch(
+      MobileAccountSession current,
+    ) => MobileAccountClient.listTrustedPeers(
+      session: current,
+      trustedPem: _mobileTrustedCertPem,
+      trustedFingerprint: _mobileTrustedCertFingerprint,
+    );
+
+    var result = await fetch(session);
+    if (!mounted || _mobileAccountSession != session) {
+      throw StateError('Account session changed');
+    }
+    if (const {'http_401', 'unauthorized', 'invalid_token'}
+        .contains(result.errorCode)) {
+      await _mobileAccountSync(silent: true);
+      final current = _mobileAccountSession;
+      if (!mounted || current == null || current.username != session.username ||
+          current.host != session.host || current.port != session.port) {
+        throw StateError('Account session changed');
+      }
+      result = await fetch(current);
+      if (!mounted || _mobileAccountSession != current) {
+        throw StateError('Account session changed');
+      }
+    }
+    if (!result.ok || result.data == null) throw StateError(result.errorCode);
+    return result.data!;
+  }
+
   Future<void> _mobileAccountSync({bool silent = false}) async {
     var session = _mobileAccountSession;
     if (session == null) return;

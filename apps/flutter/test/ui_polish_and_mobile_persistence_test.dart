@@ -9,6 +9,39 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+class _PeerController extends FarlinkController {
+  _PeerController() : super(autoStartCore: false) {
+    showAccount(true);
+  }
+
+  int requests = 0;
+
+  void showAccount(bool signedIn) {
+    state = FarlinkAppState(
+      settingsTab: 1,
+      snapshot: CoreSnapshot(
+        coreLoaded: true,
+        local: const LocalDeviceState(platform: 'ios'),
+        account: AccountState(signedIn: signedIn, username: signedIn ? 'user' : ''),
+      ),
+    );
+  }
+
+  @override
+  Future<List<TrustedDeviceEntry>> loadMobileTrustedDevices() async {
+    if (++requests == 1) throw StateError('offline');
+    return const [
+      TrustedDeviceEntry(
+        deviceId: 'device-1',
+        publicKey: 'peer',
+        fingerprint: '11:22:33',
+        name: 'MacBook Pro',
+        source: 'account',
+      ),
+    ];
+  }
+}
+
 void main() {
   test('default accent color is Glacier Blue and toast theme is top-center', () {
     expect(const FarlinkAppState().accentColor, FarlinkAccent.glacierBlue);
@@ -259,15 +292,65 @@ void main() {
     expect(find.text('受信任设备'), findsOneWidget);
     expect(find.text('允许同账号控制本设备'), findsNothing);
     expect(find.text('客户端锁定'), findsNothing);
-    await tester.tap(find.text('受信任设备'));
-    await tester.pumpAndSettle();
-    expect(find.text('暂无受信任设备'), findsOneWidget);
-    await tester.tap(find.text('完成'));
-    await tester.pumpAndSettle();
+    expect(find.text('登录后查看受信任设备'), findsOneWidget);
+    expect(find.text('仅允许受信任设备连接'), findsNothing);
+    expect(find.text('刷新'), findsNothing);
 
     await tester.tap(find.text('网络'));
     await tester.pumpAndSettle();
     expect(find.text('代理设置'), findsNothing);
     expect(find.text('使用自建信令服务器'), findsOneWidget);
+  });
+
+  test('trust list uses explicit account opt-in and rejects unrelated devices', () {
+    final peer = {
+      'device_id': 'peer',
+      'public_key': 'key1',
+      'alias': 'Desktop',
+      'fingerprint': 'fp',
+      'auto_trust_enabled': true,
+    };
+    final mesh = {
+      'self_auto_trust_enabled': true,
+      'peers': [
+        peer,
+        {...peer, 'auto_trust_enabled': false},
+        {...peer, 'device_id': ''},
+        {...peer, 'public_key': ''},
+      ],
+    };
+    final td = MobileAccountClient.parseTrustedPeers(mesh).single;
+    expect(td.name, 'Desktop');
+    expect(td.fingerprint, 'fp');
+    expect(td.source, 'account');
+    expect(MobileAccountClient.parseTrustedPeers(
+      {...mesh, 'self_auto_trust_enabled': false},
+    ), isEmpty);
+    expect(() => MobileAccountClient.parseTrustedPeers({'devices': [peer]}),
+        throwsFormatException);
+  });
+
+  testWidgets('mobile trust view can retry and clears on logout', (tester) async {
+    final controller = _PeerController();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+      child: ShadApp(
+        theme: buildFarlinkTheme(Brightness.light),
+        home: const SettingsPage(initialTab: 1),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('无法加载受信任设备'), findsOneWidget);
+    await tester.tap(find.text('刷新'));
+    await tester.pumpAndSettle();
+    expect(controller.requests, 2);
+    expect(find.text('MacBook Pro'), findsOneWidget);
+    expect(find.text('11:22:33'), findsOneWidget);
+    expect(find.byIcon(LucideIcons.trash2), findsNothing);
+    controller.showAccount(false);
+    await tester.pumpAndSettle();
+    expect(find.text('MacBook Pro'), findsNothing);
+    expect(find.text('登录后查看受信任设备'), findsOneWidget);
+    expect(controller.requests, 2);
   });
 }
