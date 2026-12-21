@@ -80,6 +80,7 @@ class IncomingSessions {
         ? it->second.ticket : 0;
   }
   void RevokeFileTransfers() { last_file_revocation_ = next_; }
+  uint64_t LastIssuedTicket() const { return next_; }
 
   const auto& rows() const { return rows_; }
 

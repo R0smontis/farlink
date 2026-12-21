@@ -116,7 +116,9 @@ int main() {
   if (sessions.FileTransferTicket("a") != first.ticket ||
       sessions.FileTransferTicket("b") != second) return EXIT_FAILURE;
   sessions.RevokeFileTransfers();
+  const auto drop_cutoff = sessions.LastIssuedTicket();
   sessions.Connected("a", 12);
+  if (sessions.LastIssuedTicket() != drop_cutoff) return EXIT_FAILURE;
   if (sessions.FileTransferTicket("a") || sessions.FileTransferTicket("b") ||
       !sessions.ClipboardGrant("a")) return EXIT_FAILURE;
 
@@ -127,7 +129,7 @@ int main() {
       sessions.ClipboardGrant("a") == grant) return EXIT_FAILURE;
   if (sessions.Find("a", first.ticket) || !sessions.Find("b", second)) return EXIT_FAILURE;
   const auto replacement = sessions.rows().at("a").ticket;
-  if (replacement == second || sessions.Find("b", replacement)) return EXIT_FAILURE;
+  if (replacement <= drop_cutoff || sessions.Find("b", replacement)) return EXIT_FAILURE;
   if (sessions.FileTransferTicket("a") != replacement || sessions.FileTransferTicket("b"))
     return EXIT_FAILURE;
   if (!sessions.RetireReplaced("a", 16) || sessions.FileTransferTicket("a")) return EXIT_FAILURE;
