@@ -96,6 +96,7 @@ bool _sameRecent(DeviceEntry a, DeviceEntry b) =>
     a.presenceKnown == b.presenceKnown &&
     a.connected == b.connected &&
     a.platform == b.platform &&
+    a.deviceInfoJson == b.deviceInfoJson &&
     a.wakeMac == b.wakeMac &&
     a.hasSavedPassword == b.hasSavedPassword &&
     a.autoPaired == b.autoPaired &&
@@ -113,6 +114,7 @@ bool _sameAccount(AccountDeviceEntry a, AccountDeviceEntry b) =>
     a.deviceId == b.deviceId &&
     a.name == b.name &&
     a.platform == b.platform &&
+    a.deviceInfoJson == b.deviceInfoJson &&
     a.online == b.online &&
     a.presenceKnown == b.presenceKnown &&
     a.preferredConnectionMode == b.preferredConnectionMode &&

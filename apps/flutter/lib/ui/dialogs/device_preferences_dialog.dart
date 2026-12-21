@@ -313,7 +313,7 @@ class _ChoiceChip extends StatelessWidget {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected ? tokens.keycapBg : tokens.cardBg,
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: farlinkButtonRadius,
             border: Border.all(
               color: selected ? tokens.brandBlue : tokens.border,
             ),

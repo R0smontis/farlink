@@ -1636,7 +1636,15 @@ struct Controller::Impl {
       receiver = gesture->receiver.get();
       if (gesture->cancelled) return;
     }
-    if (sender) sender->Pump();
+    // One chunk per 2 ms tick caps a drop at ~31 MiB/s even on a fast LAN.
+    // Yield after 512 KiB so other gestures and pending control work run.
+    if (sender) {
+      for (int i = 0; i < 8; ++i) {
+        if (stopping_.load() || gesture->cancelled || !Active(gesture) ||
+            !callbacks.authorized(gesture->handler, gesture->remote) ||
+            !sender->PumpWithBuffer(send_packet)) break;
+      }
+    }
     if (receiver) receiver->Pump();
   }
 
@@ -2469,6 +2477,7 @@ struct Controller::Impl {
   Callbacks callbacks;
   mutable std::mutex mutex;
   std::mutex tick_mutex;
+  std::vector<char> send_packet;  // Only used under tick_mutex.
   std::condition_variable wake;
   std::mutex wake_mutex;
   std::thread worker;

@@ -75,15 +75,8 @@ void main() {
       await tester.pumpAndSettle();
 
       final statusTitle = find.text('桌面采集的休眠保护');
-      final readback = find.ancestor(
-        of: statusTitle,
-        matching: find.byWidgetPredicate(
-          (widget) => widget is Row &&
-              widget.children.any((child) => child is ShadSwitch),
-        ),
-      );
       final sleepSwitch = find.descendant(
-        of: readback,
+        of: find.ancestor(of: statusTitle, matching: find.byType(Row)).first,
         matching: find.byType(ShadSwitch),
       );
       expect(statusTitle, findsOneWidget);

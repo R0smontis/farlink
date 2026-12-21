@@ -69,6 +69,20 @@ int main() {
     const bool locked = hidden(6010 + i * 100, 1320 + i);
     if (i == 10) ok &= locked;
   }
+  // A windowed game warps to its old off-center menu point. Three real
+  // destinations are needed; duplicate samples do not count.
+  ok &= !hidden(7200, 420, 3);
+  moves.Sent(7210, 630, 540);
+  ok &= !hidden(7220, 420, 3) && !hidden(7230, 420, 3);
+  moves.Sent(7250, 650, 540);
+  ok &= !hidden(7260, 421, 3);
+  moves.Sent(7310, 690, 540);
+  ok &= hidden(7320, 420, 3) && !hidden(7330, 420, 0);
+  // A hidden desktop cursor following the requested destination stays free.
+  for (int i = 0; i < 5; ++i) {
+    moves.Sent(7500 + i * 80, 600 + i * 10, 540);
+    ok &= !hidden(7510 + i * 80, 601 + i * 10, 4);
+  }
   if (!ok) std::cerr << "hidden cursor evidence confused player idle and game input\n";
   ok &= Expect(resolve(0), Shape::default_cursor, "Startup must have a locator");
   cursor.Observe(Sample(Mode::separate, Shape::text), 100);

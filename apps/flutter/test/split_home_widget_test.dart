@@ -306,7 +306,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 120));
       expect(find.text('原画'), findsOneWidget);
       expect(find.text('自定义帧率'), findsOneWidget);
-      expect(find.text('真彩'), findsOneWidget);
+      expect(find.text('真彩'), findsNothing);
       expect(find.text('HDR'), findsOneWidget);
       expect(find.text('使用安全中转连接'), findsNothing);
       expect(find.text('连接方式'), findsOneWidget);
@@ -314,7 +314,7 @@ void main() {
       final main = tester.getRect(find.text('画质'));
       final flyout = tester.getRect(find.text('高清'));
       expect(flyout.right < main.left || flyout.left > main.right, isTrue);
-      expect(tester.getRect(find.text('真彩')).bottom, lessThan(680));
+      expect(tester.getRect(find.text('HDR')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
       expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: 16000000));
@@ -370,7 +370,7 @@ void main() {
       expect(find.text('游戏排队提醒工具'), findsNothing);
       expect(find.text('文件传输'), findsOneWidget);
       expect(find.text('端口映射'), findsOneWidget);
-      expect(find.text('启用观看模式'), findsOneWidget);
+      expect(find.text('启用观看模式'), findsNothing);
       expect(find.text('显示工具栏'), findsOneWidget);
 
       await tester.tap(find.text('文件传输'));

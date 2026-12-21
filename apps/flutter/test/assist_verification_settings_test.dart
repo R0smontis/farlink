@@ -95,12 +95,8 @@ class _Controller extends FarlinkController {
 }
 
 Finder _switchInRow(String title) {
-  final directSwitchRow = find.byWidgetPredicate(
-    (widget) =>
-        widget is Row && widget.children.any((child) => child is ShadSwitch),
-  );
   return find.descendant(
-    of: find.ancestor(of: find.text(title), matching: directSwitchRow),
+    of: find.ancestor(of: find.text(title), matching: find.byType(Row)).first,
     matching: find.byType(ShadSwitch),
   );
 }
@@ -139,6 +135,13 @@ void main() {
 
     final assist = _switchInRow('允许他人远程协助');
     final trust = _switchInRow('仅允许受信任设备连接');
+    await tester.tap(find.text('受信任设备'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无受信任设备'), findsOneWidget);
+    expect(find.text('仅允许受信任设备连接本机'), findsNothing);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(controller.preferences, isEmpty);
     expect(tester.widget<ShadSwitch>(assist).value, isFalse);
     expect(tester.widget<ShadSwitch>(trust).value, isTrue);
     await tester.tap(assist);

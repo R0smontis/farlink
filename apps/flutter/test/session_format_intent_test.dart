@@ -144,8 +144,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
-    expect(find.text('4:4:4'), findsOneWidget);
-    expect(find.text('切换时会重新连接。'), findsOneWidget);
+    expect(find.text('4:4:4'), findsNothing);
+    expect(find.text('真彩'), findsNothing);
+    expect(find.text('常规色彩'), findsNothing);
 
     await tester.ensureVisible(find.text('HDR'));
     await tester.tap(find.text('HDR'));
@@ -155,11 +156,6 @@ void main() {
     ]);
     expect(ctrl.current.activeSession?.media.chroma, 'unknown');
 
-    await tester.ensureVisible(find.text('真彩'));
-    await tester.tap(find.text('真彩'));
-    await tester.pumpAndSettle();
-    expect(ctrl.requests.last, {'op': 'set_true_color', 'enabled': true, 'media_binding': 17});
-    expect(ctrl.current.activeSession?.media.chroma, 'unknown');
     expect(ctrl.current.activeSession?.media.trueColorRequested, isFalse);
     expect(ctrl.current.sessionOverrides, isEmpty);
   });

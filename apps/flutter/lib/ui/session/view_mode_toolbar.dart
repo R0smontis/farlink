@@ -45,7 +45,7 @@ class ViewModeToolbar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
         color: tokens.cardBg.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(

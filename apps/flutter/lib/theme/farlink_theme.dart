@@ -35,6 +35,14 @@ List<String> farlinkFontFamilyFallback() {
   ];
 }
 
+// Keep nested controls tighter than their containing cards and dialogs.
+const farlinkCompactButtonRadius = BorderRadius.all(Radius.circular(2));
+const farlinkButtonRadius = BorderRadius.all(Radius.circular(3));
+const farlinkFieldRadius = BorderRadius.all(Radius.circular(4));
+const farlinkPanelRadius = BorderRadius.all(Radius.circular(6));
+const farlinkDialogRadius = BorderRadius.all(Radius.circular(8));
+const farlinkButtonFeedback = Duration(milliseconds: 40);
+
 enum FarlinkAccent {
   signalOrange,
   mikuTeal,
@@ -426,209 +434,101 @@ ShadThemeData buildFarlinkTheme(
           ring: primary,
         );
 
+  TextStyle feedbackText(double size, FontWeight weight, Color color, double height) =>
+      TextStyle(
+        fontFamily: farlinkDefaultFontFamily(),
+        fontFamilyFallback: farlinkFontFamilyFallback(),
+        fontSize: size,
+        height: height,
+        fontWeight: weight,
+        color: color,
+      );
+
   final dialogTheme = ShadDialogTheme(
-    radius: BorderRadius.circular(14),
+    radius: farlinkDialogRadius,
     padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+    titleStyle: feedbackText(16, FontWeight.w600, scheme.foreground, 1.4),
+    descriptionStyle: feedbackText(13, FontWeight.w400, scheme.mutedForeground, 1.5),
     animateIn: const [
-      FadeEffect(
-        begin: 0.0,
-        end: 1.0,
-        duration: Duration(milliseconds: 80),
-        curve: Curves.easeOutCubic,
-      ),
-      ScaleEffect(
-        begin: Offset(0.97, 0.97),
-        end: Offset(1.0, 1.0),
-        duration: Duration(milliseconds: 80),
-        curve: Curves.easeOutCubic,
-      ),
+      FadeEffect(begin: 0, end: 1, duration: Duration(milliseconds: 110), curve: Curves.easeOutCubic),
+      MoveEffect(begin: Offset(0, 5), end: Offset.zero,
+          duration: Duration(milliseconds: 110), curve: Curves.easeOutCubic),
     ],
     animateOut: const [
-      FadeEffect(
-        begin: 1.0,
-        end: 0.0,
-        duration: Duration(milliseconds: 55),
-        curve: Curves.easeInCubic,
-      ),
-      ScaleEffect(
-        begin: Offset(1.0, 1.0),
-        end: Offset(0.98, 0.98),
-        duration: Duration(milliseconds: 55),
-        curve: Curves.easeInCubic,
-      ),
+      FadeEffect(begin: 1, end: 0, duration: Duration(milliseconds: 75), curve: Curves.easeInCubic),
     ],
   );
 
-  final isMobile = Platform.isAndroid || Platform.isIOS;
-  // On mobile leave theme offset null so ShadToaster's own safe-area top inset
-  // fallback applies to any toast that omits an explicit offset.
-  final Offset? toastOffset = isMobile ? null : const Offset(0, 18);
-  final toastConstraints = BoxConstraints(
-    maxWidth: isMobile ? 356 : 420,
-    minWidth: isMobile ? 220 : 260,
-  );
-  final primaryToastTheme = ShadToastTheme(
+  ShadToastTheme toastTheme({required bool error}) => ShadToastTheme(
     alignment: Alignment.topCenter,
-    offset: toastOffset,
-    duration: const Duration(seconds: 3),
-    constraints: toastConstraints,
-    padding: const EdgeInsets.fromLTRB(14, 10, 34, 10),
-    radius: BorderRadius.circular(12),
-    backgroundColor: isDark ? const Color(0xFF1F222A) : const Color(0xFFFFFFFF),
+    mainAxisSize: MainAxisSize.min,
+    duration: error ? const Duration(seconds: 5) : const Duration(milliseconds: 2200),
+    constraints: const BoxConstraints(maxWidth: 408),
+    padding: const EdgeInsets.fromLTRB(12, 9, 14, 9),
+    radius: farlinkPanelRadius,
+    backgroundColor: isDark ? const Color(0xFF24262D) : const Color(0xFFFFFFFF),
     border: ShadBorder.all(
-      color: isDark ? const Color(0xFF333845) : const Color(0xFFE2E6EE),
+      color: isDark ? const Color(0xFF41444D) : const Color(0xFFE1E5EB),
       width: 1,
     ),
     shadows: [
       BoxShadow(
-        color: Color(isDark ? 0x4D000000 : 0x1F000000),
-        blurRadius: 18,
-        offset: const Offset(0, 8),
+        color: Color(isDark ? 0x55000000 : 0x180E1A32),
+        blurRadius: 16,
+        offset: const Offset(0, 5),
       ),
+      const BoxShadow(color: Color(0x0A000000), blurRadius: 3, offset: Offset(0, 1)),
     ],
-    titleStyle: TextStyle(
-      fontSize: 13,
-      fontWeight: FontWeight.w600,
-      color: scheme.foreground,
-      fontFamily: farlinkDefaultFontFamily(),
-      fontFamilyFallback: farlinkFontFamilyFallback(),
-    ),
-    descriptionStyle: TextStyle(
-      fontSize: 12,
-      color: scheme.mutedForeground,
-      fontFamily: farlinkDefaultFontFamily(),
-      fontFamilyFallback: farlinkFontFamilyFallback(),
-    ),
-    showCloseIconOnlyWhenHovered: false,
-    animateIn: const [
-      FadeEffect(
-        begin: 0.0,
-        end: 1.0,
-        duration: Duration(milliseconds: 120),
-        curve: Curves.easeOutCubic,
-      ),
-      SlideEffect(
-        begin: Offset(0, -0.35),
-        end: Offset.zero,
-        duration: Duration(milliseconds: 140),
-        curve: Curves.easeOutCubic,
-      ),
-    ],
-    animateOut: const [
-      FadeEffect(
-        begin: 1.0,
-        end: 0.0,
-        duration: Duration(milliseconds: 95),
-        curve: Curves.easeInCubic,
-      ),
-      SlideEffect(
-        begin: Offset.zero,
-        end: Offset(0, -0.25),
-        duration: Duration(milliseconds: 95),
-        curve: Curves.easeInCubic,
-      ),
-    ],
+    titleStyle: feedbackText(13, FontWeight.w600, scheme.foreground, 1.4),
+    descriptionStyle: feedbackText(12.5, FontWeight.w400,
+        isDark ? const Color(0xFFBDC2CD) : const Color(0xFF525B6A), 1.5),
   );
 
-  final destructiveToastTheme = ShadToastTheme(
-    alignment: Alignment.topCenter,
-    offset: toastOffset,
-    duration: const Duration(seconds: 4),
-    constraints: toastConstraints,
-    padding: const EdgeInsets.fromLTRB(14, 10, 34, 10),
-    radius: BorderRadius.circular(12),
-    backgroundColor: isDark ? const Color(0xFF35191C) : const Color(0xFFFEF2F2),
-    border: ShadBorder.all(
-      color: isDark ? const Color(0xFF7F1D1D) : const Color(0xFFFECACA),
-      width: 1,
-    ),
-    shadows: [
-      BoxShadow(
-        color: Color(isDark ? 0x55000000 : 0x22991B1B),
-        blurRadius: 18,
-        offset: const Offset(0, 8),
-      ),
-    ],
-    titleStyle: TextStyle(
-      fontSize: 13,
-      fontWeight: FontWeight.w600,
-      color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFF991B1B),
-      fontFamily: farlinkDefaultFontFamily(),
-      fontFamilyFallback: farlinkFontFamilyFallback(),
-    ),
-    descriptionStyle: TextStyle(
-      fontSize: 12,
-      color: isDark ? const Color(0xFFFECACA) : const Color(0xFFB91C1C),
-      fontFamily: farlinkDefaultFontFamily(),
-      fontFamilyFallback: farlinkFontFamilyFallback(),
-    ),
-    showCloseIconOnlyWhenHovered: false,
-    animateIn: const [
-      FadeEffect(
-        begin: 0.0,
-        end: 1.0,
-        duration: Duration(milliseconds: 120),
-        curve: Curves.easeOutCubic,
-      ),
-      SlideEffect(
-        begin: Offset(0, -0.35),
-        end: Offset.zero,
-        duration: Duration(milliseconds: 140),
-        curve: Curves.easeOutCubic,
-      ),
-    ],
-    animateOut: const [
-      FadeEffect(
-        begin: 1.0,
-        end: 0.0,
-        duration: Duration(milliseconds: 95),
-        curve: Curves.easeInCubic,
-      ),
-      SlideEffect(
-        begin: Offset.zero,
-        end: Offset(0, -0.25),
-        duration: Duration(milliseconds: 95),
-        curve: Curves.easeInCubic,
-      ),
-    ],
+  const buttonShape = ShadDecoration(border: ShadBorder(radius: farlinkButtonRadius));
+  final pressedSurface = Color.alphaBlend(
+    scheme.foreground.withValues(alpha: .10), scheme.accent,
   );
-
   return ShadThemeData(
     brightness: brightness,
     colorScheme: scheme,
-    radius: BorderRadius.circular(8),
+    radius: farlinkFieldRadius,
     textTheme: textTheme ?? _buildFarlinkTextTheme(),
+    primaryButtonTheme: ShadButtonTheme(
+      decoration: buttonShape,
+      pressedBackgroundColor: Color.alphaBlend(const Color(0x26000000), scheme.primary),
+    ),
+    secondaryButtonTheme: ShadButtonTheme(
+      decoration: buttonShape, pressedBackgroundColor: pressedSurface,
+    ),
+    destructiveButtonTheme: ShadButtonTheme(
+      decoration: buttonShape,
+      pressedBackgroundColor: Color.alphaBlend(const Color(0x26000000), scheme.destructive),
+    ),
+    linkButtonTheme: const ShadButtonTheme(decoration: buttonShape),
     ghostButtonTheme: ShadButtonTheme(
+      decoration: buttonShape,
+      pressedBackgroundColor: pressedSurface,
       backgroundColor: scheme.accent.withValues(alpha: 0),
       hoverBackgroundColor: scheme.accent,
     ),
     outlineButtonTheme: ShadButtonTheme(
+      decoration: buttonShape,
+      pressedBackgroundColor: pressedSurface,
       backgroundColor: scheme.accent.withValues(alpha: 0),
       hoverBackgroundColor: scheme.accent,
     ),
     popoverTheme: ShadPopoverTheme(
       padding: EdgeInsets.zero,
       decoration: ShadDecoration.none,
-      reverseDuration: const Duration(milliseconds: 55),
+      reverseDuration: const Duration(milliseconds: 25),
       effects: const [
-        FadeEffect(
-          begin: 0.0,
-          end: 1.0,
-          duration: Duration(milliseconds: 70),
-          curve: Curves.easeOutCubic,
-        ),
-        ScaleEffect(
-          begin: Offset(0.98, 0.98),
-          end: Offset(1.0, 1.0),
-          duration: Duration(milliseconds: 70),
-          curve: Curves.easeOutCubic,
-        ),
+        FadeEffect(begin: 0.0, end: 1.0, duration: farlinkButtonFeedback),
       ],
     ),
     primaryDialogTheme: dialogTheme,
     alertDialogTheme: dialogTheme,
-    primaryToastTheme: primaryToastTheme,
-    destructiveToastTheme: destructiveToastTheme,
+    primaryToastTheme: toastTheme(error: false),
+    destructiveToastTheme: toastTheme(error: true),
   );
 }
 

@@ -14,9 +14,12 @@ import '../../core/session_media.dart';
 import '../../core/server_certificate.dart';
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
+import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
+import '../widgets/mobile_page_route.dart';
 import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
@@ -233,7 +236,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final isMobile = state.mobileViewer;
     final visibleTabs = isMobile
-        ? const [(0, '常规'), (3, '网络')]
+        ? const [(0, '常规'), (1, '安全'), (3, '网络')]
         : const [(0, '常规'), (1, '安全'), (2, '键盘'), (3, '网络')];
     final rawTab = state.settingsTab.clamp(0, 3);
     final tab = visibleTabs.any((t) => t.$1 == rawTab)
@@ -298,7 +301,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 ),
                                 const SizedBox(height: 6),
                                 AnimatedContainer(
-                                  duration: const Duration(milliseconds: 140),
+                                  duration: farlinkButtonFeedback,
                                   width: 20,
                                   height: 2.5,
                                   decoration: BoxDecoration(
@@ -326,7 +329,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                       decoration: BoxDecoration(
                         color: tokens.danger.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: farlinkFieldRadius,
                         border: Border.all(
                           color: tokens.danger.withValues(alpha: 0.35),
                         ),
@@ -338,7 +341,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ),
                   ),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 120),
+                  duration: farlinkButtonFeedback,
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
                   child: KeyedSubtree(
@@ -374,6 +377,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       'unavailable' => '无法确认当前登录项。',
       _ => '当前客户端不提供登录项设置。',
     };
+    final updateButtonText = TextStyle(
+      fontFamily: farlinkDefaultFontFamily(),
+      fontFamilyFallback: farlinkFontFamilyFallback(),
+      fontSize: 13,
+      fontWeight: FontWeight.w400,
+      height: 1.3,
+      leadingDistribution: TextLeadingDistribution.even,
+      letterSpacing: .6,
+    );
     final updateStatus = preferences.updateCheckStatus;
     final updateDetail = switch (updateStatus) {
       'checking' => '正在检查更新…',
@@ -536,7 +548,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         if (!isMobile &&
             (preferences.themeMode == null || preferences.accentColor == null))
           Padding(
-            padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+            padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
             child: Text('当前客户端的外观更改仅本次有效。',
                 style: TextStyle(fontSize: 12, color: tokens.textMuted)),
           ),
@@ -558,58 +570,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         if (savePreviews == true && previewSource != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(48, 0, 16, 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            padding: EdgeInsets.fromLTRB(isMobile ? 16 : 48, 10, 16, 12),
+            child: Row(
               children: [
-                Text(
-                  '预览图来源',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    color: tokens.textPrimary,
+                Expanded(
+                  child: Text(
+                    '预览图来源',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: tokens.textPrimary,
+                    ),
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  '默认使用远端桌面壁纸保护隐私；也可切换为保存远控实时画面截图。',
-                  style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final (value, label) in const [
-                      ('wallpaper', '桌面壁纸（默认）'),
-                      ('screenshot', '实时画面截图'),
-                    ])
-                      GestureDetector(
-                        onTap: () => ctrl.setRemotePreviewSource(value),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: previewSource == value
-                                ? tokens.brandBlue
-                                : tokens.softButtonBg,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            label,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: previewSource == value
-                                  ? tokens.onBrand
-                                  : tokens.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: isMobile ? 158 : 184,
+                  child: _WinDropdownButton(
+                    items: const ['桌面壁纸（默认）', '实时画面截图'],
+                    selectedIndex: previewSource == 'screenshot' ? 1 : 0,
+                    onSelected: (i) {
+                      final source = i == 1 ? 'screenshot' : 'wallpaper';
+                      if (previewSource != source) ctrl.setRemotePreviewSource(source);
+                    },
+                  ),
                 ),
               ],
             ),
@@ -732,6 +716,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         children: [
                           ShadButton.outline(
                             size: ShadButtonSize.sm,
+                            textStyle: updateButtonText,
+                            enabled: mu.checkStatus != 'checking' && !mobileDownloading,
                             onPressed:
                                 mu.checkStatus == 'checking' || mobileDownloading
                                 ? null
@@ -774,6 +760,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ],
       );
     }
+
+    final dlStatus = preferences.updateDownloadStatus ?? 'idle';
+    final isDownloading = dlStatus == 'downloading' || dlStatus == 'verifying';
+    final isReady = dlStatus == 'ready';
+    final canCheck = updateStatus != 'checking' && !isDownloading;
+    final showUpdateDetails = updateStatus == 'available' ||
+        isDownloading ||
+        isReady ||
+        (dlStatus == 'failed' && (preferences.updateError ?? '').isNotEmpty);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -856,18 +851,26 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               subtitle: updateDetail,
               value: preferences.automaticUpdateChecks,
               onChanged: ctrl.setAutomaticUpdateChecks,
+              beforeSwitch: updateStatus == null
+                  ? null
+                  : ShadButton(
+                      size: ShadButtonSize.sm,
+                      enabled: canCheck,
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      textStyle: updateButtonText,
+                      backgroundColor: canCheck ? tokens.brandBlue : tokens.textMuted,
+                      onPressed: canCheck ? ctrl.checkForUpdate : null,
+                      child: const Text('检查更新'),
+                    ),
             ),
-            if (updateStatus != null)
+            if (updateStatus != null && showUpdateDetails)
               Padding(
-                padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+                padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
                 child: Builder(
                   builder: (_) {
-                    final dlStatus = preferences.updateDownloadStatus ?? 'idle';
                     final dlBytes = preferences.updateDownloadedBytes ?? 0;
                     final totalBytes = preferences.updateTotalBytes ?? 0;
-                    final isDownloading =
-                        dlStatus == 'downloading' || dlStatus == 'verifying';
-                    final isReady = dlStatus == 'ready';
                     final canAuto = preferences.updateCanAutoInstall == true;
                     final progress = totalBytes > 0
                         ? (dlBytes / totalBytes).clamp(0.0, 1.0)
@@ -931,14 +934,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           spacing: 8,
                           runSpacing: 8,
                           children: [
-                            ShadButton.outline(
-                              size: ShadButtonSize.sm,
-                              onPressed:
-                                  updateStatus == 'checking' || isDownloading
-                                  ? null
-                                  : ctrl.checkForUpdate,
-                              child: const Text('检查更新'),
-                            ),
                             if (updateStatus == 'available' &&
                                 canAuto &&
                                 !isDownloading &&
@@ -974,6 +969,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   },
                 ),
               ),
+            _SettingsLinkRow(
+              icon: LucideIcons.info,
+              title: '关于 Farlink',
+              detail: '版本 ${local.version}',
+              onPressed: () => showFarlinkAboutDialog(context, local),
+            ),
           ],
         ),
         const SizedBox(height: 10),
@@ -1017,6 +1018,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
+  void _openTrustedDialog() {
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      unawaited(
+        pushMobileSecondaryPage<void>(
+          context,
+          title: '受信任设备',
+          bodyBuilder: (_) => const TrustedDevicesDialog(),
+        ),
+      );
+      return;
+    }
+    showShadDialog<void>(
+      context: context,
+      builder: (_) => const TrustedDevicesDialog(),
+    );
+  }
+
   Widget _buildSecurityTab(
     FarlinkTokens tokens,
     FarlinkAppState state,
@@ -1024,12 +1042,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    final trustedDevices = _SettingsLinkRow(
+      icon: LucideIcons.shieldCheck,
+      title: '受信任设备',
+      detail: '${state.snapshot.trustedDevices.length} 台',
+      onPressed: _openTrustedDialog,
+    );
+    final trustedOnly = _WinSwitchRow(
+      icon: LucideIcons.userCheck,
+      title: '仅允许受信任设备连接',
+      subtitle: '开启后，未配对且未通过账号同步信任的设备无法接入本机',
+      value: local.trustedDevicesOnly,
+      onChanged: state.mobileViewer
+          ? ctrl.setTrustedOnly
+          : (v) => ctrl.updateSettings({'trusted_devices_only': v}),
+    );
+    if (state.mobileViewer) {
+      return _WinCard(isDark: isDark, children: [trustedOnly, trustedDevices]);
+    }
     final sameAccount = state.configuredSameAccountControl;
     final hostFileTransfer = state.configuredHostFileTransfer;
     final microphonePlayback = local.microphonePlaybackAllowed;
     final playbackBlock = local.microphonePlaybackUnavailable;
-    final trueColor = local.hostTrueColor444;
-    final trueColorBlock = local.hostTrueColorUnavailable;
     final appLock = ctrl.supportsAppLock ? state.appLock : null;
     final appLockSubtitle = switch (appLock) {
       null => '当前桌面核心不支持客户端锁定。',
@@ -1139,34 +1173,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        if (microphonePlayback != null || trueColor != null) ...[
+        if (microphonePlayback != null) ...[
           const SizedBox(height: 10),
           _WinCard(
             isDark: isDark,
             children: [
-              if (microphonePlayback != null)
-                _WinSwitchRow(
-                  icon: LucideIcons.mic,
-                  title: '允许播放控制端麦克风',
-                  subtitle: playbackBlock == null
-                      ? '仅在本次运行期间有效。关闭会立即停止播放。'
-                      : sessionMediaReason(playbackBlock),
-                  value: microphonePlayback,
-                  enabled: microphonePlayback || playbackBlock == null,
-                  onChanged: ctrl.setMicrophonePlaybackAllowed,
-                ),
-              if (trueColor != null)
-                _WinSwitchRow(
-                  icon: LucideIcons.monitor,
-                  title: '允许发送真彩 4:4:4',
-                  subtitle: trueColorBlock == null
-                      ? '在新的远控会话中与控制端协商。'
-                      : sessionMediaReason(trueColorBlock),
-                  value: trueColor,
-                  enabled: trueColorBlock == null ||
-                      (trueColor && trueColorBlock != 'active_session'),
-                  onChanged: ctrl.setHostTrueColor444,
-                ),
+              _WinSwitchRow(
+                icon: LucideIcons.mic,
+                title: '允许播放控制端麦克风',
+                subtitle: playbackBlock == null
+                    ? '仅在本次运行期间有效。关闭会立即停止播放。'
+                    : sessionMediaReason(playbackBlock),
+                value: microphonePlayback,
+                enabled: microphonePlayback || playbackBlock == null,
+                onChanged: ctrl.setMicrophonePlaybackAllowed,
+              ),
             ],
           ),
         ],
@@ -1174,14 +1195,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _WinCard(
           isDark: isDark,
           children: [
-            _WinSwitchRow(
-              icon: LucideIcons.userCheck,
-              title: '仅允许受信任设备连接',
-              subtitle: '开启后，未配对且未通过账号同步信任的设备无法接入本机',
-              value: local.trustedDevicesOnly,
-              onChanged: (v) =>
-                  ctrl.updateSettings({'trusted_devices_only': v}),
-            ),
+            trustedOnly,
+            trustedDevices,
             _WinSwitchRow(
               icon: LucideIcons.eyeOff,
               title: '被控时自动开启隐私屏',
@@ -1208,7 +1223,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
               if (appLock?.enabled == true)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(48, 0, 16, 12),
+                  padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
                   child: Wrap(
                     spacing: 8,
                     runSpacing: 8,
@@ -1655,6 +1670,119 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
   );
 }
 
+void showFarlinkAboutDialog(BuildContext context, LocalDeviceState local) {
+  final tokens = FarlinkTokens.of(context);
+  final platform = switch (local.platform) {
+    'windows' => 'Windows',
+    'macos' => 'macOS',
+    'linux' => 'Linux',
+    'ios' => 'iOS',
+    'android' => 'Android',
+    _ => local.platform,
+  };
+  showShadDialog<void>(
+    context: context,
+    builder: (ctx) => ShadDialog(
+      constraints: const BoxConstraints(maxWidth: 360),
+      title: const Text('关于 Farlink'),
+      actions: [
+        ShadButton(
+          size: ShadButtonSize.sm,
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: [
+            const FarlinkAppIconBadge(size: 48, borderRadius: 8),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '版本 ${local.version} · $platform',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                      color: tokens.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    local.signalConnected
+                        ? (local.selfHosted ? '信令服务已连接（自建）' : '信令服务已连接')
+                        : '信令服务未连接',
+                    style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _SettingsLinkRow extends StatelessWidget {
+  const _SettingsLinkRow({
+    required this.icon,
+    required this.title,
+    required this.detail,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String title;
+  final String detail;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return ShadButton.ghost(
+      expands: true,
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      onPressed: onPressed,
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: tokens.textPrimary),
+          const SizedBox(width: 14),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w500,
+              color: tokens.textPrimary,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              detail,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.end,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w400,
+                color: tokens.textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Icon(LucideIcons.chevronRight, size: 14, color: tokens.textMuted),
+        ],
+      ),
+    );
+  }
+}
+
 class _WinCard extends StatelessWidget {
   const _WinCard({required this.children, required this.isDark});
 
@@ -1667,7 +1795,7 @@ class _WinCard extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Column(
@@ -1698,6 +1826,7 @@ class _WinSwitchRow extends StatelessWidget {
     this.subtitle,
     this.linkLabel,
     this.onLinkTap,
+    this.beforeSwitch,
     this.enabled = true,
   });
 
@@ -1707,6 +1836,7 @@ class _WinSwitchRow extends StatelessWidget {
   final String? subtitle;
   final String? linkLabel;
   final VoidCallback? onLinkTap;
+  final Widget? beforeSwitch;
   final bool? value;
   final bool enabled;
   final ValueChanged<bool> onChanged;
@@ -1767,14 +1897,16 @@ class _WinSwitchRow extends StatelessWidget {
               ],
             ),
           ),
+          if (beforeSwitch case final action?) ...[
+            const SizedBox(width: 12),
+            action,
+          ],
           if (value case final saved?) ...[
             const SizedBox(width: 12),
-            Text(
-              saved ? '开' : '关',
-              style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+            Semantics(
+              label: title,
+              child: ShadSwitch(value: saved, enabled: enabled, onChanged: onChanged),
             ),
-            const SizedBox(width: 10),
-            ShadSwitch(value: saved, enabled: enabled, onChanged: onChanged),
           ],
         ],
       ),
@@ -1820,7 +1952,7 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
         padding: const EdgeInsets.symmetric(vertical: 5),
         decoration: BoxDecoration(
           color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: farlinkPanelRadius,
           border: Border.all(color: tokens.border),
           boxShadow: const [
             BoxShadow(
@@ -1854,15 +1986,20 @@ class _WinDropdownButtonState extends State<_WinDropdownButton> {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             decoration: BoxDecoration(
               color: isDark ? tokens.softButtonBg : const Color(0xFFFFFFFF),
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: farlinkFieldRadius,
               border: Border.all(color: tokens.border),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  widget.items[idx],
-                  style: TextStyle(fontSize: 12.5, color: tokens.textPrimary),
+                Flexible(
+                  child: Text(
+                    widget.items[idx],
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12.5, color: tokens.textPrimary),
+                  ),
                 ),
                 const SizedBox(width: 8),
                 Icon(
@@ -1915,7 +2052,7 @@ class _WinDropdownOptionState extends State<_WinDropdownOption> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           alignment: Alignment.centerLeft,
           child: Row(
@@ -1976,7 +2113,7 @@ class _AppearanceModeSwitch extends StatelessWidget {
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: isDark ? tokens.workspaceBg : const Color(0xFFF1F2F4),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: farlinkButtonRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Row(
@@ -1989,7 +2126,7 @@ class _AppearanceModeSwitch extends StatelessWidget {
               child: MouseRegion(
                 cursor: SystemMouseCursors.click,
                 child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 120),
+                  duration: farlinkButtonFeedback,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
                     vertical: 4,
@@ -2003,7 +2140,7 @@ class _AppearanceModeSwitch extends StatelessWidget {
                               ? tokens.cardHoverBg
                               : const Color(0xFFFFFFFF))
                             .withValues(alpha: 0),
-                    borderRadius: BorderRadius.circular(6),
+                    borderRadius: farlinkCompactButtonRadius,
                     boxShadow: mode == value && !isDark
                         ? const [
                             BoxShadow(
@@ -2077,7 +2214,7 @@ class _AccentSwatchState extends State<_AccentSwatch> {
           child: GestureDetector(
             onTap: widget.onTap,
             child: AnimatedContainer(
-              duration: const Duration(milliseconds: 120),
+              duration: farlinkButtonFeedback,
               width: 30,
               height: 30,
               padding: const EdgeInsets.all(3),
@@ -2160,7 +2297,7 @@ class _ServerTlsStatusCard extends StatelessWidget {
         color: isTlsError
             ? tokens.warning.withValues(alpha: 0.08)
             : tokens.cardBg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(
           color: isTlsError
               ? tokens.warning.withValues(alpha: 0.35)

@@ -50,7 +50,10 @@ class FileTransferManager {
   void Shutdown();
   FileBrowser& browser() { return browser_; }
   bool OpenBrowser(const std::string& remote);
-  void SetBrowserSupport(PeerEventHandler* handler, const std::string& remote, bool supported);
+  void SetBrowserSupport(PeerEventHandler* handler, const std::string& remote,
+                         bool supported, bool pause_supported);
+  bool PauseSupported(const std::string& remote);
+  bool PauseBrowserTransfer(const std::string& remote, uint32_t file_id, bool paused);
   bool BrowserSupported(const std::string& remote);
   bool BrowserConnected(const std::string& remote);
   bool HandleBrowser(const char* data, size_t size, PeerEventHandler* handler,
@@ -97,6 +100,7 @@ class FileTransferManager {
   };
   BrowserPeer BrowserConnection(const std::string& remote, uint64_t generation);
   void BindBrowserPeer(const std::string& remote, const BrowserPeer& peer);
+  bool PauseSend(const std::string& remote, uint32_t id, bool paused, bool hosted);
   void ProcessQueue(std::shared_ptr<RemoteSession> props);
   std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote,
                                             uint64_t host_ticket);
@@ -117,7 +121,7 @@ class FileTransferManager {
   std::filesystem::path ShellDragStagingRoot();
   void UpdateProgress(FileTransferState& state,
                       const file_transfer::SendState& progress,
-                      std::chrono::steady_clock::time_point now);
+                      uint32_t rate);
   void UpdateReceiveProgress(const file_transfer::ReceiveState& progress,
                              std::unordered_map<uint32_t, size_t>& notifications,
                              const std::string& remote_id);
@@ -142,7 +146,7 @@ class FileTransferManager {
   std::mutex browser_mutex_;
   std::map<std::string, BrowserPeer> browser_peers_;
   std::set<std::string> browser_opened_;
-  std::set<std::string> browser_supported_;
+  std::set<std::string> browser_supported_, pause_supported_;
   FileBrowser browser_;
   std::unique_ptr<shell_drag::Controller> shell_drag_;
   std::mutex shell_notice_mutex_;

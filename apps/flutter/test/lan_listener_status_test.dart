@@ -65,7 +65,7 @@ void main() {
           child: ShadApp(
             theme: buildFarlinkTheme(Brightness.light),
             home: Center(
-              child: StatusDetailPopover(onOpenTrusted: () {}, onClose: () {}),
+              child: StatusDetailPopover(onClose: () {}),
             ),
           ),
         ),

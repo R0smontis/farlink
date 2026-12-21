@@ -1,5 +1,6 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/local_preferences.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/split_home/all_devices_page.dart';
@@ -8,27 +9,41 @@ import 'package:farlink_app/ui/split_home/favorites_page.dart';
 import 'package:farlink_app/ui/split_home/remote_assist_page.dart';
 import 'package:farlink_app/ui/split_home/settings_page.dart';
 import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
+import 'package:farlink_app/ui/split_home/workspace_header.dart';
+import 'package:farlink_app/ui/widgets/device_platform_icon.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart' show LucideIcons;
 
 class _SidebarController extends FarlinkController {
   _SidebarController(this.count) : super(autoStartCore: false);
 
   final int count;
 
-  void publish({bool online = false, bool reorder = false}) {
+  void publish({
+    bool online = false,
+    bool reorder = false,
+    String accountInfo = '',
+    String recentInfo = '',
+  }) {
     state = state.copyWith(
       snapshot: CoreSnapshot(
         coreLoaded: true,
-        local: const LocalDeviceState(platform: 'windows', deviceId: 'self'),
+        local: const LocalDeviceState(
+          platform: 'windows',
+          deviceId: 'self',
+          preferences: LocalPreferences(updateCheckStatus: 'idle'),
+        ),
         devices: [
           for (var i = 0; i < count; i++)
             DeviceEntry(
               id: 'peer-${reorder && i < 2 ? 1 - i : i}',
               displayName: 'Saved peer ${reorder && i < 2 ? 1 - i : i}',
               platform: 'windows',
+              deviceInfoJson: recentInfo,
             ),
         ],
         account: AccountState(
@@ -38,6 +53,7 @@ class _SidebarController extends FarlinkController {
                 deviceId: 'peer-0',
                 name: 'Account alias',
                 platform: 'macos',
+                deviceInfoJson: accountInfo,
                 publicKey: '',
                 online: online,
                 lastSeen: 0,
@@ -91,6 +107,135 @@ Future<void> _tap(WidgetTester tester, String title) async {
 }
 
 void main() {
+  testWidgets(
+    'workspace title and empty space drag without stealing header clicks',
+    (tester) async {
+      const window = MethodChannel('window_manager');
+      const native = MethodChannel('cn.farlink.app/native');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final calls = <String>[];
+      for (final channel in [window, native]) {
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          if (call.method == 'isFullScreen' || call.method == 'isMaximized') {
+            return false;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      final ctrl = await _open(tester, 2);
+      final header = find.byType(WorkspaceHeader);
+      final rect = tester.getRect(header);
+      Future<void> drag(Offset start) async {
+        calls.clear();
+        final mouse = await tester.startGesture(
+          start,
+          kind: PointerDeviceKind.mouse,
+        );
+        await mouse.moveBy(const Offset(6, 2));
+        await tester.pump();
+        await mouse.moveBy(const Offset(12, 3));
+        await mouse.up();
+        await tester.pumpAndSettle();
+        expect(
+          calls.where(
+            (m) => m == 'startDragging' || m == 'startMainWindowDrag',
+          ),
+          hasLength(1),
+          reason: 'drag at $start, calls $calls',
+        );
+      }
+
+      await drag(rect.center);
+      calls.clear();
+      await tester.tapAt(rect.center);
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tapAt(rect.center);
+      await tester.pumpAndSettle();
+      expect(calls, anyOf(contains('maximize'), contains('zoomMainWindow')));
+      await drag(rect.topRight + const Offset(-174, 7));
+      ctrl.selectDevice('peer-0');
+      await tester.pumpAndSettle();
+      await drag(
+        tester.getCenter(
+          find.descendant(of: header, matching: find.text('Saved peer 0')),
+        ),
+      );
+      expect(find.byIcon(LucideIcons.menu), findsNothing);
+      final server = find.descendant(
+        of: header,
+        matching: find.byIcon(LucideIcons.server),
+      );
+      await drag(tester.getCenter(server));
+      expect(find.text('连接与本机状态'), findsNothing);
+      calls.clear();
+      await tester.tap(server);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(find.text('连接与本机状态'), findsOneWidget);
+      expect(find.text('受信任设备'), findsNothing);
+      await tester.tapAt(rect.center);
+      await tester.pumpAndSettle();
+      expect(find.text('关于 Farlink'), findsNothing);
+      expect(find.text('检查更新'), findsNothing);
+      expect(calls, isNot(contains('startDragging')));
+      expect(calls, isNot(contains('startMainWindowDrag')));
+    },
+  );
+
+  test(
+    'Windows icon uses the product name, never the shared kernel version',
+    () {
+      String icon(String os) =>
+          DevicePlatformIcon.normalizePlatform('windows', osVersion: os);
+      expect(icon('Microsoft Windows 10 Pro 64 位'), 'windows10');
+      expect(icon('Windows 10 企业版'), 'windows10');
+      expect(icon('Windows 11 Pro 64 位'), 'windows');
+      expect(icon('Windows 10.0.22631'), 'windows');
+      expect(icon('Windows Server 2022'), 'windows');
+      expect(icon(''), 'windows');
+      expect(DevicePlatformIcon.normalizePlatform('win10'), 'windows10');
+      expect(DevicePlatformIcon.normalizePlatform('darwin'), 'macos');
+    },
+  );
+
+  testWidgets(
+    'device icon refreshes on version-only sync and falls back safely',
+    (tester) async {
+      final ctrl = await _open(tester, 1);
+      final icon = find.descendant(
+        of: _sidebar,
+        matching: find.byType(DevicePlatformIcon),
+      );
+      Type painter() => tester
+          .widget<CustomPaint>(
+            find.descendant(of: icon, matching: find.byType(CustomPaint)),
+          )
+          .painter
+          .runtimeType;
+      final square = painter();
+      const win10 = '{"os_version":"Windows 10 Home 64 位"}';
+      ctrl.publish(accountInfo: win10);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<DevicePlatformIcon>(icon).osVersion,
+        'Windows 10 Home 64 位',
+      );
+      final tilted = painter();
+      expect(tilted, isNot(square));
+      ctrl.publish(accountInfo: '{"os_version":"Windows 11 Pro 64 位"}');
+      await tester.pumpAndSettle();
+      expect(painter(), square);
+      ctrl.publish(recentInfo: '{');
+      await tester.pumpAndSettle();
+      expect(painter(), square);
+      ctrl.publish(recentInfo: win10);
+      await tester.pumpAndSettle();
+      expect(painter(), tilted);
+    },
+  );
+
   testWidgets('empty sidebar keeps group toggles and route shortcuts', (
     tester,
   ) async {
@@ -178,7 +323,7 @@ void main() {
         find.descendant(of: _sidebar, matching: find.byType(ListView)),
       );
       expect(list.childrenDelegate, isA<SliverChildBuilderDelegate>());
-      expect(list.childrenDelegate.estimatedChildCount, 1008);
+      expect(list.childrenDelegate.estimatedChildCount, 1009);
       expect(_deviceRows.evaluate().length, lessThan(36));
       expect(label('Saved peer 999'), findsNothing);
 

@@ -66,7 +66,7 @@ class _IncomingConfirmationPromptState
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   color: tokens.cardBg,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: farlinkPanelRadius,
                   border: Border.all(color: tokens.border),
                 ),
                 child: SingleChildScrollView(

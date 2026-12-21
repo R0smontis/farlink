@@ -39,7 +39,7 @@ class PermissionGuideBar extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           decoration: BoxDecoration(
             color: tokens.warning.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: farlinkFieldRadius,
             border: Border.all(color: tokens.warning.withValues(alpha: 0.28)),
           ),
           child: Row(

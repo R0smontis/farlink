@@ -30,7 +30,6 @@ class MobileHomeShell extends ConsumerStatefulWidget {
     required this.onConnectPartner,
     required this.onOpenLanConnect,
     required this.onOpenAccount,
-    required this.onOpenTrusted,
     required this.onFileTransfer,
     required this.onPortForward,
     required this.onOpenMoreTools,
@@ -51,7 +50,6 @@ class MobileHomeShell extends ConsumerStatefulWidget {
   final void Function(String partnerId) onConnectPartner;
   final VoidCallback onOpenLanConnect;
   final VoidCallback onOpenAccount;
-  final VoidCallback onOpenTrusted;
   final void Function(DeviceEntry device) onFileTransfer;
   final void Function(DeviceEntry device) onPortForward;
   final void Function(DeviceEntry device) onOpenMoreTools;
@@ -421,7 +419,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: _cardSurface(isDark, tokens),
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: farlinkDialogRadius,
                     boxShadow: _cardShadow(isDark),
                   ),
                   child: Row(
@@ -482,7 +480,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
                     color: _cardSurface(isDark, tokens),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: farlinkDialogRadius,
                     boxShadow: _cardShadow(isDark),
                   ),
                   child: Column(
@@ -650,7 +648,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
                     color: _cardSurface(isDark, tokens),
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: farlinkDialogRadius,
                     boxShadow: _cardShadow(isDark),
                   ),
                   child: Column(
@@ -709,7 +707,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                             color: canConnect
                                 ? tokens.brandBlue
                                 : tokens.softButtonBg,
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: farlinkPanelRadius,
                           ),
                           child: Text(
                             '开始远控',
@@ -828,7 +826,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
                     color: _cardSurface(isDark, tokens),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: farlinkDialogRadius,
                     boxShadow: _cardShadow(isDark),
                   ),
                   child: Row(
@@ -901,7 +899,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               Container(
                 decoration: BoxDecoration(
                   color: _cardSurface(isDark, tokens),
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: farlinkDialogRadius,
                   boxShadow: _cardShadow(isDark),
                 ),
                 child: Column(
@@ -932,20 +930,6 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       icon: LucideIcons.bookmark,
                       label: '收藏设备',
                       onTap: () => _pushSubView(_MobileSubView.favorites),
-                    ),
-                    _MobileDivider(color: tokens.separator),
-                    _MobileMenuRow(
-                      icon: LucideIcons.shieldCheck,
-                      label: '受信任设备',
-                      trailingText: '${state.snapshot.trustedDevices.length}',
-                      onTap: widget.onOpenTrusted,
-                    ),
-                    _MobileDivider(color: tokens.separator),
-                    _MobileMenuRow(
-                      icon: LucideIcons.palette,
-                      label: '切换外观模式',
-                      trailingText: isDark ? '深色' : '浅色',
-                      onTap: ctrl.cycleThemeMode,
                     ),
                     if (appLockEnabled) ...[
                       _MobileDivider(color: tokens.separator),
@@ -1049,7 +1033,7 @@ class _MobileBottomBar extends StatelessWidget {
                         color: activeIndex == i
                             ? tokens.keycapBg
                             : tokens.keycapBg.withValues(alpha: 0),
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: farlinkPanelRadius,
                       ),
                       child: Icon(
                         items[i].icon,
@@ -1392,7 +1376,7 @@ class _MobileSectionHeader extends StatelessWidget {
 
 Widget _buildDevicePreviewImage(
   File file, {
-  required String platform,
+  required DeviceEntry device,
   required bool online,
   double iconSize = 28,
 }) {
@@ -1407,7 +1391,7 @@ Widget _buildDevicePreviewImage(
       gaplessPlayback: true,
       errorBuilder: (_, __, ___) => Center(
         child: PlatformRoundedTile(
-          platform: platform,
+          device: device,
           size: iconSize,
           active: online,
         ),
@@ -1445,7 +1429,7 @@ class _MobileDeviceCard extends StatelessWidget {
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
           color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: farlinkDialogRadius,
           boxShadow: isDark
               ? null
               : const [
@@ -1466,7 +1450,7 @@ class _MobileDeviceCard extends StatelessWidget {
                 onTap: onQuickConnect,
                 behavior: HitTestBehavior.opaque,
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: farlinkFieldRadius,
                   child: SizedBox(
                     width: 118,
                     height: double.infinity,
@@ -1478,12 +1462,12 @@ class _MobileDeviceCard extends StatelessWidget {
                           child: hasThumb
                               ? _buildDevicePreviewImage(
                                   thumbFile,
-                                  platform: device.platform,
+                                  device: device,
                                   online: online,
                                 )
                               : Center(
                                   child: PlatformRoundedTile(
-                                    platform: device.platform,
+                                    device: device,
                                     size: 28,
                                     active: online,
                                   ),
@@ -1499,7 +1483,7 @@ class _MobileDeviceCard extends StatelessWidget {
                             ),
                             decoration: BoxDecoration(
                               color: const Color(0x99000000),
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: farlinkFieldRadius,
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -1560,7 +1544,7 @@ class _MobileDeviceCard extends StatelessWidget {
                           Row(
                             children: [
                               PlatformRoundedTile(
-                                platform: device.platform,
+                                device: device,
                                 size: 16,
                                 active: online,
                               ),
@@ -1742,7 +1726,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                 DecoratedBox(
                   decoration: BoxDecoration(
                     color: surface,
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: farlinkDialogRadius,
                     boxShadow: isDark
                         ? null
                         : const [
@@ -1754,7 +1738,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                           ],
                   ),
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: farlinkDialogRadius,
                     child: Column(
                       children: [
                         GestureDetector(
@@ -1772,7 +1756,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                                   child: hasThumb
                                       ? _buildDevicePreviewImage(
                                           thumbFile,
-                                          platform: device.platform,
+                                          device: device,
                                           online: isOnline,
                                           iconSize: 42,
                                         )
@@ -1990,7 +1974,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                       height: 84,
                       decoration: BoxDecoration(
                         color: surface,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: farlinkPanelRadius,
                         border: Border.all(color: tokens.border),
                       ),
                       alignment: Alignment.center,
@@ -2022,7 +2006,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                           child: Container(
                             decoration: BoxDecoration(
                               color: surface,
-                              borderRadius: BorderRadius.circular(12),
+                              borderRadius: farlinkPanelRadius,
                               border: Border.all(color: tokens.border),
                             ),
                             child: Column(
@@ -2033,7 +2017,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
                                   height: 38,
                                   decoration: BoxDecoration(
                                     color: tokens.softButtonBg,
-                                    borderRadius: BorderRadius.circular(10),
+                                    borderRadius: farlinkPanelRadius,
                                   ),
                                   child: Icon(
                                     LucideIcons.plus,
@@ -2075,14 +2059,14 @@ class _MobileDeviceDetailView extends StatelessWidget {
                           ),
                           decoration: BoxDecoration(
                             color: surface,
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: farlinkPanelRadius,
                             border: Border.all(color: tokens.border),
                           ),
                           child: Column(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
                               ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
+                                borderRadius: farlinkPanelRadius,
                                 child: iconBytes != null
                                     ? Image.memory(
                                         iconBytes,

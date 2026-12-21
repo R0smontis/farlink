@@ -353,7 +353,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       width: w,
       height: h,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: farlinkPanelRadius,
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
           child: DecoratedBox(
@@ -366,7 +366,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                     ? const Color(0x2BFFFFFF)
                     : const Color(0xAAFFFFFF),
               ),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: farlinkPanelRadius,
               boxShadow: const [
                 BoxShadow(
                   color: Color(0x30000000),
@@ -398,7 +398,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                         ),
                         decoration: BoxDecoration(
                           color: tokens.keycapBg,
-                          borderRadius: BorderRadius.circular(5),
+                          borderRadius: farlinkButtonRadius,
                         ),
                         child: Text(
                           channelLabel,
@@ -439,7 +439,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                               color: isDark
                                   ? const Color(0x14FFFFFF)
                                   : const Color(0x99FFFFFF),
-                              borderRadius: BorderRadius.circular(8),
+                              borderRadius: farlinkFieldRadius,
                               border: Border.all(
                                 color: isDark
                                     ? const Color(0x1CFFFFFF)
@@ -835,7 +835,7 @@ class _SessionNetworkHudOverlayState
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           decoration: BoxDecoration(
             color: const Color(0xFF1F232B).withValues(alpha: uiPrefs.opacity),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkFieldRadius,
           ),
           child: content,
         ),

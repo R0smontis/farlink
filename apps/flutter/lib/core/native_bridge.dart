@@ -536,7 +536,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<bool> setPointerLock(bool enabled) async {
-    if (!Platform.isMacOS && !Platform.isWindows) return false;
+    if (isMobile) return false;
     try {
       return await _channel.invokeMethod<bool>('setPointerLock', {
             'enabled': enabled,
@@ -984,11 +984,25 @@ class FarlinkNativeBridge {
     }
   }
 
+  static Future<void> setSessionAspect({
+    required double aspect, required double chrome, required bool locked,
+  }) async {
+    if (!Platform.isMacOS && !Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setSessionAspect', {
+        'aspect': aspect, 'chrome': chrome, 'locked': locked,
+      });
+    } on MissingPluginException {
+      // Older desktop runners do not constrain interactive resizing.
+    }
+  }
+
   static Future<void> fitWindowToRemoteAspect({
     required int videoWidth,
     required int videoHeight,
     required double topChromeHeight,
     bool saveRestoreFrame = true,
+    bool nativeSize = false,
   }) async {
     if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {
@@ -997,6 +1011,7 @@ class FarlinkNativeBridge {
         'videoHeight': videoHeight,
         'topChromeHeight': topChromeHeight,
         'saveRestoreFrame': saveRestoreFrame,
+        'nativeSize': nativeSize,
       });
     } on MissingPluginException {
       // Ignore in widget tests / non-host environments.

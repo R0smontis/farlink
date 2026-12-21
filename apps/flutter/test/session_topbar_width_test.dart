@@ -11,12 +11,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 class _Session extends FarlinkController {
-  _Session({required String platform, bool smallWindow = false})
+  _Session({required String platform, bool smallWindow = false,
+      bool virtual = false, bool busy = false, bool watch = false})
     : super(autoStartCore: false) {
     final peer = RemoteSessionState(
       remoteId: 'topbar-width-fixture',
       displayName: '用于验证窄窗口的远端桌面',
       status: 'connected',
+      watchOnly: watch,
       width: 1280,
       height: 720,
       traversal: 'direct',
@@ -24,9 +26,20 @@ class _Session extends FarlinkController {
         'display_binding': 1,
         'display_revision': 1,
         'received_display': 0,
+        'platform': platform,
+        'can_create_virtual_display': virtual,
+        if (virtual) 'owned_virtual_keys': platform == 'macos' ? ['v4'] : ['v4', 'v8'],
+        'virtual_display_pending': busy,
         'display_sources': [
           {'display_id': 0, 'name': 'Main', 'display_key': 'native-main'},
-          {'display_id': 3, 'name': 'Second', 'display_key': 'native-second'},
+          if (!virtual)
+            {'display_id': 3, 'name': 'Second', 'display_key': 'native-second'}
+          else ...[
+            {'display_id': 3, 'name': 'Virtual A', 'display_key': 'v4', 'is_virtual': true},
+            if (platform != 'macos')
+              {'display_id': 7, 'name': 'Virtual B', 'display_key': 'v8', 'is_virtual': true},
+            {'display_id': 8, 'name': 'Other', 'display_key': 'other', 'is_virtual': true},
+          ],
         ],
       }),
     );
@@ -99,7 +112,7 @@ Future<void> _mount(
     return switch (call.method) {
       'isMaximized' => false,
       'setAlwaysOnTop' => await fixture.holdNativeRestore(),
-      'setOpacity' || 'setBounds' => null,
+      'setOpacity' || 'setBounds' || 'setTitleBarStyle' => null,
       _ => throw UnsupportedError('Unexpected window call: ${call.method}'),
     };
   });
@@ -158,7 +171,11 @@ void main() {
       final menuElement = tester.element(_button(compactMenu));
       expect(_semantic('安全状态').hitTestable(), findsOneWidget);
       await tester.tap(_semantic('Second').hitTestable());
-      await tester.tap(_namedIcon('观看模式'));
+      expect(_namedIcon('观看模式'), findsNothing);
+      await tester.tap(compactMenu);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(find.text('观看模式'));
+      await tester.pump(const Duration(milliseconds: 120));
       await tester.tap(_namedIcon('网络状态：直连'));
       await tester.pump(const Duration(milliseconds: 120));
       expect(session.displayRequests.single, {
@@ -182,12 +199,44 @@ void main() {
       final normalMenu = find.text('控制中心').hitTestable();
       expect(normalMenu, findsOneWidget);
       expect(tester.element(_button(normalMenu)), same(menuElement));
-      expect(find.text('1·Main').hitTestable(), findsOneWidget);
-      expect(find.text('4·Second').hitTestable(), findsOneWidget);
+      expect(find.text('显示屏 1 (Main)').hitTestable(), findsOneWidget);
+      expect(find.text('显示屏 4 (Second)').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
     variant: const TargetPlatformVariant({TargetPlatform.macOS}),
   );
+
+  testWidgets('device name precedes tabs and closing a virtual tab targets only that display',
+      (tester) async {
+    final session = _Session(platform: 'windows', virtual: true);
+    await _mount(tester, session, const Size(1440, 790));
+    expect(tester.getRect(find.byKey(const ValueKey('session-device-title'))).right,
+        lessThan(tester.getRect(find.text('显示屏 1 (Main)')).left));
+    expect(find.byKey(const ValueKey('close-virtual-native-main')), findsNothing);
+    expect(find.byKey(const ValueKey('close-virtual-other')), findsNothing);
+    final close = find.byKey(const ValueKey('close-virtual-v8'));
+    expect(tester.getRect(close).left, greaterThan(tester.getRect(find.text('显示屏 8 (Virtual B)')).right));
+    await tester.tap(close);
+    await tester.pump();
+    expect(session.displayRequests.single, {
+      'op': 'release_virtual_display', 'display_binding': 1, 'display_key': 'v8',
+    });
+    await tester.tap(find.byKey(const ValueKey('session-virtual-display')));
+    expect(session.displayRequests.last, {'op': 'create_virtual_display', 'display_binding': 1});
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
+  for (final blocked in ['pending', 'watch']) {
+    testWidgets('virtual tab close is disabled during $blocked', (tester) async {
+      final session = _Session(platform: 'macos', virtual: true,
+          busy: blocked == 'pending', watch: blocked == 'watch');
+      await _mount(tester, session, const Size(980, 660));
+      expect(find.byKey(const ValueKey('session-virtual-display')), findsNothing);
+      final close = find.byKey(const ValueKey('close-virtual-v4'));
+      expect(tester.widget<ShadButton>(close).onPressed, isNull);
+      await tester.tap(close, warnIfMissed: false);
+      expect(session.displayRequests, isEmpty);
+    }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+  }
 
   for (final scale in [1.0, 2.0]) {
     testWidgets('desktop minimum width at text scale $scale', (tester) async {
@@ -204,14 +253,14 @@ void main() {
       expect(_semantic('最大化').hitTestable(), findsOneWidget);
       expect(_semantic('关闭远控窗口').hitTestable(), findsOneWidget);
       if (scale == 1) {
-        expect(find.text('1·Main').hitTestable(), findsOneWidget);
-        expect(find.text('4·Second').hitTestable(), findsOneWidget);
-        expect(find.text('观看模式').hitTestable(), findsOneWidget);
+        expect(find.text('显示屏 1 (Main)').hitTestable(), findsOneWidget);
+        expect(find.text('显示屏 4 (Second)').hitTestable(), findsOneWidget);
+        expect(find.text('观看模式'), findsNothing);
       } else {
         expect(_semantic('Main').hitTestable(), findsOneWidget);
         expect(_semantic('Second').hitTestable(), findsOneWidget);
         expect(_namedIcon('网络状态：直连').hitTestable(), findsOneWidget);
-        expect(_namedIcon('观看模式').hitTestable(), findsOneWidget);
+        expect(_namedIcon('观看模式'), findsNothing);
       }
     }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
   }

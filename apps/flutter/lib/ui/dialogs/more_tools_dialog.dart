@@ -164,7 +164,7 @@ class _MoreToolRowState extends State<_MoreToolRow> {
             padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               color: bg,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: farlinkButtonRadius,
             ),
             child: Row(
               children: [

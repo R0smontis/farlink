@@ -24,6 +24,7 @@ namespace crossdesk {
 // Keep the platform-only slot hook off the shared ScreenCapturer plugin ABI.
 class MacSessionCapture : public ScreenCapturer {
  public:
+  virtual void SetCaptureShortEdge(int pixels) = 0;
   virtual bool BindSessionDisplay(uint32_t id, std::string& key) = 0;
   virtual bool UnbindSessionDisplay(uint32_t id) = 0;
 };
@@ -36,6 +37,7 @@ class ScreenCapturerSck : public ScreenCapturer {
  public:
   int Init(const int fps, cb_desktop_data cb) override;
   void SetPrivacyController(PrivacyController* privacy) override;
+  void SetCaptureShortEdge(int pixels);
   void SetTrueColorEnabled(bool enabled) override;
   void SetHdrEnabled(bool enabled) override;
   bool IsHdrOutputActive() const override;
@@ -88,6 +90,7 @@ class ScreenCapturerSck : public ScreenCapturer {
  private:
   std::unique_ptr<MacSessionCapture> screen_capturer_sck_impl_;
   PrivacyController* privacy_ = nullptr;
+  int capture_short_edge_ = 0;
   bool true_color_enabled_ = false;
   bool hdr_enabled_ = false;
 

@@ -48,7 +48,8 @@ class FarlinkNativePlugin final {
   void FitWindowToRemoteAspect(int video_width,
                                int video_height,
                                double top_chrome_height,
-                               bool save_restore_frame);
+                               bool save_restore_frame,
+                               bool native_size);
   void RestorePreSessionWindowFrame();
   void ApplySmallWindowMode(bool enabled, double opacity);
 

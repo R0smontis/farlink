@@ -92,6 +92,17 @@ if os.isdir(path.join(wire_dir, "tests")) then
         add_files(path.join(wire_dir, "tests/wire_test.cpp"))
     target_end()
 
+    target("file_transfer_buffer_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_deps("crossdesk_wire", "crossdesk_file_browser")
+        if is_plat("macosx") then
+            add_frameworks("CoreFoundation", "CoreGraphics", "ImageIO", "AppKit")
+        end
+        add_files(path.join(wire_dir, "tests/file_transfer_buffer_test.cpp"))
+    target_end()
+
     target("keyboard_state_wire_test")
         set_kind("binary")
         set_default(false)

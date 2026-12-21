@@ -57,7 +57,7 @@ class ConnectErrorDialog extends StatelessWidget {
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             color: tokens.sidebarBg,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: farlinkFieldRadius,
             border: Border.all(color: tokens.border),
           ),
           child: Column(

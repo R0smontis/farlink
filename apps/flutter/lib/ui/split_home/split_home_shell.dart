@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -713,7 +712,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                       ),
                       decoration: BoxDecoration(
                         color: cardBg,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: farlinkPanelRadius,
                         border: Border.all(color: tokens.border),
                       ),
                       child: Row(
@@ -860,13 +859,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             ? local.deviceInfoJson
             : device.deviceInfoJson)
         : device.deviceInfoJson;
-    Map<String, dynamic> info = const {};
-    if (rawInfo.trim().isNotEmpty) {
-      try {
-        final decoded = jsonDecode(rawInfo);
-        if (decoded is Map<String, dynamic>) info = decoded;
-      } catch (_) {}
-    }
+    final info = decodeDeviceInfo(rawInfo);
     String strField(String key) {
       final v = info[key];
       return v is String ? v.trim() : '';
@@ -928,7 +921,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: BoxDecoration(
               color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: farlinkPanelRadius,
               border: Border.all(color: tokens.border),
             ),
             child: Column(
@@ -1025,7 +1018,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
           decoration: BoxDecoration(
             color: isDark ? tokens.cardBg : const Color(0xFFF7F8FA),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: farlinkPanelRadius,
             border: Border.all(color: tokens.border),
           ),
           child: Column(
@@ -1107,7 +1100,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                       ),
                       decoration: BoxDecoration(
                         color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: farlinkPanelRadius,
                         border: Border.all(color: tokens.border),
                       ),
                       child: Row(
@@ -1215,29 +1208,13 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
   }
 
-  void _openTrustedDialog() {
-    if (ref.read(farlinkControllerProvider).mobileViewer) {
-      unawaited(
-        pushMobileSecondaryPage<void>(
-          context,
-          title: '受信任设备',
-          bodyBuilder: (_) => const TrustedDevicesDialog(),
-        ),
-      );
-      return;
-    }
-    showShadDialog<void>(
-      context: context,
-      builder: (_) => const TrustedDevicesDialog(),
-    );
-  }
-
   void _openSettingsDialog({int initialTab = 0}) {
     ref.read(farlinkControllerProvider.notifier).openSettings(tab: initialTab);
   }
 
   void _openAboutDialog() {
-    showFarlinkAboutDialog(context, ref);
+    final local = ref.read(farlinkControllerProvider).snapshot.local;
+    showFarlinkAboutDialog(context, local);
   }
 
   void _maybeShowErrorDialog(ConnectErrorReport? error) {
@@ -1334,7 +1311,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               onConnectPartner: (id) => _openQuickConnect(id),
               onOpenLanConnect: _openLanConnect,
               onOpenAccount: _openAccountDialog,
-              onOpenTrusted: _openTrustedDialog,
               onFileTransfer: (d) => _connectTool(d, SessionToolIntent.files),
               onPortForward: (d) => _connectTool(d, SessionToolIntent.ports),
               onOpenMoreTools: _openMoreTools,
@@ -1357,6 +1333,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     }
 
     final sidebar = SplitHomeSidebar(
+      onOpenLanConnect: _openLanConnect,
       onOpenSettings: () => _openSettingsDialog(),
     );
 
@@ -1423,15 +1400,10 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         child: Column(
           children: [
             WorkspaceHeader(
-              onOpenLanConnect: _openLanConnect,
               onOpenAccount: _openAccountDialog,
-              onOpenSettings: () => _openSettingsDialog(),
-              onOpenTrusted: _openTrustedDialog,
               onRenameDevice: _renameDevice,
               onEditPreferences: _openDevicePreferences,
               onDeleteDevice: _confirmDeleteDevice,
-              onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
-              onOpenAbout: _openAboutDialog,
             ),
             PermissionGuideBar(
               permissions: PermissionState(
@@ -1446,24 +1418,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             ),
             Expanded(
               child: HostFileDropPrompt(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 170),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position: Tween<Offset>(
-                        begin: const Offset(0, 0.015),
-                        end: Offset.zero,
-                      ).animate(animation),
-                      child: child,
-                    ),
-                  ),
-                  child: KeyedSubtree(
-                    key: ValueKey((state.section, selectedDevice?.id)),
-                    child: body,
-                  ),
+                child: KeyedSubtree(
+                  key: ValueKey((state.section, selectedDevice?.id)),
+                  child: body,
                 ),
               ),
             ),

@@ -120,18 +120,8 @@ class _IncomingSessionsDialog extends ConsumerWidget {
                               ],
                             ),
                           ),
-                          if (row.clipboardEnabled case final bool enabled)
-                            ShadButton.ghost(
-                              onPressed: () => ref
-                                  .read(farlinkControllerProvider.notifier)
-                                  .setIncomingClipboard(
-                                    row.remoteId,
-                                    row.ticket,
-                                    !enabled,
-                                  ),
-                              child: Text(enabled ? '停止共享剪贴板' : '共享剪贴板'),
-                            ),
                           ShadButton.outline(
+                            enabled: row.canDisconnect,
                             onPressed: row.canDisconnect
                                 ? () => confirm([row])
                                 : null,

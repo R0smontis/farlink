@@ -193,13 +193,16 @@ bool HasAlpha(HBITMAP handle) {
   }
   return transparent && opaque;
 }
-Preview Thumbnail(const fs::path& path, int size) {
+Preview Thumbnail(const fs::path& path, int size, bool computer = false) {
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmap> bitmap;
   bool alpha = false;
   HBITMAP handle = nullptr;
   ComPtr<IShellItemImageFactory> images;
-  if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images)))) {
+  const auto hr = computer
+      ? SHGetKnownFolderItem(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&images))
+      : SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&images));
+  if (SUCCEEDED(hr)) {
     if (FAILED(images->GetImage({size, size}, SIIGBF_RESIZETOFIT, &handle)) || !handle) {
       if (handle) { DeleteObject(handle); handle = nullptr; }
       if (FAILED(images->GetImage({size, size}, SIIGBF_ICONONLY, &handle)) || !handle) {
@@ -224,7 +227,12 @@ Preview Thumbnail(const fs::path& path, int size) {
     // Query the real shell item icon first so Windows drives (C:\) and Quick
     // Access folders (Desktop/Downloads/Pictures/OneDrive) return their native
     // shell icons instead of the generic yellow folder icon.
-    if ((!SHGetFileInfoW(path.c_str(), 0, &info, static_cast<UINT>(sizeof(info)),
+    if (computer) {
+      SHSTOCKICONINFO stock{};
+      stock.cbSize = sizeof(stock);
+      if (FAILED(SHGetStockIconInfo(SIID_DESKTOPPC, SHGSI_ICON | SHGSI_LARGEICON, &stock))) return {};
+      info.hIcon = stock.hIcon;
+    } else if ((!SHGetFileInfoW(path.c_str(), 0, &info, static_cast<UINT>(sizeof(info)),
                          SHGFI_ICON | SHGFI_LARGEICON) ||
          !info.hIcon) &&
         (!SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_DIRECTORY, &info,
@@ -473,9 +481,9 @@ Json CreateFolder(const std::string& path, const std::string& name) {
 }
 
 FileBrowser::FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel,
-                         Allow allow)
+                         Allow allow, Pause pause)
     : send_(std::move(send)), enqueue_(std::move(enqueue)), reserve_(std::move(reserve)),
-      cancel_(std::move(cancel)), allow_(std::move(allow)), worker_([this] { Run(); }) {}
+      cancel_(std::move(cancel)), allow_(std::move(allow)), pause_(std::move(pause)), worker_([this] { Run(); }) {}
 FileBrowser::~FileBrowser() { Stop(); }
 void FileBrowser::Stop() {
   { std::lock_guard lock(mutex_); stopping_ = true; jobs_.clear();
@@ -603,8 +611,23 @@ uint32_t FileBrowser::List(const std::string& peer, const std::string& path, boo
   }
   Post(peer, [this, listing, local] {
     if (listing->cancelled) return;
-    if (local) FinishList(listing, Directory(listing->path, [listing] { return listing->cancelled.load(); }));
-    else ListPage(listing);
+    if (!local) {
+      ListPage(listing);
+      return;
+    }
+    auto result = Directory(listing->path, [listing] { return listing->cancelled.load(); });
+    // Both navigation menus use the viewer's system icon. Keep this metadata
+    // off the wire and resolve it on the existing filesystem worker.
+    if (listing->path == "@roots" && !listing->cancelled && result.value("ok", false)) {
+#ifdef _WIN32
+      ShellApartment apartment;
+      result["computer_icon_b64"] = Thumbnail({}, 48, true).data;
+#elif defined(__APPLE__) && TARGET_OS_OSX
+      // NSWorkspace resolves the startup volume even when the user renames it.
+      result["computer_icon_b64"] = Thumbnail("/", 64).data;
+#endif
+    }
+    FinishList(listing, std::move(result));
   });
   return id;
 }
@@ -827,6 +850,16 @@ void FileBrowser::Copy(const std::string& peer, const std::vector<std::string>& 
     else Upload(peer, paths, destination);
   });
 }
+void FileBrowser::PauseTransfer(const std::string& peer, uint32_t id, bool paused,
+                                std::function<void()> accepted) {
+  Post(peer, [this, peer, id, paused, accepted = std::move(accepted)] {
+    Request(peer, {{"op", paused ? "pause" : "resume"}, {"file_id", id}},
+        [this, peer, accepted](const Json& result) {
+          if (result.value("ok", false)) accepted();
+          else Publish(peer, 0, result);
+        });
+  });
+}
 void FileBrowser::CancelTransfer(const std::string& peer, uint32_t id) {
   Post(peer, [this, peer, id] {
     Request(peer, {{"op", "cancel"}, {"file_id", id}}, [this, peer](const Json& result) {
@@ -990,12 +1023,18 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
         if (id && !reserve_(peer, static_cast<uint32_t>(id), dir)) throw std::runtime_error("directory_not_writable");
       }
       result = {{"ok", true}};
-    } else if (op == "cancel") {
+    } else if (op == "cancel" || op == "pause" || op == "resume") {
       const auto& id = message.at("file_id");
       if (!id.is_number_unsigned() || id.get<uint64_t>() > UINT32_MAX || !id.get<uint32_t>())
         throw std::runtime_error("invalid_request");
-      if (!cancel_ || !cancel_(peer, id.get<uint32_t>())) throw std::runtime_error("already_finished");
-      result = {{"ok", true}, {"message", "cancelling"}};
+      if (op == "cancel") {
+        if (!cancel_ || !cancel_(peer, id.get<uint32_t>())) throw std::runtime_error("already_finished");
+        result = {{"ok", true}, {"message", "cancelling"}};
+      } else {
+        if (!pause_ || !pause_(peer, id.get<uint32_t>(), op == "pause"))
+          throw std::runtime_error("already_finished");
+        result = {{"ok", true}};
+      }
     } else if (op == "copy") {
       const auto& paths = message.at("paths");
       if (!paths.is_array() || paths.empty() || paths.size() > 256) throw std::runtime_error("invalid_request");

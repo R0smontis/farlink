@@ -426,6 +426,17 @@ class TrustedDeviceEntry {
   }
 }
 
+Map<String, dynamic> decodeDeviceInfo(String raw) {
+  if (raw.isEmpty) return const {};
+  try {
+    final info = jsonDecode(raw);
+    if (info is Map<String, dynamic>) return info;
+  } on FormatException {
+    // Old clients can sync incomplete device information.
+  }
+  return const {};
+}
+
 class DeviceEntry {
   const DeviceEntry({
     required this.id,
@@ -478,6 +489,11 @@ class DeviceEntry {
   final int preferredQualityPreset;
   final int preferredFps;
   final String deviceInfoJson;
+
+  String get osVersion {
+    final version = decodeDeviceInfo(deviceInfoJson)['os_version'];
+    return version is String ? version.trim() : '';
+  }
 
   factory DeviceEntry.fromJson(Map<String, dynamic> j) {
     return DeviceEntry(
@@ -670,7 +686,6 @@ class RemoteSessionState {
     this.viewOnlyLocked = false,
     this.mouseControl = true,
     this.gameMouseAvailable = false,
-    this.gameMouseActive = false,
     this.supportsRelativeMouse = false,
     this.cursor = RemoteCursorState.initial,
     this.audioMuted = false,
@@ -731,7 +746,6 @@ class RemoteSessionState {
   final bool viewOnlyLocked;
   final bool mouseControl;
   final bool gameMouseAvailable;
-  final bool gameMouseActive;
   final bool supportsRelativeMouse;
   final RemoteCursorState cursor;
   final bool audioMuted;
@@ -825,7 +839,6 @@ class RemoteSessionState {
     bool? privacyActive,
     bool retirePrivacyReport = false,
     bool retireDisplays = false,
-    bool? gameMouseActive,
     int? cursorMode,
     bool? relayQualityThrottled,
     int? effectiveQualityPreset,
@@ -858,7 +871,6 @@ class RemoteSessionState {
       viewOnlyLocked: viewOnlyLocked,
       mouseControl: mouseControl,
       gameMouseAvailable: gameMouseAvailable,
-      gameMouseActive: gameMouseActive ?? this.gameMouseActive,
       supportsRelativeMouse: supportsRelativeMouse,
       cursor: status != null && status != this.status
           ? RemoteCursorState.initial
@@ -941,7 +953,6 @@ class RemoteSessionState {
       viewOnlyLocked: j['view_only_locked'] as bool? ?? false,
       mouseControl: j['mouse_control'] as bool? ?? true,
       gameMouseAvailable: j['game_mouse_available'] as bool? ?? false,
-      gameMouseActive: j['game_mouse_active'] as bool? ?? false,
       supportsRelativeMouse:
           j['supports_relative_mouse'] as bool? ??
           (j['game_mouse_available'] as bool? ?? false),

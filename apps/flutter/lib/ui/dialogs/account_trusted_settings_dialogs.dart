@@ -170,7 +170,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                       decoration: BoxDecoration(
                         color: (needsCertTrust ? tokens.warning : tokens.danger)
                             .withValues(alpha: 0.10),
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: farlinkFieldRadius,
                         border: Border.all(
                           color:
                               (needsCertTrust ? tokens.warning : tokens.danger)
@@ -235,7 +235,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                           ),
                           decoration: BoxDecoration(
                             color: tokens.cardBg,
-                            borderRadius: BorderRadius.circular(8),
+                            borderRadius: farlinkFieldRadius,
                             border: Border.all(color: tokens.border),
                           ),
                           child: Row(
@@ -346,7 +346,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                   margin: const EdgeInsets.only(bottom: 12),
                   decoration: BoxDecoration(
                     color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: farlinkPanelRadius,
                     border: Border.all(color: tokens.border),
                   ),
                   child: Column(
@@ -386,7 +386,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                     margin: const EdgeInsets.only(bottom: 12),
                     decoration: BoxDecoration(
                       color: tokens.warning.withValues(alpha: 0.10),
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: farlinkPanelRadius,
                       border: Border.all(
                         color: tokens.warning.withValues(alpha: 0.35),
                       ),
@@ -512,7 +512,7 @@ class _AccountServerBar extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
         color: tokens.cardBg,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: farlinkFieldRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Row(
@@ -577,25 +577,6 @@ class TrustedDevicesDialog extends ConsumerWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '仅允许受信任设备连接本机',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                  ),
-                  ShadSwitch(
-                    value: state.snapshot.local.trustedDevicesOnly,
-                    onChanged: ctrl.setTrustedOnly,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
               if (list.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 20),
@@ -620,7 +601,7 @@ class TrustedDevicesDialog extends ConsumerWidget {
                         ),
                         decoration: BoxDecoration(
                           color: tokens.cardBg,
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: farlinkFieldRadius,
                           border: Border.all(color: tokens.border),
                         ),
                         child: Row(
@@ -631,14 +612,18 @@ class TrustedDevicesDialog extends ConsumerWidget {
                                 children: [
                                   Row(
                                     children: [
-                                      Text(
-                                        td.name.isNotEmpty
-                                            ? td.name
-                                            : td.deviceId,
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: tokens.textPrimary,
+                                      Flexible(
+                                        child: Text(
+                                          td.name.isNotEmpty
+                                              ? td.name
+                                              : td.deviceId,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: tokens.textPrimary,
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 6),

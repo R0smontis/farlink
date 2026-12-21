@@ -380,6 +380,7 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
 
 void ClipboardFileTransfer::Run() {
   try {
+    std::vector<char> send_packet;
     for (;;) {
       std::deque<std::string> packets;
       std::optional<std::vector<std::string>> copy;
@@ -425,7 +426,7 @@ void ClipboardFileTransfer::Run() {
       if (outgoing_) {
         // Fill the engine's bounded ACK window without limiting throughput to
         // one 64 KiB chunk per UI tick.
-        for (int i = 0; i < 16 && outgoing_->Pump(); ++i) {}
+        for (int i = 0; i < 16 && outgoing_->PumpWithBuffer(send_packet); ++i) {}
         const auto state = outgoing_->Snapshot();
         ReportOutgoing();
         if (state.status == file_transfer::Status::Completed) StartNext();

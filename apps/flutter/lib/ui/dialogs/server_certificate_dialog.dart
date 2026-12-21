@@ -233,7 +233,7 @@ class _ServerCertificateDialogState
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: tokens.cardBg,
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: farlinkPanelRadius,
                       border: Border.all(color: tokens.border),
                     ),
                     child: Column(
@@ -422,7 +422,7 @@ class _StatusBanner extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: color.withValues(alpha: 0.35)),
       ),
       child: Row(
@@ -480,7 +480,7 @@ class _FingerprintCard extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
       decoration: BoxDecoration(
         color: tokens.cardBg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Column(
@@ -615,7 +615,7 @@ class _ChainEntryTile extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: tokens.cardBg,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: farlinkFieldRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Column(

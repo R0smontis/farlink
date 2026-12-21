@@ -11,40 +11,23 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
-import '../session/floating_ball.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
 
-/// Workspace header (`52px` high, faint bottom divider) faithfully matching
-/// `01-home.png`, `06-all-devices.png`, `07-remote-assist.png`, and `08-favorites-empty.png`:
-/// - Left: contextual title OR `[● 在线] DeviceName ⋮`
-/// - Right: outlined white rounded pill capsule containing 4 clean outline icons
-///   (Status/Health · LAN Direct · Account · Menu/Settings)
+/// The title, device actions and window controls share one desktop title bar.
 class WorkspaceHeader extends ConsumerStatefulWidget {
   const WorkspaceHeader({
     super.key,
-    required this.onOpenLanConnect,
     required this.onOpenAccount,
-    required this.onOpenSettings,
-    required this.onOpenTrusted,
     required this.onRenameDevice,
     required this.onDeleteDevice,
     this.onEditPreferences,
-    this.onOpenMobileDrawer,
-    this.onOpenNetworkSettings,
-    this.onOpenAbout,
   });
 
-  final VoidCallback onOpenLanConnect;
   final VoidCallback onOpenAccount;
-  final VoidCallback onOpenSettings;
-  final VoidCallback onOpenTrusted;
   final void Function(DeviceEntry device) onRenameDevice;
   final void Function(DeviceEntry device) onDeleteDevice;
   final void Function(DeviceEntry device)? onEditPreferences;
-  final VoidCallback? onOpenMobileDrawer;
-  final VoidCallback? onOpenNetworkSettings;
-  final VoidCallback? onOpenAbout;
 
   @override
   ConsumerState<WorkspaceHeader> createState() => _WorkspaceHeaderState();
@@ -52,13 +35,11 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
 
 class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
   final _statusPopoverCtrl = ShadPopoverController();
-  final _menuPopoverCtrl = ShadPopoverController();
   final _deviceMoreCtrl = ShadPopoverController();
 
   @override
   void dispose() {
     _statusPopoverCtrl.dispose();
-    _menuPopoverCtrl.dispose();
     _deviceMoreCtrl.dispose();
     super.dispose();
   }
@@ -74,7 +55,6 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           requiresGuide: value.snapshot.permissions.requiresGuide,
           accountSignedIn: value.snapshot.account.signedIn,
           appLockEnabled: value.appLock?.enabled == true,
-          canCheckUpdate: value.snapshot.local.preferences.updateCheckStatus != null,
         ),
       ),
     );
@@ -98,13 +78,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       ShadPopover(
         controller: _statusPopoverCtrl,
         anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
-        popover: (_) => StatusDetailPopover(
-          onOpenTrusted: widget.onOpenTrusted,
-          onClose: _statusPopoverCtrl.hide,
-          onOpenNetworkSettings: widget.onOpenNetworkSettings,
-        ),
+        popover: (_) => StatusDetailPopover(onClose: _statusPopoverCtrl.hide),
         child: _CapsuleIconButton(
-          icon: LucideIcons.layers,
+          icon: LucideIcons.server,
           dotColor: state.signalConnected
               ? (state.requiresGuide ? tokens.warning : null)
               : (state.signalTlsError ? tokens.warning : tokens.danger),
@@ -112,92 +88,25 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         ),
       ),
       _CapsuleIconButton(
-        icon: LucideIcons.cable,
-        onTap: widget.onOpenLanConnect,
-      ),
-      _CapsuleIconButton(
         icon: LucideIcons.circleUser,
         dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
         onTap: widget.onOpenAccount,
       ),
-      ShadPopover(
-        controller: _menuPopoverCtrl,
-        anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
-        popover: (_) => _HamburgerMenuPopover(
-          isDark: isDark,
-          appLockEnabled: state.appLockEnabled,
-          onOpenSettings: () {
-            _menuPopoverCtrl.hide();
-            widget.onOpenSettings();
-          },
-          onOpenTrusted: () {
-            _menuPopoverCtrl.hide();
-            widget.onOpenTrusted();
-          },
-          onLockNow: state.appLockEnabled
-              ? () {
-                  _menuPopoverCtrl.hide();
-                  ctrl.changeAppLock(AppLockAction.lock);
-                }
-              : null,
-          onCheckUpdate: () {
-            _menuPopoverCtrl.hide();
-            if (state.canCheckUpdate) {
-              ctrl.checkForUpdate();
-            } else {
-              widget.onOpenSettings();
-            }
-          },
-          onOpenAbout: () {
-            _menuPopoverCtrl.hide();
-            if (widget.onOpenAbout != null) {
-              widget.onOpenAbout!();
-            } else {
-              showFarlinkAboutDialog(context, ref);
-            }
-          },
-          onToggleTheme: () {
-            _menuPopoverCtrl.hide();
-            ctrl.cycleThemeMode();
-          },
+      if (state.appLockEnabled)
+        Semantics(
+          label: '立即锁定',
+          button: true,
+          child: _CapsuleIconButton(
+            icon: LucideIcons.lock,
+            onTap: () => ctrl.changeAppLock(AppLockAction.lock),
+          ),
         ),
-        child: _CapsuleIconButton(
-          icon: LucideIcons.menu,
-          onTap: _menuPopoverCtrl.toggle,
-        ),
-      ),
     ];
 
-    // Keep background decoration below the drag backdrop and keep the foreground
-    // row transparent to hits outside interactive controls so the entire top
-    // header drags cleanly on Windows without adding double-tap delay to buttons.
-    final headerBackground = DecoratedBox(
-      decoration: BoxDecoration(
-        color: tokens.workspaceBg,
-        border: isWindowsDesktop
-            ? Border(bottom: BorderSide(color: tokens.separator))
-            : null,
-      ),
-    );
     final headerForeground = Padding(
       padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
       child: Row(
         children: [
-          if (widget.onOpenMobileDrawer != null) ...[
-            ShadButton.ghost(
-              size: ShadButtonSize.sm,
-              width: 32,
-              height: 32,
-              padding: EdgeInsets.zero,
-              onPressed: widget.onOpenMobileDrawer,
-              child: Icon(
-                LucideIcons.menu,
-                size: 16,
-                color: tokens.textPrimary,
-              ),
-            ),
-            const SizedBox(width: 8),
-          ],
           Expanded(
             child: _buildLeftContext(
               state.section,
@@ -210,14 +119,13 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           if (isWindowsDesktop) ...[
             Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
             const SizedBox(width: 8),
-            _HomeWindowsCaptionControls(brightness: brightness),
           ] else
             Container(
               height: 34,
               padding: const EdgeInsets.symmetric(horizontal: 5),
               decoration: BoxDecoration(
                 color: tokens.pillBg,
-                borderRadius: BorderRadius.circular(17),
+                borderRadius: farlinkFieldRadius,
                 border: Border.all(color: tokens.border),
                 boxShadow: isDark
                     ? null
@@ -237,25 +145,53 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         ],
       ),
     );
-    final dragBackdrop = Platform.isMacOS
-        ? GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onPanStart: (_) =>
-                unawaited(FarlinkNativeBridge.startMainWindowDrag()),
-            onDoubleTap: () => unawaited(FarlinkNativeBridge.zoomMainWindow()),
-          )
-        : const DragToMoveArea(child: SizedBox.expand());
-    return SizedBox(
+    // Pan from anywhere in the title bar, including the spaces around icons.
+    // Only the backdrop recognizes double taps, so a button tap is immediate.
+    return Container(
       height: 54,
-      child: Stack(
-        fit: StackFit.expand,
+      decoration: BoxDecoration(
+        color: tokens.workspaceBg,
+        border: isWindowsDesktop
+            ? Border(bottom: BorderSide(color: tokens.separator))
+            : null,
+      ),
+      child: Row(
         children: [
-          headerBackground,
-          dragBackdrop,
-          headerForeground,
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onPanStart: (_) => unawaited(
+                Platform.isMacOS
+                    ? FarlinkNativeBridge.startMainWindowDrag()
+                    : windowManager.startDragging(),
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onDoubleTap: _toggleMaximized,
+                  ),
+                  headerForeground,
+                ],
+              ),
+            ),
+          ),
+          if (isWindowsDesktop)
+            _HomeWindowsCaptionControls(brightness: brightness),
         ],
       ),
     );
+  }
+
+  Future<void> _toggleMaximized() async {
+    if (Platform.isMacOS) {
+      await FarlinkNativeBridge.zoomMainWindow();
+    } else if (await windowManager.isMaximized()) {
+      await windowManager.unmaximize();
+    } else {
+      await windowManager.maximize();
+    }
   }
 
   Widget _buildLeftContext(
@@ -418,7 +354,7 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: farlinkButtonRadius,
           ),
           child: Stack(
             alignment: Alignment.center,
@@ -479,152 +415,13 @@ class _IconTapTargetState extends State<_IconTapTarget> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           child: Icon(widget.icon, size: 15, color: widget.color),
         ),
       ),
     );
   }
-}
-
-class _HamburgerMenuPopover extends StatelessWidget {
-  const _HamburgerMenuPopover({
-    required this.isDark,
-    required this.appLockEnabled,
-    required this.onOpenSettings,
-    required this.onOpenTrusted,
-    required this.onLockNow,
-    required this.onCheckUpdate,
-    required this.onOpenAbout,
-    required this.onToggleTheme,
-  });
-
-  final bool isDark;
-  final bool appLockEnabled;
-  final VoidCallback onOpenSettings;
-  final VoidCallback onOpenTrusted;
-  final VoidCallback? onLockNow;
-  final VoidCallback onCheckUpdate;
-  final VoidCallback onOpenAbout;
-  final VoidCallback onToggleTheme;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    return Container(
-      width: 176,
-      padding: const EdgeInsets.symmetric(vertical: 5),
-      decoration: BoxDecoration(
-        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: tokens.border),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x1A000000),
-            blurRadius: 16,
-            offset: Offset(0, 6),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _PopoverMenuItem(
-            icon: LucideIcons.settings,
-            label: '设置',
-            onTap: onOpenSettings,
-          ),
-          _PopoverMenuItem(
-            icon: LucideIcons.shieldCheck,
-            label: '受信任设备',
-            onTap: onOpenTrusted,
-          ),
-          if (appLockEnabled && onLockNow != null)
-            _PopoverMenuItem(
-              icon: LucideIcons.lock,
-              label: '安全锁定',
-              onTap: onLockNow!,
-            ),
-          Container(
-            height: 1,
-            margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            color: tokens.separator,
-          ),
-          _PopoverMenuItem(
-            icon: isDark ? LucideIcons.sun : LucideIcons.moon,
-            label: isDark ? '切换浅色外观' : '切换深色外观',
-            onTap: onToggleTheme,
-          ),
-          _PopoverMenuItem(
-            icon: LucideIcons.refreshCw,
-            label: '检查更新',
-            onTap: onCheckUpdate,
-          ),
-          _PopoverMenuItem(
-            icon: LucideIcons.info,
-            label: '关于 Farlink',
-            onTap: onOpenAbout,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-void showFarlinkAboutDialog(BuildContext context, WidgetRef ref) {
-  final tokens = FarlinkTokens.of(context);
-  final local = ref.read(farlinkControllerProvider).snapshot.local;
-  showShadDialog<void>(
-    context: context,
-    builder: (ctx) => ShadDialog(
-      title: const Text('关于 Farlink'),
-      actions: [
-        ShadButton(
-          size: ShadButtonSize.sm,
-          onPressed: () => Navigator.of(ctx).pop(),
-          child: const Text('关闭'),
-        ),
-      ],
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(
-          children: [
-            const FarlinkAppIconBadge(size: 48, borderRadius: 12),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Farlink',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: tokens.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '版本 ${local.version} · ${local.platform}',
-                    style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    local.signalConnected
-                        ? (local.selfHosted ? '信令服务：已连接（自建）' : '信令服务：已连接')
-                        : '信令服务：未连接',
-                    style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
 }
 
 class _HomeWindowsCaptionControls extends StatefulWidget {
@@ -743,7 +540,7 @@ class _DeviceMorePopover extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 5),
       decoration: BoxDecoration(
         color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(
@@ -839,7 +636,7 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
           padding: const EdgeInsets.symmetric(horizontal: 9),
           decoration: BoxDecoration(
             color: hoverBg,
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           child: Row(
             children: [

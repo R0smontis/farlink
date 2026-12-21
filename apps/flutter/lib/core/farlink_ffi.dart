@@ -229,6 +229,7 @@ class FarlinkFileTransferTask {
     required this.size,
     required this.transferred,
     required this.rateBps,
+    this.paused = false,
     required this.receiving,
     required this.status,
   });
@@ -241,8 +242,10 @@ class FarlinkFileTransferTask {
         transferred: (json['transferred'] as num).toInt(),
         rateBps: (json['rate_bps'] as num).toInt(),
         receiving: json['receiving'] as bool,
+        paused: json['paused'] == true,
         status: json['status'] as String,
       );
+  final bool paused;
   final int id;
   final String name;
   final String localPath;
@@ -265,6 +268,7 @@ class FarlinkFileTransferSnapshot {
   const FarlinkFileTransferSnapshot({
     required this.connected,
     required this.authorized,
+    this.pauseSupported = false,
     required this.browserSupported,
     required this.generation,
     required this.tasks,
@@ -275,6 +279,7 @@ class FarlinkFileTransferSnapshot {
         connected: json['connected'] as bool,
         authorized: json['authorized'] as bool,
         browserSupported: json['browser_supported'] as bool,
+        pauseSupported: json['pause_supported'] == true,
         generation: (json['generation'] as num).toInt(),
         tasks: (json['tasks'] as List<dynamic>)
             .map(
@@ -292,6 +297,7 @@ class FarlinkFileTransferSnapshot {
             )
             .toList(),
       );
+  final bool pauseSupported;
   final bool connected;
   final bool authorized;
   final bool browserSupported;
@@ -311,6 +317,7 @@ abstract interface class FarlinkFileTransferClient {
   void send(String path);
   void copy(List<String> paths, String destination, {required bool download});
   void cancel(int id);
+  void setPaused(int id, bool paused);
 }
 
 /// Optional capability of a file transfer client that renders file previews.
@@ -366,6 +373,11 @@ class _FfiFileTransfers
       'destination': destination,
       'download': download,
     });
+  }
+
+  @override
+  void setPaused(int id, bool paused) {
+    _command(paused ? 'pause' : 'resume', {'id': id});
   }
 
   @override
@@ -486,10 +498,6 @@ class FarlinkCoreFfi {
       _sessionSetCursorMode = _lib
           .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
             'farlink_core_session_set_cursor_mode',
-          ),
-      _sessionSetGameMouse = _lib
-          .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
-            'farlink_core_session_set_game_mouse',
           ),
       _sessionSetAudioMuted = _lib
           .lookupFunction<_SessionStrIntNative, _SessionStrIntDart>(
@@ -792,7 +800,6 @@ class FarlinkCoreFfi {
   final _SessionStrIntDart _sessionSelectDisplay;
   final _SessionStrIntDart _sessionSetWatchOnly;
   final _SessionStrIntDart _sessionSetCursorMode;
-  final _SessionStrIntDart _sessionSetGameMouse;
   final _SessionStrIntDart _sessionSetAudioMuted;
   final _SessionStrIntDart _sessionSetVolume;
   final _SessionStrIntDart _sessionSetHostMute;
@@ -1050,9 +1057,6 @@ class FarlinkCoreFfi {
 
   int sessionSetCursorMode(String remoteId, int mode) =>
       _callSessionInt(_sessionSetCursorMode, remoteId, mode);
-
-  int sessionSetGameMouse(String remoteId, bool enabled) =>
-      _callSessionInt(_sessionSetGameMouse, remoteId, enabled ? 1 : 0);
 
   int sessionSetAudioMuted(String remoteId, bool muted) =>
       _callSessionInt(_sessionSetAudioMuted, remoteId, muted ? 1 : 0);

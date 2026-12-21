@@ -136,6 +136,8 @@ void CheckSnapshot() {
   std::vector<DisplayInfo> displays{{"Panel", 0, 0, 1920, 1080}, {"External", 1920, 0, 3840, 1080}};
   std::vector<DisplayResolutionInfo> modes{
       {0, "p", {1920, 1080}, {}, false, true}, {1, "e", {1920, 1080}, {}, std::nullopt, true}};
+  modes[1].modes = {{1280, 720}, {1920, 1080}};
+  modes[1].pixel_modes = {{2560, 1440}, {3840, 2160}};
   DisplayResolutionState state;
   state.ReplaceDisplays(modes);
   gui_detail::ReceivedVideoStats stats;
@@ -151,6 +153,10 @@ void CheckSnapshot() {
   Check(row.at("received_display") == 1 && row.at("virtual_screen_active").is_null() &&
         row.at("display_sources")[1].at("display_key") == "e",
         "unclassified external monitor must remain selectable without claiming physical or virtual");
+  Check(row["display_sources"][1]["current_pixels"] == nlohmann::json::array({3840, 2160}) &&
+        row["display_sources"][1]["current_mode"] == nlohmann::json::array({1920, 1080}) &&
+        !row["display_sources"][0].contains("current_pixels"),
+        "backing pixels must not replace the logical display mode");
   displays[0].width = 0;
   project(true);
   Check(row.at("display_sources").size() == 1 && row.at("display_sources")[0].at("display_id") == 1,

@@ -1132,7 +1132,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!session) return -1;
     if (session->view_only_locked_.load(std::memory_order_relaxed)) return -2;
     if (watch_only && controlled_remote_id_ == session->remote_id_) RetireInputTarget();
-    if (watch_only && game_mode_target_ == session->remote_id_) ClearGameMouse();
+    if (watch_only) relative_input_binding_ = 0;
     if (watch_only) {
       StopSessionMicrophone(*session, true);
       SetClipboardFocus(session, false);
@@ -1172,25 +1172,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     cursor.preference = preference;
     if (!session->device_preference_key_.empty())
       config_center_->SetDeviceCursorMode(session->device_preference_key_, cursor_mode);
-    BumpVersion();
-    return 0;
-  }
-
-  int SessionSetGameMouse(const std::string& remote_id, bool enabled) {
-    if (LocalClientLocked()) return -3;
-    auto session = FindRemoteSession(remote_id);
-    if (!session) return -1;
-    if (enabled) {
-      if (!InteractiveSessionReady(session)) return -1;
-      if (!session->supports_relative_mouse_) return -2;
-      if (ManualGameMouse(*session)) return 0;
-      game_mode_target_ = session->remote_id_;
-      game_mode_binding_ = session->media_binding_.load();
-      game_mode_active_ = true;
-    } else {
-      if (game_mode_target_ != session->remote_id_) return 0;
-      ClearGameMouse();
-    }
     BumpVersion();
     return 0;
   }
@@ -1363,7 +1344,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     auto session = FindRemoteSession(remote_id);
     if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr" ||
-        op == "hdr_output" || op == "turn_once") {
+        op == "hdr_output" || op == "turn_once" || op == "pointer_capture") {
       if (!session) return reply(false, "session_not_connected");
       const auto binding = command.find("media_binding");
       if (binding == command.end() || *binding != session->media_binding_.load())
@@ -1476,6 +1457,15 @@ class FarlinkCoreEngine : public GuiRuntime {
       const int rc = SetSuperScreenKeepOnDisconnect(remote_id, keep->get<bool>());
       BumpVersion();
       return rc == 0 ? reply(true) : reply(false, "super_screen_keep_failed");
+    }
+    if (op == "pointer_capture") {
+      const auto enabled = command.find("enabled");
+      if (!session || enabled == command.end() || !enabled->is_boolean() ||
+          !InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+      capture_binding_ = session->media_binding_.load();
+      pointer_captured_ = enabled->get<bool>();
+      if (!pointer_captured_) relative_input_binding_ = 0;
+      return reply(true);
     }
     if (op == "viewport_focus" || op == "share_clipboard") {
       const auto enabled = command.find("enabled");
@@ -2268,6 +2258,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       Json result{{"ok", true}, {"connected", InteractiveSessionReady(session)},
                   {"authorized", authorized},
                   {"browser_supported", transfers_.BrowserSupported(remote_id)},
+                  {"pause_supported", transfers_.PauseSupported(remote_id)},
                   {"generation", transfers_.browser().Generation(remote_id)},
                   {"tasks", Json::array()}, {"events", Json::array()}};
       for (const auto& info : transfers_.BrowserTransfers(remote_id)) {
@@ -2286,7 +2277,8 @@ class FarlinkCoreEngine : public GuiRuntime {
         result["tasks"].push_back({{"id", info.file_id}, {"name", info.file_name},
             {"local_path", std::string(u8_path.begin(), u8_path.end())},
             {"size", info.file_size}, {"transferred", info.sent_bytes},
-            {"rate_bps", info.rate_bps}, {"receiving", info.receiving},
+            {"rate_bps", info.paused ? 0u : info.rate_bps}, {"receiving", info.receiving},
+            {"paused", info.paused},
             {"status", status}});
       }
       if (authorized) {
@@ -2345,7 +2337,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           command["name"].get<std::string>(), local);
       return Json{{"ok", true}, {"id", id}}.dump();
     }
-    if (op == "cancel_list" || op == "cancel") {
+    if (op == "cancel_list" || op == "cancel" || op == "pause" || op == "resume") {
       const auto id = command.find("id");
       if (id == command.end() || !id->is_number_unsigned() ||
           id->get<uint64_t>() == 0 || id->get<uint64_t>() > UINT32_MAX)
@@ -2363,7 +2355,9 @@ class FarlinkCoreEngine : public GuiRuntime {
             task->status != Status::Receiving) return failure("already_finished");
         if (task->receiving && !transfers_.BrowserSupported(remote_id))
           return failure("receive_cancel_unsupported");
-        transfers_.CancelBrowserTransfer(remote_id, file_id);
+        if (op == "cancel") transfers_.CancelBrowserTransfer(remote_id, file_id);
+        else if (!transfers_.PauseBrowserTransfer(remote_id, file_id, op == "pause"))
+          return failure("pause_unavailable");
       }
       return Json{{"ok", true}}.dump();
     }
@@ -2416,7 +2410,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     // Buttons and scroll must stay at the host's current pointer during
     // mouse-look. Binary clicks then also carry the latest motion counters.
     if (action.m.flag != MouseFlag::move && session->supports_relative_mouse_ &&
-        (ManualGameMouse(*session) || CursorHiddenByHost(SessionCursorFor(*session).state))) {
+        (capture_binding_ == session->media_binding_.load()
+             ? pointer_captured_
+             : CursorHiddenByHost(SessionCursorFor(*session).state))) {
       BeginRelativeInput(*session);
       action.m.position = MousePosition::current;
     }
@@ -3188,7 +3184,6 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["game_mouse_available"] = relative;
         sj["supports_relative_mouse"] = relative;
         sj["supports_power_actions"] = s->supports_power_actions_.load();
-        sj["game_mouse_active"] = ManualGameMouse(*s);
         if (!s->closing_ && s->connection_status_ == MiniRtcConnectionConnected) {
           sj["cursor"] = SessionCursorFor(*s).ToJson();
         }
@@ -3335,7 +3330,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #if defined(_WIN32) || defined(__APPLE__)
     ClearShellViewports();
 #endif
-    ClearGameMouse();
+    relative_input_binding_ = 0;
     session_cursors_.clear();
     cloud_watch_requests_.clear();
     p2p_retries_.clear();
@@ -4058,21 +4053,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     return {1920, 1080};
   }
 
-  bool ManualGameMouse(const RemoteSession& session) const {
-    return game_mode_active_ && game_mode_target_ == session.remote_id_ &&
-           game_mode_binding_ == session.media_binding_.load() &&
-           session.supports_relative_mouse_ && !session.closing_ &&
-           !session.watch_only_ && !session.view_only_locked_ &&
-           session.connection_status_ == MiniRtcConnectionConnected;
-  }
-
-  void ClearGameMouse() {
-    game_mode_active_ = false;
-    game_mode_target_.clear();
-    game_mode_binding_ = 0;
-    relative_input_binding_ = 0;
-  }
-
   std::shared_ptr<RemoteSession> PrepareInputTarget(const std::string& remote_id,
                                                     bool relative = false) {
     auto target = FindRemoteSession(remote_id);
@@ -4386,13 +4366,6 @@ class FarlinkCoreEngine : public GuiRuntime {
       return it == remote_sessions_.end() || !it->second || it->second->closing_ ||
              it->second->connection_status_ != MiniRtcConnectionConnected;
     });
-    if (game_mode_active_) {
-      const auto it = remote_sessions_.find(game_mode_target_);
-      if (it == remote_sessions_.end() || !it->second || !ManualGameMouse(*it->second)) {
-        ClearGameMouse();
-        BumpVersion();
-      }
-    }
     for (const auto& [id, session] : remote_sessions_) {
       if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
         continue;
@@ -4407,7 +4380,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       std::lock_guard cursor_lock(session->remote_cursor_state_mutex_);
       const bool was_hidden = CursorHiddenByHost(cursor.state);
       if (cursor.UpdateLocked(*session, SDL_GetTicks())) {
-        if (was_hidden && !CursorHiddenByHost(cursor.state) && !ManualGameMouse(*session) &&
+        if (was_hidden && !CursorHiddenByHost(cursor.state) &&
             relative_input_binding_ == cursor.binding) relative_input_binding_ = 0;
         BumpVersion();
       }
@@ -4611,7 +4584,10 @@ class FarlinkCoreEngine : public GuiRuntime {
   bool proxy_rebuild_deferred_ = false;
   core_detail::LocalPreferencesRuntime local_preferences_{app_version_};
   std::weak_ptr<RemoteSession> foreground_input_target_;
-  uint64_t game_mode_binding_ = 0;
+  // The Flutter viewport knows whether it is actually locked, including
+  // temporary Alt releases. Keep the old cursor heuristic for older viewers.
+  uint64_t capture_binding_ = 0;
+  bool pointer_captured_ = false;
   uint64_t relative_input_binding_ = 0;
   std::optional<CursorStateProvider> host_cursor_;
   std::string host_cursor_image_;
@@ -4848,7 +4824,8 @@ int32_t farlink_core_session_set_game_mouse(FarlinkCore* core,
                                             const char* remote_id,
                                             int32_t enabled) {
   if (!core || !core->engine || !remote_id) return -1;
-  return core->engine->SessionSetGameMouse(remote_id, enabled != 0);
+  // Retain the exported ABI for older frontends. Capture is automatic only.
+  return enabled ? -2 : 0;
 }
 
 int32_t farlink_core_session_set_audio_muted(FarlinkCore* core,

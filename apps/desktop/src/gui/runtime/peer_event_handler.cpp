@@ -982,6 +982,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // their notch-based APIs without dropping small scrolls.
   action.i.supports_binary_input = true;
   action.i.supports_file_browser = UserSessionFeaturesAvailable();
+  action.i.supports_file_pause = action.i.supports_file_browser;
 #ifndef __OHOS__
   action.i.supports_file_clipboard = UserSessionFeaturesAvailable();
   action.i.file_clipboard_version = action.i.supports_file_clipboard ? 2 : 0;

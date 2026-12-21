@@ -381,7 +381,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   : (isDark
                                         ? tokens.cardBg
                                         : const Color(0xFFFFFFFF)),
-                              borderRadius: BorderRadius.circular(10),
+                              borderRadius: farlinkButtonRadius,
                               border: Border.all(
                                 color: selected && !alreadyAdded
                                     ? tokens.brandBlue.withValues(alpha: 0.45)
@@ -419,7 +419,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                 ),
                                 const SizedBox(width: 12),
                                 ClipRRect(
-                                  borderRadius: BorderRadius.circular(7),
+                                  borderRadius: farlinkFieldRadius,
                                   child: bytes != null
                                       ? Image.memory(
                                           bytes,
@@ -523,7 +523,7 @@ class _FallbackAppIcon extends StatelessWidget {
       height: 36,
       decoration: BoxDecoration(
         color: tokens.softButtonBg,
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: farlinkFieldRadius,
       ),
       child: Icon(
         LucideIcons.appWindow,

@@ -739,7 +739,9 @@ class FarlinkNativePlugin::PointerState final {
 
   bool SetLock(bool enabled, HWND hwnd, HWND view) {
     if (!enabled) {
-      Unlock();
+      // The method result acknowledges a requested unlock. A second async
+      // notification can race the next lock when Alt is tapped quickly.
+      Unlock(false);
       ApplyCursor();
       return true;
     }
@@ -951,7 +953,7 @@ class FarlinkNativePlugin::PointerState final {
     return ClipCursor(&clip) && SetCursorPos(center_.x, center_.y);
   }
 
-  void Unlock() {
+  void Unlock(bool notify = true) {
     if (locked_hwnd_) {
       ClipCursor(nullptr);
       locked_hwnd_ = nullptr;
@@ -968,7 +970,7 @@ class FarlinkNativePlugin::PointerState final {
     if (pointer_locked_) {
       pointer_locked_ = false;
       SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-      NotifyLock();
+      if (notify) NotifyLock();
     }
   }
 
@@ -1051,7 +1053,21 @@ class FarlinkNativePlugin::PointerState final {
             (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
           self->Unlock();
         }
-        break;  // Forward both key edges to Flutter through DefSubclassProc.
+        [[fallthrough]];
+      case WM_KEYUP:
+      case WM_SYSKEYUP:
+        // Some virtual keyboards supply only a VK. Without a scan code
+        // Flutter aliases all such keys to the same unknown physical key.
+        // Reconstruct only missing codes on the focused session view, and
+        // preserve the original extended, repeat, context and release bits.
+        if (self->capture_system_keys_ && hwnd == self->view_ &&
+            (lparam & 0x00ff0000) == 0 && wparam > 0 && wparam < 256 &&
+            wparam != VK_PACKET && wparam != VK_PROCESSKEY) {
+          const UINT scan = MapVirtualKeyW(static_cast<UINT>(wparam), MAPVK_VK_TO_VSC_EX);
+          lparam |= static_cast<LPARAM>(scan & 0xff) << 16;
+          if ((scan & 0xff00) == 0xe000) lparam |= 1L << 24;
+        }
+        break;
       case WM_SIZE:
       case WM_MOVE:
         if (self->pointer_locked_ &&
@@ -1408,6 +1424,12 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   bool user_frame_restored() const { return user_frame_restored_; }
   void MarkUserFrameRestored() { user_frame_restored_ = true; }
 
+  void SetSessionAspect(double aspect, double chrome, bool locked) {
+    video_aspect_ = aspect;
+    top_chrome_dips_ = chrome;
+    lock_aspect_ = locked;
+  }
+
  private:
   static bool RegisterAuxiliaryClass(const wchar_t* class_name) {
     WNDCLASSEXW wc{};
@@ -1506,6 +1528,40 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
           }
         }
         return def_hit;
+      }
+
+      case WM_SIZING: {
+        if (kind_ != WindowKind::kSession || fullscreen_ || small_window_mode_ ||
+            video_aspect_ <= 0 || (!lock_aspect_ && !(GetKeyState(VK_SHIFT) & 0x8000))) break;
+        auto& rect = *reinterpret_cast<RECT*>(lparam);
+        const UINT dpi = SafeDpiForWindow(hwnd);
+        const double scale = dpi / 96.0;
+        // Match WM_NCCALCSIZE: both sides and bottom, no native top frame.
+        const int pad = GetSystemMetricsDpi(SM_CXPADDEDBORDER, dpi);
+        const int dx = 2 * (GetSystemMetricsDpi(SM_CXSIZEFRAME, dpi) + pad);
+        const int dy = GetSystemMetricsDpi(SM_CYSIZEFRAME, dpi) + pad +
+                       static_cast<int>(std::lround(top_chrome_dips_ * scale));
+        const double w = rect.right - rect.left - dx;
+        const double h = rect.bottom - rect.top - dy;
+        RECT current{};
+        GetWindowRect(hwnd, &current);
+        const bool vertical = wparam == WMSZ_TOP || wparam == WMSZ_BOTTOM ||
+            ((wparam != WMSZ_LEFT && wparam != WMSZ_RIGHT) &&
+             std::abs(h + dy - (current.bottom - current.top)) * video_aspect_ >
+                 std::abs(w + dx - (current.right - current.left)));
+        const double width = std::max({vertical ? h * video_aspect_ : w,
+            min_width_dips_ * scale - dx, (min_height_dips_ * scale - dy) * video_aspect_});
+        const LONG outer_w = std::lround(width) + dx;
+        const LONG outer_h = std::lround(width / video_aspect_) + dy;
+        if (wparam == WMSZ_LEFT || wparam == WMSZ_TOPLEFT || wparam == WMSZ_BOTTOMLEFT)
+          rect.left = rect.right - outer_w;
+        else
+          rect.right = rect.left + outer_w;
+        if (wparam == WMSZ_TOP || wparam == WMSZ_TOPLEFT || wparam == WMSZ_TOPRIGHT)
+          rect.top = rect.bottom - outer_h;
+        else
+          rect.bottom = rect.top + outer_h;
+        return TRUE;
       }
 
       case WM_GETMINMAXINFO: {
@@ -1643,6 +1699,9 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   bool last_maximized_ = false;
   bool pre_fullscreen_was_zoomed_ = false;
   LONG_PTR pre_fullscreen_style_ = 0;
+  double video_aspect_ = 0;
+  double top_chrome_dips_ = 0;
+  bool lock_aspect_ = false;
   int min_width_dips_ = 480;
   int min_height_dips_ = 320;
   std::optional<RECT> saved_small_rect_;
@@ -1724,13 +1783,16 @@ void FarlinkNativePlugin::CloseSessionWindow() {
 void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
                                                   int video_height,
                                                   double top_chrome_height,
-                                                  bool save_restore_frame) {
+                                                  bool save_restore_frame,
+                                                  bool native_size) {
   if (video_width <= 0 || video_height <= 0) return;
   HWND hwnd = ActiveTargetWindow();
-  if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return;
+  if (!hwnd || IsIconic(hwnd)) return;
+  if (native_size && IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+  if (IsZoomed(hwnd)) return;
   if (session_window_ &&
       (session_window_->fullscreen() || session_window_->small_window_mode() ||
-       session_window_->user_frame_restored())) {
+       (!native_size && session_window_->user_frame_restored()))) {
     return;
   }
   if (!session_window_ && inline_small_window_) {
@@ -1766,14 +1828,15 @@ void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
   const double min_video_h = 240.0 * scale;
   const double work_w = static_cast<double>(work.right - work.left);
   const double work_h = static_cast<double>(work.bottom - work.top);
-  const double max_video_w = std::max(min_video_w, std::floor(work_w * 0.90) - frame_x * 2);
+  const double fraction = native_size ? 1.0 : 0.90;
+  const double max_video_w = std::max(min_video_w, std::floor(work_w * fraction) - frame_x * 2);
   const double max_video_h =
-      std::max(min_video_h, std::floor(work_h * 0.90) - chrome_px - frame_y);
+      std::max(min_video_h, std::floor(work_h * fraction) - chrome_px - frame_y);
   const double aspect =
       static_cast<double>(video_width) / static_cast<double>(video_height);
 
   double target_video_w = static_cast<double>(video_width);
-  if (aspect >= 1.0) {
+  if (!native_size && aspect >= 1.0) {
     target_video_w = std::max(target_video_w, std::min(780.0 * scale, max_video_w));
   }
   target_video_w = std::min(target_video_w, max_video_w);
@@ -1794,6 +1857,7 @@ void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
     const int dip_w = std::max(320, static_cast<int>(std::lround(final_w / scale)));
     const int dip_h = std::max(240, static_cast<int>(std::lround(final_h / scale)));
     session_window_->LowerMinSizeDips(dip_w, dip_h);
+    if (native_size) session_window_->MarkUserFrameRestored();
   }
 
   RECT cur{};
@@ -2111,19 +2175,31 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success();
     return;
   }
+  if (call.method_name() == "setSessionAspect") {
+    double aspect = 0, chrome = 0;
+    bool locked = false;
+    if (session_window_ && map && ReadDouble(*map, "aspect", &aspect) &&
+        ReadDouble(*map, "chrome", &chrome) && ReadBool(*map, "locked", &locked) &&
+        aspect >= 0.05 && aspect <= 20 && chrome >= 0 && chrome <= 512) {
+      session_window_->SetSessionAspect(aspect, chrome, locked);
+    }
+    result->Success();
+    return;
+  }
   if (call.method_name() == "fitWindowToRemoteAspect") {
     int64_t vw = 0;
     int64_t vh = 0;
     double chrome_h = 0.0;
-    bool save_restore = true;
+    bool save_restore = true, native_size = false;
     if (map) {
       ReadInt64(*map, "videoWidth", &vw);
       ReadInt64(*map, "videoHeight", &vh);
       ReadDouble(*map, "topChromeHeight", &chrome_h);
       ReadBool(*map, "saveRestoreFrame", &save_restore);
+      ReadBool(*map, "nativeSize", &native_size);
     }
     FitWindowToRemoteAspect(static_cast<int>(vw), static_cast<int>(vh),
-                            chrome_h, save_restore);
+                            chrome_h, save_restore, native_size);
     result->Success();
     return;
   }

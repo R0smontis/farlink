@@ -291,8 +291,8 @@ void RunWarpChecks() {
   D3D11_TEXTURE2D_DESC extent{};
   scaled->GetDesc(&extent);
   Expect(extent.Width == 2 && extent.Height == 2, "capture ignored explicit ceiling");
-  const auto small = ReadBgra(device.Get(), context.Get(), scaled, 2, 2);
-  ExpectPixel(small, 2, 1, 1, 188, 188, 188, "downscale before SDR transfer");
+  const auto reduced_pixels = ReadBgra(device.Get(), context.Get(), scaled, 2, 2);
+  ExpectPixel(reduced_pixels, 2, 1, 1, 188, 188, 188, "downscale before SDR transfer");
   auto* full = normalizer.Convert(source4.Get(), linear);
   Expect(full != nullptr, "full resolution restore failed");
   full->GetDesc(&extent);
@@ -350,6 +350,9 @@ void RunWarpChecks() {
 int main() {
   using namespace crossdesk;
 
+  Expect(CaptureExtentForShortEdge(5120, 2880, 1080) == std::make_pair(1920u, 1080u) &&
+         CaptureExtentForShortEdge(2880, 5120, 1440) == std::make_pair(1440u, 2560u),
+         "Retina capture should respect the largest requested short edge");
   Expect(CaptureExtentForShortEdge(3840, 2160, 1080) == std::make_pair(1920u, 1080u) &&
          CaptureExtentForShortEdge(2160, 3840, 1080) == std::make_pair(1080u, 1920u) &&
          CaptureExtentForShortEdge(3440, 1440, 1080) == std::make_pair(2580u, 1080u),

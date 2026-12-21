@@ -28,6 +28,26 @@ enum SurfaceCacheGuard {
 class MainFlutterWindow: NSWindow {
   var closeToTrayEnabled = true
 
+  // Flutter recognizes the pan asynchronously. NSApp.currentEvent can then
+  // refer to a different event or window, so retain the initiating press.
+  private var pendingDragEvent: NSEvent?
+
+  override func sendEvent(_ event: NSEvent) {
+    switch event.type {
+    case .leftMouseDown: pendingDragEvent = event
+    case .leftMouseUp: pendingDragEvent = nil
+    default: break
+    }
+    super.sendEvent(event)
+  }
+
+  func beginTitleBarDrag() {
+    guard let press = pendingDragEvent, press.window === self,
+          NSEvent.pressedMouseButtons & 1 != 0 else { return }
+    pendingDragEvent = nil
+    performDrag(with: press)
+  }
+
   // window_manager owns the NSWindowDelegate. Intercept the close itself so
   // the Flutter view and any separate session window stay alive and the
   // Dock icon remains available for reopening the main window.

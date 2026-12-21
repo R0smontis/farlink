@@ -70,7 +70,7 @@ class DeviceHomePage extends ConsumerWidget {
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: farlinkPanelRadius,
                   border: Border.all(color: tokens.border),
                   boxShadow: isDark
                       ? null
@@ -83,7 +83,7 @@ class DeviceHomePage extends ConsumerWidget {
                         ],
                 ),
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(11.5),
+                  borderRadius: farlinkPanelRadius,
                   child: Column(
                     children: [
                       // Dark desktop preview canvas
@@ -293,7 +293,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               if (hasThumb)
                 AnimatedScale(
                   scale: _hovered ? 1.015 : 1.0,
-                  duration: const Duration(milliseconds: 160),
+                  duration: farlinkButtonFeedback,
                   curve: Curves.easeOutCubic,
                   child: Opacity(
                     opacity: widget.isOnline
@@ -334,7 +334,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   left: 14,
                   top: 12,
                   child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 110),
+                    duration: farlinkButtonFeedback,
                     opacity: _hovered ? 1.0 : 0.0,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -343,7 +343,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                       ),
                       decoration: BoxDecoration(
                         color: const Color(0x66000000),
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: farlinkCompactButtonRadius,
                       ),
                       child: Text(
                         endpointText,
@@ -360,7 +360,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 Align(
                   alignment: const Alignment(0, 0.68),
                   child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 110),
+                    duration: farlinkButtonFeedback,
                     opacity: _hovered ? 1.0 : 0.94,
                     child: const Row(
                       mainAxisSize: MainAxisSize.min,
@@ -397,7 +397,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       AnimatedContainer(
-                        duration: const Duration(milliseconds: 130),
+                        duration: farlinkButtonFeedback,
                         curve: Curves.easeOutCubic,
                         width: 54,
                         height: 54,
@@ -473,7 +473,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
       child: GestureDetector(
         onTap: widget.enabled ? widget.onTap : null,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
+          duration: farlinkButtonFeedback,
           height: double.infinity,
           color: _hovered && widget.enabled
               ? tokens.sidebarHoverBg.withValues(alpha: 0.65)
@@ -643,7 +643,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
                 children: [
                   AnimatedScale(
                     scale: _hovered && !widget.managing ? 1.06 : 1,
-                    duration: const Duration(milliseconds: 120),
+                    duration: farlinkButtonFeedback,
                     child: _QuickLaunchIcon(iconBase64: widget.item.iconBase64),
                   ),
                   if (widget.managing)
@@ -728,7 +728,7 @@ class _QuickLaunchIconState extends State<_QuickLaunchIcon> {
       height: _quickLaunchIconSize,
       decoration: BoxDecoration(
         color: tokens.softButtonBg,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: farlinkFieldRadius,
       ),
       child: Icon(LucideIcons.appWindow, size: 28, color: tokens.tileBlue),
     );
@@ -777,7 +777,7 @@ class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
                 width: _quickLaunchIconSize,
                 height: _quickLaunchIconSize,
                 decoration: BoxDecoration(
-                  shape: BoxShape.circle,
+                  borderRadius: farlinkFieldRadius,
                   color: _hovered
                       ? tokens.softButtonHoverBg
                       : tokens.softButtonBg,

@@ -658,6 +658,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
+  private var resizeAspect: CGFloat = 0
+  private var resizeChrome: CGFloat = 0
+  private var lockWindowAspect = false
   private var sessionViewController: FlutterViewController?
   private var fileTransferWindow: NSWindow?
   private var sessionDrag: (core: UnsafeMutableRawPointer, invoke: FarlinkShellDragViewC)?
@@ -945,7 +948,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       if args["enabled"] as? Bool == true {
         result(lockPointer())
       } else {
-        unlockPointer()
+        // Only unsolicited releases need a notification. Dart uses the
+        // generation-checked method result for a requested release.
+        unlockPointer(notify: false)
         result(true)
       }
 
@@ -1030,9 +1035,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       result(nil)
 
     case "startMainWindowDrag":
-      if let win = window ?? NSApp.keyWindow, let event = NSApp.currentEvent {
-        win.performDrag(with: event)
-      }
+      (window as? MainFlutterWindow)?.beginTitleBarDrag()
       result(nil)
 
     case "zoomMainWindow":
@@ -1055,6 +1058,16 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       applySmallWindowMode(enabled: enabled, opacity: CGFloat(opacity))
       result(nil)
 
+    case "setSessionAspect":
+      if let aspect = (args["aspect"] as? NSNumber)?.doubleValue,
+         let chrome = (args["chrome"] as? NSNumber)?.doubleValue,
+         (0.05...20).contains(aspect), (0...512).contains(chrome) {
+        resizeAspect = CGFloat(aspect)
+        resizeChrome = CGFloat(chrome)
+        lockWindowAspect = args["locked"] as? Bool ?? false
+      }
+      result(nil)
+
     case "fitWindowToRemoteAspect":
       let vw = (args["videoWidth"] as? NSNumber)?.intValue ?? 0
       let vh = (args["videoHeight"] as? NSNumber)?.intValue ?? 0
@@ -1064,7 +1077,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         videoWidth: vw,
         videoHeight: vh,
         topChromeHeight: CGFloat(chromeH),
-        saveRestoreFrame: saveRestore
+        saveRestoreFrame: saveRestore,
+        nativeSize: args["nativeSize"] as? Bool ?? false
       )
       result(nil)
 
@@ -1369,7 +1383,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     if !sessionHasFocus || flags.contains([.control, .option]) { unlockPointer() }
   }
 
-  private func unlockPointer() {
+  private func unlockPointer(notify: Bool = true) {
     guard pointerLocked else { return }
     pointerLocked = false
     if let monitor = pointerLockMonitor {
@@ -1389,7 +1403,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       cursorHiddenForLock = false
     }
     applyRemoteCursor()
-    channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false])
+    if notify { channel.invokeMethod("onPointerLockChanged", arguments: ["locked": false]) }
   }
 
   private func suspendPointer() {
@@ -1814,6 +1828,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     detachViewController(from: win)
     win.close()
     sessionWindow = nil
+    resizeAspect = 0
     sessionViewController = nil
     preFullscreenFrame = nil
     savedNormalFrame = nil
@@ -2091,17 +2106,30 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     }
   }
 
+  func windowWillResize(_ sender: NSWindow, to proposed: NSSize) -> NSSize {
+    guard sender === sessionWindow, sender.inLiveResize, resizeAspect > 0,
+          savedNormalFrame == nil, !sender.styleMask.contains(.fullScreen),
+          lockWindowAspect || NSEvent.modifierFlags.contains(.shift) else { return proposed }
+    let current = sender.frame.size
+    let heightDriven = abs(proposed.height - current.height) * resizeAspect >
+      abs(proposed.width - current.width)
+    let desired = heightDriven ? (proposed.height - resizeChrome) * resizeAspect : proposed.width
+    let width = max(desired, sender.minSize.width, (sender.minSize.height - resizeChrome) * resizeAspect)
+    return NSSize(width: width, height: width / resizeAspect + resizeChrome)
+  }
+
   private func fitWindowToRemoteAspect(
     videoWidth: Int,
     videoHeight: Int,
     topChromeHeight: CGFloat,
-    saveRestoreFrame: Bool
+    saveRestoreFrame: Bool,
+    nativeSize: Bool
   ) {
     guard videoWidth > 0, videoHeight > 0, let win = activeSessionTargetWindow else { return }
-    if win.styleMask.contains(.fullScreen) || win.isZoomed || savedNormalFrame != nil {
+    if win.styleMask.contains(.fullScreen) || (!nativeSize && win.isZoomed) || savedNormalFrame != nil {
       return
     }
-    if win === sessionWindow && userFrameRestored {
+    if !nativeSize && win === sessionWindow && userFrameRestored {
       return
     }
     if saveRestoreFrame && sessionWindow == nil && savedPreSessionFrame == nil {
@@ -2111,14 +2139,15 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     let visible = (win.screen ?? NSScreen.main)?.visibleFrame
       ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let chrome = max(0, topChromeHeight)
-    let maxVideoW = max(320, floor(visible.width * 0.90))
-    let maxVideoH = max(240, floor(visible.height * 0.90 - chrome))
+    let fraction: CGFloat = nativeSize ? 1 : 0.90
+    let maxVideoW = max(320, floor(visible.width * fraction))
+    let maxVideoH = max(240, floor(visible.height * fraction - chrome))
     let aspect = CGFloat(videoWidth) / CGFloat(videoHeight)
     let backingScale = max(win.backingScaleFactor, 1.0)
     let naturalW = CGFloat(videoWidth) / backingScale
 
     var targetVideoW = naturalW
-    if aspect >= 1.0 {
+    if !nativeSize && aspect >= 1.0 {
       targetVideoW = max(targetVideoW, min(780, maxVideoW))
     }
     targetVideoW = min(targetVideoW, maxVideoW)
@@ -2128,8 +2157,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       targetVideoW = targetVideoH * aspect
     }
 
-    let finalW = max(320, round(targetVideoW))
-    let finalH = max(240, round(finalW / aspect + chrome))
+    let finalW = max(320, round(targetVideoW * backingScale) / backingScale)
+    let finalH = max(240, round(targetVideoH * backingScale) / backingScale + chrome)
+    if nativeSize { userFrameRestored = true }
     if win.minSize.width > finalW || win.minSize.height > finalH {
       win.minSize = NSSize(
         width: min(win.minSize.width, finalW),

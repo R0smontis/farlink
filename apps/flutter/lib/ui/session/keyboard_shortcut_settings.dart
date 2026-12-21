@@ -57,7 +57,7 @@ class _KeyboardShortcutSettingsState
     Widget keycap(ShortcutChord chord) => DecoratedBox(
       decoration: BoxDecoration(
         color: tokens.keycapBg,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: farlinkButtonRadius,
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),

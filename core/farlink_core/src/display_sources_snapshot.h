@@ -64,6 +64,15 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
       if (mode->source_selectable) item["display_key"] = mode->display_key;
       item["mode_key"] = mode->display_key;
       item["current_mode"] = {mode->current.width, mode->current.height};
+      // macOS may expose a logical desktop smaller than its backing surface.
+      if (!mode->pixel_modes.empty()) {
+        for (size_t i = 0; i < mode->modes.size(); ++i) {
+          if (mode->modes[i] != mode->current) continue;
+          const auto pixels = DisplayModePixels(*mode, i);
+          item["current_pixels"] = {pixels.width, pixels.height};
+          break;
+        }
+      }
       if (mode->is_virtual.has_value()) item["is_virtual"] = *mode->is_virtual;
       if (mode->scale_percent > 0) item["scale_percent"] = mode->scale_percent;
       if (mode->refresh_hz > 0) item["refresh_hz"] = mode->refresh_hz;

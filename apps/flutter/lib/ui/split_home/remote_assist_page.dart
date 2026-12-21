@@ -259,7 +259,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                   padding: const EdgeInsets.all(22),
                   decoration: BoxDecoration(
                     color: tokens.cardBg,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: farlinkPanelRadius,
                     border: Border.all(color: tokens.border),
                   ),
                   child: Column(
@@ -416,9 +416,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                                       decoration: BoxDecoration(
                                                         color: tokens.keycapBg,
                                                         borderRadius:
-                                                            BorderRadius.circular(
-                                                              6,
-                                                            ),
+                                                            farlinkButtonRadius,
                                                       ),
                                                       child: Text(
                                                         '配置服务器',
@@ -704,7 +702,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                 padding: const EdgeInsets.all(22),
                 decoration: BoxDecoration(
                   color: tokens.cardBg,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: farlinkPanelRadius,
                   border: Border.all(color: tokens.border),
                 ),
                 child: Column(
@@ -762,7 +760,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     color: isDark
                                         ? tokens.pillBg
                                         : const Color(0xFFFFFFFF),
-                                    borderRadius: BorderRadius.circular(10),
+                                    borderRadius: farlinkPanelRadius,
                                     border: Border.all(color: tokens.border),
                                     boxShadow: const [
                                       BoxShadow(
@@ -844,7 +842,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 ? SystemMouseCursors.click
                                 : MouseCursor.defer,
                             child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 140),
+                              duration: farlinkButtonFeedback,
                               height: 36,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 26,
@@ -854,7 +852,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 color: canConnect
                                     ? tokens.brandBlue
                                     : tokens.softButtonBg,
-                                borderRadius: BorderRadius.circular(8),
+                                borderRadius: farlinkButtonRadius,
                               ),
                               child: Text(
                                 '连接',
@@ -914,7 +912,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   ),
                                   decoration: BoxDecoration(
                                     color: tokens.softButtonBg,
-                                    borderRadius: BorderRadius.circular(8),
+                                    borderRadius: farlinkButtonRadius,
                                     border: Border.all(color: tokens.border),
                                   ),
                                   child: Row(
@@ -1004,7 +1002,7 @@ class _HistoryDeviceOptionRowState extends State<_HistoryDeviceOptionRow> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           alignment: Alignment.centerLeft,
           child: Row(
@@ -1105,13 +1103,13 @@ class _SubtleIconBtnState extends State<_SubtleIconBtn> {
       child: GestureDetector(
         onTap: widget.enabled ? widget.onTap : null,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
+          duration: farlinkButtonFeedback,
           padding: const EdgeInsets.all(5),
           decoration: BoxDecoration(
             color: widget.enabled && _hovered
                 ? tokens.softButtonBg
                 : tokens.softButtonBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           child: Icon(
             widget.icon,
@@ -1151,13 +1149,13 @@ class _SoftActionButtonState extends State<_SoftActionButton> {
       child: GestureDetector(
         onTap: widget.onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
+          duration: farlinkButtonFeedback,
           height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: _hovered ? tokens.softButtonHoverBg : tokens.softButtonBg,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: farlinkButtonRadius,
           ),
           child: Text(
             widget.label,

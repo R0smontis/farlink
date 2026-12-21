@@ -34,6 +34,7 @@
 #include "rd_log.h"
 #include "screen_lock_monitor.h"
 #include "sdr_color.h"
+#include "hdr_color.h"
 #include "i444_frame.h"
 #include "privacy_controller.h"
 #include "../privacy/privacy_capture_state.h"
@@ -322,6 +323,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
  public:
   int Init(const int fps, cb_desktop_data cb) override;
   void SetPrivacyController(PrivacyController* privacy) override { privacy_ = privacy; }
+  void SetCaptureShortEdge(int pixels) override;
   void SetTrueColorEnabled(bool enabled) override;
   void SetHdrEnabled(bool enabled) override;
   bool IsHdrOutputActive() const override { return hdr_source_.load(); }
@@ -397,6 +399,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
   bool configuration_in_flight_ = false;
   bool reconfigure_pending_ = false;
   SCStreamConfiguration* __strong applied_configuration_ = nil;
+  int capture_short_edge_ = 0;
   bool true_color_enabled_ = false;
   bool hdr_enabled_ = false;
   std::atomic<bool> hdr_source_{false};
@@ -884,6 +887,16 @@ int ScreenCapturerSckImpl::ResetToInitialMonitor() {
   return 0;
 }
 
+void ScreenCapturerSckImpl::SetCaptureShortEdge(int pixels) {
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (capture_short_edge_ == pixels) return;
+    capture_short_edge_ = pixels;
+    if (!capture_requested_) return;
+  }
+  StartOrReconfigureCapturer();
+}
+
 void ScreenCapturerSckImpl::SetTrueColorEnabled(bool enabled) {
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -1137,8 +1150,6 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       std::llround(filter.contentRect.size.width * filter.pointPixelScale));
   const size_t raw_height = static_cast<size_t>(
       std::llround(filter.contentRect.size.height * filter.pointPixelScale));
-  config.width = std::max<size_t>(2, raw_width & ~size_t(1));
-  config.height = std::max<size_t>(2, raw_height & ~size_t(1));
   config.captureResolution = SCCaptureResolutionAutomatic;
   config.minimumFrameInterval = CMTimeMake(1, fps_);
   // Bound capture-side queueing. macOS defaults to a queueDepth of 8, which
@@ -1151,6 +1162,14 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   std::unique_lock<std::mutex> lock(lock_);
   if (!capture_requested_ || generation != configuration_generation_) return;
   if (configuration_in_flight_) { reconfigure_pending_ = true; return; }
+  // Scale at the compositor before allocating the capture surfaces. Keep
+  // DisplayInfo in native coordinates for input and resolution negotiation.
+  const auto [output_width, output_height] = CaptureExtentForShortEdge(
+      static_cast<uint32_t>(std::max<size_t>(2, raw_width & ~size_t(1))),
+      static_cast<uint32_t>(std::max<size_t>(2, raw_height & ~size_t(1))),
+      capture_short_edge_);
+  config.width = output_width;
+  config.height = output_height;
   // A pixel-format change takes the updateConfiguration branch on a live stream.
   // 420f (full-range) carries all 256 luma codes through capture; the legacy
   // 420v video-range choice crushed 0..255 into the 16..235 studio swing

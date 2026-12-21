@@ -332,6 +332,7 @@ int main() {
     capable.i.supports_relative_mouse = true;
     capable.i.supports_power_actions = true;
     capable.i.supports_shell_file_drag = true;
+    capable.i.supports_file_pause = true;
     capable.i.accepts_host_mute_status = true;
     const auto capable_json = capable.to_json();
     crossdesk::RemoteAction parsed_capable{};
@@ -340,6 +341,7 @@ int main() {
                  "supports_relative_mouse must survive a JSON round trip");
     ok &= Expect(parsed_capable.i.supports_power_actions,
                  "host power actions must survive negotiation");
+    ok &= Expect(parsed_capable.i.supports_file_pause, "file pause capability must survive negotiation");
     ok &= Expect(parsed_capable.i.supports_shell_file_drag,
                  "compatible peers must negotiate shell drag independently of the file browser");
     ok &= Expect(parsed_capable.i.accepts_host_mute_status,
@@ -357,6 +359,7 @@ int main() {
                  "host info without the capability must default to unsupported");
     ok &= Expect(!legacy_host.i.supports_power_actions,
                  "legacy hosts must not receive power actions");
+    ok &= Expect(!legacy_host.i.supports_file_pause, "legacy hosts cannot receive hold packets");
     ok &= Expect(!legacy_host.i.supports_shell_file_drag,
                  "legacy peers must not start a native shell drag");
     ok &= Expect(!legacy_host.i.accepts_host_mute_status, "legacy peer must not receive mute status");

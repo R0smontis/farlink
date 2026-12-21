@@ -5,6 +5,9 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/farlink_ffi.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/file_transfer_dialog.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -21,6 +24,8 @@ class _FileClient implements FarlinkFileTransferClient {
   final sent = <String>[];
   final copies = <({List<String> paths, String destination, bool download})>[];
   final mkdirs = <({String path, String name, bool local})>[];
+  bool pauseSupported = true;
+  final pauses = <(int, bool)>[];
   final cancelled = <int>[];
   final cancelledListings = <int>[];
   List<FarlinkFileTransferTask> tasks = [];
@@ -37,6 +42,7 @@ class _FileClient implements FarlinkFileTransferClient {
       connected: connected,
       authorized: authorized,
       browserSupported: browserSupported,
+      pauseSupported: pauseSupported,
       generation: generation,
       tasks: tasks,
       events: List.of(events),
@@ -68,6 +74,8 @@ class _FileClient implements FarlinkFileTransferClient {
       copies.add((paths: paths, destination: destination, download: download));
   @override
   void cancel(int id) => cancelled.add(id);
+  @override
+  void setPaused(int id, bool paused) => pauses.add((id, paused));
 
   void directory(int id, String path, List<Map<String, dynamic>> entries) {
     events.add(
@@ -224,6 +232,90 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.closed, isTrue);
   });
+  testWidgets('both root menus and address bars use the local computer icon', (
+    tester,
+  ) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    const icon =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    final roots = client.listings.firstWhere((r) => r.path == '@roots' && r.local);
+    for (final req in client.listings) {
+      if (req.id == roots.id) continue;
+      if (req.path == '@roots') {
+        client.events.add(FarlinkFileBrowserEvent(id: req.id, result: const {
+          'ok': true, 'entries': [], 'computer_icon_b64': 'invalid',
+        }));
+      } else {
+        client.directory(req.id, req.path.isEmpty ? '/home' : req.path, []);
+      }
+    }
+    await tester.pump(const Duration(milliseconds: 250));
+    final icons = find.byWidgetPredicate(
+      (w) => w is Image && w.image is MemoryImage &&
+          base64Encode((w.image as MemoryImage).bytes) == icon,
+    );
+    final arrows = find.byIcon(LucideIcons.chevronsUpDown);
+    await tester.tap(arrows.last);
+    await tester.pumpAndSettle();
+    expect(icons, findsNothing);
+    client.events.add(FarlinkFileBrowserEvent(id: roots.id, result: const {
+      'ok': true, 'entries': [], 'computer_icon_b64': icon,
+    }));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(icons, findsOneWidget);
+    await tester.tap(find.text('此电脑'));
+    await tester.pump();
+    expect(client.listings.last.path, '@roots');
+    expect(client.listings.last.local, isFalse);
+    client.directory(client.listings.last.id, '@roots', []);
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(icons, findsOneWidget);
+    expect(find.text('此电脑'), findsOneWidget);
+    expect(find.text('@roots'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('刷新').last);
+    await tester.pump();
+    expect(client.listings.last.path, '@roots');
+    await tester.tap(arrows.first);
+    await tester.pumpAndSettle();
+    expect(icons, findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('open quick access uses the same arriving thumbnail as its shortcut', (tester) async {
+    final client = _ThumbnailClient()..browserSupported = false;
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    const path = '/authorized/Desktop';
+    for (final req in client.listings.where((r) => r.local)) {
+      if (req.path == '@quick_access') {
+        client.directory(req.id, req.path, [
+          {'name': 'Desktop', 'path': path, 'kind': 'desktop'},
+        ]);
+      } else {
+        client.directory(req.id, req.path == '@roots' ? '@roots' : '/authorized', []);
+      }
+    }
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.tap(find.byIcon(LucideIcons.chevronsUpDown).first);
+    await tester.pumpAndSettle();
+    final batch = client.thumbnailRequests.firstWhere((r) => r.paths.contains(path));
+    client.events.add(FarlinkFileBrowserEvent(id: batch.id, result: {
+      'ok': true,
+      'items': [
+        {'path': path, 'data_b64': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='},
+      ],
+    }));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(find.byWidgetPredicate((w) => w is Image && w.width == 15), findsNWidgets(2));
+    expect(client.thumbnailRequests.where((r) => r.paths.contains(path)), hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Thumbnails follow the rows on screen in chained batches, folders included', (
     tester,
   ) async {
@@ -257,10 +349,108 @@ void main() {
     expect(all.toSet(), hasLength(all.length));
     expect(all.any((p) => p.endsWith('folder')), isTrue);
     expect(all.any((p) => p.endsWith('p0.png')), isTrue);
-    expect(all.length, equals(401));
+    expect(all, contains('/pics'));
+    expect(all.length, equals(402));
 
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('standalone navigation is borderless and idle polls keep the rows intact',
+      (tester) async {
+    tester.view.physicalSize = const Size(1100, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = _FileClient();
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true),
+    ));
+    await _open(tester, client);
+    expect(find.text('关闭窗口'), findsNothing);
+    final back = tester.widget<Icon>(find.byIcon(LucideIcons.chevronLeft).first);
+    final refresh = tester.widget<Icon>(find.byIcon(LucideIcons.rotateCw).first);
+    expect(back.color, isNot(refresh.color));
+    for (final glyph in [LucideIcons.chevronLeft, LucideIcons.chevronUp,
+        LucideIcons.rotateCw]) {
+      final button = tester.widget<ShadButton>(_button(find.byIcon(glyph).first));
+      expect(button.onPressed == null, glyph == LucideIcons.chevronLeft);
+      expect(button.backgroundColor, const Color(0x00000000));
+    }
+    final mkdir = tester.widget<ShadButton>(_button(find.bySemanticsLabel('新建文件夹').first));
+    expect(mkdir.backgroundColor, const Color(0x00000000));
+    expect(mkdir.enabled, isTrue);
+    expect(find.byIcon(LucideIcons.chevronRight), findsNothing);
+    final row = tester.widget(find.text('local.txt'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.widget(find.text('local.txt')), same(row));
+    client.authorized = false;
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('local.txt'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('desktop selection is immediate, supports ranges and skips links', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await tester.pump();
+    final listing = client.listings.firstWhere((r) => r.local && !r.path.startsWith('@'));
+    client.directory(listing.id, '/src', [
+      _file('a.txt'), _file('b.txt'), _file('c.txt', link: true), _file('d.txt'),
+    ]);
+    await tester.pump(const Duration(milliseconds: 250));
+    bool selected(String name) => tester.widget<Semantics>(
+        find.byKey(ValueKey('local:/src/$name'))).properties.selected!;
+    final all = find.byKey(const ValueKey('select-all-local'));
+    final checkA = find.byKey(const ValueKey('check-local:/src/a.txt'));
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    await tester.tap(find.text('a.txt'));
+    await tester.pump();
+    expect(selected('a.txt'), isTrue);
+    expect(find.descendant(of: all, matching: find.byIcon(LucideIcons.minus)), findsOneWidget);
+    expect(find.descendant(of: checkA, matching: find.byIcon(LucideIcons.check)),
+        mac ? findsNothing : findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.tap(find.text('d.txt'));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(selected('b.txt'), isTrue);
+    expect(selected('c.txt'), isFalse);
+    expect(selected('d.txt'), isTrue);
+    expect(find.descendant(of: all, matching: find.byIcon(LucideIcons.check)), findsOneWidget);
+    final modifier = mac ? LogicalKeyboardKey.metaLeft : LogicalKeyboardKey.controlLeft;
+    await tester.sendKeyDownEvent(modifier);
+    await tester.tap(find.text('b.txt'));
+    await tester.sendKeyUpEvent(modifier);
+    await tester.pump();
+    expect(selected('a.txt'), isTrue);
+    expect(selected('b.txt'), isFalse);
+    await tester.tap(checkA);
+    await tester.pump();
+    expect(selected('a.txt'), isFalse);
+    expect(selected('d.txt'), isTrue);
+    await tester.tap(all);
+    await tester.pump();
+    expect(selected('a.txt'), isTrue);
+    expect(selected('c.txt'), isFalse);
+    await tester.tap(all);
+    await tester.pump();
+    expect(selected('a.txt'), isFalse);
+    expect(selected('d.txt'), isFalse);
+    await tester.tap(find.byKey(const ValueKey('invert-local')));
+    await tester.pump();
+    expect(selected('a.txt'), isTrue);
+    expect(selected('c.txt'), isFalse);
+    await tester.sendKeyDownEvent(modifier);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyI);
+    await tester.pump();
+    expect(selected('a.txt'), isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(modifier);
+    await tester.pump();
+    expect(selected('a.txt'), isTrue);
+    expect(selected('c.txt'), isFalse);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
 
   testWidgets('A folder is selected by its first tap and opened by a double tap', (
     tester,
@@ -339,8 +529,15 @@ void main() {
       final client = _FileClient();
       await _pumpDialog(tester, client);
       await _open(tester, client);
+      ShadButton send() => tester.widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')));
+      expect(send().enabled, isFalse);
+      final disabledColor = send().backgroundColor;
+      expect(tester.widget<ShadButton>(_button(find.text('全部取消'))).enabled, isFalse);
+      expect(tester.widget<ShadButton>(_button(find.text('删除已结束'))).enabled, isFalse);
       await tester.tap(find.text('local.txt'));
       await tester.pump();
+      expect(send().enabled, isTrue);
+      expect(send().backgroundColor, isNot(disabledColor));
       await tester.tap(find.byKey(const ValueKey('ft-send-local')));
       await tester.pump();
       final upload = client.copies.single;
@@ -499,11 +696,11 @@ void main() {
         tester.widget<ShadProgress>(find.byType(ShadProgress)).value,
         0.25,
       );
-      await tester.tap(find.bySemanticsLabel('取消传输'));
+      await tester.tap(find.byKey(const ValueKey('task-cancel-42')));
       await tester.pump();
       expect(client.cancelled, [42]);
 
-      await tester.tap(find.text('清除完结任务'));
+      await tester.tap(find.text('删除已结束'));
       await tester.pump();
       expect(find.text('done.bin'), findsNothing);
       expect(find.text('incoming.bin'), findsOneWidget);
@@ -513,7 +710,7 @@ void main() {
       client.generation++;
       await tester.pump(const Duration(milliseconds: 250));
       expect(
-        tester.widget<ShadButton>(_button(find.bySemanticsLabel('取消传输'))).onPressed,
+        tester.widget<ShadButton>(find.byKey(const ValueKey('task-cancel-42'))).onPressed,
         isNull,
       );
       expect(
@@ -585,7 +782,11 @@ void main() {
     await _open(tester, client);
     await tester.tap(find.bySemanticsLabel('新建文件夹').first);
     await tester.pumpAndSettle();
+    final create = _button(find.text('创建'));
+    expect(tester.widget<ShadButton>(create).enabled, isFalse);
     await tester.enterText(find.byType(EditableText).last, 'NewSub');
+    await tester.pump();
+    expect(tester.widget<ShadButton>(create).enabled, isTrue);
     await tester.tap(find.text('创建'));
     await tester.pump();
     expect(client.mkdirs.single.path, '/authorized');
@@ -593,4 +794,169 @@ void main() {
     expect(client.mkdirs.single.local, isTrue);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('queue operations use the selected IDs, range anchor and task state', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+    FarlinkFileTransferTask task(int id, String status, {bool paused = false}) =>
+        FarlinkFileTransferTask(id: id, name: 'task-$id', size: 100,
+          transferred: 40, rateBps: 0, receiving: status == 'receiving',
+          status: status, paused: paused);
+    client.tasks = [
+      task(101, 'sending'), task(102, 'receiving'), task(103, 'completed'), task(104, 'queued'),
+    ];
+    await tester.pump(const Duration(milliseconds: 300));
+    Finder byKey(String key) => find.byKey(ValueKey(key));
+    bool enabled(String key) => tester.widget<ShadButton>(byKey(key)).enabled;
+    for (final action in ['pause', 'cancel', 'delete']) {
+      for (final suffix in ['101', '103', 'batch']) {
+        final button = tester.widget<ShadButton>(byKey('task-$action-$suffix'));
+        expect(button.decoration, ShadDecoration.none);
+        expect(button.shadows, isEmpty);
+        expect(button.backgroundColor, const Color(0x00000000));
+        expect(button.hoverBackgroundColor, const Color(0x00000000));
+        expect(button.pressedBackgroundColor, const Color(0x00000000));
+        if (!button.enabled) {
+          expect(button.foregroundColor, FarlinkTokens.light.textSecondary);
+        } else {
+          expect(button.foregroundColor, isNot(FarlinkTokens.light.textSecondary));
+        }
+      }
+    }
+    expect(enabled('task-delete-101'), isFalse);
+    expect(enabled('task-pause-103'), isFalse);
+    expect(enabled('task-cancel-103'), isFalse);
+    expect(enabled('task-delete-103'), isTrue);
+    await tester.tap(byKey('task-delete-101'));
+    await tester.pump();
+    expect(find.text('已选 1 项'), findsNothing);
+    await tester.tap(find.text('task-101'));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.tap(find.text('task-103'));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(find.text('已选 3 项'), findsOneWidget);
+    await tester.tap(byKey('task-pause-batch'));
+    expect(client.pauses, [(101, true), (102, true)]);
+    await tester.pump();
+    await tester.tap(byKey('invert-tasks'));
+    await tester.pump();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    for (final modifier in [LogicalKeyboardKey.controlLeft, LogicalKeyboardKey.metaLeft]) {
+      await tester.sendKeyDownEvent(modifier);
+      await tester.tap(find.text('task-102'));
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pump();
+      expect(find.text(modifier == LogicalKeyboardKey.controlLeft ? '已选 2 项' : '已选 1 项'), findsOneWidget);
+    }
+    await tester.tap(byKey('task-cancel-batch'));
+    expect(client.cancelled, [104]);
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(find.text('已选 4 项'), findsOneWidget);
+    await tester.tap(byKey('task-delete-batch'));
+    await tester.pump();
+    expect(find.text('task-103'), findsNothing);
+    expect(find.text('task-104'), findsOneWidget);
+    await tester.tap(byKey('select-all-tasks'));
+    await tester.pump();
+    client.tasks = [task(102, 'receiving', paused: true), task(101, 'cancelling')];
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('已暂停 · 40%'), findsOneWidget);
+    expect(enabled('task-delete-101'), isFalse);
+    await tester.tap(byKey('task-resume-102'));
+    expect(client.pauses.last, (102, false));
+    await tester.pump();
+    client.pauseSupported = false;
+    client.tasks = [task(102, 'receiving')];
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(enabled('task-pause-102'), isFalse);
+    expect(enabled('task-cancel-102'), isTrue);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
+
+  testWidgets('last transfer paths respect opt-out, defaults and invalid directories', (tester) async {
+    tester.view.physicalSize = const Size(1150, 830);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final changes = <(String?, String?)>[];
+    bool remember = true;
+    Future<_FileClient> show({String defaultDir = ''}) async {
+      final client = _FileClient();
+      await tester.pumpWidget(ShadApp(
+        theme: buildFarlinkTheme(Brightness.light),
+        home: FileTransferDialog(
+          key: UniqueKey(), client: client, peerName: 'Test',
+          initialLocalPath: '/old', initialRemotePath: '/peer',
+          defaultQuickDir: defaultDir, rememberPaths: remember,
+          onRememberPathsChanged: (value) => remember = value,
+          onPathsChanged: ({String? localPath, String? remotePath}) =>
+              changes.add((localPath, remotePath)),
+        ),
+      ));
+      await tester.pump();
+      return client;
+    }
+    final client = await show();
+    expect(client.listings.first.path, '/old');
+    expect(client.listings.firstWhere((r) => !r.local).path, '/peer');
+    await _open(tester, client);
+    expect(changes, isEmpty);
+    await tester.tap(find.text('local.txt'));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('ft-send-local')));
+    expect(changes, [('/authorized', r'C:\Users\Peer')]);
+    final fixed = await show(defaultDir: '/fixed');
+    expect(fixed.listings.first.path, '/fixed');
+    expect(fixed.listings.firstWhere((r) => !r.local).path, '/peer');
+    fixed.events.add(FarlinkFileBrowserEvent(id: fixed.listings.first.id,
+        result: const {'ok': false, 'error': 'directory_unavailable'}));
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(fixed.listings.last.path, '');
+    await tester.tap(find.byKey(const ValueKey('ft-remember')));
+    await tester.pump();
+    expect(remember, isFalse);
+    final disabled = await show();
+    expect(disabled.listings.first.path, '');
+    expect(disabled.listings.firstWhere((r) => !r.local).path, '');
+    expect((await show(defaultDir: '/fixed')).listings.first.path, '/fixed');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('wheel motion is cumulative in files, quick shortcuts and their popup', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    final folders = [for (int i = 0; i < 30; ++i) 'Folder-$i'];
+    for (final req in client.listings.where((r) => r.local)) {
+      client.directory(req.id, req.path == '@quick_access' ? req.path : '/src',
+          req.path == '@quick_access'
+            ? [for (final name in folders) {'name': name, 'path': '/src/$name', 'kind': 'pinned'}]
+            : [for (int i = 0; i < 50; ++i) _file('file-$i.jpg')]);
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    Future<void> check(Finder item) async {
+      final pos = Scrollable.of(tester.element(item)).position;
+      final center = tester.getCenter(item);
+      expect(pos.pixels, 0);
+      for (int i = 0; i < 2; ++i) {
+        await tester.sendEventToBinding(PointerScrollEvent(position: center, scrollDelta: const Offset(0, 70)));
+      }
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 36));
+      expect(pos.pixels, inExclusiveRange(0, 140));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(pos.pixels, closeTo(140, .01));
+    }
+    await check(find.text('file-0.jpg'));
+    await check(find.text('Folder-0').first);
+    await tester.tap(find.byIcon(LucideIcons.chevronsUpDown).first);
+    await tester.pumpAndSettle();
+    await check(find.text('此电脑').first);
+    await tester.pumpWidget(const SizedBox());
+  });
+
 }

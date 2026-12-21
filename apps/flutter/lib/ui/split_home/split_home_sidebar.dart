@@ -25,9 +25,11 @@ class SplitHomeSidebar extends ConsumerWidget {
   const SplitHomeSidebar({
     super.key,
     required this.onOpenSettings,
+    required this.onOpenLanConnect,
   });
 
   final VoidCallback onOpenSettings;
+  final VoidCallback onOpenLanConnect;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -93,6 +95,14 @@ class SplitHomeSidebar extends ConsumerWidget {
           selected: state.section == HomeSection.remoteAssist,
           onTap: () => ctrl.selectSection(HomeSection.remoteAssist),
         ),
+        if (!state.mobileViewer)
+          _SidebarNavRow(
+            key: const ValueKey('lan-connect'),
+            leading: _SmallTileIcon(color: tokens.tileBlue, icon: LucideIcons.cable),
+            label: '局域网 / IP 直连',
+            selected: false,
+            onTap: onOpenLanConnect,
+          ),
         _SidebarNavRow(
           key: const ValueKey('favorites'),
           leading: _SmallTileIcon(
@@ -251,7 +261,7 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: farlinkButtonRadius,
           ),
           child: Row(
             children: [
@@ -269,7 +279,7 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
               ),
               AnimatedRotation(
                 turns: widget.expanded ? 0.5 : 0.0,
-                duration: const Duration(milliseconds: 160),
+                duration: farlinkButtonFeedback,
                 curve: Curves.easeOutCubic,
                 child: Icon(
                   LucideIcons.chevronDown,
@@ -320,7 +330,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 90),
+            duration: farlinkButtonFeedback,
             height: 36,
             padding: EdgeInsets.only(
               left: Platform.isWindows ? 4 : 10,
@@ -332,7 +342,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                   : _hovered
                       ? tokens.sidebarHoverBg
                       : tokens.sidebarHoverBg.withValues(alpha: 0),
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: farlinkButtonRadius,
             ),
             child: Row(
               children: [
@@ -366,7 +376,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                 ),
                 const SizedBox(width: 4),
                 PlatformRoundedTile(
-                  platform: d.platform,
+                  device: d,
                   size: 21,
                   active: activeOnline,
                 ),
@@ -427,7 +437,7 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 90),
+            duration: farlinkButtonFeedback,
             height: 36,
             padding: EdgeInsets.only(
               left: Platform.isWindows ? 4 : 10,
@@ -439,7 +449,7 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                   : _hovered
                       ? tokens.sidebarHoverBg
                       : tokens.sidebarHoverBg.withValues(alpha: 0),
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: farlinkButtonRadius,
             ),
             child: Row(
               children: [
@@ -506,7 +516,7 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
       child: GestureDetector(
         onTap: widget.onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 90),
+          duration: farlinkButtonFeedback,
           height: 36,
           padding: EdgeInsets.only(
             left: Platform.isWindows ? 4 : 10,
@@ -518,7 +528,7 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                 : _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: farlinkButtonRadius,
           ),
           child: Row(
             children: [
@@ -566,12 +576,12 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
 class PlatformRoundedTile extends StatelessWidget {
   const PlatformRoundedTile({
     super.key,
-    required this.platform,
+    required this.device,
     required this.size,
     required this.active,
   });
 
-  final String platform;
+  final DeviceEntry device;
   final double size;
   final bool active;
 
@@ -587,7 +597,8 @@ class PlatformRoundedTile extends StatelessWidget {
       ),
       child: Center(
         child: DevicePlatformIcon(
-          platform: platform,
+          platform: device.platform,
+          osVersion: device.osVersion,
           size: size * 0.56,
           color: const Color(0xFFFFFFFF),
         ),

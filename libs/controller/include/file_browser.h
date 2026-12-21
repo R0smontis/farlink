@@ -31,11 +31,12 @@ class FileBrowser {
   using Send = std::function<bool(const std::string&, const Json&)>;
   using Enqueue = std::function<bool(const std::string&, const std::string&, uint32_t)>;
   using Reserve = std::function<bool(const std::string&, uint32_t, const std::filesystem::path&)>;
+  using Pause = std::function<bool(const std::string&, uint32_t, bool)>;
   using Cancel = std::function<bool(const std::string&, uint32_t)>;
   struct Event { uint32_t id; Json result; };
   using Allow = std::function<bool(const std::string&)>;
   FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel = {},
-              Allow allow = {});
+              Allow allow = {}, Pause pause = {});
   ~FileBrowser();
   // @quick_access lists platform shortcuts with an absolute path and kind.
   uint32_t List(const std::string& peer, const std::string& path, bool local);
@@ -47,6 +48,8 @@ class FileBrowser {
                          const std::string& name, bool local);
   void Copy(const std::string& peer, const std::vector<std::string>& paths,
             const std::string& destination, bool download);
+  void PauseTransfer(const std::string& peer, uint32_t id, bool paused,
+                     std::function<void()> accepted);
   void CancelTransfer(const std::string& peer, uint32_t id);
   void Handle(const std::string& peer, Json message);
   void Disconnect(const std::string& peer);
@@ -116,6 +119,7 @@ class FileBrowser {
   Reserve reserve_;
   Cancel cancel_;
   Allow allow_;
+  Pause pause_;
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;

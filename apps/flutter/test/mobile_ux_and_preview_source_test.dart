@@ -151,7 +151,6 @@ void main() {
             onConnectPartner: (_) {},
             onOpenLanConnect: () {},
             onOpenAccount: () {},
-            onOpenTrusted: () {},
             onFileTransfer: (_) {},
             onPortForward: (_) {},
             onOpenMoreTools: (_) {},
@@ -326,13 +325,17 @@ void main() {
 
       expect(find.text('保存远端桌面预览图'), findsOneWidget);
       expect(find.text('桌面壁纸（默认）'), findsOneWidget);
-      expect(find.text('实时画面截图'), findsOneWidget);
-
+      expect(find.text('实时画面截图'), findsNothing);
+      await tester.tap(find.text('桌面壁纸（默认）'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('实时画面截图'));
       await tester.pumpAndSettle();
       expect(ctrl.previewSourceWrites, ['screenshot']);
       expect(ctrl.state.configuredRemotePreviewSource, 'screenshot');
 
+      expect(find.text('桌面壁纸（默认）'), findsNothing);
+      await tester.tap(find.text('实时画面截图'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('桌面壁纸（默认）'));
       await tester.pumpAndSettle();
       expect(ctrl.previewSourceWrites, ['screenshot', 'wallpaper']);

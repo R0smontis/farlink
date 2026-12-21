@@ -5,17 +5,14 @@
 
 namespace crossdesk {
 
-std::vector<char> EncodeFileChunk(uint32_t file_id, uint64_t offset,
-                                  uint64_t total_size, const char* data,
-                                  uint32_t data_size,
-                                  const std::string* file_name, bool is_first,
-                                  bool is_last) {
+char* PrepareFileChunk(std::vector<char>& output, uint32_t file_id,
+                       uint64_t offset, uint64_t total_size, uint32_t data_size,
+                       const std::string* file_name, bool is_first, bool is_last) {
   const std::size_t name_size = file_name && is_first ? file_name->size() : 0;
   if (name_size > std::numeric_limits<uint16_t>::max() ||
       offset > total_size || data_size > total_size - offset ||
-      (data_size > 0 && data == nullptr)) {
-    return {};
-  }
+      data_size > std::numeric_limits<size_t>::max() - sizeof(FileChunkHeader) - name_size)
+    return nullptr;
 
   FileChunkHeader header{};
   header.magic = kFileChunkMagic;
@@ -26,16 +23,27 @@ std::vector<char> EncodeFileChunk(uint32_t file_id, uint64_t offset,
   header.name_len = static_cast<uint16_t>(name_size);
   header.flags = (is_first ? 0x01 : 0) | (is_last ? 0x02 : 0);
 
-  std::vector<char> output(sizeof(header) + name_size + data_size);
+  output.resize(sizeof(header) + name_size + data_size);
   std::memcpy(output.data(), &header, sizeof(header));
   std::size_t cursor = sizeof(header);
   if (name_size > 0) {
     std::memcpy(output.data() + cursor, file_name->data(), name_size);
     cursor += name_size;
   }
-  if (data_size > 0) {
-    std::memcpy(output.data() + cursor, data, data_size);
-  }
+  return output.data() + cursor;
+}
+
+std::vector<char> EncodeFileChunk(uint32_t file_id, uint64_t offset,
+                                  uint64_t total_size, const char* data,
+                                  uint32_t data_size,
+                                  const std::string* file_name, bool is_first,
+                                  bool is_last) {
+  if (data_size && !data) return {};
+  std::vector<char> output;
+  char* payload = PrepareFileChunk(output, file_id, offset, total_size, data_size,
+                                   file_name, is_first, is_last);
+  if (!payload) return {};
+  if (data_size) std::memcpy(payload, data, data_size);
   return output;
 }
 

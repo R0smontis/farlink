@@ -13,12 +13,10 @@ import '../dialogs/server_certificate_dialog.dart';
 class StatusDetailPopover extends ConsumerStatefulWidget {
   const StatusDetailPopover({
     super.key,
-    required this.onOpenTrusted,
     required this.onClose,
     this.onOpenNetworkSettings,
   });
 
-  final VoidCallback onOpenTrusted;
   final VoidCallback onClose;
   final VoidCallback? onOpenNetworkSettings;
 
@@ -57,7 +55,7 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
       padding: const EdgeInsets.fromLTRB(16, 12, 14, 14),
       decoration: BoxDecoration(
         color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
         boxShadow: const [
           BoxShadow(
@@ -259,23 +257,6 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
               },
             ),
           ],
-          const SizedBox(height: 10),
-          ShadButton.outline(
-            size: ShadButtonSize.sm,
-            onPressed: () {
-              widget.onClose();
-              widget.onOpenTrusted();
-            },
-            leading: Icon(
-              LucideIcons.shieldCheck,
-              size: 14,
-              color: tokens.brandBlue,
-            ),
-            child: Text(
-              '受信任设备 (${state.snapshot.trustedDevices.length})',
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
         ],
       ),
     );

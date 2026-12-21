@@ -254,6 +254,7 @@ struct HostInfo {
   bool supports_high_fps;
   // Optional; legacy peers keep the original single-file transfer UI.
   bool supports_file_browser;
+  bool supports_file_pause;
   bool supports_shell_file_drag;
   bool supports_file_clipboard;
   int file_clipboard_version;

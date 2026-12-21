@@ -18,6 +18,7 @@ namespace crossdesk {
 inline constexpr uint32_t kFileChunkMagic = 0x4A4E544D;  // 'JNTM'
 inline constexpr uint32_t kFileAckMagic = 0x4A4E5443;    // 'JNTC'
 inline constexpr uint8_t kFileCancelFlag = 0x04;
+inline constexpr uint8_t kFileHoldFlag = 0x08;
 
 #pragma pack(push, 1)
 struct FileChunkHeader {
@@ -50,6 +51,12 @@ struct FileChunkView {
   const char* payload = nullptr;
   std::size_t payload_size = 0;
 };
+
+// Resize a reusable packet and write its prefix. The caller fills exactly
+// data_size bytes at the returned address before sending. Null on invalid input.
+char* PrepareFileChunk(std::vector<char>& output, uint32_t file_id,
+                       uint64_t offset, uint64_t total_size, uint32_t data_size,
+                       const std::string* file_name, bool is_first, bool is_last);
 
 std::vector<char> EncodeFileChunk(uint32_t file_id, uint64_t offset,
                                   uint64_t total_size, const char* data,

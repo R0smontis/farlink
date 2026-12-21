@@ -274,6 +274,8 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     required this.fullscreenBallHidden,
     required this.onToggleFullscreenBall,
     this.onRequestDisconnect,
+    this.onToggleAspect,
+    this.onNativeSize,
     this.fromBall = false,
   });
 
@@ -287,6 +289,8 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final bool fullscreenBallHidden;
   final VoidCallback onToggleFullscreenBall;
   final VoidCallback? onRequestDisconnect;
+  final VoidCallback? onToggleAspect;
+  final VoidCallback? onNativeSize;
   final bool fromBall;
 
   @override
@@ -510,8 +514,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         !mobile && session.isConnected && !watch && !session.viewOnlyLocked;
     final media = session.media;
     final mediaBound = desktopCoreLoaded && media.hasControls;
-    final colorBlock = mediaBound ? media.colorSwitchUnavailable : 'unsupported';
-    final trueColorBlock = colorBlock ?? media.trueColorUnavailable;
+
     final displays = session.displays;
     final activeDisplay = displays.active;
     final canChangeDisplay = interactive && coreLoaded && !displays.busy;
@@ -1224,28 +1227,29 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 );
               },
             ),
-            row(
-              displays.ownedVirtualKeys.isEmpty
-                  ? '创建虚拟屏幕'
-                  : '新增虚拟屏幕（${displays.ownedVirtualKeys.length}/${SessionDisplays.maxVirtualDisplays}）',
-              canChangeDisplay && displays.canCreateMoreVirtual
-                  ? () => ctrl.changeSessionVirtualDisplay(
-                        session,
-                        ref.read(sessionDisplayToolProvider),
-                        create: true,
-                      )
-                  : null,
-              icon: LucideIcons.squarePlus,
-              inlineTag: displays.virtualPending
-                  ? '等待确认'
-                  : displays.canCreateMoreVirtual
-                  ? null
-                  : (displays.ownedVirtualKeys.length >=
-                            SessionDisplays.maxVirtualDisplays
-                        ? '已达上限'
-                        : '暂不支持'),
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
+            if (displays.virtualLimit > 1 || !displays.hasOwnedVirtual)
+              row(
+                displays.ownedVirtualKeys.isEmpty
+                    ? '创建虚拟屏幕'
+                    : '新增虚拟屏幕（${displays.ownedVirtualKeys.length}/${displays.virtualLimit}）',
+                canChangeDisplay && displays.canCreateMoreVirtual
+                    ? () => ctrl.changeSessionVirtualDisplay(
+                          session,
+                          ref.read(sessionDisplayToolProvider),
+                          create: true,
+                        )
+                    : null,
+                icon: LucideIcons.squarePlus,
+                inlineTag: displays.virtualPending
+                    ? '等待确认'
+                    : displays.canCreateMoreVirtual
+                    ? null
+                    : (displays.ownedVirtualKeys.length >=
+                              displays.virtualLimit
+                          ? '已达上限'
+                          : '暂不支持'),
+                onHover: sideBySide ? _dismissSubGroup : null,
+              ),
             for (var vIdx = 0; vIdx < displays.ownedVirtualKeys.length; vIdx++)
               row(
                 displays.ownedVirtualKeys.length == 1
@@ -1268,14 +1272,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         ],
         _Group.quality => [
+          if (!mobile && (platform == TargetPlatform.macOS || platform == TargetPlatform.windows)) ...[
+            row('锁定窗口比例', widget.onToggleAspect, checked: ctrl.lockWindowAspect),
+            row('恢复原生大小', widget.onNativeSize, icon: LucideIcons.scan),
+            divider(),
+          ],
           if (session.traversal == 'relay' && session.connectionMode == 'auto')
             section('当前使用中继画质，后台持续尝试打洞。直连成功后切换到对应线路的画质。'),
-          for (final (index, label, tag, capMbps) in const [
-            (0, '原画', '原始·60M', 60),
-            (1, '超清', '2K·30M', 30),
-            (2, '高清', '1080P·16M', 16),
-            (3, '标清', '720P·6M', 6),
-            (4, '省流', '480P·3M', 3),
+          for (final (index, label, capMbps) in const [
+            (0, '原画', 60),
+            (1, '超清', 30),
+            (2, '高清', 16),
+            (3, '标清', 6),
+            (4, '省流', 3),
           ])
             row(
               label,
@@ -1284,7 +1293,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 bitrateCapBps: capMbps * 1000000,
                 customBitrate: false,
               ),
-              inlineTag: tag,
               checked:
                   !session.customBitrateEnabled &&
                   session.qualityPreset == index,
@@ -1328,31 +1336,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   : '15–240',
             ),
           if (!mobile) ...[
-            divider(),
-            row(
-              '真彩',
-              trueColorBlock == null && !media.trueColorRequested
-                  ? () => ctrl.setSessionTrueColor(session, true)
-                  : null,
-              inlineTag: '4:4:4',
-              subtitle: switch (media.trueColorResult ?? trueColorBlock) {
-                final String reason => sessionMediaReason(reason),
-                _ when media.trueColorRequested && media.chroma != '444' =>
-                  '已请求 4:4:4，等待画面确认。',
-                _ when !media.trueColorRequested => '切换时会重新连接。',
-                _ => null,
-              },
-              checked: media.chroma == '444',
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
-            row(
-              '常规色彩',
-              colorBlock == null && media.trueColorRequested
-                  ? () => ctrl.setSessionTrueColor(session, false)
-                  : null,
-              checked: media.chroma == '420',
-              onHover: sideBySide ? _dismissSubGroup : null,
-            ),
             divider(),
             row(
               'HDR',
@@ -1614,17 +1597,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ),
           ],
           row(
-            '启用观看模式',
-            session.viewOnlyLocked
-                ? null
-                : () {
-                    widget.onClose();
-                    ctrl.setWatchOnly(!watch);
-                  },
-            checked: watch,
-            shortcut: session.viewOnlyLocked ? null : hint(SessionShortcut.watch),
-          ),
-          row(
             '显示工具栏',
             state.fullscreen ? widget.onTogglePinnedToolbar : null,
             checked: widget.pinnedToolbar,
@@ -1698,7 +1670,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         );
 
         Widget surface(List<Widget> children, {Key? scrollKey}) => ClipRRect(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: farlinkPanelRadius,
           child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
             child: DecoratedBox(
@@ -1706,7 +1678,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 color: isDark
                     ? const Color(0xE622252C)
                     : const Color(0xEAF2F3F5),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: farlinkPanelRadius,
                 border: Border.all(
                   color: isDark
                       ? const Color(0x2EFFFFFF)
@@ -1819,6 +1791,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                             icon: LucideIcons.repeat,
                             shortcut: nextDisplay != null || mobileSwitch
                                 ? hint(SessionShortcut.nextDisplay) : null,
+                            onHover: sideBySide ? _dismissGroup : null,
+                          ),
+                          divider(),
+                          row(
+                            '观看模式',
+                            session.isConnected && !session.viewOnlyLocked
+                                ? () {
+                                    widget.onClose();
+                                    ctrl.setWatchOnly(!watch);
+                                  }
+                                : null,
+                            icon: LucideIcons.eye,
+                            checked: watch,
                             onHover: sideBySide ? _dismissGroup : null,
                           ),
                           divider(),
@@ -1979,12 +1964,12 @@ class _MenuActionRowState extends State<_MenuActionRow> {
           ),
           decoration: BoxDecoration(
             color: bgColor,
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: farlinkCompactButtonRadius,
           ),
           foregroundDecoration: _focusHighlighted
               ? BoxDecoration(
                   border: Border.all(color: tokens.brandBlue),
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: farlinkCompactButtonRadius,
                 )
               : null,
           child: Row(

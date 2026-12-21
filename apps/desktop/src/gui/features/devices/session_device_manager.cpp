@@ -628,9 +628,10 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
   // Capture is shared. A paused file-only peer has no video demand; an
   // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
   bool planar = false, hdr = true, has_viewer = false;
-#ifdef _WIN32
   int short_edge = 0;
-  bool native_size = false, mobile_hdr = false;
+  bool native_size = false;
+#ifdef _WIN32
+  bool mobile_hdr = false;
 #endif
   for (const auto& id : controllers) {
     if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
@@ -638,12 +639,12 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
     if (sub && sub->fps == 0) continue;
     has_viewer = true;
 #ifdef _WIN32
+    mobile_hdr |= sub && sub->hdr_main10;
+#endif
     // Only explicit bounds constrain a shared capture. The largest active
     // viewer wins; an original-quality or legacy viewer needs native pixels.
-    mobile_hdr |= sub && sub->hdr_main10;
     if (!sub || !sub->width || !sub->height) native_size = true;
     else short_edge = (std::max)(short_edge, (std::min)(sub->width, sub->height));
-#endif
     const bool main10 = sub && sub->hdr_main10;
     const int mode = owner_.WithController(id, [main10](MiniRtcPeerPtr* peer, const std::string& wire) {
       if (MiniRtcIsVideo444Enabled(peer, wire.c_str())) return 444;
@@ -656,6 +657,9 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
   if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
     windows->SetCaptureShortEdge(native_size ? 0 : short_edge);
   screen_capturer_->SetDesktopHdrMapping(!mobile_hdr);
+#elif defined(__APPLE__)
+  if (auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_))
+    mac->SetCaptureShortEdge(native_size ? 0 : short_edge);
 #endif
   hdr &= has_viewer;
   screen_capturer_->SetTrueColorEnabled(planar || hdr);

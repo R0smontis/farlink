@@ -47,6 +47,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
           (
             deviceId: device.deviceId,
             platform: device.platform,
+            deviceInfoJson: device.deviceInfoJson,
             lanEndpoint: device.lanListening
                 ? (device.lanAddress, device.lanPort)
                 : null,
@@ -67,6 +68,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       online: true,
       presenceKnown: true,
       platform: local.platform,
+      deviceInfoJson: local.deviceInfoJson,
       endpoint: lan != null ? '${lan.$1}:${lan.$2}' : '',
     );
 
@@ -203,7 +205,7 @@ class _AddDeviceBanner extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
       decoration: BoxDecoration(
         color: tokens.cardBg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: farlinkPanelRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Row(
@@ -289,7 +291,7 @@ class _CollapsibleGroupHeader extends StatelessWidget {
           children: [
             AnimatedRotation(
               turns: expanded ? 0.25 : 0.0,
-              duration: const Duration(milliseconds: 150),
+              duration: farlinkButtonFeedback,
               curve: Curves.easeOutCubic,
               child: Icon(
                 LucideIcons.chevronRight,
@@ -352,20 +354,20 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
       child: GestureDetector(
         onTap: widget.onOpen,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 85),
+          duration: farlinkButtonFeedback,
           height: _deviceCardHeight,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
             color: _hovered && widget.onOpen != null
                 ? tokens.cardHoverBg
                 : tokens.cardBg,
-            borderRadius: BorderRadius.circular(11),
+            borderRadius: farlinkPanelRadius,
             border: Border.all(color: tokens.border),
           ),
           child: Row(
             children: [
               PlatformRoundedTile(
-                platform: d.platform,
+                device: d,
                 size: 36,
                 active: widget.isLocal ||
                     d.online ||

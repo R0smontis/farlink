@@ -120,8 +120,8 @@ struct Harness {
 
     Controller::Callbacks viewer_callbacks;
     viewer_callbacks.events = [this](const std::string&) { return a_handler; };
-    viewer_callbacks.authorized = [](PeerEventHandler*, const std::string&) {
-      return true;
+    viewer_callbacks.authorized = [this](PeerEventHandler*, const std::string&) {
+      return viewer_allowed;
     };
     viewer_callbacks.host_shell_allowed = [this] { return host_allowed; };
     viewer_callbacks.watch_only = [this](const std::string&) { return watch_only; };
@@ -147,6 +147,10 @@ struct Harness {
                const char* label, const char* data, std::size_t size) {
           if (handler != a_handler || remote != "host" || !host_controller)
             return -1;
+          if (label && std::string_view(label) == crossdesk::kFileStream) {
+            ++sent_chunks;
+            if (sent_chunks == revoke_after) viewer_allowed = false;
+          }
           return SendTo(*host_controller, b_handler, "viewer", label, data,
                         size);
         };
@@ -255,6 +259,9 @@ struct Harness {
   bool map_ok = true;
   bool watch_only = false;
   bool host_allowed = true;
+  bool viewer_allowed = true;
+  int sent_chunks = 0;
+  int revoke_after = 0;
   bool host_is_viewer_session = false;
   bool hold_drop_result = false;
   std::string held_result;
@@ -699,6 +706,32 @@ void TestAppKitPoints() {
   Expect(below.x == 2050 && below.y == 1210, "display below the primary uses its global offset");
 }
 
+void TestBatchedDrop(bool revoke) {
+  TempDir temp("batch");
+  Harness harness(temp.path / "state");
+  const auto source = temp.path / "large.dat";
+  const std::string content(20 * crossdesk::kFileChunkSize + 99, 'b');
+  WriteFile(source, content);
+  fs::create_directories(harness.downloads);
+  harness.host_directory = PathText(harness.downloads);
+  if (revoke) harness.revoke_after = 2;
+  Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, .4f, .6f, false),
+         "large import accepted");
+  Expect(harness.PumpUntil([&] { return harness.sent_chunks > 0; }, 20),
+         "large import starts sending");
+  if (revoke) {
+    harness.Pump(10);
+    Expect(harness.sent_chunks == 2 && FileCount(harness.downloads) == 0,
+           "mid-batch authorization loss stops the next chunk");
+  } else {
+    Expect(harness.sent_chunks > 1 && harness.sent_chunks < 21,
+           "one tick sends a bounded batch before yielding");
+    Expect(harness.PumpUntil([&] { return FileCount(harness.downloads) == 1; }, 20) &&
+           ReadFile(harness.downloads / "large.dat") == content,
+           "batched import preserves all bytes through the final partial chunk");
+  }
+}
+
 void TestFolderDrops() {
   TempDir temp("folders");
   const auto source = temp.path / "source";
@@ -983,6 +1016,8 @@ int main() {
   TestClipboardPasteAfterBlur(false);
   TestClipboardPasteAfterBlur(true);
   TestAppKitPoints();
+  TestBatchedDrop(false);
+  TestBatchedDrop(true);
   TestFolderDrops();
   TestFolderLimitsAndDenial();
   TestDropFallbackFolders();

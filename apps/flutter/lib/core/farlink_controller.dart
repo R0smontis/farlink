@@ -175,14 +175,18 @@ class MobileUpdateState {
   );
 }
 
+enum ToastSymbol { info, watch, control, pointerLock }
+
 class ToastMessage {
   const ToastMessage({
     required this.id,
     required this.title,
     this.detail,
     this.isError = false,
+    this.symbol = ToastSymbol.info,
   });
 
+  final ToastSymbol symbol;
   final int id;
   final String title;
   final String? detail;
@@ -210,6 +214,7 @@ class FarlinkAppState {
     this.fileTransferDeviceName,
     this.fileTransferViewMode = 'list',
     this.fileTransferDefaultDir = '',
+    this.rememberTransferPaths = true,
     this.fileTransferLastLocalPath = '',
     this.fileTransferLastRemotePathByDevice = const {},
     this.mobileUpdate = const MobileUpdateState(),
@@ -271,6 +276,7 @@ class FarlinkAppState {
   final String? fileTransferDeviceName;
   final String fileTransferViewMode;
   final String fileTransferDefaultDir;
+  final bool rememberTransferPaths;
   final String fileTransferLastLocalPath;
   final Map<String, String> fileTransferLastRemotePathByDevice;
   final MobileUpdateState mobileUpdate;
@@ -460,6 +466,7 @@ class FarlinkAppState {
     bool clearFileTransferDeviceName = false,
     String? fileTransferViewMode,
     String? fileTransferDefaultDir,
+    bool? rememberTransferPaths,
     String? fileTransferLastLocalPath,
     Map<String, String>? fileTransferLastRemotePathByDevice,
     MobileUpdateState? mobileUpdate,
@@ -512,6 +519,7 @@ class FarlinkAppState {
       fileTransferViewMode: fileTransferViewMode ?? this.fileTransferViewMode,
       fileTransferDefaultDir:
           fileTransferDefaultDir ?? this.fileTransferDefaultDir,
+      rememberTransferPaths: rememberTransferPaths ?? this.rememberTransferPaths,
       fileTransferLastLocalPath:
           fileTransferLastLocalPath ?? this.fileTransferLastLocalPath,
       fileTransferLastRemotePathByDevice:
@@ -603,6 +611,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String? _profileKey;
   RouteQuality? _initialQuality;
 
+  bool _lockWindowAspect = false;
+  bool get lockWindowAspect => _lockWindowAspect;
+
+  void setLockWindowAspect(bool enabled) {
+    _lockWindowAspect = enabled;
+    _saveLocalUiPrefs();
+  }
+
   File? _localUiPrefsFile() {
     try {
       if (_mobilePlatform == 'android') return _androidPreferences;
@@ -663,6 +679,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           }
         }
       }
+      _lockWindowAspect = raw['lock_window_aspect'] == true;
       final frames = raw['window_frames'];
       if (frames is Map) {
         for (final entry in frames.entries) {
@@ -688,6 +705,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         quickLaunchByDevice: quickByDevice,
         fileTransferViewMode: ftViewMode,
         fileTransferDefaultDir: ftDefaultDir,
+        rememberTransferPaths: raw['remember_transfer_paths'] != false,
         fileTransferLastLocalPath: ftLastLocal,
         fileTransferLastRemotePathByDevice: ftLastRemote,
       );
@@ -720,11 +738,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'close_to_tray': state.closeToTray,
           'hud_show_labels': state.statsOverlayShowLabels,
           'hud_opacity': state.statsOverlayOpacity,
+          'lock_window_aspect': _lockWindowAspect,
           'window_frames': frames,
           'route_preferences': _routes,
           'quick_launch_by_device': quick,
           'file_transfer_view_mode': state.fileTransferViewMode,
           'file_transfer_default_dir': state.fileTransferDefaultDir,
+          'remember_transfer_paths': state.rememberTransferPaths,
           'file_transfer_last_local_path': state.fileTransferLastLocalPath,
           'file_transfer_last_remote_paths': state.fileTransferLastRemotePathByDevice,
         }),
@@ -1541,11 +1561,16 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     } catch (_) {}
   }
 
-  void emitToast(String title, {String? detail, bool isError = false}) {
+  void emitToast(String title, {
+    String? detail,
+    bool isError = false,
+    ToastSymbol symbol = ToastSymbol.info,
+  }) {
     if (state.appLocked) return;
     state = state.copyWith(
       latestToast: ToastMessage(
         id: ++_toastSeq,
+        symbol: symbol,
         title: title,
         detail: detail,
         isError: isError,
@@ -2750,11 +2775,22 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _saveLocalUiPrefs();
   }
 
+  void setRememberTransferPaths(bool enabled) {
+    if (state.rememberTransferPaths == enabled) return;
+    state = state.copyWith(
+      rememberTransferPaths: enabled,
+      fileTransferLastLocalPath: '',
+      fileTransferLastRemotePathByDevice: const {},
+    );
+    _saveLocalUiPrefs();
+  }
+
   void rememberFileTransferPaths({
     String? localPath,
     String? remoteId,
     String? remotePath,
   }) {
+    if (!state.rememberTransferPaths) return;
     var changed = false;
     var nextLocal = state.fileTransferLastLocalPath;
     if (localPath != null &&
@@ -5107,7 +5143,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       emitToast('无法切换观看模式', isError: true);
       return;
     }
-    emitToast(watchOnly ? '已切换至观看模式' : '已返回操作模式');
+    emitToast(
+      watchOnly ? '已切换至观看模式' : '已返回操作模式',
+      symbol: watchOnly ? ToastSymbol.watch : ToastSymbol.control,
+    );
   }
 
   void setCursorMode(int mode) {
@@ -5115,17 +5154,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (s == null) return;
     _ffi?.sessionSetCursorMode(s.remoteId, mode);
     _updateSessionOverride(s.remoteId, (cur) => cur.copyWith(cursorMode: mode));
-  }
-
-  void setGameMouse(bool enabled) {
-    final s = state.activeSession;
-    if (s == null) return;
-    _ffi?.sessionSetGameMouse(s.remoteId, enabled);
-    _updateSessionOverride(
-      s.remoteId,
-      (cur) => cur.copyWith(gameMouseActive: enabled),
-    );
-    emitToast(enabled ? '已开启游戏鼠标模式' : '已关闭游戏鼠标模式');
   }
 
   void setAudioMuted(bool muted) {
@@ -5467,6 +5495,22 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
+  // A repeat belongs to the original down. Never recreate a released key
+  // after blur, a local shortcut, a viewer switch or a reconnect.
+  void repeatKey(int keyCode) {
+    final s = state._activeInputSession;
+    if (s == null || s.remoteId != _pressedKeyPeer || !_pressedKeys.contains(keyCode) ||
+        !s.isConnected || s.watchOnly || s.viewOnlyLocked || state.mobileViewer) {
+      return;
+    }
+    if (keyCode == 0x10 || keyCode == 0x11 || keyCode == 0x12 ||
+        keyCode == 0x14 || keyCode == 0x5b || keyCode == 0x5c ||
+        keyCode == 0x90 || keyCode == 0x91 || (keyCode >= 0xa0 && keyCode <= 0xa5)) {
+      return;
+    }
+    sendDesktopKeyEdge(s.remoteId, keyCode, true);
+  }
+
   @protected
   void sendDesktopKeyEdge(String remoteId, int keyCode, bool isDown) =>
       _ffi?.sendKey(remoteId: remoteId, keyCode: keyCode, isDown: isDown);
@@ -5504,6 +5548,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     for (final key in keys) {
       sendDesktopKeyEdge(peer, key, false);
     }
+  }
+
+  bool setPointerCapture(RemoteSessionState session, bool captured) {
+    final binding = session.media.binding;
+    if (binding == null || !_isSameMediaSession(session.remoteId, binding)) return false;
+    final reply = sendSessionMediaRequest(session.remoteId, {
+      'op': 'pointer_capture',
+      'media_binding': binding,
+      'enabled': captured,
+    });
+    return reply?['ok'] == true;
   }
 
   void setSessionViewportFocused(String remoteId, bool focused) {

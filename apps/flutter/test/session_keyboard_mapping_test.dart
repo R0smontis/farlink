@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/foreground_shortcuts.dart';
@@ -24,10 +26,19 @@ class _KeyboardController extends FarlinkController {
   final ForegroundShortcuts shortcuts;
   final wire = <(String, int, bool)>[];
   final viewportFocus = <(String, bool)>[];
+  final capture = <bool>[];
+  final captureBindings = <int>[];
+  @override
+  Map<String, dynamic>? sendSessionMediaRequest(String remoteId, Map<String, dynamic> request) {
+    if (request['op'] != 'pointer_capture') return null;
+    capture.add(request['enabled'] as bool);
+    captureBindings.add(request['media_binding'] as int);
+    return {'ok': true};
+  }
   final pointer = <(int, int)>[];
   bool get fullscreen => state.fullscreen;
 
-  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1}) {
+  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1, bool auto = false}) {
     final peer = RemoteSessionState(
       remoteId: id,
       displayName: 'Windows test fixture',
@@ -37,6 +48,10 @@ class _KeyboardController extends FarlinkController {
       height: 720,
       ctrlCommandSwap: swap,
       watchOnly: watch,
+      supportsRelativeMouse: auto,
+      cursor: auto
+          ? const RemoteCursorState(visible: false, hiddenByHost: true)
+          : RemoteCursorState.initial,
       media: SessionMediaState(binding: binding),
     );
     state = FarlinkAppState(
@@ -114,6 +129,120 @@ void main() {
     await tester.sendKeyEvent(_tab);
     await tester.sendKeyUpEvent(_option);
     expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 9, true), (_peer, 9, false), (_peer, 0xa4, false)]);
+  });
+
+  testWidgets('Alt clicks are absolute until the drag ends, then recapture', variant: mac, (tester) async {
+    const channel = MethodChannel('cn.farlink.app/native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async =>
+        call.method == 'setPointerLock' ? true : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final ctrl = _KeyboardController()..show(auto: true);
+    await _mount(tester, ctrl);
+    final mouse = TestPointer(42, PointerDeviceKind.mouse);
+    const point = Offset(425, 320);
+    await tester.sendEventToBinding(mouse.hover(point));
+    expect(ctrl.capture.last, isTrue);
+    await tester.sendKeyDownEvent(_option);
+    await tester.pump();
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendEventToBinding(mouse.down(point));
+    await tester.sendKeyUpEvent(_option);
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendEventToBinding(mouse.up());
+    await tester.pump();
+    expect(ctrl.capture.last, isTrue);
+    expect(ctrl.pointer.map((e) => e.$1), containsAllInOrder([1, 2]));
+    expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 0xa4, false)]);
+    await tester.sendKeyDownEvent(_control);
+    await tester.sendKeyDownEvent(_option);
+    await tester.pump();
+    await tester.sendKeyUpEvent(_option);
+    await tester.sendKeyUpEvent(_control);
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendEventToBinding(mouse.down(point));
+    await tester.sendEventToBinding(mouse.up());
+    await tester.pump();
+    expect(ctrl.capture.last, isTrue);
+  });
+
+  testWidgets('rapid Alt release survives a delayed unlock in auto mode', variant: mac, (tester) async {
+    const channel = MethodChannel('cn.farlink.app/native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final unlock = Completer<bool>();
+    final requests = <bool>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'setPointerLock') return null;
+      final lock = call.arguments['enabled'] as bool;
+      requests.add(lock);
+      return lock || await unlock.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final ctrl = _KeyboardController()..show(auto: true);
+    await _mount(tester, ctrl);
+    final mouse = TestPointer(53, PointerDeviceKind.mouse);
+    const point = Offset(394, 314);
+    await tester.sendEventToBinding(mouse.hover(point));
+    await tester.pump();
+    await tester.sendKeyDownEvent(_option);
+    await tester.sendEventToBinding(mouse.down(point));
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendEventToBinding(mouse.up());
+    await tester.sendKeyUpEvent(_option);
+    await tester.pump();
+    expect(requests, [true, false, true]);
+    unlock.complete(true);
+    await tester.pump();
+    expect(ctrl.capture.last, isTrue);
+    ctrl.pointer.clear();
+    await tester.sendEventToBinding(mouse.hover(const Offset(400, 320)));
+    expect(ctrl.pointer, isEmpty);
+  });
+
+  testWidgets('old capture callbacks cannot take over a replacement session', variant: mac, (tester) async {
+    const channel = MethodChannel('cn.farlink.app/native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final firstLock = Completer<bool>();
+    var pending = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'setPointerLock') return null;
+      if (pending && call.arguments['enabled'] == true) {
+        pending = false;
+        return firstLock.future;
+      }
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final ctrl = _KeyboardController()..show(auto: true);
+    await _mount(tester, ctrl);
+    final mouse = TestPointer(73, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.hover(const Offset(425, 320)));
+    await tester.pump();
+    expect(ctrl.captureBindings.last, 1);
+    ctrl.show(auto: true, binding: 2);
+    await tester.pumpAndSettle();
+    expect(ctrl.captureBindings.last, 2);
+    final requests = ctrl.capture.length;
+    firstLock.complete(false);
+    await tester.pump();
+    expect(ctrl.capture.length, requests);
+    expect(ctrl.capture.last, isTrue);
+  });
+
+  testWidgets('held keys repeat until release without repeating modifiers', variant: mac, (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    const key = LogicalKeyboardKey.arrowLeft;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(key);
+    await tester.sendKeyRepeatEvent(key);
+    await tester.sendKeyRepeatEvent(key);
+    await tester.sendKeyUpEvent(key);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    ctrl.repeatKey(0x25);
+    expect(ctrl.wire.where((e) => e.$2 == 0x25).map((e) => e.$3), [true, true, true, false]);
+    expect(ctrl.wire, hasLength(6));
   });
 
   testWidgets('a held modifier reaches the host on press and stays down until released', variant: mac, (tester) async {

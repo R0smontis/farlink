@@ -124,7 +124,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                 top: top,
                 width: cardWidth,
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: farlinkPanelRadius,
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
                     child: Container(
@@ -132,7 +132,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                         color: isDark
                             ? const Color(0xEC20232A)
                             : const Color(0xF6FFFFFF),
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: farlinkPanelRadius,
                         border: Border.all(
                           color: isDark
                               ? const Color(0x28FFFFFF)
@@ -215,7 +215,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                     color: isDark
                                         ? tokens.pillBg
                                         : const Color(0xFFFFFFFF),
-                                    borderRadius: BorderRadius.circular(9),
+                                    borderRadius: farlinkFieldRadius,
                                     border: Border.all(color: tokens.border),
                                     boxShadow: const [
                                       BoxShadow(
@@ -427,7 +427,7 @@ class _DropdownItemState extends State<_DropdownItem> {
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: BorderRadius.circular(5),
+            borderRadius: farlinkButtonRadius,
           ),
           child: Row(
             children: [

@@ -60,7 +60,7 @@ List<SessionDisplayMode>? parseSessionDisplayModes(Map<String, dynamic> response
 /// alongside every action so stale menus cannot target a different screen.
 class SessionDisplaySource {
   const SessionDisplaySource(this.id, this.name, this.key, this.isVirtual,
-      this.modeKey, this.scalePercent, [this.refreshHz]);
+      this.modeKey, this.scalePercent, [this.refreshHz, this.nativeSize]);
 
   final int id;
   final String name;
@@ -69,6 +69,7 @@ class SessionDisplaySource {
   final String? modeKey;
   final int? scalePercent;
   final int? refreshHz;
+  final SessionDisplaySize? nativeSize;
 
   String get label => '显示屏 ${id + 1}';
 
@@ -114,6 +115,7 @@ class SessionDisplays {
     this.pending,
     this.error = '',
     this.canCreateVirtual = false,
+    this.virtualLimit = maxVirtualDisplays,
     this.ownedVirtualKey,
     this.ownedVirtualKeys = const [],
     this.virtualPending = false,
@@ -134,6 +136,7 @@ class SessionDisplays {
   final int? pending;
   final String error;
   final bool canCreateVirtual;
+  final int virtualLimit;
   final String? ownedVirtualKey;
   final List<String> ownedVirtualKeys;
   final bool virtualPending;
@@ -149,7 +152,7 @@ class SessionDisplays {
   bool get hasAnyVirtual =>
       hasOwnedVirtual || sources.any((source) => source.isVirtual == true);
   bool get canCreateMoreVirtual =>
-      canCreateVirtual && ownedVirtualKeys.length < maxVirtualDisplays;
+      canCreateVirtual && ownedVirtualKeys.length < virtualLimit;
 
   static String? _key(Object? value) => value is String && value.isNotEmpty &&
           value.length <= 1024 && !value.contains('\u0000') ? value : null;
@@ -193,7 +196,9 @@ class SessionDisplays {
       }
       sources.add(SessionDisplaySource(id, name, key, kind as bool?, modeKey,
           scale is int && scale >= 25 && scale <= 500 ? scale : null,
-          refresh is int && refresh >= 24 && refresh <= 1000 ? refresh : null));
+          refresh is int && refresh >= 24 && refresh <= 1000 ? refresh : null,
+          parseSessionDisplaySize(row['current_pixels']) ??
+              parseSessionDisplaySize(row['current_mode'])));
     }
     final received = json['received_display'];
     final pending = json['pending_display'];
@@ -216,6 +221,7 @@ class SessionDisplays {
       pending: pending is int && pending >= 0 && pending < 32 ? pending : null,
       error: json['display_selection_error'] is String ? json['display_selection_error'] as String : '',
       canCreateVirtual: json['can_create_virtual_display'] == true,
+      virtualLimit: json['platform'] == 'macos' ? 1 : maxVirtualDisplays,
       ownedVirtualKey: ownedKeys.isNotEmpty ? ownedKeys.first : primaryVirtual,
       ownedVirtualKeys: ownedKeys,
       virtualPending: json['virtual_display_pending'] == true,
@@ -250,6 +256,9 @@ class SessionDisplays {
           kind,
           modeKey,
           scale != null && scale >= 25 && scale <= 500 ? scale : null,
+          (row['refresh_hz'] as num?)?.toInt(),
+          parseSessionDisplaySize(row['current_pixels']) ??
+              parseSessionDisplaySize(row['current_mode']),
         ));
       }
       sources = List.unmodifiable(parsed);
@@ -266,6 +275,7 @@ class SessionDisplays {
       revision: (previous.revision ?? 0) + 1,
       sources: sources,
       received: selectedId,
+      virtualLimit: json['platform'] == 'macos' ? 1 : previous.virtualLimit,
       canCreateVirtual: json.containsKey('can_create_virtual_display')
           ? json['can_create_virtual_display'] == true
           : previous.canCreateVirtual,

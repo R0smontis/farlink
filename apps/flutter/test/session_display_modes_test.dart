@@ -197,6 +197,25 @@ Future<void> _open(WidgetTester tester, {bool scale = false}) async {
 Finder _mode(String label) => find.widgetWithText(ShadButton, label);
 
 void main() {
+  test('host virtual display limits and native pixels survive stream downscaling', () {
+    SessionDisplays displays(String platform) => SessionDisplays.parse({
+      'platform': platform,
+      'display_binding': 1, 'display_revision': 1, 'received_display': 0,
+      'display_sources': [
+        {
+          ..._panel,
+          'current_mode': [1920, 1080],
+          if (platform == 'macos') 'current_pixels': [3840, 2160],
+        },
+      ],
+      'can_create_virtual_display': true, 'owned_virtual_key': 'virtual',
+    });
+    expect(displays('macos').canCreateMoreVirtual, isFalse);
+    expect(displays('windows').canCreateMoreVirtual, isTrue);
+    expect(displays('windows').active?.nativeSize, (width: 1920, height: 1080));
+    expect(displays('macos').active?.nativeSize, (width: 3840, height: 2160));
+  });
+
   testWidgets('only host inventory and acknowledged current mode are shown', (
     tester,
   ) async {

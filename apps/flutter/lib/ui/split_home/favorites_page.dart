@@ -54,7 +54,7 @@ class FavoritesPage extends ConsumerWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: tokens.softButtonBg,
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: farlinkButtonRadius,
                     ),
                     child: Text(
                       '添加收藏设备',

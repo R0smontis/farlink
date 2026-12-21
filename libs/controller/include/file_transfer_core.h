@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
@@ -153,8 +154,15 @@ class Session {
   // At most one chunk per pump; allow up to 16 MiB in flight so Gigabit/2.5G
   // LAN transfers stay pipe-full even with batched ACKs.
   bool Pump(Clock::time_point now = Clock::now()) {
-    std::vector<FileTransferAck> expired;
     std::vector<char> chunk;
+    return PumpWithBuffer(chunk, now);
+  }
+
+  // The worker owns this storage until Send returns. An inline ACK may
+  // destroy outgoing_ before then, so it cannot own the packet.
+  bool PumpWithBuffer(std::vector<char>& chunk, Clock::time_point now = Clock::now(),
+                      bool paused = false) {
+    std::vector<FileTransferAck> expired;
     uint32_t id = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -172,33 +180,46 @@ class Session {
       }
       if (outgoing_) {
         auto& file = *outgoing_;
-        if (now - file.updated >= timeout_) FinishSend(false);
+        // A negotiated pause retains the open stream and ACK window. Keep the
+        // peer's partial file alive without resending data or creating a file.
+        if (paused && !file.last) {
+          file.updated = now;
+          if (file.sent && (!file.holding || now - file.last_hold >= std::chrono::seconds(5))) {
+            FileChunkHeader hold{};
+            hold.magic = kFileChunkMagic;
+            hold.file_id = id = file.id;
+            hold.total_size = file.total;
+            hold.flags = kFileHoldFlag;
+            chunk.resize(sizeof(hold));
+            std::memcpy(chunk.data(), &hold, sizeof(hold));
+            file.last_hold = now;
+          }
+          file.holding = true;
+        } else if (now - file.updated >= timeout_) FinishSend(false);
         else if (!file.last && file.sent - file.acked < 16 * 1024 * 1024) {
-          std::array<char, kFileChunkSize> payload{};
-          const auto size = static_cast<uint32_t>((std::min<uint64_t>)(payload.size(), file.total - file.sent));
-          if (size) file.input.read(payload.data(), size);
-          if (size && file.input.gcount() != size) FinishSend(false);
-          else {
-            const bool first = file.sent == 0;
-            const bool last = file.sent + size == file.total;
-            chunk = EncodeFileChunk(file.id, file.sent, file.total, payload.data(), size,
-                                    first ? &file.name : nullptr, first, last);
-            if (chunk.empty()) FinishSend(false);
-            else {
-              id = file.id;
-              // Reserve before calling transport: an ACK can arrive before Send returns.
-              file.sent += size; file.last = last;
-            }
+          file.holding = false;
+          const auto size = static_cast<uint32_t>((std::min<uint64_t>)(kFileChunkSize, file.total - file.sent));
+          const bool first = file.sent == 0;
+          const bool last = file.sent + size == file.total;
+          auto* payload = PrepareFileChunk(chunk, file.id, file.sent, file.total, size,
+                                           first ? &file.name : nullptr, first, last);
+          if (!payload || (size && !file.input.read(payload, size))) {
+            FinishSend(false);
+          } else {
+            id = file.id;
+            // Reserve before calling transport: an ACK can arrive before Send returns.
+            file.sent += size;
+            file.last = last;
           }
         }
       }
     }
     for (const auto& ack : expired) SendAck(ack);
-    if (!chunk.empty() && send_(kFileStream, chunk.data(), chunk.size()) != 0) {
+    if (id && send_(kFileStream, chunk.data(), chunk.size()) != 0) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (outgoing_ && outgoing_->id == id) FinishSend(false);
     }
-    return !chunk.empty();
+    return id != 0;
   }
 
   void Ack(const char* data, size_t size, Clock::time_point now = Clock::now()) {
@@ -284,7 +305,8 @@ class Session {
     std::unique_ptr<char[]> io_buf;  // Destroyed after input closes.
     std::ifstream input;
     uint64_t total = 0, sent = 0, acked = 0;
-    bool last = false;
+    bool last = false, holding = false;
+    Clock::time_point last_hold{};
     int percent = -1;
     Clock::time_point updated;
   };
@@ -312,6 +334,14 @@ class Session {
     if (should_send_ack) *should_send_ack = true;
     const auto& h = chunk.header;
     auto it = incoming_.find(h.file_id);
+    if (h.flags == kFileHoldFlag) {
+      // Delayed heartbeats after completion/cancellation are harmless.
+      if (should_send_ack) *should_send_ack = false;
+      if (size == sizeof(FileChunkHeader) && !h.offset && !h.name_len && !h.chunk_size &&
+          it != incoming_.end() && it->second.total == h.total_size)
+        it->second.updated = now;
+      return {kFileAckMagic, h.file_id, 0, h.total_size, 0};
+    }
     if (h.flags == kFileCancelFlag) {
       const FileTransferAck ack{kFileAckMagic, h.file_id, 0, h.total_size, 2};
       if (size != sizeof(FileChunkHeader) || h.offset || h.name_len ||
@@ -467,6 +497,13 @@ class Session {
   }
   static bool AddRange(Incoming& file, uint64_t start, uint64_t end) {
     if (start == end) return true;
+    // The normal path is a single, contiguous extent. Do not allocate and
+    // free a map node for every packet. Gaps and overlaps still use the
+    // full range validator, including its resource limit.
+    if (file.ranges.size() == 1 && file.ranges.begin()->second == start) {
+      file.ranges.begin()->second = end;
+      return true;
+    }
     auto next = file.ranges.lower_bound(start);
     if (next != file.ranges.end() && next->first < end) return false;
     if (next != file.ranges.begin()) {

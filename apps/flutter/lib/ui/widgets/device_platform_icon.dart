@@ -1,31 +1,48 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
-/// Standardized, monochrome platform icons (Windows 4-square, macOS/iOS Apple
+/// Standardized, monochrome platform icons (Windows panes, macOS/iOS Apple
 /// silhouette, Android bugdroid head, Linux penguin/terminal) that respect any
 /// theme color passed via [color] or [IconTheme].
 class DevicePlatformIcon extends StatelessWidget {
   const DevicePlatformIcon({
     super.key,
     required this.platform,
+    this.osVersion = '',
     required this.size,
     this.color,
   });
 
   final String platform;
+  final String osVersion;
   final double size;
   final Color? color;
 
-  static String normalizePlatform(String raw) {
+  // Windows 11 also reports a 10.0 kernel. Match a product name only.
+  static final _windows10 = RegExp(
+    r'\bwin(?:dows)?\s*10\b(?!\.)',
+    caseSensitive: false,
+  );
+
+  static String normalizePlatform(String raw, {String osVersion = ''}) {
     final p = raw.trim().toLowerCase();
-    if (p.contains('win')) return 'windows';
-    if (p == 'macos' || p == 'darwin' || p.contains('mac') || p.contains('osx')) {
+    if (p == 'macos' ||
+        p == 'darwin' ||
+        p.contains('mac') ||
+        p.contains('osx')) {
       return 'macos';
+    }
+    if (p.contains('win')) {
+      final name = osVersion.trim().isEmpty ? p : osVersion;
+      return _windows10.hasMatch(name) ? 'windows10' : 'windows';
     }
     if (p == 'ios' || p.contains('iphone') || p.contains('ipad')) return 'ios';
     if (p.contains('android')) return 'android';
-    if (p.contains('linux') || p.contains('ubuntu') || p.contains('debian') ||
-        p.contains('fedora') || p.contains('arch')) {
+    if (p.contains('linux') ||
+        p.contains('ubuntu') ||
+        p.contains('debian') ||
+        p.contains('fedora') ||
+        p.contains('arch')) {
       return 'linux';
     }
     return p;
@@ -35,32 +52,69 @@ class DevicePlatformIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final effectiveColor =
         color ?? IconTheme.of(context).color ?? const Color(0xFFFFFFFF);
-    final normalized = normalizePlatform(platform);
+    final normalized = normalizePlatform(platform, osVersion: osVersion);
     return switch (normalized) {
+      'windows10' => CustomPaint(
+        size: Size.square(size),
+        painter: _Windows10LogoPainter(effectiveColor),
+      ),
       'windows' => CustomPaint(
-          size: Size.square(size),
-          painter: _WindowsLogoPainter(effectiveColor),
-        ),
+        size: Size.square(size),
+        painter: _WindowsLogoPainter(effectiveColor),
+      ),
       'macos' || 'ios' => CustomPaint(
-          size: Size.square(size),
-          painter: _AppleLogoPainter(effectiveColor),
-        ),
+        size: Size.square(size),
+        painter: _AppleLogoPainter(effectiveColor),
+      ),
       'android' => CustomPaint(
-          size: Size.square(size),
-          painter: _AndroidLogoPainter(effectiveColor),
-        ),
-      'linux' => Icon(
-          LucideIcons.terminal,
-          size: size,
-          color: effectiveColor,
-        ),
-      _ => Icon(
-          LucideIcons.monitor,
-          size: size,
-          color: effectiveColor,
-        ),
+        size: Size.square(size),
+        painter: _AndroidLogoPainter(effectiveColor),
+      ),
+      'linux' => Icon(LucideIcons.terminal, size: size, color: effectiveColor),
+      _ => Icon(LucideIcons.monitor, size: size, color: effectiveColor),
     };
   }
+}
+
+/// The left panes are narrower and recede toward the vertical center.
+class _Windows10LogoPainter extends CustomPainter {
+  const _Windows10LogoPainter(this.color);
+
+  final Color color;
+
+  static final _panes = Path()
+    ..moveTo(1.5, 5.1)
+    ..lineTo(10, 3.65)
+    ..lineTo(10, 11.1)
+    ..lineTo(1.5, 11.1)
+    ..close()
+    ..moveTo(11.8, 3.35)
+    ..lineTo(22.5, 1.5)
+    ..lineTo(22.5, 11.1)
+    ..lineTo(11.8, 11.1)
+    ..close()
+    ..moveTo(1.5, 12.9)
+    ..lineTo(10, 12.9)
+    ..lineTo(10, 20.35)
+    ..lineTo(1.5, 18.9)
+    ..close()
+    ..moveTo(11.8, 12.9)
+    ..lineTo(22.5, 12.9)
+    ..lineTo(22.5, 22.5)
+    ..lineTo(11.8, 20.65)
+    ..close();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24, size.height / 24);
+    canvas.drawPath(_panes, Paint()..color = color);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_Windows10LogoPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 /// Standard 4-square Windows emblem (crisp uniform gap, theme-color compatible).
@@ -134,7 +188,14 @@ class _AppleLogoPainter extends CustomPainter {
       ..cubicTo(15.0 * s, 19.39 * s, 15.34 * s, 20.04 * s, 16.38 * s, 20.02 * s)
       ..cubicTo(17.46 * s, 20.0 * s, 18.14 * s, 19.04 * s, 18.78 * s, 18.08 * s)
       ..cubicTo(19.54 * s, 16.96 * s, 19.86 * s, 15.86 * s, 19.88 * s, 15.8 * s)
-      ..cubicTo(19.85 * s, 15.78 * s, 17.78 * s, 14.98 * s, 17.75 * s, 12.65 * s)
+      ..cubicTo(
+        19.85 * s,
+        15.78 * s,
+        17.78 * s,
+        14.98 * s,
+        17.75 * s,
+        12.65 * s,
+      )
       ..close();
     canvas.drawPath(body, paint);
   }
@@ -166,7 +227,11 @@ class _AndroidLogoPainter extends CustomPainter {
 
     // Antennae
     canvas.drawLine(Offset(7.8 * s, 9.0 * s), Offset(5.8 * s, 5.8 * s), stroke);
-    canvas.drawLine(Offset(16.2 * s, 9.0 * s), Offset(18.2 * s, 5.8 * s), stroke);
+    canvas.drawLine(
+      Offset(16.2 * s, 9.0 * s),
+      Offset(18.2 * s, 5.8 * s),
+      stroke,
+    );
 
     // Dome head with cutouts for eyes using saveLayer + BlendMode.clear
     canvas.saveLayer(Offset.zero & size, Paint());

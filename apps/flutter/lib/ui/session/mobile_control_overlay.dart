@@ -198,7 +198,7 @@ class _MobileRemoteControlOverlayState
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
                 decoration: BoxDecoration(
                   color: const Color(0x8812161E),
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: farlinkFieldRadius,
                 ),
                 child: ValueListenableBuilder<Duration>(
                   valueListenable: widget.duration,
@@ -329,7 +329,7 @@ class _MobileRemoteControlOverlayState
                   ),
                   decoration: BoxDecoration(
                     color: const Color(0xB814171F),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: farlinkDialogRadius,
                     border: Border.all(color: _dividerColor),
                   ),
                   child: Row(
@@ -376,7 +376,7 @@ class _MobileRemoteControlOverlayState
             child: Container(
               decoration: BoxDecoration(
                 color: _drawerBg,
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: farlinkDialogRadius,
                 border: Border.all(color: _dividerColor),
               ),
               clipBehavior: Clip.antiAlias,
@@ -404,9 +404,7 @@ class _MobileRemoteControlOverlayState
                       height: 64,
                       decoration: BoxDecoration(
                         color: _barBg,
-                        borderRadius: const BorderRadius.horizontal(
-                          left: Radius.circular(12),
-                        ),
+                        borderRadius: BorderRadius.horizontal(left: farlinkPanelRadius.topLeft),
                         border: Border.all(color: _dividerColor),
                       ),
                       child: const Icon(
@@ -425,9 +423,7 @@ class _MobileRemoteControlOverlayState
                     ),
                     decoration: BoxDecoration(
                       color: _barBg,
-                      borderRadius: const BorderRadius.horizontal(
-                        left: Radius.circular(14),
-                      ),
+                      borderRadius: BorderRadius.horizontal(left: farlinkDialogRadius.topLeft),
                       border: Border.all(color: _dividerColor),
                     ),
                     child: SingleChildScrollView(
@@ -575,7 +571,7 @@ class _MobileRemoteControlOverlayState
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
                   color: _cardBg,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: farlinkPanelRadius,
                 ),
                 child: Text(
                   routeText,
@@ -651,7 +647,7 @@ class _MobileRemoteControlOverlayState
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
               color: _cardBg,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: farlinkPanelRadius,
             ),
             child: Row(
               children: [
@@ -687,7 +683,7 @@ class _MobileRemoteControlOverlayState
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
               color: _cardBg,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: farlinkPanelRadius,
             ),
             child: Row(
               children: [
@@ -808,7 +804,7 @@ class _MobileRemoteControlOverlayState
                   padding: const EdgeInsets.all(3),
                   decoration: BoxDecoration(
                     color: _cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: farlinkPanelRadius,
                   ),
                   child: Row(
                     children: [
@@ -835,7 +831,7 @@ class _MobileRemoteControlOverlayState
                   padding: const EdgeInsets.all(3),
                   decoration: BoxDecoration(
                     color: _cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: farlinkPanelRadius,
                   ),
                   child: Wrap(
                     spacing: 4,
@@ -1012,7 +1008,7 @@ class _MobileRemoteControlOverlayState
                             color: session.selectedDisplay == i
                                 ? accent.withValues(alpha: 0.25)
                                 : _cardBg,
-                            borderRadius: BorderRadius.circular(9),
+                            borderRadius: farlinkFieldRadius,
                             border: Border.all(
                               color: session.selectedDisplay == i
                                   ? accent
@@ -1094,7 +1090,7 @@ class _MobileRemoteControlOverlayState
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: _cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: farlinkPanelRadius,
                   ),
                   child: ValueListenableBuilder<Duration>(
                     valueListenable: widget.duration,
@@ -1145,7 +1141,7 @@ class _MobileRemoteControlOverlayState
                   ),
                   decoration: BoxDecoration(
                     color: _cardBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: farlinkPanelRadius,
                   ),
                   child: Row(
                     children: [
@@ -1351,7 +1347,7 @@ class _ToolbarItem extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
         decoration: BoxDecoration(
           color: active ? accent.withValues(alpha: 0.25) : accent.withValues(alpha: 0),
-          borderRadius: BorderRadius.circular(9),
+          borderRadius: farlinkFieldRadius,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1406,7 +1402,7 @@ class _QuickActionTile extends StatelessWidget {
           padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
           decoration: BoxDecoration(
             color: active ? accent : const Color(0xFF252A35),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: farlinkPanelRadius,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1453,7 +1449,7 @@ class _SegmentPill extends StatelessWidget {
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: selected ? accent : accent.withValues(alpha: 0),
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: farlinkButtonRadius,
         ),
         child: Text(
           label,
@@ -1490,7 +1486,7 @@ class _DrawerNavRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
         decoration: BoxDecoration(
           color: const Color(0xFF252A35),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: farlinkPanelRadius,
         ),
         child: Row(
           children: [

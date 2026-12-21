@@ -79,7 +79,7 @@ class _HostFileDropPromptState extends ConsumerState<HostFileDropPrompt> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 460),
           child: DecoratedBox(
-            decoration: BoxDecoration(color: tokens.cardBg, borderRadius: BorderRadius.circular(8),
+            decoration: BoxDecoration(color: tokens.cardBg, borderRadius: farlinkFieldRadius,
                 border: Border.all(color: tokens.border)),
             child: SingleChildScrollView(padding: const EdgeInsets.all(16), child: Column(
               mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start,

@@ -2,6 +2,8 @@ import 'package:flutter/services.dart' show TextInputAction;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../theme/farlink_theme.dart';
+
 enum _KeyboardTab { ime, shortcuts, fullKeyboard }
 
 /// UU Remote-style 3-tab mobile keyboard panel (`输入法` / `快捷键` / `电脑键盘`)
@@ -221,7 +223,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
               decoration: BoxDecoration(
                 color: _keyBg,
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: farlinkFieldRadius,
                 border: Border.all(color: const Color(0x33FFFFFF)),
               ),
               alignment: Alignment.centerLeft,
@@ -318,7 +320,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                 decoration: BoxDecoration(
                   color: _keyBg,
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: farlinkFieldRadius,
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -626,7 +628,7 @@ class _KeyCap extends StatelessWidget {
         height: height,
         decoration: BoxDecoration(
           color: background,
-          borderRadius: BorderRadius.circular(6),
+          borderRadius: farlinkButtonRadius,
         ),
         alignment: Alignment.center,
         child: Text(

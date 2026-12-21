@@ -54,16 +54,10 @@ struct Session;
 namespace crossdesk::gui_detail {
 
 struct FileTransferState {
-  std::atomic<bool> file_sending_ = false;
-  std::atomic<uint64_t> file_sent_bytes_ = 0;
-  std::atomic<uint64_t> file_total_bytes_ = 0;
-  std::atomic<uint32_t> file_send_rate_bps_ = 0;
-  std::mutex file_transfer_mutex_;
-  std::chrono::steady_clock::time_point file_send_start_time_;
-  std::chrono::steady_clock::time_point file_send_last_update_time_;
-  uint64_t file_send_last_bytes_ = 0;
-  std::atomic<bool> file_transfer_window_visible_ = false;
-  std::atomic<uint32_t> current_file_id_{0};
+  // Guarded by FileTransferManager::workers_mutex_. Pausing an active send
+  // releases its queue slot, while retaining a bounded number of open streams.
+  unsigned active_sends_ = 0;
+  unsigned held_sends_ = 0;
 
   struct QueuedFile {
     std::filesystem::path file_path;
@@ -89,6 +83,7 @@ struct FileTransferState {
     uint32_t rate_bps = 0;
     bool receiving = false;
     uint32_t wire_file_id = 0;
+    bool paused = false;
   };
   std::vector<FileTransferInfo> file_transfer_list_;
   std::mutex file_transfer_list_mutex_;
