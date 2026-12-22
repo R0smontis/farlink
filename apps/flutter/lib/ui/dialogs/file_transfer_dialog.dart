@@ -295,6 +295,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   final _local = _DirectoryPane(isLocal: true);
   final _remote = _DirectoryPane(isLocal: false);
   Timer? _pollTimer;
+  int _compactSection = 0;
   final _queueRevision = ValueNotifier<int>(0);
   final _cancelling = <int, Timer>{};
   final _confirmed = <int, int>{};
@@ -1259,6 +1260,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final localTitle =
         widget.localName.isNotEmpty ? widget.localName : _defaultLocalHostName();
 
+    final feedback = _error == null && _notice == null ? null : Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Semantics(liveRegion: true, child: Text(
+        _error ?? _notice!, maxLines: 2, overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, color: _error != null ? tokens.danger : tokens.textSecondary),
+      )),
+    );
+    final queue = ValueListenableBuilder<int>(
+      valueListenable: _queueRevision,
+      builder: (_, _, _) => _buildTransferList(tokens),
+    );
     final workspace = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1293,35 +1305,44 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             },
           ),
         ),
-        if (_error != null || _notice != null) ...[
-          const SizedBox(height: 6),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              _error ?? _notice!,
-              softWrap: true,
-              style: TextStyle(
-                fontSize: 12,
-                color: _error != null ? tokens.danger : tokens.textSecondary,
-              ),
-            ),
-          ),
-        ],
+        if (feedback != null) feedback,
         const SizedBox(height: 10),
-        Expanded(flex: 2, child: ValueListenableBuilder<int>(
-          valueListenable: _queueRevision,
-          builder: (_, _, _) => _buildTransferList(tokens),
-        )),
+        Expanded(flex: 2, child: queue),
       ],
     );
 
     if (widget.standaloneWindow) {
       return ColoredBox(
         color: tokens.workspaceBg,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-          child: workspace,
-        ),
+        child: LayoutBuilder(builder: (context, bounds) {
+          final narrow = bounds.maxWidth < 732;
+          final short = bounds.maxHeight < (narrow ? 784 : 462);
+          if (!short) {
+            return Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 14), child: workspace);
+          }
+          // The native file window can shrink to 480 × 320, including chrome.
+          // Keep the three panes accessible without compressing their headers.
+          final isLocal = _compactSection == 0;
+          final files = _compactSection != 2;
+          final content = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _buildTopHeaderRow(tokens, localTitle, tabbed: true),
+            if (files) ...[
+              const SizedBox(height: 6),
+              SingleChildScrollView(scrollDirection: Axis.horizontal, child: _buildToolbarStrip(tokens)),
+            ],
+            if (feedback != null) feedback,
+            const SizedBox(height: 6),
+            Expanded(child: files
+                ? _pane(isLocal ? _local : _remote, local: isLocal, tokens: tokens)
+                : queue),
+          ]);
+          final minHeight = (files ? 246.0 : 202.0) * math.max(1.0, textScale);
+          return Padding(
+            padding: const EdgeInsets.all(8),
+            child: bounds.maxHeight >= minHeight + 16 ? content :
+                SingleChildScrollView(child: SizedBox(height: minHeight, child: content)),
+          );
+        }),
       );
     }
 
@@ -1680,7 +1701,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     );
   }
 
-  Widget _buildTopHeaderRow(FarlinkTokens tokens, String localTitle) {
+  Widget _buildTopHeaderRow(FarlinkTokens tokens, String localTitle, {bool tabbed = false}) {
     final localSelected = _local.selected.length;
     final remoteSelected = _remote.selected.length;
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
@@ -1723,8 +1744,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         child: Row(
           mainAxisAlignment: remote ? MainAxisAlignment.end : MainAxisAlignment.start,
           children: remote
-              ? [pillBadge('远端', green: true), gap, label]
-              : [label, gap, pillBadge('本机')],
+              ? [if (!tabbed) ...[pillBadge('远端', green: true), gap], label]
+              : [label, if (!tabbed) ...[gap, pillBadge('本机')]],
         ),
       );
     }
@@ -1794,6 +1815,35 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ],
         );
 
+        if (tabbed) {
+          Widget tab(int index, String label) {
+            final selected = _compactSection == index;
+            return Semantics(selected: selected, child: ShadButton.ghost(
+              key: ValueKey('transfer-pane-$index'),
+              size: ShadButtonSize.sm, height: 30,
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+              backgroundColor: selected ? tokens.keycapBg : null,
+              foregroundColor: selected ? tokens.keycapText : tokens.textSecondary,
+              onPressed: () {
+                if (!selected) setState(() => _compactSection = index);
+              },
+              child: Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            ));
+          }
+          return Row(children: [
+            tab(0, '本机'), tab(1, '远端'),
+            ValueListenableBuilder<int>(
+              valueListenable: _queueRevision,
+              builder: (_, _, _) {
+                final count = _snapshot?.tasks.where((t) => t.canCancel).length ?? 0;
+                return tab(2, count > 0 ? '传输 ($count)' : '传输列表');
+              },
+            ),
+            const SizedBox(width: 8),
+            if (_compactSection != 2)
+              Expanded(child: _compactSection == 0 ? leftBar : rightBar),
+          ]);
+        }
         if (constraints.maxWidth < 700) {
           return Column(
             children: [leftBar, const SizedBox(height: 6), rightBar],
@@ -2555,6 +2605,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final dismissed = _dismissedIds;
     final tasks = (_snapshot?.tasks ?? const <FarlinkFileTransferTask>[])
         .where((t) => !dismissed.contains(t.id)).toList();
+    final indexById = {for (var i = 0; i < tasks.length; ++i) tasks[i].id: i};
     final completed = tasks.where((t) => t.status == 'completed').length;
     final hasSelection = _selectedTasks.isNotEmpty;
     final allSelected = hasSelection && _selectedTasks.length == tasks.length;
@@ -2653,6 +2704,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                   : ListView.separated(
                       controller: _taskScroll,
                       itemCount: tasks.length,
+                      findItemIndexCallback: (key) => key is ValueKey<int> ? indexById[key.value] : null,
                       separatorBuilder: (_, _) => Container(height: 1, color: tokens.separator),
                       itemBuilder: (context, index) {
                         final task = tasks[index];

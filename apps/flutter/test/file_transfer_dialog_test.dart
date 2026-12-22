@@ -198,6 +198,45 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('Minimum native window switches panes without losing selection or active controls', (tester) async {
+    final client = _FileClient()..tasks = [
+      const FarlinkFileTransferTask(id: 75, name: 'a.bin', size: 100, transferred: 51,
+          rateBps: 8 * 1024 * 1024, receiving: false, status: 'sending'),
+    ];
+    tester.view.physicalSize = const Size(464, 278);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true),
+    ));
+    await _open(tester, client);
+    await tester.tap(find.text('local.txt'));
+    await tester.pump();
+    for (final dpr in [1.0, 1.25, 1.5, 2.0]) {
+      tester.view.devicePixelRatio = dpr;
+      tester.view.physicalSize = const Size(464, 278) * dpr;
+      await tester.pump();
+      for (final i in [1, 2, 0]) {
+        await tester.tap(find.byKey(ValueKey('transfer-pane-$i')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        if (i == 1) expect(find.text('remote.txt'), findsOneWidget);
+        if (i == 2) {
+          expect(find.text('51% · 1.0 MB/s'), findsOneWidget);
+          expect(find.byKey(const ValueKey('task-cancel-75')).hitTestable(), findsOneWidget);
+        }
+        if (i == 0) expect(find.text('发送 (1)'), findsOneWidget);
+      }
+    }
+    tester.view.physicalSize = const Size(780, 520) * 2;
+    await tester.pumpAndSettle();
+    expect(find.text('local.txt'), findsOneWidget);
+    expect(find.text('remote.txt'), findsOneWidget);
+    expect(find.text('发送 (1)'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Path edits own paste and select all on both desktop keyboards', (tester) async {
     final client = _FileClient();
     await _pumpDialog(tester, client);
