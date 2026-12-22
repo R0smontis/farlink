@@ -1,6 +1,8 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../widgets/form_dialog.dart';
+
 class ConnectPasswordDialog extends StatefulWidget {
   const ConnectPasswordDialog({
     super.key,
@@ -21,7 +23,6 @@ class _ConnectPasswordDialogState extends State<ConnectPasswordDialog> {
   final _pwCtrl = TextEditingController();
   bool _remember = true;
   late bool _viewOnly = widget.viewOnlyLocked || widget.initialViewOnly;
-  bool _obscure = true;
 
   @override
   void dispose() {
@@ -37,7 +38,7 @@ class _ConnectPasswordDialogState extends State<ConnectPasswordDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return ShadDialog(
+    return FormDialog(
       title: Text('连接到 ${widget.targetLabel}'),
       actions: [
         ShadButton.outline(
@@ -57,22 +58,10 @@ class _ConnectPasswordDialogState extends State<ConnectPasswordDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ShadInput(
+            PasswordInput(
               controller: _pwCtrl,
               autofocus: true,
-              obscureText: _obscure,
               placeholder: const Text('输入访问密码'),
-              trailing: ShadButton.ghost(
-                size: ShadButtonSize.sm,
-                width: 26,
-                height: 26,
-                padding: EdgeInsets.zero,
-                onPressed: () => setState(() => _obscure = !_obscure),
-                child: Icon(
-                  _obscure ? LucideIcons.eye : LucideIcons.eyeOff,
-                  size: 14,
-                ),
-              ),
               onSubmitted: (_) => _submit(),
             ),
             const SizedBox(height: 12),
@@ -141,7 +130,7 @@ class _LanConnectDialogState extends State<LanConnectDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return ShadDialog(
+    return FormDialog(
       title: const Text('局域网 / IP 直连'),
       actions: [
         ShadButton.outline(
@@ -194,9 +183,8 @@ class _LanConnectDialogState extends State<LanConnectDialog> {
               ),
               const SizedBox(height: 8),
             ],
-            ShadInput(
+            PasswordInput(
               controller: _pwCtrl,
-              obscureText: true,
               placeholder: const Text('访问密码（同账号 / 已信任设备可留空）'),
               onSubmitted: (_) => _submit(),
             ),

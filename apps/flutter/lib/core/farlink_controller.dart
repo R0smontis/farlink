@@ -212,6 +212,7 @@ class FarlinkAppState {
     this.fileTransferViewId,
     this.fileTransferRemoteId,
     this.fileTransferDeviceName,
+    this.macModifierOrder = const [0, 1, 2],
     this.fileTransferViewMode = 'list',
     this.fileTransferDefaultDir = '',
     this.rememberTransferPaths = true,
@@ -274,6 +275,7 @@ class FarlinkAppState {
   final int? fileTransferViewId;
   final String? fileTransferRemoteId;
   final String? fileTransferDeviceName;
+  final List<int> macModifierOrder;
   final String fileTransferViewMode;
   final String fileTransferDefaultDir;
   final bool rememberTransferPaths;
@@ -308,6 +310,25 @@ class FarlinkAppState {
   }
 
   RemoteSessionState? get activeSession => _resolveActiveSession();
+
+  // A background file or tunnel session has no interactive window. Prefer
+  // authenticated identifiers and only fall back to a complete LAN endpoint
+  // when the peer did not supply a stable LAN ID.
+  RemoteSessionState? windowForDevice(DeviceEntry device) {
+    if (sessionViewId == null) return null;
+    final row = _activeInputSession;
+    if (row == null) return null;
+    if (row.remoteId == device.id && device.id.isNotEmpty) return row;
+    if (row.lanDeviceId.isNotEmpty) {
+      return row.lanDeviceId == device.id || row.lanDeviceId == device.lanDeviceId ? row : null;
+    }
+    if (row.lanAddress.isNotEmpty && row.lanPort > 0 &&
+        ((row.lanAddress == device.lanAddress && row.lanPort == device.lanPort) ||
+         (row.lanAddress == device.preferredLanAddress && row.lanPort == device.preferredLanPort))) {
+      return row;
+    }
+    return null;
+  }
 
   // Key events need native routing fields, not a merged UI preference copy.
   RemoteSessionState? get activeKeyboardSession => _activeInputSession;
@@ -464,6 +485,7 @@ class FarlinkAppState {
     bool clearFileTransferRemoteId = false,
     String? fileTransferDeviceName,
     bool clearFileTransferDeviceName = false,
+    List<int>? macModifierOrder,
     String? fileTransferViewMode,
     String? fileTransferDefaultDir,
     bool? rememberTransferPaths,
@@ -516,6 +538,7 @@ class FarlinkAppState {
       fileTransferDeviceName: clearFileTransferDeviceName
           ? null
           : (fileTransferDeviceName ?? this.fileTransferDeviceName),
+      macModifierOrder: macModifierOrder ?? this.macModifierOrder,
       fileTransferViewMode: fileTransferViewMode ?? this.fileTransferViewMode,
       fileTransferDefaultDir:
           fileTransferDefaultDir ?? this.fileTransferDefaultDir,
@@ -600,6 +623,34 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   VoidCallback? _sessionClosePromptHandler;
 
+  Future<void> showSessionWindow(DeviceEntry device, {bool disconnect = false}) async {
+    final session = state.windowForDevice(device);
+    if (session == null || !session.isConnected) {
+      emitToast('远控连接已变更', isError: true);
+      return;
+    }
+    final viewId = state.sessionViewId;
+    try {
+      await FarlinkNativeBridge.focusSessionWindow();
+    } catch (_) {
+      if (mounted) emitToast('无法显示远控窗口', isError: true);
+      return;
+    }
+    if (!mounted || !disconnect || viewId != state.sessionViewId) return;
+    final current = state.windowForDevice(device);
+    if (current == null || !current.isConnected || current.remoteId != session.remoteId ||
+        current.media.binding != session.media.binding) {
+      return;
+    }
+    // Reuse the prompt owned by the session window, including virtual displays.
+    final handler = _sessionClosePromptHandler;
+    if (handler != null) {
+      handler();
+    } else {
+      emitToast('请在远控窗口断开连接', isError: true);
+    }
+  }
+
   void setSessionClosePromptHandler(VoidCallback? handler) {
     _sessionClosePromptHandler = handler;
   }
@@ -637,6 +688,25 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
+  // Source and destination order is Meta, Alt, Control. Always keep all
+  // three keys reachable, including when importing an older preferences file.
+  bool _validModifierOrder(Object? value) => value is List && value.length == 3 &&
+      value.every((i) => i is int && i >= 0 && i < 3) && value.toSet().length == 3;
+
+  void setMacModifierOrder(List<int> order) {
+    if (!_validModifierOrder(order)) return;
+    state = state.copyWith(macModifierOrder: List.unmodifiable(order));
+    _saveLocalUiPrefs();
+  }
+
+  final _transferWidths = <String, List<double>>{};
+  Map<String, List<double>> get transferWidths => Map.unmodifiable(_transferWidths);
+
+  void setTransferWidths(String scope, List<double> widths) {
+    _transferWidths[scope] = List.unmodifiable(widths);
+    _saveLocalUiPrefs();
+  }
+
   void _loadLocalUiPrefs() {
     final file = _localUiPrefsFile();
     if (file == null || !file.existsSync()) return;
@@ -650,6 +720,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           : true;
       final showLabels = raw['hud_show_labels'] == true;
       final opacity = (raw['hud_opacity'] as num?)?.toDouble();
+      final columns = raw['file_transfer_columns'];
+      _transferWidths.clear();
+      if (columns is Map) {
+        for (final scope in ['local', 'remote', 'queue']) {
+          final values = columns[scope];
+          if (values is List && values.length == (scope == 'queue' ? 5 : 4) &&
+              values.every((v) => v is num && v.isFinite && v > 0 && v <= 100000)) {
+            _transferWidths[scope] = List.unmodifiable(values.cast<num>().map((v) => v.toDouble()));
+          }
+        }
+      }
       final ftViewMode = switch (raw['file_transfer_view_mode']) {
         final String m when m == 'list' || m == 'grid' || m == 'large' => m,
         _ => 'list',
@@ -703,6 +784,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         statsOverlayShowLabels: showLabels,
         statsOverlayOpacity: opacity?.clamp(0.35, 1.0),
         quickLaunchByDevice: quickByDevice,
+        macModifierOrder: _validModifierOrder(raw['mac_modifier_order'])
+            ? List<int>.unmodifiable(raw['mac_modifier_order'] as List) : const [0, 1, 2],
         fileTransferViewMode: ftViewMode,
         fileTransferDefaultDir: ftDefaultDir,
         rememberTransferPaths: raw['remember_transfer_paths'] != false,
@@ -742,6 +825,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'window_frames': frames,
           'route_preferences': _routes,
           'quick_launch_by_device': quick,
+          'mac_modifier_order': state.macModifierOrder,
+          'file_transfer_columns': _transferWidths,
           'file_transfer_view_mode': state.fileTransferViewMode,
           'file_transfer_default_dir': state.fileTransferDefaultDir,
           'remember_transfer_paths': state.rememberTransferPaths,

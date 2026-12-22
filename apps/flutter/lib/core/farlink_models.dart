@@ -674,6 +674,7 @@ class RemoteSessionState {
     this.lanDeviceId = '',
     this.status = 'connecting',
     this.connectionPhase = '',
+    this.elapsedSeconds,
     this.connectionDetail = '',
     this.traversal = 'unknown',
     this.connectionMode = 'auto',
@@ -734,6 +735,7 @@ class RemoteSessionState {
   final String lanDeviceId;
   final String status;
   final String connectionPhase;
+  final int? elapsedSeconds;
   final String connectionDetail;
   final String traversal;
   final String connectionMode;
@@ -859,6 +861,7 @@ class RemoteSessionState {
       lanDeviceId: lanDeviceId,
       status: status ?? this.status,
       connectionPhase: connectionPhase ?? this.connectionPhase,
+      elapsedSeconds: elapsedSeconds,
       connectionDetail: connectionDetail ?? this.connectionDetail,
       traversal: traversal ?? this.traversal,
       connectionMode: connectionMode ?? this.connectionMode,
@@ -941,6 +944,7 @@ class RemoteSessionState {
       lanDeviceId: j['lan_device_id'] as String? ?? '',
       status: j['status'] as String? ?? 'connecting',
       connectionPhase: (j['connection_phase'] as String? ?? '').trim(),
+      elapsedSeconds: (j['elapsed_seconds'] as num?)?.toInt(),
       connectionDetail: (j['connection_detail'] as String? ?? '').trim(),
       traversal: j['traversal'] as String? ?? 'unknown',
       connectionMode: j['connection_mode'] as String? ?? 'auto',

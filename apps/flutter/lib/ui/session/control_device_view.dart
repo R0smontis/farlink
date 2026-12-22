@@ -402,7 +402,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!session.isConnected || session.watchOnly || session.viewOnlyLocked) {
       return KeyEventResult.ignored;
     }
-    final code = remoteKeyCode(key, swapCtrlCommand: session.ctrlCommandSwap == true);
+    final code = remoteKeyCode(
+      key, swapCtrlCommand: session.ctrlCommandSwap == true,
+      macModifierOrder: session.platform == 'macos' ? state.macModifierOrder : null,
+    );
     if (code == null) return KeyEventResult.ignored;
     // Modifiers go to the host as they are pressed: games read a held Alt,
     // Ctrl or Win key on its own.
@@ -946,6 +949,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   void _openControlCenter(BuildContext anchor, {bool fromBall = false}) {
+    if (_menuAnchor != null) {
+      _closeControlCenter();
+      return;
+    }
     final surface =
         _surfaceKey.currentContext!.findRenderObject()! as RenderBox;
     final button = anchor.findRenderObject()! as RenderBox;
@@ -1602,7 +1609,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         if (!hasSavedFrame) {
           final saveRestore = state.sessionViewId == null;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
+            if (!mounted || fitKey != _lastFittedRemoteKey) return;
             unawaited(
               FarlinkNativeBridge.fitWindowToRemoteAspect(
                 videoWidth: fitKey.$2,
@@ -2079,6 +2086,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     child: ControlCenterMenu(
                       anchor: anchor,
                       fromBall: _menuFromBall,
+                      dragBarHeight: !state.fullscreen && !state.mobileViewer && showTopBar ? barHeight : 0,
                       onClose: _closeControlCenter,
                       onZoom: (factor) => _setZoom(_zoomScale * factor),
                       actualSize: _actualSize,

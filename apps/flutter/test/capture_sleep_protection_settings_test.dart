@@ -74,7 +74,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final statusTitle = find.text('桌面采集的休眠保护');
+      final statusTitle = find.text('防止被控端休眠');
       final sleepSwitch = find.descendant(
         of: find.ancestor(of: statusTitle, matching: find.byType(Row)).first,
         matching: find.byType(ShadSwitch),
@@ -82,16 +82,16 @@ void main() {
       expect(statusTitle, findsOneWidget);
       expect(sleepSwitch, findsOneWidget);
       expect(tester.widget<ShadSwitch>(sleepSwitch).value, isFalse);
-      expect(find.text('当前未请求阻止系统休眠。'), findsOneWidget);
+      expect(find.text('当前未请求阻止系统休眠。'), findsNothing);
       await tester.tap(sleepSwitch);
       await tester.pumpAndSettle();
       expect(ctrl.writes, [true]);
       expect(tester.widget<ShadSwitch>(sleepSwitch).value, isTrue);
-      expect(find.text('当前未请求阻止系统休眠。'), findsOneWidget);
+      expect(find.text('当前未请求阻止系统休眠。'), findsNothing);
 
       ctrl.displayStatus(CaptureSleepProtection.requestAccepted);
       await tester.pumpAndSettle();
-      expect(find.text('系统已接受本次采集的休眠保护请求。'), findsOneWidget);
+      expect(find.text('系统已接受本次采集的休眠保护请求。'), findsNothing);
 
       ctrl.reflectWrites = false;
       await tester.tap(sleepSwitch);
@@ -124,7 +124,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       // Mobile settings hide desktop-host-only capture sleep protection entirely.
-      expect(find.text('桌面采集的休眠保护'), findsNothing);
+      expect(find.text('防止被控端休眠'), findsNothing);
     },
   );
 }

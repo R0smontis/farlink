@@ -9,6 +9,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'device_sessions.dart';
 
 /// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
@@ -47,8 +48,15 @@ class DeviceHomePage extends ConsumerWidget {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    final connected = ref.watch(farlinkControllerProvider.select(
+        (s) => s.windowForDevice(device)?.isConnected == true));
+    final powerSupported = ref.watch(farlinkControllerProvider.select((state) {
+      final session = state.windowForDevice(device);
+      return session == null || (session.isConnected && session.supportsPowerActions &&
+          !session.watchOnly && !session.viewOnlyLocked);
+    }));
     final isOnline =
-        device.online ||
+        connected || device.online ||
         device.connected ||
         (device.lan && !device.presenceKnown);
     final quickItems =
@@ -67,6 +75,7 @@ class DeviceHomePage extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (connected) DeviceSessions(device: device, key: ValueKey(device.id)),
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
                 decoration: BoxDecoration(
@@ -88,9 +97,10 @@ class DeviceHomePage extends ConsumerWidget {
                     children: [
                       // Dark desktop preview canvas
                       _DesktopPreviewArea(
+                        connected: connected,
                         device: device,
                         isOnline: isOnline,
-                        onEnterDesktop: onEnterDesktop,
+                        onEnterDesktop: connected ? () => ctrl.showSessionWindow(device) : onEnterDesktop,
                         onWake:
                             device.presenceKnown &&
                                 !isOnline &&
@@ -119,8 +129,8 @@ class DeviceHomePage extends ConsumerWidget {
                                     child: _ToolbarSegmentButton(
                                       icon: LucideIcons.powerOff,
                                       label: '关机',
-                                      enabled: onShutdown != null,
-                                      onTap: onShutdown ?? () {},
+                                      enabled: powerSupported && onShutdown != null,
+                                      onTap: onShutdown,
                                     ),
                                   ),
                                   _VerticalHairline(color: tokens.separator),
@@ -128,8 +138,8 @@ class DeviceHomePage extends ConsumerWidget {
                                     child: _ToolbarSegmentButton(
                                       icon: LucideIcons.rotateCw,
                                       label: '重启',
-                                      enabled: onReboot != null,
-                                      onTap: onReboot ?? () {},
+                                      enabled: powerSupported && onReboot != null,
+                                      onTap: onReboot,
                                     ),
                                   ),
                                   _VerticalHairline(color: tokens.separator),
@@ -233,6 +243,7 @@ class DeviceHomePage extends ConsumerWidget {
 
 class _DesktopPreviewArea extends StatefulWidget {
   const _DesktopPreviewArea({
+    required this.connected,
     required this.device,
     required this.isOnline,
     required this.onEnterDesktop,
@@ -241,6 +252,7 @@ class _DesktopPreviewArea extends StatefulWidget {
 
   final DeviceEntry device;
   final bool isOnline;
+  final bool connected;
   final VoidCallback onEnterDesktop;
   final VoidCallback? onWake;
 
@@ -356,7 +368,22 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     ),
                   ),
                 ),
-              if (widget.isOnline)
+              if (widget.connected)
+                ColoredBox(
+                  color: const Color(0x77000000),
+                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    const Icon(LucideIcons.monitorCheck, color: Color(0xFFFFFFFF), size: 36),
+                    const SizedBox(height: 12),
+                    const Text('已建立远程连接', style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w500, color: Color(0xFFFFFFFF))),
+                    const SizedBox(height: 18),
+                    ShadButton(
+                      onPressed: widget.onEnterDesktop,
+                      child: const Text('显示远控窗口'),
+                    ),
+                  ]),
+                )
+              else if (widget.isOnline)
                 Align(
                   alignment: const Alignment(0, 0.68),
                   child: AnimatedOpacity(
@@ -452,7 +479,7 @@ class _ToolbarSegmentButton extends StatefulWidget {
 
   final IconData icon;
   final String? label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final bool enabled;
 
   @override
@@ -466,7 +493,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
-    return MouseRegion(
+    final button = MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
@@ -497,6 +524,11 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
           ),
         ),
       ),
+    );
+    if (widget.enabled) return button;
+    return ShadTooltip(
+      builder: (_) => Text('当前设备或会话不支持${widget.label ?? '该操作'}'),
+      child: button,
     );
   }
 }

@@ -16,6 +16,16 @@
 #endif
 namespace crossdesk {
 namespace {
+constexpr auto kTransferRatePeriod = std::chrono::milliseconds(200);
+
+uint32_t SmoothedRate(uint32_t previous, uint64_t current, uint64_t baseline,
+                      std::chrono::steady_clock::duration elapsed) {
+  if (current <= baseline) return 0;
+  const auto instant = (current - baseline) * 8.0 / std::chrono::duration<double>(elapsed).count();
+  return static_cast<uint32_t>((std::min)(previous ? previous * .6 + instant * .4 : instant,
+      static_cast<double>((std::numeric_limits<uint32_t>::max)())));
+}
+
 bool TraceShellDrag() {
   static const bool enabled = std::getenv("FARLINK_SHELL_DRAG_DIAGNOSTICS") != nullptr;
   return enabled;
@@ -317,12 +327,9 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
         progress = session->Snapshot();
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = now - sample_time;
-        const bool rate_due = elapsed >= std::chrono::seconds(1);
+        const bool rate_due = elapsed >= kTransferRatePeriod;
         if (rate_due) {
-          const double seconds = std::chrono::duration<double>(elapsed).count();
-          const auto bytes = progress.acknowledged - sample_bytes;
-          rate = paused ? 0 : static_cast<uint32_t>((std::min)(bytes * 8.0 / seconds,
-              static_cast<double>((std::numeric_limits<uint32_t>::max)())));
+          rate = paused ? 0 : SmoothedRate(rate, progress.acknowledged, sample_bytes, elapsed);
           sample_bytes = progress.acknowledged;
           sample_time = now;
         }
@@ -628,12 +635,9 @@ void FileTransferManager::Poll() {
     const auto sample = receive_rate_samples_.find(info.file_id);
     if (sample == receive_rate_samples_.end()) continue;
     const auto elapsed = now - sample->second.updated;
-    if (elapsed < std::chrono::seconds(1)) continue;
-    const double seconds = std::chrono::duration<double>(elapsed).count();
-    const auto bytes = info.sent_bytes >= sample->second.bytes
-        ? info.sent_bytes - sample->second.bytes : 0;
-    info.rate_bps = static_cast<uint32_t>((std::min)(bytes * 8.0 / seconds,
-        static_cast<double>((std::numeric_limits<uint32_t>::max)())));
+    if (elapsed < kTransferRatePeriod) continue;
+    info.rate_bps = info.paused ? 0 : SmoothedRate(
+        info.rate_bps, info.sent_bytes, sample->second.bytes, elapsed);
     sample->second = {now, info.sent_bytes};
   }
 }
@@ -736,13 +740,20 @@ bool FileTransferManager::PauseBrowserTransfer(const std::string& remote,
   return false;
 }
 
-void FileTransferManager::CancelBrowserTransfer(const std::string& remote, uint32_t file_id) {
+bool FileTransferManager::CancelBrowserTransfer(const std::string& remote, uint32_t file_id) {
   for (const auto& info : BrowserTransfers(remote)) {
     if (info.file_id != file_id) continue;
-    if (info.receiving) browser_.CancelTransfer(remote, info.wire_file_id);
-    else if (CancelSend(file_id)) ProcessQueue(owner_.FindRemoteSession(remote));
-    return;
+    if (info.receiving) {
+      if (info.status != FileTransferState::FileTransferStatus::Receiving ||
+          !BrowserSupported(remote)) return false;
+      browser_.CancelTransfer(remote, info.wire_file_id, file_id);
+    } else {
+      if (!CancelSend(file_id)) return false;
+      ProcessQueue(owner_.FindRemoteSession(remote));
+    }
+    return true;
   }
+  return false;
 }
 
 FileTransferManager::BrowserPeer FileTransferManager::BrowserConnection(

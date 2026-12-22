@@ -5,7 +5,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
-import 'package:flutter/services.dart' show HardwareKeyboard, LogicalKeyboardKey;
+import 'package:flutter/services.dart' show Clipboard, HardwareKeyboard, LogicalKeyboardKey;
 import 'package:flutter/gestures.dart'
     show GestureBinding, PointerDeviceKind, PointerScrollEvent, kDoubleTapTimeout;
 import 'package:flutter/widgets.dart';
@@ -95,6 +95,8 @@ Future<void> showFileTransferDialog(
         defaultQuickDir: state.fileTransferDefaultDir,
         rememberPaths: state.rememberTransferPaths,
         onRememberPathsChanged: controller.setRememberTransferPaths,
+        initialColumns: controller.transferWidths,
+        onColumnsChanged: controller.setTransferWidths,
         onViewModeChanged: controller.setFileTransferViewMode,
         onDefaultQuickDirChanged: controller.setFileTransferDefaultDir,
         onPathsChanged: ({String? localPath, String? remotePath}) =>
@@ -230,6 +232,8 @@ class StandaloneFileTransferHost extends ConsumerWidget {
       defaultQuickDir: state.fileTransferDefaultDir,
       rememberPaths: state.rememberTransferPaths,
       onRememberPathsChanged: ctrl.setRememberTransferPaths,
+      initialColumns: ctrl.transferWidths,
+      onColumnsChanged: ctrl.setTransferWidths,
       onViewModeChanged: ctrl.setFileTransferViewMode,
       onDefaultQuickDirChanged: ctrl.setFileTransferDefaultDir,
       onPathsChanged: ({String? localPath, String? remotePath}) =>
@@ -258,6 +262,8 @@ class FileTransferDialog extends StatefulWidget {
     this.initialRemotePath = '',
     this.defaultQuickDir = '',
     this.rememberPaths = true,
+    this.initialColumns = const {},
+    this.onColumnsChanged,
     this.onRememberPathsChanged,
     this.onViewModeChanged,
     this.onDefaultQuickDirChanged,
@@ -274,6 +280,8 @@ class FileTransferDialog extends StatefulWidget {
   final String initialRemotePath;
   final String defaultQuickDir;
   final bool rememberPaths;
+  final Map<String, List<double>> initialColumns;
+  final void Function(String, List<double>)? onColumnsChanged;
   final ValueChanged<bool>? onRememberPathsChanged;
   final ValueChanged<String>? onViewModeChanged;
   final ValueChanged<String>? onDefaultQuickDirChanged;
@@ -287,6 +295,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   final _local = _DirectoryPane(isLocal: true);
   final _remote = _DirectoryPane(isLocal: false);
   Timer? _pollTimer;
+  final _queueRevision = ValueNotifier<int>(0);
+  final _cancelling = <int, Timer>{};
+  final _confirmed = <int, int>{};
   FarlinkFileTransferSnapshot? _snapshot;
   bool _consented = false;
   bool _grantInvalid = false;
@@ -298,6 +309,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   late String _defaultQuickDir = widget.defaultQuickDir;
   late bool _rememberPaths = widget.rememberPaths;
   final _selectedTasks = <int>{};
+  late final _columnWidths = {...widget.initialColumns};
   int? _taskAnchor;
   final _taskFocus = FocusNode();
   final _taskScroll = _WheelController();
@@ -350,6 +362,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _queueRevision.dispose();
+    for (final timer in _cancelling.values) {
+      timer.cancel();
+    }
     _lastTapTimer?.cancel();
     _taskFocus.dispose();
     _taskScroll.dispose();
@@ -379,7 +395,6 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.pathFocusNode.dispose();
       pane.quickAccessCtrl.dispose();
       pane.quickRevision.dispose();
-      pane.hoveredPath.dispose();
       pane.quickJumpScrollCtrl.dispose();
       pane.listScroll.dispose();
       pane.menuScroll.dispose();
@@ -696,6 +711,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         pane.pendingRecordHistory = recordHistory;
         pane.loading = true;
         pane.pathInput.text = path == '@roots' ? _computerLabel : path;
+        pane.submittedPath = pane.pathInput.text;
         pane.clearListing();
         pane.error = null;
         _error = null;
@@ -763,7 +779,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final resolvedPath = result['path'] as String;
     pane.path = resolvedPath;
     pane.parent = result['parent'] as String;
-    pane.pathInput.text = resolvedPath == '@roots' ? _computerLabel : resolvedPath;
+    if (!pane.pathFocusNode.hasFocus || pane.pathInput.text == pane.submittedPath) {
+      pane.pathInput.text = resolvedPath == '@roots' ? _computerLabel : resolvedPath;
+    }
     final entries = (result['entries'] as List<dynamic>)
         .map(
           (entry) =>
@@ -800,6 +818,11 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
 
   void _invalidateGrant(String error) {
     _grantInvalid = true;
+    for (final timer in _cancelling.values) {
+      timer.cancel();
+    }
+    _cancelling.clear();
+    _confirmed.clear();
     _operationPending = false;
     _error = error;
     _notice = null;
@@ -821,7 +844,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     if (!_ready) return;
     // Directory actions should not wait behind the idle progress refresh.
     final busy = _local.loading || _remote.loading || _mkdirRequestIds.isNotEmpty || _operationPending;
-    final delay = busy ? 40 : _thumbnailRequestLocal.isNotEmpty ? 90 : 250;
+    final moving = _snapshot?.tasks.any((t) => t.canCancel && !t.paused) ?? false;
+    final delay = busy ? 40 : _thumbnailRequestLocal.isNotEmpty ? 90 : moving ? 100 : 250;
     _pollTimer = Timer(Duration(milliseconds: delay), _poll);
   }
 
@@ -845,15 +869,24 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       final previous = _snapshot;
       final snapshot = widget.client.poll();
       // Keep checking the grant, without rebuilding two idle panes every tick.
-      if (previous != null && snapshot.connected && snapshot.authorized &&
+      final tasksOnly = previous != null && snapshot.connected && snapshot.authorized &&
           snapshot.generation == previous.generation &&
           snapshot.browserSupported == previous.browserSupported &&
           snapshot.pauseSupported == previous.pauseSupported &&
-          snapshot.events.isEmpty && _sameTasks(snapshot.tasks, previous.tasks)) {
-        return;
-      }
-      setState(() {
+          snapshot.events.isEmpty;
+      if (tasksOnly && _sameTasks(snapshot.tasks, previous.tasks)) return;
+      void applySnapshot() {
         _snapshot = snapshot;
+        final active = <int>{};
+        for (final task in snapshot.tasks) {
+          if (!task.canCancel) continue;
+          active.add(task.id);
+          _confirmed[task.id] = math.max(_confirmed[task.id] ?? 0, task.transferred);
+        }
+        _confirmed.removeWhere((id, _) => !active.contains(id));
+        for (final id in _cancelling.keys.toList()) {
+          if (!active.contains(id)) _cancelling.remove(id)?.cancel();
+        }
         if (_selectedTasks.isNotEmpty) {
           _selectedTasks.retainAll(snapshot.tasks.map((t) => t.id));
         }
@@ -912,6 +945,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           } else if (event.id == 0) {
             if (event.result['ok'] == false) {
               _operationPending = false;
+              _cancelling.remove(event.result['cancel_id'])?.cancel();
               _error = _transferError(
                 FarlinkFileTransferException(event.result['error'] as String),
               );
@@ -932,7 +966,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             }
           }
         }
-      });
+      }
+      if (tasksOnly) {
+        applySnapshot();
+        _queueRevision.value++;
+      } else {
+        setState(applySnapshot);
+      }
       if (_ready &&
           snapshot.browserSupported &&
           !(previous?.browserSupported ?? false)) {
@@ -1076,7 +1116,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     if (action == _TaskAction.delete) {
       return const {'completed', 'failed', 'cancelled'}.contains(task.status);
     }
-    if (!_ready || !task.canCancel || (task.receiving && !_browserSupported)) return false;
+    if (!_ready || _cancelling.containsKey(task.id) || !task.canCancel || (task.receiving && !_browserSupported)) return false;
     if (action == _TaskAction.cancel) return true;
     return _snapshot?.pauseSupported == true && task.paused == (action == _TaskAction.resume);
   }
@@ -1093,6 +1133,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             if (_taskAnchor == task.id) _taskAnchor = null;
           case _TaskAction.cancel:
             widget.client.cancel(task.id);
+            _cancelling[task.id] = Timer(const Duration(seconds: 15), () {
+              if (!mounted) return;
+              setState(() {
+                _cancelling.remove(task.id);
+                _error = '未收到取消「${task.name}」的确认，请重试。';
+              });
+            });
           case _TaskAction.pause:
           case _TaskAction.resume:
             widget.client.setPaused(task.id, action == _TaskAction.pause);
@@ -1261,7 +1308,10 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
         ],
         const SizedBox(height: 10),
-        Expanded(flex: 2, child: _buildTransferList(tokens)),
+        Expanded(flex: 2, child: ValueListenableBuilder<int>(
+          valueListenable: _queueRevision,
+          builder: (_, _, _) => _buildTransferList(tokens),
+        )),
       ],
     );
 
@@ -1615,28 +1665,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
         );
         if (!canSelect) return tile;
-        return MouseRegion(
-          onEnter: (_) => pane.hoveredPath.value = entry.path,
-          onExit: (_) {
-            if (pane.hoveredPath.value == entry.path) pane.hoveredPath.value = null;
-          },
-          child: Stack(fit: StackFit.expand, children: [
-            tile,
-            Positioned(
-              top: 0, left: 0,
-              child: ValueListenableBuilder<String?>(
-                valueListenable: pane.hoveredPath,
-                builder: (_, hovered, _) => selected || hovered == entry.path
-                    ? _FileCheck(
-                        key: ValueKey('tile-check-${entry.path}'),
-                        label: entry.name, value: selected,
-                        onTap: () => _tapEntry(pane, entry, local: local, check: true),
-                      )
-                    : const SizedBox.shrink(),
-              ),
+        return Stack(fit: StackFit.expand, children: [
+          tile,
+          Positioned(
+            top: 0, left: 0,
+            child: _FileCheck(
+              key: ValueKey('tile-check-${entry.path}'),
+              label: entry.name, value: selected,
+              onTap: () => _tapEntry(pane, entry, local: local, check: true),
             ),
-          ]),
-        );
+          ),
+        ]);
       },
     );
   }
@@ -2013,6 +2052,26 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     );
   }
 
+  Future<void> _pastePath(_DirectoryPane pane) async {
+    if (!_ready || !pane.pathFocusNode.hasFocus) return;
+    final old = pane.pathInput.value;
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      if (!mounted || !_ready || !pane.pathFocusNode.hasFocus ||
+          old != pane.pathInput.value || text == null || text.isEmpty) {
+        return;
+      }
+      final range = old.selection.isValid ? old.selection : TextRange.collapsed(old.text.length);
+      final path = text.split(RegExp(r'[\r\n]')).first;
+      pane.pathInput.value = old.replaced(range, path).copyWith(
+        selection: TextSelection.collapsed(offset: range.start + path.length),
+        composing: TextRange.empty,
+      );
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法读取剪贴板');
+    }
+  }
+
   Widget _buildPathCombo(
     _DirectoryPane pane, {
     required bool local,
@@ -2021,7 +2080,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final prefix = local ? 'L:' : 'R:';
     return LayoutBuilder(
       builder: (_, box) {
-        final popoverWidth = math.max(260.0, box.maxWidth);
+        final popoverWidth = box.maxWidth;
         return ShadPopover(
           controller: pane.quickAccessCtrl,
           anchor: const ShadAnchorAuto(offset: Offset(0, 4)),
@@ -2083,7 +2142,19 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 Expanded(
                   child: Semantics(
                     label: '${local ? '本机' : '远端'}目录路径',
-                    child: ShadInput(
+                    child: CallbackShortcuts(
+                      bindings: {
+                        for (final mac in [false, true]) ...{
+                          SingleActivator(LogicalKeyboardKey.keyV, control: !mac, meta: mac):
+                              () => _pastePath(pane),
+                          SingleActivator(LogicalKeyboardKey.keyA, control: !mac, meta: mac):
+                              () => pane.pathInput.selection = TextSelection(
+                                baseOffset: 0, extentOffset: pane.pathInput.text.length,
+                              ),
+                        },
+                        const SingleActivator(LogicalKeyboardKey.insert, shift: true): () => _pastePath(pane),
+                      },
+                      child: ShadInput(
                       controller: pane.pathInput,
                       focusNode: pane.pathFocusNode,
                       readOnly: !_ready,
@@ -2101,6 +2172,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                       style: TextStyle(fontSize: 12, color: tokens.textPrimary),
                       onSubmitted: (_) =>
                           _load(pane, local: local, path: pane.inputPath),
+                      ),
                     ),
                   ),
                 ),
@@ -2142,15 +2214,94 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         )),
       );
 
+  // Both headings and rows get the same space after their fixed controls.
+  // Redistribute only columns above their minimum when shrinking the window.
+  Widget _columns(String scope, List<Widget> cells, {
+    Iterable<String> Function(int)? samples,
+  }) {
+    final queue = scope == 'queue';
+    final defaults = queue ? <double>[205, 170, 90, 168, 168] : <double>[185, 115, 72, 72];
+    final minima = queue ? <double>[96, 132, 60, 78, 78] : <double>[90, 64, 45, 46];
+    final n = cells.length;
+    return Expanded(child: LayoutBuilder(builder: (context, box) {
+      final total = box.maxWidth;
+      final saved = _columnWidths[scope] ?? defaults;
+      final minTotal = minima.take(n).reduce((a, b) => a + b);
+      final minScale = math.min(1.0, total / minTotal);
+      final limits = [for (final m in minima.take(n)) m * minScale];
+      final free = [for (var i = 0; i < n; i++) math.max(0.0, saved[i] - minima[i])];
+      final sum = free.reduce((a, b) => a + b);
+      final widths = [for (var i = 0; i < n; i++)
+        limits[i] + math.max(0.0, total - minTotal) * (sum == 0 ? 1 / n : free[i] / sum)];
+      void persist() => widget.onColumnsChanged?.call(scope, _columnWidths[scope]!);
+      void resize(int i, double delta) {
+        final amount = delta.clamp(limits[i] - widths[i], widths[i + 1] - limits[i + 1]);
+        if (amount == 0) return;
+        widths[i] += amount;
+        widths[i + 1] -= amount;
+        final updated = <double>[...widths, ...saved.skip(n)];
+        if (n < saved.length) {
+          // A compact queue changes only the split between name and status.
+          final spare = saved[0] + saved[1] - minTotal;
+          for (var j = 0; j < n; j++) {
+            updated[j] = minima[j] + (widths[j] - limits[j]) * spare / (total - minTotal);
+          }
+        }
+        setState(() => _columnWidths[scope] = updated);
+      }
+      void fit(int i) {
+        final painter = TextPainter(textDirection: Directionality.of(context), maxLines: 1,
+            textScaler: MediaQuery.textScalerOf(context));
+        var desired = limits[i];
+        for (final value in samples!(i).take(500)) {
+          painter.text = TextSpan(text: value, style: DefaultTextStyle.of(context).style.copyWith(fontSize: 12));
+          painter.layout();
+          desired = math.max(desired, painter.width.ceilToDouble() +
+              (!queue && i == 0 ? 44 : queue && i >= 3 ? 54 : 22));
+        }
+        painter.dispose();
+        resize(i, desired - widths[i]);
+        if (_columnWidths.containsKey(scope)) persist();
+      }
+      final row = Row(children: [
+        for (var i = 0; i < n; i++)
+          SizedBox(width: widths[i], child: Padding(
+            padding: const EdgeInsets.only(right: 5), child: cells[i],
+          )),
+      ]);
+      if (samples == null) return row;
+      final color = FarlinkTokens.of(context).border;
+      return Stack(fit: StackFit.expand, children: [
+        row,
+        for (var i = 0; i < n - 1; i++) Positioned(
+          left: widths.take(i + 1).reduce((a, b) => a + b) - 5,
+          width: 10, top: 0, bottom: 0,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.resizeColumn,
+            child: GestureDetector(
+              key: ValueKey('divider-$scope-$i'),
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragUpdate: (event) => resize(i, event.delta.dx),
+              onHorizontalDragEnd: (_) { if (_columnWidths.containsKey(scope)) persist(); },
+              onHorizontalDragCancel: () { if (_columnWidths.containsKey(scope)) persist(); },
+              onDoubleTap: () => fit(i),
+              child: Center(child: Container(width: 1, height: 15, color: Color.lerp(color, FarlinkTokens.of(context).textMuted, .36))),
+            ),
+          ),
+        ),
+      ]);
+    }));
+  }
+
   Widget _buildPaneTableHeader(
     _DirectoryPane pane,
     FarlinkTokens tokens,
   ) {
     final allSelected = pane.selectableCount > 0 && pane.selected.length == pane.selectableCount;
-    Widget sortHeader(String title, _SortColumn col, int flex) {
+    Widget sortHeader(String title, _SortColumn col) {
       final active = pane.sortColumn == col;
-      return Expanded(
-        flex: flex,
+      return Padding(
+        padding: EdgeInsets.only(left: col == _SortColumn.name ? 24 : 0),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () => setState(() => pane.toggleSort(col)),
@@ -2203,10 +2354,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
           if (_viewMode == 'list') ...[
             const SizedBox(width: 5),
-            sortHeader('名称', _SortColumn.name, 5),
-            sortHeader('修改日期', _SortColumn.modified, 3),
-            sortHeader('类型', _SortColumn.type, 2),
-            sortHeader('大小', _SortColumn.size, 2),
+            _columns(pane.isLocal ? 'local' : 'remote', [
+              sortHeader('名称', _SortColumn.name),
+              sortHeader('修改日期', _SortColumn.modified),
+              sortHeader('类型', _SortColumn.type),
+              sortHeader('大小', _SortColumn.size),
+            ], samples: (i) => pane.entries.map((e) => switch (i) {
+              0 => e.name, 1 => e.modifiedDisplay, 2 => e.typeLabel, _ => _formatSize(e.size),
+            })),
           ] else
             Expanded(child: Text('已选 ${pane.selected.length} 项',
                 style: TextStyle(fontSize: 11.5, color: tokens.textSecondary))),
@@ -2248,20 +2403,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
           child: Row(
             children: [
-              ValueListenableBuilder<String?>(
-                valueListenable: pane.hoveredPath,
-                builder: (_, path, _) => _FileCheck(
-                  key: ValueKey('check-${local ? 'local' : 'remote'}:${entry.path}'),
-                  label: entry.name,
-                  value: selected,
-                  visible: path == entry.path || (!_finderStyle && pane.selected.isNotEmpty),
-                  onTap: canSelect ? () => _tapEntry(pane, entry, local: local, check: true) : null,
-                ),
+              _FileCheck(
+                key: ValueKey('check-${local ? 'local' : 'remote'}:${entry.path}'),
+                label: entry.name,
+                value: selected,
+                onTap: canSelect ? () => _tapEntry(pane, entry, local: local, check: true) : null,
               ),
               const SizedBox(width: 5),
-              Expanded(
-                flex: 5,
-                child: Row(
+              _columns(local ? 'local' : 'remote', [
+                Row(
                   children: [
                     _buildEntryVisual(
                       pane,
@@ -2285,28 +2435,19 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     ),
                   ],
                 ),
-              ),
-              Expanded(
-                flex: 3,
-                child: Text(
+                Text(
                   entry.modifiedDisplay,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 11.5, color: detailColor),
                 ),
-              ),
-              Expanded(
-                flex: 2,
-                child: Text(
+                Text(
                   entry.typeLabel,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 11.5, color: detailColor),
                 ),
-              ),
-              Expanded(
-                flex: 2,
-                child: Text(
+                Text(
                   entry.directory ? '--' : _formatSize(entry.size),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -2316,19 +2457,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
-              ),
+              ]),
+              const SizedBox(width: 34),
             ],
           ),
         ),
       ),
     );
-    final row = MouseRegion(
-      onEnter: (_) => pane.hoveredPath.value = entry.path,
-      onExit: (_) {
-        if (pane.hoveredPath.value == entry.path) pane.hoveredPath.value = null;
-      },
-      child: item,
-    );
+    final row = item;
     if (!canSelect || !_browserSupported) return row;
     return Draggable<_FileDrag>(
       data: selection ?? _FileDrag(local, pane.path, [entry]),
@@ -2398,10 +2534,20 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       ]),
     );
     if (!single) return button;
-    if (enabled) return ShadTooltip(builder: (_) => Text(label), child: button);
-    // A disabled action sits inside a selectable row. Consume its tap here.
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque, excludeFromSemantics: true, onTap: () {}, child: button,
+    final hint = enabled ? label
+        : _cancelling.containsKey(tasks.first.id) ? '取消中'
+        : !_ready ? '当前连接不可用'
+        : !tasks.first.canCancel ? '当前状态无法$label'
+        : tasks.first.receiving && !_browserSupported ? '对方版本不支持远程取消'
+        : action == _TaskAction.delete ? '任务结束后可删除'
+        : '对方版本不支持暂停和继续';
+    return ShadTooltip(
+      builder: (_) => Text(hint),
+      child: enabled ? button : GestureDetector(
+        behavior: HitTestBehavior.opaque, excludeFromSemantics: true,
+        // Disabled commands must not change the row selection.
+        onTap: () {}, child: button,
+      ),
     );
   }
 
@@ -2416,19 +2562,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final resume = targets.any((t) => t.paused) && !targets.any((t) => t.canCancel && !t.paused);
     final pauseLabel = resume ? '继续' : '暂停';
 
-    Widget cell(String text, int flex, {bool title = false, bool name = false}) => Expanded(
-      flex: flex,
-      child: Padding(
-        padding: const EdgeInsets.only(right: 6),
-        child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis,
+    Widget cell(String text, {bool title = false, bool name = false}) =>
+        Text(text, maxLines: 1, overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: name ? 12 : 11.5,
-              color: title ? tokens.textMuted : name ? tokens.textPrimary : tokens.textSecondary)),
-      ),
-    );
+              color: title ? tokens.textMuted : name ? tokens.textPrimary : tokens.textSecondary));
 
-    Widget pathCell(bool remote, String path) => Expanded(
-      flex: 3,
-      child: Row(children: [
+    Widget pathCell(bool remote, String path) => Row(children: [
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
           decoration: BoxDecoration(
@@ -2439,9 +2578,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               fontSize: 10, color: remote ? const Color(0xFFFFFFFF) : tokens.textSecondary)),
         ),
         const SizedBox(width: 5),
-        cell(path, 1),
-      ]),
-    );
+        Expanded(child: cell(path)),
+      ]);
 
     return _selectionArea(_taskFocus, (how) => _selectTasks(tasks, how), Container(
       decoration: BoxDecoration(
@@ -2487,13 +2625,22 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                   onTap: tasks.isEmpty ? null : () => _selectTasks(tasks, allSelected ? _Selection.clear : _Selection.all),
                 ),
                 const SizedBox(width: 5),
-                cell('名称', 3, title: true),
-                cell('状态', 2, title: true),
-                if (!compact) ...[
-                  cell('大小', 2, title: true),
-                  cell('发送路径', 3, title: true),
-                  cell('接收路径', 3, title: true),
-                ],
+                _columns('queue', [
+                  cell('名称', title: true),
+                  cell('状态', title: true),
+                  if (!compact) ...[
+                    cell('大小', title: true),
+                    cell('发送路径', title: true),
+                    cell('接收路径', title: true),
+                  ],
+                ], samples: (i) => tasks.map((task) {
+                  final record = _taskPathRecords[task.id];
+                  return switch (i) {
+                    0 => task.name, 1 => '99% · 999.9 MB/s', 2 => _formatSize(task.size),
+                    3 => task.receiving ? record?.sourcePath ?? '' : task.localPath,
+                    _ => task.receiving ? task.localPath : record?.destPath ?? '',
+                  };
+                })),
                 SizedBox(width: 88, child: Text('操作', textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 11.5, color: tokens.textMuted))),
               ]),
@@ -2512,7 +2659,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                         final selected = _selectedTasks.contains(task.id);
                         final progress = task.size == 0
                             ? (task.status == 'completed' ? 1.0 : 0.0)
-                            : (task.transferred / task.size).clamp(0.0, 1.0);
+                            : ((_confirmed[task.id] ?? task.transferred) / task.size)
+                                .clamp(0.0, task.canCancel ? .999 : 1.0);
                         final record = _taskPathRecords[task.id];
                         final sendPath = task.receiving ? record?.sourcePath
                             : task.localPath.isNotEmpty ? task.localPath : record?.sourcePath;
@@ -2534,13 +2682,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                                 onTap: () => _tapTask(tasks, index, check: true),
                               ),
                               const SizedBox(width: 5),
-                              cell(task.name, 3, name: true),
-                              Expanded(flex: 2, child: _buildTaskStatusCell(task, progress, tokens)),
-                              if (!compact) ...[
-                                cell(_formatSize(task.size), 2),
-                                pathCell(task.receiving, sendPath ?? '—'),
-                                pathCell(!task.receiving, recvPath ?? '—'),
-                              ],
+                              _columns('queue', [
+                                cell(task.name, name: true),
+                                _buildTaskStatusCell(task, progress, tokens),
+                                if (!compact) ...[
+                                  cell(_formatSize(task.size)),
+                                  pathCell(task.receiving, sendPath ?? '—'),
+                                  pathCell(!task.receiving, recvPath ?? '—'),
+                                ],
+                              ]),
                               _taskButton(tokens, [task], task.paused ? _TaskAction.resume : _TaskAction.pause),
                               const SizedBox(width: 5),
                               _taskButton(tokens, [task], _TaskAction.cancel),
@@ -2563,6 +2713,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     double progress,
     FarlinkTokens tokens,
   ) {
+    if (_cancelling.containsKey(task.id)) return const Text('取消中');
     if (task.status == 'completed') {
       return Row(
         children: [
@@ -2588,8 +2739,11 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         style: TextStyle(fontSize: 12, color: tokens.danger),
       );
     }
-    final pct = (progress * 100).round();
-    final rate = !task.paused && task.rateBps > 0 ? ' · ${_formatSize(task.rateBps ~/ 8)}/s' : '';
+    final pct = (progress * 100).floor();
+    final kb = task.rateBps / 8192;
+    final rate = kb >= 1048576 ? '${(kb / 1048576).toStringAsFixed(1)} GB/s'
+        : kb >= 1024 ? '${(kb / 1024).toStringAsFixed(1)} MB/s'
+        : '${kb.toStringAsFixed(kb > 0 && kb < 1 ? 2 : 0)} KB/s';
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: Column(
@@ -2597,17 +2751,21 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            task.paused ? '已暂停 · $pct%' : '${task.status == 'queued' ? '排队中' : '$pct%'}$rate',
+            task.paused ? '已暂停 · $pct%' : task.status == 'queued' ? '排队中' : '$pct% · $rate',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(fontSize: 11, color: tokens.textSecondary),
           ),
           const SizedBox(height: 3),
-          ShadProgress(
-            value: progress,
-            minHeight: 4,
-            semanticsLabel: '${task.name}传输进度',
-            semanticsValue: '$pct%',
+          TweenAnimationBuilder<double>(
+            key: ValueKey(task.id),
+            tween: Tween(begin: progress, end: progress),
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 100),
+            builder: (_, value, _) => ShadProgress(
+              value: value, minHeight: 4,
+              semanticsLabel: '${task.name}传输进度',
+              semanticsValue: '$pct%',
+            ),
           ),
         ],
       ),
@@ -2642,13 +2800,11 @@ class _FileCheck extends StatelessWidget {
     required this.value,
     required this.label,
     required this.onTap,
-    this.visible = true,
   });
 
   final bool? value;
   final String label;
   final VoidCallback? onTap;
-  final bool visible;
 
   @override
   Widget build(BuildContext context) {
@@ -2676,7 +2832,7 @@ class _FileCheck extends StatelessWidget {
                 child: SizedBox.square(
                   dimension: 26,
                   child: Center(
-                    child: !visible && !focused ? null : Container(
+                    child: Container(
                       width: 15, height: 15,
                       decoration: BoxDecoration(
                         color: marked ? color : tokens.workspaceBg,
@@ -2834,9 +2990,9 @@ _QuickAccessItem get _computerItem => _QuickAccessItem(
 
 Widget _quickIcon(_QuickAccessItem item, Uint8List? thumbnail, Color color) {
   if (item.icon == LucideIcons.folder) {
-    return _folderImage(item.path, size: 16, thumbnail: thumbnail);
+    return _folderImage(item.path, size: 18, thumbnail: thumbnail);
   }
-  final size = item.path == '@roots' ? 18.0 : 15.0;
+  const size = 18.0;
   final fallback = Icon(item.icon, size: size, color: color);
   if (thumbnail == null || thumbnail.isEmpty) return fallback;
   return Image.memory(
@@ -2877,21 +3033,14 @@ class _QuickAccessRowState extends State<_QuickAccessRow> {
         onTap: widget.onTap,
         child: Container(
           height: 30,
-          margin: const EdgeInsets.symmetric(horizontal: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
           decoration: BoxDecoration(
             color: _hovered || widget.active ? tokens.sidebarSelectedBg : null,
             borderRadius: farlinkCompactButtonRadius,
           ),
           child: Row(
             children: [
-              SizedBox(
-                width: 14,
-                child: widget.active
-                    ? Icon(LucideIcons.check, size: 12, color: tokens.brandBlue)
-                    : null,
-              ),
-              const SizedBox(width: 4),
               _quickIcon(widget.item, widget.thumbnail, tokens.brandBlue),
               const SizedBox(width: 8),
               Expanded(
@@ -2903,6 +3052,7 @@ class _QuickAccessRowState extends State<_QuickAccessRow> {
                   style: TextStyle(fontSize: 12, color: tokens.textPrimary),
                 ),
               ),
+              if (widget.active) Icon(LucideIcons.check, size: 13, color: tokens.brandBlue),
             ],
           ),
         ),
@@ -2956,6 +3106,7 @@ class _DirectoryPane {
 
   final bool isLocal;
   final pathInput = TextEditingController();
+  String submittedPath = "";
   String get inputPath {
     final text = pathInput.text.trim();
     return path == '@roots' && text == _computerLabel ? '@roots' : text;
@@ -2975,7 +3126,6 @@ class _DirectoryPane {
   int quickAccessRequestId = 0;
   int thumbRequestId = 0;
   final quickRevision = ValueNotifier(0);
-  final hoveredPath = ValueNotifier<String?>(null);
   int selectableCount = 0;
   String? selectionAnchor;
   bool thumbRequestScheduled = false;
@@ -3075,7 +3225,6 @@ class _DirectoryPane {
     rawEntries = entries = const [];
     selectableCount = 0;
     selectionAnchor = null;
-    hoveredPath.value = null;
     selected.clear();
   }
 

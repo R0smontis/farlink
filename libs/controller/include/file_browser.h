@@ -50,7 +50,7 @@ class FileBrowser {
             const std::string& destination, bool download);
   void PauseTransfer(const std::string& peer, uint32_t id, bool paused,
                      std::function<void()> accepted);
-  void CancelTransfer(const std::string& peer, uint32_t id);
+  void CancelTransfer(const std::string& peer, uint32_t id, uint32_t local_id = 0);
   void Handle(const std::string& peer, Json message);
   void Disconnect(const std::string& peer);
   uint64_t Generation(const std::string& peer);

@@ -94,21 +94,25 @@ bool validShortcut(ShortcutChord chord) =>
     chord.modifiers != _shift &&
     _keyLabel(chord.usage) != null;
 
-String shortcutLabel(ShortcutChord chord, TargetPlatform platform) {
+List<String> shortcutParts(ShortcutChord chord, TargetPlatform platform) {
   final mac = platform == TargetPlatform.macOS;
   return [
-    if ((chord.modifiers & _control) != 0) mac ? '⌃' : 'Ctrl+',
-    if ((chord.modifiers & _alt) != 0) mac ? '⌥' : 'Alt+',
-    if ((chord.modifiers & _shift) != 0) mac ? '⇧' : 'Shift+',
+    if ((chord.modifiers & _control) != 0) mac ? '⌃' : 'Ctrl',
+    if ((chord.modifiers & _alt) != 0) mac ? '⌥' : 'Alt',
+    if ((chord.modifiers & _shift) != 0) mac ? '⇧' : 'Shift',
     if ((chord.modifiers & _command) != 0)
       switch (platform) {
         TargetPlatform.macOS => '⌘',
-        TargetPlatform.windows => 'Win+',
-        _ => 'Super+',
+        TargetPlatform.windows => 'Win',
+        _ => 'Super',
       },
-    if (chord.usage == 0x28 && mac) '↵' else _keyLabel(chord.usage)!,
-  ].join();
+    if (chord.usage != 0)
+      if (chord.usage == 0x28 && mac) '↵' else _keyLabel(chord.usage)!,
+  ];
 }
+
+String shortcutLabel(ShortcutChord chord, TargetPlatform platform) =>
+    shortcutParts(chord, platform).join(platform == TargetPlatform.macOS ? '' : '+');
 
 enum SessionShortcut {
   fullscreen('fullscreen', '切换全屏显示', (modifiers: 3, usage: 0x28)),

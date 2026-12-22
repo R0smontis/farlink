@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+
+import '../widgets/form_dialog.dart';
 
 import '../../core/app_access_lock.dart';
 import '../../core/farlink_controller.dart';
@@ -19,6 +22,7 @@ import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
 import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
+import '../widgets/settings_dropdown.dart';
 import 'receive_directory_setting.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
@@ -370,11 +374,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final local = state.snapshot.local;
     final preferences = local.preferences;
     final loginDetail = switch (preferences.loginItemStatus) {
-      'enabled' => '系统已登记登录时打开 FarLink。',
-      'absent' => '当前没有 FarLink 登录项。',
       'needs_approval' => '请在系统设置中批准 FarLink 登录项。',
       'unavailable' => '无法确认当前登录项。',
-      _ => '当前客户端不提供登录项设置。',
+      _ => null,
     };
     final updateButtonText = TextStyle(
       fontFamily: farlinkDefaultFontFamily(),
@@ -585,7 +587,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 const SizedBox(width: 8),
                 SizedBox(
                   width: isMobile ? 158 : 184,
-                  child: _WinDropdownButton(
+                  child: SettingsDropdown(
                     items: const ['桌面壁纸（默认）', '实时画面截图'],
                     selectedIndex: previewSource == 'screenshot' ? 1 : 0,
                     onSelected: (i) {
@@ -625,8 +627,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               _WinSwitchRow(
                 icon: LucideIcons.logOut,
-                title: '断开远控会话时二次确认',
-                subtitle: '退出远控连接前弹出确认提示',
+                title: '关闭远控窗口弹窗确认',
                 value: !state.skipCloseSessionConfirm,
                 onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
               ),
@@ -799,8 +800,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             _WinSwitchRow(
               indentWithoutIcon: true,
-              title: '断开远控会话时二次确认',
-              subtitle: '关闭连接窗口或退出远控前弹出确认提示',
+              title: '关闭远控窗口弹窗确认',
               value: !state.skipCloseSessionConfirm,
               onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
             ),
@@ -828,10 +828,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           children: [
             _WinSwitchRow(
               icon: LucideIcons.monitor,
-              title: '桌面采集的休眠保护',
+              title: '防止被控端休眠',
               subtitle: switch (local.captureSleepProtection) {
-                CaptureSleepProtection.notRequested => '当前未请求阻止系统休眠。',
-                CaptureSleepProtection.requestAccepted => '系统已接受本次采集的休眠保护请求。',
+                CaptureSleepProtection.notRequested || CaptureSleepProtection.requestAccepted => null,
                 CaptureSleepProtection.requestUnconfirmed => '无法确认系统已接受休眠保护请求。',
                 CaptureSleepProtection.unsupported => '当前客户端无法报告休眠保护请求状态。',
               },
@@ -1245,6 +1244,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }) {
     showShadDialog<void>(
       context: context,
+      barrierColor: formBackdrop,
       builder: (_) => _AppLockSettingsDialog(
         controller: controller,
         lock: lock,
@@ -1259,10 +1259,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     FarlinkController ctrl,
     bool isDark,
   ) {
-    const proxyModes = ['不使用代理', '跟随系统代理', 'HTTP 代理', 'SOCKS5 代理'];
+    const proxyModes = ['不使用代理', '跟随系统代理', '手动代理'];
     final preferences = state.snapshot.local.preferences;
     final savedProxy = preferences.proxy;
     final mode = _proxyDraftMode ?? savedProxy?.mode ?? NetworkProxyMode.direct;
+    final host = _proxyHostCtrl.text.trim();
+    final port = int.tryParse(_proxyPortCtrl.text.trim()) ?? 0;
+    final valid = !mode.needsEndpoint || (host.isNotEmpty && port > 0 && port <= 65535);
+    final dirty = savedProxy != null && (mode != savedProxy.mode ||
+        (mode.needsEndpoint && (savedProxy.host != host || savedProxy.port != port)));
+    final local = state.snapshot.local;
+    final endpoint = parseServerEndpointInput(_hostCtrl.text, _portCtrl.text, defaultPort: 9099);
+    final canSaveServer = !_checkingServerCert && endpoint != null &&
+        (!local.selfHosted || endpoint.host != local.serverHost || endpoint.port != local.serverPort);
     final proxyDetail = switch (preferences.signalProxyStatus) {
       'direct' => '当前信令连接使用直连。',
       'http' => '当前信令连接通过 HTTP 代理。',
@@ -1306,10 +1315,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                       ),
                       if (savedProxy != null)
-                        _WinDropdownButton(
+                        SettingsDropdown(
                           items: proxyModes,
-                          selectedIndex: mode.index,
-                          onSelected: (i) => _editProxy(NetworkProxyMode.values[i]),
+                          selectedIndex: mode.needsEndpoint ? 2 : mode.index,
+                          onSelected: (i) => _editProxy(i == 2 && savedProxy.mode.needsEndpoint
+                              ? savedProxy.mode : NetworkProxyMode.values[i]),
                         ),
                     ],
                   ),
@@ -1321,52 +1331,68 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       style: TextStyle(fontSize: 12, color: tokens.textMuted),
                     ),
                   ),
-                  if (savedProxy != null && mode.needsEndpoint) ...[
-                    const SizedBox(height: 12),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 32),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            flex: 3,
-                            child: ShadInput(
+                  if (savedProxy != null)
+                    AnimatedSize(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero : const Duration(milliseconds: 150),
+                      alignment: Alignment.topCenter,
+                      child: Column(children: [
+                        if (mode.needsEndpoint)
+                          for (final (label, field) in <(String, Widget)>[
+                            ('协议', SettingsDropdown(
+                              items: const ['HTTP', 'SOCKS5'],
+                              selectedIndex: mode == NetworkProxyMode.http ? 0 : 1,
+                              onSelected: (i) => _editProxy(i == 0
+                                  ? NetworkProxyMode.http : NetworkProxyMode.socks5),
+                            )),
+                            ('地址', ShadInput(
                               controller: _proxyHostCtrl,
                               onChanged: (_) => _editProxy(mode),
                               placeholder: const Text('代理主机地址'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: ShadInput(
+                            )),
+                            ('端口', ShadInput(
                               controller: _proxyPortCtrl,
                               onChanged: (_) => _editProxy(mode),
                               keyboardType: TextInputType.number,
-                              placeholder: const Text('端口'),
+                              placeholder: const Text('1–65535'),
+                            )),
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(left: 32, top: 12),
+                              child: Row(children: [
+                                SizedBox(width: 64, child: Text(label)),
+                                Expanded(child: field),
+                              ]),
                             ),
+                        if (mode.needsEndpoint || dirty || _proxyDraftMode != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 14),
+                            child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                              ShadButton.outline(
+                                size: ShadButtonSize.sm,
+                                enabled: dirty,
+                                onPressed: dirty ? () => setState(() {
+                                  _proxyDraftMode = null;
+                                  _proxyError = null;
+                                  _loadProxyEndpoint(savedProxy);
+                                }) : null,
+                                child: const Text('重置'),
+                              ),
+                              const SizedBox(width: 8),
+                              ShadButton(
+                                size: ShadButtonSize.sm,
+                                enabled: dirty && valid,
+                                backgroundColor: dirty && valid ? tokens.brandBlue : tokens.textMuted,
+                                onPressed: dirty && valid ? () => _saveProxy(ctrl, mode) : null,
+                                child: const Text('保存代理设置'),
+                              ),
+                            ]),
                           ),
-                        ],
-                      ),
+                        if (_proxyError case final error?)
+                          Padding(padding: const EdgeInsets.only(top: 8),
+                            child: Text(error, style: TextStyle(color: tokens.danger))),
+                      ]),
                     ),
-                  ],
-                  if (savedProxy != null && _proxyDraftMode != null) ...[
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: Padding(
-                        padding: const EdgeInsets.only(left: 32),
-                        child: ShadButton(
-                          size: ShadButtonSize.sm,
-                          onPressed: () => _saveProxy(ctrl, mode),
-                          child: const Text('保存代理设置'),
-                        ),
-                      ),
-                    ),
-                    if (_proxyError case final error?)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 32, top: 8),
-                        child: Text(error, style: TextStyle(color: tokens.danger)),
-                      ),
-                  ],
                 ],
               ),
             ),
@@ -1419,11 +1445,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     if (isMobile) ...[
                       ShadInput(
                         controller: _hostCtrl,
+                        onChanged: (_) => setState(() => _error = null),
                         placeholder: const Text('服务器地址（IP、域名或 wss://）'),
                       ),
                       const SizedBox(height: 8),
                       ShadInput(
                         controller: _portCtrl,
+                        onChanged: (_) => setState(() => _error = null),
                         keyboardType: TextInputType.number,
                         placeholder: const Text('端口 (9099)'),
                       ),
@@ -1434,6 +1462,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             flex: 3,
                             child: ShadInput(
                               controller: _hostCtrl,
+                              onChanged: (_) => setState(() => _error = null),
                               placeholder: const Text('服务器地址（IP、域名或 wss://）'),
                             ),
                           ),
@@ -1441,6 +1470,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           Expanded(
                             child: ShadInput(
                               controller: _portCtrl,
+                              onChanged: (_) => setState(() => _error = null),
                               keyboardType: TextInputType.number,
                               placeholder: const Text('端口 (9099)'),
                             ),
@@ -1454,18 +1484,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       children: [
                         ShadButton(
                           size: ShadButtonSize.sm,
-                          onPressed: _checkingServerCert
-                              ? null
-                              : () => _saveSelfHosted(ctrl),
+                          enabled: canSaveServer,
+                          backgroundColor: canSaveServer ? tokens.brandBlue : tokens.textMuted,
+                          onPressed: canSaveServer ? () => _saveSelfHosted(ctrl) : null,
                           child: Text(
                             _checkingServerCert ? '正在检测证书…' : '保存并检测证书',
                           ),
                         ),
                         ShadButton.outline(
                           size: ShadButtonSize.sm,
-                          onPressed: _checkingServerCert
-                              ? null
-                              : () => _inspectDraftCert(ctrl),
+                          enabled: !_checkingServerCert && endpoint != null,
+                          onPressed: _checkingServerCert || endpoint == null
+                              ? null : () => _inspectDraftCert(ctrl),
                           child: const Text('查看目标证书'),
                         ),
                         if (state.snapshot.local.trustedServerCertManaged)
@@ -1573,7 +1603,13 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
   Widget build(BuildContext context) {
     final enabled = widget.lock.enabled;
     final tokens = FarlinkTokens.of(context);
-    return ShadDialog(
+    final password = _newPassword.text;
+    final valid = (!enabled || _currentPassword.text.isNotEmpty) &&
+        (widget.disable || (password == _confirmPassword.text &&
+          ((password.runes.length >= 6 && utf8.encode(password).length <= 256) ||
+           (enabled && password.isEmpty && (_idleMinutes != widget.lock.idleMinutes ||
+              _lockOnStart != widget.lock.lockOnStart)))));
+    return FormDialog(
       title: Text(widget.disable ? '关闭客户端锁定' : enabled ? '修改锁定设置' : '启用客户端锁定'),
       description: Text(widget.disable
           ? '请输入本机应用口令确认关闭。'
@@ -1584,7 +1620,9 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
           child: const Text('取消'),
         ),
         ShadButton(
-          onPressed: _save,
+          enabled: valid,
+          backgroundColor: valid ? tokens.brandBlue : tokens.textMuted,
+          onPressed: valid ? _save : null,
           child: Text(widget.disable ? '确认关闭' : '保存'),
         ),
       ],
@@ -1605,7 +1643,7 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
             Row(
               children: [
                 const Expanded(child: Text('自动锁定时间')),
-                _WinDropdownButton(
+                SettingsDropdown(
                   items: [for (final minutes in AppLockState.idleOptions) '$minutes 分钟'],
                   selectedIndex: AppLockState.idleOptions.indexOf(_idleMinutes),
                   onSelected: (index) => setState(() {
@@ -1624,7 +1662,9 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
               ],
             ),
           ],
-          if (_error case final message?)
+          if (!widget.disable && _confirmPassword.text.isNotEmpty && password != _confirmPassword.text)
+            Text('两次输入的新口令不一致。', style: TextStyle(color: tokens.danger))
+          else if (_error case final message?)
             Semantics(
               liveRegion: true,
               child: Text(message, style: TextStyle(color: tokens.danger)),
@@ -1645,12 +1685,10 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
       Text(label),
       Semantics(
         label: label,
-        child: ShadInput(
+        child: PasswordInput(
+          onChanged: (_) => setState(() => _error = null),
           controller: controller,
           autofocus: autofocus,
-          obscureText: true,
-          autocorrect: false,
-          enableSuggestions: false,
         ),
       ),
     ],
@@ -1832,7 +1870,7 @@ class _WinSwitchRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: EdgeInsets.symmetric(horizontal: 16, vertical: subtitle == null ? 11 : 14),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
@@ -1896,182 +1934,6 @@ class _WinSwitchRow extends StatelessWidget {
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _WinDropdownButton extends StatefulWidget {
-  const _WinDropdownButton({
-    required this.items,
-    required this.selectedIndex,
-    required this.onSelected,
-  });
-
-  final List<String> items;
-  final int selectedIndex;
-  final ValueChanged<int> onSelected;
-
-  @override
-  State<_WinDropdownButton> createState() => _WinDropdownButtonState();
-}
-
-class _WinDropdownButtonState extends State<_WinDropdownButton> {
-  final _ctrl = ShadPopoverController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final idx = widget.selectedIndex.clamp(0, widget.items.length - 1);
-
-    return ShadPopover(
-      controller: _ctrl,
-      anchor: const ShadAnchorAuto(offset: Offset(0, 4)),
-      popover: (_) => Container(
-        width: 184,
-        padding: const EdgeInsets.symmetric(vertical: 5),
-        decoration: BoxDecoration(
-          color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-          borderRadius: farlinkPanelRadius,
-          border: Border.all(color: tokens.border),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x1C000000),
-              blurRadius: 16,
-              offset: Offset(0, 6),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (var i = 0; i < widget.items.length; i++)
-              _WinDropdownOption(
-                label: widget.items[i],
-                selected: idx == i,
-                onTap: () {
-                  _ctrl.hide();
-                  widget.onSelected(i);
-                },
-              ),
-          ],
-        ),
-      ),
-      child: GestureDetector(
-        onTap: _ctrl.toggle,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: Container(
-            height: 32,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: BoxDecoration(
-              color: isDark ? tokens.softButtonBg : const Color(0xFFFFFFFF),
-              borderRadius: farlinkFieldRadius,
-              border: Border.all(color: tokens.border),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Flexible(
-                  child: Text(
-                    widget.items[idx],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12.5, color: tokens.textPrimary),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Icon(
-                  LucideIcons.chevronDown,
-                  size: 14,
-                  color: tokens.textSecondary,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WinDropdownOption extends StatefulWidget {
-  const _WinDropdownOption({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  State<_WinDropdownOption> createState() => _WinDropdownOptionState();
-}
-
-class _WinDropdownOptionState extends State<_WinDropdownOption> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: Container(
-          height: 30,
-          margin: const EdgeInsets.symmetric(horizontal: 5),
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? tokens.sidebarHoverBg
-                : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: farlinkCompactButtonRadius,
-          ),
-          alignment: Alignment.centerLeft,
-          child: Row(
-            children: [
-              SizedBox(
-                width: 16,
-                child: widget.selected
-                    ? Icon(
-                        LucideIcons.check,
-                        size: 13,
-                        color: tokens.keycapText,
-                      )
-                    : null,
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  widget.label,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight:
-                        widget.selected ? FontWeight.w600 : FontWeight.w400,
-                    color: widget.selected
-                        ? tokens.keycapText
-                        : tokens.textPrimary,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

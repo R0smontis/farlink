@@ -860,10 +860,11 @@ void FileBrowser::PauseTransfer(const std::string& peer, uint32_t id, bool pause
         });
   });
 }
-void FileBrowser::CancelTransfer(const std::string& peer, uint32_t id) {
-  Post(peer, [this, peer, id] {
-    Request(peer, {{"op", "cancel"}, {"file_id", id}}, [this, peer](const Json& result) {
-      Publish(peer, 0, result);
+void FileBrowser::CancelTransfer(const std::string& peer, uint32_t id, uint32_t local_id) {
+  Post(peer, [this, peer, id, local_id] {
+    Request(peer, {{"op", "cancel"}, {"file_id", id}}, [this, peer, local_id](Json result) {
+      result["cancel_id"] = local_id;
+      Publish(peer, 0, std::move(result));
     });
   });
 }

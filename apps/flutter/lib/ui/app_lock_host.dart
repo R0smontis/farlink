@@ -4,6 +4,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import 'widgets/form_dialog.dart';
+
 import '../core/app_access_lock.dart';
 import '../core/farlink_controller.dart';
 import '../theme/farlink_theme.dart';
@@ -173,12 +175,9 @@ class _AppLockScreenState extends ConsumerState<_AppLockScreen> {
                     const SizedBox(height: 6),
                     Semantics(
                       label: '本机应用口令',
-                      child: ShadInput(
+                      child: PasswordInput(
                         controller: _password,
                         autofocus: true,
-                        obscureText: true,
-                        autocorrect: false,
-                        enableSuggestions: false,
                         onSubmitted: (_) => _unlock(),
                       ),
                     ),

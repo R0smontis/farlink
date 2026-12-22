@@ -79,7 +79,7 @@ class FileTransferManager {
   shell_drag::SourceHit ShellExportSource(const std::string& remote, uint32_t gesture);
   std::vector<shell_drag::Notice> TakeShellDragNotices();
   std::vector<FileTransferState::FileTransferInfo> BrowserTransfers(const std::string& remote);
-  void CancelBrowserTransfer(const std::string& remote, uint32_t file_id);
+  bool CancelBrowserTransfer(const std::string& remote, uint32_t file_id);
 
  private:
   struct Sender {

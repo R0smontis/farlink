@@ -135,7 +135,9 @@ Map<String, dynamic> _file(
   'link': link,
 };
 
-Future<void> _pumpDialog(WidgetTester tester, _FileClient client) async {
+Future<void> _pumpDialog(WidgetTester tester, _FileClient client, {
+  Map<String, List<double>>? widths,
+}) async {
   tester.view.physicalSize = const Size(1200, 1000);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -146,6 +148,8 @@ Future<void> _pumpDialog(WidgetTester tester, _FileClient client) async {
         client: client,
         peerName: 'Test peer',
         localName: 'Local Mac',
+        initialColumns: widths ?? const {},
+        onColumnsChanged: (scope, sizes) => widths?[scope] = sizes,
       ),
     ),
   );
@@ -194,6 +198,82 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('Path edits own paste and select all on both desktop keyboards', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var pasted = 'C:\\test';
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async =>
+        call.method == 'Clipboard.getData' ? {'text': pasted} : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final input = find.byType(EditableText).first;
+    await tester.tap(input);
+    await tester.pump();
+    for (final mod in [LogicalKeyboardKey.controlLeft, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.shiftLeft]) {
+      pasted = '/files/${mod.keyLabel}';
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(mod);
+      await tester.sendKeyEvent(mod == LogicalKeyboardKey.shiftLeft ? LogicalKeyboardKey.insert : LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(mod);
+      await tester.pump();
+      expect(tester.widget<EditableText>(input).controller.text, pasted);
+      expect(client.sent, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Column drag, double tap and reopening keep three layouts separate', (tester) async {
+    final widths = <String, List<double>>{};
+    Future<void> show() async {
+      final client = _FileClient();
+      await _pumpDialog(tester, client, widths: widths);
+      await _open(tester, client);
+    }
+    await show();
+    Finder divider(String scope) => find.byKey(ValueKey('divider-$scope-0'));
+    double x(String scope) => tester.getCenter(divider(scope)).dx;
+    final original = x('local');
+    final other = x('remote');
+    for (final scope in ['local', 'queue', 'remote']) {
+      await tester.drag(divider(scope), const Offset(-54, 0));
+      await tester.pumpAndSettle();
+      expect(widths.containsKey(scope), isTrue);
+      if (scope == 'local') {
+        expect(x('local'), lessThan(original));
+        expect(x('remote'), other);
+      }
+    }
+    final adjusted = x('local');
+    await tester.pumpWidget(const SizedBox());
+    await show();
+    expect(x('local'), closeTo(adjusted, 1));
+    await tester.tap(divider('local'));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(divider('local'));
+    await tester.pumpAndSettle();
+    expect(x('local'), isNot(adjusted));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Progress cannot regress or complete ahead of confirmation', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    await _open(tester, client);
+    final entry = tester.widget<Semantics>(find.byKey(const ValueKey('local:/authorized/local.txt')));
+    for (final bytes in [50, 30, 100]) {
+      client.tasks = [FarlinkFileTransferTask(id: 75, name: 'a.bin', size: 100,
+          transferred: bytes, rateBps: 8 * 1024 * 1024, receiving: false, status: 'sending')];
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(find.text('${bytes == 100 ? 99 : 50}% · 1.0 MB/s'), findsOneWidget);
+      expect(tester.widget<Semantics>(find.byKey(const ValueKey('local:/authorized/local.txt'))), same(entry));
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Android opens a Windows directory, targets the current path and saves only completed files', (tester) async {
     tester.view.physicalSize = const Size(360, 720);
     tester.view.devicePixelRatio = 1;
@@ -311,7 +391,7 @@ void main() {
     }));
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pump();
-    expect(find.byWidgetPredicate((w) => w is Image && w.width == 15), findsNWidgets(2));
+    expect(find.byWidgetPredicate((w) => w is Image && w.width == 18), findsNWidgets(2));
     expect(client.thumbnailRequests.where((r) => r.paths.contains(path)), hasLength(1));
     await tester.pumpWidget(const SizedBox());
   });
@@ -408,7 +488,7 @@ void main() {
     expect(selected('a.txt'), isTrue);
     expect(find.descendant(of: all, matching: find.byIcon(LucideIcons.minus)), findsOneWidget);
     expect(find.descendant(of: checkA, matching: find.byIcon(LucideIcons.check)),
-        mac ? findsNothing : findsOneWidget);
+        findsOneWidget);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
     await tester.tap(find.text('d.txt'));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
@@ -699,6 +779,13 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('task-cancel-42')));
       await tester.pump();
       expect(client.cancelled, [42]);
+      expect(find.text('取消中'), findsOneWidget);
+      expect(tester.widget<ShadButton>(find.byKey(const ValueKey('task-cancel-42'))).enabled, isFalse);
+      client.events.add(const FarlinkFileBrowserEvent(id: 0,
+          result: {'ok': false, 'error': 'already_finished', 'cancel_id': 42}));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(find.text('取消中'), findsNothing);
+      expect(tester.widget<ShadButton>(find.byKey(const ValueKey('task-cancel-42'))).enabled, isTrue);
 
       await tester.tap(find.text('删除已结束'));
       await tester.pump();

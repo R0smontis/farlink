@@ -310,6 +310,23 @@ private final class FullscreenNotchBarPanel: NSPanel {
 /// toggleFullScreen through the plugin's fullscreen handler.
 final class FarlinkSessionWindow: NSWindow {
   var onToggleFullScreenOverride: (() -> Bool)?
+  private var dragPress: NSEvent?
+
+  override func sendEvent(_ event: NSEvent) {
+    switch event.type {
+    case .leftMouseDown: dragPress = event
+    case .leftMouseUp: dragPress = nil
+    default: break
+    }
+    super.sendEvent(event)
+  }
+
+  func beginTitleDrag() {
+    guard let press = dragPress, press.window === self,
+          NSEvent.pressedMouseButtons & 1 != 0 else { return }
+    dragPress = nil
+    performDrag(with: press)
+  }
 
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
@@ -658,6 +675,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
+  private var resizeStart: NSSize?
+  private var resizeFromHeight: Bool?
   private var resizeAspect: CGFloat = 0
   private var resizeChrome: CGFloat = 0
   private var lockWindowAspect = false
@@ -1025,9 +1044,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       result(nil)
 
     case "startSessionWindowDrag":
-      if let win = sessionWindow, let event = NSApp.currentEvent {
-        win.performDrag(with: event)
-      }
+      (sessionWindow as? FarlinkSessionWindow)?.beginTitleDrag()
       result(nil)
 
     case "zoomSessionWindow":
@@ -2106,16 +2123,33 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     }
   }
 
+  func windowWillStartLiveResize(_ notification: Notification) {
+    guard let win = notification.object as? NSWindow, win === sessionWindow else { return }
+    resizeStart = win.frame.size
+    resizeFromHeight = nil
+  }
+
+  func windowDidEndLiveResize(_ notification: Notification) {
+    guard let win = notification.object as? NSWindow, win === sessionWindow else { return }
+    resizeStart = nil
+    resizeFromHeight = nil
+  }
+
   func windowWillResize(_ sender: NSWindow, to proposed: NSSize) -> NSSize {
     guard sender === sessionWindow, sender.inLiveResize, resizeAspect > 0,
           savedNormalFrame == nil, !sender.styleMask.contains(.fullScreen),
           lockWindowAspect || NSEvent.modifierFlags.contains(.shift) else { return proposed }
-    let current = sender.frame.size
-    let heightDriven = abs(proposed.height - current.height) * resizeAspect >
-      abs(proposed.width - current.width)
-    let desired = heightDriven ? (proposed.height - resizeChrome) * resizeAspect : proposed.width
+    let start = resizeStart ?? sender.frame.size
+    if resizeFromHeight == nil {
+      guard proposed != start else { return proposed }
+      resizeFromHeight = abs(proposed.height - start.height) * resizeAspect >
+        abs(proposed.width - start.width)
+    }
+    let desired = resizeFromHeight == true ? (proposed.height - resizeChrome) * resizeAspect : proposed.width
+    let scale = max(1, sender.backingScaleFactor)
     let width = max(desired, sender.minSize.width, (sender.minSize.height - resizeChrome) * resizeAspect)
-    return NSSize(width: width, height: width / resizeAspect + resizeChrome)
+    return NSSize(width: (width * scale).rounded() / scale,
+                  height: ((width / resizeAspect + resizeChrome) * scale).rounded() / scale)
   }
 
   private func fitWindowToRemoteAspect(
@@ -2126,7 +2160,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     nativeSize: Bool
   ) {
     guard videoWidth > 0, videoHeight > 0, let win = activeSessionTargetWindow else { return }
-    if win.styleMask.contains(.fullScreen) || (!nativeSize && win.isZoomed) || savedNormalFrame != nil {
+    if win.inLiveResize || win.styleMask.contains(.fullScreen) || (!nativeSize && win.isZoomed) || savedNormalFrame != nil {
       return
     }
     if !nativeSize && win === sessionWindow && userFrameRestored {

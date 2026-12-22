@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 
 import 'package:farlink_app/core/farlink_controller.dart';
@@ -12,7 +13,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 class _Session extends FarlinkController {
   _Session({required String platform, bool smallWindow = false,
-      bool virtual = false, bool busy = false, bool watch = false})
+      bool virtual = false, bool busy = false, bool watch = false, bool popOut = false})
     : super(autoStartCore: false) {
     final peer = RemoteSessionState(
       remoteId: 'topbar-width-fixture',
@@ -45,6 +46,7 @@ class _Session extends FarlinkController {
     );
     state = FarlinkAppState(
       activeSessionId: peer.remoteId,
+      sessionViewId: popOut ? 999 : null,
       smallWindowMode: smallWindow,
       snapshot: CoreSnapshot(
         coreLoaded: true,
@@ -54,6 +56,7 @@ class _Session extends FarlinkController {
     );
   }
 
+  int dragCount = 0;
   final nativeRestoreStarted = Completer<void>();
   final restore = Completer<void>();
   final requests = <bool>[];
@@ -118,7 +121,9 @@ Future<void> _mount(
   });
   messenger.setMockMethodCallHandler(native, (call) async {
     return switch (call.method) {
-      'trafficLightCenter' => null,
+      'isSessionWindowMaximized' => false,
+      'trafficLightCenter' || 'setSessionAspect' || 'setSessionWindowTitle' || 'fitSessionWindow' => null,
+      'startSessionWindowDrag' => fixture.dragCount++,
       'setSmallWindowMode' => await fixture.holdNativeRestore(),
       _ => throw UnsupportedError('Unexpected native call: ${call.method}'),
     };
@@ -149,6 +154,27 @@ Finder _button(Finder label) =>
     find.ancestor(of: label, matching: find.byType(ShadButton)).first;
 
 void main() {
+  testWidgets('Top bar dismisses the control center without swallowing a drag', (tester) async {
+    final session = _Session(platform: 'windows', popOut: true);
+    await _mount(tester, session, const Size(1440, 790));
+    await tester.tap(find.text('控制中心'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('观看模式'), findsOneWidget);
+    final drag = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SessionWindowDragArea');
+    final region = drag.evaluate().map((e) => tester.getRect(find.byWidget(e.widget)))
+        .reduce((a, b) => a.width > b.width ? a : b);
+    final pointer = await tester.startGesture(region.centerRight - const Offset(12, 0));
+    await tester.pump();
+    await pointer.moveBy(const Offset(60, 5));
+    await tester.pump();
+    await pointer.up();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('观看模式'), findsNothing);
+    expect(session.watchRequests, isEmpty);
+    if (Platform.isWindows || Platform.isMacOS) expect(session.dragCount, 1);
+    expect(tester.takeException(), isNull);
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
   testWidgets(
     'small-window restore keeps the regular bar usable during resize',
     (tester) async {

@@ -124,10 +124,12 @@ void main() {
     final inputs = find.byType(EditableText);
     await tester.enterText(inputs.at(0), '123456');
     await tester.enterText(inputs.at(1), 'different');
-    await tester.tap(find.text('保存'));
+    await tester.pump();
+    expect(tester.widget<ShadButton>(find.widgetWithText(ShadButton, '保存')).enabled, isFalse);
     await tester.pumpAndSettle();
     expect(find.text('两次输入的新口令不一致。'), findsOneWidget);
     await tester.enterText(inputs.at(1), '123456');
+    await tester.pump();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.text('空闲 15 分钟后锁定 · 启动时锁定'), findsOneWidget);
@@ -172,6 +174,7 @@ void main() {
     await tester.enterText(inputs.at(0), 'wrong');
     await tester.enterText(inputs.at(1), 'new-password');
     await tester.enterText(inputs.at(2), 'new-password');
+    await tester.pump();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.text('口令不正确，请重试。'), findsOneWidget);
@@ -184,6 +187,7 @@ void main() {
       of: find.widgetWithText(Row, '启动时锁定').first,
       matching: find.byType(ShadSwitch),
     ));
+    await tester.pump();
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.text('空闲 5 分钟后锁定 · 启动时保持解锁'), findsOneWidget);
@@ -198,6 +202,7 @@ void main() {
     await tester.tap(find.descendant(of: lockSwitch, matching: find.byType(ShadSwitch)));
     await tester.pumpAndSettle();
     await tester.enterText(inputs, 'new-password');
+    await tester.pump();
     await tester.tap(find.text('确认关闭'));
     await tester.pumpAndSettle();
     expect(find.text('立即锁定'), findsNothing);

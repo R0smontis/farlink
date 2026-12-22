@@ -7,6 +7,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/settings_dropdown.dart';
+import '../widgets/form_dialog.dart';
 
 class KeyboardShortcutSettings extends ConsumerStatefulWidget {
   const KeyboardShortcutSettings({super.key});
@@ -21,125 +23,305 @@ class _KeyboardShortcutSettingsState
   String? _feedback;
 
   void _save(ForegroundShortcuts expected, ForegroundShortcuts updated) {
-    final saved = ref.read(farlinkControllerProvider.notifier)
+    final saved = ref
+        .read(farlinkControllerProvider.notifier)
         .setForegroundShortcuts(updated, expected: expected);
     setState(() => _feedback = saved ? '已保存快捷键设置' : '未能保存，请重新打开设置后重试。');
   }
 
-  Future<void> _edit(ForegroundShortcuts current, [SessionShortcut? action]) async {
+  Future<void> _edit(
+    ForegroundShortcuts current, [
+    SessionShortcut? action,
+  ]) async {
     final selection = await showShadDialog<ShortcutChord>(
       context: context,
+      barrierColor: formBackdrop,
       builder: (_) => _ShortcutCaptureDialog(profile: current, action: action),
     );
     if (mounted && selection != null) {
-      _save(current, action == null
-          ? current.addLocal(selection)
-          : current.bind(action, selection));
+      _save(
+        current,
+        action == null
+            ? current.addLocal(selection)
+            : current.bind(action, selection),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final (mobile, reported) = ref.watch(farlinkControllerProvider.select(
-      (state) => (state.mobileViewer, state.snapshot.local.foregroundShortcuts),
-    ));
+    final (mobile, reported) = ref.watch(
+      farlinkControllerProvider.select(
+        (state) =>
+            (state.mobileViewer, state.snapshot.local.foregroundShortcuts),
+      ),
+    );
     final platform = defaultTargetPlatform;
     final available = !mobile && desktopShortcutsAvailable(platform);
     final editable = available && reported != null;
     final current = reported ?? ForegroundShortcuts.defaults;
     final tokens = FarlinkTokens.of(context);
-    Text heading(String label) => Text(label, style: TextStyle(
-      fontSize: 13.5, fontWeight: FontWeight.w600, color: tokens.textPrimary,
-    ));
-    Text help(String label) => Text(label, style: TextStyle(
-      fontSize: 12, color: tokens.textSecondary,
-    ));
-    Widget keycap(ShortcutChord chord) => DecoratedBox(
-      decoration: BoxDecoration(
-        color: tokens.keycapBg,
-        borderRadius: farlinkButtonRadius,
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        child: Text(shortcutLabel(chord, platform), style: TextStyle(
-          fontSize: 12, fontWeight: FontWeight.w600, color: tokens.keycapText,
-        )),
-      ),
+    final order = ref.watch(
+      farlinkControllerProvider.select((s) => s.macModifierOrder),
     );
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        heading('仅控制端响应的快捷键'),
-        const SizedBox(height: 4),
-        if (available)
-          help('匹配的组合键仅由控制端处理。系统保留或已被其他应用占用的快捷键可能不会交给 Farlink。'),
-        if (available && !editable) help('当前桌面核心不支持保存快捷键设置。'),
-        if (editable) ...[
-          for (final chord in current.local)
-            Row(children: [
-              Expanded(child: Align(alignment: Alignment.centerLeft, child: keycap(chord))),
-              ShadButton.ghost(
-                onPressed: () => _save(current, current.removeLocal(chord)),
-                child: Text('移除 ${shortcutLabel(chord, platform)}'),
-              ),
-            ]),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: ShadButton.outline(
-              onPressed: current.local.length < ForegroundShortcuts.maxLocal
-                  ? () => _edit(current) : null,
-              child: const Text('添加控制端快捷键'),
-            ),
-          ),
-        ],
-        const SizedBox(height: 18),
-        heading('功能快捷键'),
-        const SizedBox(height: 4),
-        help(available
-            ? '远控画面获得焦点且会话菜单关闭时生效。快捷键按物理键位保存。'
-            : '当前平台未提供这些桌面会话快捷键。'),
-        if (available) ...[
-          const SizedBox(height: 8),
-          for (final action in SessionShortcut.values)
-            if (action.availableOn(platform))
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(children: [
-                  Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(action.label, style: TextStyle(
-                        fontSize: 13, color: tokens.textPrimary,
-                      )),
-                      if (action.condition case final condition?) help(condition),
-                    ],
-                  )),
-                  const SizedBox(width: 8),
-                  keycap(current.chord(action)),
-                  if (editable)
-                    Semantics(
-                      label: '编辑${action.label}',
-                      child: ShadButton.ghost(
-                        onPressed: () => _edit(current, action),
-                        child: const Text('编辑'),
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    Widget group(
+      IconData icon,
+      String title,
+      Widget? button,
+      List<Widget> rows,
+    ) {
+      return Container(
+        decoration: BoxDecoration(
+          color: tokens.cardBg,
+          borderRadius: farlinkPanelRadius,
+          border: Border.all(color: tokens.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  Icon(icon, size: 18, color: tokens.textPrimary),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        color: tokens.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
                       ),
                     ),
-                ]),
+                  ),
+                  ?button,
+                ],
               ),
-          if (editable && current != ForegroundShortcuts.defaults)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: ShadButton.outline(
-                onPressed: () => _save(current, ForegroundShortcuts.defaults),
-                child: const Text('恢复默认快捷键'),
+            ),
+            for (final row in rows) ...[
+              Container(height: 1, color: tokens.separator),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(48, 9, 16, 9),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 32),
+                  child: Align(alignment: Alignment.centerLeft, child: row),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    Widget button(String label, VoidCallback? onTap) => ShadButton.outline(
+      size: ShadButtonSize.sm,
+      height: 30,
+      enabled: onTap != null,
+      onPressed: onTap,
+      foregroundColor: onTap == null ? tokens.textMuted : tokens.brandBlue,
+      child: Text(
+        label,
+        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+      ),
+    );
+    Widget iconButton(String label, IconData icon, VoidCallback onTap) =>
+        ShadButton.ghost(
+          key: ValueKey(label),
+          width: 30,
+          height: 30,
+          padding: EdgeInsets.zero,
+          onPressed: onTap,
+          child: Icon(icon, size: 16, semanticLabel: label),
+        );
+    final overridden = SessionShortcut.values.any(
+      (a) => current.chord(a) != a.defaultChord,
+    );
+    void restore() {
+      if (SessionShortcut.values.any(
+        (a) => current.local.contains(a.defaultChord),
+      )) {
+        setState(() => _feedback = '默认组合键已被控制端占用，请先移除冲突项。');
+        return;
+      }
+      var profile = current;
+      for (final action in SessionShortcut.values) {
+        profile = profile.bind(action, action.defaultChord);
+      }
+      _save(current, profile);
+    }
+
+    final names = switch (platform) {
+      TargetPlatform.macOS => ['Command', 'Option', 'Control'],
+      TargetPlatform.windows => ['Win', 'Alt', 'Ctrl'],
+      _ => ['Super', 'Alt', 'Ctrl'],
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 10,
+      children: [
+        group(
+          LucideIcons.keyboard,
+          '仅控制端响应的快捷键',
+          editable
+              ? button(
+                  '添加',
+                  current.local.length < ForegroundShortcuts.maxLocal
+                      ? () => _edit(current)
+                      : null,
+                )
+              : null,
+          [
+            if (!editable || current.local.isEmpty)
+              Text(
+                !available
+                    ? '当前平台不支持桌面快捷键。'
+                    : !editable
+                    ? '当前桌面核心不支持保存快捷键设置。'
+                    : '当前暂无配置',
+                style: TextStyle(color: tokens.textMuted, fontSize: 13),
+              ),
+            for (final chord in current.local)
+              Row(
+                children: [
+                  Expanded(child: _Keycaps(chord)),
+                  if (editable)
+                    iconButton(
+                      '移除 ${shortcutLabel(chord, platform)}',
+                      LucideIcons.trash2,
+                      () => _save(current, current.removeLocal(chord)),
+                    ),
+                ],
+              ),
+          ],
+        ),
+        group(
+          LucideIcons.command,
+          '功能快捷键',
+          editable ? button('还原默认按键', overridden ? restore : null) : null,
+          [
+            for (final action in SessionShortcut.values)
+              if (action.availableOn(platform))
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        action.label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: _Keycaps(current.chord(action)),
+                      ),
+                    ),
+                    if (editable) ...[
+                      const SizedBox(width: 6),
+                      iconButton(
+                        '编辑${action.label}',
+                        LucideIcons.pencil,
+                        () => _edit(current, action),
+                      ),
+                    ],
+                  ],
+                ),
+          ],
+        ),
+        if (available)
+          group(
+            LucideIcons.monitor,
+            '远控 macOS 按键映射',
+            button(
+              '还原默认按键',
+              listEquals(order, const [0, 1, 2])
+                  ? null
+                  : () => ctrl.setMacModifierOrder(const [0, 1, 2]),
+            ),
+            [
+              for (var i = 0; i < names.length; i++)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${names[i]} 键',
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    SettingsDropdown(
+                      items: const ['⌘ Command', '⌥ Option', '⌃ Control'],
+                      selectedIndex: order[i],
+                      onSelected: (target) {
+                        final updated = [...order];
+                        updated[order.indexOf(target)] = order[i];
+                        updated[i] = target;
+                        ctrl.setMacModifierOrder(updated);
+                      },
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        if (_feedback case final message?)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12,
+                color: message.startsWith('已保存')
+                    ? tokens.textSecondary
+                    : tokens.danger,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _Keycaps extends StatelessWidget {
+  const _Keycaps(this.chord, {this.large = false});
+  final ShortcutChord chord;
+  final bool large;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final platform = defaultTargetPlatform;
+    return Semantics(
+      label: shortcutLabel(chord, platform),
+      excludeSemantics: true,
+      child: Wrap(
+        spacing: large ? 12 : 5,
+        runSpacing: 5,
+        children: [
+          for (final part in shortcutParts(chord, platform))
+            Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: large ? 20 : 8,
+                vertical: large ? 12 : 4,
+              ),
+              decoration: BoxDecoration(
+                color: tokens.keycapBg,
+                borderRadius: farlinkCompactButtonRadius,
+              ),
+              child: Text(
+                part,
+                style: TextStyle(
+                  fontSize: large ? 17 : 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: tokens.keycapText,
+                ),
               ),
             ),
         ],
-        if (_feedback case final message?)
-          Semantics(liveRegion: true, child: help(message)),
-      ],
+      ),
     );
   }
 }
@@ -155,7 +337,19 @@ class _ShortcutCaptureDialog extends StatefulWidget {
 }
 
 class _ShortcutCaptureDialogState extends State<_ShortcutCaptureDialog> {
-  ShortcutChord? _pending;
+  late final ShortcutChord? _original = widget.action == null
+      ? null
+      : widget.profile.chord(widget.action!);
+  late ShortcutChord? _pending = _original;
+  ShortcutChord? _modifiers;
+  final _focus = FocusNode();
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
   String? _error;
 
   KeyEventResult _capture(FocusNode node, KeyEvent event) {
@@ -170,11 +364,29 @@ class _ShortcutCaptureDialogState extends State<_ShortcutCaptureDialog> {
         return KeyEventResult.ignored; // Tab and Shift+Tab navigate the dialog.
       }
     }
-    if (event is! KeyDownEvent || event.synthesized || keyboardModifier(event.physicalKey) != 0) {
+    if (keyboardModifier(event.physicalKey) != 0) {
+      final mask = eventChord(event).modifiers;
+      setState(
+        () => _modifiers = mask == 0 || event is KeyUpEvent
+            ? null
+            : (modifiers: mask, usage: 0),
+      );
+      return KeyEventResult.handled;
+    }
+    if (event is! KeyDownEvent || event.synthesized) {
       return KeyEventResult.handled;
     }
     final platform = defaultTargetPlatform;
     final chord = eventChord(event);
+    if (event.logicalKey == LogicalKeyboardKey.backspace &&
+        chord.modifiers == 0) {
+      setState(() {
+        _error = null;
+        _pending = null;
+        _modifiers = null;
+      });
+      return KeyEventResult.handled;
+    }
     if (platform == TargetPlatform.macOS && keepMacShortcutLocal(chord)) {
       return KeyEventResult.skipRemainingHandlers;
     }
@@ -185,34 +397,75 @@ class _ShortcutCaptureDialogState extends State<_ShortcutCaptureDialog> {
         : null;
     setState(() {
       _error = error;
+      _modifiers = null;
       _pending = error == null ? chord : null;
     });
     return KeyEventResult.handled;
   }
 
   @override
-  Widget build(BuildContext context) => ShadDialog(
-    title: Text(widget.action?.label ?? '添加控制端快捷键'),
-    description: const Text('组合键需要由本机系统交给应用。按 Esc 取消。'),
-    actions: [
-      ShadButton.outline(
-        onPressed: () => Navigator.of(context).pop(),
-        child: const Text('取消'),
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final valid = _error == null && _pending != null && _pending != _original;
+    final reset = _pending != _original || _error != null;
+    return FormDialog(
+      title: Text(widget.action?.label ?? '添加控制端快捷键'),
+      actions: [
+        ShadButton(
+          backgroundColor: valid ? tokens.brandBlue : tokens.textMuted,
+          enabled: valid,
+          onPressed: valid ? () => Navigator.of(context).pop(_pending) : null,
+          child: const Text('保存'),
+        ),
+        ShadButton.outline(
+          enabled: reset,
+          onPressed: reset
+              ? () {
+                  setState(() {
+                    _error = null;
+                    _pending = _original;
+                    _modifiers = null;
+                  });
+                  _focus.requestFocus();
+                }
+              : null,
+          child: const Text('重置'),
+        ),
+        ShadButton.outline(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
+      child: Focus(
+        focusNode: _focus,
+        autofocus: true,
+        onKeyEvent: _capture,
+        child: GestureDetector(
+          onTap: _focus.requestFocus,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            alignment: Alignment.center,
+            constraints: const BoxConstraints(minHeight: 96),
+            decoration: BoxDecoration(
+              borderRadius: farlinkFieldRadius,
+              border: Border.all(color: tokens.border),
+            ),
+            child: Semantics(
+              liveRegion: true,
+              child: switch (_modifiers ?? _pending) {
+                final chord? => _Keycaps(chord, large: true),
+                null => Text(
+                  _error ?? '请按新的组合键',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: _error == null ? tokens.textMuted : tokens.danger,
+                  ),
+                ),
+              },
+            ),
+          ),
+        ),
       ),
-      ShadButton(
-        onPressed: _pending == null ? null : () => Navigator.of(context).pop(_pending),
-        child: const Text('保存快捷键'),
-      ),
-    ],
-    child: Focus(
-      autofocus: true,
-      onKeyEvent: _capture,
-      child: Semantics(
-        liveRegion: true,
-        child: Text(_error ?? (_pending == null
-            ? '请按新的组合键'
-            : shortcutLabel(_pending!, defaultTargetPlatform))),
-      ),
-    ),
-  );
+    );
+  }
 }

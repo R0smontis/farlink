@@ -3,6 +3,7 @@
 #include <file_browser.h>
 
 #include <future>
+#include <thread>
 
 #include <iostream>
 #include <iterator>
@@ -47,11 +48,15 @@ static bool RoundTrip(const fs::path& dir, size_t bytes) {
 static bool BrowserPauseRoundTrip() {
   // Cross the actual browser JSON request/reply path in both directions.
   FileBrowser* controller = nullptr;
-  std::atomic<bool> held = false;
+  std::atomic<bool> held = false, cancelled = false;
   FileBrowser host([&](const std::string& peer, const FileBrowser::Json& message) {
     controller->Handle(peer, FileBrowser::Json::parse(message.dump()));
     return true;
-  }, {}, {}, {}, {}, [&](const std::string& peer, uint32_t id, bool paused) {
+  }, {}, {}, [&](const std::string& peer, uint32_t id) {
+    if (peer != "authorized" || id != 52) return false;
+    cancelled = true;
+    return true;
+  }, {}, [&](const std::string& peer, uint32_t id, bool paused) {
     if (peer != "authorized" || id != 52) return false;
     held = paused;
     return true;
@@ -67,6 +72,22 @@ static bool BrowserPauseRoundTrip() {
     viewer.PauseTransfer("authorized", 52, pause, [result] { result->set_value(); });
     if (result->get_future().wait_for(std::chrono::seconds(3)) != std::future_status::ready ||
         held != pause) { ok = false; break; }
+  }
+  // Wire IDs are private to the sender. Correlate both success and a
+  // rejection with the receiver's notification ID, even during a pause.
+  for (const auto wire_id : {52u, 53u}) {
+    viewer.CancelTransfer("authorized", wire_id, 100 + wire_id);
+    bool replied = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!replied && std::chrono::steady_clock::now() < deadline) {
+      for (const auto& event : viewer.TakeEvents("authorized")) {
+        if (event.result.value("cancel_id", 0u) != wire_id + 100) continue;
+        replied = true;
+        ok = ok && event.result.value("ok", false) == (wire_id == 52) && cancelled;
+      }
+      if (!replied) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ok = ok && replied;
   }
   viewer.Stop();
   host.Stop();
@@ -134,7 +155,15 @@ int main() {
   const auto dir = fs::temp_directory_path() /
       ("farlink-file-test-" + std::to_string(file_transfer::Session::Clock::now().time_since_epoch().count()));
   if (!fs::create_directory(dir)) return 1;
-  const bool ok = RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
+  const auto duplex = [&](const char* endpoint, size_t size) {
+    const auto path = dir / endpoint;
+    return fs::create_directory(path) && RoundTrip(path, size);
+  };
+  auto upload = std::async(std::launch::async, duplex, "upload", 32 * 1024 * 1024 + 1);
+  auto download = std::async(std::launch::async, duplex, "download", 8 * 1024 * 1024 - 1);
+  const bool sent = upload.get();
+  const bool received = download.get();
+  const bool ok = sent && received && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
       RoundTrip(dir, 17 * kFileChunkSize + 33) && AwaitFinalAck(dir) &&
       PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip();
   fs::remove_all(dir);

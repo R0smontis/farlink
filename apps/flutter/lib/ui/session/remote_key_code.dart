@@ -1,13 +1,27 @@
 import 'package:flutter/services.dart';
 
 /// The remote input wire uses Windows virtual-key codes on all hosts.
-int? remoteKeyCode(PhysicalKeyboardKey key, {bool swapCtrlCommand = false}) {
+int? remoteKeyCode(PhysicalKeyboardKey key, {
+  bool swapCtrlCommand = false,
+  List<int>? macModifierOrder,
+}) {
   final usage = key.usbHidUsage - 0x00070000;
   if (usage >= 0x04 && usage <= 0x1d) return 0x41 + usage - 0x04;
   if (usage >= 0x1e && usage <= 0x26) return 0x31 + usage - 0x1e;
   if (usage >= 0x3a && usage <= 0x45) return 0x70 + usage - 0x3a;
   if (usage >= 0x59 && usage <= 0x61) return 0x61 + usage - 0x59;
   if (usage >= 0x68 && usage <= 0x73) return 0x7c + usage - 0x68;
+  // The per-device Ctrl/Command swap is applied after the global Mac layout.
+  if (macModifierOrder != null && usage >= 0xe0 && usage <= 0xe7) {
+    final source = switch (usage & 3) { 3 => 0, 2 => 1, 0 => 2, _ => -1 };
+    if (source >= 0) {
+      final target = macModifierOrder[source];
+      final right = usage >= 0xe4;
+      if (target == 1) return right ? 0xa5 : 0xa4;
+      return (target == 0) != swapCtrlCommand
+          ? (right ? 0x5c : 0x5b) : (right ? 0xa3 : 0xa2);
+    }
+  }
   return switch (usage) {
     0x27 => 0x30,
     0x28 || 0x58 => 0x0d,

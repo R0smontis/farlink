@@ -5,6 +5,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../widgets/form_dialog.dart';
+
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
@@ -131,6 +133,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             ({String password, bool remember, bool viewOnly})
           >(
             context: context,
+            barrierColor: formBackdrop,
             builder: (_) => ConnectPasswordDialog(
               targetLabel: remoteId,
               initialViewOnly: viewOnly,
@@ -241,6 +244,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       ({String password, bool remember, bool viewOnly})
     >(
       context: context,
+      barrierColor: formBackdrop,
       builder: (_) => ConnectPasswordDialog(
         targetLabel: device.displayName.isNotEmpty
             ? device.displayName
@@ -269,8 +273,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     if (ref.read(farlinkControllerProvider).mobileViewer) {
-      final active = ref.read(farlinkControllerProvider).activeSession;
-      if (active != null && active.isConnected) {
+      final active = ctrl.sessionForDevice(device);
+      if (active != null && active.isConnected &&
+          active.remoteId == ref.read(farlinkControllerProvider).activeSessionId) {
         await ctrl.sendPowerAction(
           remoteId: active.remoteId,
           op: reboot ? 'reboot_remote_bound' : 'shutdown_remote_bound',
@@ -340,8 +345,15 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final appState = ref.read(farlinkControllerProvider);
-    if (appState.activeSessionId == device.id &&
-        appState.sessionViewId != null) {
+    final existing = appState.windowForDevice(device);
+    if (existing != null && existing.isConnected) {
+      if (viewOnly && !existing.watchOnly && !existing.viewOnlyLocked) ctrl.setWatchOnly(true);
+      await ctrl.showSessionWindow(device);
+      return;
+    }
+    if (appState.sessionViewId != null &&
+        (existing?.status == 'connecting' ||
+            (existing == null && appState.activeSessionId == device.id))) {
       unawaited(FarlinkNativeBridge.focusSessionWindow());
       return;
     }
@@ -377,6 +389,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               ({String password, bool remember, bool viewOnly})
             >(
               context: context,
+              barrierColor: formBackdrop,
               builder: (_) => ConnectPasswordDialog(
                 targetLabel: label,
                 initialViewOnly: viewOnly,
@@ -435,9 +448,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                     ),
                   ),
                   const SizedBox(height: 14),
-                  ShadInput(
+                  PasswordInput(
                     controller: pwdCtrl,
-                    obscureText: true,
                     autofocus: true,
                     placeholder: const Text('输入访问密码（免密设备可留空）'),
                   ),
@@ -525,9 +537,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                     placeholder: const Text('直连端口（默认 52888）'),
                   ),
                   const SizedBox(height: 10),
-                  ShadInput(
+                  PasswordInput(
                     controller: pwdCtrl,
-                    obscureText: true,
                     placeholder: const Text('访问密码（同账号免密可留空）'),
                   ),
                   const SizedBox(height: 14),
@@ -587,7 +598,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               bool remember,
               bool viewOnly,
             })
-          >(context: context, builder: (_) => const LanConnectDialog());
+          >(context: context, barrierColor: formBackdrop, builder: (_) => const LanConnectDialog());
     }
     if (res == null || !mounted) return;
     await ref
@@ -1204,6 +1215,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     }
     showShadDialog<void>(
       context: context,
+      barrierColor: formBackdrop,
       builder: (_) => const AccountDialog(),
     );
   }

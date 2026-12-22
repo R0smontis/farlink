@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/form_dialog.dart';
 
 /// 改版后的 Remote Assist page:
 /// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
@@ -130,69 +131,12 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
     required bool lan,
     required String current,
   }) async {
-    final editCtrl = TextEditingController(text: current);
-    String? errorText;
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final saved = await showShadDialog<String>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => ShadDialog(
-          title: Text(lan ? '修改局域网直连密码' : '修改访问密码'),
-          description: const Text('请输入 6–64 位可见 ASCII 字符（不能包含 @）'),
-          actions: [
-            ShadButton.outline(
-              size: ShadButtonSize.sm,
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('取消'),
-            ),
-            ShadButton(
-              size: ShadButtonSize.sm,
-              onPressed: () {
-                final candidate = editCtrl.text;
-                if (!isValidFarlinkAccessPassword(candidate)) {
-                  setDialogState(() {
-                    errorText = '密码长度须为 6–64 位，且不能包含 @ 或控制字符';
-                  });
-                  return;
-                }
-                Navigator.of(ctx).pop(candidate);
-              },
-              child: const Text('保存'),
-            ),
-          ],
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ShadInput(
-                  controller: editCtrl,
-                  autofocus: true,
-                  placeholder: const Text('请输入新连接密码'),
-                  onChanged: (_) {
-                    if (errorText != null) {
-                      setDialogState(() => errorText = null);
-                    }
-                  },
-                ),
-                if (errorText != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    errorText!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: FarlinkTokens.of(ctx).danger,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
+      barrierColor: formBackdrop,
+      builder: (_) => _AccessPasswordDialog(lan: lan, current: current),
     );
-    editCtrl.dispose();
     if (saved == null || !mounted) return;
     if (lan) {
       ctrl.setLanPassword(saved);
@@ -1167,6 +1111,55 @@ class _SoftActionButtonState extends State<_SoftActionButton> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _AccessPasswordDialog extends StatefulWidget {
+  const _AccessPasswordDialog({required this.lan, required this.current});
+  final bool lan;
+  final String current;
+  @override
+  State<_AccessPasswordDialog> createState() => _AccessPasswordDialogState();
+}
+
+class _AccessPasswordDialogState extends State<_AccessPasswordDialog> {
+  final _password = TextEditingController();
+
+  @override
+  void dispose() {
+    _password.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final text = _password.text;
+    final valid = isValidFarlinkAccessPassword(text);
+    final save = valid && text != widget.current;
+    void submit() {
+      if (save) Navigator.of(context).pop(text);
+    }
+    return FormDialog(
+      title: Text(widget.lan ? '修改局域网直连密码' : '修改访问密码'),
+      actions: [
+        ShadButton(
+          enabled: save, onPressed: save ? submit : null,
+          backgroundColor: save ? tokens.brandBlue : tokens.textMuted,
+          child: const Text('保存'),
+        ),
+        ShadButton.outline(onPressed: () => Navigator.of(context).pop(), child: const Text('取消')),
+      ],
+      child: Column(mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 8, children: [
+          PasswordInput(controller: _password, autofocus: true,
+            placeholder: const Text('新密码'), onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => submit()),
+          if (!valid && text.isNotEmpty)
+            Text('请使用 6–64 位可见 ASCII 字符，不能包含 @', style: TextStyle(color: tokens.danger)),
+          if (valid && !save) Text('与当前密码相同', style: TextStyle(color: tokens.textMuted)),
+        ]),
     );
   }
 }

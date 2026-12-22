@@ -10,6 +10,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
+import 'device_sessions.dart';
 import '../session/floating_ball.dart';
 import '../widgets/device_platform_icon.dart';
 import 'home_devices_provider.dart';
@@ -395,6 +396,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                     ),
                   ),
                 ),
+                ControlledBadge(d),
               ],
             ),
           ),

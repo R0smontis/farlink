@@ -2355,8 +2355,10 @@ class FarlinkCoreEngine : public GuiRuntime {
             task->status != Status::Receiving) return failure("already_finished");
         if (task->receiving && !transfers_.BrowserSupported(remote_id))
           return failure("receive_cancel_unsupported");
-        if (op == "cancel") transfers_.CancelBrowserTransfer(remote_id, file_id);
-        else if (!transfers_.PauseBrowserTransfer(remote_id, file_id, op == "pause"))
+        if (op == "cancel") {
+          if (!transfers_.CancelBrowserTransfer(remote_id, file_id))
+            return failure("already_finished");
+        } else if (!transfers_.PauseBrowserTransfer(remote_id, file_id, op == "pause"))
           return failure("pause_unavailable");
       }
       return Json{{"ok", true}}.dump();
@@ -3294,6 +3296,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["credential_rejected"] = rejected;
         const auto remote_platform = s->remote_platform_atomic_.load();
         sj["platform"] = PlatformName(remote_platform);
+        if (connection_status == MiniRtcConnectionConnected && s->session_observability_) {
+          const auto since = s->session_observability_->connected_since_epoch_ns.load(
+              std::memory_order_relaxed);
+          const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          if (since >= 0 && since <= now) sj["elapsed_seconds"] = (now - since) / 1000000000;
+        }
         if (!s->device_preference_key_.empty() &&
             CrossPlatformKeyboardSupported(LocalHostPlatform(), remote_platform)) {
           sj["ctrl_command_swap"] = config_center_->IsCtrlCommandSwapEnabled(s->device_preference_key_);
@@ -3382,6 +3391,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"elapsed_seconds", std::chrono::duration_cast<std::chrono::seconds>(now - entry.connected).count()},
           {"data_only", data_only},
           {"can_disconnect", id.starts_with("lan/") || entry.transport != 0}});
+      if (id.starts_with("lan/")) row["connection_detail"] = "LAN";
       if (!locked) {
         row["clipboard_available"] = clipboard_available_;
         row["clipboard_enabled"] = entry.clipboard_grant != 0;

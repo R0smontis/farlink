@@ -2,6 +2,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../widgets/form_dialog.dart';
+
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/server_certificate.dart';
@@ -296,7 +298,12 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
       );
     }
 
-    return ShadDialog(
+    final valid = !acct.busy && serverConfigured && !needsCertTrust &&
+        _userCtrl.text.trim().isNotEmpty && _passCtrl.text.isNotEmpty &&
+        (_registerMode ? _inviteCtrl.text.trim().isNotEmpty :
+            !acct.totpRequired || _totpCtrl.text.trim().isNotEmpty);
+    void changed(String _) => setState(() => _validationError = null);
+    return FormDialog(
       title: Text(_registerMode ? '注册账号' : '登录账号'),
       actions: [
         ShadButton.ghost(
@@ -307,7 +314,6 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
           }),
           child: Text(_registerMode ? '返回登录' : '注册新账号'),
         ),
-        const SizedBox(width: 4),
         ShadButton.outline(
           size: ShadButtonSize.sm,
           onPressed: () => Navigator.of(context).pop(),
@@ -315,7 +321,9 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
         ),
         ShadButton(
           size: ShadButtonSize.sm,
-          onPressed: acct.busy || !serverConfigured
+          enabled: valid,
+          backgroundColor: valid ? tokens.brandBlue : tokens.textMuted,
+          onPressed: !valid
               ? null
               : () => _submit(ctrl, serverConfigured),
           child: Text(acct.busy ? '提交中…' : (_registerMode ? '注册' : '登录')),
@@ -425,28 +433,32 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                 if (_registerMode) ...[
                   ShadInput(
                     controller: _inviteCtrl,
+                  onChanged: changed,
                     placeholder: const Text('邀请码'),
                   ),
                   const SizedBox(height: 8),
                 ],
                 ShadInput(
                   controller: _userCtrl,
+                  onChanged: changed,
                   autofocus: !needsCertTrust,
                   placeholder: const Text('用户名'),
                 ),
                 const SizedBox(height: 8),
-                ShadInput(
+                PasswordInput(
+                  key: ValueKey(_registerMode),
                   controller: _passCtrl,
-                  obscureText: true,
+                  onChanged: changed,
                   placeholder: const Text('密码'),
-                  onSubmitted: (_) => _submit(ctrl, serverConfigured),
+                  onSubmitted: valid ? (_) => _submit(ctrl, serverConfigured) : null,
                 ),
                 if (!_registerMode && acct.totpRequired) ...[
                   const SizedBox(height: 8),
                   ShadInput(
                     controller: _totpCtrl,
+                  onChanged: changed,
                     placeholder: const Text('双因素验证码 (TOTP)'),
-                    onSubmitted: (_) => _submit(ctrl, serverConfigured),
+                    onSubmitted: valid ? (_) => _submit(ctrl, serverConfigured) : null,
                   ),
                 ],
                 if (_validationError case final msg?) ...[

@@ -45,40 +45,12 @@ class _IncomingSessionsDialog extends ConsumerWidget {
         (s) => s.snapshot.incomingSessions.where((r) => !r.dataOnly).toList(),
       ),
     );
-    Future<void> confirm(List<IncomingSession> targets) async {
-      final ok = await showShadDialog<bool>(
-        context: context,
-        builder: (dialog) => ShadDialog.alert(
-          title: Text(
-            targets.length == 1
-                ? '断开与 ${targets.single.displayName} 的连接？'
-                : '断开这 ${targets.length} 个连接？',
-          ),
-          actions: [
-            ShadButton.outline(
-              onPressed: () => Navigator.pop(dialog, false),
-              child: const Text('取消'),
-            ),
-            ShadButton.destructive(
-              onPressed: () => Navigator.pop(dialog, true),
-              child: const Text('确认断开'),
-            ),
-          ],
-        ),
-      );
-      if (ok != true || !context.mounted) return;
-      final ctrl = ref.read(farlinkControllerProvider.notifier);
-      for (final row in targets) {
-        ctrl.disconnectIncoming(row.remoteId, row.ticket);
-      }
-    }
-
     return ShadDialog(
       title: const Text('正在控制本机的设备'),
       actions: [
         if (rows.length > 1 && rows.every((row) => row.canDisconnect))
           ShadButton.outline(
-            onPressed: () => confirm(rows),
+            onPressed: () => confirmIncomingDisconnect(context, ref, rows),
             child: const Text('全部断开'),
           ),
         ShadButton(
@@ -123,7 +95,11 @@ class _IncomingSessionsDialog extends ConsumerWidget {
                           ShadButton.outline(
                             enabled: row.canDisconnect,
                             onPressed: row.canDisconnect
-                                ? () => confirm([row])
+                                ? () => confirmIncomingDisconnect(
+                                    context,
+                                    ref,
+                                    [row],
+                                  )
                                 : null,
                             child: const Text('断开'),
                           ),
@@ -135,5 +111,37 @@ class _IncomingSessionsDialog extends ConsumerWidget {
               ),
       ),
     );
+  }
+}
+
+Future<void> confirmIncomingDisconnect(
+  BuildContext context,
+  WidgetRef ref,
+  List<IncomingSession> targets,
+) async {
+  final ok = await showShadDialog<bool>(
+    context: context,
+    builder: (dialog) => ShadDialog.alert(
+      title: Text(
+        targets.length == 1
+            ? '断开与 ${targets.single.displayName} 的连接？'
+            : '断开这 ${targets.length} 个连接？',
+      ),
+      actions: [
+        ShadButton.outline(
+          onPressed: () => Navigator.pop(dialog, false),
+          child: const Text('取消'),
+        ),
+        ShadButton.destructive(
+          onPressed: () => Navigator.pop(dialog, true),
+          child: const Text('确认断开'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true || !context.mounted) return;
+  final ctrl = ref.read(farlinkControllerProvider.notifier);
+  for (final row in targets) {
+    ctrl.disconnectIncoming(row.remoteId, row.ticket);
   }
 }

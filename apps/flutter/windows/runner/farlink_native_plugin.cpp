@@ -1299,7 +1299,9 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   void StartDrag() {
     if (!hwnd_ || fullscreen_) return;
     ReleaseCapture();
-    SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    POINT point{};
+    GetCursorPos(&point);
+    SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(point.x, point.y));
   }
 
   void Minimize() {
@@ -1422,6 +1424,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   bool fullscreen() const { return fullscreen_; }
   bool small_window_mode() const { return small_window_mode_; }
   bool user_frame_restored() const { return user_frame_restored_; }
+  bool in_move_or_size() const { return in_move_or_size_; }
   void MarkUserFrameRestored() { user_frame_restored_ = true; }
 
   void SetSessionAspect(double aspect, double chrome, bool locked) {
@@ -1530,6 +1533,15 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
         return def_hit;
       }
 
+      case WM_ENTERSIZEMOVE:
+        in_move_or_size_ = true;
+        GetWindowRect(hwnd, &sizing_start_);
+        height_driven_.reset();
+        break;
+      case WM_EXITSIZEMOVE:
+        in_move_or_size_ = false;
+        height_driven_.reset();
+        break;
       case WM_SIZING: {
         if (kind_ != WindowKind::kSession || fullscreen_ || small_window_mode_ ||
             video_aspect_ <= 0 || (!lock_aspect_ && !(GetKeyState(VK_SHIFT) & 0x8000))) break;
@@ -1543,12 +1555,17 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
                        static_cast<int>(std::lround(top_chrome_dips_ * scale));
         const double w = rect.right - rect.left - dx;
         const double h = rect.bottom - rect.top - dy;
-        RECT current{};
-        GetWindowRect(hwnd, &current);
-        const bool vertical = wparam == WMSZ_TOP || wparam == WMSZ_BOTTOM ||
-            ((wparam != WMSZ_LEFT && wparam != WMSZ_RIGHT) &&
-             std::abs(h + dy - (current.bottom - current.top)) * video_aspect_ >
-                 std::abs(w + dx - (current.right - current.left)));
+        // Use a stable drag axis. Comparing to the last corrected frame can
+        // switch axes on every corner event, even when the cursor barely moves.
+        if (!height_driven_) {
+          const double dw = w + dx - (sizing_start_.right - sizing_start_.left);
+          const double dh = h + dy - (sizing_start_.bottom - sizing_start_.top);
+          if (dw == 0 && dh == 0) break;
+          height_driven_ = wparam == WMSZ_TOP || wparam == WMSZ_BOTTOM ||
+              (wparam != WMSZ_LEFT && wparam != WMSZ_RIGHT &&
+               std::abs(dh) * video_aspect_ > std::abs(dw));
+        }
+        const bool vertical = *height_driven_;
         const double width = std::max({vertical ? h * video_aspect_ : w,
             min_width_dips_ * scale - dx, (min_height_dips_ * scale - dy) * video_aspect_});
         const LONG outer_w = std::lround(width) + dx;
@@ -1579,6 +1596,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
       case WM_DPICHANGED: {
         const auto* rect = reinterpret_cast<const RECT*>(lparam);
+        if (rect && in_move_or_size_) sizing_start_ = *rect;
         if (rect) {
           SetWindowPos(hwnd, nullptr, rect->left, rect->top,
                        rect->right - rect->left, rect->bottom - rect->top,
@@ -1702,6 +1720,9 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   double video_aspect_ = 0;
   double top_chrome_dips_ = 0;
   bool lock_aspect_ = false;
+  bool in_move_or_size_ = false;
+  RECT sizing_start_{};
+  std::optional<bool> height_driven_;
   int min_width_dips_ = 480;
   int min_height_dips_ = 320;
   std::optional<RECT> saved_small_rect_;
@@ -1788,6 +1809,7 @@ void FarlinkNativePlugin::FitWindowToRemoteAspect(int video_width,
   if (video_width <= 0 || video_height <= 0) return;
   HWND hwnd = ActiveTargetWindow();
   if (!hwnd || IsIconic(hwnd)) return;
+  if (session_window_ && session_window_->in_move_or_size()) return;
   if (native_size && IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
   if (IsZoomed(hwnd)) return;
   if (session_window_ &&

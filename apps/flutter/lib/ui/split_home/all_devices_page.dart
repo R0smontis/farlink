@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import 'device_sessions.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
 
@@ -97,6 +98,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
               padding: EdgeInsets.fromLTRB(gutters, 22, gutters, 36),
               sliver: SliverMainAxisGroup(
                 slivers: [
+                  const SliverToBoxAdapter(child: DeviceSessions()),
                   if (!bannerDismissed) ...[
                     SliverToBoxAdapter(
                       key: const ValueKey('add-device-banner'),

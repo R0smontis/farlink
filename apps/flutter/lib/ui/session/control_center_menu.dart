@@ -277,6 +277,7 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     this.onToggleAspect,
     this.onNativeSize,
     this.fromBall = false,
+    this.dragBarHeight = 0,
   });
 
   final Rect anchor;
@@ -292,6 +293,7 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final VoidCallback? onToggleAspect;
   final VoidCallback? onNativeSize;
   final bool fromBall;
+  final double dragBarHeight;
 
   @override
   ConsumerState<ControlCenterMenu> createState() => _ControlCenterMenuState();
@@ -1748,7 +1750,20 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           },
           child: Stack(
             children: [
+              if (widget.dragBarHeight > 0)
+                Positioned(
+                  top: 0, left: 0, right: 0, height: widget.dragBarHeight,
+                  // Observe the press without claiming its gesture. The same
+                  // pointer sequence must reach the native title-bar drag.
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (event) {
+                      if (!widget.anchor.contains(event.localPosition)) widget.onClose();
+                    },
+                  ),
+                ),
               Positioned.fill(
+                top: widget.dragBarHeight,
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: widget.onClose,
