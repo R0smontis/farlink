@@ -793,7 +793,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         canWakeOverride: canWake,
         onFileTransfer: () => _connectTool(device, SessionToolIntent.files),
         onPortForward: () => _connectTool(device, SessionToolIntent.ports),
-        onPrivacySession: () => _connectTool(device, SessionToolIntent.privacy),
         onWatchMode: () => _connectDevice(device, viewOnly: true),
         onWake: () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
         onCopyEndpoint: () {

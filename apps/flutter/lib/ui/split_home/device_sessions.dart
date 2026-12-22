@@ -111,13 +111,13 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
               ),
             ),
           if (seconds != null) _Elapsed(seconds, key: ValueKey(name)),
-          ShadButton.ghost(
+          const SizedBox(width: 8),
+          ShadButton.destructive(
             height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            foregroundColor: tokens.danger,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             enabled: disconnect != null,
             onPressed: disconnect,
-            child: const Text('断开', style: TextStyle(fontSize: 12)),
+            child: const Text('断开远控', style: TextStyle(fontSize: 12)),
           ),
         ],
       ),
@@ -218,13 +218,12 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
                     ),
                   ),
                 ),
-                ShadButton.outline(
+                ShadButton.destructive(
                   height: 30,
                   size: ShadButtonSize.sm,
-                  foregroundColor: tokens.danger,
                   enabled: disconnectAll != null,
                   onPressed: disconnectAll,
-                  child: const Text('全部断开', style: TextStyle(fontSize: 12)),
+                  child: const Text('断开所有远控', style: TextStyle(fontSize: 12)),
                 ),
               ],
             ),

@@ -65,7 +65,7 @@ void main() {
       theme.primaryButtonTheme, theme.secondaryButtonTheme, theme.outlineButtonTheme,
       theme.destructiveButtonTheme, theme.ghostButtonTheme,
     ]) {
-      expect(button.decoration!.border!.radius, BorderRadius.circular(3));
+      expect(button.decoration!.border!.radius, BorderRadius.circular(4));
       expect(button.pressedBackgroundColor, isNotNull);
     }
   });

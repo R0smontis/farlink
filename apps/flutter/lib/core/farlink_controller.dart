@@ -201,7 +201,6 @@ class FarlinkAppState {
     this.selectedDeviceId,
     this.myDevicesExpanded = true,
     this.remoteAssistExpanded = true,
-    this.addDeviceBannerDismissed = false,
     this.verifyModeIndex = 0,
     this.favoriteDeviceIds = const {},
     this.quickLaunchByDevice = const {},
@@ -242,7 +241,6 @@ class FarlinkAppState {
   final String? selectedDeviceId;
   final bool myDevicesExpanded;
   final bool remoteAssistExpanded;
-  final bool addDeviceBannerDismissed;
   bool? get configuredRemoteAssist => snapshot.coreLoaded && !mobileViewer
       ? snapshot.local.reportedRemoteAssist
       : null;
@@ -469,7 +467,6 @@ class FarlinkAppState {
     String? selectedDeviceId,
     bool? myDevicesExpanded,
     bool? remoteAssistExpanded,
-    bool? addDeviceBannerDismissed,
     int? verifyModeIndex,
     Set<String>? favoriteDeviceIds,
     Map<String, List<QuickLaunchItem>>? quickLaunchByDevice,
@@ -516,8 +513,6 @@ class FarlinkAppState {
       selectedDeviceId: selectedDeviceId ?? this.selectedDeviceId,
       myDevicesExpanded: myDevicesExpanded ?? this.myDevicesExpanded,
       remoteAssistExpanded: remoteAssistExpanded ?? this.remoteAssistExpanded,
-      addDeviceBannerDismissed:
-          addDeviceBannerDismissed ?? this.addDeviceBannerDismissed,
       verifyModeIndex: verifyModeIndex ?? this.verifyModeIndex,
       favoriteDeviceIds: favoriteDeviceIds ?? this.favoriteDeviceIds,
       quickLaunchByDevice: quickLaunchByDevice ?? this.quickLaunchByDevice,
@@ -1693,10 +1688,6 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void toggleRemoteAssistExpanded() {
     state = state.copyWith(remoteAssistExpanded: !state.remoteAssistExpanded);
-  }
-
-  void dismissAddDeviceBanner() {
-    state = state.copyWith(addDeviceBannerDismissed: true);
   }
 
   void setAllowRemoteAssist(bool enabled) {

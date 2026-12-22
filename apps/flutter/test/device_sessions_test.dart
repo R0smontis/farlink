@@ -115,8 +115,8 @@ void main() {
       expect(find.text('Viewer（本机）'), findsOneWidget);
       expect(find.text('00:01:11'), findsOneWidget);
       await tester.tap(find.text('显示远控窗口'));
-      await tester.tap(find.text('断开'));
-      await tester.tap(find.text('全部断开'));
+      await tester.tap(find.text('断开远控'));
+      await tester.tap(find.text('断开所有远控'));
       expect(ctrl.requests, [false, true, true]);
       await tester.tap(find.text('被控中'));
       await tester.pumpAndSettle();

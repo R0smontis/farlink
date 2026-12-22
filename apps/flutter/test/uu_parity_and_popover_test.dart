@@ -1,7 +1,9 @@
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
+import 'package:farlink_app/ui/dialogs/more_tools_dialog.dart';
 import 'package:farlink_app/ui/split_home/device_home_page.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +14,46 @@ class _ParityTestController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('More Tools highlights only available actions in neutral gray', (tester) async {
+    var calls = 0;
+    void action() => calls++;
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: MoreToolsDialog(
+        device: const DeviceEntry(
+          id: 'offline', displayName: 'Offline', online: false, presenceKnown: true,
+        ),
+        canWakeOverride: false,
+        onFileTransfer: action,
+        onPortForward: action,
+        onWatchMode: action,
+        onWake: action,
+        onCopyEndpoint: action,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('连接后开启防窥'), findsNothing);
+    Color? background(String label) {
+      final tile = find.ancestor(of: find.text(label), matching: find.byType(Container)).first;
+      return (tester.widget<Container>(tile).decoration! as BoxDecoration).color;
+    }
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    for (final label in ['文件传输', '观看模式', '端口映射', '远程开机']) {
+      final before = background(label);
+      await mouse.moveTo(tester.getCenter(find.text(label)));
+      await tester.pumpAndSettle();
+      expect(background(label), before);
+      await tester.tap(find.text(label));
+      expect(calls, 0);
+    }
+    await mouse.moveTo(tester.getCenter(find.text('复制设备地址')));
+    await tester.pumpAndSettle();
+    expect(background('复制设备地址'), FarlinkTokens.light.softButtonHoverBg);
+    await mouse.removePointer();
+  });
+
   test('theme configures zero popover padding, none decoration, and snappy durations', () {
     final theme = buildFarlinkTheme(Brightness.light);
     expect(theme.popoverTheme.padding, EdgeInsets.zero);

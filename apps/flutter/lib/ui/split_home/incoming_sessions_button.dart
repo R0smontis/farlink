@@ -49,9 +49,9 @@ class _IncomingSessionsDialog extends ConsumerWidget {
       title: const Text('正在控制本机的设备'),
       actions: [
         if (rows.length > 1 && rows.every((row) => row.canDisconnect))
-          ShadButton.outline(
+          ShadButton.destructive(
             onPressed: () => confirmIncomingDisconnect(context, ref, rows),
-            child: const Text('全部断开'),
+            child: const Text('断开所有远控'),
           ),
         ShadButton(
           onPressed: () => Navigator.pop(context),
@@ -92,7 +92,7 @@ class _IncomingSessionsDialog extends ConsumerWidget {
                               ],
                             ),
                           ),
-                          ShadButton.outline(
+                          ShadButton.destructive(
                             enabled: row.canDisconnect,
                             onPressed: row.canDisconnect
                                 ? () => confirmIncomingDisconnect(
@@ -101,7 +101,7 @@ class _IncomingSessionsDialog extends ConsumerWidget {
                                     [row],
                                   )
                                 : null,
-                            child: const Text('断开'),
+                            child: const Text('断开远控'),
                           ),
                         ],
                       ),

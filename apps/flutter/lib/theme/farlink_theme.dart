@@ -37,7 +37,7 @@ List<String> farlinkFontFamilyFallback() {
 
 // Keep nested controls tighter than their containing cards and dialogs.
 const farlinkCompactButtonRadius = BorderRadius.all(Radius.circular(2));
-const farlinkButtonRadius = BorderRadius.all(Radius.circular(3));
+const farlinkButtonRadius = BorderRadius.all(Radius.circular(4));
 const farlinkFieldRadius = BorderRadius.all(Radius.circular(4));
 const farlinkPanelRadius = BorderRadius.all(Radius.circular(6));
 const farlinkDialogRadius = BorderRadius.all(Radius.circular(8));

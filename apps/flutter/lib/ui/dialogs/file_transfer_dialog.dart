@@ -2316,7 +2316,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       final row = Row(children: [
         for (var i = 0; i < n; i++)
           SizedBox(width: widths[i], child: Padding(
-            padding: const EdgeInsets.only(right: 5), child: cells[i],
+            padding: EdgeInsets.only(left: i == 0 ? 0 : 8, right: 6),
+            child: cells[i],
           )),
       ]);
       if (samples == null) return row;

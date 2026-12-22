@@ -248,7 +248,8 @@ void main() {
       );
       controller.selectSection(HomeSection.allDevices);
       await tester.pumpAndSettle();
-      expect(find.text('添加你的其他设备'), findsOneWidget);
+      expect(find.text('添加你的其他设备'), findsNothing);
+      expect(find.text('电脑'), findsOneWidget);
 
       tester.view.physicalSize = const Size(390, 780);
       final narrowController = _DevicesController(4)
@@ -277,10 +278,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getSize(local).width, 314);
       expect(tester.getTopLeft(local).dx, 38);
-      await tester.tap(
-        find.descendant(of: _page, matching: find.byIcon(LucideIcons.x)),
-      );
-      await tester.pumpAndSettle();
       expect(find.text('添加你的其他设备'), findsNothing);
       expect(local, findsOneWidget);
     },

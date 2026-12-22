@@ -4158,8 +4158,10 @@ class _SessionTopBar extends StatelessWidget {
                               decoration: ShadDecoration(border: ShadBorder(radius: BorderRadius.circular(99))),
                               enabled: onChangeVirtualDisplay != null,
                               width: 27, height: 27, padding: EdgeInsets.zero,
-                              backgroundColor: tokens.textPrimary.withValues(alpha: .12),
-                              hoverBackgroundColor: tokens.textPrimary.withValues(alpha: .22),
+                              backgroundColor: const Color(0x00000000),
+                              hoverBackgroundColor: onChangeVirtualDisplay == null
+                                  ? const Color(0x00000000)
+                                  : tokens.textPrimary.withValues(alpha: .15),
                               onPressed: onChangeVirtualDisplay == null ? null : () => onChangeVirtualDisplay!(null),
                               child: Icon(
                                 LucideIcons.plus,

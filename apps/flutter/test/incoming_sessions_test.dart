@@ -107,12 +107,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('设备 A'), findsOneWidget);
       expect(find.textContaining('00:01:35'), findsNWidgets(2));
-      await tester.tap(find.text('断开').first);
+      await tester.tap(find.text('断开远控').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(ctrl.attempts, isEmpty);
-      await tester.tap(find.text('全部断开'));
+      await tester.tap(find.text('断开所有远控'));
       await tester.pumpAndSettle();
       ctrl.publish([_session('A', 11), _session('C', 30)]);
       await tester.pumpAndSettle();
@@ -125,7 +125,7 @@ void main() {
       ctrl.publish([]);
       await tester.pumpAndSettle();
       expect(find.text('所有连接已结束'), findsOneWidget);
-      expect(find.text('全部断开'), findsNothing);
+      expect(find.text('断开所有远控'), findsNothing);
     },
   );
 

@@ -141,7 +141,8 @@ void main() {
       // 06-all-devices
       await tester.tap(find.text('全部设备'));
       await tester.pumpAndSettle();
-      expect(find.text('添加你的其他设备'), findsOneWidget);
+      expect(find.text('添加你的其他设备'), findsNothing);
+      expect(find.text('电脑'), findsOneWidget);
       expect(find.text('本机'), findsOneWidget);
 
       // 07-remote-assist

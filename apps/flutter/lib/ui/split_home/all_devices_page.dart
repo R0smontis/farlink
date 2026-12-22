@@ -15,7 +15,6 @@ const _deviceCardHeight = 62.0;
 const _deviceCardGap = 10.0;
 
 /// All Devices page faithfully matching `06-all-devices.png`:
-/// - Dismissible `#F8F8F8` info banner with blue `i` badge
 /// - Collapsible `电脑 N` / `手机/平板 N` section headers
 /// - `62px` `#F8F8F8` cards with `36×36` blue rounded tile, optional `本机`
 ///   pale-blue badge, and distinct `ⓘ` (detail) + `›` (open device home) controls
@@ -41,23 +40,19 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
 
   @override
   Widget build(BuildContext context) {
-    final (local, bannerDismissed) = ref.watch(
+    final local = ref.watch(
       farlinkControllerProvider.select((value) {
         final device = value.snapshot.local;
         return (
-          (
-            deviceId: device.deviceId,
-            platform: device.platform,
-            deviceInfoJson: device.deviceInfoJson,
-            lanEndpoint: device.lanListening
-                ? (device.lanAddress, device.lanPort)
-                : null,
-          ),
-          value.addDeviceBannerDismissed,
+          deviceId: device.deviceId,
+          platform: device.platform,
+          deviceInfoJson: device.deviceInfoJson,
+          lanEndpoint: device.lanListening
+              ? (device.lanAddress, device.lanPort)
+              : null,
         );
       }),
     );
-    final ctrl = ref.read(farlinkControllerProvider.notifier);
     final lan = local.lanEndpoint;
     final localEntry = DeviceEntry(
       id: local.deviceId.isNotEmpty ? local.deviceId : 'local',
@@ -99,15 +94,6 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
               sliver: SliverMainAxisGroup(
                 slivers: [
                   const SliverToBoxAdapter(child: DeviceSessions()),
-                  if (!bannerDismissed) ...[
-                    SliverToBoxAdapter(
-                      key: const ValueKey('add-device-banner'),
-                      child: _AddDeviceBanner(
-                        onDismiss: ctrl.dismissAddDeviceBanner,
-                      ),
-                    ),
-                    const SliverToBoxAdapter(child: SizedBox(height: 24)),
-                  ],
                   SliverToBoxAdapter(
                     key: const ValueKey('computers-header'),
                     child: _CollapsibleGroupHeader(
@@ -191,80 +177,6 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
           ),
         );
       },
-    );
-  }
-}
-
-class _AddDeviceBanner extends StatelessWidget {
-  const _AddDeviceBanner({required this.onDismiss});
-
-  final VoidCallback onDismiss;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(18, 16, 14, 16),
-      decoration: BoxDecoration(
-        color: tokens.cardBg,
-        borderRadius: farlinkPanelRadius,
-        border: Border.all(color: tokens.border),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 20,
-            height: 20,
-            margin: const EdgeInsets.only(top: 1),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: tokens.brandBlue,
-            ),
-            child: const Center(
-              child: Text(
-                'i',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFFFFFFFF),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '添加你的其他设备',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: tokens.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  '用其他设备安装客户端后，登录同一账号或开启局域网直连即可开始远程控制与文件传输。',
-                  style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
-                ),
-              ],
-            ),
-          ),
-          GestureDetector(
-            onTap: onDismiss,
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(LucideIcons.x, size: 14, color: tokens.textMuted),
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }

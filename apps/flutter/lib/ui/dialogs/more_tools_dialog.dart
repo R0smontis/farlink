@@ -14,7 +14,6 @@ class MoreToolsDialog extends StatelessWidget {
     this.canWakeOverride,
     required this.onFileTransfer,
     required this.onPortForward,
-    required this.onPrivacySession,
     required this.onWatchMode,
     required this.onWake,
     required this.onCopyEndpoint,
@@ -24,7 +23,6 @@ class MoreToolsDialog extends StatelessWidget {
   final bool? canWakeOverride;
   final VoidCallback onFileTransfer;
   final VoidCallback onPortForward;
-  final VoidCallback onPrivacySession;
   final VoidCallback onWatchMode;
   final VoidCallback onWake;
   final VoidCallback onCopyEndpoint;
@@ -56,7 +54,6 @@ class MoreToolsDialog extends StatelessWidget {
               _MoreToolRow(
                 icon: LucideIcons.folderSync,
                 label: '文件传输',
-                tinted: true,
                 enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
@@ -66,7 +63,6 @@ class MoreToolsDialog extends StatelessWidget {
               _MoreToolRow(
                 icon: LucideIcons.monitorPlay,
                 label: '观看模式',
-                tinted: true,
                 enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
@@ -76,21 +72,10 @@ class MoreToolsDialog extends StatelessWidget {
               _MoreToolRow(
                 icon: LucideIcons.cable,
                 label: '端口映射',
-                tinted: true,
                 enabled: isOnline,
                 onTap: () {
                   Navigator.of(context).pop();
                   onPortForward();
-                },
-              ),
-              _MoreToolRow(
-                icon: LucideIcons.eyeOff,
-                label: '连接后开启防窥',
-                tinted: true,
-                enabled: isOnline,
-                onTap: () {
-                  Navigator.of(context).pop();
-                  onPrivacySession();
                 },
               ),
               const SizedBox(height: 6),
@@ -106,6 +91,7 @@ class MoreToolsDialog extends StatelessWidget {
               _MoreToolRow(
                 icon: LucideIcons.copy,
                 label: '复制设备地址',
+                enabled: (device.lan ? device.endpoint : device.id).trim().isNotEmpty,
                 onTap: () {
                   Navigator.of(context).pop();
                   onCopyEndpoint();
@@ -124,14 +110,12 @@ class _MoreToolRow extends StatefulWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.tinted = false,
     this.enabled = true,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
-  final bool tinted;
   final bool enabled;
 
   @override
@@ -147,16 +131,16 @@ class _MoreToolRowState extends State<_MoreToolRow> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
     final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
-    final bg = widget.tinted
-        ? (_hovered ? tokens.keycapBg : baseBg)
-        : (_hovered && widget.enabled ? tokens.cardHoverBg : baseBg);
+    final bg = widget.enabled && _hovered ? tokens.softButtonHoverBg : baseBg;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: MouseRegion(
-        cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
+        cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: widget.enabled ? (_) => setState(() => _hovered = true) : null,
+        onExit: (_) {
+          if (_hovered) setState(() => _hovered = false);
+        },
         child: GestureDetector(
           onTap: widget.enabled ? widget.onTap : null,
           child: Container(

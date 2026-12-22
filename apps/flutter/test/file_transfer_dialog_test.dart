@@ -274,6 +274,13 @@ void main() {
     await show();
     Finder divider(String scope) => find.byKey(ValueKey('divider-$scope-0'));
     double x(String scope) => tester.getCenter(divider(scope)).dx;
+    void checkHeaderSpacing() {
+      final titles = find.text('修改日期');
+      expect(tester.getTopLeft(titles.first).dx - x('local'), closeTo(8, .1));
+      expect(tester.getTopLeft(titles.last).dx - x('remote'), closeTo(8, .1));
+      expect(tester.getTopLeft(find.text('状态')).dx - x('queue'), closeTo(8, .1));
+    }
+    checkHeaderSpacing();
     final original = x('local');
     final other = x('remote');
     for (final scope in ['local', 'queue', 'remote']) {
@@ -289,6 +296,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await show();
     expect(x('local'), closeTo(adjusted, 1));
+    checkHeaderSpacing();
     await tester.tap(divider('local'));
     await tester.pump(const Duration(milliseconds: 60));
     await tester.tap(divider('local'));

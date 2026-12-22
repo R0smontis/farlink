@@ -1339,11 +1339,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       child: Column(children: [
                         if (mode.needsEndpoint)
                           for (final (label, field) in <(String, Widget)>[
-                            ('协议', SettingsDropdown(
-                              items: const ['HTTP', 'SOCKS5'],
-                              selectedIndex: mode == NetworkProxyMode.http ? 0 : 1,
-                              onSelected: (i) => _editProxy(i == 0
-                                  ? NetworkProxyMode.http : NetworkProxyMode.socks5),
+                            ('协议', Align(
+                              alignment: Alignment.centerLeft,
+                              child: SettingsDropdown(
+                                width: 160,
+                                items: const ['HTTP', 'SOCKS5'],
+                                selectedIndex: mode == NetworkProxyMode.http ? 0 : 1,
+                                onSelected: (i) => _editProxy(i == 0
+                                    ? NetworkProxyMode.http : NetworkProxyMode.socks5),
+                              ),
                             )),
                             ('地址', ShadInput(
                               controller: _proxyHostCtrl,

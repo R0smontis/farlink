@@ -420,45 +420,30 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 )
               else
                 Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      AnimatedContainer(
-                        duration: farlinkButtonFeedback,
-                        curve: Curves.easeOutCubic,
-                        width: 54,
-                        height: 54,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: _hovered
-                              ? const Color(0xFFFFFFFF)
-                              : const Color(0xF2FFFFFF),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Color(0x28000000),
-                              blurRadius: 12,
-                              offset: Offset(0, 3),
-                            ),
-                          ],
-                        ),
-                        child: Icon(
-                          LucideIcons.power,
-                          size: 22,
-                          color: tokens.brandBlue,
-                        ),
-                      ),
-                      if (widget.onWake != null) ...[
-                        const SizedBox(height: 10),
-                        const Text(
-                          '远程开机',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: Color(0xEEFFFFFF),
-                          ),
+                  child: AnimatedContainer(
+                    duration: farlinkButtonFeedback,
+                    curve: Curves.easeOutCubic,
+                    width: 54,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _hovered && widget.onWake != null
+                          ? const Color(0xFFFFFFFF)
+                          : const Color(0xF2FFFFFF),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x28000000),
+                          blurRadius: 12,
+                          offset: Offset(0, 3),
                         ),
                       ],
-                    ],
+                    ),
+                    child: Icon(
+                      LucideIcons.power,
+                      size: 22,
+                      color: tokens.brandBlue,
+                      semanticLabel: '远程开机',
+                    ),
                   ),
                 ),
             ],
@@ -809,7 +794,7 @@ class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
                 width: _quickLaunchIconSize,
                 height: _quickLaunchIconSize,
                 decoration: BoxDecoration(
-                  borderRadius: farlinkFieldRadius,
+                  shape: BoxShape.circle,
                   color: _hovered
                       ? tokens.softButtonHoverBg
                       : tokens.softButtonBg,

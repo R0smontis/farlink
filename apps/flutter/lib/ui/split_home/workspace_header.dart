@@ -150,7 +150,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     return Container(
       height: 54,
       decoration: BoxDecoration(
-        color: tokens.workspaceBg,
+        color: tokens.sidebarBg,
         border: isWindowsDesktop
             ? Border(bottom: BorderSide(color: tokens.separator))
             : null,

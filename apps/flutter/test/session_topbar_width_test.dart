@@ -247,7 +247,11 @@ void main() {
     expect(session.displayRequests.single, {
       'op': 'release_virtual_display', 'display_binding': 1, 'display_key': 'v8',
     });
-    await tester.tap(find.byKey(const ValueKey('session-virtual-display')));
+    final create = find.byKey(const ValueKey('session-virtual-display'));
+    final button = tester.widget<ShadButton>(create);
+    expect(button.backgroundColor?.a, 0);
+    expect(button.hoverBackgroundColor?.a, greaterThan(0));
+    await tester.tap(create);
     expect(session.displayRequests.last, {'op': 'create_virtual_display', 'display_binding': 1});
   }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
 

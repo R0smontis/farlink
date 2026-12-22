@@ -10,9 +10,11 @@ class SettingsDropdown extends StatefulWidget {
     required this.items,
     required this.selectedIndex,
     required this.onSelected,
+    this.width,
   }) : assert(items.length > 0);
 
   final List<String> items;
+  final double? width;
   final int selectedIndex;
   final ValueChanged<int> onSelected;
 
@@ -113,7 +115,7 @@ class _SettingsDropdownState extends State<SettingsDropdown> {
             ),
         ],
         popover: (_) => Container(
-          width: 182,
+          width: widget.width ?? 182,
           padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             color: ShadTheme.of(context).brightness == Brightness.dark
@@ -194,7 +196,7 @@ class _SettingsDropdownState extends State<SettingsDropdown> {
             child: GestureDetector(
               onTap: _toggle,
               child: Container(
-                width: 160,
+                width: widget.width ?? 160,
                 height: 32,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: BoxDecoration(
