@@ -261,6 +261,7 @@ struct HostInfo {
   // Optional capability; absent means the host injects every move as an
   // absolute position and must never receive move_relative input.
   bool supports_relative_mouse;
+  uint8_t trackpad_backend;  // 0 legacy, 1 gesture-only synthetic, 2 precision HID
   // Optional capability; absent means the peer only understands plain-text
   // clipboard messages on the clipboard stream. Senders must never deliver
   // clipboard_image frames to peers that do not advertise it.

@@ -164,6 +164,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_file_clipboard = false;
   info.file_clipboard_version = 0;
   info.supports_relative_mouse = false;
+  info.trackpad_backend = 0;
   info.supports_clipboard_image = false;
   info.mac_address[0] = '\0';
   info.supports_host_mute = false;
@@ -601,6 +602,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_file_clipboard", action.i.supports_file_clipboard},
           {"file_clipboard_version", action.i.file_clipboard_version},
           {"supports_relative_mouse", action.i.supports_relative_mouse},
+          {"trackpad_backend", action.i.trackpad_backend},
           {"supports_clipboard_image", action.i.supports_clipboard_image},
           {"supports_host_mute", action.i.supports_host_mute},
           {"accepts_host_mute_status", action.i.accepts_host_mute_status},
@@ -1142,6 +1144,9 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.file_clipboard_version = host_info_object.value("file_clipboard_version", 0);
         output.i.supports_relative_mouse =
             host_info_object.value("supports_relative_mouse", false);
+        const auto pad = host_info_object.find("trackpad_backend");
+        output.i.trackpad_backend = pad != host_info_object.end() && pad->is_number_unsigned() &&
+            (*pad == 1 || *pad == 2) ? pad->get<uint8_t>() : 0;
         output.i.supports_clipboard_image =
             host_info_object.value("supports_clipboard_image", false);
         output.i.mac_address[0] = '\0';

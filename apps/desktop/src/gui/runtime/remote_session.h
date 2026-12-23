@@ -99,6 +99,9 @@ struct RemoteSession {
   // Advertised by peers that inject move_relative correctly; stock hosts
   // never see relative input because the controller gates game mode on this.
   std::atomic<bool> supports_relative_mouse_{false};
+  std::atomic<uint8_t> trackpad_backend_{0};
+  // Device failure is sticky until reconnect, including display-info refreshes.
+  std::atomic<bool> trackpad_failed_{false};
   // Advertised by hosts that implement the three-state cursor policy and
   // report the effective embedded state. Controllers must not send
   // cursor_mode_request unless this is true.

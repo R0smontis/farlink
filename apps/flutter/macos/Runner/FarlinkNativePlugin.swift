@@ -663,6 +663,221 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   }
 }
 
+// Track the physical pad, not the on-screen pointer. AppKit may also deliver
+// scroll/magnify and emulated mouse events for the same set of touches.
+private final class RemoteTrackpad {
+  private weak var target: NSView?
+  private var originalTypes: NSTouch.TouchTypeMask = []
+  private var monitor: Any?
+  private var token = 0
+  private var slots: [NSObject: Int] = [:]
+  private var start: [[Int]] = []
+  private var sent = false
+  private var clicked = false
+  private var tapCount = 0
+  private var tapFrame: [[Int]] = []
+  private var origin: [Int: CGPoint] = [:]
+  private var began = 0.0
+  private var pendingTap: DispatchWorkItem?
+  private var recentTwo = -1.0
+  private var contacts = false
+  private var secondaryPress = false
+  private var consumesPan = false
+  private var keepAlive: Timer?
+  private var lastFrame: [[Int]] = []
+  private let channel: FlutterMethodChannel
+
+  init(_ channel: FlutterMethodChannel) { self.channel = channel }
+
+  func configure(_ view: NSView?, token: Int, contacts: Bool) -> Bool {
+    stop()
+    guard token > 0, let view, view.window != nil else { return false }
+    target = view
+    self.token = token
+    self.contacts = contacts
+    originalTypes = view.allowedTouchTypes
+    view.allowedTouchTypes.insert(.indirect)
+    monitor = NSEvent.addLocalMonitorForEvents(matching: [
+      .gesture, .scrollWheel, .magnify, .rotate, .swipe,
+      .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .otherMouseDown,
+    ]) { [weak self] event in
+      guard let self, let window = self.target?.window, window === event.window,
+            window.isKeyWindow, NSApp.isActive else { return event }
+      return self.process(event)
+    }
+    return monitor != nil
+  }
+
+  func stop() {
+    pendingTap?.cancel()
+    pendingTap = nil
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
+    target?.allowedTouchTypes = originalTypes
+    target = nil
+    reset()
+    recentTwo = -1
+    secondaryPress = false
+    consumesPan = false
+    token = 0
+  }
+
+  private func reset() {
+    keepAlive?.invalidate()
+    keepAlive = nil
+    sent = false
+    start = []
+    slots.removeAll()
+    origin.removeAll()
+    tapCount = 0
+    tapFrame = []
+    clicked = false
+  }
+
+  private func send(_ phase: Int, _ points: [[Int]] = []) {
+    if phase == 0 || phase == 1 {
+      lastFrame = points
+      if keepAlive == nil {
+        keepAlive = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+          guard let self, self.sent, self.target?.window?.isKeyWindow == true,
+                NSApp.isActive else { return }
+          self.send(1, self.lastFrame)
+        }
+      }
+    } else if phase == 2 || phase == 3 {
+      keepAlive?.invalidate()
+      keepAlive = nil
+    }
+    channel.invokeMethod("onTrackpadFrame", arguments: [
+      "token": token, "phase": phase, "points": points,
+    ])
+  }
+
+  private func process(_ event: NSEvent) -> NSEvent? {
+    switch event.type {
+    case .gesture:
+      observe(event)
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      // AppKit's tap-to-click and physical clicks take priority. When the
+      // system secondary click is disabled, remap a two-finger primary press.
+      pendingTap?.cancel()
+      pendingTap = nil
+      clicked = true
+      if sent { send(3); sent = false; tapCount = -1 }
+      secondaryPress = event.type == .leftMouseDown && (slots.count == 2 ||
+          (slots.isEmpty && event.timestamp - recentTwo < 0.075))
+      recentTwo = -1
+      if secondaryPress { return secondaryEvent(event, type: .rightMouseDown) }
+    case .leftMouseDragged:
+      if secondaryPress { return secondaryEvent(event, type: .rightMouseDragged) }
+    case .leftMouseUp:
+      if secondaryPress {
+        secondaryPress = false
+        return secondaryEvent(event, type: .rightMouseUp)
+      }
+    case .scrollWheel, .magnify, .rotate, .swipe:
+      guard contacts else { return event }
+      if event.type == .scrollWheel && !event.hasPreciseScrollingDeltas { return event }
+      if event.type == .scrollWheel && !event.momentumPhase.isEmpty {
+        if consumesPan { return nil }
+      } else if slots.count >= 2 || sent {
+        consumesPan = true
+        return nil
+      } else if event.phase.contains(.began) || event.phase.isEmpty {
+        consumesPan = false
+      } else if consumesPan { return nil }
+    default: break
+    }
+    return event
+  }
+
+  // Replace only this window's event before Flutter sees it, including the
+  // matching drag and release. No global tap or asynchronous button latch.
+  private func secondaryEvent(_ event: NSEvent, type: NSEvent.EventType) -> NSEvent {
+    NSEvent.mouseEvent(with: type, location: event.locationInWindow,
+                       modifierFlags: event.modifierFlags, timestamp: event.timestamp,
+                       windowNumber: event.windowNumber, context: nil,
+                       eventNumber: event.eventNumber, clickCount: event.clickCount,
+                       pressure: event.pressure) ?? event
+  }
+
+  private func observe(_ event: NSEvent) {
+    let touches = event.touches(matching: .any, in: nil).filter { $0.type == .indirect }
+    guard !touches.isEmpty else { return }
+    if touches.contains(where: { $0.phase == .cancelled }) {
+      if sent { send(3) }
+      reset()
+      return
+    }
+    let active = touches.filter { !$0.isResting && $0.phase != .ended }
+    if slots.isEmpty && !active.isEmpty {
+      began = event.timestamp
+      recentTwo = -1
+      clicked = NSEvent.pressedMouseButtons != 0
+      consumesPan = false
+    }
+    let previousCount = slots.count
+    let ids = Set(active.compactMap { $0.identity as? NSObject })
+    slots = slots.filter { ids.contains($0.key) }
+    var frame: [[Int]] = []
+    for touch in active {
+      guard let id = touch.identity as? NSObject else { continue }
+      guard let slot = slots[id] ?? (0..<5).first(where: { !slots.values.contains($0) }) else { continue }
+      let p = touch.normalizedPosition
+      guard p.x.isFinite && p.y.isFinite else { continue }
+      if slots[id] == nil { origin[slot] = p }
+      slots[id] = slot
+      let from = origin[slot] ?? p
+      if hypot((from.x-p.x)*130, (from.y-p.y)*80) > 1.4 { tapCount = -1 }
+      frame.append([slot, Int(min(12999, max(0, p.x*13000))), Int(min(7999, max(0, (1-p.y)*8000)))])
+    }
+    frame.sort { $0[0] < $1[0] }
+    if tapCount >= 0 && frame.count > tapCount {
+      tapCount = frame.count
+      tapFrame = frame
+    }
+    if frame.count < 2 {
+      if sent { send(2); sent = false; tapCount = -1 }
+      start = []
+      if frame.isEmpty {
+        if !clicked && tapCount > 0 && (tapCount <= 2 || contacts) && event.timestamp - began <= 0.23 {
+          if tapCount == 2 { recentTwo = event.timestamp }
+          // If macOS tap-to-click is off, synthesize the missing tap. A
+          // matching system click arriving on the next run-loop cancels it.
+          let phase = tapCount > 2 ? 4 : (tapCount == 2 ? 6 : 5)
+          let points = tapCount > 2 ? tapFrame : []
+          let tapToken = token
+          let work = DispatchWorkItem { [weak self] in
+            guard let self, self.token == tapToken, self.target?.window?.isKeyWindow == true,
+                  NSApp.isActive else { return }
+            self.send(phase, points)
+          }
+          pendingTap = work
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.065, execute: work)
+        }
+        reset()
+      }
+      return
+    }
+    guard contacts, !clicked, NSEvent.pressedMouseButtons == 0 else { return }
+    consumesPan = true
+    if !sent {
+      if previousCount != frame.count || start.map({$0[0]}) != frame.map({$0[0]}) {
+        start = frame
+        return
+      }
+      // Withhold stationary contacts so that a right click cannot also be
+      // interpreted as a tap on the Windows 10 precision HID device.
+      guard zip(start, frame).contains(where: { a,b in
+        max(abs(a[1]-b[1]), abs(a[2]-b[2])) >= 100
+      }) else { return }
+      sent = true
+      send(0, start)
+    }
+    send(1, frame)
+  }
+}
+
 // MARK: - FarlinkNativePlugin
 
 final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, FlutterPlatformViewFactory {
@@ -707,6 +922,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private var interceptedKeys: [Int: Int] = [:]
   private var pointerLocked = false
   private var cursorHiddenForLock = false
+  private lazy var trackpad = RemoteTrackpad(channel)
   private var pointerLockMonitor: Any?
   private var savedMouseCoalescing: Bool?
   private var pointerEscapeMonitor: Any?
@@ -748,6 +964,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   deinit {
+    trackpad.stop()
     stopSystemKeyTap()
     clearRemoteCursor()
     unlockPointer()
@@ -962,6 +1179,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         metrics["refreshHz"] = Int(mode.refreshRate.rounded())
       }
       result(metrics)
+
+    case "setTrackpadCapture":
+      let target = sessionViewController?.view ?? mainViewController?.view ?? view
+      result(trackpad.configure(target, token: args["token"] as? Int ?? 0,
+                                 contacts: args["contacts"] as? Bool == true))
 
     case "setPointerLock":
       if args["enabled"] as? Bool == true {
@@ -1836,6 +2058,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     setSystemKeyCapture(false)
     clearRemoteCursor()
     unlockPointer()
+    trackpad.stop()
     guard let win = sessionWindow else { return }
     let vc = sessionViewController
     if let drag = sessionDrag, let target = vc?.view {

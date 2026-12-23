@@ -32,6 +32,7 @@
 #endif
 
 #if _WIN32
+#include "platform/windows/input/windows_touchpad.h"
 #include "interactive_desktop.h"
 #include "interactive_state.h"
 #include "service_host.h"
@@ -602,6 +603,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // (which does not advertise it) would inherit the previous peer's
         // relative-mouse capability and be offered a mode it cannot serve.
         props->supports_relative_mouse_ = false;
+        props->trackpad_backend_ = 0;
+        props->trackpad_failed_ = false;
         props->supports_power_actions_ = false;
         props->supports_cursor_modes_ = false;
         props->cursor_mode_ack_ = kCursorModeAckNone;
@@ -714,6 +717,9 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       {
         std::unique_lock lock(runtime->connection_status_mutex_);
         replaced = runtime->incoming_sessions_.RetireReplaced(remote_id, controller_instance);
+#ifdef _WIN32
+        if (replaced) trackpad::Release(remote_id);
+#endif
       }
       if (replaced) runtime->transfers_.RevokeHosted(remote_id);
     }
@@ -731,6 +737,9 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         runtime->ApplyPrivacyAdmission(automatic_enable);
       } else {
         runtime->incoming_sessions_.Remove(remote_id);
+#ifdef _WIN32
+        trackpad::Release(remote_id);
+#endif
       }
       runtime->connection_status_[remote_id] = status;
       runtime->incoming_controllers_changed_ = true;
@@ -931,6 +940,8 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_session_virtual_display =
       owns_capture && interactive_desktop_ready && devices_.SessionVirtualSupported();
 #ifdef _WIN32
+  if (owns_capture && interactive_desktop_ready && !advertise_trust)
+    action.i.trackpad_backend = static_cast<uint8_t>(trackpad::AvailableBackend());
   action.i.supports_super_screen =
       owns_capture && interactive_desktop_ready && devices_.SuperScreenSupported();
 #endif

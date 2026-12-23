@@ -1538,6 +1538,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           divider(),
           section('鼠标'),
           subGroupRow('鼠标模式', _SubGroup.mouseMode, icon: LucideIcons.mouse),
+          if (platform == TargetPlatform.macOS && session.platform == 'windows')
+            row(
+              switch (session.trackpadBackend) {
+                1 => '触控板 · Windows 原生手势',
+                2 => '触控板 · 精确式 HID',
+                _ => '触控板 · 兼容模式',
+              },
+              null,
+              subtitle: session.trackpadBackend == 0
+                  ? '当前使用滚轮和缩放模拟。请确认被控端版本和触控板驱动。'
+                  : '单指单击为左键，双指单击为右键。多指手势使用被控端设置。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           divider(),
           section('麦克风'),
           row(

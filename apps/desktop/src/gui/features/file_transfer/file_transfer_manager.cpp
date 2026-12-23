@@ -12,6 +12,7 @@
 #include "runtime/gui_runtime.h"
 
 #ifdef _WIN32
+#include "platform/windows/input/windows_touchpad.h"
 #include "interactive_desktop.h"
 #endif
 namespace crossdesk {
@@ -576,6 +577,9 @@ void FileTransferManager::SetControllerWatchOnly(const std::string& remote,
   {
     std::unique_lock lock(owner_.connection_status_mutex_);
     if (!owner_.incoming_sessions_.SetWatchOnly(remote, watch_only)) return;
+#ifdef _WIN32
+    if (watch_only) trackpad::Release(remote);
+#endif
     owner_.incoming_controllers_changed_ = true;
   }
   if (watch_only && !owner_.HostFileTransferAuthorized(remote)) RevokeHosted(remote);

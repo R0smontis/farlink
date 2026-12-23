@@ -22,6 +22,33 @@ class FarlinkNativeBridge {
   static VoidCallback? _onFileTransferWindowCloseRequested;
   static void Function(double dx, double dy)? _onRelativeMouseDelta;
   static ValueChanged<bool>? _onPointerLockChanged;
+  static void Function(int token, int phase, List<Object?> points)? _onTrackpad;
+  static int _trackpadToken = 0;
+  static int setTrackpadCapture(
+    void Function(int token, int phase, List<Object?> points)? listener, {
+    bool contacts = false,
+  }) {
+    _onTrackpad = listener;
+    _syncMethodCallHandler();
+    final token = ++_trackpadToken;
+    if (Platform.isMacOS) {
+      _configureTrackpad(listener == null ? 0 : token, contacts);
+    }
+    return token;
+  }
+
+  static Future<void> _configureTrackpad(int token, bool contacts) async {
+    try {
+      await _channel.invokeMethod<bool>('setTrackpadCapture', {
+        'token': token,
+        'contacts': contacts,
+      });
+    } on MissingPluginException {
+      // Older runners still forward Flutter's pan/zoom gestures.
+    } on PlatformException {
+      // AppKit has already removed the window.
+    }
+  }
   static void Function(
     int vk,
     bool down,
@@ -34,7 +61,8 @@ class FarlinkNativeBridge {
   static ValueChanged<int>? _onNotchBarSelectDisplay;
 
   static void _syncMethodCallHandler() {
-    if (_mobileHandler == null &&
+    if (_onTrackpad == null &&
+        _mobileHandler == null &&
         _onSessionWindowCloseRequested == null &&
         _onSessionFullscreenChanged == null &&
         _onSessionMaximizedChanged == null &&
@@ -69,6 +97,14 @@ class FarlinkNativeBridge {
         case 'onSessionWindowFocusChanged':
           if (call.arguments case final Map args) {
             _onSessionWindowFocusChanged?.call(args['focused'] == true);
+          }
+        case 'onTrackpadFrame':
+          if (call.arguments case {
+            'token': final int token,
+            'phase': final int phase,
+            'points': final List<Object?> points,
+          } when token == _trackpadToken && _onTrackpad != null) {
+            _onTrackpad!(token, phase, points);
           }
         case 'onRelativeMouseDelta':
           if (call.arguments case {'dx': final num dx, 'dy': final num dy}) {

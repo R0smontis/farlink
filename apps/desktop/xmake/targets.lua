@@ -1216,6 +1216,13 @@ function setup_targets()
             "libs/wire/include")
         add_files("apps/desktop/tests/windows_input_startup_test.cpp")
 
+    target("precision_touchpad_test")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_wire")
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/precision_touchpad_test.cpp")
+
     target("virtual_keyboard_keys_test")
         set_kind("binary")
         set_default(false)
@@ -1463,6 +1470,7 @@ function setup_targets()
             add_files("apps/desktop/src/platform/windows/input/mouse/*.cpp",
                 "apps/desktop/src/platform/windows/input/keyboard/*.cpp",
                 "apps/desktop/src/platform/windows/input/windows_input_injector.cpp",
+                "apps/desktop/src/platform/windows/input/windows_touchpad.cpp",
                 "apps/desktop/src/platform/windows/input/device_controller_factory.cpp")
             add_includedirs("apps/desktop/src/platform/windows",
                 "apps/desktop/src/platform/windows/service",
@@ -1547,7 +1555,7 @@ function setup_targets()
                 "apps/desktop/src/platform/windows/virtual_keyboard/virtual_keyboard.cpp")
             add_includedirs("libs/wire/include", "apps/desktop/src/platform/windows/screen_capturer")
             add_syslinks("Advapi32", "Wtsapi32", "Ole32", "Userenv", "Shell32", "Setupapi",
-                "Newdev", "Cfgmgr32", "Crypt32", "Bcrypt", {public = true})
+                "Newdev", "Cfgmgr32", "Crypt32", "Bcrypt", "Hid", {public = true})
 
         target("windows_unattended_security_test")
             set_kind("binary")

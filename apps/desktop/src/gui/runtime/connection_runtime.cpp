@@ -20,6 +20,9 @@
 #include "runtime/device_presence_request.h"
 #include "platform/host_annotation_overlay.h"
 #include "runtime/gui_runtime.h"
+#ifdef _WIN32
+#include "platform/windows/input/windows_touchpad.h"
+#endif
 
 namespace crossdesk {
 
@@ -427,6 +430,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     connection_status_.erase(remote_id);
     incoming_sessions_.Remove(remote_id);
 #ifdef _WIN32
+    trackpad::Release(remote_id);
     devices_.SuperScreenOwnerDisconnected(remote_id);
 #endif
     incoming_controllers_changed_ = true;

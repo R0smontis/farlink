@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
-          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test
+          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
@@ -148,6 +148,8 @@ jobs:
           xmake r config_portable_preferences_test
           xmake r account_trust_sync_test
           xmake r virtual_keyboard_keys_test
+          xmake r precision_touchpad_test
+          xmake r crossdesk_wire_test
 
       - name: Build Flutter macOS
         working-directory: apps/flutter
@@ -246,7 +248,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
-          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test
+          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
@@ -254,6 +256,21 @@ jobs:
           xmake r config_portable_preferences_test
           xmake r account_trust_sync_test
           xmake r virtual_keyboard_keys_test
+          xmake r precision_touchpad_test
+          xmake r crossdesk_wire_test
+
+      - name: Compile optional Windows 10 precision touchpad (no installation)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python apps/desktop/scripts/windows/build_virtual_touchpad.py --out build/optional-touchpad
+
+      - name: Upload unsigned precision touchpad for signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Farlink-Touchpad-x64-unsigned
+          path: build/optional-touchpad
+          if-no-files-found: error
+          retention-days: 5
 
       # The package as a release would ship it, to try on a real machine.
       - name: Upload virtual keyboard driver package
@@ -343,7 +360,7 @@ jobs:
         run: |
           set -euo pipefail
           xmake f -y -p linux -a x86_64 -m release --USE_CUDA=n --USE_WAYLAND=y
-          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
@@ -351,6 +368,8 @@ jobs:
           xmake r config_portable_preferences_test
           xmake r account_trust_sync_test
           xmake r virtual_keyboard_keys_test
+          xmake r precision_touchpad_test
+          xmake r crossdesk_wire_test
 
       - name: Build Flutter Linux
         working-directory: apps/flutter

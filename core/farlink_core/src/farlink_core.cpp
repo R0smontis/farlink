@@ -31,6 +31,7 @@
 #include <unordered_map>
 
 #include <nlohmann/json.hpp>
+#include <trackpad_contacts.h>
 
 #include "app_access_lock.h"
 #include "common/access_password.h"
@@ -1660,9 +1661,20 @@ class FarlinkCoreEngine : public GuiRuntime {
       return Json{{"ok", true}, {"request_id", id}}.dump();
     }
     if (!InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
+    if (op == "trackpad_contacts") {
+      trackpad::Frame frame;
+      if (!session->trackpad_backend_.load() || !session->enable_mouse_control_ ||
+          !command.contains("media_binding") || command["media_binding"] != session->media_binding_.load() ||
+          !trackpad::Parse(command, frame)) return reply(false, "invalid_request");
+      const Json payload{{"type", static_cast<int>(ControlType::trackpad_gesture)},
+                         {"kind", "contacts"}, {"phase", static_cast<int>(frame.phase)},
+                         {"points", command["points"]}};
+      return SendSessionControl(*session, payload.dump()) == 0
+                 ? Json{{"ok", true}}.dump() : reply(false, "send_failed");
+    }
     if (op == "trackpad_gesture") {
       const auto kind_it = command.find("kind");
-      if (kind_it == command.end() || !kind_it->is_string()) {
+      if (kind_it == command.end() || (*kind_it != "pinch" && *kind_it != "scroll")) {
         return reply(false, "invalid_request");
       }
       Json payload{
@@ -3185,6 +3197,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         const bool relative = s->supports_relative_mouse_.load();
         sj["game_mouse_available"] = relative;
         sj["supports_relative_mouse"] = relative;
+        sj["trackpad_backend"] = s->trackpad_backend_.load();
         sj["supports_power_actions"] = s->supports_power_actions_.load();
         if (!s->closing_ && s->connection_status_ == MiniRtcConnectionConnected) {
           sj["cursor"] = SessionCursorFor(*s).ToJson();

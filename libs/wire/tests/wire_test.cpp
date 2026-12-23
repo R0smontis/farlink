@@ -330,6 +330,7 @@ int main() {
     crossdesk::RemoteAction capable = crossdesk::MakeHostInformation(
         "Host", {}, true, "1.5.3-20260928");
     capable.i.supports_relative_mouse = true;
+    capable.i.trackpad_backend = 2;
     capable.i.supports_power_actions = true;
     capable.i.supports_shell_file_drag = true;
     capable.i.supports_file_pause = true;
@@ -339,6 +340,7 @@ int main() {
     ok &= Expect(parsed_capable.from_json(capable_json) &&
                      parsed_capable.i.supports_relative_mouse,
                  "supports_relative_mouse must survive a JSON round trip");
+    ok &= Expect(parsed_capable.i.trackpad_backend == 2, "precision HID capability lost");
     ok &= Expect(parsed_capable.i.supports_power_actions,
                  "host power actions must survive negotiation");
     ok &= Expect(parsed_capable.i.supports_file_pause, "file pause capability must survive negotiation");
@@ -355,7 +357,7 @@ int main() {
     ok &= Expect(legacy_host.from_json(
                      "{\"type\":3,\"host_info\":{\"host_name\":\"Old\","
                      "\"display_num\":0,\"displays\":[]}}") &&
-                     !legacy_host.i.supports_relative_mouse,
+                     legacy_host.i.trackpad_backend == 0 && !legacy_host.i.supports_relative_mouse,
                  "host info without the capability must default to unsupported");
     ok &= Expect(!legacy_host.i.supports_power_actions,
                  "legacy hosts must not receive power actions");

@@ -22,6 +22,7 @@
 #include "input_service_security.h"
 #include "../virtual_display/mttvdd_display.h"
 #include "../virtual_keyboard/virtual_keyboard.h"
+#include "../virtual_touchpad/service_device.h"
 #include "interactive_state.h"
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
@@ -47,6 +48,7 @@ constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
 constexpr char kProvisionMttVddPrefix[] = "PROVISION_MTTVDD:";
 constexpr char kGpuClassHighCommand[] = "gpu-class-high";
 constexpr char kGpuClassRealtimeCommand[] = "gpu-class-realtime";
+constexpr char kPadPrefix[] = "precision-pad:";
 constexpr char kVirtualKeyboardPrefix[] = "virtual-keyboard:";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
 constexpr ULONGLONG kSasSecureDesktopGraceMs = 15000;
@@ -2398,6 +2400,34 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
       return "{\"ok\":true}";
     }
     if (command == "ping-input") return "{\"ok\":true,\"reply\":\"pong\"}";
+    if (command.rfind(kPadPrefix, 0) == 0) {
+      bool locked = true;
+      if (console_mode_ || client_session_id == 0xFFFFFFFF ||
+          client_session_id != WTSGetActiveConsoleSessionId() ||
+          !QuerySessionLockState(client_session_id, &locked) || locked)
+        return BuildErrorJson("touchpad_session_denied", ERROR_ACCESS_DENIED);
+      {
+        std::lock_guard guard(state_mutex_);
+        if (GetEffectiveSessionLockedLocked() || HasSecureInputUiLocked())
+          return BuildErrorJson("touchpad_desktop_denied", ERROR_ACCESS_DENIED);
+      }
+      static trackpad::ServiceDevice touchpad;
+      const auto payload = command.substr(sizeof(kPadPrefix)-1);
+      const bool probe = payload == "probe";
+      std::array<uint8_t, PAD_BYTES> report{};
+      if (!probe) {
+        if (payload.size() != report.size()*2)
+          return BuildErrorJson("invalid_touchpad_frame", ERROR_INVALID_PARAMETER);
+        for (size_t i=0; i<payload.size(); ++i) {
+          const char c = payload[i];
+          const int digit = c >= '0' && c <= '9' ? c-'0' : c >= 'a' && c <= 'f' ? c-'a'+10 : -1;
+          if (digit < 0) return BuildErrorJson("invalid_touchpad_frame", ERROR_INVALID_PARAMETER);
+          report[i/2] = static_cast<uint8_t>(report[i/2]*16 + digit);
+        }
+      }
+      return touchpad.Send(pid, probe ? nullptr : report.data()) ? "{\"ok\":true}" :
+          BuildErrorJson("precision_touchpad_unavailable", ERROR_DEVICE_NOT_CONNECTED);
+    }
     if (command.rfind(kVirtualKeyboardPrefix, 0) == 0)
       return WriteVirtualKeyboard(client_session_id, pid,
                                   command.substr(sizeof(kVirtualKeyboardPrefix) - 1));
@@ -3406,6 +3436,24 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
   return QueryDesktopInput(BuildSecureDesktopKeyboardIpcCommand(
                                key_code, is_down, scan_code, extended),
                            timeout_ms, InputRequest::key);
+}
+
+bool PrecisionTouchpadReady() {
+  const auto result = Json::parse(QueryCrossDeskService(std::string(kPadPrefix)+"probe", 250),
+                                  nullptr, false);
+  return result.is_object() && result.value("ok", false);
+}
+
+bool WritePrecisionTouchpad(const std::array<uint8_t, PAD_BYTES>& report) {
+  if (!ValidPadReport(report.data())) return false;
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string command = kPadPrefix;
+  for (uint8_t byte : report) {
+    command += digits[byte >> 4];
+    command += digits[byte & 15];
+  }
+  const auto result = Json::parse(QueryCrossDeskService(command, 100), nullptr, false);
+  return result.is_object() && result.value("ok", false);
 }
 
 bool SendVirtualKeyboardState(const std::array<uint8_t, 8>& state,

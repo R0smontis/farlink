@@ -688,6 +688,7 @@ class RemoteSessionState {
     this.mouseControl = true,
     this.gameMouseAvailable = false,
     this.supportsRelativeMouse = false,
+    this.trackpadBackend = 0,
     this.cursor = RemoteCursorState.initial,
     this.audioMuted = false,
     this.hostMute = false,
@@ -749,6 +750,7 @@ class RemoteSessionState {
   final bool mouseControl;
   final bool gameMouseAvailable;
   final bool supportsRelativeMouse;
+  final int trackpadBackend;
   final RemoteCursorState cursor;
   final bool audioMuted;
   final bool hostMute;
@@ -875,6 +877,7 @@ class RemoteSessionState {
       mouseControl: mouseControl,
       gameMouseAvailable: gameMouseAvailable,
       supportsRelativeMouse: supportsRelativeMouse,
+      trackpadBackend: trackpadBackend,
       cursor: status != null && status != this.status
           ? RemoteCursorState.initial
           : cursor,
@@ -957,6 +960,11 @@ class RemoteSessionState {
       viewOnlyLocked: j['view_only_locked'] as bool? ?? false,
       mouseControl: j['mouse_control'] as bool? ?? true,
       gameMouseAvailable: j['game_mouse_available'] as bool? ?? false,
+      trackpadBackend: switch (j['trackpad_backend']) {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+      },
       supportsRelativeMouse:
           j['supports_relative_mouse'] as bool? ??
           (j['game_mouse_available'] as bool? ?? false),

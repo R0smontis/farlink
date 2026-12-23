@@ -8,6 +8,7 @@
 #define _SERVICE_HOST_H_
 
 #include <Windows.h>
+#include "../virtual_touchpad/reports.h"
 
 #include <array>
 #include <cstdint>
@@ -246,6 +247,9 @@ std::string SendCrossDeskSecureDesktopKeyInput(int key_code, bool is_down,
                                                uint32_t scan_code = 0,
                                                bool extended = false,
                                                DWORD timeout_ms = 1000);
+// Available only when the optional precision touchpad is in multi-touch mode.
+bool PrecisionTouchpadReady();
+bool WritePrecisionTouchpad(const std::array<uint8_t, PAD_BYTES>& report);
 // Hands the service the keys that are down on the virtual keyboard: the
 // modifier bits, a reserved byte and six key usages. Windows takes them for
 // the keys of a real keyboard. False without a service or a keyboard.

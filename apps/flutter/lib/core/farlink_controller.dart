@@ -2698,6 +2698,29 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     return res == true;
   }
 
+  void sendTrackpadFrame(String remote, int binding, int phase, List<Object?> points) {
+    final s = state._activeInputSession;
+    if (s == null || s.remoteId != remote || s.media.binding != binding ||
+        !s.isConnected || s.watchOnly || s.viewOnlyLocked || !s.mouseControl ||
+        state.mobileViewer || s.platform != 'windows') {
+      return;
+    }
+    if (phase == 5 || phase == 6) {
+      if (_pressedButtons.isNotEmpty) return;
+      final button = phase == 5 ? 1 : 3;
+      sendMouse(actionFlag: button, normX: _pointerX, normY: _pointerY);
+      sendMouse(actionFlag: button + 1, normX: _pointerX, normY: _pointerY);
+      return;
+    }
+    if (s.trackpadBackend == 0) return;
+    _ffi?.sessionTool(remote, {
+      'op': 'trackpad_contacts',
+      'media_binding': binding,
+      'phase': phase,
+      'points': points,
+    });
+  }
+
   void sendTrackpadGesture({
     required String kind,
     required int phase,
@@ -2707,8 +2730,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     double dx = 0.0,
     double dy = 0.0,
   }) {
-    final s = state.activeSession;
+    final s = state._activeInputSession;
     if (s == null ||
+        !s.mouseControl ||
         !s.isConnected ||
         s.watchOnly ||
         s.viewOnlyLocked ||

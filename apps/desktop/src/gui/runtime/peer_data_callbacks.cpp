@@ -31,6 +31,7 @@
 #include "platform/common/desktop_wallpaper_preview.h"
 #include "platform/host_annotation_overlay.h"
 #ifdef _WIN32
+#include "platform/windows/input/windows_touchpad.h"
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/input/pointer_capture_evidence.h"
 #elif defined(__APPLE__)
@@ -461,8 +462,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
         remote_id, preview_json.value("watch_only", nlohmann::json{}));
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
-      runtime->incoming_sessions_.SetDataOnly(
-          remote_id, subscription->fps == 0 && !subscription->audio);
+      const bool data_only = subscription->fps == 0 && !subscription->audio;
+      runtime->incoming_sessions_.SetDataOnly(remote_id, data_only);
+#ifdef _WIN32
+      if (data_only) trackpad::Release(remote_id);
+#endif
     }
     if (runtime->managed_host_frontend_ && !handler->IsDirect()) {
       runtime->preview_subscriptions_.Set(remote_id, *subscription);
@@ -557,16 +561,51 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (json_str.find("\"trackpad_unavailable\"") != std::string::npos && viewer &&
+      source_id == viewer->control_data_label_) {
+    const auto notice = nlohmann::json::parse(json_str, nullptr, false);
+    if (notice.is_object() && notice.value("type", nlohmann::json{}) == "trackpad_unavailable") {
+      viewer->trackpad_failed_ = true;
+      viewer->trackpad_backend_ = 0;
+      return;
+    }
+  }
   if (json_str.find("\"kind\"") != std::string::npos) {
     const auto gesture = nlohmann::json::parse(json_str, nullptr, false);
     if (gesture.is_object() &&
-        gesture.value("type", -1) ==
+        gesture.value("type", nlohmann::json{}) ==
             static_cast<int>(ControlType::trackpad_gesture)) {
       if (!viewer && source_id == runtime->control_data_label_ &&
-          runtime->IsAuthorizedController(remote_id) &&
-          !runtime->incoming_sessions_.WatchOnly(remote_id)) {
-        const std::string kind = gesture.value("kind", std::string{});
+          runtime->IsAuthorizedController(remote_id)) {
+        std::shared_lock admission(runtime->connection_status_mutex_);
+        const auto& entries = runtime->incoming_sessions_.rows();
+        const auto row = entries.find(remote_id);
+        if (row == entries.end() || row->second.watch_only || row->second.data_only ||
+            !gesture.value("kind", nlohmann::json{}).is_string()) return;
+        const auto& kind = gesture.at("kind").get_ref<const std::string&>();
+        if (kind == "contacts") {
+#ifdef _WIN32
+          trackpad::Frame frame;
+          if ((runtime->managed_host_frontend_ && !handler->IsDirect()) ||
+              size > 512 || !trackpad::Parse(gesture, frame)) return;
+          const bool failed = !trackpad::Apply(remote_id, row->second.ticket, frame);
+          admission.unlock();
+          if (failed) {
+            static constexpr char unavailable[] = R"({"type":"trackpad_unavailable"})";
+            runtime->SendControllerData(remote_id, unavailable, sizeof(unavailable)-1,
+                                        runtime->control_data_label_.c_str());
+          }
+#endif
+          return;
+        }
+        admission.unlock();
+        if (kind != "scroll" && kind != "pinch") return;
+        for (const char* name : {"phase", "x", "y", "dx", "dy", "delta"}) {
+          const auto it = gesture.find(name);
+          if (it != gesture.end() && (!it->is_number() || std::abs(it->get<double>()) > 100000)) return;
+        }
         const int phase = gesture.value("phase", 1);
+        if (phase < 0 || phase > 2) return;
         const double nx = std::clamp(gesture.value("x", 0.5), 0.0, 1.0);
         const double ny = std::clamp(gesture.value("y", 0.5), 0.0, 1.0);
         const double delta = gesture.value("delta", 0.0);
@@ -1193,6 +1232,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->preview_fps15_supported_ = remote_action.i.supports_deskhub_fps15;
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
         props->high_bitrate_supported_ = remote_action.i.supports_high_bitrate;
+        if (!props->trackpad_failed_)
+          props->trackpad_backend_ = remote_action.i.trackpad_backend;
         props->supports_relative_mouse_ =
             remote_action.i.supports_relative_mouse;
         props->supports_cursor_modes_ =

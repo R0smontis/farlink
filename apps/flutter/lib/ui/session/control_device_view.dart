@@ -86,6 +86,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   String? _lastWindowTitleSynced;
   String? _lastNotchBarPayloadKey;
   int _pointerEpoch = 0;
+  var _desktopPointer = GlobalKey<_RemotePointerSurfaceState>();
   bool _displaySyncScheduled = false;
   ({String remoteId, int? binding, int? revision, int slot, String key,
       SessionDisplaySize local})? _lastDisplaySync;
@@ -141,6 +142,31 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool get _canFocusViewport =>
       _windowFocused && _appActive && !_localDialogOpen &&
       _menuAnchor == null && _safetyAnchor == null && _networkAnchor == null;
+
+  (String, int, int, int)? _padTarget;
+  bool _padDown = false;
+
+  void _syncTrackpad((String, int, int, int)? target) {
+    if (target == _padTarget) return;
+    final old = _padTarget;
+    if (_padDown && old != null && _controller.mounted) {
+      _controller.sendTrackpadFrame(old.$1, old.$2, 3, const []);
+    }
+    _padDown = false;
+    _desktopPointer.currentState?.setNativeContacts(false);
+    _padTarget = target;
+    FarlinkNativeBridge.setTrackpadCapture(target == null ? null : (token, phase, points) {
+      if (!mounted || !_canFocusViewport || _annotating || !_pointerInsideSurface ||
+          _pointerLocked || _pointerLockRequested || _padTarget != target) {
+        return;
+      }
+      if (phase == 0 || phase == 2 || phase == 3) {
+        _padDown = phase == 0;
+        _desktopPointer.currentState?.setNativeContacts(_padDown);
+      }
+      _controller.sendTrackpadFrame(target.$1, target.$2, phase, points);
+    }, contacts: target != null && target.$4 > 0);
+  }
 
   void _syncPointerLockAndCursor() {
     if (!mounted || !context.mounted) return;
@@ -207,6 +233,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         hostCursor.hiddenByHost &&
         (_pointerInsideSurface || _pointerLocked) &&
         !_idleAutoHideSuppressed;
+
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      _syncTrackpad(interactive && session.platform == 'windows' && session.mouseControl &&
+              session.media.binding != null && _canFocusViewport && !_annotating &&
+              _pointerInsideSurface && !shouldLock && !_pointerLocked
+          ? (session.remoteId, session.media.binding!,
+              session.displays.received ?? session.selectedDisplay, session.trackpadBackend)
+          : null);
+    }
 
     // A game may draw an Alt menu without showing its system cursor. The
     // receiver must use the click coordinates even before its next sample.
@@ -1140,6 +1175,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   @override
   void dispose() {
+    _syncTrackpad(null);
     _exitMobileImmersiveLandscape();
     if (_listeningWindowManager) {
       windowManager.removeListener(this);
@@ -1412,6 +1448,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   shellFileDrag: s.shellFileDragSupported,
                   viewOnlyLocked: s.viewOnlyLocked,
                   supportsRelativeMouse: s.supportsRelativeMouse,
+                  trackpadTarget: (s.platform, s.trackpadBackend, s.mouseControl),
                   cursor: s.cursor,
                   privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
@@ -1452,6 +1489,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         // Watch ownership, not texture or error metadata. Invalidate the
         // surface immediately even if a reconnect reuses both IDs before paint.
         _pointerEpoch++;
+        _syncTrackpad(null);
+        _desktopPointer = GlobalKey<_RemotePointerSurfaceState>();
         _sentCapture = null;
         _altButtons.clear();
         _altPointer = false;
@@ -1692,6 +1731,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   setState(() => _mobileVirtualCursor = norm);
                 },
                 pointerEpoch: pointerEpoch,
+                desktopPointer: _desktopPointer,
                 shellRemote: session.shellFileDrag && !session.viewOnlyLocked &&
                         _menuAnchor == null && _safetyAnchor == null &&
                         _networkAnchor == null && !_localDialogOpen
@@ -2291,6 +2331,7 @@ class _VideoViewport extends StatelessWidget {
     required this.onMobileTransformChanged,
     required this.onMobileVirtualCursorChanged,
     required this.pointerEpoch,
+    required this.desktopPointer,
     required this.shellRemote,
     required this.shellClipKey,
     required this.shellTopInset,
@@ -2336,6 +2377,7 @@ class _VideoViewport extends StatelessWidget {
   final void Function(double scale, Offset pan) onMobileTransformChanged;
   final ValueChanged<Offset> onMobileVirtualCursorChanged;
   final int pointerEpoch;
+  final GlobalKey<_RemotePointerSurfaceState> desktopPointer;
   final String? shellRemote;
   final GlobalKey shellClipKey;
   final double shellTopInset;
@@ -2490,7 +2532,7 @@ class _VideoViewport extends StatelessWidget {
                     ],
                   )
                 : _RemotePointerSurface(
-                    key: ValueKey(pointerEpoch),
+                    key: desktopPointer,
                     video: video,
                     size: fitted,
                     shellRemote: shellRemote,
@@ -3336,6 +3378,21 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   Offset _inertiaPosition = Offset.zero;
   Timer? _inertiaTimer;
   DateTime? _lastInertiaTickAt;
+  bool _nativeContacts = false;
+
+  void setNativeContacts(bool active) {
+    _nativeContacts = active;
+    if (!active) return;
+    _stopTrackpadInertia();
+    if (_pinchModifierHeld) {
+      widget.onPinchZoom?.call(Offset.zero, 0, 2);
+    } else if (_panZoomMode == 1) {
+      widget.onTrackpadScroll?.call(Offset.zero, 0, 0, 2);
+    }
+    _pinchModifierHeld = false;
+    _panZoomMode = 0;
+    _panVelX = _panVelY = 0;
+  }
 
   void _stopTrackpadInertia({bool emitPhaseEnd = true}) {
     final timer = _inertiaTimer;
@@ -3799,6 +3856,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
         _lastPanMoveStamp = null;
       },
       onPointerPanZoomUpdate: (event) {
+        if (_nativeContacts) return;
         // Allow two-finger pinch-in (缩小) to preempt an early micro-scroll
         // lock: spread fingers naturally shift their midpoint >= 4px before
         // NSMagnification crosses 2%, which previously trapped pinch-out in
