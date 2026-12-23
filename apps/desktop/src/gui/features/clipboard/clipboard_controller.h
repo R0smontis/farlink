@@ -60,6 +60,8 @@ public:
   void ResetHostedFileGrant(const std::string& remote_id);
   void ReceiveFiles(const char* data, size_t size, const std::string& remote_id,
                     PeerEventHandler* source);
+  file_transfer::Deliver LanReceiver(PeerEventHandler* source, const std::string& remote,
+                                      uint32_t token, uint32_t id, uint64_t total);
   // Image clipboard sync (PNG, chunked binary framing on the clipboard
   // stream). SetImageSupport mirrors SetFileSupport: it is driven by the
   // supports_clipboard_image capability in the peer's host information and

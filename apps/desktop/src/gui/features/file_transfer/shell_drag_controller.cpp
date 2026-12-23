@@ -188,6 +188,7 @@ struct Gesture {
 
   // Sender side (host export or viewer import).
   std::unique_ptr<file_transfer::Session> sender;
+  std::shared_ptr<file_transfer::LanSend> link;  // Sender worker only.
   std::size_t send_index = 0;
   bool sender_finished = false;
   std::atomic<bool> start_pending{false};
@@ -632,6 +633,29 @@ struct Controller::Impl {
     return true;
   }
 
+  file_transfer::Deliver LanReceiver(PeerEventHandler* handler, const std::string& remote,
+                                      uint32_t token, uint32_t id, uint64_t total) {
+    std::lock_guard lock(mutex);
+    const auto route = incoming_routes.find({handler, remote, id});
+    if (route == incoming_routes.end()) return {};
+    auto gesture = route->second.lock();
+    if (!gesture || gesture->id != token || !gesture->receiver || gesture->cancelled ||
+        !gesture->pending_receive.count(id) ||
+        !(gesture->kind == Gesture::Kind::kViewerExport ? gesture->ready_sent : gesture->reply_sent))
+      return {};
+    const auto file = std::find_if(gesture->files.begin(), gesture->files.end(),
+        [id](const FileEntry& entry) { return entry.id == id; });
+    if (file == gesture->files.end() || file->size != total) return {};
+    return [this, gesture, name = file->name](const char* bytes, size_t size) {
+      if (stopping_ || gesture->cancelled || !Active(gesture) ||
+          !callbacks.authorized(gesture->handler, gesture->remote)) return false;
+      FileChunkView chunk;
+      return DecodeFileChunk(bytes, size, &chunk) &&
+             (!(chunk.header.flags & 1) || chunk.file_name == name) &&
+             gesture->receiver->Receive(bytes, size);
+    };
+  }
+
   bool HandleFileData(PeerEventHandler* handler, const std::string& remote,
                       const char* data, std::size_t size) {
     uint32_t id = 0;
@@ -725,6 +749,7 @@ struct Controller::Impl {
   }
 
   void Run() {
+    bool lan_progress = false;
     while (!stopping_.load()) {
       bool immediate = false;
       bool has_work = false;
@@ -743,8 +768,9 @@ struct Controller::Impl {
                  wake_generation_.load(std::memory_order_acquire) != observed;
         };
         if (immediate) {
-          // Only active transfers/resolution jobs use the short pump cadence.
-          wake.wait_for(wake_lock, std::chrono::milliseconds(2), changed);
+          // TCP already paces successful writes. Still wait for control work
+          // or ACKs when there is no more data ready to send.
+          if (!lan_progress) wake.wait_for(wake_lock, std::chrono::milliseconds(2), changed);
         } else if (has_work) {
           // A live gesture without sendable work is fed by RTC callbacks and
           // only needs its expiry/commit deadline.
@@ -755,8 +781,9 @@ struct Controller::Impl {
         }
       }
       if (stopping_.load()) break;
+      lan_progress = false;
       try {
-        Tick();
+        lan_progress = Tick();
       } catch (...) {
         // A bad packet or filesystem race must not kill the only worker.
       }
@@ -806,9 +833,10 @@ struct Controller::Impl {
       *next = Clock::now() + std::chrono::seconds(1);
   }
 
-  void Tick() {
+  bool Tick() {
     std::lock_guard tick(tick_mutex);
-    if (stopping_.load()) return;
+    if (stopping_.load()) return false;
+    bool lan_progress = false;
     ResolveJob job;
     bool has_job = false;
     std::vector<std::shared_ptr<Gesture>> gestures;
@@ -838,7 +866,7 @@ struct Controller::Impl {
       if (!Active(gesture) || gesture->cancelled) continue;
       if (gesture->start_pending && !gesture->sender) StartSender(gesture);
       if (!Active(gesture) || gesture->cancelled) continue;
-      Pump(gesture);
+      lan_progress |= Pump(gesture);
       CheckSender(gesture);
       if (gesture->kind == Gesture::Kind::kViewerImport && gesture->sender_finished &&
           gesture->destination_confirmed && !gesture->failed && Active(gesture)) {
@@ -855,6 +883,7 @@ struct Controller::Impl {
       }
     }
     Expire();
+    return lan_progress;
   }
   // ---- host-side control handlers ----------------------------------------
 
@@ -1592,9 +1621,12 @@ struct Controller::Impl {
       const auto handler = gesture->handler;
       const auto remote = gesture->remote;
       session = std::make_unique<file_transfer::Session>(
-          [this, handler, remote](const char*, const char* data,
+          [this, handler, remote, weak = std::weak_ptr<Gesture>(gesture)](const char*, const char* data,
                                   std::size_t size) {
             if (stopping_.load() || !callbacks.send_file) return -1;
+            const auto current = weak.lock();
+            if (!current || current->cancelled) return -1;
+            if (current->link && current->link->Write(data, size)) return 0;
             return callbacks.send_file(handler, remote, kFileStream, data,
                                        size);
           },
@@ -1624,28 +1656,36 @@ struct Controller::Impl {
     }
     if (!sender->Start(source.path, source.name, Clock::now(), source.id)) {
       FailSender(gesture, "open_failed");
+    } else if (callbacks.open_lan && source.size >= file_transfer::LanFileStream::kMinBytes &&
+               source.name.size() <= file_transfer::LanFileStream::kMaxNameBytes) {
+      gesture->link = callbacks.open_lan(gesture->handler, gesture->remote,
+                                         sender->Snapshot(), gesture->id);
     }
   }
 
-  void Pump(const std::shared_ptr<Gesture>& gesture) {
+  bool Pump(const std::shared_ptr<Gesture>& gesture) {
     file_transfer::Session* sender = nullptr;
     file_transfer::Session* receiver = nullptr;
     {
       std::lock_guard lock(mutex);
       sender = gesture->sender.get();
       receiver = gesture->receiver.get();
-      if (gesture->cancelled) return;
+      if (gesture->cancelled) return false;
     }
     // One chunk per 2 ms tick caps a drop at ~31 MiB/s even on a fast LAN.
     // Yield after 512 KiB so other gestures and pending control work run.
+    bool lan_progress = false;
     if (sender) {
       for (int i = 0; i < 8; ++i) {
         if (stopping_.load() || gesture->cancelled || !Active(gesture) ||
-            !callbacks.authorized(gesture->handler, gesture->remote) ||
-            !sender->PumpWithBuffer(send_packet)) break;
+            !callbacks.authorized(gesture->handler, gesture->remote)) break;
+        if (!(gesture->link ? gesture->link->Pump(*sender, send_packet, false)
+                            : sender->PumpWithBuffer(send_packet))) break;
+        lan_progress |= gesture->link && gesture->link->Active();
       }
     }
     if (receiver) receiver->Pump();
+    return lan_progress;
   }
 
   void CheckSender(const std::shared_ptr<Gesture>& gesture) {
@@ -1663,6 +1703,7 @@ struct Controller::Impl {
         snapshot.status == file_transfer::Status::Idle) {
       return;
     }
+    gesture->link.reset();
     if (snapshot.status != file_transfer::Status::Completed) {
       FailSender(gesture, "transfer_failed");
       return;
@@ -2541,6 +2582,11 @@ bool Controller::HandleFileData(PeerEventHandler* handler,
                                 const std::string& remote, const char* data,
                                 std::size_t size) {
   return impl_->HandleFileData(handler, remote, data, size);
+}
+
+file_transfer::Deliver Controller::LanReceiver(PeerEventHandler* handler, const std::string& remote,
+                                              uint32_t gesture, uint32_t file_id, uint64_t total) {
+  return impl_->LanReceiver(handler, remote, gesture, file_id, total);
 }
 
 bool Controller::HandleAck(PeerEventHandler* handler, const std::string& remote,

@@ -294,6 +294,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
        source_id == web_clipboard::kStream))
     return;
   // MiniRTC reports the browser's reliable control channel as data-stream.
+  if (source_id == runtime->control_data_label_ &&
+      runtime->transfers_.HandleLanControl(data, size, handler, remote_id)) return;
   if ((source_id == runtime->control_data_label_ || source_id == kWebControlStream) &&
       runtime->transfers_.HandleBrowser(data, size, handler, remote_id)) return;
   if (source_id == web_clipboard::kStream) {
@@ -1177,7 +1179,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (remote_action.type == ControlType::host_infomation) {
     if (source_id == runtime->control_data_label_ || source_id == kWebControlStream) {
       runtime->transfers_.SetBrowserSupport(handler, remote_id,
-          remote_action.i.supports_file_browser, remote_action.i.supports_file_pause);
+          remote_action.i.supports_file_browser, remote_action.i.supports_file_pause,
+          source_id == runtime->control_data_label_
+              ? std::optional{remote_action.i.supports_lan_file_stream} : std::nullopt);
       runtime->transfers_.SetShellDragSupport(handler, remote_id,
           remote_action.i.supports_shell_file_drag);
       runtime->clipboard_.SetFileSupport(remote_id, handler,

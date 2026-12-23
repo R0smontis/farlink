@@ -143,6 +143,13 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
           }, [this, remote, weak] {
             const auto session = weak.lock();
             return FileSessionActive(remote, session) && session->SharingAllowed();
+          }, [this, remote, weak](const file_transfer::SendState& file, uint32_t token)
+                  -> std::shared_ptr<file_transfer::LanSend> {
+            const auto session = weak.lock();
+            if (!FileSessionActive(remote, session) || !session->SharingAllowed()) return {};
+            const auto events = session->events.lock();
+            return owner_.transfers_.OpenScopedSend(events.get(), remote, file,
+                                                    {file_transfer::LanTarget::Paste, token});
           });
       slot = std::move(session);
     }
@@ -212,6 +219,24 @@ void ClipboardController::ReceiveFiles(const char* data, size_t size, const std:
       return;
   }
   session->transfer->Receive(data, size);
+}
+
+file_transfer::Deliver ClipboardController::LanReceiver(PeerEventHandler* source,
+    const std::string& remote, uint32_t token, uint32_t id, uint64_t total) {
+  std::shared_ptr<FileSession> session;
+  {
+    std::lock_guard lock(file_sessions_mutex_);
+    const auto it = file_sessions_.find(remote);
+    if (it == file_sessions_.end()) return {};
+    session = it->second;
+  }
+  if (!FileSessionActive(remote, session) || session->events.lock().get() != source ||
+      session->published_offer_authorized_ != token || !session->SharingAllowed() ||
+      !session->transfer->CanReceiveLan(token, id, total)) return {};
+  return [this, session, remote, token](const char* data, size_t size) {
+    return FileSessionActive(remote, session) && session->published_offer_authorized_ == token &&
+           session->SharingAllowed() && session->transfer->ReceiveLanChunk(token, data, size);
+  };
 }
 
 void ClipboardController::SendLocalFiles(bool changed) {

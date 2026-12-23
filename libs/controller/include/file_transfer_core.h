@@ -257,6 +257,21 @@ class Session {
     return (ack.flags & 2) == 0;
   }
   bool Sending() const { return Snapshot().status == Status::Sending; }
+  // The ordered file stream has closed, and its receiver has supplied the
+  // exact contiguous offset it accepted. Only the sender's pump may rewind.
+  bool ResumeAt(uint32_t id, uint64_t offset, Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (closed_ || !outgoing_ || outgoing_->id != id) return false;
+    auto& file = *outgoing_;
+    if (offset < file.acked || offset > file.sent || offset >= file.total ||
+        offset % kFileChunkSize != 0) return false;
+    file.input.clear();
+    if (!file.input.seekg(static_cast<std::streamoff>(offset))) return false;
+    file.sent = file.acked = state_.acknowledged = offset;
+    file.last = file.holding = false;
+    file.updated = now;
+    return true;
+  }
   SendState Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return state_;

@@ -8,9 +8,11 @@
 #define _CLIPBOARD_FILE_TRANSFER_H_
 
 #include <file_transfer_core.h>
+#include "gui/features/file_transfer/lan_file_link.h"
 #include "clipboard_file_promise.h"
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -37,11 +39,16 @@ class ClipboardFileTransfer {
     bool offered = false;
   };
   using OnReceiveProgress = std::function<void(const ReceiveProgress&)>;
+  using OpenLan = std::function<std::shared_ptr<file_transfer::LanSend>(
+      const file_transfer::SendState&, uint32_t)>;
   ClipboardFileTransfer(Send send, Begin begin, Offer offer, Progress progress = {},
-                        OnReceiveProgress receive_progress = {}, std::function<bool()> allowed = {});
+                        OnReceiveProgress receive_progress = {}, std::function<bool()> allowed = {},
+                        OpenLan open_lan = {});
   ~ClipboardFileTransfer();
   void Copy(std::vector<std::string> paths);
   void Receive(const char* data, size_t size);
+  bool CanReceiveLan(uint32_t token, uint32_t id, uint64_t total);
+  bool ReceiveLanChunk(uint32_t token, const char* data, size_t size);
   bool Paste(uint32_t token);
   // During blur, admit only the receive half of the explicitly requested paste.
   bool CanContinuePaste(const char* data, size_t size, uint32_t published_token) const;
@@ -59,6 +66,7 @@ class ClipboardFileTransfer {
   void Run();
   void StartCopy(const std::vector<std::string>& paths);
   void Handle(const std::string& packet);
+  bool HandleChunk(uint32_t token, const char* data, size_t size);
   bool SendPacket(uint8_t type, uint32_t token, const char* data = nullptr, size_t size = 0);
   void ResetIncoming();
   void ResetOutgoing(file_transfer::Status status = file_transfer::Status::Cancelled);
@@ -73,11 +81,18 @@ class ClipboardFileTransfer {
   Progress progress_;
   OnReceiveProgress receive_progress_;
   std::function<bool()> allowed_;
+  OpenLan open_lan_;
   std::mutex mutex_, stop_mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;
   size_t queued_bytes_ = 0;
-  std::deque<std::string> packets_;
+  struct Packet {
+    std::string bytes;
+    std::unique_ptr<std::promise<bool>> consumed;
+    uint32_t token = 0;
+  };
+  std::deque<Packet> packets_;
+  std::map<uint32_t, uint64_t> requested_files_;  // mutex_, only during a native paste
   std::deque<uint32_t> cancellations_;
   std::optional<std::vector<std::string>> copy_;
   uint32_t paste_ = 0;
@@ -86,6 +101,7 @@ class ClipboardFileTransfer {
   std::atomic<uint32_t> requested_receive_token_{0};
   // Worker thread only below.
   std::unique_ptr<file_transfer::Session> outgoing_, incoming_;
+  std::shared_ptr<file_transfer::LanSend> link_;
   std::vector<Item> items_;
   size_t next_ = 0;
   uint32_t send_token_ = 0, receive_token_ = 0, offered_send_token_ = 0;

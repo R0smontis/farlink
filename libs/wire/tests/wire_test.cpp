@@ -334,6 +334,7 @@ int main() {
     capable.i.supports_power_actions = true;
     capable.i.supports_shell_file_drag = true;
     capable.i.supports_file_pause = true;
+    capable.i.supports_lan_file_stream = true;
     capable.i.accepts_host_mute_status = true;
     const auto capable_json = capable.to_json();
     crossdesk::RemoteAction parsed_capable{};
@@ -341,6 +342,7 @@ int main() {
                      parsed_capable.i.supports_relative_mouse,
                  "supports_relative_mouse must survive a JSON round trip");
     ok &= Expect(parsed_capable.i.trackpad_backend == 2, "precision HID capability lost");
+    ok &= Expect(parsed_capable.i.supports_lan_file_stream, "file stream capability lost");
     ok &= Expect(parsed_capable.i.supports_power_actions,
                  "host power actions must survive negotiation");
     ok &= Expect(parsed_capable.i.supports_file_pause, "file pause capability must survive negotiation");
@@ -357,6 +359,7 @@ int main() {
     ok &= Expect(legacy_host.from_json(
                      "{\"type\":3,\"host_info\":{\"host_name\":\"Old\","
                      "\"display_num\":0,\"displays\":[]}}") &&
+                     !legacy_host.i.supports_lan_file_stream &&
                      legacy_host.i.trackpad_backend == 0 && !legacy_host.i.supports_relative_mouse,
                  "host info without the capability must default to unsupported");
     ok &= Expect(!legacy_host.i.supports_power_actions,

@@ -5,14 +5,18 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "file_transfer.h"
+#include "lan_file_link.h"
 #include <file_browser.h>
 #include "runtime/remote_session.h"
 #include "shell_drag_notice.h"
@@ -51,7 +55,14 @@ class FileTransferManager {
   FileBrowser& browser() { return browser_; }
   bool OpenBrowser(const std::string& remote);
   void SetBrowserSupport(PeerEventHandler* handler, const std::string& remote,
-                         bool supported, bool pause_supported);
+                         bool supported, bool pause_supported, std::optional<bool> lan_stream);
+  std::shared_ptr<file_transfer::LanSend> OpenScopedSend(
+      PeerEventHandler* handler, const std::string& remote,
+      const file_transfer::SendState& file, file_transfer::LanTarget target);
+  void NoteLanRoute(PeerEventHandler* handler, const std::string& remote,
+                    std::string_view local, std::string_view peer, bool encrypted = true);
+  bool HandleLanControl(const char* data, size_t size, PeerEventHandler* handler,
+                        const std::string& remote);
   bool PauseSupported(const std::string& remote);
   bool PauseBrowserTransfer(const std::string& remote, uint32_t file_id, bool paused);
   bool BrowserSupported(const std::string& remote);
@@ -84,6 +95,7 @@ class FileTransferManager {
  private:
   struct Sender {
     std::shared_ptr<file_transfer::Session> session;
+    std::shared_ptr<file_transfer::LanSend> link;
     std::shared_ptr<PeerEventHandler> handler;
     std::string remote;
     uint64_t host_ticket = 0;
@@ -134,6 +146,25 @@ class FileTransferManager {
   std::vector<std::future<void>> workers_;
   std::atomic<bool> stopping_{false};
   std::unordered_map<uint32_t, Sender> senders_;
+  struct RouteState {
+    file_transfer::LanNegotiation negotiation;
+    std::chrono::steady_clock::time_point retry_after{};
+    // The slot survives a disconnect until its worker exits. A replacement
+    // session may already be receiving the same numeric ID by then.
+    struct Reader { std::weak_ptr<file_transfer::LanFileStream> stream; };
+    std::map<uint32_t, std::shared_ptr<Reader>> readers;
+    struct Writer { std::weak_ptr<file_transfer::LanSend> link; uint64_t ticket; };
+    std::map<uint32_t, Writer> writers;
+  };
+  using RouteKey = std::pair<PeerEventHandler*, std::string>;
+  std::map<RouteKey, RouteState> routes_;  // sessions_mutex_
+  std::condition_variable route_ready_;
+  void StartLanSend(const BrowserPeer& peer, const std::string& remote,
+                    const std::shared_ptr<file_transfer::LanSend>& link,
+                    const file_transfer::SendState& file, file_transfer::LanTarget target = {});
+  void StopStreamsLocked(PeerEventHandler* handler, const std::string& remote);
+  void StartLanReader(const file_transfer::LanOffer& offer, const BrowserPeer& peer,
+                      const std::string& remote, const std::shared_ptr<RemoteSession>& props);
   std::unordered_map<PeerEventHandler*, std::unordered_map<std::string, Receiver>> receivers_;
   std::unordered_map<PeerEventHandler*, std::set<std::string>> disconnected_;
   std::set<std::string> pending_clipboard_resets_;

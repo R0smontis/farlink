@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 
 #include "gui/features/clipboard/clipboard_file_transfer.h"
+#include "filesystem_utf8.h"
 #include "gui/features/file_transfer/shell_drag_commit.h"
 #include "gui/features/file_transfer/shell_drag_controller.h"
 #include "gui/features/file_transfer/shell_drag_notice.h"
@@ -109,6 +110,43 @@ std::set<std::string> FileContents(const fs::path& directory) {
   return contents;
 }
 
+namespace ft = crossdesk::file_transfer;
+
+// Exercise the same TLS stream as the file manager. Only the small control
+// messages are delivered inline to make the test independent of MiniRTC.
+struct LocalStream {
+  std::future<void> reader;
+  std::atomic<unsigned> chunks{0};
+  unsigned interrupt_after = 0;
+  std::shared_ptr<ft::LanSend> Connect(const ft::SendState& file, ft::LanTarget target,
+                                       ft::Deliver deliver) {
+    if (!deliver) return {};
+    const ft::LanRoute loopback{"127.0.0.1", "127.0.0.1"};
+    auto link = std::make_shared<ft::LanSend>();
+    link->Start(loopback, file, [&](const nlohmann::json& request) {
+      auto offer = ft::LanOffer::Parse(nlohmann::json::parse(request.dump()));
+      if (!offer || offer->target.kind != target.kind || offer->target.token != target.token)
+        return false;
+      reader = std::async(std::launch::async, [this, loopback, offer, link, deliver] {
+        auto stream = ft::LanFileStream::Create(loopback);
+        if (!stream) return;
+        offer->Receive(*stream, [&](const nlohmann::json& response) {
+          link->Reply(nlohmann::json::parse(response.dump()));
+          return true;
+        }, [&](const char* data, size_t size) {
+          if (!deliver(data, size)) return false;
+          if (++chunks == interrupt_after) stream->Stop();
+          return true;
+        });
+      });
+      return true;
+    }, target);
+    return link->Active() ? link : nullptr;
+  }
+  void Wait() { if (reader.valid()) reader.get(); }
+  ~LocalStream() { Wait(); }
+};
+
 struct Harness {
   Harness(const fs::path& root) {
     const auto state = root / "state";
@@ -119,6 +157,15 @@ struct Harness {
     downloads = root / "Downloads";
 
     Controller::Callbacks viewer_callbacks;
+    viewer_callbacks.open_lan = [this](PeerEventHandler*, const std::string&,
+        const ft::SendState& file, uint32_t token) -> std::shared_ptr<ft::LanSend> {
+      if (!use_lan) return {};
+      Expect(!host_controller->LanReceiver(b_handler, "viewer", token + 1, file.id, file.total) &&
+             !host_controller->LanReceiver(b_handler, "viewer", token, file.id, file.total + 1),
+             "TLS drag rejects wrong gesture and size");
+      return stream.Connect(file, {ft::LanTarget::Drag, token},
+          host_controller->LanReceiver(b_handler, "viewer", token, file.id, file.total));
+    };
     viewer_callbacks.events = [this](const std::string&) { return a_handler; };
     viewer_callbacks.authorized = [this](PeerEventHandler*, const std::string&) {
       return viewer_allowed;
@@ -281,6 +328,8 @@ struct Harness {
   std::vector<Notice> host_notices;
   std::unique_ptr<Controller> viewer;
   std::unique_ptr<Controller> host_controller;
+  bool use_lan = false;
+  LocalStream stream;
 };
 
 void TestProtocol() {
@@ -601,13 +650,15 @@ void TestDropSameNameMultiFile() {
          "a specific shell folder takes priority over both fallbacks");
 }
 
-void TestClipboardPasteAfterBlur(bool revoke) {
+void TestClipboardPasteAfterBlur(bool revoke, bool lan = false, unsigned interrupt_after = 0) {
   using Transfer = crossdesk::ClipboardFileTransfer;
   using Promise = std::shared_ptr<crossdesk::ClipboardFilePromise>;
   using namespace std::chrono_literals;
   TempDir temp("deferred-paste");
   const auto source = temp.path / "report.txt";
-  const std::string contents(crossdesk::kFileChunkSize * 2 + 17, 'a');
+  const std::string contents(crossdesk::kFileChunkSize * (lan ? 32 : 2) + 17, 'a');
+  LocalStream stream;
+  stream.interrupt_after = interrupt_after;
   WriteFile(source, contents);
 
   std::atomic<bool> focused{true};
@@ -650,11 +701,20 @@ void TestClipboardPasteAfterBlur(bool revoke) {
     return true;
   }, [] { return std::optional<uint64_t>{}; }, [](Promise pending, uint64_t, uint32_t) {
     pending->Cancel();
+  }, {}, {}, {}, [&](const ft::SendState& file, uint32_t token) -> std::shared_ptr<ft::LanSend> {
+    if (!lan || !destination.CanReceiveLan(token, file.id, file.total) ||
+        destination.CanReceiveLan(token + 1, file.id, file.total) ||
+        destination.CanReceiveLan(token, file.id, file.total + 1)) return {};
+    return stream.Connect(file, {ft::LanTarget::Paste, token}, [&, token](const char* data, size_t size) {
+      return destination.ReceiveLanChunk(token, data, size);
+    });
   });
   sender = &origin;
   origin.Copy({PathText(source)});
   if (Expect(offer.wait_for(2s) == std::future_status::ready, "remote clipboard offer received")) {
     const auto pending = offer.get();
+    Expect(!destination.CanReceiveLan(published, pending->entries()[0].id, contents.size()),
+           "an unrequested clipboard offer cannot open a LAN stream");
     focused = false;
     std::string cancel(5, '\0');
     cancel[0] = 5;
@@ -683,8 +743,15 @@ void TestClipboardPasteAfterBlur(bool revoke) {
       if (!revoke && Expect(done.wait_for(2s) == std::future_status::ready && done.get(),
                             "blurred paste completes with the exact byte count")) {
         const auto files = pending->Wait();
-        Expect(chunks >= 3 && files && files->paths.size() == 1 &&
-                   ReadFile(fs::u8path(files->paths.front())) == contents,
+        // The clipboard worker publishes completion inside deliver(). The TLS
+        // reader only counts the accepted packet after deliver() returns.
+        stream.Wait();
+        const unsigned total_chunks = lan ? 33u : 3u;
+        const unsigned tls_chunks = !lan ? 0u : interrupt_after ? interrupt_after : total_chunks;
+        Expect(stream.chunks == tls_chunks, "paste accepts exactly the negotiated TLS chunks");
+        Expect(chunks == total_chunks - tls_chunks, "paste resumes with only the remaining RTC chunks");
+        Expect(files && files->paths.size() == 1 &&
+                   ReadFile(crossdesk::PathFromUtf8(files->paths.front())) == contents,
                "multi-chunk paste delivers the actual copied bytes");
         Expect(!admitted(cancel), "completion ends blurred authorization");
       }
@@ -693,7 +760,31 @@ void TestClipboardPasteAfterBlur(bool revoke) {
     Expect(!destination.Paste(published) && !admitted(cancel), "a cancelled token cannot restart");
   }
   origin.Stop();
+  stream.Wait();
   destination.Stop();
+}
+
+void TestLanDrop(unsigned interrupt_after = 0) {
+  TempDir temp("lan-drop");
+  Harness harness(temp.path / "state");
+  harness.use_lan = true;
+  harness.stream.interrupt_after = interrupt_after;
+  const auto source = temp.path / "large.dat";
+  const std::string content(32 * crossdesk::kFileChunkSize + 99, 'a');
+  WriteFile(source, content);
+  fs::create_directories(harness.downloads);
+  harness.host_directory = PathText(harness.downloads);
+  Expect(harness.viewer->DropLocalFiles("host", {PathText(source)}, 0, .4f, .6f, false),
+         "LAN drop accepted");
+  for (int attempt = 0; attempt < 2000 && FileCount(harness.downloads) == 0; ++attempt) {
+    harness.Pump(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  harness.stream.Wait();
+  const auto tls_chunks = interrupt_after ? interrupt_after : 33u;
+  Expect(harness.sent_chunks == 33 - tls_chunks && harness.stream.chunks == tls_chunks &&
+             ReadFile(harness.downloads / "large.dat") == content && fs::exists(source),
+         "LAN drop honors the gesture destination and preserves the source");
 }
 
 void TestAppKitPoints() {
@@ -1015,6 +1106,10 @@ int main() {
   TestDropSameNameMultiFile();
   TestClipboardPasteAfterBlur(false);
   TestClipboardPasteAfterBlur(true);
+  TestClipboardPasteAfterBlur(false, true);
+  TestClipboardPasteAfterBlur(false, true, 5);
+  TestLanDrop();
+  TestLanDrop(5);
   TestAppKitPoints();
   TestBatchedDrop(false);
   TestBatchedDrop(true);

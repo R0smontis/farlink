@@ -762,6 +762,21 @@ function setup_targets()
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/lan_route_test.cpp")
 
+    target("lan_file_stream_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_defines("ASIO_STANDALONE")
+        add_packages("asio", "openssl3", "nlohmann_json")
+        add_deps("crossdesk_wire")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "libs/controller/include")
+        add_files("apps/desktop/tests/lan_file_stream_test.cpp",
+            "apps/desktop/src/gui/features/file_transfer/lan_file_link.cpp",
+            "apps/desktop/src/gui/features/file_transfer/lan_file_stream.cpp")
+        if is_os("windows") then
+            add_syslinks("Ws2_32", "Crypt32", "Advapi32")
+        end
+
     target("lan_presence_test")
         set_kind("binary")
         set_default(false)
@@ -1312,16 +1327,19 @@ function setup_targets()
     target("shell_drag_test")
         set_kind("binary")
         set_default(false)
-        set_languages("c++17")
+        set_languages("c++20")
         add_deps("crossdesk_wire")
-        add_packages("nlohmann_json")
+        add_defines("ASIO_STANDALONE")
+        add_packages("asio", "openssl3", "nlohmann_json")
         add_includedirs("apps/desktop/src", "apps/desktop/src/common",
             "apps/desktop/src/tools", "libs/controller/include")
         add_files("apps/desktop/tests/shell_drag_test.cpp",
+            "apps/desktop/src/gui/features/file_transfer/lan_file_link.cpp",
+            "apps/desktop/src/gui/features/file_transfer/lan_file_stream.cpp",
             "apps/desktop/src/gui/features/file_transfer/shell_drag_*.cpp",
             "apps/desktop/src/gui/features/clipboard/clipboard_file_transfer.cpp",
             "apps/desktop/src/tools/clipboard_file_promise.cpp")
-        if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid") end
+        if is_os("windows") then add_syslinks("Shell32", "Ole32", "Uuid", "Ws2_32", "Crypt32", "Advapi32") end
 
     if is_os("linux") then
         target("linux_x11_capture_recovery_test")
@@ -1798,6 +1816,7 @@ function setup_targets()
             "apps/desktop/src/gui/features/clipboard/*.cpp",
             "apps/desktop/src/gui/features/devices/*.cpp",
             "apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp",
+            "apps/desktop/src/gui/features/file_transfer/lan_file_*.cpp",
             "apps/desktop/src/gui/features/file_transfer/shell_drag_commit.cpp",
             "apps/desktop/src/gui/features/file_transfer/shell_drag_controller.cpp",
             "apps/desktop/src/gui/features/file_transfer/shell_drag_protocol.cpp",

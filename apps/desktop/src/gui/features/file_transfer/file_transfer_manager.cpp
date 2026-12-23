@@ -124,8 +124,6 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
 FileTransferManager::~FileTransferManager() { Shutdown(); }
 
 void FileTransferManager::Shutdown() {
-  if (shell_drag_) shell_drag_->Stop();
-  browser_.Stop();
   std::vector<std::future<void>> workers;
   {
     std::lock_guard lock(workers_mutex_);
@@ -134,12 +132,25 @@ void FileTransferManager::Shutdown() {
   }
   {
     std::lock_guard lock(sessions_mutex_);
-    for (auto& [id, sender] : senders_) sender.session->Cancel();
+    for (auto& [id, sender] : senders_) {
+      sender.link->Stop();
+      sender.session->Cancel();
+    }
+    for (auto& [key, state] : routes_) {
+      for (auto& [id, writer] : state.writers)
+        if (auto link = writer.link.lock()) link->Stop();
+      for (auto& [id, reader] : state.readers)
+        if (auto stream = reader->stream.lock()) stream->Stop();
+    }
+    routes_.clear();
+    route_ready_.notify_all();
     for (auto& [handler, peers] : receivers_)
       for (auto& [id, receiver] : peers) receiver.session->Cancel();
     receivers_.clear();
   }
   wake_.notify_all();
+  if (shell_drag_) shell_drag_->Stop();
+  browser_.Stop();
   for (auto& worker : workers) worker.wait();
 }
 
@@ -234,8 +245,9 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
                    : owner_.HostFileTransferTicket(file.remote_id) == file.host_ticket &&
                          browser_.Generation(file.remote_id) == file.host_generation;
     };
+    auto link = std::make_shared<file_transfer::LanSend>();
     auto session = std::make_shared<file_transfer::Session>(
-        [this, peer, events, file, props](const char*, const char* data, size_t size) {
+        [this, peer, events, file, props, link](const char*, const char* data, size_t size) {
           if (!peer || !events || (props ? props->closing_ || props->watch_only_ ||
                                              props->view_only_locked_
                                         : owner_.HostFileTransferTicket(file.remote_id) != file.host_ticket ||
@@ -243,6 +255,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
             return -1;
           auto callback = events->EnterCallback();
           if (!callback || !events->DataAllowed()) return -1;
+          if (link->Write(data, size)) return 0;
           const auto wire_id = events->WireId(file.remote_id);
           return PeerSendReliableDataFrameToPeer(
               peer, data, size, file.file_label.c_str(),
@@ -266,6 +279,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
     }
     const auto name = file.file_path.filename().u8string();
     bool started = false;
+    const Sender sender{session, link, events, file.remote_id, file.host_ticket};
     {
       std::lock_guard lock(sessions_mutex_);
       const auto closed = disconnected_.find(events.get());
@@ -275,7 +289,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           !disconnected && !file.remote_id.empty() && allowed()) {
         started = session->Start(file.file_path, std::string(name.begin(), name.end()),
                                  file_transfer::Session::Clock::now(), id);
-        if (started) senders_.emplace(id, Sender{session, events, file.remote_id, file.host_ticket});
+        if (started) senders_.emplace(id, sender);
       }
     }
     uint64_t previous = UINT64_MAX;
@@ -293,6 +307,9 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
       }
     }
     if (started) {
+      if (file.file_label == kFileStream && name.size() <= file_transfer::LanFileStream::kMaxNameBytes)
+        StartLanSend({events, file.host_ticket}, file.remote_id, link, session->Snapshot());
+      sample_time = std::chrono::steady_clock::now();
       std::vector<char> packet;
       uint32_t pump_iter = 0;
       bool paused = false;
@@ -323,8 +340,11 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           if (held) ProcessQueue(props);
         }
         if (cancelled) session->CancelSend();
-        else if (stopping_ || !events->IsActive() || !allowed()) session->Cancel();
-        const bool pumped = session->PumpWithBuffer(packet, file_transfer::Session::Clock::now(), paused);
+        else if (stopping_ || !events->IsActive()) session->Cancel();
+        // Every write checks the current ticket immediately before sending.
+        // Recheck here only while idle (paused, awaiting ACKs or handoff).
+        const bool pumped = link->Pump(*session, packet, paused);
+        if (!pumped && session->Sending() && !allowed()) session->Cancel();
         progress = session->Snapshot();
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = now - sample_time;
@@ -407,7 +427,13 @@ bool FileTransferManager::CancelSend(uint32_t file_id) {
       if (props && cancel(props->file_transfer_)) { cancelled = true; break; }
     }
   }
-  if (cancelled) wake_.notify_all();
+  if (cancelled) {
+    std::lock_guard lock(sessions_mutex_);
+    const auto it = senders_.find(file_id);
+    if (it != senders_.end()) it->second.link->Stop();
+    route_ready_.notify_all();
+    wake_.notify_all();
+  }
   return cancelled;
 }
 
@@ -591,6 +617,16 @@ void FileTransferManager::SetControllerWatchOnly(const std::string& remote,
 
 void FileTransferManager::CancelPeer(PeerEventHandler* handler, const std::string& remote,
                                     bool revoke_host) {
+  {
+    std::lock_guard lock(sessions_mutex_);
+    // Close the fast path before waiting on a drag worker that may be writing.
+    StopStreamsLocked(handler, remote);
+    std::erase_if(routes_, [&](const auto& row) {
+      return row.first.first == handler && (remote.empty() || row.first.second == remote);
+    });
+    if (!revoke_host) disconnected_[handler].insert(remote);
+    route_ready_.notify_all();
+  }
   if (revoke_host && shell_drag_) shell_drag_->RevokeHosted(handler, remote);
   else if (shell_drag_) shell_drag_->Disconnect(handler, remote);
   {
@@ -606,7 +642,6 @@ void FileTransferManager::CancelPeer(PeerEventHandler* handler, const std::strin
     }
   }
   std::lock_guard lock(sessions_mutex_);
-  if (!revoke_host) disconnected_[handler].insert(remote);
   for (auto& [id, sender] : senders_)
     if (sender.handler.get() == handler && (remote.empty() || sender.remote == remote)) sender.session->Cancel();
   const auto it = receivers_.find(handler);
@@ -647,7 +682,7 @@ void FileTransferManager::Poll() {
 }
 
 void FileTransferManager::SetBrowserSupport(PeerEventHandler* handler,
-    const std::string& remote, bool supported, bool pause_supported) {
+    const std::string& remote, bool supported, bool pause_supported, std::optional<bool> lan_stream) {
   const auto props = owner_.FindRemoteSession(remote);
   const auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || events.get() != handler || !events->DataAllowed()) return;
@@ -660,6 +695,17 @@ void FileTransferManager::SetBrowserSupport(PeerEventHandler* handler,
   else browser_supported_.erase(remote);
   if (supported && pause_supported) pause_supported_.insert(remote);
   else pause_supported_.erase(remote);
+  if (lan_stream.has_value()) {
+    std::lock_guard sessions(sessions_mutex_);
+    const auto closed = disconnected_.find(handler);
+    if (stopping_ || (closed != disconnected_.end() &&
+        (closed->second.count("") || closed->second.count(remote)))) return;
+    auto& state = routes_[{handler, remote}];
+    const bool enabled = supported && *lan_stream;
+    if (!enabled && state.negotiation.Ready()) StopStreamsLocked(handler, remote);
+    state.negotiation.supported = enabled;
+    route_ready_.notify_all();
+  }
 }
 
 void FileTransferManager::BindBrowserPeer(const std::string& remote, const BrowserPeer& peer) {
@@ -928,6 +974,10 @@ FileTransferManager::MakeShellDragController() {
              const char* label, const char* data, size_t size) {
         return SendShellFileFrame(handler, remote, label, data, size);
       };
+  callbacks.open_lan = [this](PeerEventHandler* handler, const std::string& remote,
+                              const file_transfer::SendState& file, uint32_t gesture) {
+    return OpenScopedSend(handler, remote, file, {file_transfer::LanTarget::Drag, gesture});
+  };
   callbacks.files_at = [](shell_drag::Point point) {
     auto files = shell_drag::FilesAt(point);
     if (TraceShellDrag()) LOG_INFO("Shell drag source hit: x={}, y={}, files={}", point.x, point.y, files.size());

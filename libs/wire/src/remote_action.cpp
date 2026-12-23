@@ -160,6 +160,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_high_fps = false;
   info.supports_file_browser = false;
   info.supports_file_pause = false;
+  info.supports_lan_file_stream = false;
   info.supports_shell_file_drag = false;
   info.supports_file_clipboard = false;
   info.file_clipboard_version = 0;
@@ -598,6 +599,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_high_fps", action.i.supports_high_fps},
           {"supports_file_browser", action.i.supports_file_browser},
           {"supports_file_pause", action.i.supports_file_pause},
+          {"lan_file_stream", action.i.supports_lan_file_stream},
           {"supports_shell_file_drag", action.i.supports_shell_file_drag},
           {"supports_file_clipboard", action.i.supports_file_clipboard},
           {"file_clipboard_version", action.i.file_clipboard_version},
@@ -1137,6 +1139,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_file_browser", false);
         output.i.supports_file_pause =
             host_info_object.value("supports_file_pause", false);
+        output.i.supports_lan_file_stream =
+            host_info_object.value("lan_file_stream", nlohmann::json{}) == true;
         output.i.supports_shell_file_drag =
             host_info_object.value("supports_shell_file_drag", false);
         output.i.supports_file_clipboard =

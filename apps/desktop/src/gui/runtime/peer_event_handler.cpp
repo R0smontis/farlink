@@ -430,6 +430,14 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
     }
   }
   uint64_t controller_instance = 0;
+  // Direct sessions are admitted only after encrypted data is ready. The
+  // TLS signalling socket already knows both addresses before the first stats.
+  if (status == MiniRtcConnectionConnected && handler->IsDirect()) {
+    if (auto session = handler->direct_.lock(); session && session->authorized && session->channel) {
+      runtime->transfers_.NoteLanRoute(handler, remote_id,
+          session->channel->local_address, session->channel->remote_address);
+    }
+  }
   if (!props) {
     if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
       if (!handler->DataAllowed()) return;
@@ -831,6 +839,13 @@ void PeerEventHandler::OnNetStatusReport(
 
   std::string remote_id = handler->ConnectionKey(user_id, user_id_size);
   auto props = runtime->FindRemoteSession(remote_id);
+  if (net_traffic_stats && !handler->IsDirect() && !runtime->unattended_host_ &&
+      (props ? props->peer_events_.get() : runtime->ControllerEvents(remote_id).get()) == handler) {
+    const bool lan = mode == MiniRtcTraversalLan;
+    runtime->transfers_.NoteLanRoute(handler, remote_id,
+        lan ? net_traffic_stats->local_endpoint : "", lan ? net_traffic_stats->remote_endpoint : "",
+        net_traffic_stats->audio_data_srtp_active);
+  }
   if (!props) {
     bool report_codecs = false;
     {
@@ -994,6 +1009,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_binary_input = true;
   action.i.supports_file_browser = UserSessionFeaturesAvailable();
   action.i.supports_file_pause = action.i.supports_file_browser;
+  action.i.supports_lan_file_stream = !unattended_host_ && action.i.supports_file_browser;
 #ifndef __OHOS__
   action.i.supports_file_clipboard = UserSessionFeaturesAvailable();
   action.i.file_clipboard_version = action.i.supports_file_clipboard ? 2 : 0;

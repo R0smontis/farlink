@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "shell_drag_folders.h"
+#include "lan_file_link.h"
 #include "shell_drag_notice.h"
 #include "platform/shell_file_drag.h"
 
@@ -65,6 +66,8 @@ class Controller {
     std::function<int(PeerEventHandler* handler, const std::string& remote,
                       const char* label, const char* data, std::size_t size)>
         send_file;
+    std::function<std::shared_ptr<file_transfer::LanSend>(PeerEventHandler*, const std::string&,
+        const file_transfer::SendState&, uint32_t)> open_lan;
     std::function<std::vector<std::string>(Point point)> files_at;
     std::function<std::string(Point point)> directory_at;
     std::function<std::string(UserFolder)> user_folder;
@@ -98,6 +101,8 @@ class Controller {
                      const char* data, std::size_t size);
   bool HandleFileData(PeerEventHandler* handler, const std::string& remote,
                       const char* data, std::size_t size);
+  file_transfer::Deliver LanReceiver(PeerEventHandler* handler, const std::string& remote,
+                                      uint32_t gesture, uint32_t file_id, uint64_t total);
   bool HandleAck(PeerEventHandler* handler, const std::string& remote,
                  const char* data, std::size_t size);
   void Disconnect(PeerEventHandler* handler, const std::string& remote);
