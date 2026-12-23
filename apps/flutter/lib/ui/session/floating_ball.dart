@@ -21,11 +21,12 @@ class FarlinkLogoMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      size: Size.square(size),
-      painter: _FarlinkAppMarkPainter(
-        monochromeColor: monochrome ? (color ?? const Color(0xFFFFFFFF)) : null,
-      ),
+    return Image.asset(
+      'assets/app_icon.png',
+      width: size,
+      height: size,
+      filterQuality: FilterQuality.medium,
+      color: monochrome ? (color ?? const Color(0xFFFFFFFF)) : null,
     );
   }
 }
@@ -46,83 +47,9 @@ class FarlinkAppIconBadge extends StatelessWidget {
     final radius = borderRadius ?? (size * 0.24);
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: Image.asset(
-        'assets/app_icon.png',
-        width: size,
-        height: size,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        errorBuilder: (_, _, _) => Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: const Color(0xFFFFFFFF),
-            borderRadius: BorderRadius.circular(radius),
-          ),
-          child: Center(child: FarlinkLogoMark(size: size * 0.68)),
-        ),
-      ),
+      child: FarlinkLogoMark(size: size),
     );
   }
-}
-
-class _FarlinkAppMarkPainter extends CustomPainter {
-  const _FarlinkAppMarkPainter({this.monochromeColor});
-
-  final Color? monochromeColor;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    // Geometry faithfully matching apps/flutter/macos/.../app_icon_1024.png
-    // and apps/flutter/android/.../ic_launcher.png (24x24 normalized grid).
-    final s = size.width / 24.0;
-    final lightBlue = monochromeColor ?? const Color(0xFF54C5F8);
-    final midBlue = monochromeColor != null
-        ? monochromeColor!.withValues(alpha: 0.84)
-        : const Color(0xFF29B6F6);
-    final darkBlue = monochromeColor != null
-        ? monochromeColor!.withValues(alpha: 0.64)
-        : const Color(0xFF01579B);
-
-    final upperRibbon = Path()
-      ..moveTo(14.316 * s, 2.0 * s)
-      ..lineTo(4.0 * s, 12.316 * s)
-      ..lineTo(7.176 * s, 15.492 * s)
-      ..lineTo(20.668 * s, 2.0 * s)
-      ..close();
-    canvas.drawPath(upperRibbon, Paint()..color = lightBlue..isAntiAlias = true);
-
-    final lowerUpperRibbon = Path()
-      ..moveTo(14.316 * s, 11.526 * s)
-      ..lineTo(8.764 * s, 17.078 * s)
-      ..lineTo(11.94 * s, 20.254 * s)
-      ..lineTo(20.668 * s, 11.526 * s)
-      ..close();
-    canvas.drawPath(
-      lowerUpperRibbon,
-      Paint()..color = lightBlue..isAntiAlias = true,
-    );
-
-    final foldDiamond = Path()
-      ..moveTo(8.764 * s, 17.078 * s)
-      ..lineTo(11.94 * s, 13.902 * s)
-      ..lineTo(15.116 * s, 17.078 * s)
-      ..lineTo(11.94 * s, 20.254 * s)
-      ..close();
-    canvas.drawPath(foldDiamond, Paint()..color = midBlue..isAntiAlias = true);
-
-    final lowerTail = Path()
-      ..moveTo(11.94 * s, 20.254 * s)
-      ..lineTo(15.116 * s, 17.078 * s)
-      ..lineTo(20.668 * s, 22.63 * s)
-      ..lineTo(14.316 * s, 22.63 * s)
-      ..close();
-    canvas.drawPath(lowerTail, Paint()..color = darkBlue..isAntiAlias = true);
-  }
-
-  @override
-  bool shouldRepaint(_FarlinkAppMarkPainter oldDelegate) =>
-      oldDelegate.monochromeColor != monochromeColor;
 }
 
 enum _FloatingBallEdge { left, right, top, bottom }

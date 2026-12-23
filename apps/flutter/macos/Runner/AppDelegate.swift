@@ -47,7 +47,8 @@ class AppDelegate: FlutterAppDelegate {
 
   private func installStatusItem() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let image = NSImage(systemSymbolName: "display", accessibilityDescription: "Farlink")
+    let image = NSImage(named: "StatusMark")
+    image?.size = NSSize(width: 21, height: 21)
     image?.isTemplate = true
     if let button = item.button {
       button.image = image ?? NSApp.applicationIconImage

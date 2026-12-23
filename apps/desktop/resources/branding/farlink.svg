@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Remote Control Icon - Offset Overlap">
+  <defs>
+    <linearGradient id="cyanGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00CFE8" />
+      <stop offset="100%" stop-color="#3AE8FF" />
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0052E0" />
+      <stop offset="100%" stop-color="#1484FF" />
+    </linearGradient>
+    <linearGradient id="overlapGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1FA8FF" />
+      <stop offset="100%" stop-color="#45C4FF" />
+    </linearGradient>
+    <path id="ribbon" d="M 12 12 A 16.97 16.97 0 0 1 12 -12 L 141 -141 A 16.97 16.97 0 0 1 165 -141 L 207 -99 A 16.97 16.97 0 0 1 207 -75 L 140 -8 A 11.31 11.31 0 0 0 140 8 L 207 75 A 16.97 16.97 0 0 1 207 99 L 165 141 A 16.97 16.97 0 0 1 141 141 Z" />
+    <clipPath id="clipBack">
+      <path d="M 12 12 A 16.97 16.97 0 0 1 12 -12 L 141 -141 A 16.97 16.97 0 0 1 165 -141 L 207 -99 A 16.97 16.97 0 0 1 207 -75 L 140 -8 A 11.31 11.31 0 0 0 140 8 L 207 75 A 16.97 16.97 0 0 1 207 99 L 165 141 A 16.97 16.97 0 0 1 141 141 Z" transform="translate(211, 213)" />
+    </clipPath>
+  </defs>
+  <use href="#ribbon" transform="translate(211, 213)" fill="url(#cyanGrad)" />
+  <use href="#ribbon" transform="translate(82, 300)" fill="url(#blueGrad)" />
+  <g clip-path="url(#clipBack)">
+    <use href="#ribbon" transform="translate(82, 300)" fill="url(#overlapGrad)" />
+  </g>
+</svg>
