@@ -25,13 +25,16 @@ struct ProbeEvidence {
       motion = 0;
       last = s;
     }
-    if (!s.eligible || !s.hidden || !s.window) return 0;
+    if (!s.eligible || !s.hidden || !s.window)
+      return 0;
     const int distance = std::max(std::abs(s.x - s.cx), std::abs(s.y - s.cy));
     int flags = s.clipped ? Confined : 0;
-    if (distance >= 24) away = true;
+    if (distance >= 24)
+      away = true;
     if (distance <= 12 && away) {
       flags |= Returned;
-      if (s.us - returned <= 500000) flags |= Repeated;
+      if (s.us - returned <= 500000)
+        flags |= Repeated;
       returned = s.us;
       away = false;
     }
@@ -46,7 +49,8 @@ struct ProbeEvidence {
     last = s;
     return flags;
   }
- private:
+
+private:
   ProbeSample last{}, anchor{};
   int64_t returned = -1000000, motion = 0;
   bool away = false;
