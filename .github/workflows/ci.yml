@@ -172,6 +172,32 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Build and smoke-test standalone mouse diagnostics
+        working-directory: scripts/mouse-probe
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vc = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vc/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vc -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cl /nologo /std:c++17 /EHsc /MT /O2 /utf-8 /I../../libs/wire/include probe.cpp /Fe:MouseProbe.exe user32.lib gdi32.lib winmm.lib
+          cl /nologo /std:c++17 /EHsc /MT /utf-8 evidence_test.cpp
+          .\evidence_test.exe
+          .\MouseProbe.exe 1 1 125
+          $dir = (Get-ChildItem -Directory -Filter 'Mouse-*').FullName
+          $report = Get-Content -Raw "$dir/summary.json" | ConvertFrom-Json
+          $rows = @(Import-Csv "$dir/samples.csv")
+          if ($rows.Count -lt 1 -or $rows.Count -ne $report.samples -or $null -eq $rows[-1].evidence) { throw 'Incomplete probe report' }
+
+      - name: Upload standalone mouse diagnostics (no recordings)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Farlink-MouseProbe-x64
+          path: |
+            scripts/mouse-probe/MouseProbe.exe
+            scripts/mouse-probe/Start.cmd
+            scripts/mouse-probe/README.md
+          if-no-files-found: error
+
       - name: Cache desktop xmake packages
         uses: actions/cache@v4
         with:
