@@ -228,6 +228,17 @@ jobs:
           flutter build macos --release --no-pub \
             --build-name="$BASE_VERSION" --build-number="$IOS_BUILD"
 
+      - name: Set up Python for Finder layout
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Finder metadata writers
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg-tools"
+          "$RUNNER_TEMP/dmg-tools/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r apps/flutter/macos/packaging/requirements.txt
+
       - name: Package and verify macOS DMG
         env:
           MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
@@ -317,14 +328,15 @@ jobs:
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
 
-          ln -s /Applications "$staging/Applications"
-          hdiutil create -ov -format UDZO -fs HFS+ -volname 'Farlink' -srcfolder "$staging" "$out/$dmg"
+          unset MACOS_CODESIGN_P12_BASE64 MACOS_CODESIGN_P12_PASSWORD
+          export PYTHON="$RUNNER_TEMP/dmg-tools/bin/python"
+          bash apps/flutter/macos/packaging/build-dmg.sh "$app" "$out/$dmg"
           hdiutil verify "$out/$dmg"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$out/$dmg"
           trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true' EXIT
 
           mounted_app="$mount/Farlink.app"
-          [[ "$(readlink "$mount/Applications")" == '/Applications' ]]
+          "$PYTHON" apps/flutter/macos/packaging/layout.py --verify "$mount"
           [[ "$(plutil -extract FarlinkReleaseVersion raw -o - "$mounted_app/Contents/Info.plist")" == "$ASSET_VERSION" ]]
           lipo "$mounted_app/Contents/MacOS/$exec_name" -verify_arch arm64
           lipo "$mounted_app/Contents/Frameworks/libfarlink_core.dylib" -verify_arch arm64
